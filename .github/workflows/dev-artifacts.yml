@@ -1,0 +1,88 @@
+name: Dev artifacts
+run-name: Dev artifacts ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit on main
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: nanohost-arm64
+            runner: ubuntu-24.04-arm
+          - component: worker-arm64
+            runner: ubuntu-24.04-arm
+          - component: retrieval-amd64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require an exact main ancestor
+        env:
+          SOURCE_SHA: ${{ inputs.sha }}
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git merge-base --is-ancestor "$SOURCE_SHA" "$GITHUB_SHA"
+          git checkout -q --detach "$SOURCE_SHA"
+          mkdir -p "$RUNNER_TEMP/output"
+
+      - uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        if: matrix.component == 'nanohost-arm64'
+        with:
+          cache: false
+          working_directory: apps/nanohost
+          install_args: rust
+      - uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        if: matrix.component == 'nanohost-arm64'
+        with:
+          cache: false
+          install_args: node npm:pnpm
+      - name: Package NanoHost with the verified gateway and installer
+        if: matrix.component == 'nanohost-arm64'
+        env:
+          ARCHITECTURE: arm64
+          IMAGES: build
+        run: |
+          node scripts/install-security-tools.mjs --tool cargo-auditable --directory "$RUNNER_TEMP/bin"
+          (cd apps/nanohost && PATH="$RUNNER_TEMP/bin:$PATH" cargo auditable build --locked --release)
+          pnpm install --frozen-lockfile --ignore-scripts --filter .
+          node tests/support/golden-path.mjs package
+          cp "$RUNNER_TEMP"/golden-path/openkit-nanohost-*-linux-arm64.tar.gz "$RUNNER_TEMP/output/"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: matrix.component != 'nanohost-arm64'
+      - name: Export the native worker image
+        if: matrix.component == 'worker-arm64'
+        env:
+          SOURCE_SHA: ${{ inputs.sha }}
+        run: |
+          docker buildx build -f containers/workers/Dockerfile --target worker-runtimes \
+            --build-arg "OPENKIT_SOURCE_COMMIT=$SOURCE_SHA" --provenance=false \
+            --output "type=oci,dest=$RUNNER_TEMP/output/worker.oci.tar" .
+      - name: Export the App retrieval sidecar and notices
+        if: matrix.component == 'retrieval-amd64'
+        run: |
+          { cat containers/app/Dockerfile; printf '\nFROM scratch\nCOPY --from=retrieval-builder /out/ /\n'; } |
+            docker buildx build -f - --output "type=local,dest=$RUNNER_TEMP/output" .
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dev-${{ matrix.component }}-${{ inputs.sha }}
+          path: ${{ runner.temp }}/output/
+          if-no-files-found: error
+          retention-days: 7
