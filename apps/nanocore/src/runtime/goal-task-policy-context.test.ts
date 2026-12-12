@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { cpSync, mkdtempSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -8,12 +8,7 @@ import {
   AuthoredAgentCredentialDeclarationSchema,
   parseWorkspaceMcpServerCatalog,
 } from '@openkit/config-schema';
-import {
-  allocateEntityId,
-  deriveEntityId,
-  PROTOCOL_VERSION,
-  workspaceIdForOwner,
-} from '@openkit/protocol';
+import { allocateEntityId, deriveEntityId, workspaceIdForOwner } from '@openkit/protocol';
 import { afterEach, expect, it } from 'vitest';
 import {
   deriveArtifactReviewFollowUpTurnId,
@@ -22,7 +17,6 @@ import {
   getArtifactReview,
 } from '../artifact-reviews.js';
 import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
-import { readDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
 import {
   createStructuredWorkerDelegationRequest,
   type StructuredWorkerDelegationRequest,
@@ -35,19 +29,12 @@ import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { stageArtifactPayload } from '../storage/artifacts/file-payload.js';
 import { applyControlAdmission } from '../storage/control-store-admission.js';
-import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
-import {
-  openCoreDb,
-  openWorkspaceDb,
-  openWorkspaceDbAtRoot,
-  type WorkspaceDb,
-} from '../storage/db.js';
+import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
-import { loadWorkspaceFileRecords } from '../storage/workspace-file-records.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
@@ -55,6 +42,7 @@ import { testGoalDomainProposal } from '../test-support/goal-domain.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import {
@@ -77,151 +65,7 @@ import {
   pendingRequestSystemActor,
   readPendingRequest,
 } from './pending-requests.js';
-import { applyTaskTerminalInTransaction } from './task-terminal-fact.js';
 import { upsertWorkerCheckpoint } from './worker-checkpoints.js';
-
-/** Rebuilds a stopped private fixture through native history admission, without claiming a live Worker outcome. */
-async function retainCompletedTaskFixture(
-  store: FsStore,
-  db: WorkspaceDb,
-  turnId: string,
-  closeSession = true
-): Promise<void> {
-  await shutdownControlStoreWorkerClient();
-  const dataRoot = store.getDataRoot()!;
-  const records = loadWorkspaceFileRecords(dataRoot).find(
-    (entry) => entry.workspace.id === db.workspaceId
-  )!;
-  const original = records.turns.find((turn) => turn.id === turnId)!;
-  const completedAt = new Date().toISOString();
-  const historical = {
-    ...original,
-    status: 'completed' as const,
-    completedAt,
-    durationMs: original.startedAt
-      ? Math.max(0, Date.parse(completedAt) - Date.parse(original.startedAt))
-      : original.durationMs,
-  };
-  // These are the existing Goal/Pending owners' exact retained dependencies, not execution proof.
-  const dependencies = [
-    'goals',
-    'goal_cards',
-    'goal_plan_versions',
-    'goal_card_tasks',
-    'artifact_reviews',
-    // Retained Git/schema bytes must keep their exact native SQL selection and Proposal lineage.
-    'knowledge_notebook_heads',
-    'knowledge_notebook_proposals',
-    'pending_requests',
-    'worker_turn_checkpoints',
-    'workspace_work_inputs',
-    'idempotency_requests',
-    'audit_events',
-    // P04 membership lives in the Workspace generation; the re-import must keep the owner member.
-    'workspace_members',
-  ].map((table) => ({
-    table,
-    rows: db.sqlite.prepare(`SELECT * FROM ${table}`).all() as Record<
-      string,
-      string | number | bigint | Buffer | null
-    >[],
-  }));
-  const defaultKnowledgeBaseId = readDefaultKnowledgeBaseId({
-    dataRoot,
-    scope: { kind: 'workspace', workspaceId: db.workspaceId },
-  });
-  const workspaceRoot = join(dataRoot, 'workspaces', db.workspaceId);
-  const retainedRoot = join(dataRoot, `.fixture-history-${randomUUID()}`);
-  db.sqlite.close();
-  // Loading the retained records reopened native readers; stop them before replacing this inode.
-  closeWorkspaceProductReadHandles(dataRoot);
-  renameSync(workspaceRoot, retainedRoot);
-  try {
-    // A fresh import owner cannot retain live Artifact cache identities from the old root.
-    await new FsStore({ dataRoot }).importWorkspaceSnapshot({
-      ...records,
-      defaultKnowledgeBaseId,
-      turns: records.turns.map((turn) => (turn.id === turnId ? historical : turn)),
-      agentSessions: records.agentSessions.map((session) =>
-        closeSession && session.id === original.agentSessionId
-          ? { ...session, status: 'closed' as const, updatedAt: completedAt }
-          : session
-      ),
-      turnEvents: records.streamEvents.map(
-        ([id, events]) =>
-          [
-            id,
-            id === turnId
-              ? [
-                  ...events,
-                  {
-                    protocolVersion: PROTOCOL_VERSION,
-                    workspaceId: db.workspaceId,
-                    threadId: original.threadId,
-                    turnId,
-                    requestId: null,
-                    sequence: (events.at(-1)?.sequence ?? 0) + 1,
-                    timestamp: completedAt,
-                    event: 'turn.completed',
-                    data: { type: 'turn-completed', stopReason: 'completed', turn: historical },
-                  },
-                ]
-              : events,
-          ] as const
-      ),
-      initialNotebookFiles: Object.fromEntries(
-        records.knowledge.map((page) => [page.path, page.content])
-      ),
-      notebookInitialization: {
-        requestId: randomUUID(),
-        producer: original.triggerActor,
-        instructionReference: 'test:retained-goal-task-history',
-      },
-      stageWorkspace: (stage) => {
-        // Replace the initializer's private Notebook before copying retained read-only Git objects.
-        rmSync(join(stage.workspaceRoot, 'knowledge'), { recursive: true, force: true });
-        for (const name of readdirSync(retainedRoot))
-          if (name !== 'db')
-            cpSync(join(retainedRoot, name), join(stage.workspaceRoot, name), { recursive: true });
-      },
-      finalizeNativeWorkspace: (stage) => {
-        const target = openWorkspaceDbAtRoot({ dataRoot, ...stage });
-        try {
-          target.sqlite.transaction(() => {
-            for (const { table, rows } of dependencies) {
-              target.sqlite.prepare(`DELETE FROM ${table}`).run();
-              for (const row of rows) {
-                const columns = Object.keys(row);
-                target.sqlite
-                  .prepare(
-                    `INSERT INTO ${table} (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})`
-                  )
-                  .run(...Object.values(row));
-              }
-            }
-            applyTaskTerminalInTransaction(target, historical);
-          })();
-        } finally {
-          target.sqlite.close();
-        }
-      },
-    });
-  } catch (error) {
-    rmSync(workspaceRoot, { recursive: true, force: true });
-    renameSync(retainedRoot, workspaceRoot);
-    Object.defineProperties(
-      db,
-      Object.getOwnPropertyDescriptors(openWorkspaceDb(dataRoot, db.workspaceId))
-    );
-    throw error;
-  }
-  // Keep every existing fixture consumer on the newly admitted owning handle.
-  Object.defineProperties(
-    db,
-    Object.getOwnPropertyDescriptors(openWorkspaceDb(dataRoot, db.workspaceId))
-  );
-  rmSync(retainedRoot, { recursive: true, force: true });
-}
 
 const cleanups: (() => void)[] = [];
 afterEach(async () => {
@@ -376,16 +220,6 @@ async function fixture(typed = true, linked = true) {
   const agentId = 'application-worker';
   const agentSessionId = testEntityId('as', root);
   const sessionStartedAt = new Date().toISOString();
-  await store.createAgentSession({
-    id: agentSessionId,
-    agentId: agentId,
-    workspaceId: workspace.id,
-    threadId: thread.id,
-    status: 'busy',
-    message: null,
-    createdAt: sessionStartedAt,
-    updatedAt: sessionStartedAt,
-  });
   const turn = await store.createTurn(
     workspace.id,
     thread.id,
@@ -396,7 +230,7 @@ async function fixture(typed = true, linked = true) {
       startedAt: sessionStartedAt,
       triggerSource: { kind: 'handoff', summary: 'Task Worker handoff.' },
       agentId,
-      agentSessionId,
+      status: 'pending',
       executorKind: 'worker',
       turnId: deriveEntityId('tu', {
         command: 'task.start',
@@ -471,6 +305,10 @@ async function fixture(typed = true, linked = true) {
     bindingRef: `task-binding:${root}`,
     sessionCompatibilityKey: 'task-context',
     now: () => new Date().toISOString(),
+  });
+  admitTestWorkerTurn(store, turn, agentSessionId, {
+    attemptId: attempt.attemptId,
+    environmentPackageSnapshotId: environmentPackage.snapshotId,
   });
   await upsertWorkerCheckpoint(db, {
     workspaceId: workspace.id,
@@ -601,7 +439,16 @@ async function fixture(typed = true, linked = true) {
           routesRevoked: true,
         },
       });
-      await retainCompletedTaskFixture(store, db, turn.id);
+      await store.updateTurn(turn.id, {
+        status: 'completed',
+        completedAt: new Date().toISOString(),
+      });
+      // Exercise reopening the original database and replacing its cached ORM on every existing alias.
+      db.sqlite.close();
+      Object.defineProperties(
+        db,
+        Object.getOwnPropertyDescriptors(openWorkspaceDb(root, workspace.id))
+      );
     },
     outcome: async (pendingRequestId: string, administrator = false) => {
       const now = new Date().toISOString();
@@ -640,16 +487,6 @@ async function fixture(typed = true, linked = true) {
       const outcomeSessionId = testEntityId('as', `${root}:outcome`);
       const outcomeInput = 'Receive pending request outcomes.';
       const sessionStartedAt = new Date().toISOString();
-      await store.createAgentSession({
-        id: outcomeSessionId,
-        agentId: agentId,
-        workspaceId: workspace.id,
-        threadId: thread.id,
-        status: 'busy',
-        message: null,
-        createdAt: sessionStartedAt,
-        updatedAt: sessionStartedAt,
-      });
       const outcomeTurn = await store.createTurn(
         workspace.id,
         thread.id,
@@ -659,7 +496,7 @@ async function fixture(typed = true, linked = true) {
         {
           startedAt: sessionStartedAt,
           agentId,
-          agentSessionId: outcomeSessionId,
+          status: 'pending',
           executorKind: 'worker',
           triggerSource: { kind: 'approval-resolution', summary: 'Approval outcomes are ready.' },
         }
@@ -716,6 +553,10 @@ async function fixture(typed = true, linked = true) {
         bindingRef: `outcome-binding:${root}`,
         sessionCompatibilityKey: 'task-context',
         now: () => now,
+      });
+      admitTestWorkerTurn(store, outcomeTurn, outcomeSessionId, {
+        attemptId: testEntityId('attempt', `${root}:outcome`),
+        environmentPackageSnapshotId: 'outcome-package',
       });
       return {
         workspaceId: workspace.id,
@@ -798,16 +639,6 @@ it.each(['turn.start', 'worker_environment.activate'] as const)(
     const input = 'Review the next result.';
     const requestId = randomUUID();
     const sessionStartedAt = new Date().toISOString();
-    await f.store.createAgentSession({
-      id: agentSessionId,
-      agentId: agentId,
-      workspaceId: f.lineage.workspaceId,
-      threadId: f.lineage.threadId,
-      status: 'busy',
-      message: null,
-      createdAt: sessionStartedAt,
-      updatedAt: sessionStartedAt,
-    });
     const turn = await f.store.createTurn(
       f.lineage.workspaceId,
       f.lineage.threadId,
@@ -828,7 +659,7 @@ it.each(['turn.start', 'worker_environment.activate'] as const)(
             }
           : {}),
         agentId,
-        agentSessionId,
+        status: 'pending',
         executorKind: 'worker',
         triggerSource: { kind: 'user-input', summary: 'Direct Worker input.' },
       }
@@ -864,6 +695,10 @@ it.each(['turn.start', 'worker_environment.activate'] as const)(
       bindingRef: 'followup-binding',
       sessionCompatibilityKey: 'task-context',
       now: () => new Date().toISOString(),
+    });
+    admitTestWorkerTurn(f.store, turn, agentSessionId, {
+      attemptId: testEntityId('attempt', 'ordinary-followup'),
+      environmentPackageSnapshotId: 'followup-package',
     });
     const lineage = {
       workspaceId: workspaceIdForOwner(turn.owner),
@@ -990,16 +825,6 @@ it('inherits a standalone Task ceiling through its exact native Artifact Review 
   const requestId = deriveArtifactReviewWorkerRequestId(decisionId);
   const agentSessionId = allocateEntityId('as');
   const timestamp = new Date().toISOString();
-  await f.store.createAgentSession({
-    id: agentSessionId,
-    agentId: f.agentId,
-    workspaceId: source.workspaceId,
-    threadId: source.threadId,
-    status: 'busy',
-    message: null,
-    createdAt: timestamp,
-    updatedAt: timestamp,
-  });
   const input = 'Review the exact native Artifact decision.';
   const turn = await f.store.createTurn(
     source.workspaceId,
@@ -1010,7 +835,7 @@ it('inherits a standalone Task ceiling through its exact native Artifact Review 
     {
       turnId,
       agentId: f.agentId,
-      agentSessionId,
+      status: 'pending',
       executorKind: 'worker',
       triggerSource: { kind: 'approval-resolution', summary: 'Artifact Review follow-up.' },
     }
@@ -1038,7 +863,7 @@ it('inherits a standalone Task ceiling through its exact native Artifact Review 
     text: input,
     requestedAgentId: f.agentId,
   });
-  recordTestExecutionAttempt(f.coreDb, {
+  const reviewAttempt = recordTestExecutionAttempt(f.coreDb, {
     entry,
     attemptId: allocateEntityId('attempt'),
     agentSessionId,
@@ -1046,6 +871,10 @@ it('inherits a standalone Task ceiling through its exact native Artifact Review 
     bindingRef: `review-followup:${turnId}`,
     sessionCompatibilityKey: 'task-context',
     now: () => timestamp,
+  });
+  admitTestWorkerTurn(f.store, turn, agentSessionId, {
+    attemptId: reviewAttempt.attemptId,
+    environmentPackageSnapshotId: 'review-followup-package',
   });
   const lineage = {
     workspaceId: source.workspaceId,
@@ -1147,7 +976,7 @@ it('keeps identical retained context for a real captured request after source cl
     orm.query.controlTurns
       .findFirst({ where: (turns, { eq }) => eq(turns.id, f.lineage.turnId) })
       .sync()
-  ).toMatchObject({ id: f.lineage.turnId, status: 'completed' });
+  ).toMatchObject({ id: f.lineage.turnId, status: 'Completed' });
   expect(f.read()).toEqual(original);
   await f.reopen();
   expect(currentSqlite.open).toBe(false);
@@ -1177,7 +1006,10 @@ it.each(['wrong-package', 'missing-attempt', 'missing-close-proof'] as const)(
     const f = await fixture();
     const captured = await f.capture();
     if (corruption === 'missing-close-proof') {
-      await retainCompletedTaskFixture(f.store, f.db, f.lineage.turnId, false);
+      await f.store.updateTurn(f.lineage.turnId, {
+        status: 'completed',
+        completedAt: new Date().toISOString(),
+      });
     } else await f.closeSource();
     if (corruption === 'missing-close-proof') {
       await shutdownControlStoreWorkerClient();

@@ -1,28 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import {
-  cpSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { evaluateAccess } from '@openkit/policy-kernel';
-import {
-  allocateEntityId,
-  deriveEntityId,
-  PolicyPermissionV1Schema,
-  PROTOCOL_VERSION,
-} from '@openkit/protocol';
+import { allocateEntityId, deriveEntityId, PolicyPermissionV1Schema } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { listServerAuditEvents } from '../audit-events.js';
 import { disableCanonicalUser } from '../auth/user-lifecycle.js';
-import { readDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import {
@@ -34,20 +19,12 @@ import { executeGoalOperation, readGoalView } from '../runtime/goal-owner.js';
 import { readGoalTaskPolicyContext } from '../runtime/goal-task-policy-context.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { readPendingRequest } from '../runtime/pending-requests.js';
-import { applyTaskTerminalInTransaction } from '../runtime/task-terminal-fact.js';
 import { upsertWorkerCheckpoint } from '../runtime/worker-checkpoints.js';
 import type { SchedulerExecutionLineage } from '../scheduler-records.js';
 import { applyControlAdmission } from '../storage/control-store-admission.js';
-import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import {
-  openCoreDb,
-  openWorkspaceDb,
-  openWorkspaceDbAtRoot,
-  type WorkspaceDb,
-} from '../storage/db.js';
+import { openCoreDb, openWorkspaceDb, type WorkspaceDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { loadWorkspaceFileRecords } from '../storage/workspace-file-records.js';
 import {
   heldServerPermissionAck,
   releaseCommit,
@@ -56,6 +33,7 @@ import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { withHumanMcpApproval } from '../test-support/mcp-tool-policy.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createGoalDomainPolicyService } from './goal-domains.js';
 import { createGoalTaskPolicyService } from './goal-task-policy.js';
@@ -67,151 +45,11 @@ import {
 import { EMPTY_POLICY_DOCUMENT, selectHumanToolConditions } from './statements.js';
 import { evaluatePolicyKernel } from './workspace-access.js';
 
-/** Rebuilds a stopped private fixture through native history admission, without claiming a live Worker outcome. */
-async function retainCompletedTaskFixture(
-  store: FsStore,
-  db: WorkspaceDb,
-  turnId: string,
-  closeSession = true
-): Promise<void> {
-  await shutdownControlStoreWorkerClient();
-  const dataRoot = store.getDataRoot()!;
-  const records = loadWorkspaceFileRecords(dataRoot).find(
-    (entry) => entry.workspace.id === db.workspaceId
-  )!;
-  const original = records.turns.find((turn) => turn.id === turnId)!;
-  const completedAt = new Date().toISOString();
-  const historical = {
-    ...original,
-    status: 'completed' as const,
-    completedAt,
-    durationMs: original.startedAt
-      ? Math.max(0, Date.parse(completedAt) - Date.parse(original.startedAt))
-      : original.durationMs,
-  };
-  // These are the existing Goal/Pending owners' exact retained dependencies, not execution proof.
-  const dependencies = [
-    'goals',
-    'goal_cards',
-    'goal_plan_versions',
-    'goal_card_tasks',
-    // Retained Git/schema bytes must keep their exact native SQL selection and Proposal lineage.
-    'knowledge_notebook_heads',
-    'knowledge_notebook_proposals',
-    'pending_requests',
-    'worker_turn_checkpoints',
-    'idempotency_requests',
-    'audit_events',
-  ].map((table) => ({
-    table,
-    rows: db.sqlite.prepare(`SELECT * FROM ${table}`).all() as Record<
-      string,
-      string | number | bigint | Buffer | null
-    >[],
-  }));
-  const defaultKnowledgeBaseId = readDefaultKnowledgeBaseId({
-    dataRoot,
-    scope: { kind: 'workspace', workspaceId: db.workspaceId },
-  });
-  const workspaceRoot = join(dataRoot, 'workspaces', db.workspaceId);
-  const retainedRoot = join(dataRoot, `.fixture-history-${randomUUID()}`);
-  db.sqlite.close();
-  // Loading the retained records reopened native readers; stop them before replacing this inode.
-  closeWorkspaceProductReadHandles(dataRoot);
-  renameSync(workspaceRoot, retainedRoot);
-  try {
-    await store.importWorkspaceSnapshot({
-      ...records,
-      defaultKnowledgeBaseId,
-      turns: records.turns.map((turn) => (turn.id === turnId ? historical : turn)),
-      agentSessions: records.agentSessions.map((session) =>
-        closeSession && session.id === original.agentSessionId
-          ? { ...session, status: 'closed' as const, updatedAt: completedAt }
-          : session
-      ),
-      turnEvents: records.streamEvents.map(
-        ([id, events]) =>
-          [
-            id,
-            id === turnId
-              ? [
-                  ...events,
-                  {
-                    protocolVersion: PROTOCOL_VERSION,
-                    workspaceId: db.workspaceId,
-                    threadId: original.threadId,
-                    turnId,
-                    requestId: null,
-                    sequence: (events.at(-1)?.sequence ?? 0) + 1,
-                    timestamp: completedAt,
-                    event: 'turn.completed',
-                    data: { type: 'turn-completed', stopReason: 'completed', turn: historical },
-                  },
-                ]
-              : events,
-          ] as const
-      ),
-      initialNotebookFiles: Object.fromEntries(
-        records.knowledge.map((page) => [page.path, page.content])
-      ),
-      notebookInitialization: {
-        requestId: randomUUID(),
-        producer: original.triggerActor,
-        instructionReference: 'test:retained-goal-task-history',
-      },
-      stageWorkspace: (stage) => {
-        // Replace the initializer's private Notebook before copying retained read-only Git objects.
-        rmSync(join(stage.workspaceRoot, 'knowledge'), { recursive: true, force: true });
-        for (const name of readdirSync(retainedRoot))
-          if (name !== 'db')
-            cpSync(join(retainedRoot, name), join(stage.workspaceRoot, name), { recursive: true });
-      },
-      finalizeNativeWorkspace: (stage) => {
-        const target = openWorkspaceDbAtRoot({ dataRoot, ...stage });
-        try {
-          target.sqlite.transaction(() => {
-            for (const { table, rows } of dependencies) {
-              target.sqlite.prepare(`DELETE FROM ${table}`).run();
-              for (const row of rows) {
-                const columns = Object.keys(row);
-                target.sqlite
-                  .prepare(
-                    `INSERT INTO ${table} (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})`
-                  )
-                  .run(...Object.values(row));
-              }
-            }
-            applyTaskTerminalInTransaction(target, historical);
-          })();
-        } finally {
-          target.sqlite.close();
-        }
-      },
-    });
-  } catch (error) {
-    rmSync(workspaceRoot, { recursive: true, force: true });
-    renameSync(retainedRoot, workspaceRoot);
-    Object.defineProperties(
-      db,
-      Object.getOwnPropertyDescriptors(openWorkspaceDb(dataRoot, db.workspaceId))
-    );
-    throw error;
-  }
-  // Keep every existing fixture consumer on the newly admitted owning handle.
-  Object.defineProperties(
-    db,
-    Object.getOwnPropertyDescriptors(openWorkspaceDb(dataRoot, db.workspaceId))
-  );
-  rmSync(retainedRoot, { recursive: true, force: true });
-}
-
-// Keep the actual native owner; hold only this family's exact acknowledged reply on Main.
 vi.mock('node:worker_threads', async (load) => {
   const actual = await load<typeof import('node:worker_threads')>();
   const { nativeCommitWorker } = await import('../test-support/control-native-transport.js');
   return { ...actual, Worker: nativeCommitWorker(actual.Worker) };
 });
-
 const cleanups: (() => void)[] = [];
 afterEach(async () => {
   releaseCommit();
@@ -428,16 +266,6 @@ async function fixture(options: { readonly extendedDomain?: boolean } = {}) {
     const turnInput = serializeStructuredWorkerDelegationRequest(request);
     const agentSessionId = allocateEntityId('as');
     const fixtureSessionStartedAt247 = new Date().toISOString();
-    await store.createAgentSession({
-      id: agentSessionId,
-      agentId,
-      workspaceId: workspace.id,
-      threadId: thread.id,
-      status: 'busy',
-      message: null,
-      createdAt: fixtureSessionStartedAt247,
-      updatedAt: fixtureSessionStartedAt247,
-    });
     const turn = await store.createTurn(
       workspace.id,
       thread.id,
@@ -448,7 +276,7 @@ async function fixture(options: { readonly extendedDomain?: boolean } = {}) {
         startedAt: fixtureSessionStartedAt247,
         executorKind: 'worker',
         agentId,
-        agentSessionId,
+        status: 'pending',
         turnId: deriveEntityId('tu', {
           command: 'task.start',
           actorId: userId,
@@ -481,7 +309,7 @@ async function fixture(options: { readonly extendedDomain?: boolean } = {}) {
       text: turnInput,
       requestedAgentId: agentId,
     });
-    recordTestExecutionAttempt(coreDb, {
+    const attempt = recordTestExecutionAttempt(coreDb, {
       entry,
       attemptId: allocateEntityId('attempt'),
       agentSessionId,
@@ -489,6 +317,10 @@ async function fixture(options: { readonly extendedDomain?: boolean } = {}) {
       bindingRef: `issue-binding:${requestId}`,
       sessionCompatibilityKey: 'issue-review',
       now: () => new Date().toISOString(),
+    });
+    admitTestWorkerTurn(store, turn, agentSessionId, {
+      attemptId: attempt.attemptId,
+      environmentPackageSnapshotId: 'issue-package',
     });
     await upsertWorkerCheckpoint(db, {
       workspaceId: workspace.id,
@@ -1306,7 +1138,10 @@ describe('bounded native Goal-domain administration', () => {
     await f.domains.close(f.scope);
     expect(f.tasks.evaluateTask(f.effect)!.kernel.effect).toBe('deny');
     expect(f.domains.read(f.scope)).toBeNull();
-    await retainCompletedTaskFixture(f.store, f.db, f.turn.id, false);
+    await f.store.updateTurn(f.turn.id, {
+      status: 'completed',
+      completedAt: new Date().toISOString(),
+    });
     expect(() => f.tasks.evaluateTask(f.effect)).toThrow(/current exact owner facts/);
   });
 });

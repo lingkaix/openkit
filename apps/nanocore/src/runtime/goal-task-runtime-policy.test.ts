@@ -1439,7 +1439,11 @@ it.each([
           stage: 'preparing',
         }),
       ]);
-      expect(store.listThreadAgentSessions(scope.workspaceId, scope.threadId)).toEqual([]);
+      expect(
+        store
+          .listThreadTurns(scope.workspaceId, scope.threadId)
+          .filter((turn) => store.getTurnLineage(turn)?.launchId)
+      ).toEqual([]);
       expect(view.requests).toHaveLength(1);
       expect(view.versions).toHaveLength(1);
       const readOutput = (
