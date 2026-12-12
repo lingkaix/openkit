@@ -60,9 +60,11 @@ describe('NanoHost extension baseline', () => {
           )
           .pluck()
           .all();
-        expect(tables).toEqual(nanoHostStoreDescriptor.requiredTables);
+        expect(tables).toEqual(
+          [...nanoHostStoreDescriptor.requiredTables, 'lifecycle_original_commits'].sort()
+        );
         // Member claims, physical Epoch history, and retirement covers have different owners.
-        expect(tables).toHaveLength(17);
+        expect(tables).toHaveLength(18);
         const historyColumns = reader.pragma('table_info(nanohost_physical_epochs)') as Array<{
           name: string;
           pk: number;
@@ -87,7 +89,7 @@ describe('NanoHost extension baseline', () => {
           })
           .sort();
         expect(references).toEqual([
-          'agent_session_runtime_bindings → harness_instance_records CASCADE',
+          'harness_handles → harness_instance_records CASCADE',
           'harness_instance_records → sandbox_runtime_records CASCADE',
           'nanohost_physical_epochs → nanohost_runtime_targets CASCADE',
           'sandbox_runtime_records → nanohost_runtime_targets RESTRICT',
@@ -106,7 +108,7 @@ describe('NanoHost extension baseline', () => {
         const indexes = reader
           .prepare("SELECT name, sql FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL")
           .all() as Array<{ name: string; sql: string }>;
-        expect(indexes).toHaveLength(28);
+        expect(indexes).toHaveLength(31);
         expect(indexes).toContainEqual(
           expect.objectContaining({
             name: 'worker_retirement_coverage_original',
@@ -118,9 +120,9 @@ describe('NanoHost extension baseline', () => {
         ).toBe(false);
         expect(indexes).toContainEqual(
           expect.objectContaining({
-            name: 'agent_session_runtime_bindings_current_thread_idx',
+            name: 'harness_handles_launch_idx',
             sql: expect.stringMatching(
-              /CREATE UNIQUE INDEX[\s\S]+WHERE `lifecycle_state` NOT IN \('closed','failed'\)/
+              /CREATE UNIQUE INDEX[\s\S]+ON `harness_handles` \(`agent_session_id`\)/
             ),
           })
         );
@@ -175,7 +177,11 @@ describe('NanoHost extension baseline', () => {
       const stopped = sqlite.transaction(() =>
         fenceNanoHostRuntimeTargetAfterRestart(owner, '2026-11-20T00:00:02.000Z')
       )();
-      expect(stopped).toMatchObject({ connectionGeneration: 1, physicalEpoch: null, ready: false });
+      expect(stopped).toMatchObject({
+        connectionGeneration: 1,
+        physicalEpoch: readiness.physicalEpoch,
+        ready: false,
+      });
       expect(() => publishReady(readiness)).toThrow(/stale/);
     } finally {
       sqlite.close();

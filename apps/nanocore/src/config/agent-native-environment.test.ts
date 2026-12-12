@@ -21,11 +21,13 @@ import {
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { joinSandboxParticipantInTransaction } from '../storage/sandbox-participant-native.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { prepareTestReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createAgentNativeEnvironmentService } from './agent-native-environment.js';
 import {
@@ -208,26 +210,26 @@ describe('Agent public native environment administration', () => {
         )
         .run('hepoch_019af584-0000-7abc-8123-456789abcdef', now)
     );
-    f.native.setup((sqlite) =>
-      createNanoHostHarnessRuntime(
-        { sqlite },
-        {
-          adapterId: 'pi',
-          adapterVersion: 'test',
-          harnessInstanceId: 'harness-native',
-          harnessBindingRef: 'harness-binding-native',
-          harnessCompatibilityKey: 'a'.repeat(64),
-          sandboxRuntimeId: 'sandbox-native',
-          sandboxBindingRef: 'sandbox-binding-native',
-          sandboxIntegrationBindingRef: 'integration-native',
-          sandboxCompatibilityKey: 'b'.repeat(64),
-          originPhysicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
-          imageDigest,
-          runtimeTargetId: 'target-native',
-          timestamp: now,
-        }
-      )
-    );
+    const runtime = {
+      maxActiveTurns: 2,
+      adapterId: 'pi',
+      adapterVersion: 'test',
+      harnessInstanceId: 'harness-native',
+      harnessBindingRef: 'harness-binding-native',
+      harnessCompatibilityKey: 'a'.repeat(64),
+      sandboxRuntimeId: testEntityId('sbxi', 'sandbox-native'),
+      sandboxBindingRef: 'sandbox-binding-native',
+      sandboxIntegrationBindingRef: 'integration-native',
+      sandboxCompatibilityKey: 'b'.repeat(64),
+      originPhysicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+      imageDigest,
+      runtimeTargetId: 'target-native',
+      timestamp: now,
+    } as const;
+    f.native.setup((sqlite) => {
+      prepareTestReadySandbox(sqlite, runtime);
+      createNanoHostHarnessRuntime({ sqlite }, runtime);
+    });
     const environment = f.service.view(actor, f.fileId).desired;
     expect(() =>
       f.native.setup((sqlite) =>
@@ -252,22 +254,40 @@ describe('Agent public native environment administration', () => {
       )
     ).toThrow('measured Sandbox');
     for (const row of [thread, hidden])
-      f.native.setup((sqlite) =>
-        openNanoHostAgentSessionBinding(
-          { sqlite },
-          {
-            agentSessionId: testEntityId('as', `as_${row.id.slice(3)}`),
-            agentSessionRuntimeBindingId: `binding-${row.id}`,
-            agentSessionCompatibilityKey: 'c'.repeat(64),
-            effectiveSetupGeneration: 1,
-            harnessInstanceId: 'harness-native',
-            workspaceId: workspaceIdForOwner(row.owner),
-            threadId: row.id,
-            nativeEnvironment: { agentId: 'agent_native', ...environment },
-            timestamp: now,
-          }
-        )
-      );
+      f.native.setup((sqlite) => {
+        const handle = {
+          agentSessionId: testEntityId('as', `as_${row.id.slice(3)}`),
+          agentSessionRuntimeBindingId: `binding-${row.id}`,
+          agentSessionCompatibilityKey: 'c'.repeat(64),
+          effectiveSetupGeneration: 1,
+          harnessInstanceId: 'harness-native',
+          workspaceId: workspaceIdForOwner(row.owner),
+          threadId: row.id,
+          nativeEnvironment: { agentId: 'agent_native', ...environment },
+          timestamp: now,
+        };
+        openNanoHostAgentSessionBinding({ sqlite }, handle);
+        joinSandboxParticipantInTransaction(sqlite, {
+          ...handle,
+          sandboxRuntimeId: runtime.sandboxRuntimeId,
+          participantId: testEntityId('sp', row.id),
+          dbGeneration: 1,
+          agentId: 'agent_native',
+          turnId: testEntityId('tu', row.id),
+          runOccurrenceId: `run-${row.id}`,
+          principalId: actor.userId,
+          role: 'worker',
+          sharingGroup: row.id,
+          exposureDigest: 'digest',
+          exposureVersion: '1',
+          physicalGroupId: row.id,
+          originalLaunchRef: `launch-${row.id}`,
+          launchSpecDigest: 'spec',
+          originalPlacementRef: `placement-${row.id}`,
+          attemptId: testEntityId('attempt', row.id),
+          harnessSequence: 1,
+        });
+      });
     expect(f.service.view(actor, f.fileId).applied).toEqual([
       {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -301,11 +321,7 @@ describe('Agent public native environment administration', () => {
         )
       ).toThrow('exact binding');
     f.native.setup((sqlite) =>
-      sqlite
-        .prepare(
-          "UPDATE agent_session_runtime_bindings SET native_environment_applied = 1, lifecycle_state = 'open'"
-        )
-        .run()
+      sqlite.prepare('UPDATE harness_handles SET native_environment_applied = 1').run()
     );
     expect(f.service.view(actor, f.fileId).applied).toEqual([
       {
@@ -351,7 +367,7 @@ describe('Agent public native environment administration', () => {
         .run('hepoch_019af584-0000-7abc-8123-456789abcdef')
     );
     f.native.setup((sqlite) =>
-      sqlite.prepare("UPDATE agent_session_runtime_bindings SET cleanup_state = 'unknown'").run()
+      sqlite.prepare("UPDATE harness_handles SET cleanup_state = 'unknown'").run()
     );
     expect(f.service.view(actor, f.fileId).applied).toEqual([
       {
@@ -365,7 +381,7 @@ describe('Agent public native environment administration', () => {
     f.native.setup((sqlite) =>
       sqlite
         .prepare(
-          "UPDATE agent_session_runtime_bindings SET schema_version = 2, native_environment_json = '{' WHERE thread_id = ?"
+          "UPDATE harness_handles SET schema_version = 2, native_environment_json = '{' WHERE thread_id = ?"
         )
         .run(thread.id)
     );

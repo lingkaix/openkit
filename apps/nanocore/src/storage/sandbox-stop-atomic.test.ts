@@ -407,11 +407,11 @@ it('A8/SC-17: S12, J2 and V2 commit together after verified cleanup readback', a
     sqlite
       .prepare(`INSERT INTO sandbox_participants (
       workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id,
-      agent_session_id, agent_id, thread_id, turn_id, run_occurrence_id, task_id, principal_id,
+      agent_id, thread_id, turn_id, run_occurrence_id, task_id, principal_id,
       role, sharing_group, exposure_digest, exposure_version, physical_group_id,
       original_launch_ref, launch_spec_digest, original_placement_ref, attempt_id,
-      agent_session_runtime_binding_id, harness_instance_id, harness_sequence, state, schema_version
-    ) VALUES ('workspace', 1, ?, ?, 'member', 'session', 'agent', 'thread', 'turn', 'run',
+      harness_handle_id, harness_instance_id, harness_sequence, state, schema_version
+    ) VALUES ('workspace', 1, ?, ?, 'member', 'agent', 'thread', 'turn', 'run',
       'task', 'principal', 'harness', 'group', 'digest', '1', 'physical-group', 'launch',
       'spec', 'placement', 'attempt', 'session-binding', 'harness', 1, 'closing', 1)`)
       .run(locator, f.sandboxRuntimeId);
@@ -783,12 +783,12 @@ it.each(['idle', 'queued', 'dispatched', 'unknown'] as const)(
           now
         );
       sqlite
-        .prepare(`INSERT INTO agent_session_runtime_bindings (
-      agent_session_runtime_binding_id, harness_instance_id, agent_session_id, workspace_id,
+        .prepare(`INSERT INTO harness_handles (
+      harness_handle_id, harness_instance_id, agent_session_id, workspace_id,
       thread_id, agent_session_compatibility_key, effective_setup_generation, native_handle_state,
-      lifecycle_state, next_turn_sequence, cleanup_state, created_at, updated_at, image_digest
+      next_turn_sequence, cleanup_state, created_at, updated_at, image_digest
     ) VALUES ('binding', 'harness', 'session', 'workspace', 'thread', 'compatible', 1, 'none',
-      'opening', 1, 'clean', ?, ?, 'image')`)
+      0, 'clean', ?, ?, 'image')`)
         .run(now, now);
       joinSandboxParticipantInTransaction(sqlite, {
         ...address,
@@ -969,7 +969,7 @@ it('S4/S5/S7, J1/J2: BIND reuses the place; J2 cannot undo an original whole Sto
         participantId,
         agentSessionId: `session-${participantId}`,
         agentId: 'agent',
-        threadId: 'thread',
+        threadId: `thread-${participantId}`,
         turnId: 'run-a',
         runOccurrenceId: 'run-a',
         principalId: 'principal',
