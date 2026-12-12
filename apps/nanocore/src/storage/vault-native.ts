@@ -1221,8 +1221,16 @@ export function applyControlVault(
     assertPublicMutationAuthority(db, request);
     switch (request.kind) {
       case 'mcp-receipts-complete':
-        for (const receipt of request.record.receipts)
-          createVaultInjectionReceipt(db, definedFields(receipt));
+        for (const receipt of request.record.receipts) {
+          // Gateway initialization may have materialized before a concurrent
+          // revoke closed the server. Record that exposure, never new supply.
+          const plan = getVaultInjectionPlan(db, receipt.planId);
+          const revocationStatus =
+            plan?.status === 'revoked' && plan.injectionVisibility === 'gateway-only'
+              ? 'revoked'
+              : receipt.revocationStatus;
+          createVaultInjectionReceipt(db, definedFields({ ...receipt, revocationStatus }));
+        }
         result = { kind: request.kind, value: null };
         break;
       case 'binding-revoke-withdraw': {
