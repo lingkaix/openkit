@@ -73,10 +73,10 @@ import {
   disposeTestStore,
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createVaultGrant } from '../vault/vault-grants.js';
 import { createVaultReference } from '../vault/vault-references.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { commandInputHash, workerCollectionOperations } from './control-store-input.js';
 import {
   inspectAcceptedNanoHostFinalInDb,
@@ -282,7 +282,7 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
             dataRoot: live.coreDb.dataRoot,
             agentManifests: [live.setup.manifest],
             gatewayConfig: createTestGatewayConfig(),
-            providerRegistry: new ProviderRegistry([]),
+            providerRegistry: live.providerRegistry,
             workspaceConfigs: loadRuntimeConfig(live.coreDb.dataRoot).workspaceConfigs,
             openKitConfig: {},
           }),
@@ -365,6 +365,7 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
         { timeout: 10_000 }
       );
       expect(live.readOpenAttempts().some((current) => current.turnId === next)).toBe(true);
+      await live.native.executionFor(next).launched.promise;
     } finally {
       resume.resolve();
       for (const cleanup of cleanups.reverse()) await cleanup();
@@ -1189,6 +1190,15 @@ async function createS5LiveCoreFixture(
   seed: string,
   options: Parameters<typeof createS5LiveAppFixture>[3] = {}
 ) {
+  const providerRegistry = new ProviderRegistry([
+    {
+      defaultModel: 'openai/gpt-5.2',
+      displayName: 'S5 witness inference provider',
+      id: 'agent-openrouter',
+      kind: 'local',
+      models: ['openai/gpt-5.2'],
+    },
+  ]);
   const live = await createS5LiveAppFixture(
     register,
     seed,
@@ -1199,20 +1209,13 @@ async function createS5LiveCoreFixture(
           ownerUserId: FIXTURE_LOCAL_USER_ID,
           workspaceId: DEMO_WORKSPACE_ID,
         }),
-      providerRegistry: new ProviderRegistry([
-        {
-          defaultModel: 'openai/gpt-5.2',
-          displayName: 'S5 witness inference provider',
-          id: 'agent-openrouter',
-          kind: 'local',
-          models: ['openai/gpt-5.2'],
-        },
-      ]),
+      providerRegistry,
     },
     options
   );
   return {
     ...live,
+    providerRegistry,
     readBackendSessions: () =>
       readAdmittedTestNanoHost(live.coreDb, (sqlite) => listWorkerBackendSessions({ sqlite })),
     openColdCore: (registerCold: (fn: () => Promise<void>) => void) =>

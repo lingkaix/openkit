@@ -5288,13 +5288,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       } finally {
         workspaceDb.sqlite.close();
       }
-      if (
-        this.readNanoHostEnvironment &&
-        original.backendId === 'nanohost' &&
-        original.deadline !== null &&
-        original.disposition === 'accepted'
-      )
-        await this.releaseTerminalScopes?.(original.attemptId, fenceRef);
       const task = readWorkspaceTaskForTurn(
         store.getDataRoot(),
         original.workspaceId,
@@ -5337,6 +5330,14 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           }
         );
       }
+      // Scope release wakes the FIFO. Finish whole-sandbox cleanup before offering its slot.
+      if (
+        this.readNanoHostEnvironment &&
+        original.backendId === 'nanohost' &&
+        original.deadline !== null &&
+        original.disposition === 'accepted'
+      )
+        await this.releaseTerminalScopes?.(original.attemptId, fenceRef);
     };
     let attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
     if (attempt.deadline === null && attempt.operationId !== null && this.readNanoHostEnvironment) {
