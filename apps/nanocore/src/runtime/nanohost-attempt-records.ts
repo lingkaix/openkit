@@ -136,7 +136,8 @@ export function readResidentWorker(
 export function readReleasedResident(
   core: CoreDb | null,
   scope: { workspaceId: string; threadId: string },
-  launchId: string | undefined
+  launchId: string | undefined,
+  allowClosing = false
 ) {
   if (!launchId) return null;
   if (!core) throw new Error('Missing resident Worker owner.');
@@ -144,7 +145,8 @@ export function readReleasedResident(
   if (
     !row ||
     row.id !== launchId ||
-    row.state !== 'claimed' ||
+    // Host loss closes the participant. The exact run-end receipt still proves Turn release.
+    (row.state !== 'claimed' && !(allowClosing && row.state === 'closing')) ||
     row.occupiedTurnId ||
     !row.releasedAt
   )

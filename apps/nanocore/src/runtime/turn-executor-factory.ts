@@ -186,6 +186,7 @@ import { commandInputHash } from './idempotent-command.js';
 import { nonClosedSandboxAttempts } from './idle-cleanup-records.js';
 import { nanoHostStartupDeadline } from './nanohost-attempt-clocks.js';
 import {
+  readResidentWorker,
   requireNanoHostExecutionAttempt,
   resolveNanoHostAttemptTokenBinding,
 } from './nanohost-attempt-records.js';
@@ -2976,7 +2977,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       ? this.inspectIncompatibleIdleSandbox(input.environmentPackage)
       : null;
     const widerRetirement =
-      retirement && retirement !== 'capacity-saturated' && retirement.closeCleanupRequired;
+      retirement &&
+      retirement !== 'capacity-saturated' &&
+      (retirement.closeCleanupRequired || retirement.priorEpoch);
     const replacesRequestedBinding =
       widerRetirement &&
       retirement.bindings.some((binding) => binding.agentSessionId === input.agentSessionId);
@@ -5252,14 +5255,24 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         ? 'capacity-saturated'
         : null;
     }
-    if (sandboxes.length < slotCapacity) {
+    // A spare slot cannot release the original Thread's writer. Retire that exact
+    // prior-Epoch Sandbox even when another idle resident sorts first.
+    const priorResident = sandboxes.some((s) => s.originPhysicalEpoch !== currentPhysicalEpoch)
+      ? this.readNanoHost(({ sqlite }) => readResidentWorker(sqlite, environmentPackage.scope))
+      : null;
+    const predecessor = sandboxes.find(
+      (s) =>
+        s.sandboxRuntimeId === priorResident?.incarnationId &&
+        s.originPhysicalEpoch !== currentPhysicalEpoch
+    );
+    if (sandboxes.length < slotCapacity && !predecessor) {
       return null;
     }
     if (sandboxes.length > slotCapacity) {
       return 'capacity-saturated';
     }
     let evictionCandidate: NanoHostIdleSandboxEviction | undefined;
-    for (const sandbox of sandboxes) {
+    for (const sandbox of predecessor ? [predecessor] : sandboxes) {
       const sandboxOriginPhysicalEpoch = requireStoredNanoHostPhysicalEpoch(
         sandbox.originPhysicalEpoch
       );
@@ -5602,7 +5615,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       )
         return null;
       // The physical-only cohort can prove A even when the reusable/local-close reader must refuse.
-      return resident.closeCleanupRequired
+      return resident.closeCleanupRequired || resident.priorEpoch
         ? binding
         : inspectNanoHostAgentSessionContinuity(this.coreDb, originalSubject, owner);
     });

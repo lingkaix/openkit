@@ -7,8 +7,8 @@ import {
   getNanoHostRuntimeTarget,
   mutateNanoHostRuntimeTarget,
   type NanoHostLossEvent,
-  nanoHostLeaseStillHeld,
   type NanoHostRuntimeTargetRecord,
+  nanoHostLeaseStillHeld,
   retireNanoHostRuntimeTargetEpoch,
   writeNanoHostRuntimeTargetEpochState,
 } from '../runtime/nanohost-runtime-target-records.js';
@@ -503,13 +503,21 @@ function recordPhysicalEpochReadiness(
   if (predecessor.runtimeTargetId !== targetId || predecessor.deploymentId !== deploymentId)
     throw new RuntimeTargetRefusal('NanoHost successor has a foreign predecessor.');
   const history = readNanoHostPhysicalEpochHistory(sqlite, predecessor);
-  // A ready Host can observe an older unqualified origin, but may not certify it.
-  if (!history || history.closedUpToGeneration < Number(predecessor.generation)) return;
+  // On reattach the Vault retirement uses the new connection generation. Only
+  // the Host's original close watermark can cover a Create on the old Epoch.
+  if (
+    !history ||
+    history.closedUpToGeneration < 1 ||
+    history.closedUpToGeneration >= connectionGeneration ||
+    (Number(predecessor.generation) !== connectionGeneration &&
+      history.closedUpToGeneration < Number(predecessor.generation))
+  )
+    return;
   if (history.fencedByEpoch === physicalEpoch) return;
   if (history.fencedByEpoch !== null)
     throw new RuntimeTargetRefusal('NanoHost Epoch has a different qualified successor.');
   const proof = sha256CanonicalJson({
-    original: predecessor,
+    original: { ...predecessor, generation: String(history.closedUpToGeneration) },
     placement,
     connectionGeneration,
     receiptStoreId,
@@ -656,6 +664,24 @@ export function applyNanoHostRuntimeTargetMutation(
   }
 
   let closedPlacement: NanoHostEpochPlacement | null = null;
+  // A connection close records the original generation without declaring Host
+  // loss. A later allocation alone cannot attest an older connection's Epoch.
+  if (facts.kind === 'close' && target) {
+    if (target.ready && target.physicalEpoch && facts.closedGeneration === target.generation) {
+      closedPlacement = {
+        deploymentId: target.deploymentId,
+        runtimeTargetId: target.targetId,
+        physicalEpoch: target.physicalEpoch,
+        generation: String(target.generation),
+      };
+    } else if (
+      !target.ready &&
+      target.physicalEpoch === null &&
+      fence?.generation === String(facts.closedGeneration)
+    ) {
+      closedPlacement = fence;
+    }
+  }
   let preRetiredEpoch: string | null = null;
   if (retiresHost && target) {
     const closingGeneration = target.generation;

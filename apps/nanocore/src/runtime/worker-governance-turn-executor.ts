@@ -1379,7 +1379,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       current = readReleasedResident(
         this.coreDb,
         scope,
-        this.backend.readThreadAgentSessionBinding?.(scope)?.agentSessionId
+        this.backend.readThreadAgentSessionBinding?.(scope)?.agentSessionId,
+        true
       );
     } catch (error) {
       if (error instanceof WorkerGovernanceCapacityUnavailableError) throw error;
@@ -1494,7 +1495,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       const verified = readReleasedResident(
         this.coreDb,
         scope,
-        this.backend.readThreadAgentSessionBinding?.(scope)?.agentSessionId
+        this.backend.readThreadAgentSessionBinding?.(scope)?.agentSessionId,
+        true
       );
       if (!verified || verified.runId !== current.runId || verified.id !== current.id)
         throw new TurnStartValidationError(
@@ -1577,6 +1579,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     checkLogin(loginReplacement ? input.freshAgentSessionId : current.id);
     const reuseAllowed =
       !loginReplacement &&
+      current.state === 'claimed' &&
       current.agentId === input.agentSetup.manifest.id &&
       current.sessionCompatibilityKey === currentCompatibilityKey;
     if (!this.backend.prepareAgentSessionContinuity) {
@@ -1783,7 +1786,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     const current = readReleasedResident(
       this.coreDb,
       scope,
-      this.backend.readThreadAgentSessionBinding?.(scope)?.agentSessionId
+      this.backend.readThreadAgentSessionBinding?.(scope)?.agentSessionId,
+      true
     );
     if (!this.backend.prepareAgentSessionContinuity) {
       throw new TurnStartValidationError(
@@ -1969,6 +1973,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       ? this.previewAgentEnvironmentPackage(prepared.agentSessionId, preparation)
       : this.previewAgentEnvironmentPackage(current.id, preparation);
     const reuseAllowed =
+      current.state === 'claimed' &&
       current.agentId === preparation.agentSetup.manifest.id &&
       current.sessionCompatibilityKey === currentCompatibilityKey;
 
