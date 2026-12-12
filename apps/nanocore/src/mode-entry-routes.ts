@@ -6334,6 +6334,10 @@ export function createTaskStartOperation({
               try {
                 return {
                   ...outcome,
+                  diagnosticsSummary:
+                    outcome.diagnosticsSummary === 'error'
+                      ? (taskWorkerFailureSummary(turn) ?? outcome.diagnosticsSummary)
+                      : outcome.diagnosticsSummary,
                   ...taskModeEvidenceForTurn(store, workspaceDb, workspaceId, threadId, turn),
                 };
               } finally {
