@@ -11,7 +11,6 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { describe, expect, it, vi } from 'vitest';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
-import type { ControlKernelStore } from './control-kernel-port.js';
 import {
   fenceNanoHostEpochBeforeSuccessor,
   prepareNanoHostEpochInvalidation,
@@ -311,8 +310,8 @@ describe('native no-Turn epoch fence', () => {
         sqlite
           .prepare(`INSERT INTO nanohost_runtime_targets
             (target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
-              ready, fresh_empty, physical_epoch, observed_at, slot_count)
-            VALUES (?, 'fixture-identity', ?, 8, 1, 1, 1, ?, '2026-11-20T00:00:00.000Z', 1)`)
+              ready, fresh_empty, physical_epoch, observed_at, slot_count, lifecycle_state)
+            VALUES (?, 'fixture-identity', ?, 8, 1, 1, 1, ?, '2026-11-20T00:00:00.000Z', 1, 'Online')`)
           .run(intent.target.runtimeTargetId, intent.deploymentId, intent.target.physicalEpoch);
         sqlite
           .prepare(
@@ -525,6 +524,8 @@ describe('native no-Turn epoch fence', () => {
               return;
             }
 
+            // A successor transport alone does not retire an Online Epoch.
+            begin();
             const original = capture(allocation);
             if (scenario === 'core-ack-loss') {
               await assert.rejects(run(original), /Core fence acknowledgement lost/);
@@ -645,8 +646,9 @@ describe('native no-Turn epoch fence', () => {
             }
             if (scenario === 'covered-close-ack-loss') {
               // Start with an exact, already-applied old fence, and authenticate readiness at h.
+              begin();
               const allocate = capture(allocation);
-              begin(); stage(); settle(receipt);
+              stage(); settle(receipt);
               assert.equal(mutate(allocate).value.connectionGeneration, 9);
               const sameReady = generation => ({ ...makeReady(generation), physicalEpoch: placement.physicalEpoch });
               assert.equal(mutate(capture(sameReady(9))).value.ready, true);
@@ -712,7 +714,12 @@ describe('native no-Turn epoch fence', () => {
               await exerciseRace();
               return;
             }
-            const original = capture(allocation);
+            // Capture the successor after H1, then cut before H1 commits. The allocation
+            // must refuse the unretired target until the owner commits that same placement.
+            db.exec('SAVEPOINT before_retirement');
+            begin();
+            const original = prepareNanoHostRuntimeTargetTransition(db, allocation, 'fixture-' + (++occurrence));
+            db.exec('ROLLBACK TO before_retirement; RELEASE before_retirement');
             assert.deepEqual(original.retirement, placement);
             assert.equal(verifyNanoHostRetiringPlacement(db, placement), false);
             assert.throws(() => capture({
@@ -732,9 +739,9 @@ describe('native no-Turn epoch fence', () => {
             db.close();
             db = new Database(databasePath, { fileMustExist: true });
             assert.equal(db.prepare('SELECT physical_epoch FROM nanohost_runtime_targets').pluck().get(), null);
-            db.prepare('UPDATE nanohost_runtime_targets SET ready = 1').run();
+            db.prepare("UPDATE nanohost_runtime_targets SET ready = 1, lifecycle_state = 'Online'").run();
             assert.throws(() => readPendingNanoHostEpochRetirement(db), /contradicts the current target/);
-            db.prepare('UPDATE nanohost_runtime_targets SET ready = 0').run();
+            db.prepare("UPDATE nanohost_runtime_targets SET ready = 0, lifecycle_state = 'Unreachable'").run();
             assert.deepEqual(readPendingNanoHostEpochRetirement(db), placement);
             assert.equal(readNanoHostEpochInvalidation(db, intent.requestId), null);
             assert.equal(verifyNanoHostRetiringPlacement(db, { ...placement, generation: '9' }), false);
@@ -830,8 +837,8 @@ describe('native no-Turn epoch fence', () => {
         sqlite
           .prepare(`INSERT INTO nanohost_runtime_targets
             (target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
-              ready, fresh_empty, physical_epoch, observed_at, slot_count)
-            VALUES (?, 'id-w7', ?, 1, 1, 1, 1, ?, '2026-10-20T00:00:00.000Z', 1)`)
+              ready, fresh_empty, physical_epoch, observed_at, slot_count, lifecycle_state)
+            VALUES (?, 'id-w7', ?, 1, 1, 1, 1, ?, '2026-10-20T00:00:00.000Z', 1, 'Online')`)
           .run('target-s4p-w7', deploymentId, oldEpoch);
       } finally {
         sqlite.close();
@@ -932,7 +939,11 @@ describe('native no-Turn epoch fence', () => {
               deploymentId: placementGen1.deploymentId,
               observedAt: '2026-10-20T00:02:00.000Z',
             };
+            // Lose the H1 commit under the captured allocation, not the physical Epoch on reconnect.
+            db.exec('SAVEPOINT before_retirement');
+            write(() => beginNanoHostEpochRetirement(db, placementGen1));
             const alloc2Prepared = capture(alloc2Raw);
+            db.exec('ROLLBACK TO before_retirement; RELEASE before_retirement');
             assert.deepEqual(alloc2Prepared.retirement, placementGen1);
             assert.equal(mutate(alloc2Prepared).state, 'unavailable');
 

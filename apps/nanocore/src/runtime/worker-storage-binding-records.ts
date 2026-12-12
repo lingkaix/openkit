@@ -58,6 +58,7 @@ export interface WorkerStorageBinding {
   readonly attachmentGeneration: number;
   readonly contributors: readonly WorkerStorageContributor[];
   readonly createdAt: string;
+  /** Original reservation contributor, not a roster of all Sandbox members. */
   readonly currentAgentSessionId: string | null;
   readonly currentSandboxBindingRef: string | null;
   readonly currentThreadId: string | null;
@@ -73,7 +74,7 @@ export interface WorkerStorageBinding {
   readonly revision: number;
   readonly runtimeTargetId: string;
   readonly scopeDigest: string;
-  readonly state: 'idle' | 'attached' | 'unknown' | 'abandoned' | 'purge-pending' | 'purged';
+  readonly state: 'idle' | 'attached' | 'unknown' | 'purge-pending' | 'purged';
   readonly storageRef: string;
   readonly targets: readonly WorkerStorageTarget[];
   readonly updatedAt: string;
@@ -123,9 +124,7 @@ interface WorkerStorageBindingRow {
   schemaVersion: unknown;
   attachment_generation: number;
   created_at: string;
-  current_agent_session_id: string | null;
   current_sandbox_binding_ref: string | null;
-  current_thread_id: string | null;
   current_work_slot_ref: string | null;
   delete_deadline_at: string | null;
   delete_loss_reason: string | null;
@@ -158,6 +157,7 @@ interface WorkerStorageContributorRow {
   created_at: string;
   goal_id: string | null;
   purpose: WorkerStorageContributor['purpose'];
+  reservation_agent_session_id: string | null;
   responsible_user_id: string;
   storage_ref: string;
   task_id: string | null;
@@ -475,7 +475,7 @@ export function reserveWorkerStorageAttachment(
                layout_digest = ?, layout_family = ?, layout_version = ?, platform_os = ?,
                platform_architecture = ?, owner_uid = ?, owner_gid = ?, working_directory = ?,
                targets_json = ?,
-               current_agent_session_id = ?, current_thread_id = ?, current_work_slot_ref = ?,
+               current_work_slot_ref = ?,
                current_sandbox_binding_ref = ?, updated_at = ?
            WHERE storage_ref = ? AND revision = ? AND state = 'idle'`
         )
@@ -490,8 +490,6 @@ export function reserveWorkerStorageAttachment(
           nextLayout.gid,
           nextLayout.workingDirectory,
           JSON.stringify(nextTargets),
-          requireIdentity(input.agentSessionId, 'AgentSession'),
-          contributor.threadId,
           workSlotRef,
           sandboxBindingRef,
           now,
@@ -504,7 +502,7 @@ export function reserveWorkerStorageAttachment(
           'Worker storage reservation changed concurrently.'
         );
       }
-      insertContributor(owner, contributor);
+      insertContributor(owner, contributor, requireIdentity(input.agentSessionId, 'AgentSession'));
       return requireWorkerStorageBinding(owner, input.storageRef);
     }
   );
@@ -758,8 +756,7 @@ export function releaseWorkerStorageAttachment(
         .prepare(
           `UPDATE worker_storage_bindings
            SET revision = revision + 1, state = 'idle', writer_hold = 0,
-               current_agent_session_id = NULL,
-               current_thread_id = NULL, current_work_slot_ref = NULL,
+               current_work_slot_ref = NULL,
                current_sandbox_binding_ref = NULL, targets_json = ?, updated_at = ?
            WHERE storage_ref = ? AND revision = ? AND attachment_generation = ?
              AND state = 'attached'`
@@ -849,7 +846,6 @@ export function markWorkerStorageAttachmentUnknown(
             .prepare(
               `UPDATE worker_storage_bindings
                SET revision = revision + 1, state = 'unknown',
-                   current_agent_session_id = NULL, current_thread_id = NULL,
                    current_work_slot_ref = NULL, current_sandbox_binding_ref = NULL, updated_at = ?
                WHERE storage_ref = ? AND revision = ? AND attachment_generation = ?
                  AND state = ?`
@@ -1137,7 +1133,6 @@ function assertSelectable(binding: WorkerStorageBinding, input: WorkerStorageSel
   if (binding.revision !== input.expectedRevision) throw revisionConflict();
   if (
     binding.state === 'unknown' ||
-    binding.state === 'abandoned' ||
     binding.state === 'purge-pending' ||
     binding.state === 'purged'
   ) {
@@ -1188,14 +1183,15 @@ function assertAdmission(binding: WorkerStorageBinding, input: WorkerStorageSele
 /** Inserts one append-only contributor row. */
 function insertContributor(
   owner: WorkerStorageBindingDb,
-  contributor: WorkerStorageContributor
+  contributor: WorkerStorageContributor,
+  reservationAgentSessionId: string | null = null
 ): void {
   owner.sqlite
     .prepare(
       `INSERT INTO worker_storage_contributors (
          contributor_ref, storage_ref, attachment_generation, workspace_id, responsible_user_id,
-         thread_id, goal_id, task_id, purpose, work_slot_ref, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         thread_id, goal_id, task_id, purpose, work_slot_ref, created_at, reservation_agent_session_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       contributor.contributorRef,
@@ -1208,7 +1204,8 @@ function insertContributor(
       contributor.taskId,
       contributor.purpose,
       contributor.workSlotRef,
-      contributor.createdAt
+      contributor.createdAt,
+      reservationAgentSessionId
     );
 }
 
@@ -1264,14 +1261,28 @@ function bindingFromRow(
   ) {
     throw new WorkerStorageBindingError('storage_fenced', 'Worker storage metadata is invalid.');
   }
-  const contributors = (
-    owner.sqlite
-      .prepare(
-        `SELECT * FROM worker_storage_contributors
-         WHERE storage_ref = ? ORDER BY attachment_generation`
-      )
-      .all(row.storage_ref) as WorkerStorageContributorRow[]
-  ).map(contributorFromRow);
+  const rows = owner.sqlite
+    .prepare(
+      `SELECT * FROM worker_storage_contributors
+       WHERE storage_ref = ? ORDER BY attachment_generation`
+    )
+    .all(row.storage_ref) as WorkerStorageContributorRow[];
+  // A later contributor can reuse the same slot. Only the reservation row names the creator.
+  const reservation =
+    row.current_work_slot_ref === null
+      ? undefined
+      : rows.find(
+          (item) =>
+            item.attachment_generation === row.attachment_generation &&
+            item.reservation_agent_session_id !== null
+        );
+  if (
+    row.current_work_slot_ref !== null &&
+    (!reservation?.reservation_agent_session_id ||
+      reservation.work_slot_ref !== row.current_work_slot_ref)
+  )
+    throw new WorkerStorageBindingError('storage_fenced', 'Worker storage reservation is invalid.');
+  const contributors = rows.map(contributorFromRow);
   if (contributors.some((contributor) => contributor.workspaceId !== row.workspace_id)) {
     throw new WorkerStorageBindingError('storage_fenced', 'Worker storage lineage is invalid.');
   }
@@ -1279,9 +1290,9 @@ function bindingFromRow(
     attachmentGeneration: row.attachment_generation,
     contributors,
     createdAt: row.created_at,
-    currentAgentSessionId: row.current_agent_session_id,
+    currentAgentSessionId: reservation?.reservation_agent_session_id ?? null,
     currentSandboxBindingRef: row.current_sandbox_binding_ref,
-    currentThreadId: row.current_thread_id,
+    currentThreadId: reservation?.thread_id ?? null,
     currentWorkSlotRef: row.current_work_slot_ref,
     ...(row.delete_deadline_at && row.state === 'purge-pending'
       ? { deleteDeadlineAt: row.delete_deadline_at }

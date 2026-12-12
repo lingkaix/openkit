@@ -47,6 +47,18 @@ export const sandboxRuntimeRecords = sqliteTable(
     createdAt: text('created_at').notNull(),
     /** Last transition timestamp. */
     updatedAt: text('updated_at').notNull(),
+    createRequestId: text('create_request_id'),
+    allocDeadlineAt: text('alloc_deadline_at'),
+    stopRequestId: text('stop_request_id'),
+    stopDeadlineAt: text('stop_deadline_at'),
+    firstSendState: text('first_send_state').$type<'unsent' | 'sent'>(),
+    membershipRevision: integer('membership_revision').notNull().default(0),
+    wholeRetirementPinned: integer('whole_retirement_pinned').notNull().default(0),
+    adoptionBootId: text('adoption_boot_id'),
+    adoptionMembershipRevision: integer('adoption_membership_revision'),
+    deleteRepeatCount: integer('delete_repeat_count').notNull().default(0),
+    deleteNextRepeatAt: text('delete_next_repeat_at'),
+    idleExpiresAt: text('idle_expires_at'),
   },
   (table) => [
     uniqueIndex('sandbox_runtime_records_binding_idx').on(table.sandboxBindingRef),

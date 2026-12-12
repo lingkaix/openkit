@@ -87,6 +87,13 @@ import {
   listWorkspaceMaterializationRecords,
 } from './workspace-handoff-read.js';
 
+// Recovery must see only the reservation for the generation still held by this Volume.
+// A released generation's contributor history is not a current writer.
+const currentReservations = `worker_storage_bindings AS v
+  LEFT JOIN worker_storage_contributors AS c
+    ON c.storage_ref = v.storage_ref AND c.attachment_generation = v.attachment_generation
+    AND c.workspace_id = v.workspace_id AND c.reservation_agent_session_id IS NOT NULL AND c.work_slot_ref = v.current_work_slot_ref`;
+
 /** The original cleanup-only claim stays on its materialization anchor without creating a lease. */
 const cleanupOnlyRecovery = z.strictObject({
   version: z.literal(1),
@@ -337,8 +344,8 @@ export function readRestartUnusedNanoHostPreparation(
       sqlite
         .prepare(`SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND sandbox_runtime_id<>?
         UNION ALL SELECT 1 FROM worker_backend_sessions WHERE sandbox_binding_ref=? AND attempt_id<>? AND attempt_id<>?
-        UNION ALL SELECT 1 FROM worker_storage_bindings WHERE current_sandbox_binding_ref=?
-          AND (current_agent_session_id IS NOT ? OR state<>'attached') LIMIT 1`)
+        UNION ALL SELECT 1 FROM ${currentReservations} WHERE v.current_sandbox_binding_ref=?
+          AND (c.reservation_agent_session_id IS NOT ? OR v.state<>'attached') LIMIT 1`)
         .get(
           session.sandboxBindingRef,
           resident!.sandboxRuntimeId,
@@ -369,9 +376,13 @@ export function readRestartUnusedNanoHostPreparation(
       WHERE current_attempt_id=? OR current_turn_id=? OR (?=0 AND agent_session_id=?) LIMIT 1`)
       .get(session.attemptId, session.turnId, residents.length, session.agentSessionId) ||
     sqlite
-      .prepare(`SELECT 1 FROM worker_storage_bindings WHERE current_agent_session_id=?
-      AND (state<>'attached' OR current_sandbox_binding_ref IS NULL OR current_sandbox_binding_ref IS NOT ?) LIMIT 1`)
-      .get(session.agentSessionId, resident?.bindingRef ?? null)
+      .prepare(`SELECT 1 FROM ${currentReservations}
+      WHERE v.current_work_slot_ref IS NOT NULL AND (
+        (v.workspace_id = ? AND c.reservation_agent_session_id IS NULL) OR
+        (c.reservation_agent_session_id = ? AND (v.state <> 'attached'
+          OR v.current_sandbox_binding_ref IS NULL OR v.current_sandbox_binding_ref IS NOT ?))
+      ) LIMIT 1`)
+      .get(session.workspaceId, session.agentSessionId, resident?.bindingRef ?? null)
   )
     return;
   return { ...original, target };
@@ -881,8 +892,10 @@ export function applyNanoHostCleanupOnlyMutation(
         .prepare('SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=?')
         .get(session.sandboxBindingRef) ||
       sqlite
-        .prepare('SELECT 1 FROM worker_storage_bindings WHERE current_agent_session_id=?')
-        .get(session.agentSessionId)
+        .prepare(`SELECT 1 FROM ${currentReservations} WHERE v.current_work_slot_ref IS NOT NULL
+          AND ((v.workspace_id = ? AND c.reservation_agent_session_id IS NULL)
+            OR c.reservation_agent_session_id = ?) LIMIT 1`)
+        .get(session.workspaceId, session.agentSessionId)
     )
       throw new Error('Image preparation still has a possible Worker effect.');
     transitionWorkerBackendSessionState(owner, {

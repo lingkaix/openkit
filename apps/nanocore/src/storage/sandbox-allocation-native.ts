@@ -130,7 +130,7 @@ export function allocateSandboxInTransaction(
           `SELECT COUNT(*) AS occupied
            FROM sandbox_runtime_records
            WHERE runtime_target_id = ?
-             AND lifecycle_state NOT IN ('cleaned', 'stopped')`
+             AND lifecycle_state <> 'stopped'`
         )
         .get(input.runtimeTargetId) as { readonly occupied: number };
       if (slotUsage.occupied >= target.slotCount) {
@@ -477,7 +477,7 @@ export function quarantineHostSandboxesOnLoss(
            FROM sandbox_runtime_records s
            WHERE s.runtime_target_id = ?
              AND (? IS NULL OR s.origin_physical_epoch = ?)
-             AND s.lifecycle_state NOT IN ('lost', 'cleaned', 'stopped')`
+             AND s.lifecycle_state NOT IN ('lost', 'stopped')`
         )
         .all(loss.targetId, loss.lostPhysicalEpoch, loss.lostPhysicalEpoch) as Array<{
         readonly sandboxRuntimeId: string;
@@ -670,7 +670,6 @@ export function pinBusySurvivingSandboxesAtBootInTransaction(
   return busyRows.map((row) => row.sandboxRuntimeId);
 }
 
-/** Reverts Stopping -> Ready via S11 ONLY when first_send_state is proved 'unsent' (r04). */
 /** Transitions a single Stopping Sandbox -> Lost (S10) without fencing the Host Epoch (r04, D16). */
 export function markSandboxStopLostInTransaction(
   sqlite: Database.Database,
@@ -834,7 +833,7 @@ export function reserveSandboxDeleteRepeatInTransaction(
           `SELECT sandbox_runtime_id AS sandboxRuntimeId, runtime_target_id AS runtimeTargetId,
                   origin_physical_epoch AS originPhysicalEpoch, lifecycle_state AS lifecycleState,
                   stop_request_id AS stopRequestId, stop_deadline_at AS stopDeadlineAt,
-                  delete_repeat_count AS deleteRepeatCount,
+                  first_send_state AS firstSendState, delete_repeat_count AS deleteRepeatCount,
                   delete_next_repeat_at AS deleteNextRepeatAt
            FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`
         )
@@ -846,6 +845,7 @@ export function reserveSandboxDeleteRepeatInTransaction(
             readonly lifecycleState: string;
             readonly stopRequestId: string | null;
             readonly stopDeadlineAt: string | null;
+            readonly firstSendState: 'sent' | 'unsent' | null;
             readonly deleteRepeatCount: number;
             readonly deleteNextRepeatAt: string | null;
           }
@@ -863,6 +863,8 @@ export function reserveSandboxDeleteRepeatInTransaction(
           },
         };
       }
+      if (row.deleteRepeatCount > 0 && row.firstSendState !== 'sent')
+        throw new Error('Sandbox Delete repeat contradicts the retained first send.');
       if (!input.deleteRepeatSupported) {
         return {
           kind: 'idempotent',
