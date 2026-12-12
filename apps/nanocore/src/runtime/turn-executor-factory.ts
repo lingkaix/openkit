@@ -107,7 +107,7 @@ import {
   type NativeThreadLogin,
   NativeThreadLoginSchema,
 } from '../storage/native-thread-login.js';
-import { readSandboxTurnAdmission } from '../storage/sandbox-turn-admission.js';
+import { readSandboxTurnAdmission, releasedPreT1Bind } from '../storage/sandbox-turn-admission.js';
 import type { SandboxTurnAdmission } from '../storage/sandbox-turn-admission-codecs.js';
 import type { StorageResult } from '../storage/storage-owner.js';
 import { readWorkObservations } from '../storage/work-observations.js';
@@ -8195,6 +8195,23 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (!target) return null;
         const preparation = readNanoHostCleanupOnly(owner.sqlite, attempt);
         if (!original) {
+          // A pre-T1 BIND releases the accepted preparation by its run end, not a Host delete.
+          if (
+            preparation &&
+            !preparation.proof &&
+            attempt.terminalCause === 'restart-interrupted' &&
+            attempt.deadline === null &&
+            attempt.disposition === 'accepted' &&
+            !this.coreDb.sqlite
+              .prepare('SELECT 1 FROM control_executions WHERE id=?')
+              .get(attempt.attemptId)
+          ) {
+            return (
+              drizzle(owner.sqlite).get<{ released: number }>(
+                releasedPreT1Bind(attempt.attemptId)
+              ) ?? null
+            );
+          }
           const cleanup = preparation?.proof?.physicalCleanup;
           if (!preparation?.proof?.readyBindingProof || !cleanup) return null;
           const workspace = openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, attempt.workspaceId);
@@ -9380,22 +9397,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         // Only this actual fresh session.open may check its private values before receipt settlement.
         if (opensNewBinding) await this.collectWorkspaceSnapshot(session, 'launch');
         else {
-          // Collection history is chronological only inside the exact bound member.
+          // A released pre-T1 BIND never owned the Workspace attachment or its capture.
           const sandbox = session.sharedHarness.sandbox;
           const previous = this.readNanoHost(({ sqlite }) =>
-            sqlite
-              .prepare(`SELECT attempt_id AS attemptId, package_snapshot_id AS packageSnapshotId
-                FROM worker_backend_sessions WHERE agent_session_id = ? AND package_snapshot_id <> ?
-                AND sandbox_binding_ref = ? AND runtime_target_id = ? AND origin_physical_epoch = ?
-                ORDER BY created_at DESC, attempt_id DESC LIMIT 1`)
-              .get(
-                identity.agentSessionId,
-                identity.packageSnapshotId,
-                sandbox.sandboxBindingRef,
-                sandbox.runtimeTargetId,
-                sandbox.originPhysicalEpoch
-              )
-          ) as { attemptId: string; packageSnapshotId: string } | undefined;
+            drizzle(sqlite).get<{ attemptId: string; packageSnapshotId: string }>(sql`
+              SELECT attempt_id AS attemptId, package_snapshot_id AS packageSnapshotId
+              FROM worker_backend_sessions w WHERE agent_session_id=${identity.agentSessionId}
+                AND package_snapshot_id<>${identity.packageSnapshotId}
+                AND sandbox_binding_ref=${sandbox.sandboxBindingRef}
+                AND runtime_target_id=${sandbox.runtimeTargetId}
+                AND origin_physical_epoch=${sandbox.originPhysicalEpoch}
+                AND NOT EXISTS (${releasedPreT1Bind(sql`w.attempt_id`)})
+              ORDER BY created_at DESC, attempt_id DESC LIMIT 1`)
+          );
           if (previous) {
             const prior = requireAgentEnvironmentPackageSnapshot(
               db,
@@ -11121,9 +11135,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       workSlotRef: packageWorkerStorageWorkSlotRef(environmentPackage),
       attachmentGeneration: storage.attachmentGeneration,
     };
+    // An unused BIND never reported a session. Verify the Thread's existing report instead of attributing it to that run.
     const recorded =
-      retirement &&
-      this.hasRecordedRetiringProof(inspection, retirement, retainedStorage.workSlotRef);
+      (retirement ||
+        this.readNanoHost(({ sqlite }) => drizzle(sqlite).get(releasedPreT1Bind(attemptId)))) &&
+      this.hasRecordedRetiringProof(
+        inspection,
+        retirement ?? attachment,
+        retainedStorage.workSlotRef
+      );
     if (!ownerAdmitted && !recorded) {
       throw new WorkerNativeProofValidationError(
         'retiring-proof-handoff/lineage-conflict',

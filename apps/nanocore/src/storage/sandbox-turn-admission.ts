@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
-import { sql } from 'drizzle-orm';
+import { type SQL, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import {
@@ -14,6 +14,38 @@ import {
 } from './sandbox-turn-admission-codecs.js';
 
 const originalReservation = SandboxTurnAdmissionSchema.extend({ participantId: z.string().min(1) });
+
+/** A BIND retains the process's original launch ref, not this run's operation ID. */
+export function readParticipantRunReservation(sqlite: Database.Database, runId: string) {
+  const rows = drizzle(sqlite).all<{ originalKey: string; intentJson: string }>(sql`
+    SELECT original_key AS originalKey, intent_json AS intentJson FROM lifecycle_original_commits
+    WHERE request_id=${runId} AND owner_module='Execution'
+      AND object_name='SandboxParticipant' AND committed_state='Claimed'
+      AND original_key GLOB ${`participant-run:${runId}:*`} LIMIT 2`);
+  const [row] = rows;
+  if (!row) return null;
+  const original = originalReservation.parse(JSON.parse(row.intentJson));
+  if (
+    rows.length !== 1 ||
+    original.attemptId !== runId ||
+    row.originalKey !== `participant-run:${runId}:${original.operationId}`
+  )
+    throw new Error('Participant run has no unique original reservation.');
+  return original;
+}
+
+/** Only a run end covered by its own BIND reservation proves a pre-T1 release. */
+export function releasedPreT1Bind(runId: string | SQL) {
+  return sql`SELECT 1 AS released FROM lifecycle_original_commits e
+    JOIN lifecycle_original_commits r ON r.original_key=json_extract(e.intent_json,'$.cover')
+    WHERE e.request_id=${runId} AND e.owner_module='Execution'
+      AND e.object_name='SandboxParticipant' AND e.committed_state='Released'
+      AND e.original_key='participant-run-end:' || e.request_id || ':' || json_extract(r.intent_json,'$.participantId')
+      AND r.request_id=e.request_id AND r.owner_module='Execution'
+      AND r.object_name='SandboxParticipant' AND r.committed_state='Claimed'
+      AND r.original_key='participant-run:' || e.request_id || ':' || json_extract(r.intent_json,'$.operationId')
+      AND json_extract(r.intent_json,'$.kind')='bind'`;
+}
 
 export function readOriginalSandboxTurnAdmission(
   sqlite: Database.Database,
@@ -86,8 +118,12 @@ export function readSandboxTurnAdmission(sqlite: Database.Database, input: Sandb
 }
 
 export function readIdleParticipantForRun(sqlite: Database.Database, input: SandboxTurnAdmission) {
-  return drizzle(sqlite).get<{ participantId: string; attemptId: string }>(sql`
-    SELECT p.participant_id AS participantId, p.attempt_id AS attemptId
+  return drizzle(sqlite).get<{
+    participantId: string;
+    attemptId: string;
+    agentSessionId: string;
+  }>(sql`
+    SELECT p.participant_id AS participantId, p.attempt_id AS attemptId, b.agent_session_id AS agentSessionId
     FROM sandbox_participants p
     JOIN harness_handles b ON b.harness_handle_id=p.harness_handle_id
     WHERE p.workspace_id=${input.workspaceId} AND p.db_generation=${input.dbGeneration}
@@ -131,16 +167,10 @@ export function recordSandboxTurnSession(
     WHERE harness_instance_id=${input.harnessInstanceId}
       AND harness_handle_id=${input.bindingId} AND state IN ('claimed', 'closing')`);
   if (!member) return;
-  const registration = drizzle(sqlite).get<{ intentJson: string }>(sql`
-    SELECT intent_json AS intentJson FROM lifecycle_original_commits
-    WHERE request_id=${member.runId} AND owner_module='Execution'
-      AND object_name='SandboxParticipant' AND committed_state='Claimed'
-      AND original_key GLOB ${`participant-run:${member.runId}:*`}`);
-  if (!registration) return;
-  const original = originalReservation.parse(JSON.parse(registration.intentJson));
+  const original = readParticipantRunReservation(sqlite, member.runId);
+  if (!original) return;
   if (
     original.participantId !== member.participantId ||
-    original.attemptId !== member.runId ||
     original.harnessInstanceId !== input.harnessInstanceId ||
     original.bindingId !== input.bindingId
   )

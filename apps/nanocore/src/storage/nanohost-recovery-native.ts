@@ -39,6 +39,7 @@ import {
   createNanoHostEffectRequest,
   createNanoHostInitialImageRequest,
   type NanoHostCreatorSession,
+  nanoHostIncarnationIdFromBackendSessionId,
   nanoHostSandboxId,
   nanoHostSandboxIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
@@ -745,6 +746,60 @@ export function readUnenqueuedNanoHostCleanup(
     : undefined;
 }
 
+/** The fenced, never-admitted BIND owns only this run's anchor, not the resident process. */
+export function retireUnusedNanoHostBindSession(
+  sqlite: Database.Database,
+  attempt: SchedulerExecutionAttemptRecord,
+  incarnationId: string,
+  timestamp: string
+): boolean {
+  assertControlProductWriter(sqlite);
+  if (
+    attempt.phase !== 'closing' ||
+    attempt.terminalCause !== 'restart-interrupted' ||
+    attempt.disposition !== 'accepted' ||
+    !attempt.operationId ||
+    attempt.deadline !== null ||
+    attempt.fenceRef !== null
+  )
+    return false;
+  // The preparation was accepted, not the Worker submission. Preserve its disposition.
+  const anchor = readNanoHostCleanupOnly(sqlite, attempt);
+  if (!anchor || anchor.proof) return false;
+  const { session } = anchor;
+  if (
+    session.workspaceHandoffState !== 'complete' ||
+    nanoHostIncarnationIdFromBackendSessionId(session.backendSessionId) !== incarnationId
+  )
+    return false;
+  if (session.state === 'cleaned') return session.physicalCleanedAt !== null;
+  if (session.state !== 'materialized' || session.physicalCleanedAt !== null) return false;
+  retireUnusedAnchor(sqlite, attempt.attemptId, session.state, timestamp);
+  return true;
+}
+
+/** Retire a proved unused anchor in one Native commit, without a physical receipt. */
+function retireUnusedAnchor(
+  sqlite: Database.Database,
+  attemptId: string,
+  fromState: 'materializing' | 'materialized',
+  observedAt: string
+) {
+  const owner = { sqlite };
+  const key = { attemptId, now: () => nanoHostRecoveryClockSchema.parse(observedAt) };
+  transitionWorkerBackendSessionState(owner, { ...key, fromState, toState: 'cleanup-pending' });
+  transitionWorkerBackendSessionState(owner, {
+    ...key,
+    fromState: 'cleanup-pending',
+    toState: 'physical-cleaned',
+  });
+  return transitionWorkerBackendSessionState(owner, {
+    ...key,
+    fromState: 'physical-cleaned',
+    toState: 'cleaned',
+  });
+}
+
 /** The cleanup-only command uses the same Native row and fixed physical transport. */
 export type CleanupOnlyNanoHostMutation =
   | { readonly kind: 'retire-unused' }
@@ -781,27 +836,7 @@ export function applyNanoHostCleanupOnlyMutation(
       throw new ControlProductPreconditionError();
     if (current.session.state === 'cleaned') return current.session;
     if (current.session.state !== 'materializing') throw new ControlProductPreconditionError();
-    // These transitions retire a proved unused anchor in one commit, without a physical receipt.
-    const owner = { sqlite };
-    const key = {
-      attemptId: attempt.attemptId,
-      now: () => nanoHostRecoveryClockSchema.parse(observedAt),
-    };
-    transitionWorkerBackendSessionState(owner, {
-      ...key,
-      fromState: 'materializing',
-      toState: 'cleanup-pending',
-    });
-    transitionWorkerBackendSessionState(owner, {
-      ...key,
-      fromState: 'cleanup-pending',
-      toState: 'physical-cleaned',
-    });
-    return transitionWorkerBackendSessionState(owner, {
-      ...key,
-      fromState: 'physical-cleaned',
-      toState: 'cleaned',
-    });
+    return retireUnusedAnchor(sqlite, attempt.attemptId, current.session.state, observedAt);
   }
   if (
     !current ||

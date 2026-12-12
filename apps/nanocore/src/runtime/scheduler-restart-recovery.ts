@@ -4,9 +4,11 @@ import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import type { FsStore } from '../lib/store.js';
 import { requireSchedulerAdmissionEntry } from '../scheduler-records.js';
 import type { CoreDb } from '../storage/db.js';
+import { readParticipantRunReservation } from '../storage/sandbox-turn-admission.js';
 import { readWorkspaceObservationCutoff } from '../storage/work-observations.js';
 import {
   acceptSchedulerExecutionObservation,
+  closeSchedulerExecutionAttemptWithFence,
   closeSchedulerExecutionAttemptWithoutEffects,
   EXECUTION_ATTEMPT_BUDGET_MS,
   listOpenSchedulerExecutionAttempts,
@@ -42,7 +44,7 @@ export interface RunSchedulerRestartRecoveryInput {
   readonly readNanoHostPreEffectEvidence?: (read: (sqlite: CoreDb['sqlite']) => boolean) => boolean;
   /** Boot S7 PIN hook (r13): pins busy surviving Sandboxes before BIND/JOIN/J2 admission. */
   readonly pinBusySurvivingSandboxes?: (timestamp: string) => Promise<void> | void;
-  /** Disposes an exact unused Native reservation under the fenced Core attempt. */
+  /** Retires the unused JOIN claim or only the unused BIND session under the Core fence. */
   readonly retireUnusedSandboxTurn?: (attempt: SchedulerExecutionAttemptRecord) => Promise<boolean>;
   readonly isTurnExecutionActive?: (turnId: string) => boolean;
   readonly now?: () => string;
@@ -114,27 +116,66 @@ export async function runSchedulerRestartRecovery(
     });
     held.set(attempt.attemptId, 'unpublished');
     if (!admitted) continue;
-    if (!(await publishHeldTurn(input, current))) failedAttemptIds.push(attempt.attemptId);
-    else held.set(attempt.attemptId, 'published');
+    if (!(await publishHeldTurn(coreDb, input, current, held)))
+      failedAttemptIds.push(attempt.attemptId);
   }
   return { held, failedAttemptIds };
 }
 
-/** Publishes the interrupted Turn of one held attempt through its Workspace product owner. */
+/** Keep the Core fence until Native cleanup and Workspace publication are both durable. */
 async function publishHeldTurn(
+  coreDb: CoreDb,
   input: RunSchedulerRestartRecoveryInput,
-  attempt: SchedulerExecutionAttemptRecord
+  attempt: SchedulerExecutionAttemptRecord,
+  held: RestartHeldAttempts
 ): Promise<boolean> {
   try {
     const unused =
       attempt.terminalCause === 'restart-interrupted' &&
       attempt.deadline === null &&
       (await input.retireUnusedSandboxTurn?.(attempt));
-    await input.projectRecoveredTurn({
+    const releasedBind =
+      unused &&
+      attempt.operationId !== null &&
+      attempt.disposition === 'accepted' &&
+      input.readNanoHostPreEffectEvidence?.(
+        (sqlite) => readParticipantRunReservation(sqlite, attempt.attemptId)?.kind === 'bind'
+      );
+    const { status } = await input.projectRecoveredTurn({
       ...attempt,
       packageSnapshotId: attempt.inputRef,
       ...(unused ? {} : { interrupted: true }),
     });
+    if (releasedBind && (status === 'failed' || status === 'cancelled')) {
+      // T1 never granted this run output, collection, integration or route authority.
+      const proof = {
+        terminalHandoff: true,
+        output: true,
+        evidence: true,
+        outsideWorkspaceCollection: true,
+        integrationDrain: true,
+        routesRevoked: true,
+      };
+      const correlation = schedulerExecutionCorrelation(attempt);
+      const release = await input.executionBackend.release({ ...correlation, proof });
+      if (
+        release.state !== 'released' ||
+        !release.fenceRef ||
+        release.attemptId !== correlation.attemptId ||
+        release.operationId !== correlation.operationId ||
+        release.backendId !== correlation.backendId ||
+        release.bindingRef !== correlation.bindingRef ||
+        release.inputRef !== correlation.inputRef
+      )
+        throw new Error('Unused BIND has no exact preparation release.');
+      await closeSchedulerExecutionAttemptWithFence(coreDb, {
+        correlation,
+        proof,
+        fenceRef: release.fenceRef,
+        ...(input.now ? { now: input.now } : {}),
+      });
+      held.delete(attempt.attemptId);
+    } else held.set(attempt.attemptId, 'published');
     return true;
   } catch {
     logRecoveryMaintenanceFailure('attempt-recovery', attempt);
@@ -190,9 +231,8 @@ export async function runSchedulerRecoveryMaintenance(
     if (!isScopeAdmitted(coreDb.dataRoot, 'workspace', attempt.workspaceId)) continue;
     const hold = input.held.get(attempt.attemptId);
     if (hold !== undefined) {
-      // A held attempt is never inspected or cancelled; only its Turn publication is retried.
-      if (hold === 'unpublished' && (await publishHeldTurn(input, attempt)))
-        input.held.set(attempt.attemptId, 'published');
+      // Retry the original publication and release, never inspect or cancel a held attempt.
+      if (hold === 'unpublished') await publishHeldTurn(coreDb, input, attempt, input.held);
       continue;
     }
     try {

@@ -7,12 +7,18 @@ import {
 import type Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
+import type { SchedulerExecutionAttemptRecord } from '../runtime/execution-attempt-records.js';
 import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
 import {
   commitInSingleFileTransaction,
   readDurableOriginalCommitByKey,
   recordDurableOriginalCommitInTransaction,
 } from './lifecycle-commit-p03.js';
+import { retireUnusedNanoHostBindSession } from './nanohost-recovery-native.js';
+import {
+  readIdleParticipantForRun,
+  readParticipantRunReservation,
+} from './sandbox-turn-admission.js';
 import { SandboxTurnAdmissionSchema } from './sandbox-turn-admission-codecs.js';
 
 const DEFAULT_IDLE_TTL_MS = 300_000;
@@ -301,60 +307,78 @@ function retireNeverSentSandboxParticipant(
 /** The boot owner supplies a fenced Core attempt and reads T1 on the original Workspace file. */
 export function retireUnusedSandboxTurnReservation(
   db: Database.Database,
-  address: {
-    readonly workspaceId: string;
+  address: SchedulerExecutionAttemptRecord & {
     readonly dbGeneration: number;
-    readonly threadId: string;
-    readonly turnId: string;
-    readonly attemptId: string;
     readonly timestamp: string;
   },
   neverAdmitted: (revision: number) => boolean
 ): boolean {
-  if (!db.inTransaction) throw new Error('Boot J2 requires its Native deciding transaction.');
+  if (!db.inTransaction)
+    throw new Error('Boot reservation cleanup requires its Native transaction.');
   const members = drizzle(db).all<{
     participantId: string;
     incarnationId: string;
     launchRef: string;
     harnessId: string;
     bindingId: string;
+    sequence: number;
   }>(sql`SELECT participant_id AS participantId, sandbox_incarnation AS incarnationId,
       original_launch_ref AS launchRef, harness_instance_id AS harnessId,
-      harness_handle_id AS bindingId FROM sandbox_participants
+      harness_handle_id AS bindingId, harness_sequence AS sequence
+    FROM sandbox_participants
     WHERE workspace_id=${address.workspaceId} AND db_generation=${address.dbGeneration}
       AND thread_id=${address.threadId} AND turn_id=${address.turnId}
       AND attempt_id=${address.attemptId} AND run_occurrence_id=${address.attemptId}
     LIMIT 2`);
   const [member] = members;
   if (!member || members.length !== 1) return false;
-  const retained = readDurableOriginalCommitByKey(
-    db,
-    `participant-run:${address.attemptId}:${member.launchRef}`
-  );
+  const original = readParticipantRunReservation(db, address.attemptId);
   if (
-    retained?.ownerModule !== 'Execution' ||
-    retained.objectName !== 'SandboxParticipant' ||
-    retained.requestId !== address.attemptId ||
-    retained.committedState !== 'Claimed'
-  )
-    return false;
-  const { participantId, ...fields } = JSON.parse(retained.intentJson);
-  const original = SandboxTurnAdmissionSchema.parse(fields);
-  if (
-    original.kind !== 'join' ||
-    participantId !== member.participantId ||
+    !original ||
+    original.participantId !== member.participantId ||
     original.workspaceId !== address.workspaceId ||
     original.dbGeneration !== address.dbGeneration ||
     original.turnId !== address.turnId ||
     original.threadId !== address.threadId ||
-    original.attemptId !== address.attemptId ||
     original.incarnationId !== member.incarnationId ||
     original.harnessInstanceId !== member.harnessId ||
     original.bindingId !== member.bindingId ||
-    original.operationId !== member.launchRef ||
     !neverAdmitted(original.expectedTurnRevision)
   )
     return false;
+  if (original.kind === 'bind') {
+    // Reservation does not enqueue the inspect. Its sequence must still be unused.
+    const idle = readIdleParticipantForRun(db, original);
+    if (
+      idle?.participantId !== member.participantId ||
+      idle.agentSessionId !== address.agentSessionId ||
+      member.sequence !== original.sequence ||
+      !drizzle(db).get(sql`SELECT 1 FROM harness_instance_records
+        WHERE harness_instance_id=${member.harnessId} AND sandbox_runtime_id=${member.incarnationId}
+          AND next_sequence=${original.sequence} AND active_turn_count=0
+          AND operation_state IN ('idle','settled') AND operation_id IS NOT ${original.operationId}`)
+    )
+      return false;
+    if (!retireUnusedNanoHostBindSession(db, address, member.incarnationId, address.timestamp))
+      return false;
+    // There was no turn.start charge to undo. End the binding, not the participant.
+    recordParticipantRunEnd(
+      db,
+      {
+        workspaceId: address.workspaceId,
+        dbGeneration: address.dbGeneration,
+        incarnationId: member.incarnationId,
+        participantId: member.participantId,
+        runOccurrenceId: address.attemptId,
+        turnId: address.turnId,
+        threadId: address.threadId,
+        cover: `participant-run:${address.attemptId}:${original.operationId}`,
+      },
+      address.timestamp
+    );
+    return true;
+  }
+  if (original.operationId !== member.launchRef) return false;
   return retireNeverSentSandboxParticipant(db, {
     ...member,
     ...address,
@@ -926,14 +950,9 @@ export function settleParticipantRun(
   if (changed.changes !== 1 || counted.changes !== 1)
     throw new Error('Harness run capacity changed before settlement.');
   if (!start)
-    recordDurableOriginalCommitInTransaction(sqlite, {
-      originalKey,
-      ownerModule: 'Execution',
-      objectName: 'SandboxParticipant',
-      requestId: member.run,
-      committedState: 'Released',
-      committedAt: proof.timestamp,
-      intent: {
+    recordParticipantRunEnd(
+      sqlite,
+      {
         workspaceId: member.workspaceId,
         dbGeneration: member.generation,
         incarnationId: proof.incarnationId,
@@ -943,7 +962,33 @@ export function settleParticipantRun(
         threadId: member.thread,
         cover: proof.originalKey,
       },
-    });
+      proof.timestamp
+    );
+}
+
+function recordParticipantRunEnd(
+  sqlite: Database.Database,
+  intent: {
+    workspaceId: string;
+    dbGeneration: number;
+    incarnationId: string;
+    participantId: string;
+    runOccurrenceId: string;
+    turnId: string;
+    threadId: string;
+    cover: string;
+  },
+  timestamp: string
+) {
+  recordDurableOriginalCommitInTransaction(sqlite, {
+    originalKey: `participant-run-end:${intent.runOccurrenceId}:${intent.participantId}`,
+    ownerModule: 'Execution',
+    objectName: 'SandboxParticipant',
+    requestId: intent.runOccurrenceId,
+    committedState: 'Released',
+    committedAt: timestamp,
+    intent,
+  });
 }
 
 /**
