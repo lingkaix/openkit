@@ -98,7 +98,7 @@ it('D17: validates the attached Volume before checking the original H2 witness',
   ).toMatchObject({ objectName: 'Sandbox', committedState: 'Ready' });
 });
 
-async function allocation(seed: string) {
+async function allocation(seed: string, maxActiveTurns = 1) {
   const root = mkdtempSync(join(tmpdir(), 'openkit-sandbox-stop-'));
   const core = openCoreDb(root);
   onTestFinished(async () => {
@@ -179,7 +179,7 @@ async function allocation(seed: string) {
       imageDigest: `sha256:${'a'.repeat(64)}`,
       createRequestId: 'original-create',
       allocDeadlineAt: '2026-11-21T00:05:00.000Z',
-      maxActiveTurns: 1,
+      maxActiveTurns,
       timestamp: now,
     });
   });
@@ -744,8 +744,8 @@ it('D17/SC-04: a first-carriage mismatch withdraws its slot, but a repeat requir
   ).toMatchObject({ receiptDigest: `sha256:${'f'.repeat(64)}` });
 });
 
-it.each(['queued', 'dispatched'] as const)(
-  'Task ingress: a %s launch requires its own disposition',
+it.each(['idle', 'queued', 'dispatched', 'unknown'] as const)(
+  'L0/J2 Task ingress: a %s launch requires its own disposition after reopen',
   async (operationState) => {
     const f = await allocation(`task-ingress-${operationState}`);
     const address = {
@@ -772,8 +772,16 @@ it.each(['queued', 'dispatched'] as const)(
       lifecycle_state, drain_state, next_sequence, operation_state, operation_id,
       operation_sequence, operation, created_at, updated_at
     ) VALUES ('harness', ?, 'harness-ref', 'compatibility', 'codex', 'codex', '1', 1,
-      '{}', 8, 1, 0, 0, 'open', 'accepting', 1, ?, ?, 1, 'session.open', ?, ?)`)
-        .run(f.sandboxRuntimeId, operationState, launch, now, now);
+      '{}', 8, 1, 0, 0, 'open', 'accepting', 1, ?, ?, ?, ?, ?, ?)`)
+        .run(
+          f.sandboxRuntimeId,
+          operationState,
+          operationState === 'idle' ? null : launch,
+          operationState === 'idle' ? null : 1,
+          operationState === 'idle' ? null : 'session.open',
+          now,
+          now
+        );
       sqlite
         .prepare(`INSERT INTO agent_session_runtime_bindings (
       agent_session_runtime_binding_id, harness_instance_id, agent_session_id, workspace_id,
@@ -805,16 +813,30 @@ it.each(['queued', 'dispatched'] as const)(
         harnessSequence: 1,
         timestamp: settleAt,
       });
+    });
+    await f.owner.reopen();
+    f.owner.setup((sqlite) =>
       sealTaskParticipantIngress(
         sqlite,
         { ...address, timestamp: settleAt },
         (turnId) => turnId === 'turn'
-      );
-    });
+      )
+    );
     const read = () => f.owner.read((sqlite) => readTaskIngressProof(sqlite, address)?.members);
-    if (operationState === 'queued') {
+    if (operationState === 'queued' || operationState === 'idle') {
       const j2Key = `participant-close:${participantId}:J2`;
       expect(read()).toMatchObject([{ participantId, j2Key, isolationKey: null }]);
+      const neverSent = f.owner.read((sqlite) =>
+        readDurableOriginalCommitByKey(sqlite, `participant-never-sent:${launch}`)
+      );
+      expect(neverSent).toMatchObject({ committedState: 'NeverSent' });
+      expect(JSON.parse(neverSent!.intentJson)).toMatchObject({
+        participantId,
+        launchRef: launch,
+        sequence: 1,
+        runOccurrenceId: 'run',
+        incarnationId: f.sandboxRuntimeId,
+      });
       expect(
         f.owner.read((sqlite) =>
           sqlite
@@ -827,6 +849,11 @@ it.each(['queued', 'dispatched'] as const)(
       expect(read()).toMatchObject([{ participantId, j2Key, isolationKey: null }]);
     } else {
       expect(read()).toMatchObject([{ participantId, j2Key: null, isolationKey: null }]);
+      expect(
+        f.owner.read((sqlite) =>
+          readDurableOriginalCommitByKey(sqlite, `participant-never-sent:${launch}`)
+        )
+      ).toBeNull();
       f.owner.setup((sqlite) => {
         beginSandboxStopInTransaction(sqlite, {
           sandboxRuntimeId: f.sandboxRuntimeId,
@@ -843,6 +870,86 @@ it.each(['queued', 'dispatched'] as const)(
         { participantId, j2Key: null, isolationKey: `sandbox-lost:${f.sandboxRuntimeId}:${epoch}` },
       ]);
     }
+  }
+);
+
+it.each(['changed spec', 'competing resident'] as const)(
+  'L0/G2: original JOIN replays once and a %s cannot consume another place',
+  async (fault) => {
+    // N=2 leaves space for an independent member: mere capacity denial must not pass this case.
+    const f = await allocation(`t1-join-${fault}`, 2);
+    f.owner.setup((sqlite) =>
+      settleAllocatedSandboxInTransaction(sqlite, {
+        sandboxBindingRef,
+        originPhysicalEpoch: epoch,
+        outcome: 'ready',
+        timestamp: now,
+      })
+    );
+    const key = 'exact-launch';
+    const input = {
+      workspaceId: 'workspace',
+      dbGeneration: 1,
+      sandboxRuntimeId: f.sandboxRuntimeId,
+      participantId: testEntityId('sp', 'exact-resident'),
+      agentSessionId: 'session',
+      agentId: 'agent',
+      threadId: 'thread',
+      turnId: 'queued-turn',
+      runOccurrenceId: 'reserved-run',
+      principalId: 'principal',
+      role: 'harness',
+      sharingGroup: 'group',
+      exposureDigest: 'digest',
+      exposureVersion: '1',
+      physicalGroupId: 'group-original',
+      originalLaunchRef: key,
+      launchSpecDigest: 'original-spec',
+      originalPlacementRef: 'placement',
+      attemptId: 'attempt',
+      agentSessionRuntimeBindingId: 'binding',
+      harnessInstanceId: 'harness',
+      harnessSequence: 1,
+      timestamp: settleAt,
+    };
+    const join = (spec = input) =>
+      f.owner.setup((sqlite) => joinSandboxParticipantInTransaction(sqlite, spec));
+    const read = () =>
+      f.owner.read((sqlite) => ({
+        members: sqlite
+          .prepare(
+            `SELECT * FROM sandbox_participants WHERE sandbox_incarnation=? ORDER BY participant_id`
+          )
+          .all(f.sandboxRuntimeId),
+        sandbox: sqlite
+          .prepare(
+            `SELECT membership_revision, max_active_turns FROM sandbox_runtime_records WHERE sandbox_runtime_id=?`
+          )
+          .get(f.sandboxRuntimeId),
+        receipt: readDurableOriginalCommitByKey(sqlite, `participant-join:${key}`),
+      }));
+    join();
+    const original = read();
+    expect(original.members).toHaveLength(1);
+    expect(original.sandbox).toEqual({ membership_revision: 1, max_active_turns: 2 });
+    expect(original.receipt).toMatchObject({ committedState: 'Claimed', requestId: key });
+    await f.owner.reopen();
+    join();
+    expect(read()).toEqual(original);
+    const changed =
+      fault === 'changed spec'
+        ? { ...input, launchSpecDigest: 'different-spec' }
+        : {
+            ...input,
+            participantId: testEntityId('sp', 'conflicting-resident'),
+            originalLaunchRef: 'different-launch',
+            physicalGroupId: 'different-group',
+            turnId: 'other-queued-turn',
+            runOccurrenceId: 'other-run',
+            attemptId: 'other-attempt',
+          };
+    expect.soft(() => join(changed)).toThrow(/conflict|resident|binding|spec|claim/i);
+    expect(read()).toEqual(original);
   }
 );
 

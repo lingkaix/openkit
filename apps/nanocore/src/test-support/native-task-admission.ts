@@ -129,6 +129,10 @@ export async function createNativeTaskAdmissionFixture(
     requireTerminalSessionClose?: () => boolean;
     /** Carries the idle member's pre-bind inspection through the actual H2 poll and result routes. */
     adoptionPoll?: 'exact' | 'first-mismatch' | 'repeat-mismatch';
+    /** Observes the actual first poll reply before the modeled Host posts the inspect result. */
+    observeAdoptionFirstPoll?: (reply: { status: number; body: string }) => void;
+    /** Holds the covering Native ACK of an ordinary Harness queue before waking the peer. */
+    afterHarnessQueue?: (command: harnessOwner.NanoHostHarnessCommand) => void | Promise<void>;
     /** Delegates only interrupt refusal to the receiving Harness under test. */
     interruptRefusal?: (
       command: harnessOwner.NanoHostHarnessCommand
@@ -673,6 +677,7 @@ export async function createNativeTaskAdmissionFixture(
     if (!stopped && args[0] === coreDb && args[1].operation === 'turn.interrupt')
       await options.beforeStaleInterruptPoll?.();
     const sequence = await queueOperation(...args);
+    if (!stopped && args[0] === coreDb) await options.afterHarnessQueue?.(args[1].prepared.command);
     if (
       !stopped &&
       args[0] === coreDb &&
@@ -737,6 +742,7 @@ export async function createNativeTaskAdmissionFixture(
               headers
             );
             expect(first.status, first.body).toBe(firstMismatch ? 204 : 200);
+            options.observeAdoptionFirstPoll?.(first);
             const proof = {
               harnessInstanceId: command.harnessInstanceId,
               operationId: command.operationId,

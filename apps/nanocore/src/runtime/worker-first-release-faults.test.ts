@@ -43,9 +43,14 @@ import {
   openCoreDb,
   openCoreReadDb,
   openWorkspaceDb,
+  openWorkspaceReadDb,
   serverStoragePath,
 } from '../storage/db.js';
 import { readDataRootLayoutMarker, workspaceDbPath } from '../storage/fs-layout.js';
+import {
+  readDurableOriginalCommitByKey,
+  readDurableOriginalCommitByRequestId,
+} from '../storage/lifecycle-commit-p03.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { vaultInjectionReceipts } from '../storage/schema/vault-injection-receipts.js';
@@ -73,8 +78,8 @@ import {
   stockCreateReceipt,
   TEST_CREATE_RECEIPT_STORE_ID,
 } from '../test-support/stock-nanohost-peer.js';
-import { getVaultInjectionReceipt } from '../vault-injection-receipts.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { getVaultInjectionReceipt } from '../vault-injection-receipts.js';
 import {
   localCoreJournalIntent,
   sandboxReleaseRefusalExecutionId,
@@ -2978,8 +2983,19 @@ it('emits no launch bytes when the original Turn closes at final carriage', asyn
       }),
     ]);
     const attemptId = testEntityId('attempt', 'fault-lease');
-    const { agentSessionId } = requireSchedulerExecutionAttempt(f.coreDb, attemptId);
+    const { agentSessionId, workspaceId, turnId } = requireSchedulerExecutionAttempt(
+      f.coreDb,
+      attemptId
+    );
     expect(agentSessionId).not.toBeNull();
+    const workspace = openWorkspaceReadDb(f.coreDb.dataRoot, workspaceId);
+    let admission: ReturnType<typeof readDurableOriginalCommitByRequestId>;
+    try {
+      admission = readDurableOriginalCommitByRequestId(workspace.sqlite, turnId);
+      expect(admission).toMatchObject({ edgeId: 'T1', committedState: 'Running' });
+    } finally {
+      workspace.sqlite.close();
+    }
     const issued = new Date().toISOString();
     // Seed completed receipts from the three exposure histories; the test exercises the attempt writer, not delivery.
     const seed = {
@@ -3007,6 +3023,14 @@ it('emits no launch bytes when the original Turn closes at final carriage', asyn
     });
     release.resolve();
     expect(await poll).toEqual({ status: 204, body: '' });
+    const reopened = openWorkspaceReadDb(f.coreDb.dataRoot, workspaceId);
+    try {
+      expect(readDurableOriginalCommitByKey(reopened.sqlite, admission!.originalKey)).toEqual(
+        admission
+      );
+    } finally {
+      reopened.sqlite.close();
+    }
     // The closing fence remains. No exposureEndedAt writer remains (M7).
     expect(getVaultInjectionReceipt(f.coreDb, 'mediated')?.exposureEndedAt).toBeNull();
     expect(getVaultInjectionReceipt(f.coreDb, 'guest')?.exposureEndedAt).toBeNull();

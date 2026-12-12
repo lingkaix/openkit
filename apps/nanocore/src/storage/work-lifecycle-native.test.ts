@@ -19,6 +19,11 @@ import {
   type WorkTurnLifecycleEdgeId,
 } from './work-lifecycle-native.js';
 import { claimWorkspaceAgentTurn } from './workspace-agent-native.js';
+import {
+  admitWorkspaceTask,
+  beginWorkspaceTaskStop,
+  readWorkspaceTasks,
+} from './workspace-task-native.js';
 
 const now = '2026-11-21T00:00:00.000Z';
 const threadId = 'thread';
@@ -153,6 +158,136 @@ it('G1/SC-50+SC-67: after reopen T1 refuses a selection made before the prior ru
   expect(w.turn('next')).toEqual({ status: 'pending', revision: 1 });
   expect(w.binding()).toMatchObject({ currentRun: 'prior', sessionRef: 'sx' });
   expect(readDurableOriginalCommitByRequestId(w.db, 'next')).toBeNull();
+});
+
+it('G1/T1: a fresh Thread revision cannot repair the reservation’s stale null requested session', () => {
+  const w = workspace({
+    threadBinding: { harnessKind: 'codex', sessionRef: null, currentRun: 'prior' },
+  });
+  w.seedTurn('prior', 'completed');
+  w.seedTurn('next');
+  const reservedSelection = admission('next', 1);
+  const revision = updateThreadBindingConditionallyInTransaction(w.db, {
+    threadId,
+    expectedThreadRevision: 1,
+    expectedCurrentRun: 'prior',
+    expectedHarnessKind: 'codex',
+    nextSessionRef: 'original-native-session',
+    timestamp: now,
+  });
+  w.reopen();
+  const retained = w.binding();
+  expect(retained).toMatchObject({ currentRun: 'prior', sessionRef: 'original-native-session' });
+  // Refresh only the CAS revision; do not replace the already reserved session selection.
+  expect
+    .soft(() =>
+      admitTurnWithThreadBindingInTransaction(w.db, {
+        ...reservedSelection,
+        expectedThreadRevision: revision,
+      })
+    )
+    .toThrow(/session|selection|reservation/i);
+  expect(w.turn('next')).toEqual({ status: 'pending', revision: 1 });
+  expect(w.binding()).toEqual(retained);
+  expect(readDurableOriginalCommitByRequestId(w.db, 'next')).toBeNull();
+});
+
+it('T1/K3: a Queued Turn cannot activate after its exact Task stops admitting work', () => {
+  const w = workspace();
+  const scope = {
+    threadId,
+    scopeKind: 'task',
+    scopeRef: 'original-task',
+    originalKey: 'original-task-command',
+  } as const;
+  w.db.transaction(() => {
+    const binding = claimWorkspaceAgentTurn(w.db, 'workspace', scope, 'next');
+    admitWorkspaceTask(w.db, 'workspace', scope, binding.scopeKey);
+    w.db
+      .prepare(`INSERT INTO control_turns (id, thread_id, status, schema_version, revision, record_json)
+      VALUES ('next', ?, 'pending', 1, 1, ?)`)
+      .run(threadId, JSON.stringify({ status: 'pending', agentScope: binding }));
+    const [task] = readWorkspaceTasks(w.db, 'workspace', threadId);
+    beginWorkspaceTaskStop(w.db, task!, {
+      target: 'Cancelled',
+      reason: 'Fixture cancel',
+      originalKey: 'stop-command',
+      timestamp: now,
+      workspaceObligations: [],
+    });
+  })();
+  w.reopen();
+  expect(readWorkspaceTasks(w.db, 'workspace', threadId)).toMatchObject([{ state: 'Stopping' }]);
+  expect(() => admitTurnWithThreadBindingInTransaction(w.db, admission('next', 1))).toThrow(/Task/);
+  expect(w.turn('next')).toEqual({ status: 'pending', revision: 1 });
+  expect(readDurableOriginalCommitByRequestId(w.db, 'next')).toBeNull();
+});
+
+it('T5/T1: a requeued Turn has a distinct run binding without replacing its first Running receipt', () => {
+  const w = workspace();
+  w.seedTurn('turn');
+  const first = admitTurnWithThreadBindingInTransaction(w.db, {
+    ...admission('turn', 1),
+    participantClaimRef: 'original-claim',
+  });
+  const oldBinding = w.binding();
+  const firstKey = 'turn-admit:turn:1';
+  const original = readDurableOriginalCommitByKey(w.db, firstKey);
+  expect(original).toMatchObject({ edgeId: 'T1', committedState: 'Running' });
+  const transition = (edgeId: 'T4' | 'T5', expectedTurnRevision: number) =>
+    transitionTurnLifecycleInTransaction(w.db, {
+      turnId: 'turn',
+      threadId,
+      edgeId,
+      expectedTurnRevision,
+      liveAuthority: true,
+      timestamp: now,
+    });
+  const waiting = transition('T4', first.turnRevision);
+  const queued = transition('T5', waiting.turnRevision);
+  expect(w.turn('turn')).toEqual({ status: 'pending', revision: queued.turnRevision });
+  expect(queued.turnRevision).toBe(first.turnRevision + 2);
+  const restarted = admitTurnWithThreadBindingInTransaction(w.db, {
+    ...admission('turn', first.threadRevision),
+    expectedTurnRevision: queued.turnRevision,
+    participantClaimRef: 'next-claim',
+  });
+  w.reopen();
+  expect(w.turn('turn')).toEqual({ status: 'running', revision: restarted.turnRevision });
+  expect(readDurableOriginalCommitByKey(w.db, firstKey)).toEqual(original);
+  expect(
+    readDurableOriginalCommitByKey(w.db, `turn-admit:turn:${queued.turnRevision}`)
+  ).toMatchObject({
+    edgeId: 'T1',
+    committedState: 'Running',
+  });
+  expect(w.binding()).toMatchObject({ participantClaimRef: 'next-claim' });
+  expect(w.binding().currentRun).not.toBe(oldBinding.currentRun);
+});
+
+it('T11/L0: interruption retains the exact Running admission rather than requeueing it', () => {
+  const w = workspace();
+  w.seedTurn('turn');
+  const first = admitTurnWithThreadBindingInTransaction(w.db, admission('turn', 1));
+  const admitted = readDurableOriginalCommitByKey(w.db, 'turn-admit:turn:1');
+  expect(admitted).toMatchObject({ edgeId: 'T1', committedState: 'Running' });
+  const binding = w.binding();
+  w.reopen();
+  const interrupt = {
+    threadId,
+    turnId: 'turn',
+    edgeId: 'T11',
+    expectedTurnRevision: first.turnRevision,
+    liveAuthority: true,
+    publicStatus: 'interrupted',
+    timestamp: now,
+  } as const;
+  const result = transitionTurnLifecycleInTransaction(w.db, interrupt);
+  w.reopen();
+  expect(w.turn('turn')).toEqual({ revision: first.turnRevision + 1, status: 'interrupted' });
+  expect(transitionTurnLifecycleInTransaction(w.db, interrupt)).toEqual(result);
+  expect(readDurableOriginalCommitByKey(w.db, 'turn-admit:turn:1')).toEqual(admitted);
+  expect(w.binding()).toEqual(binding);
 });
 
 it('T1/S-1: binding rollback is atomic and the original admission survives later terminal publication', () => {
