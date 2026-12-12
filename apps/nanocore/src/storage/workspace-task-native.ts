@@ -1,23 +1,29 @@
-import { isSealedTurnTerminal, type Turn, verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
-import type Database from 'better-sqlite3';
 import { isDeepStrictEqual } from 'node:util';
+import {
+  isSealedTurnTerminal,
+  type Turn,
+  verifyLifecycleGate,
+  verifyObjectFactGate,
+} from '@openkit/protocol';
+import type Database from 'better-sqlite3';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
+import { findCapabilityCallById } from '../capability/usage-ledger-native.js';
 import { openControlStoreProductReadHandle } from './control-store-product-records.js';
 import { workspaceDbPath } from './fs-layout.js';
 import { recordDurableOriginalCommitInTransaction } from './lifecycle-commit-p03.js';
-import {
-  readTaskWorkspaceExecutions,
-  readTaskIngressProof,
-  type TaskRetirementAddress,
-} from './task-execution-census.js';
 import { goalCardTasks } from './schema/goals.js';
 import {
   controlProductEntries,
   controlTurns,
   workspaceThreadAgentScopes,
 } from './schema/work-product.js';
+import {
+  readTaskIngressProof,
+  readTaskWorkspaceExecutions,
+  type TaskRetirementAddress,
+} from './task-execution-census.js';
 import {
   readAgentScopes,
   retainedTurnAgent,
@@ -135,7 +141,11 @@ export function readAdmittedTaskForTurn(
 }
 
 /** Reads the exact Task attached to a Turn on the current admitted Workspace generation. */
-export function readWorkspaceTaskForTurn(dataRoot: string | null, workspaceId: string, turnId: string) {
+export function readWorkspaceTaskForTurn(
+  dataRoot: string | null,
+  workspaceId: string,
+  turnId: string
+) {
   if (!dataRoot) return null;
   const owner = { kind: 'workspace', workspaceId } as const;
   const db = openControlStoreProductReadHandle(workspaceDbPath(dataRoot, workspaceId), owner);
@@ -150,7 +160,10 @@ export function readWorkspaceTaskForTurn(dataRoot: string | null, workspaceId: s
 export function hintTaskRetirement(
   dataRoot: string | null,
   turn: Turn,
-  post: (dataRoot: string, input: TaskRetirementAddress & { kind: 'task-retirement' }) => Promise<unknown>
+  post: (
+    dataRoot: string,
+    input: TaskRetirementAddress & { kind: 'task-retirement' }
+  ) => Promise<unknown>
 ): void {
   if (!dataRoot || turn.owner.kind !== 'workspace' || !isSealedTurnTerminal(turn.status)) return;
   const workspaceId = turn.owner.workspaceId;
@@ -166,7 +179,9 @@ export function hintTaskRetirement(
         taskId: task.taskId,
         stopOriginalKey: task.stopObligations.originalKey,
       };
-      const send = () => { void post(dataRoot, input).catch(() => {}); };
+      const send = () => {
+        void post(dataRoot, input).catch(() => {});
+      };
       send();
       const remaining = Date.parse(task.stopObligations.deadlineAt) - Date.now();
       if (remaining > 0) setTimeout(send, remaining).unref();
@@ -290,17 +305,34 @@ export function captureTaskWorkspaceObligations(
       isolationKey: null,
     })),
     ...calls.flatMap((call) => {
-      const { type } = JSON.parse(call.identityJson);
+      const { type, causationId } = JSON.parse(call.identityJson);
       if (type !== 'tool-call' && type !== 'command-execution') return [];
       const metadata = call.readMetadataJson ? JSON.parse(call.readMetadataJson) : null;
       if (metadata?.effect?.kind === 'none') return [];
+      const completed = metadata?.status === 'completed' && metadata.failed === false;
+      const orig =
+        !completed && type === 'tool-call' && typeof causationId === 'string'
+          ? findCapabilityCallById({ sqlite }, causationId)
+          : undefined;
+      const settledMcpCall =
+        orig?.family === 'mcp' &&
+        orig.operation === 'mcp.call-tool' &&
+        orig.workspace_id === task.workspaceId &&
+        orig.thread_id === task.threadId &&
+        orig.turn_id === call.turnId &&
+        orig.item_id === call.id &&
+        orig.completed_at !== null &&
+        ['succeeded', 'failed', 'denied'].includes(orig.status)
+          ? causationId
+          : null;
       return [
         {
           kind: 'effect' as const,
           originalKey: call.id,
-          proofKey:
-            metadata?.status === 'completed' && metadata.failed === false
-              ? `item:${call.id}:${call.revision}`
+          proofKey: completed
+            ? `item:${call.id}:${call.revision}`
+            : settledMcpCall
+              ? `capability-call:${settledMcpCall}`
               : null,
           isolationKey: null,
         },

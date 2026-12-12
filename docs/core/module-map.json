@@ -900,6 +900,11 @@
           "id": "P11",
           "path": "apps/nanocore/src/runtime/worker-mcp-gateway.ts",
           "exports": ["GatewayPort"]
+        },
+        {
+          "id": "P48",
+          "path": "apps/nanocore/src/capability/usage-ledger-native.ts",
+          "exports": ["findCapabilityCallById"]
         }
       ]
     },
@@ -1322,6 +1327,12 @@
       "to": "Execution",
       "importers": ["apps/nanocore/src/storage/workspace-task-native.ts"],
       "targets": ["apps/nanocore/src/storage/task-execution-census.ts"]
+    },
+    {
+      "from": "History",
+      "to": "Gateway",
+      "importers": ["apps/nanocore/src/storage/workspace-task-native.ts"],
+      "targets": ["apps/nanocore/src/capability/usage-ledger-native.ts"]
     },
     {
       "from": "History",
