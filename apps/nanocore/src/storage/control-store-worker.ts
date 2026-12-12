@@ -474,6 +474,7 @@ import {
   ThreadReadItemIdsSchema,
 } from './thread-read-membership-codecs.js';
 import { applyControlThreadReadReceipt } from './thread-read-membership-native.js';
+import { lastVaultHomeCommit } from './vault-home-transaction.js';
 import {
   applyControlVault,
   fenceNanoHostEpochInDb,
@@ -5495,6 +5496,7 @@ function flush(owner: OwnedDatabase): void {
   let bodyStarted = false;
   let bodyFinished = false;
   let commitSucceeded = false;
+  const homeCommit = lastVaultHomeCommit(owner.sqlite);
   let checkpointBlocked = false;
   let outcome: ControlWorkerReply;
   try {
@@ -5511,10 +5513,11 @@ function flush(owner: OwnedDatabase): void {
     commitSucceeded = true;
   } catch (error) {
     checkpointBlocked = error instanceof ControlStoreBusyError;
-    // A failed COMMIT is unknown unless the writer proves rollback.
+    // A proven Core rollback cannot undo an earlier tenant COMMIT.
     const unknown =
-      !(error instanceof ControlStoreNoSpaceError) &&
-      (bodyFinished || !owner.sqlite.open || owner.sqlite.inTransaction);
+      lastVaultHomeCommit(owner.sqlite) !== homeCommit ||
+      (!(error instanceof ControlStoreNoSpaceError) &&
+        (bodyFinished || !owner.sqlite.open || owner.sqlite.inTransaction));
     const code = failureCode(error, [request.id]);
     owner.poisoned = unknown || code === 'integrity';
     const domain =

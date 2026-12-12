@@ -14,6 +14,13 @@ import { applyScopedMigrations } from './migrate.js';
 import { releaseVaultReader, vaultHomeReader } from './vault-home-readers.js';
 import { tenantPath, type VaultOwner, vaultOrigin } from './vault-homes.js';
 
+// A fresh token denotes a completed tenant COMMIT, not an attempted mutation.
+// Compare across one synchronous Core write; a later rollback cannot undo it.
+const commits = new WeakMap<Database.Database, object>();
+export function lastVaultHomeCommit(core: Database.Database) {
+  return commits.get(core);
+}
+
 /** Synchronous Worker-only operation. A tenant commits before the caller continues its Core cascade. */
 export function writeVaultHome<T>(
   core: CoreDb,
@@ -32,7 +39,9 @@ export function writeVaultHome<T>(
   const sqlite = user?.sqlite ?? openWorkspaceGenerationSqliteForWorker(path, { readonly: false });
   try {
     if (user && !present) applyScopedMigrations(user);
-    return sqlite.transaction(() => write(sqlite)).immediate();
+    const result = sqlite.transaction(() => write(sqlite)).immediate();
+    commits.set(core.sqlite, {});
+    return result;
   } finally {
     sqlite.close();
   }
