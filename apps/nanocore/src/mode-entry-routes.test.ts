@@ -78,6 +78,7 @@ import {
   createAppWithLocalIdentity,
   createAppWithWorkspaceAuthority,
   prepareTestAppOptions,
+  prepareWorkspaceAuthorityFixture,
 } from './test-support/app.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from './test-support/demo-store.js';
 import { testEntityId } from './test-support/entity-ids.js';
@@ -93,6 +94,7 @@ import {
 } from './test-support/native-environment.js';
 import { createNativeTaskAdmissionFixture } from './test-support/native-task-admission.js';
 import { operationRequest } from './test-support/operation-request.js';
+import { stageTestResidentWorker } from './test-support/poll-worker.js';
 import { resolveAgentEnvironmentPackage } from './test-support/prepared-agent-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from './test-support/release-identity.js';
 import {
@@ -100,10 +102,12 @@ import {
   mutateQuiescentCheckpoint,
   TASK_DURABLE_ADMISSION_CASES,
 } from './test-support/task-durable-admission-case.js';
+import { admitTestWorkerTurn } from './test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 /** Models an accepted completed Worker over real Core preparation without physical Native effects. */
 class CompletingTurnExecutor extends SimulatedTurnExecutor {
+  public readonly usesSandboxTurnAdmission = true;
   /** Uses the same Core authority as the application; pure refusal fixtures may omit it. */
   public constructor(
     protected readonly fixtureOptions: { coreDb?: ReturnType<typeof openCoreDb> } = {}
@@ -178,7 +182,7 @@ class CompletingTurnExecutor extends SimulatedTurnExecutor {
         identity: {
           agentSessionId: context.agentSessionId,
           backendKind: 'openshell',
-          backendSessionId: `modeled_${environmentPackage.snapshotId}`,
+          backendSessionId: testEntityId('sbxi', environmentPackage.snapshotId),
           deploymentId: target.deploymentId,
           packageSnapshotId: environmentPackage.snapshotId,
           runtimeTargetId: target.targetId,
@@ -191,34 +195,10 @@ class CompletingTurnExecutor extends SimulatedTurnExecutor {
       await markWorkerBackendWorkspaceHandoffComplete(coreDb, {
         attemptId: backendSession.attemptId,
       });
-      const at = turn.startedAt!;
-      const sessionInput = {
-        id: context.agentSessionId,
-        agentId: turn.agentId!,
-        workspaceId: workspaceIdForOwner(turn.owner),
-        threadId: turn.threadId,
-        status: 'busy',
-        message: null,
-        createdAt: at,
-        updatedAt: at,
+      admitTestWorkerTurn(store, turn, context.agentSessionId, {
+        attemptId: context.attemptId,
         environmentPackageSnapshotId: environmentPackage.snapshotId,
-        sessionCompatibilityKey: context.sessionCompatibilityKey,
-      } as const;
-      let exists = false;
-      try {
-        store.getAgentSession(context.agentSessionId);
-        exists = true;
-      } catch {
-        /* Fresh prepared session. */
-      }
-      if (exists)
-        await store.updateAgentSession(context.agentSessionId, {
-          status: sessionInput.status,
-          message: sessionInput.message,
-          updatedAt: sessionInput.updatedAt,
-          environmentPackageSnapshotId: sessionInput.environmentPackageSnapshotId,
-        });
-      else await store.createAgentSession(sessionInput);
+      });
     } finally {
       db.sqlite.close();
     }
@@ -309,13 +289,6 @@ class CompletingTurnExecutor extends SimulatedTurnExecutor {
       throw new Error('Conversation worker turn requires a selected agent id.');
     }
     const completedAt = turn.startedAt ?? new Date().toISOString();
-    const agentSessionId = context.agentSessionId;
-    if (!agentSessionId) throw new Error('The modeled Worker requires its recorded AgentSession.');
-    const agentSession = await store.updateAgentSession(agentSessionId, {
-      status: 'idle',
-      message: null,
-      updatedAt: completedAt,
-    });
     await store.createItem({
       id: testEntityId('it', `it_assistant_${turnId}`),
       owner: { kind: 'workspace', workspaceId: workspaceIdForOwner(turn.owner) },
@@ -328,7 +301,6 @@ class CompletingTurnExecutor extends SimulatedTurnExecutor {
       completedAt,
     });
     const completedTurn = await store.updateTurn(turnId, {
-      agentSessionId: agentSession.id,
       completedAt,
       status: 'completed',
     });
@@ -862,17 +834,16 @@ describe('conversation.submit worker storage choice', () => {
       'ws_00000000-0000-7000-8000-000000000001',
       'Running worker'
     );
-    await store.createAgentSession({
-      id: 'as_00000000-0000-713e-88a7-b182503728ab',
-      agentId: workerSetup.manifest.id,
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+    const { coreDb } = prepareWorkspaceAuthorityFixture({ store });
+    await stageTestResidentWorker(coreDb!, {
+      workspaceId: DEMO_WORKSPACE_ID,
       threadId: thread.id,
-      status: 'ready',
-      message: null,
-      createdAt: '2026-09-16T00:00:00.000Z',
-      updatedAt: '2026-09-16T00:00:00.000Z',
+      agentId: workerSetup.manifest.id,
+      principalId: ensureLocalUser(coreDb!),
+      agentSessionId: 'as_00000000-0000-713e-88a7-b182503728ab',
     });
-    const app = createAppWithWorkspaceAuthority({
+    const app = createApp({
+      coreDb: coreDb!,
       agentManifests: [workerSetup.manifest],
       openKitConfig: { defaults: { defaultAgentId: workerSetup.manifest.id } },
       store,
@@ -1375,7 +1346,7 @@ describe('conversation.submit worker acceptance wait', () => {
         turnId: workerTurn!.id,
       };
       const currentAttempt = listSchedulerExecutionAttemptsForTurn(coreDb, workerScope).find(
-        (attempt) => attempt.agentSessionId === workerTurn!.agentSessionId
+        (attempt) => attempt.agentSessionId === store.getTurnLineage(workerTurn!)?.launchId
       );
       expect(
         currentAttempt,
@@ -1642,7 +1613,10 @@ describe('conversation.submit worker acceptance wait', () => {
       const running = store.getTurnById(turn.id);
       expect(running.status).toBe('running');
       const [attempt] = listSchedulerExecutionAttemptsForTurn(coreDb, workerScope);
-      expect(attempt).toMatchObject({ phase: 'open', agentSessionId: running.agentSessionId });
+      expect(attempt).toMatchObject({
+        phase: 'open',
+        agentSessionId: store.getTurnLineage(running)?.launchId,
+      });
 
       const writer = openCoreDb(dataRoot);
       const verifyAcceptedTurnLineage = productTurnOwners.verifyAcceptedTurnLineage;
@@ -1826,12 +1800,16 @@ describe('conversation.submit worker acceptance wait', () => {
           });
         expect(observeExecutionAttempts(coreDb)).toEqual(before);
         expect(effect).toHaveBeenCalledOnce();
-        expect(
-          store.listThreadAgentSessions(
-            'ws_00000000-0000-7000-8000-000000000001',
-            original.turn.threadId
-          )
-        ).toHaveLength(1);
+        const attempts = listSchedulerExecutionAttemptsForTurn(coreDb, {
+          workspaceId: DEMO_WORKSPACE_ID,
+          threadId: original.turn.threadId,
+          turnId: original.turn.id,
+        });
+        expect(attempts).toHaveLength(1);
+        expect(attempts[0]?.agentSessionId).toBeTruthy();
+        expect(store.getTurnLineage(store.getTurnById(original.turn.id))?.launchId).toBe(
+          attempts[0]?.agentSessionId
+        );
       } finally {
         await completion?.catch(() => undefined);
         cleanup.mockRestore();
@@ -3111,7 +3089,8 @@ describe('route B queued Task receipts', () => {
         const accepted = await response.json();
         const turn = accepted.turn;
         expect(turn).toMatchObject({ status: 'pending' });
-        expect(turn.agentSessionId ?? null).toBeNull();
+        expect(turn).not.toHaveProperty('agentSessionId');
+        expect(store.getTurnLineage(store.getTurnById(turn.id))?.launchId).toBeNull();
         const queued = listQueuedSchedulerAdmissionEntries(coreDb);
         expect(queued).toHaveLength(1);
         expect(queued[0]).toMatchObject({
@@ -3305,7 +3284,7 @@ describe('route B queued Task receipts', () => {
                 id: admittedId,
                 status: 'failed',
               });
-              expect(store.getTurnById(admittedId).agentSessionId ?? null).toBeNull();
+              expect(store.getTurnLineage(store.getTurnById(admittedId))?.launchId).toBeNull();
               return;
             }
             const checkpoint = getWorkerCheckpoint(
@@ -3606,7 +3585,7 @@ describe('route B queued Task receipts', () => {
               )?.value.closeout;
               expect(closeout).toBeDefined();
               await expect(closeout).rejects.toThrow();
-              expect(store.getTurnById(admittedId).agentSessionId ?? null).toBeNull();
+              expect(store.getTurnLineage(store.getTurnById(admittedId))?.launchId).toBeNull();
               expect(checkpoint.stopReason).toBeNull();
               const responses = await replaySessionlessTaskConcurrently({
                 store,
