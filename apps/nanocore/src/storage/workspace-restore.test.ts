@@ -1080,9 +1080,11 @@ it('P04/W7→W1: restore does not revive removed memberships or revoked and expi
         )
         .immediate()
     ).toMatchObject({ kind: 'revoked' });
+    const tombstone = member(former.inviteeUserId);
+    expect(tombstone).toMatchObject({ status: 'removed', revision: 2 });
+    const revokedBeforeW1 = getWorkspaceInvitation(core, revoked.invitationId);
     await archiveRestorePredecessor(f);
     const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
-    const bytes = readFileSync(predecessor);
     const generation = readWorkspaceLifecycle(core.sqlite, workspaceId)!.generation!;
     await expect(runCli(f.argv, () => {}, f)).resolves.toMatchObject({ disposition: 'restored' });
     const selected = workspaceDbPath(f.dataRoot, workspaceId);
@@ -1091,7 +1093,9 @@ it('P04/W7→W1: restore does not revive removed memberships or revoked and expi
       state: 'active',
       generation: generation + 1,
     });
-    expect(member(former.inviteeUserId)).toMatchObject({ status: 'removed', revision: 2 });
+    // W1 may have reaped gen1. Read the original terminal facts through the newly selected owner.
+    expect(member(former.inviteeUserId)).toEqual(tombstone);
+    expect(getWorkspaceInvitation(core, revoked.invitationId)).toEqual(revokedBeforeW1);
     for (const [old, status, revision] of [
       [revoked, 'revoked', revoked.revision + 1],
       [expired, 'expired', expired.revision],
@@ -1125,10 +1129,14 @@ it('P04/W7→W1: restore does not revive removed memberships or revoked and expi
     );
     expect(readMembershipLocationRows(selected, 'workspace_members')).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ user_id: former.inviteeUserId, status: 'removed', revision: 2 }),
+        expect.objectContaining({
+          user_id: former.inviteeUserId,
+          invitation_id: former.invitationId,
+          status: 'removed',
+          revision: 2,
+        }),
       ])
     );
-    expect(readFileSync(predecessor)).toEqual(bytes);
   } finally {
     core.sqlite.close();
   }
@@ -1144,7 +1152,6 @@ it('P04/W1: a warmed membership read follows the selected generation after resto
     expect(member(fresh.userId)).toBeNull();
     await archiveRestorePredecessor(f);
     const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
-    const bytes = readFileSync(predecessor);
     const generation = readWorkspaceLifecycle(core.sqlite, workspaceId)!.generation!;
     await expect(runCli(f.argv, () => {}, f)).resolves.toMatchObject({ disposition: 'restored' });
     const selected = workspaceDbPath(f.dataRoot, workspaceId);
@@ -1153,10 +1160,14 @@ it('P04/W1: a warmed membership read follows the selected generation after resto
       state: 'active',
       generation: generation + 1,
     });
-    // Leave the predecessor intact. A real post-W1 acceptance differentiates the two DBs.
+    // Distinguish the warmed old answer from a new member who can exist only after W1.
+    expect(member(fresh.userId)).toBeNull();
     const afterSwitch = createPlacementTestInvite(core, workspaceId, f.ownerId, fresh.email);
-    expect(acceptPlacementTestInvite(core, afterSwitch)).toMatchObject({ kind: 'accepted' });
-    expect(member(fresh.userId)).toMatchObject({ status: 'active', revision: 1 });
+    const accepted = acceptPlacementTestInvite(core, afterSwitch);
+    expect(accepted).toMatchObject({ kind: 'accepted', member: { status: 'active', revision: 1 } });
+    if (accepted.kind !== 'accepted')
+      throw new Error('Selected generation did not admit the member.');
+    expect(member(fresh.userId)).toEqual(accepted.member);
     expect(readMembershipLocationRows(selected, 'workspace_members')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -1166,12 +1177,10 @@ it('P04/W1: a warmed membership read follows the selected generation after resto
         }),
       ])
     );
-    expect(
-      readMembershipLocationRows(predecessor, 'workspace_members')?.some(
-        (row) => row.user_id === fresh.userId
-      )
-    ).toBe(false);
-    expect(readFileSync(predecessor)).toEqual(bytes);
+    expect(readWorkspaceLifecycle(core.sqlite, workspaceId)).toMatchObject({
+      state: 'active',
+      generation: generation + 1,
+    });
   } finally {
     core.sqlite.close();
   }
