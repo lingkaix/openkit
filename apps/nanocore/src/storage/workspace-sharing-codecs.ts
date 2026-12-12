@@ -62,8 +62,48 @@ const receipt = z
   })
   .strict();
 const common = { actor, receipt };
+const WorkspaceMemberRowDataSchema = z.strictObject({
+  workspace_id: WorkspaceIdSchema,
+  user_id: UserIdSchema,
+  status: z.enum(['active', 'removed']),
+  invitation_id: z.string().nullable(),
+  joined_at: z.string(),
+  removed_at: z.string().nullable(),
+  revision: z.number().int().positive(),
+  created_at: z.string(),
+  updated_at: z.string(),
+});
+
+const WorkspaceInvitationRowDataSchema = z.strictObject({
+  invitation_id: z.string().min(1),
+  workspace_id: WorkspaceIdSchema,
+  invitee_user_id: UserIdSchema,
+  inviter_user_id: UserIdSchema,
+  status: z.enum(['pending', 'accepted', 'declined', 'revoked']),
+  expires_at: z.string(),
+  accepted_at: z.string().nullable(),
+  declined_at: z.string().nullable(),
+  revoked_at: z.string().nullable(),
+  revision: z.number().int().positive(),
+  created_at: z.string(),
+  updated_at: z.string(),
+});
+
+export const WorkspaceMembershipSnapshotWireSchema = z.strictObject({
+  dataRoot: z.string().min(1),
+  workspaceId: WorkspaceIdSchema,
+  generation: z.number().int().positive(),
+  members: z.array(WorkspaceMemberRowDataSchema),
+  invitations: z.array(WorkspaceInvitationRowDataSchema),
+});
+
 /** Complete existing Core command tuple, including only the authenticated actor and exact domain request. */
 export const ControlCoreSharingSchema = z.discriminatedUnion('command', [
+  z.strictObject({
+    command: z.literal('workspace.membership.query'),
+    mode: z.enum(['workspace', 'all']),
+    targetWorkspaceId: WorkspaceIdSchema.optional(),
+  }),
   z.strictObject({
     command: z.literal('workspace.retire-quarantined'),
     actor,
@@ -151,13 +191,17 @@ export type ControlCoreSharing = z.infer<typeof ControlCoreSharingSchema>;
 /** Main adds the original receipt and the existing non-authority Workspace projection after native preparation. */
 export type CoreSharingDraft = ControlCoreSharing extends infer T
   ? T extends ControlCoreSharing
-    ? T extends { command: 'workspace.retire-quarantined' }
+    ? T extends { command: 'workspace.retire-quarantined' | 'workspace.membership.query' }
       ? never
       : Omit<T, 'receipt' | 'workspace'>
     : never
   : never;
 /** Complete current domain responses, never truncated or reread after acknowledgement. */
 export const ControlCoreSharingResultSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('membership-snapshots'),
+    value: z.array(WorkspaceMembershipSnapshotWireSchema),
+  }),
   z.strictObject({ kind: z.literal('retirement'), value: WorkspaceRetirementResponseSchema }),
   z.object({ kind: z.literal('invitation'), value: WorkspaceInvitationSchema }).strict(),
   z.object({ kind: z.literal('member'), value: WorkspaceMemberSchema }).strict(),

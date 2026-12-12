@@ -191,7 +191,7 @@
         {
           "id": "P03",
           "path": "apps/nanocore/src/storage/control-store-worker-client.ts",
-          "exports": ["DatabasePort", "readWorkspaceLifecycleAtRoot"]
+          "exports": ["DatabasePort", "getControlStoreWorkerClient", "readWorkspaceLifecycleAtRoot"]
         },
         {
           "id": "P21",
@@ -267,6 +267,7 @@
         "apps/nanocore/src/auth/user-lifecycle.ts",
         "apps/nanocore/src/auth/workspace-membership-context.ts",
         "apps/nanocore/src/auth/workspace-membership-native.ts",
+        "apps/nanocore/src/auth/workspace-membership-worker-read.ts",
         "apps/nanocore/src/caller-operation-implementations.ts",
         "apps/nanocore/src/storage/access-token-revocation-records.ts",
         "apps/nanocore/src/storage/access-token-verification-codecs.ts",
@@ -306,6 +307,16 @@
             "WorkspaceMembershipSnapshot",
             "WorkspaceMembershipSyncReader",
             "WorkspaceMembershipSyncWriter"
+          ]
+        },
+        {
+          "id": "P47",
+          "path": "apps/nanocore/src/auth/workspace-membership-worker-read.ts",
+          "exports": [
+            "fetchWorkerWorkspaceMembershipSnapshots",
+            "primeWorkerWorkspaceMembership",
+            "withWorkerWorkspaceMembership",
+            "WorkspaceMembershipQuerySelector"
           ]
         },
         {

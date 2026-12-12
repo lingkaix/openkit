@@ -19,6 +19,7 @@ import {
   isCurrentDeploymentAdministrator,
   requireCurrentDeploymentAdmin,
 } from '../auth/operation-authorizer.js';
+import { primeWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { commandRequestExpiresAt, type FsStore } from '../lib/store.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
@@ -1066,6 +1067,10 @@ async function withWorkspaceLifecycleFreeze<T>(
 
 /** Acknowledges W4 and completes an immediately quiescent archive under the same freeze. */
 export async function archiveWorkspace(owner: LifecycleOwner, actor: Actor, deleteAfter: boolean) {
+  await primeWorkerWorkspaceMembership(owner.coreDb, {
+    mode: 'workspace',
+    workspaceId: owner.workspaceId,
+  });
   admitWorkspaceLifecycle(owner, actor);
   return runWorkspaceLifecycleExclusive(owner, async (freeze) => {
     admitWorkspaceLifecycle(owner, actor);
@@ -1111,6 +1116,10 @@ export async function archiveWorkspace(owner: LifecycleOwner, actor: Actor, dele
 
 /** Reopens Archived or cancels a blocked archive after selecting the same readable generation. */
 export async function unarchiveWorkspace(owner: LifecycleOwner, actor: Actor) {
+  await primeWorkerWorkspaceMembership(owner.coreDb, {
+    mode: 'workspace',
+    workspaceId: owner.workspaceId,
+  });
   admitWorkspaceLifecycle(owner, actor);
   const command = 'workspace.lifecycle-unarchive' as const;
   const { workspaceId, store, coreDb } = owner;
@@ -1182,6 +1191,7 @@ export async function deleteWorkspaceGeneration(
   requestId: string
 ) {
   const { coreDb, workspaceId } = owner;
+  await primeWorkerWorkspaceMembership(coreDb, { mode: 'workspace', workspaceId });
   const authorize = () => {
     if (
       readWorkspaceLifecycle(coreDb.sqlite, workspaceId)?.state === 'deleted' &&

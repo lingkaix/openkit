@@ -26,6 +26,10 @@ import {
   requireCurrentDeploymentAdmin,
   unusablePresentedCredentialError,
 } from './auth/operation-authorizer.js';
+import {
+  type WorkspaceMembershipQuerySelector,
+  withWorkerWorkspaceMembership,
+} from './auth/workspace-membership-worker-read.js';
 import { assertScopeAdmitted } from './bootstrap/readiness.js';
 import { submitConversationFiles } from './conversation-file-routes.js';
 import type { FsStore } from './lib/store.js';
@@ -281,70 +285,89 @@ export function registerRetainedOperationRoutes(input: {
         return;
       }
 
-      const denied = await authorizeOperation(context, route, input);
-      if (denied) {
-        if (denied.status === 403) {
-          const actor = context.get('actor');
-          const unauthenticated = actor
-            ? unusablePresentedCredentialError(input.coreDb, actor)
-            : null;
-          if (unauthenticated)
-            return asApiError(
-              unauthenticated.message,
-              unauthenticated.code,
-              unauthenticated.status
-            );
+      const routeMembershipSelector = (): WorkspaceMembershipQuerySelector | null => {
+        if (route.access.scope !== 'workspace') return null;
+        if (route.access.resolver === 'authorized-workspace-set') return { mode: 'all' };
+        const wsId = resolveWorkspaceId(context, { ...route, access: route.access });
+        return wsId ? { mode: 'workspace', workspaceId: wsId } : { mode: 'all' };
+      };
+      const selector = routeMembershipSelector();
+      const execute = async (): Promise<Response | undefined> => {
+        const denied = await authorizeOperation(context, route, input);
+        if (denied) {
+          if (denied.status === 403) {
+            const actor = context.get('actor');
+            const unauthenticated = actor
+              ? unusablePresentedCredentialError(input.coreDb, actor)
+              : null;
+            if (unauthenticated)
+              return asApiError(
+                unauthenticated.message,
+                unauthenticated.code,
+                unauthenticated.status
+              );
+          }
+          return denied;
         }
-        return denied;
-      }
-      if (input.operationAvailable && !input.operationAvailable(route.operationKey))
-        return asApiError('Resource is unavailable.', 'route_group_unavailable', 403);
-      const access = context.get('workspaceAccess');
-      const workspaceId = access?.kind === 'workspace' ? access.workspaceId : null;
-      if (!workspaceId) {
-        await next();
-        return;
-      }
-      // Eligibility permits the owning quarantine diagnosis, before lifecycle gate refusals.
-      try {
-        assertScopeAdmitted(input.coreDb.dataRoot, 'workspace', workspaceId);
-      } catch (error) {
+        if (input.operationAvailable && !input.operationAvailable(route.operationKey))
+          return asApiError('Resource is unavailable.', 'route_group_unavailable', 403);
+        const access = context.get('workspaceAccess');
+        const workspaceId = access?.kind === 'workspace' ? access.workspaceId : null;
+        if (!workspaceId) {
+          await next();
+          return;
+        }
+        // Eligibility permits the owning quarantine diagnosis, before lifecycle gate refusals.
+        try {
+          assertScopeAdmitted(input.coreDb.dataRoot, 'workspace', workspaceId);
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            'code' in error &&
+            error.code === 'recovery_required' &&
+            'status' in error &&
+            error.status === 409
+          )
+            return asApiError(error.message, error.code, error.status);
+          throw error;
+        }
+        // Capture keeps the Workspace visible and readable. Deletion close still hides it.
         if (
-          error instanceof Error &&
-          'code' in error &&
-          error.code === 'recovery_required' &&
-          'status' in error &&
-          error.status === 409
-        )
-          return asApiError(error.message, error.code, error.status);
-        throw error;
-      }
-      // Capture keeps the Workspace visible and readable. Deletion close still hides it.
-      if (
-        getControlStoreWorkerClient().isWorkspaceLifecycleClosed(input.coreDb.dataRoot, workspaceId)
-      ) {
-        if (route.access.mutating) return frozenWorkspace(workspaceId);
-        return workspaceAccessDenied();
-      }
-      if (!route.access.mutating) {
-        await next();
-        return;
-      }
-      const release = getControlStoreWorkerClient().enterWorkspaceMutation(
-        input.coreDb.dataRoot,
-        workspaceId
-      );
-      if (!release)
-        return frozenWorkspace(
-          workspaceId,
-          context.get('actor'),
-          getControlStoreWorkerClient().isWorkspaceCaptureActive(input.coreDb.dataRoot, workspaceId)
+          getControlStoreWorkerClient().isWorkspaceLifecycleClosed(
+            input.coreDb.dataRoot,
+            workspaceId
+          )
+        ) {
+          if (route.access.mutating) return frozenWorkspace(workspaceId);
+          return workspaceAccessDenied();
+        }
+        if (!route.access.mutating) {
+          await next();
+          return;
+        }
+        const release = getControlStoreWorkerClient().enterWorkspaceMutation(
+          input.coreDb.dataRoot,
+          workspaceId
         );
-      try {
-        await next();
-      } finally {
-        release();
-      }
+        if (!release)
+          return frozenWorkspace(
+            workspaceId,
+            context.get('actor'),
+            getControlStoreWorkerClient().isWorkspaceCaptureActive(
+              input.coreDb.dataRoot,
+              workspaceId
+            )
+          );
+        try {
+          await next();
+        } finally {
+          release();
+        }
+      };
+
+      return selector
+        ? await withWorkerWorkspaceMembership(input.coreDb, selector, execute)
+        : await execute();
     });
   }
 }
@@ -418,7 +441,11 @@ async function authorizeGatewayOperation(
       : workspaceAccessDenied();
   }
 
-  const authorized = authorizeWorkspace(coreDb, actor, workspaceId, access);
+  const authorized = await withWorkerWorkspaceMembership(
+    coreDb,
+    { mode: 'workspace', workspaceId },
+    () => authorizeWorkspace(coreDb, actor, workspaceId, access)
+  );
   if (!authorized) {
     return workspaceAccessDenied();
   }

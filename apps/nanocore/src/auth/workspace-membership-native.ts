@@ -244,6 +244,29 @@ export interface WorkspaceReceiptCommitInput {
   readonly expiresAt: string;
 }
 
+interface StoredWorkspaceReceiptRow {
+  readonly request_key: string;
+  readonly command_name: string;
+  readonly request_id: string;
+  readonly scope_json: string;
+  readonly input_hash: string;
+  readonly response_kind: string;
+  readonly response_id: string | null;
+}
+
+function readWorkspaceCommandReceiptInDb(
+  wsSqlite: Database.Database,
+  key: string
+): StoredWorkspaceReceiptRow | null {
+  const row = wsSqlite
+    .prepare(
+      `SELECT request_key, command_name, request_id, scope_json, input_hash, response_kind, response_id
+       FROM idempotency_requests WHERE request_key = ?`
+    )
+    .get(key) as StoredWorkspaceReceiptRow | undefined;
+  return row ?? null;
+}
+
 function recordWorkspaceCommandReceiptInDb(
   wsSqlite: Database.Database,
   receipt: WorkspaceReceiptCommitInput
@@ -446,6 +469,47 @@ export function writeWorkspaceInvitationInWorkspaceDb(
     throw new Error('Workspace invitation mutation requires a Workspace DB transaction.');
   }
   const nowIso = input.now.toISOString();
+
+  if (input.receipt) {
+    const priorReceipt = readWorkspaceCommandReceiptInDb(wsSqlite, input.receipt.key);
+    if (priorReceipt) {
+      if (
+        priorReceipt.input_hash !== input.receipt.inputHash ||
+        priorReceipt.command_name !== input.receipt.command ||
+        priorReceipt.scope_json !== input.receipt.scopeJson ||
+        !priorReceipt.response_id
+      ) {
+        throw new Error('Workspace command receipt conflicts with an existing original key.');
+      }
+      const replayedInv = wsSqlite
+        .prepare('SELECT * FROM workspace_invitations WHERE invitation_id = ?')
+        .get(priorReceipt.response_id) as WorkspaceInvitationRowData | undefined;
+      if (!replayedInv) {
+        throw new Error('Workspace invitation receipt points to a missing invitation.');
+      }
+      const projectedInv = projectWorkspaceInvitationRow(replayedInv, input.now);
+      if (input.action === 'create') {
+        return { kind: 'created', invitation: projectedInv };
+      }
+      if (input.action === 'accept') {
+        const replayedMember = wsSqlite
+          .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
+          .get(input.workspaceId, input.inviteeUserId) as WorkspaceMemberRowData | undefined;
+        if (!replayedMember) {
+          throw new Error('Workspace accept receipt points to a missing member.');
+        }
+        return {
+          kind: 'accepted',
+          invitation: projectedInv,
+          member: projectWorkspaceMemberRow(replayedMember, input.ownerUserId),
+        };
+      }
+      if (input.action === 'decline') {
+        return { kind: 'declined', invitation: projectedInv };
+      }
+      return { kind: 'revoked', invitation: projectedInv };
+    }
+  }
 
   if (input.action === 'create') {
     const existingMember = wsSqlite
@@ -687,6 +751,29 @@ export function removeWorkspaceMemberInWorkspaceDb(
 ): WorkspaceMemberRemoveResult {
   if (!wsSqlite.inTransaction) {
     throw new Error('Workspace membership removal requires a Workspace DB transaction.');
+  }
+  if (input.receipt) {
+    const priorReceipt = readWorkspaceCommandReceiptInDb(wsSqlite, input.receipt.key);
+    if (priorReceipt) {
+      if (
+        priorReceipt.input_hash !== input.receipt.inputHash ||
+        priorReceipt.command_name !== input.receipt.command ||
+        priorReceipt.scope_json !== input.receipt.scopeJson ||
+        priorReceipt.response_id !== input.memberUserId
+      ) {
+        throw new Error('Workspace command receipt conflicts with an existing original key.');
+      }
+      const replayedMember = wsSqlite
+        .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
+        .get(input.workspaceId, input.memberUserId) as WorkspaceMemberRowData | undefined;
+      if (!replayedMember) {
+        throw new Error('Workspace removal receipt points to a missing member.');
+      }
+      return {
+        kind: 'removed',
+        member: projectWorkspaceMemberRow(replayedMember, input.ownerUserId),
+      };
+    }
   }
   if (input.memberUserId === input.ownerUserId) {
     return { kind: 'owner_transfer_required' };

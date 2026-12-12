@@ -10,7 +10,11 @@ import {
   requireAdministratorOperation,
 } from '../auth/operation-authorizer.js';
 import { applyControlUserDisable } from '../auth/user-disable-native.js';
-import { registerWorkspaceMembershipNativeWorker } from '../auth/workspace-membership-native.js';
+import {
+  readWorkspaceMembershipSnapshotInWorker,
+  registerWorkspaceMembershipNativeWorker,
+  scanWorkspaceMembershipsInWorker,
+} from '../auth/workspace-membership-native.js';
 
 registerWorkspaceMembershipNativeWorker();
 
@@ -40,6 +44,7 @@ import { commandInputHash, presentControlFacts } from './control-store-input.js'
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
 import type { CoreDb } from './db.js';
+import { readWorkspaceLifecycle } from './lifecycle-commit-p03.js';
 import {
   type ControlCoreSharing,
   type ControlCoreSharingResult,
@@ -190,7 +195,10 @@ function audit(
 /** Selects a retained original result without producing another effect or Audit. */
 function replay(
   db: CoreDb,
-  input: Exclude<ControlCoreSharing, { command: 'user.disable' | 'workspace.retire-quarantined' }>,
+  input: Exclude<
+    ControlCoreSharing,
+    { command: 'user.disable' | 'workspace.retire-quarantined' | 'workspace.membership.query' }
+  >,
   id: string
 ): ControlCoreSharingResult {
   switch (input.command) {
@@ -232,6 +240,64 @@ export function applyControlCoreSharing(
 ): ControlCoreSharingResult {
   assertControlProductWriter(db.sqlite);
   const input = ControlCoreSharingSchema.parse(value);
+  if (input.command === 'workspace.membership.query') {
+    const toWire = (snapshot: {
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly generation: number;
+      readonly members: readonly {
+        readonly workspace_id: string;
+        readonly user_id: string;
+        readonly status: 'active' | 'removed';
+        readonly invitation_id: string | null;
+        readonly joined_at: string;
+        readonly removed_at: string | null;
+        readonly revision: number;
+        readonly created_at: string;
+        readonly updated_at: string;
+      }[];
+      readonly invitations: readonly {
+        readonly invitation_id: string;
+        readonly workspace_id: string;
+        readonly invitee_user_id: string;
+        readonly inviter_user_id: string;
+        readonly status: 'pending' | 'accepted' | 'declined' | 'revoked';
+        readonly expires_at: string;
+        readonly accepted_at: string | null;
+        readonly declined_at: string | null;
+        readonly revoked_at: string | null;
+        readonly revision: number;
+        readonly created_at: string;
+        readonly updated_at: string;
+      }[];
+    }) => ({
+      dataRoot: snapshot.dataRoot,
+      workspaceId: snapshot.workspaceId,
+      generation: snapshot.generation,
+      members: [...snapshot.members],
+      invitations: [...snapshot.invitations],
+    });
+    if (input.mode === 'workspace' && input.targetWorkspaceId) {
+      const lifecycle = readWorkspaceLifecycle(db.sqlite, input.targetWorkspaceId);
+      const snapshot =
+        lifecycle &&
+        (lifecycle.state === 'active' ||
+          lifecycle.state === 'archiving' ||
+          lifecycle.state === 'archived') &&
+        lifecycle.generation !== null
+          ? readWorkspaceMembershipSnapshotInWorker(
+              db.dataRoot,
+              input.targetWorkspaceId,
+              lifecycle.generation
+            )
+          : null;
+      return { kind: 'membership-snapshots', value: snapshot ? [toWire(snapshot)] : [] };
+    }
+    return {
+      kind: 'membership-snapshots',
+      value: scanWorkspaceMembershipsInWorker(db.sqlite, db.dataRoot).map(toWire),
+    };
+  }
   if (input.command === 'user.disable') return applyControlUserDisable(db, input);
   if (input.command === 'workspace.retire-quarantined')
     return {
@@ -363,7 +429,10 @@ export function applyControlCoreSharing(
     createdAt: receipt.createdAt,
     expiresAt: receipt.expiresAt,
   };
-  let result: Exclude<ControlCoreSharingResult, { kind: 'user' | 'retirement' }>;
+  let result: Exclude<
+    ControlCoreSharingResult,
+    { kind: 'user' | 'retirement' | 'membership-snapshots' }
+  >;
   switch (command) {
     case 'workspace.invitation.create': {
       requireNoAudit(db, command, actorId, request.requestId, undefined, input.workspaceId);
