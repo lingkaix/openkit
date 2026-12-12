@@ -7762,7 +7762,6 @@
       "apps/nanocore/src/auth/identity.ts|Actor": 1,
       "apps/nanocore/src/auth/operation-authorizer.ts|DeploymentAdminRequiredError": 1,
       "apps/nanocore/src/auth/operation-authorizer.ts|currentWorkspaceAuthority": 1,
-      "apps/nanocore/src/auth/operation-authorizer.ts|evaluateProductAuthorization": 1,
       "apps/nanocore/src/auth/operation-authorizer.ts|isCurrentDeploymentAdministrator": 1,
       "apps/nanocore/src/auth/operation-authorizer.ts|isWorkspaceOperationAuthorized": 1,
       "apps/nanocore/src/auth/operation-authorizer.ts|requireAdministratorOperation": 1,

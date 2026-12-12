@@ -12,7 +12,6 @@ import {
   publishCanonicalPath,
   publishDurableFile,
   readCanonicalPathIdentity,
-  removeAuthoredFileSync,
   removePrivateTree,
   syncCanonicalDirectory,
   syncCanonicalTreeAsync,
@@ -53,7 +52,6 @@ import {
   readWorkspaceRestoreInventory,
   recordWorkspaceRestoreCandidate,
   runWorkspaceLifecycleExclusive,
-  workspaceDbPath,
   workspaceLifecycleConflict,
 } from './workspace-lifecycle.js';
 import {
@@ -352,7 +350,6 @@ export async function restoreArchivedWorkspace(
     )
       throw workspaceLifecycleConflict(RESTORE_PREDECESSOR_REQUIRED);
 
-    const previousPath = workspaceDbPath(dataRoot, workspaceId);
     const deploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
     const snapshotSource = owned.sourceBundle
       ? undefined
@@ -541,12 +538,6 @@ export async function restoreArchivedWorkspace(
         actor
       );
       invalidateWorkspaceMembershipSnapshot(dataRoot, workspaceId);
-      try {
-        removeAuthoredFileSync(previousPath);
-        syncCanonicalDirectory(dirname(previousPath));
-      } catch {
-        // Retained predecessor generation stays unreachable after W1.
-      }
       return result;
     } catch (error) {
       const committed = readReceipt();

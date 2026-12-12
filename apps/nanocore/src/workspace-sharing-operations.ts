@@ -34,7 +34,6 @@ import { invalidateWorkspaceMembershipSnapshot } from './auth/identity-port.js';
 import {
   currentWorkspaceAuthority,
   DeploymentAdminRequiredError,
-  evaluateProductAuthorization,
   isCurrentDeploymentAdministrator,
   isWorkspaceOperationAuthorized,
   requireAdministratorOperation,
@@ -43,6 +42,7 @@ import type { DisabledCanonicalUser } from './auth/user-lifecycle.js';
 import { refuseScope, scopeAdmissionFailures } from './bootstrap/readiness.js';
 import {
   type CommandRequestRecord,
+  type CommandRequestScope,
   commandRequestExpiresAt,
   commandRequestKey,
   type FsStore,
@@ -95,6 +95,57 @@ import {
 /** Stable Core scope selector shared by every Stage 5 lifecycle receipt. */
 const CORE_RECEIPT_OWNER = { coreId: 'server' } as const;
 
+/** Runs one Workspace-owned sharing command with in-flight collapse while delegating durable receipt authority to the Workspace DB transaction on the Storage Worker. */
+async function runWorkspaceSharingIdempotentCommand<T>(options: {
+  readonly store: FsStore;
+  readonly inflightCommands: WeakMap<FsStore, Map<string, InflightIdempotentCommand>>;
+  readonly command:
+    | 'workspace.invitation.create'
+    | 'workspace.invitation.accept'
+    | 'workspace.invitation.decline'
+    | 'workspace.invitation.revoke'
+    | 'workspace.member.remove'
+    | 'workspace.leave';
+  readonly requestId: string;
+  readonly scope: CommandRequestScope;
+  readonly input: unknown;
+  readonly responseKind: 'workspace_invitation' | 'workspace_member';
+  readonly execute: (receipt: IdempotentCommandReceipt) => Promise<T>;
+}): Promise<T> {
+  const inputHash = commandInputHash(options.input);
+  const key = commandRequestKey(options.command, options.requestId, options.scope);
+  let inflight = options.inflightCommands.get(options.store);
+  if (!inflight) {
+    inflight = new Map();
+    options.inflightCommands.set(options.store, inflight);
+  }
+  const prior = inflight.get(key);
+  if (prior) {
+    if (prior.inputHash !== inputHash) throw new IdempotencyKeyConflictError();
+    return (await prior.promise) as T;
+  }
+  const createdAt = new Date().toISOString();
+  const receipt: IdempotentCommandReceipt = {
+    key,
+    command: options.command,
+    requestId: options.requestId,
+    scope: { ...options.scope },
+    inputHash,
+    responseKind: options.responseKind,
+    createdAt,
+    expiresAt: commandRequestExpiresAt(createdAt),
+  };
+  const promise = options.execute(receipt);
+  inflight.set(key, { inputHash, promise });
+  try {
+    return await promise;
+  } finally {
+    if (inflight.get(key)?.promise === promise) {
+      inflight.delete(key);
+    }
+  }
+}
+
 /** Submits only a complete Core sharing tuple after existing public admission and readonly preparation. */
 async function executeCoreSharing<T>(
   coreDb: CoreDb,
@@ -127,15 +178,16 @@ async function executeCoreSharing<T>(
     const current = getWorkspaceInvitation(coreDb, snapshot.invitationId);
     if (
       !current ||
-      !currentWorkspaceAuthority(
-        coreDb,
-        current.workspaceId,
-        { kind: 'user', id: current.inviterUserId },
-        'membership.manage',
-        true,
-        undefined,
-        { retainedPolicyAuthor: true, dependencyFailure: 'throw' }
-      )
+      (current.effectiveStatus === 'pending' &&
+        !currentWorkspaceAuthority(
+          coreDb,
+          current.workspaceId,
+          { kind: 'user', id: current.inviterUserId },
+          'membership.manage',
+          true,
+          undefined,
+          { retainedPolicyAuthor: true, dependencyFailure: 'throw' }
+        ))
     )
       throw accessDenied();
   }
@@ -230,9 +282,8 @@ export function createWorkspaceSharingOperationImplementations(
           )
         );
         requireShareableWorkspace(coreDb, workspaceId);
-        const invitation = await runIdempotentCommand({
+        const invitation = await runWorkspaceSharingIdempotentCommand({
           command: 'workspace.invitation.create',
-          receiptDb: coreDb,
           execute: (receipt) =>
             executeCoreSharing<WorkspaceInvitation>(
               coreDb,
@@ -248,13 +299,7 @@ export function createWorkspaceSharingOperationImplementations(
             ),
           inflightCommands,
           input: request,
-          replay: (record) => {
-            const replayed = requireReceiptInvitation(coreDb, record);
-            assertWorkspaceLineage(value.workspaceId, replayed.workspaceId);
-            return replayed;
-          },
           requestId: request.requestId,
-          responseId: (result) => result.invitationId,
           responseKind: 'workspace_invitation',
           scope: { ...CORE_RECEIPT_OWNER, actorId, targetWorkspaceId: workspaceId },
           store,
@@ -427,24 +472,12 @@ export function createWorkspaceSharingOperationImplementations(
             )
           )
         );
-        const scope = {
-          ...CORE_RECEIPT_OWNER,
-          actorId,
-          targetUserId: actorId,
-          targetWorkspaceId: workspaceId,
-        };
-        const receipt = store.getCommandRequest(
-          'workspace.leave',
-          request.requestId,
-          scope,
-          coreDb
-        );
         const currentlyAuthorized = isWorkspaceOperationAuthorized(coreDb, actor, workspaceId, {
           mutating: true,
           policyOperation: 'workspace.leave',
         });
-        const exactReceipt = isExactLeaveReceipt(coreDb, receipt, workspaceId, actorId);
-        if ((receipt && !exactReceipt) || (!currentlyAuthorized && !exactReceipt)) {
+        const removedSelf = getWorkspaceMember(coreDb, workspaceId, actorId)?.status === 'removed';
+        if (!currentlyAuthorized && !removedSelf) {
           throw accessDenied();
         }
         const member = await runMemberMutation({
@@ -918,13 +951,12 @@ interface RunInvitationTransitionInput {
   readonly actor: Actor;
 }
 
-/** Runs one invitation terminal transition through the shared Core receipt boundary. */
+/** Runs one invitation terminal transition through the Workspace DB receipt boundary. */
 async function runInvitationTransition(
   input: RunInvitationTransitionInput
 ): Promise<WorkspaceInvitation> {
-  return runIdempotentCommand({
+  return runWorkspaceSharingIdempotentCommand({
     command: input.action,
-    receiptDb: input.coreDb,
     execute: (receipt) =>
       executeCoreSharing<WorkspaceInvitation>(
         input.coreDb,
@@ -948,26 +980,7 @@ async function runInvitationTransition(
       ),
     inflightCommands: input.inflightCommands,
     input: input.request,
-    replay: (record) => {
-      const invitation = requireReceiptInvitation(input.coreDb, record);
-      if (
-        invitation.invitationId !== input.invitationId ||
-        (input.workspaceId !== undefined && invitation.workspaceId !== input.workspaceId) ||
-        (input.workspaceId === undefined &&
-          evaluateProductAuthorization(
-            input.coreDb,
-            input.actor,
-            { kind: 'invitation', invitationId: input.invitationId },
-            'invitation.respond',
-            true
-          ).effect !== 'allow')
-      ) {
-        throw accessDenied();
-      }
-      return invitation;
-    },
     requestId: input.request.requestId,
-    responseId: (result) => result.invitationId,
     responseKind: 'workspace_invitation',
     scope: {
       ...CORE_RECEIPT_OWNER,
@@ -1005,11 +1018,10 @@ interface RunMemberMutationInput {
   readonly workspaceId: string;
 }
 
-/** Runs one membership mutation through the shared Core receipt boundary. */
+/** Runs one membership mutation through the Workspace DB receipt boundary. */
 async function runMemberMutation(input: RunMemberMutationInput): Promise<WorkspaceMember> {
-  return runIdempotentCommand({
+  return runWorkspaceSharingIdempotentCommand({
     command: input.action,
-    receiptDb: input.coreDb,
     execute: (receipt) =>
       executeCoreSharing<WorkspaceMember>(
         input.coreDb,
@@ -1026,12 +1038,7 @@ async function runMemberMutation(input: RunMemberMutationInput): Promise<Workspa
       ),
     inflightCommands: input.inflightCommands,
     input: input.request,
-    replay: (record) => {
-      requireReceiptPointer(record, 'workspace_member', input.memberUserId);
-      return requireReceiptMember(input.coreDb, input.workspaceId, input.memberUserId);
-    },
     requestId: input.request.requestId,
-    responseId: (result) => result.userId,
     responseKind: 'workspace_member',
     scope: {
       ...CORE_RECEIPT_OWNER,
@@ -1212,21 +1219,6 @@ export function recordLifecycleAudit(coreDb: CoreDb, input: LifecycleAuditInput)
   });
 }
 
-/** Reads one invitation pointer for central receipt replay. */
-function requireReceiptInvitation(
-  coreDb: CoreDb,
-  record: CommandRequestRecord
-): WorkspaceInvitation {
-  if (record.response.kind !== 'workspace_invitation') {
-    throw recoveryRequired();
-  }
-  const invitation = getWorkspaceInvitation(coreDb, record.response.id);
-  if (!invitation) {
-    throw recoveryRequired();
-  }
-  return invitation;
-}
-
 /** Requires one receipt to retain its exact resource-pointer contract. */
 function requireReceiptPointer(
   record: CommandRequestRecord,
@@ -1236,19 +1228,6 @@ function requireReceiptPointer(
   if (record.response.kind !== kind || record.response.id !== id) {
     throw recoveryRequired();
   }
-}
-
-/** Reads one membership pointer for central receipt replay. */
-function requireReceiptMember(
-  coreDb: CoreDb,
-  workspaceId: string,
-  userId: string
-): WorkspaceMember {
-  const member = getWorkspaceMember(coreDb, workspaceId, userId);
-  if (!member) {
-    throw recoveryRequired();
-  }
-  return member;
 }
 
 /** Reads one safe recovery projection for central receipt replay. */
@@ -1280,20 +1259,6 @@ export function requireDisabledUser(
   return DisableUserResponseSchema.parse({
     user: { disabledAt: row.disabledAt, status: 'disabled', userId: row.userId },
   }).user;
-}
-
-/** Checks the sole bounded post-leave receipt replay exception. */
-function isExactLeaveReceipt(
-  coreDb: CoreDb,
-  receipt: CommandRequestRecord | null,
-  workspaceId: string,
-  actorId: string
-): boolean {
-  if (!receipt || receipt.response.kind !== 'workspace_member' || receipt.response.id !== actorId) {
-    return false;
-  }
-  const member = getWorkspaceMember(coreDb, workspaceId, actorId);
-  return member?.status === 'removed';
 }
 
 /** Returns the uniform missing-receipt recovery failure. */

@@ -244,7 +244,7 @@ export interface WorkspaceReceiptCommitInput {
   readonly expiresAt: string;
 }
 
-interface StoredWorkspaceReceiptRow {
+export interface StoredWorkspaceReceiptRow {
   readonly request_key: string;
   readonly command_name: string;
   readonly request_id: string;
@@ -252,6 +252,7 @@ interface StoredWorkspaceReceiptRow {
   readonly input_hash: string;
   readonly response_kind: string;
   readonly response_id: string | null;
+  readonly expires_at: string | null;
 }
 
 function readWorkspaceCommandReceiptInDb(
@@ -260,11 +261,32 @@ function readWorkspaceCommandReceiptInDb(
 ): StoredWorkspaceReceiptRow | null {
   const row = wsSqlite
     .prepare(
-      `SELECT request_key, command_name, request_id, scope_json, input_hash, response_kind, response_id
+      `SELECT request_key, command_name, request_id, scope_json, input_hash, response_kind, response_id, expires_at
        FROM idempotency_requests WHERE request_key = ?`
     )
     .get(key) as StoredWorkspaceReceiptRow | undefined;
   return row ?? null;
+}
+
+/** Reads one non-expired Workspace-owned idempotency receipt from the selected generation on Worker. */
+export function readWorkspaceCommandReceiptInWorker(
+  dataRoot: string,
+  workspaceId: string,
+  generation: number,
+  key: string,
+  referenceTime: string
+): StoredWorkspaceReceiptRow | null {
+  const sqlite = getOrOpenWorkerReadHandle(dataRoot, workspaceId, generation);
+  if (!sqlite) return null;
+  try {
+    const row = readWorkspaceCommandReceiptInDb(sqlite, key);
+    if (!row) return null;
+    if (row.expires_at !== null && row.expires_at <= referenceTime) return null;
+    return row;
+  } catch {
+    closeWorkspaceMembershipReaderHandle(dataRoot, workspaceId);
+    return null;
+  }
 }
 
 function recordWorkspaceCommandReceiptInDb(

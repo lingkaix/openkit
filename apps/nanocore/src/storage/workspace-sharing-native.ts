@@ -11,6 +11,7 @@ import {
 } from '../auth/operation-authorizer.js';
 import { applyControlUserDisable } from '../auth/user-disable-native.js';
 import {
+  readWorkspaceCommandReceiptInWorker,
   readWorkspaceMembershipSnapshotInWorker,
   reconcileRestoredWorkspaceMembershipInDb,
   registerWorkspaceMembershipNativeWorker,
@@ -55,6 +56,63 @@ import {
   type ControlCoreSharingResult,
   ControlCoreSharingSchema,
 } from './workspace-sharing-codecs.js';
+
+/** Workspace-only sharing mutations store their idempotency receipt exclusively in Workspace DB. */
+function isWorkspaceOnlySharingCommand(command: ControlCoreSharing['command']): boolean {
+  return (
+    command === 'workspace.invitation.create' ||
+    command === 'workspace.invitation.accept' ||
+    command === 'workspace.invitation.decline' ||
+    command === 'workspace.invitation.revoke' ||
+    command === 'workspace.member.remove' ||
+    command === 'workspace.leave'
+  );
+}
+
+function readPriorWorkspaceSharingReceipt(
+  db: CoreDb,
+  input: Extract<
+    ControlCoreSharing,
+    {
+      command:
+        | 'workspace.invitation.create'
+        | 'workspace.invitation.accept'
+        | 'workspace.invitation.decline'
+        | 'workspace.invitation.revoke'
+        | 'workspace.member.remove'
+        | 'workspace.leave';
+    }
+  >
+): {
+  readonly command: string;
+  readonly requestId: string;
+  readonly scope: Record<string, string>;
+  readonly inputHash: string;
+  readonly response: { readonly kind: string; readonly id: string };
+} | null {
+  const targetWorkspaceId =
+    'workspaceId' in input
+      ? input.workspaceId
+      : getWorkspaceInvitation(db, input.invitationId)?.workspaceId;
+  if (!targetWorkspaceId) return null;
+  const lifecycle = readWorkspaceLifecycle(db.sqlite, targetWorkspaceId);
+  if (!lifecycle || lifecycle.generation === null) return null;
+  const row = readWorkspaceCommandReceiptInWorker(
+    db.dataRoot,
+    targetWorkspaceId,
+    lifecycle.generation,
+    input.receipt.key,
+    input.receipt.createdAt
+  );
+  if (!row) return null;
+  return {
+    command: row.command_name,
+    requestId: row.request_id,
+    scope: JSON.parse(row.scope_json) as Record<string, string>,
+    inputHash: row.input_hash,
+    response: { kind: row.response_kind, id: row.response_id ?? '' },
+  };
+}
 
 /** The existing non-enumerating Core authorization refusal. */
 function denied(): never {
@@ -389,7 +447,23 @@ export function applyControlCoreSharing(
     ('workspace' in input && input.workspace.id !== input.workspaceId)
   )
     throw new ControlProductPreconditionError();
-  const prior = getCommandRequestRecordFromDb(db, receipt.key, receipt.createdAt);
+  const prior = isWorkspaceOnlySharingCommand(command)
+    ? readPriorWorkspaceSharingReceipt(
+        db,
+        input as Extract<
+          ControlCoreSharing,
+          {
+            command:
+              | 'workspace.invitation.create'
+              | 'workspace.invitation.accept'
+              | 'workspace.invitation.decline'
+              | 'workspace.invitation.revoke'
+              | 'workspace.member.remove'
+              | 'workspace.leave';
+          }
+        >
+      )
+    : getCommandRequestRecordFromDb(db, receipt.key, receipt.createdAt);
   // The public admission may precede other queued Core commands; use current native facts again.
   if (command === 'workspace.access.recover') {
     try {
@@ -735,18 +809,20 @@ export function applyControlCoreSharing(
       break;
     }
   }
-  const id =
-    result.kind === 'invitation'
-      ? result.value.invitationId
-      : result.kind === 'member'
-        ? result.value.userId
-        : result.kind === 'workspace'
-          ? result.value.workspace.id
-          : result.value.workspaceId;
-  recordControlCommandRequestRecordInDb(db, {
-    ...receipt,
-    scope: expectedScope,
-    response: { kind: receipt.responseKind, id },
-  });
+  if (!isWorkspaceOnlySharingCommand(command)) {
+    const id =
+      result.kind === 'invitation'
+        ? result.value.invitationId
+        : result.kind === 'member'
+          ? result.value.userId
+          : result.kind === 'workspace'
+            ? result.value.workspace.id
+            : result.value.workspaceId;
+    recordControlCommandRequestRecordInDb(db, {
+      ...receipt,
+      scope: expectedScope,
+      response: { kind: receipt.responseKind, id },
+    });
+  }
   return result;
 }
