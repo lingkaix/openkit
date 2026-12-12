@@ -22,12 +22,10 @@ import {
 import { ProviderRegistry } from '../providers/registry.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
+import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
 import { readWorkspaceLifecycleAtRoot } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import { vaultEpochFenceOccurrence } from '../storage/nanohost-epoch-invalidation.js';
-import { readNanoHostEpochInvalidation } from '../storage/nanohost-epoch-invalidation-native.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
-import { storageRequestId } from '../storage/storage-owner.js';
 import {
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
@@ -549,6 +547,14 @@ describe('S6 incarnation ownership, transport recovery, and capacity-one witness
     const polled = await fixture.post(fixture.deletePath, {});
     expect(polled.status).toBe(200);
 
+    if (loss === 'expired lease') {
+      const expired = await transitionAdmittedNanoHostRuntimeTarget(fixture.nativeStorage.value, {
+        kind: 'lease-expired',
+        targetId: fixture.target.targetId,
+        observedAt: new Date(Date.now() + 300_000).toISOString(),
+      });
+      expect(expired).toMatchObject({ state: 'ready', value: { ready: false } });
+    }
     // S6 Card C + W9: a bare historical `{state: "deleted"}` without proofKind (`exact` | `epoch-fenced`)
     // and canonical scope must NOT be accepted as a positive physical stop proof.
     const bareDeletedReply = {
@@ -566,38 +572,59 @@ describe('S6 incarnation ownership, transport recovery, and capacity-one witness
     void pending.catch(() => undefined);
   });
 
-  it('W9: successor Epoch fence carries canonical hepoch_ readiness and Stopped(epoch-fenced) proof to S5 without executing S5 covering release, close, or GC', async () => {
-    const fixture = await createTransportWitnessFixture();
-    const firstGeneration = fixture.generation;
-    // S6 Card C + W9: advance from E1 to E2 using canonical `hepoch_<uuidv7>` on authenticated readiness.
-    const e2Readiness = await fixture.successor(HEPOCH_TWO);
-    expect(
-      e2Readiness.status,
-      `S6 W9: authenticated readiness must accept canonical hepoch_<uuidv7>, got HTTP ${e2Readiness.status} body=${e2Readiness.body}`
-    ).toBe(204);
+  it.each(['changed boot ID', 'expired lease'] as const)(
+    'W9: successor Epoch fence carries original proof to S5 without executing S5 release (%s)',
+    async (loss) => {
+      const fixture = await createTransportWitnessFixture();
+      const firstGeneration = fixture.generation;
+      if (loss === 'expired lease') {
+        const expired = await transitionAdmittedNanoHostRuntimeTarget(fixture.nativeStorage.value, {
+          kind: 'lease-expired',
+          targetId: fixture.target.targetId,
+          observedAt: new Date(Date.now() + 300_000).toISOString(),
+        });
+        expect(expired).toMatchObject({ state: 'ready', value: { ready: false } });
+      }
+      // S6 Card C + W9: advance from E1 to E2 using canonical `hepoch_<uuidv7>` on authenticated readiness.
+      const e2Readiness = await fixture.successor(HEPOCH_TWO);
+      expect(
+        e2Readiness.status,
+        `S6 W9: authenticated readiness must accept canonical hepoch_<uuidv7>, got HTTP ${e2Readiness.status} body=${e2Readiness.body}`
+      ).toBe(204);
 
-    // Verify M7 retains the applied Epoch-fence receipt for S5 while O18 stays held (not released by S6).
-    const targetAfter = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-      getNanoHostRuntimeTarget({ sqlite }, fixture.target.targetId)
-    );
-    expect(targetAfter?.physicalEpoch).toBe(HEPOCH_TWO);
-    const sessionAfter = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-      getWorkerBackendSession({ sqlite }, fixture.leaseId)
-    );
-    expect(sessionAfter?.state).toBe('cleanup-pending');
-    const fenceRequestId = storageRequestId(
-      vaultEpochFenceOccurrence({
+      // Verify M7 retains the applied Epoch-fence receipt for S5 while O18 stays held (not released by S6).
+      const targetAfter = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+        getNanoHostRuntimeTarget({ sqlite }, fixture.target.targetId)
+      );
+      expect(targetAfter?.physicalEpoch).toBe(HEPOCH_TWO);
+      const sessionAfter = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+        getWorkerBackendSession({ sqlite }, fixture.leaseId)
+      );
+      expect(sessionAfter?.state).toBe('cleanup-pending');
+      const original = {
         deploymentId: fixture.target.deploymentId,
         runtimeTargetId: fixture.target.targetId,
         physicalEpoch: HEPOCH_ONE,
-        generation: String(firstGeneration),
-      })
-    );
-    const fence = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-      readNanoHostEpochInvalidation(sqlite, fenceRequestId)
-    );
-    expect(fence).not.toBeNull();
-  });
+        minimumGeneration: firstGeneration,
+      };
+      const fence = readAppliedNanoHostPhysicalEpochFence(fixture.coreDb, original, null);
+      expect(fence).toEqual({
+        coveredGeneration: firstGeneration,
+        fencedByEpoch: HEPOCH_TWO,
+        receipt: { receiptDigest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/) },
+      });
+      expect(
+        readAppliedNanoHostPhysicalEpochFence(
+          fixture.coreDb,
+          original,
+          fence!.receipt.receiptDigest
+        )
+      ).toEqual(fence);
+      expect(
+        readAppliedNanoHostPhysicalEpochFence(fixture.coreDb, original, 'f'.repeat(64))
+      ).toBeNull();
+    }
+  );
 
   it('W10: serial same-Epoch exact stop preserves canonical hepoch_ and admits B under a fresh canonical sbxi_ while successor-Epoch cut holds its slot', async () => {
     const fixture = await createTransportWitnessFixture();
