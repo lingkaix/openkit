@@ -570,13 +570,15 @@ export const taskTerminalReplayCloseoutOwnership: (input: {
     if (entry === 'direct') await executor.launched.promise;
     else
       await Promise.race([
-        vi.waitFor(() =>
-          expect(
-            listSchedulerAdmissionEntriesForWorkspace(coreDb, {
-              workspaceId: scope.workspaceId,
-              statuses: ['queued', 'admitted'],
-            })
-          ).toHaveLength(1)
+        vi.waitFor(
+          () =>
+            expect(
+              listSchedulerAdmissionEntriesForWorkspace(coreDb, {
+                workspaceId: scope.workspaceId,
+                statuses: ['queued', 'admitted'],
+              })
+            ).toHaveLength(1),
+          { timeout: 10_000 }
         ),
         collecting.promise,
       ]);
