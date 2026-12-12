@@ -40,6 +40,10 @@ export interface RecurringScheduleServiceInput {
   readonly agentWorkPaused?: () => boolean;
   readonly schedules: AutomationStore;
   readonly store: FsStore;
+  readonly withWorkspaceMembership?: <T>(
+    workspaceId: string,
+    run: () => T | Promise<T>
+  ) => Promise<T>;
   /** Resolve or revalidate exact selections; never launch workers, call providers or mutate repositories. */
   readonly prepare: (occurrence: RecurringOccurrence) => Promise<RecurringPreparation>;
   /** Finite local KM admission after Worker candidates; detach Provider execution and retain visible outcomes through its Turn owner. */
@@ -73,6 +77,8 @@ export function startRecurringScheduleService(
   const now = input.now ?? (() => new Date().toISOString());
   let stopped = false;
   let running: Promise<void> | undefined;
+  const withMembership: NonNullable<RecurringScheduleServiceInput['withWorkspaceMembership']> =
+    input.withWorkspaceMembership ?? (async (_workspaceId, run) => await run());
   const scan = async () => {
     inspectRecurringPublicationSettlements(db.dataRoot, input.onError);
     if (input.agentWorkPaused?.()) return;
@@ -87,54 +93,59 @@ export function startRecurringScheduleService(
       );
       if (!release) continue;
       try {
-        let preparation = validateCurrent(occurrence);
-        const staged =
-          occurrence.inputRef || !preparation
-            ? findStagedRecurringQueueInput(db.dataRoot, occurrence)
-            : null;
-        preparation ??= staged?.preparation;
-        if (!preparation) {
-          try {
-            preparation = await input.prepare(occurrence);
-          } catch (error) {
-            input.onError?.(error);
-            preparation = { kind: 'recovery_required' };
+        await withMembership(occurrence.workspaceId, async () => {
+          let preparation = validateCurrent(occurrence);
+          const staged =
+            occurrence.inputRef || !preparation
+              ? findStagedRecurringQueueInput(db.dataRoot, occurrence)
+              : null;
+          preparation ??= staged?.preparation;
+          if (!preparation) {
+            try {
+              preparation = await input.prepare(occurrence);
+            } catch (error) {
+              input.onError?.(error);
+              preparation = { kind: 'recovery_required' };
+            }
+            if (
+              (preparation.kind === 'ready' || preparation.kind === 'failure') &&
+              preparation.payload
+            ) {
+              const payload = RecurringAdmissionPayloadSchema.safeParse(preparation.payload);
+              preparation = payload.success
+                ? { ...preparation, payload: payload.data }
+                : { kind: 'failure', code: 'invalid_input' };
+            }
           }
+          if (stopped || input.agentWorkPaused?.()) return;
+          // Existing queue acceptance alone cannot authorize another initial publication attempt.
+          const queueAlreadyAccepted = db.sqlite
+            .prepare('SELECT 1 FROM scheduler_admission_entries WHERE request_id = ? LIMIT 1')
+            .get(occurrence.requestId);
+          const inputRef =
+            !queueAlreadyAccepted && preparation.kind === 'ready'
+              ? (staged?.inputRef ??
+                (await stageRecurringQueueInput(db.dataRoot, occurrence, preparation)))
+              : undefined;
+          if (stopped || input.agentWorkPaused?.()) return;
+          const prepared = preparation;
+          const accepted = await withMembership(occurrence.workspaceId, () =>
+            input.schedules.commitAttempt(
+              occurrence.id,
+              occurrence.definitionRevision,
+              prepared,
+              () => (input.agentWorkPaused?.() ? undefined : validateCurrent(occurrence)),
+              inputRef
+            )
+          );
           if (
-            (preparation.kind === 'ready' || preparation.kind === 'failure') &&
-            preparation.payload
+            !queueAlreadyAccepted &&
+            accepted?.state === 'admission-accepted' &&
+            accepted.queueEntryId
           ) {
-            const payload = RecurringAdmissionPayloadSchema.safeParse(preparation.payload);
-            preparation = payload.success
-              ? { ...preparation, payload: payload.data }
-              : { kind: 'failure', code: 'invalid_input' };
+            await publishAcceptedTurn(requireSchedulerAdmissionEntry(db, accepted.queueEntryId));
           }
-        }
-        if (stopped || input.agentWorkPaused?.()) return;
-        // Existing queue acceptance alone cannot authorize another initial publication attempt.
-        const queueAlreadyAccepted = db.sqlite
-          .prepare('SELECT 1 FROM scheduler_admission_entries WHERE request_id = ? LIMIT 1')
-          .get(occurrence.requestId);
-        const inputRef =
-          !queueAlreadyAccepted && preparation.kind === 'ready'
-            ? (staged?.inputRef ??
-              (await stageRecurringQueueInput(db.dataRoot, occurrence, preparation)))
-            : undefined;
-        if (stopped || input.agentWorkPaused?.()) return;
-        const accepted = await input.schedules.commitAttempt(
-          occurrence.id,
-          occurrence.definitionRevision,
-          preparation,
-          () => (input.agentWorkPaused?.() ? undefined : validateCurrent(occurrence)),
-          inputRef
-        );
-        if (
-          !queueAlreadyAccepted &&
-          accepted?.state === 'admission-accepted' &&
-          accepted.queueEntryId
-        ) {
-          await publishAcceptedTurn(requireSchedulerAdmissionEntry(db, accepted.queueEntryId));
-        }
+        });
       } catch (error) {
         // Only committed outcomes count. An unexpected Core/preparation result is inspected
         // by its owner and is never converted to a claim that an external effect did not happen.
@@ -260,7 +271,7 @@ export function startRecurringScheduleService(
         startedAt
       );
     };
-    const settlement = (async () => {
+    const settlement = withMembership(entry.workspaceId, async () => {
       if (
         deferredPublicationState(entry, deferred) !== 'ready' ||
         publicationExpired(publicationGuard)
@@ -276,7 +287,9 @@ export function startRecurringScheduleService(
       const occurrence = consumed.occurrence;
       await input.schedules.withSchedulePublication(occurrence.scheduleId, async () => {
         if (publicationExpired(publicationGuard)) return;
-        const state = deferredPublicationState(entry, occurrence);
+        const state = await withMembership(entry.workspaceId, () =>
+          deferredPublicationState(entry, occurrence)
+        );
         if (publicationExpired(publicationGuard) || state === 'blocked') return;
         if (state === 'ready') {
           const result = await settlePublicationWrite(
@@ -296,7 +309,7 @@ export function startRecurringScheduleService(
         }
         await updateBusyProof(occurrence, 'defer-busy');
       });
-    })().finally(() => {
+    }).finally(() => {
       clearTimeout(timer);
       publication.release();
     });

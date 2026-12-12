@@ -28,6 +28,7 @@ import {
   isCurrentDeploymentAdministrator,
   requireCurrentDeploymentAdmin,
 } from '../auth/operation-authorizer.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import type { FsStore } from '../lib/store.js';
@@ -343,8 +344,18 @@ export async function applyResourcePolicyRequest(
       409
     );
   }
-  checkResourcePolicyCommandIntent(dependencies, record, input.actor);
-  checkResourcePolicyCommandIntent(dependencies, record, record.decidingActorContext);
+  const membership = { mode: 'workspace', workspaceId: record.workspaceId } as const;
+  const checkCurrentPolicyAuthority = () => {
+    checkResourcePolicyCommandIntent(dependencies, record, input.actor);
+    if (!record.decidingActorContext)
+      throw new PendingRequestCommandError(
+        'workspace_access_denied',
+        'The deciding credential is no longer current.',
+        403
+      );
+    checkResourcePolicyCommandIntent(dependencies, record, record.decidingActorContext);
+  };
+  await withWorkerWorkspaceMembership(dependencies.coreDb, membership, checkCurrentPolicyAuthority);
   // r17 (Policy): fail-closed Policy decision gate before authoring Workspace policy changes.
   verifyObjectFactGate({
     ownerModule: 'Policy',
@@ -425,14 +436,11 @@ export async function applyResourcePolicyRequest(
   };
 
   try {
-    checkResourcePolicyCommandIntent(dependencies, record, input.actor);
-    if (!record.decidingActorContext)
-      throw new PendingRequestCommandError(
-        'workspace_access_denied',
-        'The deciding credential is no longer current.',
-        403
-      );
-    checkResourcePolicyCommandIntent(dependencies, record, record.decidingActorContext);
+    await withWorkerWorkspaceMembership(
+      dependencies.coreDb,
+      membership,
+      checkCurrentPolicyAuthority
+    );
     effectAttempted = true;
     const saved = await dependencies.files.updateFile({
       id,

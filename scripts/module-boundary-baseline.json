@@ -678,8 +678,7 @@
       "apps/nanocore/src/storage/control-store-input.ts|presentControlFacts": 1,
       "apps/nanocore/src/storage/db.ts|CoreDb": 1,
       "apps/nanocore/src/storage/storage-owner.ts|StorageResult": 1,
-      "apps/nanocore/src/turn-routes.ts|interruptProductTurn": 1,
-      "apps/nanocore/src/workspace-sharing.ts|resolveWorkspaceMembershipRelation": 1
+      "apps/nanocore/src/turn-routes.ts|interruptProductTurn": 1
     },
     "apps/nanocore/src/auth/identity.ts": {
       "apps/nanocore/src/config/mode.ts|CoreMode": 1,
@@ -8115,8 +8114,7 @@
       "apps/nanocore/src/runtime/types.ts": 1,
       "apps/nanocore/src/runtime/worker-control-gateway.ts": 1,
       "apps/nanocore/src/scheduler-records.ts": 1,
-      "apps/nanocore/src/turn-routes.ts": 1,
-      "apps/nanocore/src/workspace-sharing.ts": 1
+      "apps/nanocore/src/turn-routes.ts": 1
     },
     "apps/nanocore/src/auth/identity.ts": {
       "apps/nanocore/src/config/mode.ts": 1,

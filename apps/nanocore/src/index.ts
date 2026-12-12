@@ -1096,6 +1096,8 @@ recurringSchedules = startRecurringScheduleService({
   prepareKnowledgeMaintenance: (instant) => prepareKnowledgeMaintenance?.(instant),
   schedules: automationStore,
   store,
+  withWorkspaceMembership: (workspaceId, run) =>
+    withWorkerWorkspaceMembership(automationStore.coreDb, { mode: 'workspace', workspaceId }, run),
   prepare: (occurrence) =>
     prepareRecurringOccurrence({
       occurrence,

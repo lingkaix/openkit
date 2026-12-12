@@ -24,7 +24,6 @@ import { getControlStoreWorkerClient } from '../storage/control-store-worker-cli
 import type { CoreDb } from '../storage/db.js';
 import type { StorageResult } from '../storage/storage-owner.js';
 import { interruptProductTurn } from '../turn-routes.js';
-import { resolveWorkspaceMembershipRelation } from '../workspace-sharing.js';
 import {
   AccessTokenScopeError,
   createOpenKitAccessTokenSecret,
@@ -463,17 +462,6 @@ export function createCommunicationCredentialOperationImplementations(
           'access_token_owner_invalid',
           'Access token owner must be an exact active canonical user.',
           400
-        );
-      if (
-        input.scope !== 'server-admin' &&
-        input.workspaceIds.some(
-          (id) => resolveWorkspaceMembershipRelation(db, id, ownerUserId) === null
-        )
-      )
-        throw new OperationError(
-          'core.auth.scope_forbidden',
-          'Access token scope does not allow this request.',
-          403
         );
       let record: OpenKitAccessTokenRecord;
       let secret: string;
