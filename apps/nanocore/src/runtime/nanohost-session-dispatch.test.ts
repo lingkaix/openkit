@@ -2813,8 +2813,12 @@ describe('authoritative NanoHost session dispatch', () => {
             },
           })
         ).rejects.toThrow(/pending|enqueued|busy/i);
-        await expect(dispatch.poll(successor, 'sandbox.delete')).rejects.toThrow(/unknown|fenc/i);
-        await expect(original).rejects.toThrow(/unknown|fenc/i);
+        // D16/P2 isolate the uncertain request. No repeat capability was negotiated.
+        const unknown = expect(original).rejects.toThrow(/unknown/i);
+        await expect(dispatch.poll(successor, 'sandbox.delete')).resolves.toBeNull();
+        await unknown;
+        expect(authority.mayCarryWork(successor)).toBe(true);
+        expect(consumerCalls).toBe(1);
         return;
       }
 
@@ -2865,7 +2869,9 @@ describe('authoritative NanoHost session dispatch', () => {
         await reconciliation;
       } else if (lateDelivery) {
         await expect(delivery).resolves.toBeUndefined();
-        await expect(lateDelivery).resolves.toBeUndefined();
+        if (outcome === 'effect_failed')
+          await expect(lateDelivery).rejects.toMatchObject({ status: 409 });
+        else await expect(lateDelivery).resolves.toBeUndefined();
         expect(consumerCalls).toBe(1);
       } else {
         await delivery;
@@ -3063,12 +3069,13 @@ describe('authoritative NanoHost session dispatch', () => {
         new TextEncoder().encode(JSON.stringify(testNanoHostReadiness(EPOCH_A, 2, 'b'.repeat(64)))),
         target
       );
+      // An ordinary unjournaled image command has no retained receipt for a new connection.
       await expect(
         dispatch.result(successorPhysical, 'image.acquire', {
           failureCode: 'effect_failed',
           requestId,
         })
-      ).resolves.toBeUndefined();
+      ).rejects.toThrow(/pending request/i);
       // The fenced predecessor cannot replay the settled result after the successor is admitted.
       await expect(
         dispatch.result(firstPhysical, 'image.acquire', {
@@ -3399,14 +3406,12 @@ describe('authoritative NanoHost session dispatch', () => {
         target
       );
 
-      await expect(dispatch.poll(fourthPhysical, pollOrder[0])).rejects.toThrow(/unknown|fenc/i);
+      await expect(dispatch.poll(fourthPhysical, pollOrder[0])).resolves.toBeNull();
       const unknownError = await unknownOutcome;
       expect(unknownError).toBeInstanceOf(Error);
       expect((unknownError as Error).message).toMatch(/unknown/i);
-      expect(authority.mayCarryWork(fourthPhysical)).toBe(false);
-      await expect(dispatch.poll(fourthPhysical, pollOrder[1])).rejects.toThrow(
-        /authoritative|fenc/i
-      );
+      expect(authority.mayCarryWork(fourthPhysical)).toBe(true);
+      await expect(dispatch.poll(fourthPhysical, pollOrder[1])).resolves.toBeNull();
     } finally {
       firstClient?.destroy();
       successorClient?.destroy();
@@ -3548,9 +3553,16 @@ describe('authoritative NanoHost session dispatch', () => {
         target
       );
 
-      await expect(dispatch.poll(successorPhysical, 'image.acquire')).rejects.toThrow(
-        /unknown|fenc/i
-      );
+      // An unknown cleanup holds its Sandbox only. The sibling image was never accepted.
+      await expect(dispatch.poll(successorPhysical, 'image.acquire')).resolves.toMatchObject({
+        requestId: queuedRequestId,
+      });
+      await dispatch.result(successorPhysical, 'image.acquire', {
+        digest: `sha256:${'b'.repeat(64)}`,
+        requestId: queuedRequestId,
+      });
+      await expect(queuedOutcome).resolves.toEqual({ digest: `sha256:${'b'.repeat(64)}` });
+      expect(authority.mayCarryWork(successorPhysical)).toBe(true);
       await Promise.resolve();
       expect(createSettled).toBe(false);
       const cleanupError = await cleanupOutcome;
@@ -3574,7 +3586,8 @@ describe('authoritative NanoHost session dispatch', () => {
           identityId: target.identityId,
           physicalConnection: freshPhysical,
         }).role
-      ).toBe('authoritative');
+      ).toBe('candidate');
+      authority.fencePredecessor(target.identityId, 2);
       await dispatch.readiness?.(
         freshPhysical,
         new TextEncoder().encode(JSON.stringify(testNanoHostReadiness(EPOCH_A, 3, 'b'.repeat(64)))),
@@ -3593,14 +3606,7 @@ describe('authoritative NanoHost session dispatch', () => {
       });
       await expect(createOutcome).resolves.toMatchObject({ message: /outcome is unknown/ });
 
-      await expect(dispatch.poll(freshPhysical, 'image.acquire')).resolves.toMatchObject({
-        requestId: queuedRequestId,
-      });
-      await dispatch.result(freshPhysical, 'image.acquire', {
-        digest: `sha256:${'b'.repeat(64)}`,
-        requestId: queuedRequestId,
-      });
-      await expect(queuedOutcome).resolves.toEqual({ digest: `sha256:${'b'.repeat(64)}` });
+      await expect(dispatch.poll(freshPhysical, 'image.acquire')).resolves.toBeNull();
       expect(authority.mayCarryWork(freshPhysical)).toBe(true);
     } finally {
       firstClient?.destroy();
