@@ -127,12 +127,7 @@ import { parseWorkerContextPackageTrace } from '../context/worker-context-packag
 import { readStrictWorkerContextPackageDigest } from '../context/worker-context-projection.js';
 import { listWorkspaceEvidenceBundles } from '../evidence-bundles.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
-import {
-  commandRequestExpiresAt,
-  commandRequestKey,
-  FsStore,
-  StoreRecordNotFoundError,
-} from '../lib/store.js';
+import { commandRequestExpiresAt, commandRequestKey, FsStore } from '../lib/store.js';
 import type {
   LLMGatewayDispatchContext,
   LLMGatewayProviderDispatcher,
@@ -381,7 +376,6 @@ import {
   workerStorageDefaultWorkSlotRef,
 } from './worker-storage-bindings.js';
 import type { WorkerTranscriptPayload } from './worker-transcript.js';
-import { terminalizeGovernedWorkerTurn } from './worker-turn-failure.js';
 import { getFilesystemWorkspaceStagingRoot } from './workspace-filesystem-staging.js';
 import {
   acceptWorkspaceBaseline,
@@ -739,7 +733,9 @@ function observeAcceptedCloseoutFault(
       for (const _ of ['retry', 'replay']) {
         await expect(resume()).resolves.toBe('completed');
         expect(store.getTurnById(turnId)).toMatchObject({ status: 'completed' });
-        expect(store.getAgentSession(pkg.scope.agentSessionId)).toMatchObject({ status: 'idle' });
+        expect(store.getTurnLineage(store.getTurnById(turnId))?.launchId).toBe(
+          pkg.scope.agentSessionId
+        );
         expect(terminalEvents()).toEqual([
           expect.objectContaining({ data: expect.objectContaining({ stopReason: 'completed' }) }),
         ]);
@@ -1940,11 +1936,6 @@ function remoteGitInputFixture() {
 }
 
 /** The Boot recovery selection when this fixture root holds an admitted NanoHost opening. */
-function bootRecovery(coreDb: CoreDb) {
-  const admittedNanoHostRecovery = testBootNanoHostRecovery(coreDb);
-  return admittedNanoHostRecovery ? { admittedNanoHostRecovery } : {};
-}
-
 describe('WorkerGovernanceTurnExecutor', () => {
   it('holds original Worker outcome delivery when the reopened manifest presents a different order', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-worker-original-manifest-'));
@@ -2153,6 +2144,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           throw new Error('Expected release fence was not reached.');
         }),
       ]);
+      expect(originalRun(coreDb, original.turn)?.launch.launchId).toBe(lineage.agentSessionId);
       const db = openTestWorkspaceDb(coreDb);
       try {
         expect(
@@ -2212,12 +2204,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       expect(attempt).toHaveLength(1);
       expect(attempt[0]).toMatchObject({ phase: 'closed', fenceRef: expect.any(String) });
       expect(native.executor.launches).toBe(1);
-      expect(
-        store.listThreadAgentSessions(
-          'ws_00000000-0000-7000-8000-000000000001',
-          original.turn.threadId
-        )
-      ).toHaveLength(1);
+      expect(originalRun(coreDb, original.turn)?.launch.launchId).toBe(attempt[0]!.agentSessionId);
     } finally {
       permitFence.resolve();
       native.executor.completion.resolve();
@@ -2638,12 +2625,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           );
         }
         expect(backend.calls).toEqual([]);
-        expect(
-          store.listThreadAgentSessions(
-            'ws_00000000-0000-7000-8000-000000000001',
-            'th_00000000-0000-7000-8000-000000000001'
-          )
-        ).toEqual([]);
+        expect(store.getTurnLineage(turn)?.launchId).toBe(null);
         expect(appLog).toHaveBeenCalledTimes(1);
         const log = JSON.parse(appLog.mock.calls[0]![0] as string);
         expect(log).toEqual({
@@ -3094,7 +3076,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       ).resolves.toBeUndefined();
 
       expect(backend.calls[0]).toBe('materialize');
-      expect(store.getAgentSession(prepared.agentSessionId).sessionCompatibilityKey).toBe(
+      expect(agentSessionCompatibilityKeyFromPackage(backend.lastPackage!)).toBe(
         prepared.sessionCompatibilityKey
       );
     } finally {
@@ -3893,11 +3875,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
         error: { code: 'workspace_access_denied' },
         status: 'interrupted',
       });
-      expect(
-        store.getAgentSession(testEntityId('as', 'as_governance_stale_publication_1'))
-      ).toMatchObject({
-        status: 'interrupted',
-      });
+      expect(store.getTurnLineage(turn)?.launchId).toBe(
+        testEntityId('as', 'as_governance_stale_publication_1')
+      );
     } finally {
       coreDb.sqlite.close();
     }
@@ -4077,7 +4057,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       });
       expect(transcript).toHaveBeenCalledOnce();
       expect(store.getTurnById(turn.id).status).toBe('completed');
-      expect(store.getAgentSession(agentSessionId).status).toBe('idle');
+      expect(store.getTurnLineage(turn)?.launchId).toBe(agentSessionId);
       const terminals = posts.mock.calls
         .map(([message]) => message)
         .filter((message) => message.operation === 'terminal');
@@ -4322,9 +4302,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         message:
           'Backend openshell does not support required capability worker.runtime-provenance.v1.',
       });
-      expect(store.listThreadAgentSessions(workspaceIdForOwner(turn.owner), turn.threadId)).toEqual(
-        []
-      );
+      expect(store.getTurnLineage(turn)?.launchId).toBe(null);
     } finally {
       coreDb.sqlite.close();
     }
@@ -4654,7 +4632,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
     const completedAt = new Date(
       new Date(turn.startedAt ?? Date.now()).getTime() + 1000
     ).toISOString();
-    const backend = new FakeWorkerGovernanceBackend({ sandboxName: 'sandbox_governance_1' });
+    const backend = new FakeWorkerGovernanceBackend({
+      sandboxName: testEntityId('sbxi', 'sandbox_governance_1'),
+    });
     const cleanupSession = vi.spyOn(backend, 'cleanupSession');
     const executor = await createAdmittedModeledWorkerExecutor(
       {
@@ -4744,18 +4724,17 @@ describe('WorkerGovernanceTurnExecutor', () => {
     expect(store.getTurnById(turn.id)).toMatchObject({
       agentId: 'agent_opencode_host',
       agentProfileId: 'default',
-      agentSessionId: testEntityId('as', 'as_governance_1'),
       status: 'completed',
       completedAt,
     });
-    const storedSession = store.getAgentSession(testEntityId('as', 'as_governance_1'));
-    expect(storedSession).toMatchObject({
-      environmentPackageSnapshotId: `aepsnap_${turn.id}_${testEntityId('as', 'as_governance_1')}`,
-      policySnapshotId: 'worker_turn_launch_policy',
-      sessionCompatibilityKey: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
-      status: 'idle',
-    });
-    expect(storedSession).not.toHaveProperty('environmentPackageSnapshot');
+    expect(store.getTurnLineage(turn)?.launchId).toBe(testEntityId('as', 'as_governance_1'));
+    expect(backend.lastPackage?.snapshotId).toBe(
+      `aepsnap_${turn.id}_${testEntityId('as', 'as_governance_1')}`
+    );
+    expect(agentSessionCompatibilityKeyFromPackage(backend.lastPackage!)).toMatch(
+      /^sha256:[0-9a-f]{64}$/
+    );
+    expect(store.getTurnById(turn.id)).not.toHaveProperty('environmentPackageSnapshot');
     expect(
       store
         .listThreadItems(
@@ -4787,7 +4766,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         id: expect.stringMatching(/^wmr_/),
         inputSnapshotId: expect.stringMatching(/^wis_/),
         materializedRootRef: expectedWorktree,
-        workerSessionId: 'sandbox_governance_1',
+        workerSessionId: testEntityId('sbxi', 'sandbox_governance_1'),
       }),
     ]);
     expect(
@@ -4796,7 +4775,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       expect.objectContaining({
         cleanupStatus: 'cleaned',
         packageSnapshotId: `aepsnap_${turn.id}_${testEntityId('as', 'as_governance_1')}`,
-        workerSessionId: 'sandbox_governance_1',
+        workerSessionId: testEntityId('sbxi', 'sandbox_governance_1'),
       }),
     ]);
     expect(
@@ -5203,81 +5182,69 @@ describe('WorkerGovernanceTurnExecutor', () => {
     }
   );
 
-  it.each([
-    { retained: true, sessionStatus: 'idle' },
-    { retained: false, sessionStatus: 'interrupted' },
-  ] as const)(
-    'keeps an interrupted Turn AgentSession $sessionStatus when the binding retained is $retained',
-    async ({ retained, sessionStatus }) => {
-      const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-governance-retained-')));
-      applyMigrations(coreDb);
-      const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
-      recordWorkspaceOwnerMembership({
+  it('keeps the interrupted Turn and original launch after an aborted final', async () => {
+    const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-governance-retained-')));
+    applyMigrations(coreDb);
+    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+    recordWorkspaceOwnerMembership({
+      coreDb,
+      ownerUserId: LOCAL_USER_ID,
+      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+    });
+    const turn = await createAssignedTurn(
+      store,
+      'ws_00000000-0000-7000-8000-000000000001',
+      'th_00000000-0000-7000-8000-000000000001',
+      'Interrupt a resident worker'
+    );
+    const agentSessionId = testEntityId('as', 'as_retained_1');
+    const sandboxBindingRef = 'lease-binding:retained';
+    await recordExecutorAttempt(coreDb, {
+      requestId: '00000000-0000-4000-8000-000000000256',
+      agentSessionId,
+      packageSnapshotId: `aepsnap_${turn.id}_${agentSessionId}`,
+      sandboxBindingRef,
+      threadId: turn.threadId,
+      turnId: turn.id,
+    });
+    const backend = new FakeWorkerGovernanceBackend();
+    const executor = await createAdmittedModeledWorkerExecutor(
+      {
+        fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
+        awaitWorkerCompletion: async () => ({
+          acceptedAt: '2026-07-15T00:00:03.000Z',
+          status: 'interrupted' as const,
+          stopReason: 'aborted',
+        }),
+        backend,
         coreDb,
-        ownerUserId: LOCAL_USER_ID,
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      });
-      const turn = await createAssignedTurn(
-        store,
-        'ws_00000000-0000-7000-8000-000000000001',
-        'th_00000000-0000-7000-8000-000000000001',
-        'Interrupt a resident worker'
-      );
-      const agentSessionId = testEntityId('as', 'as_retained_1');
-      const sandboxBindingRef = 'lease-binding:retained';
-      await recordExecutorAttempt(coreDb, {
-        requestId: '00000000-0000-4000-8000-000000000256',
+        createAgentSessionId: () => agentSessionId,
+        now: () => '2026-07-15T00:00:03.000Z',
+      },
+      'publish'
+    );
+
+    try {
+      await executor.startTurn(store, turn.id, 'Interrupt a resident worker', {
+        attemptId: testEntityId('attempt', `lease_${turn.id}`),
         agentSessionId,
-        packageSnapshotId: `aepsnap_${turn.id}_${agentSessionId}`,
+        agentSetup: createTestAgentSetup(),
+        requestId: '00000000-0000-4000-8000-000000000256',
         sandboxBindingRef,
-        threadId: turn.threadId,
-        turnId: turn.id,
+        triggerActor: turn.triggerActor,
+        workspaceRoots: [],
       });
-      // The backend retains a binding it proved reusable after closeout; others it closed.
-      const backend = Object.assign(new FakeWorkerGovernanceBackend(), {
-        readThreadAgentSessionBinding: () => (retained ? { agentSessionId } : null),
+
+      expect(store.getTurnById(turn.id)).toMatchObject({
+        error: { code: 'worker_governance_turn_cancelled' },
+        status: 'interrupted',
       });
-      const executor = await createAdmittedModeledWorkerExecutor(
-        {
-          fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
-          awaitWorkerCompletion: async () => ({
-            acceptedAt: '2026-07-15T00:00:03.000Z',
-            status: 'interrupted' as const,
-            stopReason: 'aborted',
-          }),
-          backend,
-          coreDb,
-          createAgentSessionId: () => agentSessionId,
-          now: () => '2026-07-15T00:00:03.000Z',
-        },
-        'publish'
-      );
-
-      try {
-        await executor.startTurn(store, turn.id, 'Interrupt a resident worker', {
-          attemptId: testEntityId('attempt', `lease_${turn.id}`),
-          agentSessionId,
-          agentSetup: createTestAgentSetup(),
-          requestId: '00000000-0000-4000-8000-000000000256',
-          sandboxBindingRef,
-          triggerActor: turn.triggerActor,
-          workspaceRoots: [],
-        });
-
-        expect(store.getTurnById(turn.id)).toMatchObject({
-          error: { code: 'worker_governance_turn_cancelled' },
-          status: 'interrupted',
-        });
-        expect(store.getAgentSession(agentSessionId)).toMatchObject({
-          message: retained ? null : 'Worker reported an aborted terminal status.',
-          status: sessionStatus,
-        });
-        expect(backend.calls.at(-1)).toBe('cleanupSession');
-      } finally {
-        coreDb.sqlite.close();
-      }
+      expect(store.getTurnLineage(turn)?.launchId).toBe(agentSessionId);
+      expect(backend.calls.at(-1)).toBe('cleanupSession');
+    } finally {
+      coreDb.sqlite.close();
     }
-  );
+  });
 
   it.each([false, true])(
     'continues without a report or backend binding with earlier run=%s',
@@ -6285,13 +6252,6 @@ describe('WorkerGovernanceTurnExecutor', () => {
       turnStatus: 'completed',
     },
     {
-      artifactCollectionInvalid: true,
-      finalStatus: 'completed',
-      stopReason: 'completed',
-      terminalProjectionFailure: 'session',
-      turnStatus: 'completed',
-    },
-    {
       finalStatus: 'blocked',
       stopReason: 'length',
       turnStatus: 'completed',
@@ -6510,7 +6470,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             )
           ).toEqual(readback);
           expect(store.getTurnById(turn.id)).toMatchObject({ status: 'running' });
-          expect(store.getAgentSession(agentSessionId)).toMatchObject({ status: 'busy' });
+          expect(store.getTurnLineage(turn)?.launchId).toBe(agentSessionId);
           expect(
             attempts.requireSchedulerExecutionAttempt(coreDb, session.attemptId)
           ).toMatchObject({
@@ -6545,12 +6505,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         backend.artifactRecoveryRequired = false;
         backend.artifactCollectionInvalid = false;
         if ('terminalProjectionFailure' in testCase) {
-          const fault = new Error(
-            testCase.terminalProjectionFailure === 'turn'
-              ? 'injected restart Turn persistence failure'
-              : 'injected restart Session persistence failure'
-          );
-          // Both terminal products use the existing shared writer.
+          const fault = new Error('injected restart Turn persistence failure');
           const writer = vi
             .spyOn(getControlStoreWorkerClient(), 'terminal')
             .mockRejectedValueOnce(fault);
@@ -6559,11 +6514,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
             expect(writer).toHaveBeenCalledOnce();
             expect(writer.mock.calls[0]?.[1]).toMatchObject({
               turn: { record: { id: turn.id, status: 'completed' } },
-              products: expect.arrayContaining([
-                expect.objectContaining({
-                  kind: 'agent-session',
-                  record: expect.objectContaining({ id: agentSessionId, status: 'idle' }),
-                }),
+              products: expect.not.arrayContaining([
+                expect.objectContaining({ kind: 'agent-session' }),
               ]),
             });
             expectHeld();
@@ -6574,7 +6526,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
 
         const expectCompleted = () => {
           expect(store.getTurnById(turn.id)).toMatchObject({ status: 'completed' });
-          expect(store.getAgentSession(agentSessionId)).toMatchObject({ status: 'idle' });
+          expect(store.getTurnLineage(turn)?.launchId).toBe(agentSessionId);
           expect(readSession()).toMatchObject({ state: 'cleaned' });
           expect(terminalEvents()).toEqual([
             expect.objectContaining({
@@ -6645,8 +6597,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
         for (const byte of [17, 34, 51])
           expect(history).not.toContain(Buffer.alloc(32, byte).toString('base64url'));
       }
+      expect(durableStore.getTurnLineage(turn)?.launchId).toBe(agentSessionId);
       expect(durableStore.getTurnById(turn.id)).toMatchObject({
-        agentSessionId,
         status: turnStatus,
       });
       if (finalStatus === 'failed') {
@@ -6662,9 +6614,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
           expect(durableStore.getTurnById(turn.id).error?.message).not.toContain(canary);
       }
       if (stopReason === 'aborted') {
-        expect(durableStore.getAgentSession(agentSessionId)).toMatchObject({
-          status: 'interrupted',
-        });
+        expect(durableStore.getTurnById(turn.id).status).toBe('interrupted');
+        expect(durableStore.getTurnLineage(turn)?.launchId).toBe(agentSessionId);
       }
       expect(
         durableStore.getTurnEvents(turn.id).find((event) => event.event === 'turn.completed')
@@ -8355,15 +8306,13 @@ describe('WorkerGovernanceTurnExecutor', () => {
             errors: [primaryError, cleanupError],
           });
           const originalTurn = structuredClone(store.getTurnById(turn.id));
-          const originalSession = structuredClone(
-            store.getAgentSession(testEntityId('as', 'as_fetch_failure'))
-          );
+          const originalLaunch = store.getTurnLineage(originalTurn)?.launchId;
+          expect(originalLaunch).toBe(testEntityId('as', 'as_fetch_failure'));
           const originalEvents = structuredClone(store.getTurnEvents(turn.id));
           expect(originalTurn.error).toMatchObject({
             code: 'worker_governance_turn_failed',
             message: `Worker execution failed. ${primaryError.message} The first backend cleanup attempt failed. ${cleanupMessage}`,
           });
-          expect(originalSession.message).toBe(originalTurn.error?.message);
           const attemptId = testEntityId('attempt', `lease_${turn.id}`);
           const submitted = readRetainedNanoHostSubmission(coreDb, attemptId);
           if (!submitted) throw new Error('The failed fetch has no original submission.');
@@ -8391,28 +8340,10 @@ describe('WorkerGovernanceTurnExecutor', () => {
           const recovery = {
             executionBackend: backend,
             store: reloaded,
+            held: new Map(),
             now: () => '2026-06-16T00:01:00.000Z',
-            cleanupBackendSession: () => backend.cleanupSession(),
-            reconcileExecutions: async () => {},
-            prepareBackendCleanup: () => false,
-            restoreBackendSession: async () => {},
-            reconcileAcceptedFinalStatus: async () => {
-              throw new Error('Failed fetch has no accepted final status.');
-            },
-            // Boot passes the admitted NanoHost recovery of the same root (index.ts).
-            ...bootRecovery(coreDb),
             projectRecoveredTurn: async () => {
-              const result = await terminalizeGovernedWorkerTurn({
-                store: reloaded,
-                turnId: turn.id,
-                agentSessionId: testEntityId('as', 'as_fetch_failure'),
-                requestId: '00000000-0000-4000-8000-000000000205',
-                completedAt: '2026-06-16T00:01:00.000Z',
-                outcome: 'interrupted',
-                errorCode: 'worker_governance_restart_recovery',
-                message: 'Worker execution was interrupted during scheduler recovery.',
-              });
-              return { status: result.status };
+              throw new Error('A failed terminal Turn needs no replacement.');
             },
           };
           const original = readCleanup();
@@ -8422,31 +8353,23 @@ describe('WorkerGovernanceTurnExecutor', () => {
           });
           expect(original.proof.cleanupOccurrence).toBeUndefined();
           expect(original.proof.physicalCleanup).toBeUndefined();
-          for (const message of [
-            'NanoHost recovery has no exact physical cleanup acknowledgement.',
-            'NanoHost recovery requires the original physical cleanup receipt.',
-          ]) {
-            await expect(
-              runNanoHostAttemptRecoveryMaintenance(coreDb, recovery)
-            ).rejects.toMatchObject({
-              errors: [expect.objectContaining({ message })],
-            });
+          // Scheduler inspection cannot manufacture physical cleanup or replace the terminal Turn.
+          for (const _ of ['inspect', 'repeat']) {
+            await runSchedulerRecoveryMaintenance(coreDb, recovery);
             expect(readAttempt()).toMatchObject({ phase: 'closing', fenceRef: null });
             expect(readExclusions()).toEqual(exclusions);
             const current = readCleanup();
             expect(current.proof).toEqual(original.proof);
             expect(current.session).toMatchObject({
               attemptId,
-              state: 'cleanup-pending',
+              state: 'cleanup-failed',
               physicalCleanedAt: null,
               workspaceHandoffState: 'complete',
             });
           }
           expect(backend.calls.filter((call) => call === 'cleanupSession')).toHaveLength(1);
           expect(reloaded.getTurnById(turn.id)).toEqual(originalTurn);
-          expect(reloaded.getAgentSession(testEntityId('as', 'as_fetch_failure'))).toEqual(
-            originalSession
-          );
+          expect(reloaded.getTurnLineage(originalTurn)?.launchId).toBe(originalLaunch);
           expect(reloaded.getTurnEvents(turn.id)).toEqual(originalEvents);
           expect(originalEvents).toEqual(
             expect.arrayContaining([
@@ -8767,7 +8690,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         ).toEqual([
           expect.objectContaining({
             cleanupStatus: 'pending',
-            workerSessionId: `openkit-${testEntityId('as', 'as_cleanup_status_1')}`,
+            workerSessionId: testEntityId('sbxi', testEntityId('as', 'as_cleanup_status_1')),
           }),
         ]);
       } finally {
@@ -9040,11 +8963,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
         )
       ).rejects.toThrow('completed turn persistence failed');
 
-      expect(
-        store.getAgentSession(testEntityId('as', 'as_completed_turn_persistence_fail_1'))
-      ).toMatchObject({
-        status: 'busy',
-      });
+      expect(store.getTurnLineage(turn)?.launchId).toBe(
+        testEntityId('as', 'as_completed_turn_persistence_fail_1')
+      );
       expect(store.getTurnById(turn.id)).toMatchObject({ status: 'running' });
       closeout.expectHeld();
     } finally {
@@ -9192,7 +9113,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     coreDb.sqlite.close();
   });
 
-  it.each(['agent-session', 'turn', 'agent-session-event'] as const)(
+  it.each(['turn', 'turn-event'] as const)(
     'terminalizes after the failed %s write reports an after-write failure',
     async (failurePoint) => {
       const dataRoot = mkdtempSync(join(tmpdir(), `openkit-governance-${failurePoint}-fail-`));
@@ -9212,29 +9133,23 @@ describe('WorkerGovernanceTurnExecutor', () => {
       );
       const backend = new FakeWorkerGovernanceBackend();
       const requestId =
-        failurePoint === 'agent-session'
-          ? '00000000-0000-4000-8000-000000000103'
-          : failurePoint === 'turn'
-            ? '00000000-0000-4000-8000-000000000104'
-            : '00000000-0000-4000-8000-000000000105';
+        failurePoint === 'turn'
+          ? '00000000-0000-4000-8000-000000000104'
+          : '00000000-0000-4000-8000-000000000105';
       const collectEvidenceSpy = vi
         .spyOn(backend, 'collectEvidence')
         .mockRejectedValue(new Error('worker execution failed'));
       let restoreFailure = (): void => {};
       let injected = false;
 
-      if (failurePoint === 'agent-session' || failurePoint === 'turn') {
+      if (failurePoint === 'turn') {
         const client = getControlStoreWorkerClient();
         const terminal = client.terminal.bind(client);
         const spy = vi.spyOn(client, 'terminal').mockImplementation(async (database, input) => {
           const committed = await terminal(database, input);
           if (!injected && input.turn.record.status === 'failed') {
             injected = true;
-            throw new Error(
-              failurePoint === 'agent-session'
-                ? 'failed AgentSession persistence reported failure after write'
-                : 'failed turn persistence reported failure after write'
-            );
+            throw new Error('failed Turn persistence reported failure after write');
           }
           return committed;
         });
@@ -9245,11 +9160,11 @@ describe('WorkerGovernanceTurnExecutor', () => {
           const emitted = emitTurnEvent(id, event);
           if (
             !injected &&
-            event.data.type === 'agent-session-updated' &&
-            event.data.agentSession.status === 'failed'
+            event.data.type === 'turn-completed' &&
+            event.data.turn.status === 'failed'
           ) {
             injected = true;
-            throw new Error('failed AgentSession event reported failure after write');
+            throw new Error('failed Turn event reported failure after write');
           }
           return emitted;
         });
@@ -9291,7 +9206,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         restoreFailure();
         collectEvidenceSpy.mockRestore();
       }
-
+      expect(injected).toBe(true);
       const durableStore = await createDemoStore({ dataRoot });
       expect(failure).toBeInstanceOf(AggregateError);
       expect(durableStore.getTurnById(turn.id)).toMatchObject({ status: 'failed' });
@@ -9396,6 +9311,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     'foreign-slot',
     'corrupt-cursor',
     'corrupt-receipt',
+    'ready-before-export',
   ] as const)(
     'passes workspace source catalog context and accepted base into the resolved handoff (override: %s)',
     async (mode) => {
@@ -9436,7 +9352,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             storageRef: 'wst_00000000-0000-7ac8-9f6c-13552db6aa87',
             scopeDigest: `sha256:${'a'.repeat(64)}`,
             attachmentGeneration: 1,
-            sandboxId: 'sandbox_context',
+            sandboxId: backend.planSession(aep).backendSessionId,
             workSlot: (aep.extensions.openkit as { workerStorage: { workSlotRef: string } })
               .workerStorage.workSlotRef,
             collectionId: 'baseline',
@@ -9500,7 +9416,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         ).snapshot;
         const records = listWorkspaceMaterializationRecords(db, aep.scope.workspaceId);
         db.sqlite.close();
-        const boundSession = store.getTurnById(turn.id).agentSessionId;
+        const boundSession = store.getTurnLineage(turn)?.launchId;
         const authority = operationAuthorizer.currentWorkerLineageWorkspaceAuthority(
           coreDb,
           { ...turnRuntimeLineage(aep), triggerActor: aep.scope.triggerActor },
@@ -11943,8 +11859,12 @@ describe('WorkerGovernanceTurnExecutor', () => {
             turnId,
           });
           expect(digest).toBe(trace.contextPackageDigest);
-          expect(trace.agentSessionId).toBe(turn.agentSessionId);
-          const session = fixture.store.getAgentSession(trace.agentSessionId);
+          expect(trace.agentSessionId).toBe(fixture.store.getTurnLineage(turn)?.launchId);
+          const run = originalRun(fixture.coreDb, turn);
+          expect(run?.launch).toMatchObject({
+            launchId: trace.agentSessionId,
+            packageSnapshotId: trace.packageSnapshotId,
+          });
           const aep = requireAgentEnvironmentPackageSnapshot(
             db,
             workspaceId,
@@ -11954,7 +11874,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             workspaceId,
             threadId: turn.threadId,
             turnId,
-            agentSessionId: session.id,
+            agentSessionId: trace.agentSessionId,
           });
           const leases = attempts.listSchedulerExecutionAttemptsForTurn(fixture.coreDb, {
             workspaceId,
@@ -11963,7 +11883,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           });
           expect(leases).toHaveLength(1);
           expect(leases[0]).toMatchObject({
-            agentSessionId: session.id,
+            agentSessionId: trace.agentSessionId,
             inputRef: trace.packageSnapshotId,
           });
           const backendSession = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
@@ -11973,7 +11893,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             workspaceId,
             threadId: turn.threadId,
             turnId,
-            agentSessionId: session.id,
+            agentSessionId: trace.agentSessionId,
             packageSnapshotId: trace.packageSnapshotId,
             workspaceHandoffState: 'complete',
           });
@@ -12002,12 +11922,12 @@ describe('WorkerGovernanceTurnExecutor', () => {
             traceBytes,
             packageBytes,
             turn,
-            session,
+            run,
             aep,
             aepBytes: readFileSync(
               join(
                 agentSessionsRoot(db),
-                session.id,
+                trace.agentSessionId,
                 'aep-snapshots',
                 `${trace.packageSnapshotId}.json`
               )
@@ -12665,10 +12585,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
     expect(backend.lastPackage?.snapshotId).toBe(
       `aepsnap_${turn.id}_${testEntityId('as', 'as_governance_binding_1')}`
     );
-    expect(store.getAgentSession(testEntityId('as', 'as_governance_binding_1'))).toMatchObject({
-      id: testEntityId('as', 'as_governance_binding_1'),
-      status: 'idle',
-    });
+    expect(store.getTurnLineage(turn)?.launchId).toBe(
+      testEntityId('as', 'as_governance_binding_1')
+    );
 
     coreDb.sqlite.close();
   });
@@ -12837,9 +12756,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         error: { code: 'workspace_access_denied' },
         status: 'interrupted',
       });
-      expect(store.listThreadAgentSessions(workspaceIdForOwner(turn.owner), turn.threadId)).toEqual(
-        []
-      );
+      expect(store.getTurnLineage(turn)?.launchId).toBe(null);
     } finally {
       coreDb.sqlite.close();
     }
@@ -13273,7 +13190,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
         if (releaseInterrupted) {
           expect(original?.proof?.physicalCleanup?.observedAt).toEqual(expect.any(String));
           const firstTurn = store.getTurnById(turn.id);
-          const firstSession = store.getAgentSession(agentSessionId);
+          const firstLaunch = store.getTurnLineage(firstTurn)?.launchId;
+          expect(firstLaunch).toBe(agentSessionId);
           expect(firstTurn.status).toBe('failed');
           const claim = readExecutionJournalRoot(coreDb, {
             owner: { kind: 'server' },
@@ -13287,28 +13205,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           ).toBe(true);
           const observedEffects = effects.slice();
           coreDb.sqlite.exec('DROP TRIGGER refuse_preparation_release');
-          const owner = native.value.owner;
-          const maintain = () =>
-            runNanoHostAttemptRecoveryMaintenance(coreDb, {
-              store,
-              executionBackend: runtime.turnExecutor.executionBackend!,
-              admittedNanoHostRecovery: {
-                state: 'ready',
-                value: bindBootNanoHostAttemptRecovery(owner, {
-                  coreDb,
-                  reconcileAcceptedFinalStatus: runtime.reconcileAcceptedFinalStatus,
-                }),
-              },
-              reconcileExecutions: () => runtime.executionReconciler.runOnce(),
-              cleanupBackendSession: runtime.cleanupBackendSession,
-              cleanupPreparation: runtime.cleanupPreparation,
-              releaseRecoveryScopes: runtime.releaseRecoveryScopes,
-              prepareBackendCleanup: runtime.prepareBackendCleanup,
-              restoreBackendSession: runtime.restoreBackendSession,
-              reconcileAcceptedFinalStatus: runtime.reconcileAcceptedFinalStatus,
-              isTurnExecutionActive: runtime.isTurnExecutionActive,
-              projectRecoveredTurn: async () => ({ status: 'failed' }),
-            });
+          const maintain = () => runtime.executionReconciler.runOnce();
           await maintain();
           const once = releaseReceipts();
           expect(once).toHaveLength(1);
@@ -13321,7 +13218,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           expect(releaseReceipts()).toEqual(once);
           expect(effects).toEqual(observedEffects);
           expect(store.getTurnById(turn.id)).toEqual(firstTurn);
-          expect(store.getAgentSession(agentSessionId)).toEqual(firstSession);
+          expect(store.getTurnLineage(firstTurn)?.launchId).toBe(firstLaunch);
           attempt = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
           expect(attempt.phase).toBe('closed');
         }
@@ -13632,14 +13529,15 @@ describe('WorkerGovernanceTurnExecutor', () => {
         ownerUserId: LOCAL_USER_ID,
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       });
-      const turn = await createAssignedTurn(
+      const { turn } = await createNativeCommandTurn(
         store,
+        { requestId: '00000000-0000-4000-8000-000000000215', agentId: 'agent_codex_host' },
         'ws_00000000-0000-7000-8000-000000000001',
         'th_00000000-0000-7000-8000-000000000001',
         'Run GitHub MCP in OpenShell',
-        undefined,
-        undefined,
-        '00000000-0000-4000-8000-000000000215'
+        { kind: 'user', id: LOCAL_USER_ID },
+        null,
+        { status: 'pending', executorKind: 'worker' }
       );
       const providerAccessShape = {
         id: 'github_mcp',
@@ -13658,14 +13556,34 @@ describe('WorkerGovernanceTurnExecutor', () => {
         },
       });
       const interception = new PolicyInterception();
-      // The native scope is owned by the Core Root; a refused admission is its closed Workspace.
-      if (admitted === 'materialized')
-        await getControlStoreWorkerClient().closeWorkspaceMutations(
+      const readJournal = () => {
+        const workspace = openAdmittedWorkspaceReadDb(dataRoot, workspaceId);
+        try {
+          const row = workspace.sqlite
+            .prepare('SELECT id FROM control_executions WHERE work_id=?')
+            .get(turn.id) as { id: string };
+          return readExecutionJournalRoot(workspace, {
+            owner: { kind: 'workspace', workspaceId },
+            executionId: row.id,
+          });
+        } finally {
+          workspace.sqlite.close();
+        }
+      };
+      let atFreeze: ReturnType<typeof readJournal> | undefined;
+      let frozen = false;
+      const freezeWorkspace = () => {
+        frozen = true;
+        const result = getControlStoreWorkerClient().tryFreezeWorkspace(
           dataRoot,
-          'ws_00000000-0000-7000-8000-000000000001'
+          workspaceId,
+          () => []
         );
+        if (result.status !== 'frozen') throw new Error('Expected Workspace freeze');
+        onTestFinished(() => result.release());
+      };
       const backend = new FakeWorkerGovernanceBackend({
-        sandboxName: 'nh-aaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb',
+        sandboxName: testEntityId('sbxi', 'vault-governance'),
       });
       const resolve = vi.spyOn(vaultUnlockState.backend(), 'resolve');
       const supply = vi.spyOn(backend, 'deliverProviderCredentialBinding');
@@ -13690,12 +13608,26 @@ describe('WorkerGovernanceTurnExecutor', () => {
               return result;
             })
           : undefined;
+      const readAnchor = () =>
+        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          getWorkerBackendSession({ sqlite }, attemptId)
+        );
       const executor = await createAdmittedModeledWorkerExecutor(
         {
           fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
           backend,
           coreDb,
-          policyInterception: () => interception,
+          policyInterception: () => {
+            if (
+              admitted === 'materialized' &&
+              !frozen &&
+              readAnchor()?.workspaceHandoffState === 'complete'
+            ) {
+              atFreeze = readJournal();
+              freezeWorkspace();
+            }
+            return interception;
+          },
           createAgentSessionId: () => testEntityId('as', 'as_governance_vault_1'),
           cleanupPreparation: modeledPreparationCleanup(coreDb, backend),
           readRuntimeConfig: () => configuration,
@@ -13717,10 +13649,6 @@ describe('WorkerGovernanceTurnExecutor', () => {
           expect(listVaultInjectionReceipts(coreDb)).toEqual([]);
           expect(backend.providerCredentialCheckValues).toEqual([]);
         };
-        const readAnchor = () =>
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
-            getWorkerBackendSession({ sqlite }, attemptId)
-          );
         if (admitted === false) {
           const dependencies = { coreDb, store, turnExecutor: executor };
           const invoke = createOperationEngine(
@@ -13730,19 +13658,6 @@ describe('WorkerGovernanceTurnExecutor', () => {
           const requestId = '00000000-0000-4000-8000-000000000215';
           const agentSessionId = testEntityId('as', 'as_governance_vault_1');
           const packageSnapshotId = `aepsnap_${turn.id}_${agentSessionId}`;
-          await store.createAgentSession({
-            id: agentSessionId,
-            workspaceId,
-            threadId: turn.threadId,
-            agentId: turn.agentId!,
-            status: 'created',
-            environmentPackageSnapshotId: packageSnapshotId,
-            createdAt: timestamp,
-            updatedAt: timestamp,
-            configVersion: null,
-            message: null,
-          });
-          await store.updateTurn(turn.id, { agentSessionId });
           await recordExecutorAttempt(coreDb, {
             admittedAt: timestamp,
             agentSessionId,
@@ -13755,7 +13670,12 @@ describe('WorkerGovernanceTurnExecutor', () => {
             workspaceId,
             turnInput: 'Run GitHub MCP in OpenShell',
           });
-          await getControlStoreWorkerClient().closeWorkspaceMutations(dataRoot, workspaceId);
+          admitTestWorkerTurn(store, turn, agentSessionId, {
+            attemptId,
+            environmentPackageSnapshotId: packageSnapshotId,
+            harnessKind: 'codex',
+          });
+          freezeWorkspace();
           await expect(
             invoke(
               'vault.binding-deliver',
@@ -13788,6 +13708,11 @@ describe('WorkerGovernanceTurnExecutor', () => {
           checkNoCredentialEffects();
           return;
         }
+        admitTestWorkerTurn(store, turn, testEntityId('as', 'as_governance_vault_1'), {
+          attemptId,
+          environmentPackageSnapshotId: `aepsnap_${turn.id}_${testEntityId('as', 'as_governance_vault_1')}`,
+          harnessKind: 'codex',
+        });
         const run = startWithExecutorAttempt(
           coreDb,
           executor,
@@ -13849,6 +13774,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
               expect.objectContaining({
                 message: 'Control product transition precondition failed.',
               }),
+              expect.objectContaining({
+                errors: expect.arrayContaining([expect.objectContaining(freeze)]),
+              }),
             ],
           });
           expect(readAnchor()).toMatchObject({
@@ -13861,23 +13789,12 @@ describe('WorkerGovernanceTurnExecutor', () => {
             disposition: 'unknown',
             fenceRef: null,
           });
-          const workspace = openAdmittedWorkspaceReadDb(dataRoot, workspaceId);
-          try {
-            const row = workspace.sqlite
-              .prepare('SELECT id FROM control_executions WHERE work_id=?')
-              .get(turn.id) as { id: string };
-            expect(
-              readExecutionJournalRoot(workspace, {
-                owner: { kind: 'workspace', workspaceId },
-                executionId: row.id,
-              })
-            ).toMatchObject({
-              phase: 'closing',
-              exclusionRefs: [attemptId, `lease-binding:${turn.id}`],
-            });
-          } finally {
-            workspace.sqlite.close();
-          }
+          // Only Core can move to closing while the Workspace writer is frozen.
+          expect(atFreeze).toMatchObject({
+            phase: 'open',
+            exclusionRefs: [attemptId, `lease-binding:${turn.id}`],
+          });
+          expect(readJournal()).toEqual(atFreeze);
           expect(backend.calls).not.toContain('cleanupSession');
           expect(
             coreDb.sqlite
@@ -15754,7 +15671,13 @@ describe('credential carrier unified Vault operation acceptance', () => {
     'uses current authority, generations, Policy, Audit and the shared mutation fence (%s)',
     async (ending) => {
       const fixture = await createWorkerContextExecutorFixture(`carrier-operations-${ending}`, {
+        queuedTurn: true,
         attemptAdmittedAt: '2026-07-15T00:00:01.000Z',
+      });
+      admitTestWorkerTurn(fixture.store, fixture.turn, fixture.agentSessionId, {
+        attemptId: testEntityId('attempt', `lease_${fixture.turn.id}`),
+        environmentPackageSnapshotId: `aepsnap_${fixture.turn.id}_${fixture.agentSessionId}`,
+        harnessKind: 'codex',
       });
       const timestamp = '2026-07-15T00:00:03.000Z';
       const removalUnknown = ending === 'unknown' || ending === 'external-unknown';
@@ -16728,7 +16651,7 @@ describe('credential carrier unified Vault operation acceptance', () => {
               rejected = true;
             }
           );
-          if (revokeCalls === 0 && removalFailure) throw removalFailure;
+          if ((revokeCalls === 0 || !removalUnknown) && removalFailure) throw removalFailure;
           expect(revokeCalls).toBe(1);
           expect(rejected === removalUnknown, 'unproved removal was reported as completed').toBe(
             true
@@ -16774,10 +16697,11 @@ describe('credential carrier unified Vault operation acceptance', () => {
               stopReason: 'aborted',
               turn: { status: 'interrupted' },
             });
-            expect(fixture.store.getAgentSession(fixture.agentSessionId)).toMatchObject({
-              status: 'closed',
-              stale: true,
-            });
+            expect(
+              readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+                readResidentWorker(sqlite, { workspaceId, threadId })
+              )
+            ).toBeNull();
             const originalReceipts = listVaultInjectionReceipts(fixture.coreDb);
             expect(await invoke('vault.binding-revoke', revokeInput, revokeEntry)).toEqual(removed);
             expect(terminalEvents()).toEqual(originalTerminals);
@@ -16844,13 +16768,8 @@ describe('retained-record failure publication', () => {
   it('terminalizes forced snapshot preparation failure with fixed text before backend effects', async () => {
     const marker = 'ROW_SECRET_X9';
     const fixture = await createWorkerContextExecutorFixture('snapshot-preparation-failure');
-    expect(fixture.turn.agentSessionId ?? null).toBeNull();
-    expect(
-      fixture.store.listThreadAgentSessions(
-        workspaceIdForOwner(fixture.turn.owner),
-        fixture.turn.threadId
-      )
-    ).toEqual([]);
+    expect(fixture.store.getTurnLineage(fixture.turn)?.launchId).toBeNull();
+    expect(originalRun(fixture.coreDb, fixture.turn)).toBeNull();
     const backend = new FakeWorkerGovernanceBackend();
     const original = snapshotLedger.recordAgentEnvironmentPackageSnapshot;
     const recording = vi
@@ -16890,7 +16809,7 @@ describe('retained-record failure publication', () => {
       expect(backend.calls).not.toContain('submit');
       expect(backend.calls).toEqual([]);
       const turn = fixture.store.getTurnById(fixture.turn.id);
-      expect(turn.agentSessionId ?? null).toBeNull();
+      expect(fixture.store.getTurnLineage(turn)?.launchId).toBeNull();
       expect(turn).toMatchObject({
         status: 'failed',
         error: {
@@ -16898,21 +16817,16 @@ describe('retained-record failure publication', () => {
           message: 'The agent environment snapshot could not be prepared.',
         },
       });
-      const sessions = fixture.store.listThreadAgentSessions(
-        workspaceIdForOwner(fixture.turn.owner),
-        fixture.turn.threadId
-      );
-      expect(sessions).toEqual([]);
-      expect(() => fixture.store.getAgentSession(fixture.agentSessionId)).toThrow(
-        StoreRecordNotFoundError
-      );
+      expect(originalRun(fixture.coreDb, turn)).toBeNull();
+      const proof = reportedLaunch(fixture.coreDb, turn.threadId);
+      expect(proof).toBeNull();
       const terminal = fixture.store
         .getTurnEvents(fixture.turn.id)
         .find((event) => event.event === 'turn.completed');
       expect(terminal).toMatchObject({
         data: { type: 'turn-completed', stopReason: 'error', turn: { error: turn.error } },
       });
-      for (const published of [turn, sessions, terminal, logged.mock.calls])
+      for (const published of [turn, proof, terminal, logged.mock.calls])
         expect(JSON.stringify(published)).not.toContain(marker);
     } finally {
       recording.mockRestore();
@@ -17048,8 +16962,7 @@ describe('retained-record failure publication', () => {
           // Without a readable original attempt the terminal writer cannot choose a new winner.
           expect(turn.error).toBeNull();
           expect(JSON.parse(disk)).toMatchObject({ error: null });
-          const session = fixture.store.getAgentSession(fixture.agentSessionId);
-          expect(session.message).toBeNull();
+          const lineage = fixture.store.getTurnLineage(turn);
           const turnEvents = fixture.store.getTurnEvents(fixture.turn.id);
           expect(turnEvents).not.toContainEqual(
             expect.objectContaining({ event: 'turn.completed' })
@@ -17069,7 +16982,7 @@ describe('retained-record failure publication', () => {
           expect(body).toMatchObject({ error: turn.error });
           for (const published of [
             disk,
-            JSON.stringify(session),
+            JSON.stringify(lineage),
             JSON.stringify(turnEvents),
             JSON.stringify(body),
           ])
@@ -17351,6 +17264,15 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
   const backend = (runtime.turnExecutor as unknown as { readonly backend: WorkerGovernanceBackend })
     .backend;
   const prepare = backend.prepareLaunch.bind(backend);
+  // A successful session.open belongs to the Harness. Only a reported T1 can bind the Thread.
+  const readyHandle = () =>
+    readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      sqlite
+        .prepare(
+          "SELECT native_handle_digest AS digest FROM harness_handles WHERE agent_session_id=? AND native_handle_state='ready'"
+        )
+        .all(agentSessionId)
+    );
   const baseline = readyDigest
     ? vi
         .spyOn(
@@ -17361,7 +17283,12 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
         )
         .mockImplementationOnce(async () => {
           // Keep the fault before any new effect can replace the consumed session.open.
-          expect(store.getAgentSession(agentSessionId).nativeHandleDigest).toBe(readyDigest);
+          expect(readyHandle()).toEqual([{ digest: readyDigest }]);
+          expect(reportedLaunch(coreDb, turn.threadId)).toMatchObject({
+            turnId: turn.id,
+            launchId: agentSessionId,
+            nativeHandleDigest: readyDigest,
+          });
           injected = true;
           throw new Error('reference import failed');
         })
@@ -17402,9 +17329,9 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
     if (revocation) return;
     const materialization = args[0];
     if (fault === 'corrupt-receipt') {
-      // A retained cursor is valid; its exact successor collection receipt is the corrupted input.
+      // A retained cursor is valid; its exact launch collection receipt is the corrupted input.
       // The Native collection consumer must read this receipt instead of rescanning or submitting.
-      const storage = store.getAgentSession(agentSessionId).retainedStorage!;
+      const storage = materialization.retainedStorage!;
       const binding = readAdmittedTestNanoHost(coreDb, (sqlite) =>
         getWorkerStorageBinding({ sqlite }, { storageRef: storage.storageRef })
       )!;
@@ -17440,7 +17367,7 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
           db,
           {
             ...identity,
-            collectionId: `successor-${createHash('sha256').update(materialization.packageSnapshotId).digest('hex')}`,
+            collectionId: `launch-${createHash('sha256').update(materialization.packageSnapshotId).digest('hex')}`,
           },
           { outcome: 'no_new_head', unstable: false },
           null
@@ -17689,46 +17616,29 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
       expect(preparing).toHaveBeenCalledOnce();
       expect(commands).not.toContain('turn.start');
       expect(readRetainedNanoHostSubmission(coreDb, attemptId)).toBeNull();
-      expect(store.getAgentSession(agentSessionId).nativeHandleDigest).toBe(readyDigest);
-      const owner = storage.value.owner;
-      const maintain = () =>
-        runNanoHostAttemptRecoveryMaintenance(coreDb, {
-          store,
-          executionBackend: backend,
-          admittedNanoHostRecovery: {
-            state: 'ready',
-            value: bindBootNanoHostAttemptRecovery(owner, {
-              coreDb,
-              reconcileAcceptedFinalStatus: runtime.reconcileAcceptedFinalStatus,
-            }),
-          },
-          reconcileExecutions: () => runtime.executionReconciler.runOnce(),
-          cleanupBackendSession: runtime.cleanupBackendSession,
-          cleanupPreparation: runtime.cleanupPreparation,
-          releaseRecoveryScopes: runtime.releaseRecoveryScopes,
-          prepareBackendCleanup: runtime.prepareBackendCleanup,
-          restoreBackendSession: runtime.restoreBackendSession,
-          reconcileAcceptedFinalStatus: runtime.reconcileAcceptedFinalStatus,
-          isTurnExecutionActive: runtime.isTurnExecutionActive,
-          projectRecoveredTurn: async () => {
-            expect(store.getTurnById(turn.id).status).toBe('failed');
-            return { status: 'failed' };
-          },
-        });
-      await maintain();
-      expect(cleanup).toHaveBeenCalledOnce();
-      expect(cleanupCommands).toEqual([
-        { requestId: expect.any(String), claimed: cleanupCommands[0]?.requestId },
-      ]);
-      const receipt = readCleanup();
-      expect(receipt).toMatchObject({
-        requestId: cleanupCommands[0]!.requestId,
-        receipt: { observedAt: expect.any(String) },
+      expect(readyHandle()).toEqual([{ digest: readyDigest }]);
+      expect(reportedLaunch(coreDb, turn.threadId)).toMatchObject({
+        turnId: turn.id,
+        launchId: agentSessionId,
+        nativeHandleDigest: readyDigest,
       });
-      expect(store.getAgentSession(agentSessionId).nativeHandleDigest).toBe(readyDigest);
-      await maintain();
-      expect(readCleanup()).toEqual(receipt);
-      expect(cleanup).toHaveBeenCalledOnce();
+      // This T1 has effects. Idle maintenance cannot release it without the original fence.
+      for (const _ of ['inspect', 'repeat']) {
+        await runtime.executionReconciler.runOnce();
+        expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({
+          phase: 'closing',
+          fenceRef: null,
+        });
+        expect(cleanup).not.toHaveBeenCalled();
+        expect(cleanupCommands).toEqual([]);
+        expect(readCleanup()).toBeNull();
+        expect(readyHandle()).toEqual([{ digest: readyDigest }]);
+        expect(reportedLaunch(coreDb, turn.threadId)).toMatchObject({
+          turnId: turn.id,
+          launchId: agentSessionId,
+          nativeHandleDigest: readyDigest,
+        });
+      }
       return;
     }
     const readReleases = () =>
