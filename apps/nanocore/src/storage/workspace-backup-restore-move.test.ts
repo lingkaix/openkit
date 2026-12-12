@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +12,8 @@ import { readReleaseIdentity } from '../diagnostics/release-identity.js';
 import { raiseRecordedPendingRequest } from '../runtime/pending-request-flow.js';
 import { pendingRequestItemId } from '../runtime/pending-requests.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
+import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { archiveTestWorkspaceForOfflineMove } from '../test-support/archived-workspace.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
@@ -20,12 +22,10 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import { openCoreDb, openWorkspaceDb } from './db.js';
+import { openCoreDb, openWorkspaceDb, readWorkspaceLifecycle } from './db.js';
 import { coreDbPath, readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
-import { applyMigrations } from './migrate.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import { parseWorkspaceBackupSeal } from './workspace-backup-bundle.js';
-import { nativeProductScope, readNativeTurnHistory } from './workspace-file-records.js';
 import {
   runWorkspaceRecoveryCli,
   type WorkspaceRecoveryCliReport,
@@ -86,7 +86,6 @@ async function fixture(history = false, withPending = true, pendingCount = 1) {
   recordWorkspaceOwnerMembership({ coreDb: core, workspaceId, ownerUserId: ownerId });
   core.sqlite.close();
   let turnId: string | undefined;
-  let pendingId: string | undefined;
   const pendingIds: string[] = [];
   let callId: string | undefined;
   if (history) {
@@ -102,7 +101,6 @@ async function fixture(history = false, withPending = true, pendingCount = 1) {
         for (let index = 0; index < pendingCount; index++) {
           const requestId = randomUUID();
           pendingIds.push(requestId);
-          pendingId ??= requestId;
           const admitted = await raiseRecordedPendingRequest(store, db.sqlite, {
             requestId,
             workspaceId,
@@ -190,6 +188,7 @@ async function fixture(history = false, withPending = true, pendingCount = 1) {
   ];
   return {
     root,
+    store,
     dataRoot,
     ownerId,
     backupId,
@@ -198,7 +197,6 @@ async function fixture(history = false, withPending = true, pendingCount = 1) {
     releaseIdentityPath,
     captureArgs,
     turnId,
-    pendingId,
     pendingIds,
     callId,
   };
@@ -207,6 +205,13 @@ type Fixture = Awaited<ReturnType<typeof fixture>>;
 
 /** A source lifecycle test uses the actual preparation owner; it never forges command ownership SQL. */
 async function prepare(f: Fixture) {
+  const coreDb = openCoreDb(f.dataRoot);
+  try {
+    await openAdmittedTestNanoHost(coreDb);
+    await archiveTestWorkspaceForOfflineMove({ ...f, coreDb, workspaceId });
+  } finally {
+    coreDb.sqlite.close();
+  }
   const promise = runCli(f.captureArgs, () => {}, f);
   await expect(promise).resolves.toMatchObject({
     command: 'capture',
@@ -234,21 +239,6 @@ function moveArgs(f: Fixture, revision: number) {
   ];
 }
 
-/** Requires the real successful source-local decision before testing a later lifecycle transition. */
-async function movedOut(f: Fixture) {
-  const prepared = await prepare(f);
-  const argv = moveArgs(f, prepared.capture!.capturedRevision);
-  const promise = runCli(argv, () => {}, f);
-  await expect(promise).resolves.toMatchObject({
-    command: 'move-out',
-    disposition: 'moved-out',
-    workspaceId,
-    capture: { backupId: f.backupId, manifestDigest: prepared.capture!.manifestDigest },
-    nextAction: 'reactivate',
-  });
-  return { report: await promise, argv, prepared };
-}
-
 /** An exact refusal code, never a generic thrown exception, decides each negative CLI case. */
 async function refuses(f: Fixture, argv: readonly string[], code: string) {
   const output: string[] = [];
@@ -261,107 +251,89 @@ async function refuses(f: Fixture, argv: readonly string[], code: string) {
   expect(String(error)).not.toContain(f.root);
 }
 
-/** Confirms that the inspected target is a verified private proof outside the serving Workspace tree. */
-async function heldMoveTarget(f: Fixture, targetRoot: string) {
-  const core = openCoreDb(targetRoot);
-  try {
-    applyMigrations(core);
-    const ownerId = ensureLocalUser(core);
-    const requestId = randomUUID();
-    const output: string[] = [];
-    await expect(
-      runCli(
-        [
-          'move-in',
-          '--data-root',
-          targetRoot,
-          '--bundle-root',
-          f.bundleRoot,
-          '--request-id',
-          requestId,
-          '--target-owner-id',
-          ownerId,
-        ],
-        (line) => output.push(line),
-        f
-      )
-    ).rejects.toMatchObject({
-      code: 'recovery-required',
-      message: expect.stringContaining('openkit-restore workspace abandon'),
-    });
-    expect(output).toEqual([]);
-    const admission = readRecoveryExecution(core, requestId);
-    expect(admission).toMatchObject({
-      workspace_id: workspaceId,
-      state: 'prepared',
-      proof: {
-        candidateDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
-        capture: { unknownEffectTurnIds: expect.arrayContaining([f.turnId]) },
-      },
-    });
-    expect(core.sqlite.prepare('SELECT * FROM workspace_registry').all()).toEqual([]);
-    expect(existsSync(join(targetRoot, 'workspaces', workspaceId))).toBe(false);
-    return admission!.candidate_ref;
-  } finally {
-    core.sqlite.close();
-  }
-}
+describe('W4, W5 and W8 offline MOVE', () => {
+  it.each([0, 2])(
+    'refuses Active MOVE with an unfinished Turn and %i Pending Requests before publication',
+    async (pendingCount) => {
+      const f = await fixture(true, pendingCount > 0, pendingCount);
+      const path = workspaceDbPath(f.dataRoot, workspaceId);
+      const observe = () => ({
+        turns: rows(path, 'control_turns'),
+        requests: rows(path, 'pending_requests'),
+        calls: rows(path, 'capability_calls'),
+        queue: rows(coreDbPath(f.dataRoot), 'scheduler_admission_entries'),
+        attempts: rows(coreDbPath(f.dataRoot), 'scheduler_execution_attempts'),
+        audit: rows(path, 'audit_events'),
+      });
+      const before = observe();
+      expect(before.requests).toHaveLength(pendingCount);
+      expect(before.requests.map((row) => row.request_id).sort()).toEqual([...f.pendingIds].sort());
+      expect(before.turns).toContainEqual(
+        expect.objectContaining({ id: f.turnId, status: 'Running' })
+      );
+      expect(before.calls).toContainEqual(expect.objectContaining({ call_id: f.callId }));
+      expect(before.queue).toContainEqual(expect.objectContaining({ turn_id: f.turnId }));
+      await refuses(f, f.captureArgs, 'workspace-unavailable');
+      expect(observe()).toEqual(before);
+      expect(existsSync(join(f.bundleRoot, 'seal.json'))).toBe(false);
+      const core = openCoreDb(f.dataRoot);
+      try {
+        expect(readWorkspaceLifecycle(core.sqlite, workspaceId)?.state).toBe('active');
+        expect(readRecoveryExecution(core, f.backupId)).toBeUndefined();
+      } finally {
+        core.sqlite.close();
+      }
+    },
+    120_000
+  );
 
-describe('D0-2 actual source lifecycle and inert transfer', () => {
-  it('WM MOVE interruption: an unfinished Turn without a Pending Request retains identity and unknown effects without redispatch', async () => {
-    const f = await fixture(true, false);
-    expect(f.turnId).toBeDefined();
-    expect(rows(workspaceDbPath(f.dataRoot, workspaceId), 'pending_requests')).toEqual([]);
-    const { report } = await movedOut(f);
-    expect(report.capture!.unknownEffectTurnIds).toContain(f.turnId);
-    const targetRoot = join(f.root, 'target-without-pending');
-    const candidate = await heldMoveTarget(f, targetRoot);
-    const targetDb = join(candidate, 'db', 'workspace.sqlite');
-    const restored = readNativeTurnHistory(
-      nativeProductScope(targetRoot, { kind: 'workspace', workspaceId }, candidate),
-      f.turnId!
-    )!.turn;
-    expect(restored).toMatchObject({
-      id: f.turnId,
-      owner: { kind: 'workspace', workspaceId },
-      threadId: DEMO_THREAD_ID,
-      status: 'interrupted',
-      completedAt: expect.any(String),
-    });
-    expect(rows(targetDb, 'control_turns')).toHaveLength(
-      rows(workspaceDbPath(f.dataRoot, workspaceId), 'control_turns').length
-    );
-    expect(rows(targetDb, 'pending_requests')).toEqual([]);
-    expect(rows(targetDb, 'capability_calls')).toEqual(
-      expect.arrayContaining([expect.objectContaining({ call_id: f.callId, status: 'unknown' })])
-    );
-    expect(rows(coreDbPath(targetRoot), 'scheduler_admission_entries')).toEqual([]);
-    expect(rows(coreDbPath(targetRoot), 'scheduler_execution_attempts')).toEqual([]);
-  }, 120_000);
-
-  it('WM 410–413: move-out binds the seal, disposition and one Audit fact to the same capture and raw digest', async () => {
+  it('seals one exact Archived capture for one target without retiring the source before W1', async () => {
     const f = await fixture();
-    // Restore has its own valid backup-purpose input; the moved-out source is the only refusal.
-    const restoreBundle = join(f.root, 'backup-before-move');
-    await expect(
-      runCli(
-        f.captureArgs.map((value) =>
-          value === f.backupId
-            ? allocateEntityId('wsbak')
-            : value === f.bundleRoot
-              ? restoreBundle
-              : value === 'move'
-                ? 'backup'
-                : value
-        ),
-        () => {},
-        f
-      )
-    ).resolves.toMatchObject({ command: 'capture', disposition: 'sealed', workspaceId });
-    const { report } = await movedOut(f);
+    const prepared = await prepare(f);
+    const selection = [
+      '--data-root',
+      f.dataRoot,
+      '--workspace-id',
+      workspaceId,
+      '--backup-id',
+      f.backupId,
+    ];
     const rawDigest = `sha256:${createHash('sha256')
       .update(readFileSync(join(f.bundleRoot, 'manifest.json')))
       .digest('hex')}`;
+    expect(prepared.capture!.manifestDigest).toBe(rawDigest);
+    expect(existsSync(join(f.bundleRoot, 'seal.json'))).toBe(false);
+    const dbPath = workspaceDbPath(f.dataRoot, workspaceId);
+    const state = rows(dbPath, 'control_workspaces');
+    const audit = rows(dbPath, 'audit_events');
+    await expect(runCli(['inspect', ...selection], () => {}, f)).resolves.toMatchObject({
+      disposition: 'prepared',
+      nextAction: 'finish',
+      capture: { backupId: f.backupId, manifestDigest: rawDigest },
+    });
+    await refuses(f, ['finish', ...selection], 'invalid-arguments');
+    expect(existsSync(join(f.bundleRoot, 'seal.json'))).toBe(false);
+    const { publicKey } = generateKeyPairSync('ed25519');
+    const keyPath = join(f.root, 'target-public.pem');
+    writeFileSync(keyPath, publicKey.export({ format: 'pem', type: 'spki' }));
+    const requestId = randomUUID();
+    const targetId = allocateEntityId('dep');
+    const finish = [
+      'finish',
+      ...selection,
+      '--target-deployment-id',
+      targetId,
+      '--target-request-id',
+      requestId,
+      '--target-public-key',
+      keyPath,
+    ];
+    const report = await runCli(finish, () => {}, f);
+    expect(report).toMatchObject({
+      disposition: 'sealed',
+      nextAction: 'finish',
+      capture: { backupId: f.backupId, manifestDigest: rawDigest },
+    });
     expect(
       parseWorkspaceBackupSeal(JSON.parse(readFileSync(join(f.bundleRoot, 'seal.json'), 'utf8')))
     ).toEqual({
@@ -371,122 +343,74 @@ describe('D0-2 actual source lifecycle and inert transfer', () => {
       backupId: f.backupId,
       manifestDigest: rawDigest,
     });
-    expect(report.capture!.manifestDigest).toBe(rawDigest);
-    expect(
-      rows(workspaceDbPath(f.dataRoot, workspaceId), 'audit_events').filter(
-        (row) => JSON.stringify(row).includes(f.backupId) && JSON.stringify(row).includes(rawDigest)
-      )
-    ).toHaveLength(1);
-    await expect(
-      runCli(
-        [
-          'inspect',
-          '--data-root',
-          f.dataRoot,
-          '--workspace-id',
-          workspaceId,
-          '--backup-id',
-          f.backupId,
-        ],
-        () => {},
-        f
-      )
-    ).resolves.toMatchObject({
-      disposition: 'moved-out',
-      currentRevision: report.currentRevision,
-      capture: { backupId: f.backupId, manifestDigest: rawDigest },
-    });
-    const generation = workspaceDbPath(f.dataRoot, workspaceId);
-    const before = rows(generation, 'control_workspaces');
-    const audit = rows(generation, 'audit_events');
     const sealed = retainedBytes(f.bundleRoot);
-    const restored = runCli(
-      [
-        'restore',
-        '--data-root',
-        f.dataRoot,
-        '--workspace-id',
-        workspaceId,
-        '--bundle-root',
-        restoreBundle,
-        '--request-id',
-        randomUUID(),
-      ],
-      () => {},
-      f
-    );
-    await expect(restored).rejects.toMatchObject({
-      code: 'recovery-required',
-      message: expect.stringContaining('workspace.archive'),
-    });
-    expect(rows(generation, 'control_workspaces')).toEqual(before);
-    expect(rows(generation, 'audit_events')).toEqual(audit);
-    expect(retainedBytes(f.bundleRoot)).toEqual(sealed);
-  }, 120_000);
-
-  it('WM 411–415 / current revision: stale move-out refuses request-conflict with unchanged revision, disposition and Audit', async () => {
-    const f = await fixture();
-    const prepared = await prepare(f);
-    expect(prepared.capture!.capturedRevision).toBeGreaterThan(0);
-    const state = rows(workspaceDbPath(f.dataRoot, workspaceId), 'control_workspaces');
-    const audit = rows(workspaceDbPath(f.dataRoot, workspaceId), 'audit_events');
-    await refuses(f, moveArgs(f, prepared.capture!.capturedRevision - 1), 'request-conflict');
-    expect(rows(workspaceDbPath(f.dataRoot, workspaceId), 'control_workspaces')).toEqual(state);
-    expect(rows(workspaceDbPath(f.dataRoot, workspaceId), 'audit_events')).toEqual(audit);
-    expect(existsSync(join(f.bundleRoot, 'seal.json'))).toBe(false);
-  }, 120_000);
-
-  it('WM 415: stale reactivation conflicts; current revision revokes every old publication retry before reopening', async () => {
-    const f = await fixture();
-    const moved = await movedOut(f);
-    expect(moved.report.currentRevision).toBeTypeOf('number');
-    const args = [
-      'reactivate',
-      '--data-root',
-      f.dataRoot,
-      '--workspace-id',
-      workspaceId,
-      '--backup-id',
-      f.backupId,
-      '--expected-revision',
-      String(moved.report.currentRevision),
-      '--acknowledge-target-fenced',
-      '--acknowledge-copies-retired',
-    ];
-    const state = rows(workspaceDbPath(f.dataRoot, workspaceId), 'control_workspaces');
-    const audit = rows(workspaceDbPath(f.dataRoot, workspaceId), 'audit_events');
     await refuses(
       f,
-      args.map((value) =>
-        value === String(moved.report.currentRevision)
-          ? String(moved.report.currentRevision! - 1)
-          : value
-      ),
+      finish.map((value) => (value === requestId ? randomUUID() : value)),
       'request-conflict'
     );
-    expect(rows(workspaceDbPath(f.dataRoot, workspaceId), 'control_workspaces')).toEqual(state);
-    expect(rows(workspaceDbPath(f.dataRoot, workspaceId), 'audit_events')).toEqual(audit);
-    await expect(runCli(args, () => {}, f)).resolves.toMatchObject({
-      command: 'reactivate',
-      disposition: 'reactivated',
-      workspaceId,
-      nextAction: 'none',
-    });
-    expect(existsSync(join(f.bundleRoot, 'seal.json'))).toBe(false);
-    await refuses(f, moved.argv, 'recovery-required');
-    await refuses(
-      f,
-      [
-        'finish',
-        '--data-root',
-        f.dataRoot,
-        '--workspace-id',
-        workspaceId,
-        '--backup-id',
-        f.backupId,
-      ],
-      'recovery-required'
-    );
+    await expect(runCli(finish, () => {}, f)).resolves.toEqual(report);
+    expect(retainedBytes(f.bundleRoot)).toEqual(sealed);
+    expect(rows(dbPath, 'control_workspaces')).toEqual(state);
+    expect(rows(dbPath, 'audit_events')).toEqual(audit);
+    const core = openCoreDb(f.dataRoot);
+    try {
+      expect(readWorkspaceLifecycle(core.sqlite, workspaceId)).toMatchObject({
+        state: 'archived',
+        revision: report.currentRevision,
+      });
+      expect(readRecoveryExecution(core, f.backupId)).toMatchObject({
+        state: 'finished',
+        proof: {
+          result: {
+            moveTarget: { deploymentId: targetId, requestId },
+            capture: { manifestDigest: rawDigest },
+          },
+        },
+      });
+    } finally {
+      core.sqlite.close();
+    }
+  }, 120_000);
+
+  it('refuses superseded source verbs at current and stale revisions without changing the Archived capture', async () => {
+    const f = await fixture();
+    const prepared = await prepare(f);
+    const revision = prepared.capture!.capturedRevision;
+    expect(revision).toBeGreaterThan(0);
+    const dbPath = workspaceDbPath(f.dataRoot, workspaceId);
+    const before = readFileSync(dbPath);
+    const sealed = retainedBytes(f.bundleRoot);
+    for (const value of [revision - 1, revision]) {
+      await refuses(f, moveArgs(f, value), 'invalid-arguments');
+      for (const omitted of [
+        undefined,
+        '--acknowledge-target-fenced',
+        '--acknowledge-copies-retired',
+      ]) {
+        await expect(
+          runCli(
+            [
+              'reactivate',
+              '--data-root',
+              f.dataRoot,
+              '--workspace-id',
+              workspaceId,
+              '--backup-id',
+              f.backupId,
+              '--expected-revision',
+              String(value),
+              '--acknowledge-target-fenced',
+              '--acknowledge-copies-retired',
+            ].filter((value) => value !== omitted),
+            () => {},
+            f
+          )
+        ).rejects.toMatchObject({ code: 'convergence_removed' });
+      }
+    }
+    expect(readFileSync(dbPath)).toEqual(before);
+    expect(retainedBytes(f.bundleRoot)).toEqual(sealed);
     expect(existsSync(join(f.bundleRoot, 'seal.json'))).toBe(false);
   }, 120_000);
 
@@ -501,174 +425,33 @@ describe('D0-2 actual source lifecycle and inert transfer', () => {
       '--backup-id',
       f.backupId,
     ];
-    await expect(runCli(['abandon', ...selection], () => {}, f)).resolves.toMatchObject({
+    await expect(runCli(['inspect', ...selection], () => {}, f)).resolves.toMatchObject({
+      disposition: 'prepared',
+      selection: { kind: 'capture', backupId: f.backupId },
+    });
+    const before = readFileSync(workspaceDbPath(f.dataRoot, workspaceId));
+    await expect.soft(runCli(['abandon', ...selection], () => {}, f)).resolves.toMatchObject({
       command: 'abandon',
       disposition: 'abandoned',
       workspaceId,
     });
-    await expect(runCli(['inspect', ...selection], () => {}, f)).resolves.toMatchObject({
+    await expect.soft(runCli(['inspect', ...selection], () => {}, f)).resolves.toMatchObject({
       command: 'inspect',
       disposition: 'abandoned',
       selection: { kind: 'capture', backupId: f.backupId },
     });
+    expect(readFileSync(workspaceDbPath(f.dataRoot, workspaceId))).toEqual(before);
     expect(existsSync(join(f.bundleRoot, 'seal.json'))).toBe(false);
-  }, 120_000);
-
-  it('WM 382, 432 / D0 exception: transferred unfinished executions and Pending Requests are inert, unknown effects stay unknown', async () => {
-    const f = await fixture(true, true, 2);
-    const { report } = await movedOut(f);
-    expect(report.capture!.unknownEffectTurnIds).toContain(f.turnId);
-    const targetRoot = join(f.root, 'target');
-    const candidate = await heldMoveTarget(f, targetRoot);
-    const targetDb = join(candidate, 'db', 'workspace.sqlite');
-    expect(rows(coreDbPath(targetRoot), 'scheduler_admission_entries')).toEqual([]);
-    expect(rows(coreDbPath(targetRoot), 'scheduler_execution_attempts')).toEqual([]);
-    expect(rows(targetDb, 'capability_calls')).toEqual(
-      expect.arrayContaining([expect.objectContaining({ call_id: f.callId, status: 'unknown' })])
-    );
-    expect(rows(targetDb, 'pending_requests')).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ request_id: f.pendingId, delivery_turn_id: null }),
-      ])
-    );
-    // Pending Requests:217,242,247,274 require separate, inert closeout publication.
-    const sourceTurns = rows(workspaceDbPath(f.dataRoot, workspaceId), 'control_turns');
-    const targetTurns = rows(targetDb, 'control_turns');
-    const sourceIds = new Set(sourceTurns.map((turn) => turn.id));
-    const addedTurns = targetTurns.filter((turn) => !sourceIds.has(turn.id));
-    const closed = rows(targetDb, 'pending_requests').filter(
-      (request) => request.delivery === 'closed-out'
-    );
-    expect(closed).toHaveLength(f.pendingIds.length);
-    // Pending Closeout requires complete publication, but does not require one Turn per request.
-    const publicationCount = new Set(closed.map((request) => request.publication_turn_id)).size;
-    expect(targetTurns).toHaveLength(sourceTurns.length + publicationCount);
-    expect(addedTurns).toHaveLength(publicationCount);
-    // WM restore step 4 interrupts captured unfinished Turns and preserves sealed terminal history.
-    expect(
-      targetTurns.filter((turn) => sourceIds.has(turn.id)).map(({ id, status }) => ({ id, status }))
-    ).toEqual(
-      sourceTurns.map(({ id, status }) => ({
-        id,
-        status: status === 'pending' || status === 'running' ? 'interrupted' : status,
-      }))
-    );
-    const scope = nativeProductScope(targetRoot, { kind: 'workspace', workspaceId }, candidate);
-    const sourceScope = nativeProductScope(f.dataRoot, { kind: 'workspace', workspaceId });
-    for (const { id } of sourceTurns) {
-      const original = readNativeTurnHistory(sourceScope, String(id))!.turn;
-      const restored = readNativeTurnHistory(scope, String(id))!.turn;
-      expect(restored.id).toBe(original.id);
-      expect(restored.owner).toEqual(original.owner);
-      expect(restored.threadId).toBe(original.threadId);
-      expect(restored.triggerActor).toEqual(original.triggerActor);
-      expect(restored.triggerSource).toEqual(original.triggerSource);
-      expect(restored.agentId).toBe(original.agentId);
-      expect(restored.agentSessionId).toBe(original.agentSessionId);
-      expect(restored.startedAt).toBe(original.startedAt);
-    }
-    expect(readNativeTurnHistory(scope, f.turnId!)!.turn).toMatchObject({
-      id: f.turnId,
-      status: 'interrupted',
-      completedAt: expect.any(String),
-    });
-    for (const requestId of f.pendingIds) {
-      const request = closed.find((record) => record.request_id === requestId)!;
-      expect(request).toMatchObject({
-        request_id: requestId,
-        state: 'ended',
-        resolution: null,
-        claim: 'unclaimed',
-        execution_call_id: null,
-        delivery_turn_id: null,
-      });
-      const publication = addedTurns.find((turn) => turn.id === request.publication_turn_id);
-      expect(publication).toBeDefined();
-      expect(publication!.id).toMatch(
-        /^tu_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-      );
-      expect(publication!.id).not.toBe(request.raising_turn_id);
-      expect(publication!.agent_session_id).toBeNull();
-      expect(['completed', 'interrupted', 'cancelled', 'failed']).toContain(publication!.status);
-      const history = readNativeTurnHistory(scope, String(publication!.id))!;
-      expect(history.turn).toMatchObject({
-        owner: { kind: 'workspace', workspaceId },
-        threadId: request.thread_id,
-        triggerActor: { kind: 'system' },
-        triggerSource: { kind: 'system-input' },
-        agentId: null,
-        agentSessionId: null,
-        status: 'completed',
-        completedAt: expect.any(String),
-      });
-      const closeoutId = pendingRequestItemId(String(request.request_id), 'ending');
-      expect(history.turn.items).toHaveLength(
-        closed.filter((record) => record.publication_turn_id === publication!.id).length
-      );
-      expect(
-        history.turn.items.filter((item) => item.causationId === request.request_item_id)
-      ).toEqual([
-        expect.objectContaining({
-          id: closeoutId,
-          type: 'status',
-          owner: { kind: 'workspace', workspaceId },
-          threadId: request.thread_id,
-          turnId: request.publication_turn_id,
-          causationId: request.request_item_id,
-          summary: request.invalidating_event ?? request.ending,
-        }),
-      ]);
-      expect(
-        readNativeTurnHistory(scope, String(request.raising_turn_id))!.turn.items.filter(
-          (item) => item.id === closeoutId || item.causationId === request.request_item_id
-        )
-      ).toEqual([]);
-      expect(
-        rows(targetDb, 'control_executions').filter(
-          (execution) => execution.work_id === publication!.id
-        )
-      ).toEqual([]);
-      expect(
-        rows(targetDb, 'worker_turn_checkpoints').filter(
-          (checkpoint) => checkpoint.turn_id === publication!.id
-        )
-      ).toEqual([]);
-    }
   }, 120_000);
 });
 
 describe('D0-2 closed operator preconditions', () => {
-  it.each(['--acknowledge-target-fenced', '--acknowledge-copies-retired'])(
-    'WM 415: omitted %s refuses invalid-arguments without a source mutation',
-    async (omitted) => {
-      const f = await fixture();
-      const before = rows(workspaceDbPath(f.dataRoot, workspaceId), 'control_workspaces');
-      await refuses(
-        f,
-        [
-          'reactivate',
-          '--data-root',
-          f.dataRoot,
-          '--workspace-id',
-          workspaceId,
-          '--backup-id',
-          f.backupId,
-          '--expected-revision',
-          '1',
-          '--acknowledge-target-fenced',
-          '--acknowledge-copies-retired',
-        ].filter((value) => value !== omitted),
-        'invalid-arguments'
-      );
-      expect(rows(workspaceDbPath(f.dataRoot, workspaceId), 'control_workspaces')).toEqual(before);
-    },
-    120_000
-  );
-
-  it.each(['restore', 'move-out', 'move-in', 'finish', 'abandon', 'reactivate'] as const)(
+  it.each(['restore', 'move-in', 'finish', 'abandon'] as const)(
     'D0 root exclusion: a second command holder makes %s refuse root-locked',
     async (command) => {
       const f = await fixture();
+      const source = command === 'move-in' ? await fixture() : f;
+      if (command === 'move-in') await prepare(source);
       const base = ['--data-root', f.dataRoot];
       const selection = ['--workspace-id', workspaceId, '--backup-id', f.backupId];
       const argv =
@@ -688,25 +471,19 @@ describe('D0-2 closed operator preconditions', () => {
                 command,
                 ...base,
                 '--bundle-root',
-                f.bundleRoot,
+                source.bundleRoot,
                 '--request-id',
                 randomUUID(),
                 '--target-owner-id',
                 f.ownerId,
               ]
-            : command === 'move-out'
-              ? moveArgs(f, 1)
-              : command === 'reactivate'
-                ? [
-                    command,
-                    ...base,
-                    ...selection,
-                    '--expected-revision',
-                    '1',
-                    '--acknowledge-target-fenced',
-                    '--acknowledge-copies-retired',
-                  ]
-                : [command, ...base, ...selection];
+            : [command, ...base, ...selection];
+      if (command === 'restore')
+        await runCli(
+          f.captureArgs.map((value) => (value === 'move' ? 'backup' : value)),
+          () => {},
+          f
+        );
       const lock = acquireDataRootLock(f.dataRoot, { bootId: 'second-offline-command' });
       try {
         await refuses(f, argv, 'root-locked');
