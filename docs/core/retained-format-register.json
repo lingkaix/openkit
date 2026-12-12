@@ -295,8 +295,8 @@
       "predecessorOwner": "docs/core/protocol.md",
       "class": "canonical replay authority",
       "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(core); command/input hash",
-      "readerBoundary": "Shared marker check before JSON decode; C/storage/command-request-records.ts selects known columns and normalizes descriptive metadata; response kinds stay closed. Core external-event and Discord inbound event rows require NULL expiry and a recomputable key; native ordinary pruning excludes those permanent rows",
-      "fixtureSources": "C/storage/command-request-records.test.ts",
+      "readerBoundary": "Read the SQL marker before decoding. The original storageRequestId binds the deployment, source, verb and occurrence. Last durable readers in C/storage/command-request-records.ts are inspectChannelInboundReceipt for channel.inbound, inspectPairingAuditReceipt for relay-pairing-audit, inspectServerWorkReceipt for admit-thread, admit-turn, settle-turn, admit-call, settle-call and settle-usage, and inspectNanoHostEpochFenceReceipt for fence-vault-epoch. C/storage/workspace-lifecycle.ts readWorkspaceLifecycleReceipt reads workspace.backup-restore and workspace.lifecycle-delete by command, Workspace and request ID after cutover or deletion. All eleven storage receipts require NULL expiry. They have no release event. Acknowledgement, terminal work and ordinary pruning leave the original key available for recovery. Missing evidence in incomplete history cannot authorize a retry.",
+      "fixtureSources": "C/storage/{command-request-records,permanent-receipt-readers}.test.ts",
       "gapOrLimit": "Historical command/result interpretation has no complete qualified corpus."
     },
     {
