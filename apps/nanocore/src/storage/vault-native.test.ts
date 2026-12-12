@@ -207,7 +207,7 @@ const workspaceId = 'ws_00000000-0000-73c3-900f-8d310e4ba201';
 const clock = '2026-08-08T00:00:00.000Z';
 
 /** Opens real storage before arming faults or Main DML denial; no backend material is involved. */
-async function fixture(unbound = false) {
+async function fixture(workspace?: 'empty' | 'unbound') {
   const root = mkdtempSync(join(tmpdir(), 'vault-boundary-'));
   const db = openCoreDb(root);
   const gateBuffer = new SharedArrayBuffer(32);
@@ -226,8 +226,10 @@ async function fixture(unbound = false) {
     },
   });
   applyMigrations(db);
-  provisionVaultWorkspace(db, workspaceId);
-  if (unbound)
+  // Public fixtures publish their own scopes. A spare migrated file without Workspace
+  // admission would make their cross-owner inventory incomplete.
+  if (workspace === 'empty') provisionVaultWorkspace(db, workspaceId);
+  if (workspace === 'unbound')
     importUnboundWorkspaceVaultReference(db, {
       referenceId,
       workspaceId,
@@ -521,7 +523,7 @@ describe('Vault native commit boundaries', () => {
   });
 
   it('refuses rebind after the retained reference becomes bound before BEGIN', async () => {
-    const f = await fixture(true);
+    const f = await fixture('unbound');
     expect(getVaultReference(f.db, referenceId)).toMatchObject({
       workspaceId,
       status: 'unbound',
@@ -566,7 +568,7 @@ describe('Vault native commit boundaries', () => {
 describe('Vault native binding withdrawal currentness', () => {
   // Vault credential injection (§6.3): a retained timestamp is readable, not evidence of erasure.
   it('keeps a historical exposure clock without treating revocation as containment (M7)', async () => {
-    const f = await fixture();
+    const f = await fixture('empty');
     await createVaultReference(f.db, { ...createInput(), ownerScope: 'workspace', workspaceId });
     const grant = await createVaultGrant(f.db, {
       grantId: 'grant_00000000-0000-7a76-a462-96e7448d3d9c',
@@ -610,7 +612,7 @@ describe('Vault native binding withdrawal currentness', () => {
   });
 
   it('projects shared-grant revocation onto every direct receipt (M7)', async () => {
-    const f = await fixture();
+    const f = await fixture('empty');
     await createVaultReference(f.db, { ...createInput(), ownerScope: 'workspace', workspaceId });
     const grant = await createVaultGrant(f.db, {
       grantId: 'grant_00000000-0000-7a76-a462-96e7448d3d9c',
@@ -668,7 +670,7 @@ describe('Vault native binding withdrawal currentness', () => {
   it.each(['unchanged', 'requester-disabled', 'competing-receipt'] as const)(
     'decides the original requester and unique active receipt after FIFO predecessors (%s)',
     async (change) => {
-      const f = await fixture();
+      const f = await fixture('empty');
       const userId = ensureLocalUser(f.db);
       recordWorkspaceOwnerMembership({ coreDb: f.db, workspaceId, ownerUserId: userId });
       await createVaultReference(f.db, {
@@ -1643,7 +1645,7 @@ describe('native User reference owner withdrawal', () => {
   ] as const)(
     'preserves current owner authority and the original withdrawal tuple (%s)',
     async (scenario) => {
-      const f = await fixture();
+      const f = await fixture('empty');
       const localUserId = ensureLocalUser(f.db);
       const auth = createBetterAuth(f.db, { env: {} });
       const { user } = await auth.api.signUpEmail({
