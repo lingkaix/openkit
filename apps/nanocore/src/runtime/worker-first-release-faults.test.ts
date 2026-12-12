@@ -3897,7 +3897,14 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
     cold = db;
     let store = new FsStore({ dataRoot: db.dataRoot });
     const { turnId, agentSessionId } = predecessor;
-    const retainedStorage = store.getAgentSession(agentSessionId).retainedStorage;
+    const readAttachment = () =>
+      onNative(db, (owner) => getWorkerBackendSession(owner, predecessor.attemptId))
+        ?.originalPlacement?.attachment;
+    const retainedStorage = readAttachment();
+    expect(retainedStorage).toMatchObject({
+      storageRef: writer.storageRef,
+      attachmentGeneration: writer.attachmentGeneration,
+    });
     const attempt = requireSchedulerExecutionAttempt(db, successorId);
     const session = onNative(db, (owner) => getWorkerBackendSession(owner, successorId))!;
     const originalHold = onNative(db, (owner) => getWorkerStorageBinding(owner, writer));
@@ -4074,7 +4081,7 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
     expect(refusal.status).toBe(409);
     expect(refusal.body).toContain('NanoHost Create has no exact live result owner.');
     expect(onNative(db, (owner) => getWorkerStorageBinding(owner, writer))).toEqual(originalHold);
-    expect(store.getAgentSession(agentSessionId).retainedStorage).toEqual(retainedStorage);
+    expect(readAttachment()).toEqual(retainedStorage);
     await expect(
       nanoHostStorage.value.owner.recoverUndeliveredSuccessor(attempt, 'teardown')
     ).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
@@ -4135,18 +4142,8 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
       const idle = readVolume();
       const { workspaceId } = idle;
       const thread = await store.createThread(workspaceId, 'Later Volume user');
-      const now = new Date().toISOString();
       const originalAdmission = requireSchedulerExecutionAttemptAdmissionContext(db, successorId);
-      const sibling = await store.createAgentSession({
-        id: testEntityId('as', 'fault-volume-sibling'),
-        workspaceId,
-        threadId: thread.id,
-        agentId: originalAdmission.requestedAgentId,
-        status: 'idle',
-        message: null,
-        createdAt: now,
-        updatedAt: now,
-      });
+      const siblingId = testEntityId('as', 'fault-volume-sibling');
       if (originalAdmission.triggerActor.kind !== 'user') throw new Error('Missing fixture User.');
       const responsibleUserId = originalAdmission.triggerActor.id;
       const text = 'Reserve the released Volume for a later Thread.';
@@ -4178,7 +4175,7 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
       });
       await bindSchedulerExecutionAttemptSession(db, {
         attemptId: claim.attemptId,
-        agentSessionId: sibling.id,
+        agentSessionId: siblingId,
       });
       const authorizeContributor = (contributor: (typeof idle.contributors)[number]) =>
         contributor.workspaceId === workspaceId &&
@@ -4194,7 +4191,7 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
         {
           storageRef: idle.storageRef,
           expectedRevision: idle.revision,
-          agentSessionId: sibling.id,
+          agentSessionId: siblingId,
           runtimeTargetId: target.targetId,
           layout: idle.layout,
           workspaceId,
@@ -4211,7 +4208,7 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
           authorizeContributor,
           isCurrentAttempt: () => {
             const current = requireSchedulerExecutionAttempt(db, claim.attemptId);
-            return current.phase === 'open' && current.agentSessionId === sibling.id;
+            return current.phase === 'open' && current.agentSessionId === siblingId;
           },
         }
       );
@@ -4219,7 +4216,7 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
         state: 'reserved',
         attachmentGeneration: writer.attachmentGeneration + 2,
         revision: idle.revision + 1,
-        currentAgentSessionId: sibling.id,
+        currentAgentSessionId: siblingId,
         currentThreadId: thread.id,
         currentWorkSlotRef: expect.any(String),
       });
@@ -4431,7 +4428,7 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
     );
     expect(originalTurn.error?.code).toBe('worker_governance_restart_recovery');
     if (beforeReplay.status === 'interrupted') expect(originalTurn).toEqual(beforeReplay);
-    expect(store.getAgentSession(agentSessionId).retainedStorage).toEqual(retainedStorage);
+    expect(readAttachment()).toEqual(retainedStorage);
     expect(terminalEvents()).toHaveLength(1);
     expect(requireSchedulerAdmissionEntry(replayDb!, attempt.queueEntryId).status).toBe('admitted');
     expect(findNextDispatchableSchedulerAdmissionEntry(replayDb!)).toBeNull();
@@ -5164,23 +5161,13 @@ async function s3ReserveNextGeneration(
   expect(idle.state).toBe('idle');
   const { workspaceId, runtimeTargetId } = idle;
   const thread = await core.store.createThread(workspaceId, `Later Volume user ${queueSuffix}`);
-  const now = new Date().toISOString();
   const originalAdmission = requireSchedulerExecutionAttemptAdmissionContext(
     core.db,
     originalAttemptId
   );
   if (originalAdmission.triggerActor.kind !== 'user') throw new Error('Missing fixture User.');
   const responsibleUserId = originalAdmission.triggerActor.id;
-  const sibling = await core.store.createAgentSession({
-    id: testEntityId('as', `s3-volume-sibling-${queueSuffix}`),
-    workspaceId,
-    threadId: thread.id,
-    agentId: originalAdmission.requestedAgentId,
-    status: 'idle',
-    message: null,
-    createdAt: now,
-    updatedAt: now,
-  });
+  const siblingId = testEntityId('as', `s3-volume-sibling-${queueSuffix}`);
   const text = 'Reserve the released Volume for a later Thread.';
   const turn = await core.store.createTurn(
     workspaceId,
@@ -5206,7 +5193,7 @@ async function s3ReserveNextGeneration(
   });
   await bindSchedulerExecutionAttemptSession(core.db, {
     attemptId: claim.attemptId,
-    agentSessionId: sibling.id,
+    agentSessionId: siblingId,
   });
   const authorizeContributor = (contributor: (typeof idle.contributors)[number]) =>
     contributor.workspaceId === workspaceId &&
@@ -5221,7 +5208,7 @@ async function s3ReserveNextGeneration(
     {
       storageRef: idle.storageRef,
       expectedRevision: idle.revision,
-      agentSessionId: sibling.id,
+      agentSessionId: siblingId,
       runtimeTargetId,
       layout: idle.layout,
       workspaceId,
@@ -5238,7 +5225,7 @@ async function s3ReserveNextGeneration(
       authorizeContributor,
       isCurrentAttempt: () => {
         const current = requireSchedulerExecutionAttempt(core.db, claim.attemptId);
-        return current.phase === 'open' && current.agentSessionId === sibling.id;
+        return current.phase === 'open' && current.agentSessionId === siblingId;
       },
     }
   );
