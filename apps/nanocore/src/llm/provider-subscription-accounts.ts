@@ -1069,6 +1069,18 @@ export class ProviderSubscriptionAccountManager {
       });
   }
 
+  /** Check emptiness under the same pair fence that commits the first Vault version. */
+  public async importXaiLogin(accountSlotId: string, credential: OAuthCredential): Promise<void> {
+    const pair = this.requirePair({ subscriptionProviderId: 'xai', accountSlotId });
+    const state = await this.withPairFence(pair, async () => this.pairHandleInsideFence(pair));
+    await state.handle.credentials.modify('xai', async (current) => {
+      if (current) throw accountExistsError();
+      if (state.login) throw loginActiveError();
+      state.loginError = null;
+      return credential;
+    });
+  }
+
   /**
    * Starts one stock-provider device-code login for an exact account pair.
    *

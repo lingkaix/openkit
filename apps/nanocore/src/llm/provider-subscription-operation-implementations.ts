@@ -144,6 +144,11 @@ export function createProviderSubscriptionOperationImplementations(
       runAccountOperation(manager(), context, async () =>
         project(await manager().getStatus(requirePair(input)))
       ),
+    'provider-subscription.login-import': (input, context) =>
+      runAccountOperation(manager(), context, async () => {
+        await manager().importXaiLogin(input.accountSlotId, input.credential);
+        return { status: 'logged_in' as const };
+      }),
     'provider-subscription.login-start': (input, context) =>
       runAccountOperation(manager(), context, async () =>
         project(await manager().startLogin(requirePair(input)))

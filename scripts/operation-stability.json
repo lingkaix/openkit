@@ -978,6 +978,10 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "provider-subscription.login-import": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "provider-subscription.login-start": {
       "stability": "release-coupled",
       "state": "active"
