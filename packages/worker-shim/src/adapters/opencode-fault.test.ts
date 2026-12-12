@@ -26,8 +26,8 @@ describe('OpenCode scripted-peer failure boundaries', () => {
     'malformed-terminal',
     'premature-close',
     'barrier-timeout',
-    'unproved-stop',
-    'unproved-stop-on-fault',
+    'reaped-stop',
+    'reaped-stop-on-fault',
   ])(
     'stops or fences %s without escaping the supervisor',
     async (scenario) => {

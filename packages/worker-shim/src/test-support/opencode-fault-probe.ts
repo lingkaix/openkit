@@ -12,7 +12,7 @@ import { cleanupOwnedDirectory, createOwnedDirectory } from '../process-supervis
 import { probeDeadline } from './fault-probe-runner.js';
 
 const scenario = process.argv[1] ?? '';
-const unproved = scenario === 'unproved-stop' || scenario === 'unproved-stop-on-fault';
+const reapedStop = scenario === 'reaped-stop' || scenario === 'reaped-stop-on-fault';
 const ownedRoot = await createOwnedDirectory({ prefix: 'opencode-fault-' });
 const root = ownedRoot.path;
 for (const name of ['state', 'control', 'work', 'home']) mkdirSync(join(root, name));
@@ -37,7 +37,7 @@ let prompted = false;
 let selectedModel = 'probe-model';
 let faultFired = false;
 
-if (mode === 'unproved-stop' || mode === 'unproved-stop-on-fault') {
+if (mode === 'reaped-stop' || mode === 'reaped-stop-on-fault') {
   const holderScript = [
     "const fs = require('node:fs');",
     "const stat = fs.readFileSync('/proc/' + process.pid + '/stat', 'utf8');",
@@ -51,7 +51,7 @@ if (mode === 'unproved-stop' || mode === 'unproved-stop-on-fault') {
     "escapee.unref();",
     "process.exit(0);",
   ].join(' ');
-  // Double-fork + setsid() escapee reparents outside the session while keeping inherited stdout/stderr write FDs open.
+  // Double-fork + setsid() orphan keeps the inherited stdout/stderr write FDs. The binding subreaper must reap it before stop is proved.
   const launcher = spawn(process.execPath, ['-e', intermediateScript], {
     stdio: ['ignore', 'inherit', 'inherit'],
   });
@@ -91,8 +91,8 @@ const server = createServer((req, res) => {
     }
 
     if (method === 'session.interrupt') {
-      if (mode === 'barrier-timeout' || mode === 'unproved-stop') {
-        // Deliberately withhold interrupt reply to exercise the barrier deadline.
+      if (mode === 'barrier-timeout' || mode === 'reaped-stop') {
+        // Withhold the interrupt reply so absence is proved by stop, not by the ACK.
         return;
       }
       reply({ interrupted: true });
@@ -101,7 +101,7 @@ const server = createServer((req, res) => {
 
     if (method === 'session.get') {
       if (prompted && !faultFired) {
-        if (mode === 'drop' || mode === 'unproved-stop-on-fault') {
+        if (mode === 'drop' || mode === 'reaped-stop-on-fault') {
           faultFired = true;
           res.destroy();
           return;
@@ -169,7 +169,7 @@ const server = createServer((req, res) => {
 });
 
 const startListening = () => {
-  if ((mode === 'unproved-stop' || mode === 'unproved-stop-on-fault') && !existsSync(survivorPath)) {
+  if ((mode === 'reaped-stop' || mode === 'reaped-stop-on-fault') && !existsSync(survivorPath)) {
     setTimeout(startListening, 10);
     return;
   }
@@ -243,6 +243,34 @@ function createScriptedHttpClientModule() {
   } as unknown as Awaited<
     ReturnType<NonNullable<NonNullable<Parameters<typeof createOpenCodeAdapter>[0]>['loadClient']>>
   >;
+}
+
+function observeSurvivor(filePath: string): {
+  alive: boolean;
+  pid?: number;
+  reason: string;
+  startTimeTicks?: string;
+} {
+  if (!existsSync(filePath)) return { alive: false, reason: 'no-file' };
+  const { pid, startTimeTicks } = JSON.parse(readFileSync(filePath, 'utf8')) as {
+    pid: number;
+    startTimeTicks: string;
+  };
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const fields = stat
+      .slice(stat.lastIndexOf(')') + 2)
+      .trim()
+      .split(/\s+/u);
+    if (fields[19] !== startTimeTicks) {
+      return { alive: false, pid, reason: 'start-time-mismatch', startTimeTicks };
+    }
+    if (fields[0] === 'Z') return { alive: false, pid, reason: 'zombie', startTimeTicks };
+    return { alive: true, pid, reason: `state-${fields[0]}`, startTimeTicks };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? 'unreadable';
+    return { alive: false, pid, reason: code, startTimeTicks };
+  }
 }
 
 function killVerifiedSurvivor(filePath: string): Promise<boolean> {
@@ -349,8 +377,18 @@ try {
     },
   };
 
-  if (unproved) {
-    assert.equal(existsSync(survivorFile), true, 'setsid pipe-holder survivor must be recorded');
+  let recordedSurvivor: { pid: number; startTimeTicks: string } | undefined;
+  if (reapedStop) {
+    assert.equal(existsSync(survivorFile), true, 'setsid pipe-holder must be recorded before stop');
+    recordedSurvivor = JSON.parse(readFileSync(survivorFile, 'utf8')) as {
+      pid: number;
+      startTimeTicks: string;
+    };
+    assert.equal(
+      observeSurvivor(survivorFile).alive,
+      true,
+      'setsid escapee must be alive before stop'
+    );
   }
 
   const active = await session.startTurn(input);
@@ -368,15 +406,15 @@ try {
 
   if (scenario === 'barrier-timeout') {
     await active.interrupt(new LifecycleDeadline(350, 200));
-  } else if (scenario === 'unproved-stop') {
-    await assert.rejects(active.interrupt(new LifecycleDeadline(300, 180)));
+  } else if (scenario === 'reaped-stop') {
+    await active.interrupt(new LifecycleDeadline(300, 180));
   } else if (
     ![
       'drop',
       'malformed-frame',
       'malformed-terminal',
       'premature-close',
-      'unproved-stop-on-fault',
+      'reaped-stop-on-fault',
     ].includes(scenario)
   ) {
     throw new Error(`Unknown OpenCode fault scenario: ${scenario}`);
@@ -385,63 +423,41 @@ try {
   const settled = await probeDeadline(observed, 5_000, 'timed-out' as const);
   assert.notEqual(settled, 'timed-out', 'fault settlement must complete within bound');
 
-  if (unproved) {
-    assert.equal(outcome, 'rejected', 'unproved stop must reject Turn settlement');
-    assert.equal(session.childState(), 'unknown', 'unproved stop must report childState unknown');
-    assert.equal((await session.nativeHandle()).state, 'unknown');
-    await assert.rejects(
-      session.close(),
-      'close must reject while inherited pipes remain undrained after stop'
+  assert.equal(outcome, 'fulfilled', 'proved fault stop must settle failed result');
+  assert.equal(typeof settled === 'object' && settled?.status, 'failed');
+  assert.equal(typeof settled === 'object' && settled?.assistantText, null);
+  assert.equal(session.childState(), 'absent');
+  assert.equal((await session.nativeHandle()).state, 'unknown');
+  await assert.rejects(session.startTurn(input), 'binding must refuse reuse after fault');
+  if (reapedStop) {
+    const survivor = observeSurvivor(survivorFile);
+    assert.equal(survivor.alive, false, 'setsid escapee must be gone after proved stop');
+    assert.equal(survivor.pid, recordedSurvivor?.pid);
+    assert.ok(
+      survivor.reason === 'ENOENT' || survivor.reason === 'start-time-mismatch',
+      `setsid escapee must leave no live process, got ${survivor.reason}`
     );
-    const fencedStart = await session.startTurn(input).then(
-      (turn) => ({ kind: 'turn' as const, turn }),
-      () => ({ kind: 'rejected' as const })
-    );
-    if (fencedStart.kind === 'turn') {
-      await assert.rejects(fencedStart.turn.settled, 'fenced Turn settlement must reject');
-    }
-    const dirResult = await cleanupOwnedDirectory(ownedRoot, { stopProved: false });
+    const evidence = session.nativeEvidence?.();
+    assert.equal(evidence?.processExited, true);
+    assert.equal(evidence?.pipesDrained, true, 'proved stop must drain the inherited pipes');
+    const dirResult = await cleanupOwnedDirectory(ownedRoot, { stopProved: true });
     probeCleanupDone = true;
     postCleanupPath = dirResult.path;
-    assert.equal(dirResult.cleaned, false, 'unproved stop must never delete owned directory');
-    assert.ok(
-      dirResult.status === 'quarantined' || dirResult.status === 'retained_unproved',
-      `expected quarantined or retained_unproved, got ${dirResult.status}`
-    );
-    if ((process.env.TMPDIR ?? '').includes('openkit-vitest-')) {
-      assert.equal(
-        dirResult.status,
-        'quarantined',
-        'unproved directory inside openkit-vitest-* must quarantine outside Vitest TMPDIR'
-      );
-      assert.equal(
-        dirResult.path.includes('openkit-vitest-'),
-        false,
-        'quarantined path must sit outside openkit-vitest-*'
-      );
-    }
-    assert.equal(existsSync(dirResult.path), true, 'unproved directory must survive on disk');
-  } else {
-    assert.equal(outcome, 'fulfilled', 'proved fault stop must settle failed result');
-    assert.equal(typeof settled === 'object' && settled?.status, 'failed');
-    assert.equal(typeof settled === 'object' && settled?.assistantText, null);
-    assert.equal(session.childState(), 'absent');
-    assert.equal((await session.nativeHandle()).state, 'unknown');
-    await assert.rejects(session.startTurn(input), 'binding must refuse reuse after fault');
+    assert.equal(dirResult.cleaned, true, 'proved stop allows owned directory cleanup');
+    assert.equal(dirResult.status, 'cleaned');
+    assert.equal(existsSync(dirResult.path), false);
   }
 
   console.log('PROBE-PASS scripted-peer opencode', scenario);
 } finally {
   await session?.close().catch(() => undefined);
-  const stopProved = !unproved && session?.childState() === 'absent';
+  const stopProved = session?.childState() === 'absent';
   if (!probeCleanupDone) {
     const dirResult = await cleanupOwnedDirectory(ownedRoot, { stopProved });
     postCleanupPath = dirResult.path;
   }
-  if (unproved) {
-    const reaped = await killVerifiedSurvivor(join(postCleanupPath, survivorFileName));
-    if (reaped && existsSync(postCleanupPath)) {
-      await removePrivateTree(postCleanupPath);
-    }
+  if (reapedStop && existsSync(postCleanupPath)) {
+    const gone = await killVerifiedSurvivor(join(postCleanupPath, survivorFileName));
+    if (gone) await removePrivateTree(postCleanupPath);
   }
 }
