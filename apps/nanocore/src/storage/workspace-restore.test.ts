@@ -1,6 +1,8 @@
 // openkit-test-platform: posix
 
+import { fork } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import {
   chmodSync,
   copyFileSync,
@@ -18,6 +20,7 @@ import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { type Worker as NativeWorker, Worker } from 'node:worker_threads';
 import { WORKSPACE_RESOURCE_POLICY_FEATURE, WorkspaceConfigSchema } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
@@ -59,6 +62,7 @@ import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { knowledgePageFixture } from '../test-support/knowledge-page.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import type { MembershipMainRequest } from '../test-support/membership-main-peer.js';
 import {
   managedThreadPolicy,
   workspaceMembershipDecisionFixture,
@@ -1172,6 +1176,100 @@ it('P04/W1: a warmed membership read follows the selected generation after resto
     core.sqlite.close();
   }
 }, 120_000);
+
+it('P04/C2: a separate production Main reads current membership, fails closed, and follows W1', async () => {
+  const f = await fixture();
+  const core = openCoreDb(f.dataRoot);
+  onTestFinished(() => {
+    core.sqlite.close();
+  });
+  const peer = fork(
+    fileURLToPath(new URL('../test-support/membership-main-peer.ts', import.meta.url)),
+    [f.dataRoot],
+    { execArgv: ['--import', 'tsx'], stdio: ['ignore', 'inherit', 'inherit', 'ipc'] }
+  );
+  const exited = once(peer, 'exit');
+  onTestFinished(async () => {
+    if (peer.exitCode === null && peer.signalCode === null) peer.kill('SIGKILL');
+    await exited;
+  });
+  const request = async (command: MembershipMainRequest) => {
+    const pending = once(peer, 'message', { signal: AbortSignal.timeout(30_000) });
+    peer.send(command);
+    const [reply] = await Promise.race([
+      pending,
+      exited.then((exit) => {
+        throw new Error(`Membership Main exited: ${JSON.stringify(exit)}`);
+      }),
+    ]);
+    if (reply.error) throw new Error(reply.error);
+    return reply.result as unknown;
+  };
+  const read = (userId: string, failRecheck?: true) =>
+    request({ kind: 'read', workspaceId, userId, ...(failRecheck ? { failRecheck } : {}) });
+  const accept = (email: string) =>
+    expect(
+      acceptPlacementTestInvite(
+        core,
+        createPlacementTestInvite(core, workspaceId, f.ownerId, email)
+      )
+    ).toMatchObject({ kind: 'accepted' });
+  const initial = createPlacementTestAccount(core);
+  const changed = createPlacementTestAccount(core);
+  accept(initial.email);
+  const generation = readWorkspaceLifecycle(core.sqlite, workspaceId)!.generation!;
+  const onGeneration = (selected: number, role: 'member' | null) => ({
+    registered: false,
+    requests: 1,
+    generations: [selected],
+    role,
+    outsideRole: null,
+    injected: false,
+  });
+  expect(await read(initial.userId)).toEqual(onGeneration(generation, 'member'));
+  expect(await read(changed.userId)).toEqual(onGeneration(generation, null));
+  accept(changed.email);
+  expect(readWorkspaceLifecycle(core.sqlite, workspaceId)?.generation).toBe(generation);
+  expect(await read(changed.userId)).toEqual(onGeneration(generation, 'member'));
+  expect.soft(await read(changed.userId, true)).toEqual({
+    registered: false,
+    requests: 2,
+    generations: [generation],
+    priorRole: 'member',
+    injected: true,
+    rechecked: null,
+    role: null,
+    outsideRole: null,
+  });
+
+  // The CLI requires a stopped root. Drop the peer's Storage Worker, not its Main process.
+  expect(await request({ kind: 'stop-worker' })).toEqual({ stopped: true });
+  await archiveRestorePredecessor(f);
+  await expect(runCli(f.argv, () => {}, f)).resolves.toMatchObject({ disposition: 'restored' });
+  expect(readWorkspaceLifecycle(core.sqlite, workspaceId)).toMatchObject({
+    state: 'active',
+    generation: generation + 1,
+  });
+  expect(await read(changed.userId)).toEqual(onGeneration(generation + 1, 'member'));
+  const authorization = workspaceMembershipDecisionFixture(core, f.ownerId, workspaceId);
+  expect(
+    core.sqlite
+      .transaction(() =>
+        removeWorkspaceMember({
+          coreDb: core,
+          workspaceId,
+          authorization,
+          actorUserId: f.ownerId,
+          memberUserId: changed.userId,
+          expectedRevision: 1,
+        })
+      )
+      .immediate()
+  ).toMatchObject({ kind: 'removed' });
+  expect(await read(changed.userId)).toEqual(onGeneration(generation + 1, null));
+  expect(await read(initial.userId)).toEqual(onGeneration(generation + 1, 'member'));
+  expect(await request({ kind: 'stop-worker' })).toEqual({ stopped: true });
+}, 165_000);
 
 describe('D0-2 same-deployment restore', () => {
   it('restores long Knowledge paths through the existing Notebook and backup readers', async () => {

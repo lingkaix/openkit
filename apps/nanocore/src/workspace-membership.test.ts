@@ -5,10 +5,15 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { createOpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import type { BetterAuthServer } from './auth/middleware.js';
+import { disableCanonicalUser } from './auth/user-lifecycle.js';
+import {
+  removeWorkspaceMemberInWorkspaceDb,
+  withWorkspaceMembershipWriteTransaction,
+} from './auth/workspace-membership-native.js';
 import { isScopeAdmitted, refuseScope } from './bootstrap/readiness.js';
 import { FsStore } from './lib/store.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
-import { openCoreDb, recordDataRootDeploymentMove } from './storage/db.js';
+import { openCoreDb, readWorkspaceLifecycle, recordDataRootDeploymentMove } from './storage/db.js';
 import { applyMigrations } from './storage/migrate.js';
 import { createAppWithLocalIdentity as createApp } from './test-support/app.js';
 import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js';
@@ -40,7 +45,7 @@ function authForUser(userId: string): BetterAuthServer {
 }
 
 describe('workspace membership foundation', () => {
-  it('derives effective roles and candidates only from consistent active Core facts', async () => {
+  it('derives effective roles and candidates only from consistent Core and selected Workspace facts', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-workspace-role-resolution-'));
     const coreDb = openCoreDb(dataRoot);
 
@@ -64,74 +69,83 @@ describe('workspace membership foundation', () => {
             ('usr_00000000-0000-704f-b567-268fed2478ec', 'Steward', 'steward@example.com', false, ?, ?, 'human')`
         )
         .run(now, now, now, now);
+      const subject = 'usr_00000000-0000-7dce-aeaf-a1a2a6523aad';
+      const steward = 'usr_00000000-0000-704f-b567-268fed2478ec';
+      const removed = 'ws_00000000-0000-772f-bc57-457ac1c70d5b';
+      const inconsistent = 'ws_00000000-0000-72d2-bf6a-59509134d28f';
       for (const [workspaceId, ownerUserId] of [
-        ['ws_00000000-0000-764a-ac14-15573e6f8983', 'usr_00000000-0000-7dce-aeaf-a1a2a6523aad'],
-        ['ws_00000000-0000-7b56-b84d-e36c3b9e04dc', 'usr_00000000-0000-704f-b567-268fed2478ec'],
-        ['ws_00000000-0000-7f6f-8712-e3b3efe0bcb4', 'usr_00000000-0000-704f-b567-268fed2478ec'],
-        ['ws_00000000-0000-772f-bc57-457ac1c70d5b', 'usr_00000000-0000-704f-b567-268fed2478ec'],
-        ['ws_00000000-0000-701f-a9e3-0acd1b3c7409', 'usr_00000000-0000-704f-b567-268fed2478ec'],
-        ['ws_00000000-0000-72d2-bf6a-59509134d28f', 'usr_00000000-0000-7dce-aeaf-a1a2a6523aad'],
+        ['ws_00000000-0000-764a-ac14-15573e6f8983', subject],
+        ['ws_00000000-0000-7b56-b84d-e36c3b9e04dc', steward],
+        ['ws_00000000-0000-7f6f-8712-e3b3efe0bcb4', steward],
+        [removed, steward],
+        ['ws_00000000-0000-701f-a9e3-0acd1b3c7409', steward],
+        [inconsistent, subject],
       ] as const) {
-        recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId });
+        recordWorkspaceOwnerMembership({
+          coreDb,
+          ownerUserId,
+          workspaceId,
+          memberUserIds: [subject],
+        });
       }
-      coreDb.sqlite
-        .prepare(
-          `INSERT INTO workspace_members (
-            workspace_id, user_id, status, invitation_id,
-            joined_at, removed_at, revision, created_at, updated_at
-          )
-          VALUES
-            ('ws_00000000-0000-7b56-b84d-e36c3b9e04dc', 'usr_00000000-0000-7dce-aeaf-a1a2a6523aad', 'active', NULL, ?, NULL, 1, ?, ?),
-            ('ws_00000000-0000-7f6f-8712-e3b3efe0bcb4', 'usr_00000000-0000-7dce-aeaf-a1a2a6523aad', 'active', NULL, ?, NULL, 1, ?, ?),
-            ('ws_00000000-0000-772f-bc57-457ac1c70d5b', 'usr_00000000-0000-7dce-aeaf-a1a2a6523aad', 'removed', NULL, ?, ?, 2, ?, ?),
-            ('ws_00000000-0000-701f-a9e3-0acd1b3c7409', 'usr_00000000-0000-7dce-aeaf-a1a2a6523aad', 'active', NULL, ?, NULL, 1, ?, ?)`
+      const selectedGeneration = (workspaceId: string) => {
+        const fact = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
+        if (fact?.generation == null) throw new Error('Fixture Workspace was not published.');
+        return fact.generation;
+      };
+      expect(
+        withWorkspaceMembershipWriteTransaction(
+          dataRoot,
+          removed,
+          selectedGeneration(removed),
+          (db) =>
+            removeWorkspaceMemberInWorkspaceDb(db, {
+              workspaceId: removed,
+              ownerUserId: steward,
+              memberUserId: subject,
+              expectedRevision: 1,
+              nowIso: timestamp,
+            })
         )
-        .run(
-          timestamp,
-          timestamp,
-          timestamp,
-          timestamp,
-          timestamp,
-          timestamp,
-          timestamp,
-          timestamp,
-          timestamp,
-          timestamp,
-          timestamp,
-          timestamp,
-          timestamp
-        );
+      ).toMatchObject({ kind: 'removed' });
       coreDb.sqlite
         .prepare("UPDATE workspace_registry SET status = 'deleting' WHERE workspace_id = ?")
         .run('ws_00000000-0000-701f-a9e3-0acd1b3c7409');
+      const disabledUser = 'usr_00000000-0000-7e63-b85a-c188de8ee1c3';
+      const disabledMemberWorkspace = 'ws_00000000-0000-755d-9653-0bbaa7f8fdb4';
       coreDb.sqlite
         .prepare(
           `INSERT INTO users (
-            id, display_name, email, email_verified, created_at, updated_at, kind, status, disabled_at
-          ) VALUES ('usr_00000000-0000-7e63-b85a-c188de8ee1c3', 'Disabled', 'disabled@example.com', false, ?, ?, 'human', 'disabled', ?)`
+            id, display_name, email, email_verified, created_at, updated_at, kind
+          ) VALUES (?, 'Will be disabled', 'disabled@example.com', false, ?, ?, 'human')`
         )
-        .run(now, now, timestamp);
+        .run(disabledUser, now, now);
       recordWorkspaceOwnerMembership({
         coreDb,
-        ownerUserId: 'usr_00000000-0000-704f-b567-268fed2478ec',
-        workspaceId: 'ws_00000000-0000-755d-9653-0bbaa7f8fdb4',
+        ownerUserId: steward,
+        workspaceId: disabledMemberWorkspace,
+        memberUserIds: [disabledUser],
       });
-      coreDb.sqlite
-        .prepare(
-          `INSERT INTO workspace_members (
-            workspace_id, user_id, status, invitation_id,
-            joined_at, removed_at, revision, created_at, updated_at
-          ) VALUES ('ws_00000000-0000-755d-9653-0bbaa7f8fdb4', 'usr_00000000-0000-7e63-b85a-c188de8ee1c3', 'active', NULL, ?, NULL, 1, ?, ?)`
+      // W1 must admit only active principals. Disable this one after W1, with membership retained.
+      expect(
+        resolveWorkspaceMembershipRelation(coreDb, disabledMemberWorkspace, disabledUser)
+      ).toBe('member');
+      expect(
+        coreDb.sqlite.transaction(() => disableCanonicalUser(coreDb, disabledUser)).immediate()
+      ).toMatchObject({ changed: true, user: { status: 'disabled' } });
+      // Contradict the retained Core owner on purpose. The real member removal owner refuses this.
+      expect(
+        withWorkspaceMembershipWriteTransaction(
+          dataRoot,
+          inconsistent,
+          selectedGeneration(inconsistent),
+          (db) =>
+            db
+              .prepare(`UPDATE workspace_members SET status = 'removed', removed_at = updated_at
+          WHERE workspace_id = ? AND user_id = ?`)
+              .run(inconsistent, subject).changes
         )
-        .run(timestamp, timestamp, timestamp);
-      coreDb.sqlite.exec('DROP TRIGGER workspace_owner_member_update_guard');
-      coreDb.sqlite
-        .prepare(
-          `UPDATE workspace_members
-           SET status = 'removed', removed_at = updated_at
-           WHERE workspace_id = 'ws_00000000-0000-72d2-bf6a-59509134d28f' AND user_id = 'usr_00000000-0000-7dce-aeaf-a1a2a6523aad'`
-        )
-        .run();
+      ).toBe(1);
       const filesystemOnlyWorkspace = await new FsStore({ dataRoot }).createWorkspace(
         'Filesystem only'
       );
