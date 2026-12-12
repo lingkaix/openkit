@@ -19,9 +19,17 @@ How do Core, User and Workspace Vault calls reach the admitted file without givi
 - Let each caller open files, check admission and reconstruct a grant's origin.
 - Give Database one file-selection and transaction boundary. Keep grant decisions, version checks and revocation in Vault. Chosen.
 
-## Decision
+## Criteria
+
+One owner must decide each authority transition. A read must use the admitted generation. The change must not add a private import allowance or permit general access between Identity and Vault.
+
+## Choice
 
 Database selects a current owner file. It reads the live row or executes a bounded local write on a Worker. A location hint cannot prove authority. Vault decides whether a reference, grant and delivery still agree. Identity owns token withdrawal. Workspace deletion asks Vault to seal the selected owner's evidence; a sealed receipt does not prove the end of guest exposure.
+
+## Premises
+
+A grant can refer to a different owner's reference. Core retains delivery evidence, not a tenant authority copy. A tenant revocation can commit before the Core cascade; on restart a live check must still refuse use.
 
 ## Effects
 
@@ -45,6 +53,8 @@ Database selects a current owner file. It reads the live row or executes a bound
 - Identity `auth/run-bound-access-token-native.ts` → Vault `storage/vault-supply.ts` → `livePlanOrigin` (P67): verify the original supply before run-bound use.
 - Vault `storage/vault-derived-native.ts` → Identity `auth/access-token-store.ts` → `revokeOpenKitAccessTokenRecord` (P68): withdraw only tokens linked to the revoked origin.
 - Workspace `storage/workspace-deletion-native.ts` → Vault `storage/vault-derived-native.ts` → `sealWorkspaceVault` (P69): close derived supply on deletion.
+
+`docs/core/convergence-inventory.json` and `docs/core/truth-index.md` follow the current `vault_references` and `vault_injection_plans` schema declarations and their existing witnesses. These citations change no test expectation.
 
 No new `scripts/module-boundary-baseline.json` allowance. The storage-access and Main inventories re-key the owner read. The User open and local transaction move inside Database; neither is a new permission to open a tenant on Main.
 

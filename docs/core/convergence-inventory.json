@@ -1197,15 +1197,15 @@
           "kind": "typescript-schema",
           "symbol": "export const vaultReferences",
           "path": "apps/nanocore/src/storage/schema/vault-references.ts",
-          "lineStart": 15,
-          "lineEnd": 15
+          "lineStart": 16,
+          "lineEnd": 16
         }
       ],
       "tests": [
         {
           "path": "apps/nanocore/src/storage/vault-native.test.ts",
-          "lineStart": 329,
-          "lineEnd": 329,
+          "lineStart": 355,
+          "lineEnd": 355,
           "name": "creates a reference through the public owner while Main DML is denied"
         }
       ]
@@ -1227,15 +1227,15 @@
           "kind": "typescript-schema",
           "symbol": "export const vaultInjectionPlans",
           "path": "apps/nanocore/src/storage/schema/vault-injection-plans.ts",
-          "lineStart": 12,
-          "lineEnd": 12
+          "lineStart": 13,
+          "lineEnd": 13
         }
       ],
       "tests": [
         {
           "path": "apps/nanocore/src/storage/vault-native-writer.test.ts",
-          "lineStart": 121,
-          "lineEnd": 121,
+          "lineStart": 123,
+          "lineEnd": 123,
           "name": "commits exactly one overlapping reservation and retains that holder"
         }
       ]
