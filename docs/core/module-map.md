@@ -15,14 +15,14 @@ The perimeter is every file below `apps/nanocore/src`, `apps/nanohost` and `pack
 | --- | --- | --- |
 | Contracts | Runtime-neutral definitions of each owner's public messages, validation and canonical identity rules. | P01 `packages/protocol/src/contracts-port.ts` (`contractsPort`) |
 | Files | Publish and serve authorized content and immutable bytes in its storage scope. | P02 `packages/storage/src/files-port.ts` (`FilesPort`) |
-| Database | Execute an owner's bounded read or transaction on its one admitted SQLite file. | P03 `apps/nanocore/src/storage/control-store-worker-client.ts` (`DatabasePort`) |
-| Identity | Establish the current principal and its identity relationships. | P04 `apps/nanocore/src/auth/identity-port.ts` (`IdentityPort`) |
+| Database | Execute an owner's bounded read or transaction on its one admitted SQLite file. | P03 `apps/nanocore/src/storage/control-store-worker-client.ts` (`DatabasePort`); P62 `apps/nanocore/src/storage/vault-homes.ts` (`CoreDb`, `VaultOwner`, `VaultOrigin`, `vaultOrigin`, `vaultRow`, `vaultRows`, `orderVaultRows`); P63 `apps/nanocore/src/storage/vault-home-transaction.ts` (`writeVaultHome`); P64 `apps/nanocore/src/storage/control-product-writer.ts` (`assertControlProductWriter`, `ControlProductPreconditionError`); P65 `apps/nanocore/src/storage/db.ts` (`openWorkspaceGenerationSqliteForWorker`) |
+| Identity | Establish the current principal and its identity relationships. | P04 `apps/nanocore/src/auth/identity-port.ts` (`IdentityPort`); P68 `apps/nanocore/src/auth/access-token-store.ts` (`revokeOpenKitAccessTokenRecord`) |
 | Policy | Decide whether this subject may perform this operation now. | P05 `apps/nanocore/src/auth/policy-port.ts` (`PolicyPort`) |
 | History | Commit and read the ordered record of work and its human decisions. | P06 `apps/nanocore/src/runtime/pending-request-flow.ts` (`HistoryPort`) |
 | Hosts | Establish which compute node and epoch can participate and what it can guarantee. | P07 `apps/nanocore/src/runtime/nanohost-runtime-target.ts` (`HostsPort`) |
 | Execution | Admit a Turn to its exact executor and settle the attempt from matching evidence. | P08 `apps/nanocore/src/runtime/execution-backend.ts` (`ExecutionBackendPort`) |
 | Workspace | Control which Workspace generation accepts work and when it can be replaced or removed. | P09 `apps/nanocore/src/storage/workspace-port.ts` (`WorkspacePort`) |
-| Vault | Keep secret material in protected custody and authorize its exact use. | P10 `apps/nanocore/src/vault/vault-port.ts` (`VaultPort`) |
+| Vault | Keep secret material in protected custody and authorize its exact use. | P10 `apps/nanocore/src/vault/vault-port.ts` (`VaultPort`); P66 `apps/nanocore/src/storage/vault-portable.ts` (`makeVaultHistoryInert`); P67 `apps/nanocore/src/storage/vault-supply.ts` (`livePlanOrigin`); P69 `apps/nanocore/src/storage/vault-derived-native.ts` (`sealWorkspaceVault`) |
 | Gateway | Execute an admitted capability at the external boundary and account for its outcome. | P11 `apps/nanocore/src/runtime/worker-mcp-gateway.ts` (`GatewayPort`) |
 | Channels | Bind external conversations to authorized work and deliver authorized notifications. | P12 `apps/nanocore/src/channels/discord-owner.ts` (`ChannelsPort`) |
 | Supply | Resolve a requested agent and its authorized inputs to a reproducible setup. | P13 `apps/nanocore/src/agents/setup-resolver.ts` (`supplyPort`) |

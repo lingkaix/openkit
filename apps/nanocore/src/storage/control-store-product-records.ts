@@ -18,6 +18,10 @@ import { desc, eq, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import { ControlPendingCommandInputSchema } from '../runtime/pending-request-codecs.js';
+import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
 import { commandInputHash } from './control-store-input.js';
 import { assertWorkspaceWorkOwner } from './fs-layout.js';
 import { assertSupportedNativeLedger } from './migrate.js';
@@ -341,18 +345,7 @@ export function inlineControlContentBytes(
   return bytes;
 }
 
-/** A rejected tuple, including stale revision or missing native dependency; no caller-supplied diagnostics escape. */
-/** Refuses direct main-thread use of native product writers without disabling unrelated legacy writable handles. */
-export function assertControlProductWriter(sqlite: Database.Database): void {
-  if (isMainThread || !sqlite.inTransaction || sqlite.readonly)
-    throw new ControlProductPreconditionError();
-}
-
-export class ControlProductPreconditionError extends Error {
-  constructor() {
-    super('Control product transition precondition failed.');
-  }
-}
+export { assertControlProductWriter, ControlProductPreconditionError };
 
 /** Persists only the current Turn's private observation patch under its original byte and revision bounds. */
 export function writeControlTurnObservationPatch(

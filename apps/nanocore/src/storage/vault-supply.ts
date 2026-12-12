@@ -1,5 +1,5 @@
-import { ControlProductPreconditionError } from './control-store-product-records.js';
-import type { CoreDb } from './db.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
+import type { CoreDb } from './vault-homes.js';
 import { type VaultOrigin, vaultOrigin } from './vault-homes.js';
 import { getVaultGrant, getVaultReference, type VaultGrantRecord } from './vault-native-codecs.js';
 

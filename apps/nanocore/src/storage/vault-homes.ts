@@ -1,10 +1,10 @@
 import { join } from 'node:path';
 import { isEntityId } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import { isScopeAdmitted } from '../bootstrap/readiness.js';
-import { ControlProductPreconditionError } from './control-store-product-records.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
 import {
   type CoreDb,
+  isScopeAdmitted,
   listChildDirectories,
   listWorkspaceDirectories,
   openSupportedScopeReadOnlySqlite,
@@ -13,6 +13,7 @@ import {
 import { userDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { vaultHomeReader } from './vault-home-readers.js';
 
+export type { CoreDb };
 export type VaultOwner = {
   readonly ownerScope: 'workspace' | 'user' | 'server';
   readonly workspaceId?: string | null | undefined;

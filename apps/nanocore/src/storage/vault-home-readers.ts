@@ -1,7 +1,7 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 import type Database from 'better-sqlite3';
-import { ControlProductPreconditionError } from './control-store-product-records.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
 import type { openSupportedScopeReadOnlySqlite } from './db.js';
 
 // Retain an admitted query-only connection, not rows or a read transaction. The

@@ -1,5 +1,5 @@
 import { revokeOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
-import type { CoreDb } from './db.js';
+import type { CoreDb } from './vault-homes.js';
 import { type VaultOrigin, vaultOrigin, vaultRows } from './vault-homes.js';
 import {
   decodeVaultCredentialWriterJson,

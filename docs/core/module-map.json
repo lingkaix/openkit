@@ -167,7 +167,10 @@
         "apps/nanocore/src/storage/data-root-backup.ts",
         "apps/nanocore/src/storage/data-root-restore-cli.ts",
         "apps/nanocore/src/storage/db.ts",
+        "apps/nanocore/src/storage/control-product-writer.ts",
         "apps/nanocore/src/storage/vault-home-readers.ts",
+        "apps/nanocore/src/storage/vault-home-transaction.ts",
+        "apps/nanocore/src/storage/vault-homes.ts",
         "apps/nanocore/src/storage/file-reserve.ts",
         "apps/nanocore/src/storage/fs-layout.ts",
         "apps/nanocore/src/storage/index-rebuild.ts",
@@ -242,6 +245,34 @@
             "isActiveWorkspaceGeneration",
             "workspaceProductStatus"
           ]
+        },
+        {
+          "id": "P62",
+          "path": "apps/nanocore/src/storage/vault-homes.ts",
+          "exports": [
+            "CoreDb",
+            "VaultOwner",
+            "VaultOrigin",
+            "vaultOrigin",
+            "vaultRow",
+            "vaultRows",
+            "orderVaultRows"
+          ]
+        },
+        {
+          "id": "P63",
+          "path": "apps/nanocore/src/storage/vault-home-transaction.ts",
+          "exports": ["writeVaultHome"]
+        },
+        {
+          "id": "P64",
+          "path": "apps/nanocore/src/storage/control-product-writer.ts",
+          "exports": ["assertControlProductWriter", "ControlProductPreconditionError"]
+        },
+        {
+          "id": "P65",
+          "path": "apps/nanocore/src/storage/db.ts",
+          "exports": ["openWorkspaceGenerationSqliteForWorker"]
         }
       ]
     },
@@ -357,6 +388,11 @@
           "id": "P26",
           "path": "apps/nanocore/src/workspace-membership.ts",
           "exports": ["reserveWorkspaceOwnerMembership"]
+        },
+        {
+          "id": "P68",
+          "path": "apps/nanocore/src/auth/access-token-store.ts",
+          "exports": ["revokeOpenKitAccessTokenRecord"]
         }
       ]
     },
@@ -913,7 +949,6 @@
         "apps/nanocore/src/storage/schema/vault-use-records.ts",
         "apps/nanocore/src/storage/vault-derived-native.ts",
         "apps/nanocore/src/storage/vault-home-writer.ts",
-        "apps/nanocore/src/storage/vault-homes.ts",
         "apps/nanocore/src/storage/vault-native-codecs.ts",
         "apps/nanocore/src/storage/vault-native.ts",
         "apps/nanocore/src/storage/vault-portable.ts",
@@ -927,6 +962,21 @@
           "id": "P10",
           "path": "apps/nanocore/src/vault/vault-port.ts",
           "exports": ["VaultPort"]
+        },
+        {
+          "id": "P66",
+          "path": "apps/nanocore/src/storage/vault-portable.ts",
+          "exports": ["makeVaultHistoryInert"]
+        },
+        {
+          "id": "P67",
+          "path": "apps/nanocore/src/storage/vault-supply.ts",
+          "exports": ["livePlanOrigin"]
+        },
+        {
+          "id": "P69",
+          "path": "apps/nanocore/src/storage/vault-derived-native.ts",
+          "exports": ["sealWorkspaceVault"]
         }
       ]
     },
@@ -1358,6 +1408,36 @@
     }
   ],
   "allowedDependencies": [
+    {
+      "from": "Execution",
+      "to": "Vault",
+      "importers": ["apps/nanocore/src/storage/control-store-recovery.ts"],
+      "targets": ["apps/nanocore/src/storage/vault-portable.ts"]
+    },
+    {
+      "from": "Workspace",
+      "to": "Vault",
+      "importers": ["apps/nanocore/src/storage/workspace-backup-worker.ts"],
+      "targets": ["apps/nanocore/src/storage/vault-portable.ts"]
+    },
+    {
+      "from": "Identity",
+      "to": "Vault",
+      "importers": ["apps/nanocore/src/auth/run-bound-access-token-native.ts"],
+      "targets": ["apps/nanocore/src/storage/vault-supply.ts"]
+    },
+    {
+      "from": "Vault",
+      "to": "Identity",
+      "importers": ["apps/nanocore/src/storage/vault-derived-native.ts"],
+      "targets": ["apps/nanocore/src/auth/access-token-store.ts"]
+    },
+    {
+      "from": "Workspace",
+      "to": "Vault",
+      "importers": ["apps/nanocore/src/storage/workspace-deletion-native.ts"],
+      "targets": ["apps/nanocore/src/storage/vault-derived-native.ts"]
+    },
     {
       "from": "Files",
       "to": "Policy"

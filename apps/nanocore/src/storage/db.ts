@@ -52,7 +52,7 @@ import {
 import * as schema from './schema/index.js';
 import { closeVaultReaders } from './vault-home-readers.js';
 
-export { workspaceDbPath };
+export { isScopeAdmitted, workspaceDbPath };
 
 /** Resolves an installed Server owner to its canonical SQLite path. */
 export function serverStoragePath(
