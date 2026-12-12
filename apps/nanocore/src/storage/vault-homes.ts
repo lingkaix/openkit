@@ -263,6 +263,13 @@ export function vaultRow(core: CoreDb, sql: string, id: string) {
 }
 
 export function orderVaultRows(rows: QueryRow[], key: string) {
+  // An incomplete move can leave two owners for one ID in the selected homes.
+  const seen = new Set<string>();
+  for (const row of rows) {
+    const id = String(row[key]);
+    if (seen.has(id)) throw new ControlProductPreconditionError();
+    seen.add(id);
+  }
   return rows.sort((a, b) => {
     const x = String(a.created_at),
       y = String(b.created_at);
