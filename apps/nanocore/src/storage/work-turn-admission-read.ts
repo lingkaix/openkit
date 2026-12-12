@@ -4,6 +4,7 @@ import { and, eq } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { readGoalState } from '../runtime/goal-native.js';
 import { getWorkspaceProductReadHandle } from './control-store-product-records.js';
+import type { WorkspaceDb } from './db.js';
 import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';
 import { controlThreads, controlTurns } from './schema/work-product.js';
@@ -12,6 +13,20 @@ import type { ThreadBindingFact } from './work-lifecycle-native.js';
 import { parseRecordObject } from './work-turn-transition-native.js';
 import { retainedTurnAgent } from './workspace-agent-native.js';
 import { readAdmittedTaskForTurn } from './workspace-task-native.js';
+
+/** Uses the admitted Workspace owner when the caller has one, and the raw connection otherwise. */
+function resumeProofSqlite(
+  source: Database.Database | WorkspaceDb,
+  workspaceId: string
+): Database.Database {
+  if ('scope' in source) {
+    if (source.scope !== 'workspace' || source.workspaceId !== workspaceId) {
+      throw new Error('Resume proof requires the admitted Workspace.');
+    }
+    return source.sqlite;
+  }
+  return source;
+}
 
 /** Reads the reference selection and revisions to reserve for the existing Queued Turn. */
 export function readQueuedSandboxTurn(
@@ -66,10 +81,11 @@ export function readPublishedTurnRun(
 
 /** Read the immutable report even when a later T1 is still waiting for its first digest. */
 export function readThreadResumeProof(
-  sqlite: Database.Database,
+  source: Database.Database | WorkspaceDb,
   workspaceId: string,
   threadId: string
 ) {
+  const sqlite = resumeProofSqlite(source, workspaceId);
   const thread = drizzle(sqlite)
     .select({ recordJson: controlThreads.recordJson })
     .from(controlThreads)

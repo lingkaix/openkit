@@ -759,7 +759,7 @@ describe.skipIf(process.env.OPENKIT_E2E_REAL_CODEX !== '1')(
           );
           expect(receipts.length).toBeGreaterThanOrEqual(1);
           expect(receipts.every((value) => value.agentSessionId !== null)).toBe(true);
-          const proof = readThreadResumeProof(workspaceDb.sqlite, workspace.id, thread.id);
+          const proof = readThreadResumeProof(workspaceDb, workspace.id, thread.id);
           expect(proof?.turnId).toBe(result.turn.id);
           expect(proof?.nativeHandleDigest).toMatch(/^[a-f0-9]{64}$/);
           expect(receipts.some(({ agentSessionId }) => agentSessionId === proof?.launchId)).toBe(
