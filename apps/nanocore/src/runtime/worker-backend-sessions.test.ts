@@ -33,11 +33,13 @@ import {
   recordTestExecutionAttempt,
 } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { joinTestHarnessRun } from '../test-support/nanohost-harness.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import {
   fixtureSandboxIdentity as nanoHostBackendSessionId,
   fixtureSandboxIdentity as nanoHostSandboxId,
 } from '../test-support/sandbox-identity.js';
+import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { openTestNativeWorkspace } from '../test-support/store.js';
@@ -46,10 +48,7 @@ import { recordWorkspaceOwnerMembership } from '../test-support/workspace-member
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import * as attemptActionOwners from './execution-attempt-records.js';
 import { readCreateOrReservationOccurrence } from './nanohost-create-journal.js';
-import {
-  createNanoHostHarnessRuntime,
-  openNanoHostAgentSessionBinding,
-} from './nanohost-harness.js';
+import { openNanoHostAgentSessionBinding } from './nanohost-harness.js';
 import {
   getNanoHostRuntimeTarget,
   mutateNanoHostRuntimeTarget,
@@ -463,7 +462,7 @@ async function prepareBackendLaunch(
   const harnessInstanceId = 'fixture-backend-harness';
   const sandboxIntegrationBindingRef = 'fixture-backend-integration';
   const agentSessionRuntimeBindingId = 'fixture-backend-session-binding';
-  await createNanoHostHarnessRuntime(owner, {
+  await createTestHarnessOnReadySandbox(coreDb, owner, {
     adapterId: 'codex',
     adapterVersion: 'fixture',
     harnessBindingRef: 'fixture-backend-harness-binding',
@@ -475,7 +474,7 @@ async function prepareBackendLaunch(
     sandboxBindingRef,
     sandboxCompatibilityKey: 'd'.repeat(64),
     sandboxIntegrationBindingRef,
-    sandboxRuntimeId: 'fixture-backend-sandbox',
+    sandboxRuntimeId: identity.backendSessionId,
     timestamp,
   });
   await openNanoHostAgentSessionBinding(owner, {
@@ -488,6 +487,20 @@ async function prepareBackendLaunch(
     workspaceId: lineage.workspaceId,
     timestamp,
   });
+  mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+    joinTestHarnessRun(sqlite, {
+      ...lineage,
+      attemptId,
+      agentSessionId: identity.agentSessionId,
+      agentSessionRuntimeBindingId,
+      harnessInstanceId,
+      harnessSequence: 0,
+      timestamp,
+      sandboxRuntimeId: identity.backendSessionId,
+      originalLaunchRef: identity.agentSessionId,
+      agentId: 'agent_codex_host',
+    })
+  );
   await queueTestPreparedHarnessOperation(
     coreDb,
     {
@@ -620,7 +633,7 @@ describe('worker backend sessions', () => {
           resultingImageDigest: 'sha256:image',
         },
         backendVersion: '0.0.99',
-        backendSessionId: 'openkit-as_backend_session',
+        backendSessionId: testEntityId('sbxi', 'backend_session'),
         createdAt: '2026-07-15T00:00:03.000Z',
         attemptId: testEntityId('attempt', 'lease_backend_session'),
         packageSnapshotId: 'aepsnap_backend_session',
@@ -977,55 +990,50 @@ describe('worker backend sessions', () => {
   });
 
   it.each([
-    ['package snapshot', 'package_snapshot_id', "'aepsnap_backend_session'"],
-    ['physical backend locator', 'backend_session_id', "'openkit-as_backend_session'"],
-    ['sandbox binding', 'sandbox_binding_ref', "'lease-binding:lease_backend_session'"],
-    [
-      'staging directory',
-      'staging_directory_ref',
-      "'server/runtime/worker-backend-sessions/aepsnap_backend_session'",
-    ],
-  ] as const)(
-    'enforces exclusive ownership of each %s',
-    async (_description, preservedColumn, value) => {
-      const coreDb = await createFixture();
-
-      try {
-        await recordWorkerBackendSessionMaterializing(coreDb, materializingInput());
-        const replacements: Record<string, string> = {
-          package_snapshot_id: "'aepsnap_other'",
-          backend_session_id: "'openkit-as_other'",
-          sandbox_binding_ref: "'lease-binding:lease-other'",
-          staging_directory_ref: "'server/runtime/worker-backend-sessions/aepsnap_other'",
-        };
-        replacements[preservedColumn] = value;
-
-        expect(() =>
-          backendFixtureDb(coreDb)
-            .sqlite.prepare(
-              `INSERT INTO worker_backend_sessions (
-               attempt_id, workspace_id, thread_id, turn_id, agent_session_id,
-               package_snapshot_id, backend_kind, deployment_id, backend_version,
-               runtime_target_id, origin_physical_epoch, backend_lineage_json, sandbox_binding_ref, backend_session_id,
-               staging_directory_ref, transient_provider_instance_id, workspace_handoff_state,
-               state, created_at, updated_at
-             )
-             SELECT 'attempt_00000000-0000-7000-8000-000000000972', 'ws_00000000-0000-71f5-922f-6fd42f52f580', 'th_00000000-0000-7000-8000-000000000972', 'tu_00000000-0000-7e18-a597-336d92a699e9', 'as_00000000-0000-7436-9246-ac6dd3ca3fe4',
-                    ${replacements.package_snapshot_id}, backend_kind, deployment_id, backend_version,
-                    runtime_target_id, origin_physical_epoch, backend_lineage_json, ${replacements.sandbox_binding_ref}, ${replacements.backend_session_id},
-                    ${replacements.staging_directory_ref}, transient_provider_instance_id,
-                    workspace_handoff_state,
-                    state, created_at, updated_at
-             FROM worker_backend_sessions
-             WHERE attempt_id = '${testEntityId('attempt', 'lease_backend_session')}'`
-            )
-            .run()
-        ).toThrow(/UNIQUE constraint failed/);
-      } finally {
-        coreDb.sqlite.close();
-      }
+    'shared Sandbox',
+    'package_snapshot_id',
+    'staging_directory_ref',
+    'transient_provider_instance_id',
+  ] as const)('isolates package ownership for %s on the same Sandbox', async (collision) => {
+    const coreDb = await createFixture();
+    const first = materializingInput();
+    await recordWorkerBackendSessionMaterializing(coreDb, first);
+    // This is a constraint probe on the owning table. Roll the probe back even on success.
+    const sqlite = backendFixtureDb(coreDb).sqlite;
+    const probe = () =>
+      sqlite
+        .prepare(`INSERT INTO worker_backend_sessions (
+        attempt_id,workspace_id,thread_id,turn_id,agent_session_id,
+        package_snapshot_id,backend_kind,deployment_id,backend_version,
+        runtime_target_id,origin_physical_epoch,backend_lineage_json,sandbox_binding_ref,backend_session_id,
+        staging_directory_ref,transient_provider_instance_id,workspace_handoff_state,
+        state,created_at,updated_at)
+        SELECT ?,workspace_id,?,?,?, ?,backend_kind,deployment_id,backend_version,
+        runtime_target_id,origin_physical_epoch,backend_lineage_json,sandbox_binding_ref,backend_session_id,
+        ?,?,workspace_handoff_state,state,created_at,updated_at
+        FROM worker_backend_sessions WHERE attempt_id=?`)
+        .run(
+          testEntityId('attempt', 'other'),
+          testEntityId('th', 'other'),
+          testEntityId('tu', 'other'),
+          testEntityId('as', 'other'),
+          collision === 'package_snapshot_id' ? first.identity.packageSnapshotId : 'aepsnap_other',
+          collision === 'staging_directory_ref'
+            ? first.identity.stagingDirectoryRef
+            : 'server/runtime/worker-backend-sessions/aepsnap_other',
+          collision === 'transient_provider_instance_id'
+            ? first.identity.transientProviderInstanceId
+            : 'okp-deployment-test-other',
+          testEntityId('attempt', 'lease_backend_session')
+        );
+    sqlite.exec('SAVEPOINT ownership_probe');
+    try {
+      if (collision === 'shared Sandbox') expect(probe().changes).toBe(1);
+      else expect(probe).toThrow(`UNIQUE constraint failed: worker_backend_sessions.${collision}`);
+    } finally {
+      sqlite.exec('ROLLBACK TO ownership_probe; RELEASE ownership_probe');
     }
-  );
+  });
 
   it('uses compare-and-set transitions for cleanup and retry', async () => {
     const coreDb = await createFixture();
