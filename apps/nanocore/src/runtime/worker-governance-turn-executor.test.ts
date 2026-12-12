@@ -181,7 +181,9 @@ import {
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import { nanoHostWorkerLineage } from '../storage/nanohost-worker-binding.js';
 import { readRetrievalTrace, retrievalTraceRelativePath } from '../storage/retrieval-traces.js';
+import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import { readWorkObservations } from '../storage/work-observations.js';
+import { readThreadResumeProof } from '../storage/work-turn-admission-read.js';
 import { agentSessionsRoot, nativeProductScope } from '../storage/workspace-file-records.js';
 import { verifyAndMigrateExistingScopedDatabases } from '../storage/workspace-storage-migration.js';
 import {
@@ -202,7 +204,6 @@ import {
   createAppWithWorkspaceAuthority,
   createTestSessionActor,
 } from '../test-support/app.js';
-
 import { createDemoStore, seedDemoWorkspace } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
@@ -239,7 +240,11 @@ import {
   fixtureSandboxIdentity as nanoHostBackendSessionId,
   fixtureSandboxIdentity as nanoHostSandboxId,
 } from '../test-support/sandbox-identity.js';
-import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
+import {
+  prepareTestReadySandbox,
+  stopTestReadySandbox,
+  testVolumeAllocation,
+} from '../test-support/sandbox-volume-fixture.js';
 import {
   createTestQueueEntry,
   schedulerFixtureInput,
@@ -251,6 +256,7 @@ import {
   TEST_NANOHOST_PHYSICAL_EPOCH,
 } from '../test-support/stock-nanohost-peer.js';
 import { closeTestCoreDb, createTestWorkspaceDb } from '../test-support/store.js';
+import { admitTestThreadRun } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { admitPlacementTestMember } from '../test-support/workspace-membership-location.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
@@ -881,6 +887,49 @@ async function createAssignedTurn(
   });
 }
 
+function releasedFixtureVolume(
+  coreDb: CoreDb,
+  target: AdmittedWorkerStorageAttachment['target'],
+  agentSessionId: string,
+  threadId: string
+) {
+  const sandboxRuntimeId = testEntityId('sbxi', agentSessionId);
+  const runtime = {
+    adapterId: 'codex',
+    adapterVersion: '0.153.4',
+    harnessBindingRef: `harness-binding:${sandboxRuntimeId}`,
+    harnessCompatibilityKey: 'd'.repeat(64),
+    harnessInstanceId: `harness:${sandboxRuntimeId}`,
+    imageDigest: `sha256:${'b'.repeat(64)}`,
+    originPhysicalEpoch: target.physicalEpoch!,
+    sandboxBindingRef: `binding:${sandboxRuntimeId}`,
+    sandboxCompatibilityKey: 'a'.repeat(64),
+    sandboxIntegrationBindingRef: `integration:${sandboxRuntimeId}`,
+    sandboxRuntimeId,
+    runtimeTargetId: target.targetId,
+    timestamp: new Date().toISOString(),
+  };
+  return mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+    prepareTestReadySandbox(sqlite, runtime, {
+      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      threadId,
+      responsibleUserId: LOCAL_USER_ID,
+      agentSessionId,
+      layout: {
+        family: 'openkit-worker',
+        version: '1',
+        uid: 1000,
+        gid: 1000,
+        workingDirectory: '/tmp/openkit-bootstrap',
+        platform: { architecture: 'amd64', os: 'linux' },
+        targets: [{ target: '/sandbox' }, { target: '/workspace' }],
+      },
+    });
+    const { storageRef } = stopTestReadySandbox(sqlite, runtime);
+    return getWorkerStorageBinding({ sqlite }, { storageRef })!;
+  });
+}
+
 /** Binds the historical reservation fixture to a real, undispatched Core preparation. */
 async function prepareFixtureStorageAttachment(
   coreDb: CoreDb,
@@ -913,6 +962,96 @@ async function prepareFixtureStorageAttachment(
   } satisfies AdmittedWorkerStorageAttachment;
 }
 
+/** A Workspace run becomes a native resume source only after its conditional report. */
+async function recordEarlierWorkerRun(
+  coreDb: CoreDb,
+  store: FsStore,
+  launchId: string,
+  options: {
+    digest?: string | null;
+    createdAt?: string;
+    threadId?: string;
+    storage?: { storageRef: string; workSlotRef: string; attachmentGeneration?: number };
+  } = {}
+) {
+  const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+  const threadId = options.threadId ?? 'th_00000000-0000-7000-8000-000000000001';
+  const actor = { kind: 'user' as const, id: LOCAL_USER_ID };
+  const turnInput = 'Earlier native conversation';
+  const turn = await store.createTurn(workspaceId, threadId, turnInput, actor, null, {
+    agentId: 'agent_codex_host',
+    executorKind: 'worker',
+    status: 'pending',
+    ...(options.createdAt ? { startedAt: options.createdAt } : {}),
+  });
+  const environmentPackage = await resolveAgentEnvironmentPackage({
+    coreDb,
+    captureCoverage: { scope: 'server', value: 'off' },
+    agentSetup: createTestAgentSetup(),
+    agentSessionId: launchId,
+    backend: { kind: 'openshell' },
+    createdAt: turn.startedAt!,
+    triggerActor: actor,
+    turn,
+    turnInput,
+    workspaceCwd: null,
+    workspaceRoots: [],
+  });
+  const db = openTestWorkspaceDb(coreDb);
+  try {
+    await snapshotLedger.recordAgentEnvironmentPackageSnapshot(db, {
+      environmentPackage,
+      createdAt: turn.startedAt!,
+    });
+    const retainedStorage = {
+      storageRef: 'wst_00000000-0000-7ac8-9f6c-13552db6aa87',
+      workSlotRef: workerStorageDefaultWorkSlotRef(workspaceId, threadId),
+      attachmentGeneration: 1,
+      ...options.storage,
+    };
+    const run = admitTestThreadRun(db, threadId, turn.id, launchId, {
+      harnessKind: 'codex',
+      attemptId: testEntityId('attempt', turn.id),
+      environmentPackageSnapshotId: environmentPackage.snapshotId,
+      retainedStorage,
+    });
+    if (options.digest) run.report(options.digest);
+    run.finish();
+    return {
+      workspaceId,
+      threadId,
+      turnId: turn.id,
+      launchId,
+      environmentPackage,
+      retainedStorage,
+    };
+  } finally {
+    db.sqlite.close();
+  }
+}
+function reportedLaunch(coreDb: CoreDb, threadId: string) {
+  const db = openTestWorkspaceDb(coreDb);
+  try {
+    return readThreadResumeProof(db.sqlite, db.workspaceId, threadId);
+  } finally {
+    db.sqlite.close();
+  }
+}
+function originalRun(
+  coreDb: CoreDb,
+  turn: Pick<ReturnType<FsStore['getTurnById']>, 'id' | 'threadId'>
+) {
+  const db = openTestWorkspaceDb(coreDb);
+  try {
+    return readTurnSandboxRun(db.sqlite, {
+      workspaceId: db.workspaceId,
+      threadId: turn.threadId,
+      turnId: turn.id,
+    });
+  } finally {
+    db.sqlite.close();
+  }
+}
 /** Records the named same-Agent/runtime package required by a native-continuity fixture. */
 async function recordNativeResumeFixturePackage(
   coreDb: CoreDb,
@@ -5709,9 +5848,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
     }
   );
 
-  it.each(['closed', 'idle'] as const)(
-    'continues a pre-fact predecessor with no proof and no backend binding: %s',
-    async (status) => {
+  it.each([false, true])(
+    'continues without a report or backend binding with earlier run=%s',
+    async (prior) => {
       const coreDb = openCommitFixtureCore();
       const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
       recordWorkspaceOwnerMembership({
@@ -5719,6 +5858,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         ownerUserId: LOCAL_USER_ID,
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       });
+      if (prior) await recordEarlierWorkerRun(coreDb, store, testEntityId('as', 'as_unproved_old'));
       const turn = await createAssignedTurn(
         store,
         'ws_00000000-0000-7000-8000-000000000001',
@@ -5743,16 +5883,6 @@ describe('WorkerGovernanceTurnExecutor', () => {
         turnInput: 'Continue without native proof',
         workspaceRoots: [],
       };
-      await store.createAgentSession({
-        id: testEntityId('as', 'as_unproved_old'),
-        agentId: input.agentSetup.manifest.id,
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        status,
-        message: null,
-        createdAt: '2026-10-03T00:00:00.000Z',
-        updatedAt: '2026-10-03T00:00:00.000Z',
-      });
       const prepared = await executor.prepareAgentSessionForTurn(store, input);
       expect(prepared.agentSessionId).toBe(input.freshAgentSessionId);
       expect(prepared.workerStorageChoice).toBeUndefined();
@@ -5764,10 +5894,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           attemptId: 'attempt_00000000-0000-7013-9cb3-2da0ca46ed8e',
         })
       ).toBeUndefined();
-      expect(store.getAgentSession(testEntityId('as', 'as_unproved_old'))).toMatchObject({
-        nativeHandleDigest: null,
-        retainedStorage: null,
-      });
+      expect(reportedLaunch(coreDb, turn.threadId)).toBeNull();
       expect(backend.calls).toEqual([]);
     }
   );
@@ -5850,71 +5977,27 @@ describe('WorkerGovernanceTurnExecutor', () => {
         target,
         'retained'
       );
-      const reserved = await createAndReserveWorkerStorageAttachment(
-        coreDb,
-        {
-          agentSessionId: testEntityId('as', 'as_retained_proof'),
-          authorizeContributor: () => true,
-          deploymentId: 'deployment_retained',
-          layout: {
-            family: 'openkit-worker',
-            version: '1',
-            uid: 1000,
-            gid: 1000,
-            workingDirectory: '/tmp/openkit-bootstrap',
-            platform: { architecture: 'amd64', os: 'linux' },
-            targets: [{ target: '/sandbox' }, { target: '/workspace' }],
-          },
-          purpose: 'work',
-          responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
-          runtimeTargetId: 'target_retained',
-          threadId: 'th_00000000-0000-7000-8000-000000000001',
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        },
-        attachmentOwner
+      const donor = await store.createThread(
+        'ws_00000000-0000-7000-8000-000000000001',
+        'Prior explicit slot owner'
       );
-      const binding = reserved;
-      // A prior explicit handoff supplied a slot that differs from the Thread's generated default.
-      await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
-        sqlite
-          .prepare('UPDATE worker_storage_contributors SET work_slot_ref = ? WHERE storage_ref = ?')
-          .run('slot-exact', binding.storageRef);
-      });
-      await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
-        sqlite
-          .prepare(
-            "UPDATE worker_storage_bindings SET state = 'idle', current_sandbox_binding_ref = NULL, current_work_slot_ref = NULL WHERE storage_ref = ?"
-          )
-          .run(binding.storageRef);
-      });
-      const retainedStorage = { storageRef: binding.storageRef, workSlotRef: 'slot-exact' };
-      await store.createAgentSession({
-        id: testEntityId('as', 'as_retained_proof'),
-        agentId: 'agent_codex_host',
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        status: 'closed',
-        message: null,
-        createdAt: '2026-10-03T00:00:00.000Z',
-        updatedAt: '2026-10-03T00:00:00.000Z',
-        nativeHandleDigest: 'a'.repeat(64),
-        retainedStorage,
-      });
-      await recordNativeResumeFixturePackage(
+      const binding = releasedFixtureVolume(
         coreDb,
-        store,
-        testEntityId('as', 'as_retained_proof')
+        target,
+        testEntityId('as', 'as_retained_proof'),
+        donor.id
       );
-      await store.createAgentSession({
-        id: testEntityId('as', 'as_failed_unproved'),
-        agentId: 'agent_codex_host',
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        status: 'failed',
-        message: null,
-        createdAt: '2026-10-03T00:00:01.000Z',
-        updatedAt: '2026-10-03T00:00:01.000Z',
-        retainedStorage: {
+      const slot = workerStorageDefaultWorkSlotRef(
+        'ws_00000000-0000-7000-8000-000000000001',
+        donor.id
+      );
+      const retainedStorage = { storageRef: binding.storageRef, workSlotRef: slot };
+      await recordEarlierWorkerRun(coreDb, store, testEntityId('as', 'as_retained_proof'), {
+        digest: 'a'.repeat(64),
+        storage: retainedStorage,
+      });
+      await recordEarlierWorkerRun(coreDb, store, testEntityId('as', 'as_failed_unproved'), {
+        storage: {
           storageRef: 'wst_00000000-0000-7dc4-a75a-7367680a3134',
           workSlotRef: 'unproved-slot',
         },
@@ -5962,16 +6045,16 @@ describe('WorkerGovernanceTurnExecutor', () => {
           kind: 'selected',
           purpose: 'work',
           storageRef: binding.storageRef,
-          expectedRevision: explicit ? 1 : reserved.revision,
+          expectedRevision: explicit ? 1 : binding.revision,
           goalId: null,
           taskId: null,
-          reuseWorkSlotRef: 'slot-exact',
+          reuseWorkSlotRef: slot,
         });
         expect(inspect).toHaveBeenCalledWith(
           expect.objectContaining({
             environmentPackage: expect.objectContaining({
               extensions: expect.objectContaining({
-                openkit: expect.objectContaining({ workerStorage: { workSlotRef: 'slot-exact' } }),
+                openkit: expect.objectContaining({ workerStorage: { workSlotRef: slot } }),
               }),
             }),
           })
@@ -5982,7 +6065,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
               coreDb,
               {
                 ...callerChoice,
-                reuseWorkSlotRef: 'slot-exact',
+                reuseWorkSlotRef: slot,
                 layout: binding.layout,
                 responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
                 threadId: 'th_00000000-0000-7000-8000-000000000001',
@@ -5990,6 +6073,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
                 authorizeContributor: () => true,
                 agentSessionId: testEntityId('as', 'as_retained_next'),
                 runtimeTargetId: 'target_retained',
+                ...testVolumeAllocation(target.physicalEpoch, new Date().toISOString()),
               },
               attachmentOwner
             )
@@ -5999,8 +6083,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
           coreDb,
           {
             storageRef: binding.storageRef,
-            expectedRevision: reserved.revision,
-            reuseWorkSlotRef: 'slot-exact',
+            expectedRevision: binding.revision,
+            reuseWorkSlotRef: slot,
             layout: binding.layout,
             purpose: 'work',
             responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
@@ -6009,6 +6093,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             authorizeContributor: () => true,
             agentSessionId: testEntityId('as', 'as_other_live'),
             runtimeTargetId: 'target_retained',
+            ...testVolumeAllocation(target.physicalEpoch, new Date().toISOString()),
           },
           attachmentOwner
         );
@@ -6018,7 +6103,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             {
               storageRef: binding.storageRef,
               expectedRevision: occupied.revision,
-              reuseWorkSlotRef: 'slot-exact',
+              reuseWorkSlotRef: slot,
               layout: binding.layout,
               purpose: 'work',
               responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
@@ -6027,13 +6112,14 @@ describe('WorkerGovernanceTurnExecutor', () => {
               authorizeContributor: () => true,
               agentSessionId: testEntityId('as', 'as_retained_next'),
               runtimeTargetId: 'target_retained',
+              ...testVolumeAllocation(target.physicalEpoch, new Date().toISOString()),
             },
             attachmentOwner
           )
         ).rejects.toThrow('already has an attachment');
-        expect(
-          restarted.getAgentSession(testEntityId('as', 'as_retained_proof')).retainedStorage
-        ).toEqual(retainedStorage);
+        expect(reportedLaunch(coreDb, turn.threadId)?.retainedStorage).toMatchObject(
+          retainedStorage
+        );
       } finally {
         coreDb.sqlite.close();
       }
@@ -6194,29 +6280,29 @@ describe('WorkerGovernanceTurnExecutor', () => {
         ownerUserId: LOCAL_USER_ID,
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       });
-      const predecessor = await store.createAgentSession({
-        id: testEntityId('as', 'as_choice_predecessor'),
-        agentId: 'agent_codex_host',
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        nativeHandleDigest: 'a'.repeat(64),
-        status: 'closed',
-        message: null,
-        createdAt: '2026-10-03T00:00:00.000Z',
-        updatedAt: '2026-10-03T00:00:00.000Z',
-      });
+      const predecessorId = testEntityId('as', 'as_choice_predecessor');
       const retainedStorage = {
         storageRef: 'wst_00000000-0000-7ac8-9f6c-13552db6aa87',
         workSlotRef: 'slot-exact',
       };
-      await recordNativeResumeFixturePackage(coreDb, store, predecessor.id);
-      // Isolate selection from schema evolution: the durable-record regression verifies real persistence.
-      vi.spyOn(store, 'listThreadAgentSessions').mockReturnValue([
-        {
-          ...store.getAgentSession(predecessor.id),
-          retainedStorage: violation === 'missing' ? null : retainedStorage,
-        },
-      ]);
+      const predecessor = await recordEarlierWorkerRun(coreDb, store, predecessorId, {
+        digest: 'a'.repeat(64),
+        storage: retainedStorage,
+      });
+      if (violation === 'missing') {
+        const db = openTestWorkspaceDb(coreDb);
+        try {
+          expect(
+            db.sqlite
+              .prepare(
+                "UPDATE lifecycle_original_commits SET intent_json=json_remove(intent_json,'$.launch.retainedStorage') WHERE request_id=? AND edge_id='T1' AND object_name='Turn'"
+              )
+              .run(predecessor.turnId).changes
+          ).toBe(1);
+        } finally {
+          db.sqlite.close();
+        }
+      }
       const backend = new FakeWorkerGovernanceBackend();
       const inspect = vi.fn(async () => 'absent' as const);
       Object.assign(backend, { prepareAgentSessionContinuity: inspect });
@@ -6266,7 +6352,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
       });
       expect(inspect).not.toHaveBeenCalled();
       expect(backend.calls).toEqual([]);
-      expect(store.getAgentSession(predecessor.id).nativeHandleDigest).toBe('a'.repeat(64));
+      if (violation !== 'missing')
+        expect(reportedLaunch(coreDb, turn.threadId)?.nativeHandleDigest).toBe('a'.repeat(64));
     }
   );
 
@@ -6565,55 +6652,46 @@ describe('WorkerGovernanceTurnExecutor', () => {
     }
   );
 
-  it.each([1, undefined])(
-    'checks ready generation without inferring historical absence: generation=%s',
-    async (attachmentGeneration) => {
-      const coreDb = openCommitFixtureCore();
-      const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
-      const retainedStorage = {
-        storageRef: 'wst_00000000-0000-7ac8-9f6c-13552db6aa87',
-        workSlotRef: 'slot-exact',
-        ...(attachmentGeneration === undefined ? {} : { attachmentGeneration }),
-      };
-      const session = await store.createAgentSession({
-        id: testEntityId('as', 'as_generation_proof'),
-        agentId: 'agent_codex_host',
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        status: 'idle',
-        message: null,
-        createdAt: '2026-10-03T00:00:00.000Z',
-        updatedAt: '2026-10-03T00:00:00.000Z',
-        nativeHandleDigest: null,
+  it('rejects a changed or missing attachment generation on the original live launch', async () => {
+    const f = await launchFinalReviewWorker(
+      'ready_generation',
+      async (coreDb) => {
+        const agentSetup = createTestAgentSetup({
+          requiredCapabilities: ['trusted-worker-inference-relay'],
+        });
+        await admitTestNativeEnvironmentForRoot(coreDb, agentSetup.manifest);
+        return { agentSetup };
+      },
+      { realNative: true }
+    );
+    try {
+      const run = originalRun(f.coreDb, f.turn)!;
+      const { retainedStorage, launchId } = run.launch;
+      const digest = 'a'.repeat(64);
+      for (const attachmentGeneration of [retainedStorage.attachmentGeneration + 1, undefined]) {
+        await expect(
+          f.executor.recordNativeHandleDigest(f.store, launchId, digest, {
+            ...retainedStorage,
+            attachmentGeneration: attachmentGeneration!,
+          })
+        ).rejects.toThrow('Worker report conflicts with its launch');
+        expect(originalRun(f.coreDb, f.turn)).toEqual(run);
+      }
+      await f.admitted.complete();
+      await f.executor.recordNativeHandleDigest(f.store, launchId, digest, retainedStorage);
+      expect(reportedLaunch(f.coreDb, f.turn.threadId)).toMatchObject({
+        launchId,
+        nativeHandleDigest: digest,
         retainedStorage,
       });
-      const executor = new WorkerGovernanceTurnExecutor({
-        // Keep the existing deterministic fixture clock across the native owner boundary.
-        now: () => new Date().toISOString(),
-        backend: new FakeWorkerGovernanceBackend(),
-        coreDb,
-      });
-      const digest = 'd'.repeat(64);
-      const actual = { ...retainedStorage, attachmentGeneration: 1 };
-      // Continuity Decision: the exact generation agrees; absent historical facts stay unknown.
-      if (attachmentGeneration !== undefined) {
-        await expect(
-          executor.recordNativeHandleDigest(store, session.id, digest, {
-            ...actual,
-            attachmentGeneration: 2,
-          })
-        ).rejects.toThrow();
-        expect(
-          new FsStore({ dataRoot: coreDb.dataRoot }).getAgentSession(session.id)
-        ).toStrictEqual(session);
-      } else expect(session.retainedStorage).not.toHaveProperty('attachmentGeneration');
-      await executor.recordNativeHandleDigest(store, session.id, digest, actual);
-      const reopened = new FsStore({ dataRoot: coreDb.dataRoot }).getAgentSession(session.id);
-      expect(reopened.nativeHandleDigest).toBe(digest);
-      expect(reopened.retainedStorage).toStrictEqual(retainedStorage);
+      await expect(
+        f.executor.recordNativeHandleDigest(f.store, launchId, 'b'.repeat(64), retainedStorage)
+      ).rejects.toThrow();
+      expect(reportedLaunch(f.coreDb, f.turn.threadId)?.nativeHandleDigest).toBe(digest);
+    } finally {
+      await f.dispose();
     }
-  );
-
+  });
   it('records the accepted ready handle digest and offers it as the successor resume pair', async () => {
     // The Native peer's accepted ready proof is real: the Harness result carries this digest.
     const digest = 'a'.repeat(64);
@@ -6629,6 +6707,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       },
       {
         realNative: true,
+        requireTerminalSessionClose: () => true,
         onNative: (native) => {
           const accept = native.runtime.acceptNanoHostHarnessCommand;
           vi.spyOn(native.runtime, 'acceptNanoHostHarnessCommand').mockImplementation(
@@ -6644,14 +6723,13 @@ describe('WorkerGovernanceTurnExecutor', () => {
     );
     try {
       await f.admitted.complete();
-      expect(f.store.getAgentSession(f.agentSessionId)).toMatchObject({
+      expect(reportedLaunch(f.coreDb, f.turn.threadId)).toMatchObject({
+        launchId: f.agentSessionId,
         nativeHandleDigest: digest,
-        status: 'idle',
       });
       // The first binding of a Thread starts a new native conversation.
       expect(opens).toEqual([{ agentSessionId: f.agentSessionId, resume: null }]);
-      // The pair outlives the binding: close the predecessor, then admit a successor.
-      await f.store.updateAgentSession(f.agentSessionId, { status: 'closed' });
+      // Task completion stops its participant. The next launch resumes the reported pair.
       const successorId = testEntityId('as', 'as_resume_successor');
       const successor = await admitNativeSuccessorTurn(f, {
         agentSessionId: successorId,
@@ -6667,12 +6745,10 @@ describe('WorkerGovernanceTurnExecutor', () => {
         agentSessionId: successorId,
         resume: { digest, locator: f.agentSessionId },
       });
-      expect(f.store.getAgentSession(f.agentSessionId).nativeHandleDigest).toBe(digest);
-      // A conflicting later proof for the same AgentSession is refused.
-      await f.store.updateAgentSession(successorId, { nativeHandleDigest: digest });
-      await expect(
-        f.store.updateAgentSession(successorId, { nativeHandleDigest: 'b'.repeat(64) })
-      ).rejects.toThrow('resume digest cannot change');
+      expect(reportedLaunch(f.coreDb, f.turn.threadId)).toMatchObject({
+        launchId: successorId,
+        nativeHandleDigest: digest,
+      });
     } finally {
       await f.dispose();
     }
@@ -6681,10 +6757,10 @@ describe('WorkerGovernanceTurnExecutor', () => {
   it.each([
     {
       expected: { digest: 'b'.repeat(64), locator: testEntityId('as', 'as_a_newer') },
-      name: 'orders by creation, not by id',
+      name: 'uses the last report even when the clock moves backwards',
       sessions: [
         {
-          createdAt: '2026-07-15T00:00:01.000Z',
+          createdAt: '2026-07-15T00:00:03.000Z',
           digest: 'a'.repeat(64),
           id: testEntityId('as', 'as_z_older'),
         },
@@ -6697,7 +6773,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     },
     {
       expected: { digest: 'a'.repeat(64), locator: testEntityId('as', 'as_z_older') },
-      name: 'walks past a newer predecessor without proof to the pair it would have resumed',
+      name: 'preserves the previous report across a later run without proof',
       sessions: [
         {
           createdAt: '2026-07-15T00:00:01.000Z',
@@ -6713,7 +6789,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     },
     {
       expected: null,
-      name: 'starts a new conversation when no AgentSession has proof',
+      name: 'starts a new conversation when neither run reported a handle',
       sessions: [
         {
           createdAt: '2026-07-15T00:00:01.000Z',
@@ -6728,8 +6804,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
       ],
     },
     {
-      expected: 'recovery_required',
-      name: 'fails closed when equal creation times leave the predecessor unproved',
+      expected: { digest: 'b'.repeat(64), locator: testEntityId('as', 'as_a_newer') },
+      name: 'uses the reported binding even when creation timestamps tie',
       sessions: [
         {
           createdAt: '2026-07-15T00:00:02.000Z',
@@ -6753,25 +6829,10 @@ describe('WorkerGovernanceTurnExecutor', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     });
     for (const session of sessions) {
-      await store.createAgentSession({
-        agentId: 'agent_codex_host',
+      await recordEarlierWorkerRun(coreDb, store, session.id, {
         createdAt: session.createdAt,
-        id: session.id,
-        message: null,
-        nativeHandleDigest: session.digest,
-        retainedStorage: {
-          storageRef: 'wst_00000000-0000-7ac8-9f6c-13552db6aa87',
-          workSlotRef: workerStorageDefaultWorkSlotRef(
-            'ws_00000000-0000-7000-8000-000000000001',
-            'th_00000000-0000-7000-8000-000000000001'
-          ),
-        },
-        status: 'closed',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        updatedAt: session.createdAt,
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        digest: session.digest,
       });
-      await recordNativeResumeFixturePackage(coreDb, store, session.id);
     }
     const backend = new FakeWorkerGovernanceBackend();
     const executor = await createAdmittedModeledWorkerExecutor(
@@ -6806,11 +6867,6 @@ describe('WorkerGovernanceTurnExecutor', () => {
           workspaceRoots: [],
         }
       );
-      if (expected === 'recovery_required') {
-        await expect(started).rejects.toMatchObject({ code: 'recovery_required' });
-        expect(backend.calls).not.toContain('materialize');
-        return;
-      }
       await started;
       expect(backend.lastContext?.nativeResume).toEqual(expected);
     } finally {
@@ -15319,7 +15375,8 @@ class FakeWorkerGovernanceBackend implements WorkerGovernanceBackend {
     return {
       agentSessionId: environmentPackage.scope.agentSessionId,
       backendKind: 'openshell' as const,
-      backendSessionId: this.sandboxName ?? `openkit-${environmentPackage.scope.agentSessionId}`,
+      backendSessionId:
+        this.sandboxName ?? testEntityId('sbxi', environmentPackage.scope.agentSessionId),
       deploymentId: 'deployment_fake_executor',
       packageSnapshotId: environmentPackage.snapshotId,
       runtimeTargetId: 'runtime-target-test',
@@ -15371,7 +15428,7 @@ class FakeWorkerGovernanceBackend implements WorkerGovernanceBackend {
       requiredCapabilities: environmentPackage.backend.requiredCapabilities,
       ...(this.materializationStatus ? { backendStatus: this.materializationStatus } : {}),
       sandbox: {
-        name: this.sandboxName ?? `openkit-${environmentPackage.scope.agentSessionId}`,
+        name: this.sandboxName ?? testEntityId('sbxi', environmentPackage.scope.agentSessionId),
         source: 'openkit/worker-codex:dev',
         state: 'created' as const,
       },
@@ -18579,7 +18636,7 @@ type NativeFinalReviewWorkerFixture = Omit<
 
 type NativeFinalReviewWorkerOptions = Pick<
   NonNullable<Parameters<typeof createNativeTaskAdmissionFixture>[2]>,
-  'beforeStaleInterruptPoll' | 'interruptRefusal'
+  'beforeStaleInterruptPoll' | 'interruptRefusal' | 'requireTerminalSessionClose'
 > & {
   /** Observes the fixture before its first Turn is admitted (for example to record Harness commands). */
   onNative?: (native: NativeAdmissionFixture) => void;
@@ -18745,6 +18802,9 @@ async function launchFinalReviewWorker(
       readRuntimeConfig: () => runtimeConfigManager.current(),
       ...(options.beforeStaleInterruptPoll
         ? { beforeStaleInterruptPoll: options.beforeStaleInterruptPoll }
+        : {}),
+      ...(options.requireTerminalSessionClose
+        ? { requireTerminalSessionClose: options.requireTerminalSessionClose }
         : {}),
       ...(options.interruptRefusal ? { interruptRefusal: options.interruptRefusal } : {}),
     });
