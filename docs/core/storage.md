@@ -87,7 +87,7 @@ Workspace-local control authority MUST NOT depend on a server-global database to
 
 | Owner | Database | Authority |
 | --- | --- | --- |
-| Control Kernel | `server/db/core.sqlite` | Identity, Workspace registry and membership, Policy, Audit, Server settings, Vault control facts, execution and steps, admission and attempts, and deciding command receipts. |
+| Control Kernel | `server/db/core.sqlite` | Identity, Workspace registry and ownership, Server-scope Policy decisions, Audit, Server settings, Server-scope Vault control facts, execution and steps, admission and attempts, and deciding command receipts. |
 | Server work service | `server/services/server-work/state.sqlite` | Server Threads, Turns, product entries, observations, capability calls, usage, and evidence bundles. |
 | Communication service | `server/services/communication/state.sqlite` | Channel bindings, challenges, disclosures, local pairing Audit and relay intent, attention, and delivery attempts. |
 | Security trigger service | `server/services/security-trigger/state.sqlite` | Trigger state, alarms, Audit progress and assessments, recipient outbox, and security Thread destinations. |
