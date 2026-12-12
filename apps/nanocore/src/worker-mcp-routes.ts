@@ -1961,19 +1961,21 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
         if (!policyInput.stillCurrent())
           throw new WorkerControlGatewayError('mcp-denied', 'MCP tool call was denied.', 403);
         const escalation = policyDecision.escalation;
+        const escalationError = 'policy_requires_escalation';
         // Commit the Goal-scoped gap and its wake marker together before notifying the owner.
         await finishMcpToolCall(
           call,
           input.workspaceDb,
           {
             status: 'denied',
-            errorCode: 'policy_requires_escalation',
+            errorCode: escalationError,
             goalEscalationId: escalation.goalId,
           },
           false
         );
         terminalCommitted = true;
         status = 'declined';
+        errorCode = escalationError;
         input.input.goalWake?.(
           policyDecision.escalation.workspaceId,
           policyDecision.escalation.goalId
