@@ -572,8 +572,6 @@ describe('exact retained Worker Skill delivery', () => {
       })
     ).rejects.toThrow(CatalogIntegrityError);
     expect(backendCall).not.toHaveBeenCalled();
-    expect(store.listThreadAgentSessions(workspaceIdForOwner(turn.owner), turn.threadId)).toEqual(
-      []
-    );
+    expect(store.getTurnLineage(turn)?.launchId).toBeNull();
   });
 });

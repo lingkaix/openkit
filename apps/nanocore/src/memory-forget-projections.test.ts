@@ -427,7 +427,7 @@ describe('public Item-confirmed self Memory forget', () => {
       triggerActor: { kind: 'user', id: f.userId },
     });
     expect(f.store.getTurnExecutor(turn.id)).toBe('person');
-    expect(turn.agentSessionId).toBeUndefined();
+    expect(f.store.getTurnLineage(turn)?.launchId).toBeNull();
     const requestItem = turn.items.find(({ id }) => id === prepared.body.itemId);
     expect(requestItem).toMatchObject({ type: 'approval-request', approvalRequestId: requestId });
     const before = await f.call('thread.dashboard', context);

@@ -471,7 +471,7 @@ describe('Item-confirmed self Memory forget', () => {
       triggerActor: { kind: 'user', id: f.writer.actor.userId },
     });
     expect(turn.agentId).toBeUndefined();
-    expect(turn.agentSessionId).toBeUndefined();
+    expect(f.writer.store.getTurnLineage(turn)?.launchId).toBeNull();
     expect(f.writer.store.getTurnExecutor(turn.id)).toBe('person');
     expect(await prepareMemoryForgetCommand(f.writer, input)).toEqual(result);
     await expect(

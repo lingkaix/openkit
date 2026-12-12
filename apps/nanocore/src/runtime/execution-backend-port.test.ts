@@ -607,9 +607,7 @@ describe('execution backend port through real Core coordination', () => {
       expect(overlap.startedTurns).toEqual([]);
       expect(effects).toHaveBeenCalledOnce();
       expect(f.store.getTurnById(second.turnId)).toMatchObject({ status: 'pending' });
-      expect(
-        f.store.listThreadAgentSessions('ws_00000000-0000-7000-8000-000000000001', second.threadId)
-      ).toEqual([]);
+      expect(f.store.getTurnLineage(f.store.getTurnById(second.turnId))?.launchId).toBeNull();
     } finally {
       held.resolve();
       await preparing;
@@ -943,7 +941,7 @@ describe('execution backend port through real Core coordination', () => {
       });
       await f.dispatch();
       expect(f.port.submit).not.toHaveBeenCalled();
-      expect(f.store.listThreadAgentSessions(entry.workspaceId, entry.threadId)).toEqual([]);
+      expect(f.store.getTurnLineage(f.store.getTurnById(entry.turnId))?.launchId).toBeNull();
       expect(attempts(f.db)).toEqual([]);
       expect(listQueuedSchedulerAdmissionEntries(f.db)).toEqual([]);
       expect(requireSchedulerAdmissionEntry(f.db, entry.queueEntryId).status).toBe('cancelled');

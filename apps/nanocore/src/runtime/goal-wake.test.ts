@@ -102,7 +102,7 @@ describe('Coordinator marker admission', () => {
       const goal = view.goal!;
       const turn = await considerGoal(store, db, goal.goalId);
       expect(turn?.agentId).toBe('goal-coordinator');
-      expect(turn?.agentSessionId).toBeUndefined();
+      expect(store.getTurnLineage(turn!)?.launchId).toBeNull();
       expect(await considerGoal(store, db, goal.goalId)).toBeNull();
       await executeGoalOperation(
         'goal.intent.revise',

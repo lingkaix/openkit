@@ -61,12 +61,7 @@ describe('Worker identity admission', () => {
       message: 'The reserved AgentSession identity is invalid.',
     });
     expect(f.read).not.toHaveBeenCalled();
-    expect(
-      f.store.listThreadAgentSessions(
-        workspaceIdForOwner(f.input.turn.owner),
-        f.input.turn.threadId
-      )
-    ).toEqual([]);
+    expect(f.store.getTurnLineage(f.input.turn)?.launchId).toBeNull();
   });
 
   it('admits the canonical kind to the existing backend readiness check', async () => {

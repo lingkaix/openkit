@@ -115,7 +115,7 @@ it.each(['session', 'local'] as const)(
         ],
       });
       expect(f.store.listThreads(f.workspace.id)).toHaveLength(1);
-      expect(f.store.listThreadAgentSessions(f.workspace.id, f.goal.threadId)).toEqual([]);
+      expect(f.store.getTurnLineage(f.turn)?.launchId).toBeNull();
       expect(readGoalView(f.store, f.db, f.goal.goalId).tasks).toEqual([]);
       const names = f.tools.map((tool) => tool.name);
       assertOperationNames(names);

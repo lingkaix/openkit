@@ -576,7 +576,7 @@ describe('product admission to queued dispatch readiness handoff', () => {
             commandReceipt: receipt,
             onTurnCreated: (turn) => {
               expect(turn.status).toBe('pending');
-              expect(turn.agentSessionId ?? null).toBeNull();
+              expect(f.store.getTurnLineage(turn)?.launchId).toBeNull();
               originalTurnId = turn.id;
               admit(turn);
               if (kind === 'healthy')

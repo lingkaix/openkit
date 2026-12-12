@@ -142,9 +142,7 @@ describe('release-declared catalog Skill supply', () => {
         code: 'turn_start_failed',
         message: `Worker skill catalog entry is not allowed for ${adapter}: repo-guidelines`,
       });
-      expect(store.listThreadAgentSessions(workspaceIdForOwner(turn.owner), turn.threadId)).toEqual(
-        []
-      );
+      expect(store.getTurnLineage(turn)?.launchId).toBeNull();
     }
   );
 });

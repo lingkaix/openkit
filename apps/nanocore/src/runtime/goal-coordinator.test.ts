@@ -439,7 +439,8 @@ it('dispatches an ordinary Coordinator Turn through Gateway and invokes a table-
         )
         .toBe(['workspace', 'goal', 'thread', 'turn'].includes(kind));
     }
-    expect(store.listThreadAgentSessions(workspace.id, created.goal.threadId)).toEqual([]);
+    for (const turn of store.listThreadTurns(workspace.id, created.goal.threadId))
+      expect(store.getTurnLineage(turn)?.launchId).toBeNull();
     expect(readGoalView(store, db, created.goal.goalId).tasks).toEqual([]);
     expect(readGoalView(store, db, created.goal.goalId).goal?.disposition).toBeNull();
     const calls = db.sqlite
