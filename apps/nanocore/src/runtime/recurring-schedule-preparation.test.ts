@@ -1,134 +1,67 @@
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterEach, expect, it } from 'vitest';
-import { createInMemoryRuntimeConfigSnapshot } from '../config/runtime-config.js';
-import { AutomationStore } from '../lib/automation-store.js';
-import { ProviderRegistry } from '../providers/registry.js';
-import { type CoreDb, openCoreDb } from '../storage/db.js';
-import { applyMigrations } from '../storage/migrate.js';
+import { expect, it } from 'vitest';
+import { findSchedulerAdmissionForStart } from '../scheduler-records.js';
 import {
-  createTestAgentSetup,
-  createTestGatewayConfig,
-} from '../test-support/agent-environment.js';
-import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
-import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
-import { disposeTestStore } from '../test-support/store.js';
-import { prepareRecurringOccurrence } from './recurring-schedule-preparation.js';
+  createScheduleFixture,
+  queueTestOccurrence,
+  scheduleDependencies,
+} from '../test-support/scheduling.js';
+import { publishOccurrence } from './recurring-schedule-service.js';
 
-const fixtures: { root: string; db: CoreDb }[] = [];
-afterEach(async () => {
-  for (const { root, db } of fixtures.splice(0)) await disposeTestStore(root, db);
-});
-
-/** Uses the real current setup resolver and durable occurrence without a Worker backend. */
-async function fixture() {
-  const root = mkdtempSync(join(tmpdir(), 'recurrence-preparation-'));
-  const db = openCoreDb(root);
-  fixtures.push({ root, db });
-  applyMigrations(db);
-  const store = await createDemoStore({ dataRoot: root });
-  const thread = await store.createThread(DEMO_WORKSPACE_ID, 'Recurring preparation');
-  const schedules = new AutomationStore(db, () => '2026-10-16T00:00:00.000Z');
-  const schedule = await schedules.createAutomation(FIXTURE_LOCAL_USER_ID, {
-    workspaceId: DEMO_WORKSPACE_ID,
-    threadId: thread.id,
-    name: 'Inspect',
-    prompt: 'Inspect status',
-    intervalSeconds: 5,
+async function selected() {
+  const f = await createScheduleFixture();
+  const s = await f.schedules.createAutomation(f.userId, {
+    ...f.definition,
+    profileId: 'default',
+    modelId: 'openai/gpt-5.2',
   });
-  await schedules.updateAutomation(FIXTURE_LOCAL_USER_ID, schedule.id, {
+  await f.schedules.updateAutomation(f.userId, s.id, {
     expectedRevision: 1,
     status: 'active',
-    scheduledAt: '2026-10-16T00:00:00.000Z',
+    scheduledAt: f.now(),
   });
-  const occurrence = (await schedules.collectScanCandidates('2026-10-16T00:00:00.000Z'))[0]!;
-  const manifest = createTestAgentSetup().manifest;
-  const snapshot = createInMemoryRuntimeConfigSnapshot({
-    dataRoot: root,
-    openKitConfig: { defaults: { defaultAgentId: manifest.id } },
-    agentManifests: [manifest],
-    gatewayConfig: createTestGatewayConfig(),
-    providerRegistry: new ProviderRegistry([
-      {
-        id: 'agent-openrouter',
-        displayName: 'Local fixture',
-        kind: 'local',
-        baseUrl: 'http://127.0.0.1:11434/v1',
-        defaultModel: 'openai/gpt-5.2',
-        models: ['openai/gpt-5.2'],
-        modelMetadata: { 'openai/gpt-5.2': { temperature: false } },
-      },
-    ]),
-  });
-  return { store, occurrence, snapshot, db };
+  const [slot] = await f.schedules.collectScanCandidates(f.now());
+  return { ...f, slot: slot! };
 }
 
-it('resolves an exact current selection without queue, Turn or runtime effects', async () => {
-  const { store, occurrence, snapshot, db } = await fixture();
-  const before = store.listThreadTurns(occurrence.workspaceId, occurrence.snapshot.threadId);
-  const result = await prepareRecurringOccurrence({
-    occurrence,
-    snapshot,
-    store,
-    backendId: 'backend_fixture',
+it('stages the authored selection without any Core queue or Turn until ordinary admission', async () => {
+  const f = await selected();
+  expect(f.slot.snapshot).toMatchObject({
+    agentId: f.definition.agentId,
+    profileId: 'default',
+    modelId: 'openai/gpt-5.2',
   });
-  expect(result).toEqual({
-    kind: 'ready',
-    payload: {
-      backendId: 'backend_fixture',
-      requestedAgentId: snapshot.agentManifests[0]!.id,
-      profileRef: 'default',
-      modelId: 'openai/gpt-5.2',
-      workspaceCwd: null,
-      workspaceRoots: [],
-    },
+  expect(f.store.listThreadTurns(f.workspaceId, f.threadId)).toEqual([]);
+  expect(findSchedulerAdmissionForStart(f.coreDb, f.slot)).toBeNull();
+  const entry = await queueTestOccurrence(f.schedules, f.store, f.slot);
+  expect(entry).toMatchObject({
+    requestedAgentId: f.definition.agentId,
+    profileRef: 'default',
+    modelId: 'openai/gpt-5.2',
+    status: 'queued',
   });
-  expect(store.listThreadTurns(occurrence.workspaceId, occurrence.snapshot.threadId)).toEqual(
-    before
-  );
-  expect(db.sqlite.prepare('SELECT count(*) AS n FROM scheduler_admission_entries').get()).toEqual({
-    n: 0,
-  });
+  expect(f.store.getTurnById(entry.turnId).status).toBe('pending');
 });
 
-it('refuses unavailable supply and never substitutes after a selection is frozen', async () => {
-  const { store, occurrence, snapshot } = await fixture();
-  const result = await prepareRecurringOccurrence({
-    occurrence,
-    snapshot,
-    store,
-    backendId: 'backend_fixture',
-  });
-  expect(result.kind).toBe('ready');
-  if (result.kind !== 'ready') throw new Error('Expected initial exact selection.');
-  const frozen = { ...occurrence, resolvedPayload: result.payload };
-  expect(
-    await prepareRecurringOccurrence({ occurrence: frozen, snapshot, store, backendId: null })
-  ).toEqual({ kind: 'failure', code: 'scheduler_unavailable' });
-  expect(
-    await prepareRecurringOccurrence({
-      occurrence: frozen,
-      snapshot,
-      store,
-      backendId: 'replacement',
-    })
-  ).toEqual({ kind: 'failure', code: 'selection_unavailable' });
-  const replacement = createTestAgentSetup({ agentId: 'different-worker' }).manifest;
-  expect(
-    await prepareRecurringOccurrence({
-      occurrence: frozen,
-      snapshot: { ...snapshot, agentManifests: [replacement] },
-      store,
-      backendId: 'backend_fixture',
-    })
-  ).toEqual({ kind: 'failure', code: 'selection_unavailable' });
-  expect(
-    await prepareRecurringOccurrence({
-      occurrence: frozen,
-      snapshot: { ...snapshot, gatewayConfig: { ...snapshot.gatewayConfig, logicalModels: [] } },
-      store,
-      backendId: 'backend_fixture',
-    })
-  ).toEqual({ kind: 'failure', code: 'selection_unavailable' });
-});
+it.each(['agent', 'model'] as const)(
+  'refuses unavailable %s supply without substituting a different selection',
+  async (missing) => {
+    const f = await selected();
+    const deps = scheduleDependencies(
+      f.schedules,
+      f.store,
+      missing === 'agent' ? 'other' : f.definition.agentId
+    );
+    const snapshot =
+      missing === 'agent'
+        ? deps.snapshot
+        : {
+            ...deps.snapshot,
+            gatewayConfig: { ...deps.snapshot.gatewayConfig, logicalModels: [] },
+          };
+    const refused = await publishOccurrence({ ...deps, snapshot }, f.slot, f.now);
+    expect(refused.outcome).toMatchObject({ kind: 'refused' });
+    expect(findSchedulerAdmissionForStart(f.coreDb, f.slot)).toBeNull();
+    expect(f.store.listThreadTurns(f.workspaceId, f.threadId)).toEqual([]);
+    expect(await f.schedules.collectScanCandidates(f.now())).toEqual([]);
+  }
+);
