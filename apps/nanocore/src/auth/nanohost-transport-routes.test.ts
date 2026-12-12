@@ -2565,11 +2565,47 @@ describe('definition-derived deployment administration cutover', () => {
           identityId: f.config.identityId,
           deploymentId: f.config.deploymentId,
         };
-        const first = await allocateFixtureTarget(f.coreDb, {
+        // Public revoke fences through the admitted close. That close records the
+        // original generation only after readiness admitted the physical Epoch.
+        // H1 keeps the Epoch. A direct row write never admits it, so the fence refuses.
+        const throughOwner = loss === 'revoke';
+        async function admitTarget(input: ControlRuntimeTargetInput) {
+          const result = await transitionAdmittedNanoHostRuntimeTarget(
+            f.nanoHostStorage.value,
+            input
+          );
+          if (result.state !== 'ready' || !result.value) {
+            throw new Error(`Admitted NanoHost ${input.kind} was not committed.`);
+          }
+          return result.value;
+        }
+        async function allocateObserved(
+          input: AllocateNanoHostRuntimeTargetConnectionGenerationInput
+        ) {
+          if (!throughOwner) return allocateFixtureTarget(f.coreDb, input);
+          return admitTarget({ kind: 'allocate', ...input });
+        }
+        async function readyObserved(
+          input: Omit<UpsertNanoHostRuntimeTargetInput, 'receiptStoreId'> & {
+            readonly receiptStoreId?: string;
+          }
+        ) {
+          if (!throughOwner) return readyFixtureTarget(f.coreDb, input);
+          return admitTarget({
+            kind: 'ready',
+            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+            ...input,
+          });
+        }
+        async function closeObserved(input: RecordNanoHostRuntimeTargetConnectionCloseInput) {
+          if (!throughOwner) return closeFixtureTarget(f.coreDb, input);
+          return admitTarget({ kind: 'close', ...input });
+        }
+        const first = await allocateObserved({
           ...identity,
           observedAt: '2026-10-03T00:00:00.000Z',
         });
-        await readyFixtureTarget(f.coreDb, {
+        await readyObserved({
           ...identity,
           connectionGeneration: first.connectionGeneration,
           predecessorFenced: true,
@@ -2591,7 +2627,7 @@ describe('definition-derived deployment administration cutover', () => {
         await expectObservation(ready);
 
         // Allocation loses readiness until the existing owner accepts the successor's proof.
-        const successor = await allocateFixtureTarget(f.coreDb, {
+        const successor = await allocateObserved({
           ...identity,
           observedAt: '2026-10-03T00:00:02.000Z',
         });
@@ -2604,14 +2640,14 @@ describe('definition-derived deployment administration cutover', () => {
           freshEmpty: false,
           observedAt: '2026-10-03T00:00:02.000Z',
         });
-        await closeFixtureTarget(f.coreDb, {
+        await closeObserved({
           targetId: identity.targetId,
           closedGeneration: first.connectionGeneration,
           authoritativeGeneration: successor.connectionGeneration,
           observedAt: '2026-10-03T00:00:03.000Z',
         });
         const successorReadyAt = '2026-10-03T00:00:04.000Z';
-        await readyFixtureTarget(f.coreDb, {
+        await readyObserved({
           ...identity,
           connectionGeneration: successor.connectionGeneration,
           predecessorFenced: true,
@@ -2620,7 +2656,7 @@ describe('definition-derived deployment administration cutover', () => {
           physicalEpoch,
           observedAt: successorReadyAt,
         });
-        await closeFixtureTarget(f.coreDb, {
+        await closeObserved({
           targetId: identity.targetId,
           closedGeneration: first.connectionGeneration,
           authoritativeGeneration: successor.connectionGeneration,
