@@ -41,8 +41,8 @@ import { admitTestNativeEnvironmentForRoot } from './test-support/native-environ
 import { createNativeTaskAdmissionFixture } from './test-support/native-task-admission.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { closeTestCoreDb, createTestCoreDb, createTestWorkspaceDb } from './test-support/store.js';
-import { registerWorkerMcpRoutes } from './worker-mcp-routes.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import { registerWorkerMcpRoutes } from './worker-mcp-routes.js';
 
 type Tools = Awaited<ReturnType<Client['listTools']>>['tools'];
 
@@ -317,7 +317,7 @@ describe('MCP changed-definition exposure through real Core and native capture',
           tokenFamily: 'capability',
         });
         expect(packageB.scope).toMatchObject({ workspaceId, threadId, turnId: turnB.id });
-        expect(store.getAgentSession(packageB.scope.agentSessionId)?.id).toBe(
+        expect(store.getTurnLineage(store.getTurnById(turnB.id))?.launchId).toBe(
           packageB.scope.agentSessionId
         );
         const listB = await taskApp.request('/api/worker-capabilities/mcp/echo', {

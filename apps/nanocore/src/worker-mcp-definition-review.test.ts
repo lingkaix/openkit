@@ -378,7 +378,7 @@ describe('MCP definition review through real Pending and native admission', () =
         { tokenFamily: 'capability' }
       );
       expect(pkg.scope).toMatchObject({ workspaceId, threadId, turnId: turn.id });
-      expect(controller.store.getAgentSession(pkg.scope.agentSessionId).id).toBe(
+      expect(controller.store.getTurnLineage(controller.store.getTurnById(turn.id))?.launchId).toBe(
         pkg.scope.agentSessionId
       );
       return { turn, pkg };
