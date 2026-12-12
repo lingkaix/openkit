@@ -2165,7 +2165,7 @@ describe('Proposed Plan eligibility', () => {
         )
         .run(link.threadId, link.goalId, link.cardId, JSON.stringify(link));
       const before = await executeGoalOperation('goal.read', f.scope, f.human, f.store, f.db);
-      let interrupts = 0;
+      const interruptedThreadIds: string[] = [];
       const cancelled = await executeGoalOperation(
         'goal.cancel',
         {
@@ -2178,14 +2178,17 @@ describe('Proposed Plan eligibility', () => {
         f.store,
         f.db,
         {
-          interrupt: () => {
-            interrupts++;
+          interrupt: (turn) => {
+            interruptedThreadIds.push(turn.threadId);
           },
         }
       );
-      expect(cancelled.goal!.disposition).toMatchObject({ kind: 'cancelled', reason: 'Stop' });
+      expect(cancelled.goal).toMatchObject({
+        stopping: { reason: 'Stop', target_terminal: 'Cancelled' },
+        disposition: null,
+      });
       expect(cancelled.tasks[0]).toMatchObject({ admittedAt: null, missing: true, turns: [] });
-      expect(interrupts).toBe(0);
+      expect(interruptedThreadIds).toEqual([f.scope.threadId]);
     } finally {
       f.db.sqlite.close();
     }
