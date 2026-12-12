@@ -53,6 +53,7 @@ import type { NanoHostSessionEffectRequest } from '../src/runtime/nanohost-sessi
 import { createNanoHostSessionDispatch } from '../src/runtime/nanohost-session-dispatch.js';
 import { parseNanoHostImageInspection } from '../src/runtime/worker-environment-runtime-effects.js';
 import { shutdownControlStoreWorkerClient } from '../src/storage/control-store-worker-client.js';
+import { readThreadResumeProof } from '../src/storage/work-turn-admission-read.js';
 import { nativeProductScope, readNativeProduct } from '../src/storage/workspace-file-records.js';
 import { createFixtureWorkspaceCollectPeer } from '../src/test-support/fixture-workspace-collect-peer.js';
 import {
@@ -758,8 +759,12 @@ describe.skipIf(process.env.OPENKIT_E2E_REAL_CODEX !== '1')(
           );
           expect(receipts.length).toBeGreaterThanOrEqual(1);
           expect(receipts.every((value) => value.agentSessionId !== null)).toBe(true);
-          const sessions = store.listThreadAgentSessions(workspace.id, thread.id);
-          expect(sessions.some((value) => value.nativeHandleDigest !== null)).toBe(true);
+          const proof = readThreadResumeProof(workspaceDb.sqlite, workspace.id, thread.id);
+          expect(proof?.turnId).toBe(result.turn.id);
+          expect(proof?.nativeHandleDigest).toMatch(/^[a-f0-9]{64}$/);
+          expect(receipts.some(({ agentSessionId }) => agentSessionId === proof?.launchId)).toBe(
+            true
+          );
           const packageId = native.executor.nativeLineage?.packageSnapshotId;
           if (!packageId)
             throw new Error('Actual native execution has no original package lineage.');

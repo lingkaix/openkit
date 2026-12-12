@@ -693,7 +693,7 @@ async function readNanoCoreOwnerSnapshot(config, lineage) {
     try {
       const store = new FsStore({ dataRoot: input.dataRoot });
       const turn = store.getTurn(input.lineage.workspaceId, input.lineage.threadId, input.lineage.turnId);
-      const agentSession = store.getAgentSession(input.lineage.agentSessionId);
+      if (store.getTurnLineage(turn)?.launchId !== input.lineage.agentSessionId) throw new Error('Turn launch differs from the original attempt.');
       const attempts = listSchedulerExecutionAttemptsForTurn(coreDb, input.lineage).filter((row) => row.agentSessionId === input.lineage.agentSessionId && row.inputRef === input.lineage.packageSnapshotId).map((row) => requireNanoHostExecutionAttempt(coreDb, row.attemptId));
       const backends = attempts.map((attempt) => getWorkerBackendSession(coreDb, attempt.attemptId)).filter(Boolean);
       const runtimeTarget = backends.length === 1 && typeof backends[0].runtimeTargetId === 'string' ? getNanoHostRuntimeTarget(coreDb, backends[0].runtimeTargetId) : null;
@@ -756,7 +756,7 @@ async function readNanoCoreOwnerSnapshot(config, lineage) {
         activeAttempt: attempts.filter((row) => row.phase !== 'closed').length,
         workerReady: events.filter((row) => row.event?.type === 'worker.ready').length,
       };
-      process.stdout.write(JSON.stringify({ agentSession, backends, events, finalStatus, attempts, projectionCounts, projectionOwners, runtimeEvidence, runtimeTarget, turn }));
+      process.stdout.write(JSON.stringify({ backends, events, finalStatus, attempts, projectionCounts, projectionOwners, runtimeEvidence, runtimeTarget, turn }));
     } finally {
       workspaceDb.sqlite.close();
       coreDb.sqlite.close();
