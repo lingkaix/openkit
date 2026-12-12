@@ -32,7 +32,6 @@ import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-work
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import type { FsStore } from '../lib/store.js';
-import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
 import {
@@ -228,24 +227,31 @@ export function isResourcePolicyRequesterCurrent(
   }
 }
 
-/** Rechecks current Workspace Policy administration, requester responsibility and canonical target facts. */
+function isAdministratorCredentialCurrent(
+  dependencies: ResourcePolicyRequestDependencies,
+  actor: Actor
+): boolean {
+  if (actor.kind !== 'session' || !actor.adminTokenId) return true;
+  try {
+    return requireCurrentDeploymentAdmin(dependencies.coreDb, actor).tokenId === actor.adminTokenId;
+  } catch {
+    return false;
+  }
+}
+
+/** Rechecks current Workspace Policy administration, requester responsibility and canonical target facts; a missing credential is denied. */
 export function checkResourcePolicyCommandIntent(
   dependencies: ResourcePolicyRequestDependencies,
   record: PendingRequestRecord,
-  actor: Actor
+  actor: Actor | null
 ): void {
   if (!isResourcePolicyRequest(record)) return;
-  if (actor.kind === 'session' && actor.adminTokenId) {
-    try {
-      if (requireCurrentDeploymentAdmin(dependencies.coreDb, actor).tokenId !== actor.adminTokenId)
-        throw new Error('Administrator credential changed.');
-    } catch {
-      throw new PendingRequestCommandError(
-        'workspace_access_denied',
-        'The deciding credential is no longer current.',
-        403
-      );
-    }
+  if (!actor || !isAdministratorCredentialCurrent(dependencies, actor)) {
+    throw new PendingRequestCommandError(
+      'workspace_access_denied',
+      'The deciding credential is no longer current.',
+      403
+    );
   }
   if (
     !authorizeWorkspace(dependencies.coreDb, actor, record.workspaceId, {
@@ -366,12 +372,6 @@ export async function applyResourcePolicyRequest(
   } as const;
   const checkCurrentPolicyAuthority = () => {
     checkResourcePolicyCommandIntent(dependencies, record, input.actor);
-    if (!record.decidingActorContext)
-      throw new PendingRequestCommandError(
-        WORKSPACE_ACCESS_DENIED.code,
-        'The deciding credential is no longer current.',
-        WORKSPACE_ACCESS_DENIED.status
-      );
     checkResourcePolicyCommandIntent(dependencies, record, record.decidingActorContext);
   };
   await withWorkerWorkspaceMembership(dependencies.coreDb, membership, checkCurrentPolicyAuthority);

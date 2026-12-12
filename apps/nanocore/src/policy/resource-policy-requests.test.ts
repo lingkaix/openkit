@@ -389,6 +389,9 @@ describe('resource Policy Pending Request commands', () => {
       };
       await expect(applyResourcePolicyRequest(f, input)).rejects.toThrow('unused approval');
       checkResourcePolicyCommandIntent(f, record, f.actor);
+      expect(() => checkResourcePolicyCommandIntent(f, record, null)).toThrow(
+        'deciding credential is no longer current'
+      );
       await f.store.applyPendingRequestCommand(f.workspace.id, {
         action: 'grant-command',
         workspaceId: f.workspace.id,
