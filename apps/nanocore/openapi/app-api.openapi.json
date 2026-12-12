@@ -29909,11 +29909,11 @@
                 "type": "string",
                 "pattern": "^grant_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
               },
-              "agentSessionId": {
+              "launchId": {
                 "anyOf": [
                   {
                     "type": "string",
-                    "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   {
                     "type": "null"
@@ -30015,7 +30015,7 @@
               "receiptId",
               "planId",
               "grantId",
-              "agentSessionId",
+              "launchId",
               "capabilityCallId",
               "backendSummary",
               "injectedAt",
@@ -30148,11 +30148,11 @@
                 "type": "string",
                 "pattern": "^grant_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
               },
-              "agentSessionId": {
+              "launchId": {
                 "anyOf": [
                   {
                     "type": "string",
-                    "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   {
                     "type": "null"
@@ -30254,7 +30254,7 @@
               "receiptId",
               "planId",
               "grantId",
-              "agentSessionId",
+              "launchId",
               "capabilityCallId",
               "backendSummary",
               "injectedAt",
@@ -30492,11 +30492,11 @@
                   "type": "string",
                   "pattern": "^grant_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                 },
-                "agentSessionId": {
+                "launchId": {
                   "anyOf": [
                     {
                       "type": "string",
-                      "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     {
                       "type": "null"
@@ -30598,7 +30598,7 @@
                 "receiptId",
                 "planId",
                 "grantId",
-                "agentSessionId",
+                "launchId",
                 "capabilityCallId",
                 "backendSummary",
                 "injectedAt",
@@ -30643,9 +30643,9 @@
                 "type": "string",
                 "minLength": 1
               },
-              "targetAgentSessionId": {
+              "targetLaunchId": {
                 "type": "string",
-                "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
               },
               "targetCapabilityId": {
                 "type": "string",
@@ -30751,11 +30751,11 @@
               "null"
             ]
           },
-          "agentSessionId": {
+          "launchId": {
             "anyOf": [
               {
                 "type": "string",
-                "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
               },
               {
                 "type": "null"
@@ -30778,9 +30778,9 @@
                 "type": "string",
                 "minLength": 1
               },
-              "targetAgentSessionId": {
+              "targetLaunchId": {
                 "type": "string",
-                "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
               },
               "targetCapabilityId": {
                 "type": "string",
@@ -30996,7 +30996,7 @@
           "responsibleUserId",
           "requesterKind",
           "agentId",
-          "agentSessionId",
+          "launchId",
           "terms",
           "state",
           "resolution",
@@ -31082,11 +31082,11 @@
                     "null"
                   ]
                 },
-                "agentSessionId": {
+                "launchId": {
                   "anyOf": [
                     {
                       "type": "string",
-                      "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     {
                       "type": "null"
@@ -31109,9 +31109,9 @@
                       "type": "string",
                       "minLength": 1
                     },
-                    "targetAgentSessionId": {
+                    "targetLaunchId": {
                       "type": "string",
-                      "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     "targetCapabilityId": {
                       "type": "string",
@@ -31327,7 +31327,7 @@
                 "responsibleUserId",
                 "requesterKind",
                 "agentId",
-                "agentSessionId",
+                "launchId",
                 "terms",
                 "state",
                 "resolution",
@@ -31414,11 +31414,11 @@
               "null"
             ]
           },
-          "agentSessionId": {
+          "launchId": {
             "anyOf": [
               {
                 "type": "string",
-                "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
               },
               {
                 "type": "null"
@@ -31441,9 +31441,9 @@
                 "type": "string",
                 "minLength": 1
               },
-              "targetAgentSessionId": {
+              "targetLaunchId": {
                 "type": "string",
-                "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
               },
               "targetCapabilityId": {
                 "type": "string",
@@ -31659,7 +31659,7 @@
           "responsibleUserId",
           "requesterKind",
           "agentId",
-          "agentSessionId",
+          "launchId",
           "terms",
           "state",
           "resolution",
@@ -32130,9 +32130,9 @@
             "type": "string",
             "minLength": 1
           },
-          "targetAgentSessionId": {
+          "targetLaunchId": {
             "type": "string",
-            "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+            "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
           },
           "targetCapabilityId": {
             "type": "string",
@@ -32204,11 +32204,11 @@
               }
             ]
           },
-          "targetAgentSessionId": {
+          "targetLaunchId": {
             "anyOf": [
               {
                 "type": "string",
-                "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
               },
               {
                 "type": "null"
@@ -32238,7 +32238,7 @@
             "enum": [
               "capability-call",
               "turn",
-              "agent-session",
+              "launch",
               "workspace",
               "server"
             ]
@@ -32300,7 +32300,7 @@
           "userId",
           "subjectSummary",
           "targetAgentId",
-          "targetAgentSessionId",
+          "targetLaunchId",
           "targetCapabilityId",
           "allowedInjectionPaths",
           "lifetime",
@@ -32323,9 +32323,9 @@
                 "type": "string",
                 "minLength": 1
               },
-              "targetAgentSessionId": {
+              "targetLaunchId": {
                 "type": "string",
-                "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
               },
               "targetCapabilityId": {
                 "type": "string",
@@ -32428,11 +32428,11 @@
                   }
                 ]
               },
-              "targetAgentSessionId": {
+              "targetLaunchId": {
                 "anyOf": [
                   {
                     "type": "string",
-                    "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   {
                     "type": "null"
@@ -32462,7 +32462,7 @@
                 "enum": [
                   "capability-call",
                   "turn",
-                  "agent-session",
+                  "launch",
                   "workspace",
                   "server"
                 ]
@@ -32524,7 +32524,7 @@
               "userId",
               "subjectSummary",
               "targetAgentId",
-              "targetAgentSessionId",
+              "targetLaunchId",
               "targetCapabilityId",
               "allowedInjectionPaths",
               "lifetime",
@@ -32587,11 +32587,11 @@
                   }
                 ]
               },
-              "targetAgentSessionId": {
+              "targetLaunchId": {
                 "anyOf": [
                   {
                     "type": "string",
-                    "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   {
                     "type": "null"
@@ -32621,7 +32621,7 @@
                 "enum": [
                   "capability-call",
                   "turn",
-                  "agent-session",
+                  "launch",
                   "workspace",
                   "server"
                 ]
@@ -32683,7 +32683,7 @@
               "userId",
               "subjectSummary",
               "targetAgentId",
-              "targetAgentSessionId",
+              "targetLaunchId",
               "targetCapabilityId",
               "allowedInjectionPaths",
               "lifetime",
@@ -32773,11 +32773,11 @@
               }
             ]
           },
-          "targetAgentSessionId": {
+          "targetLaunchId": {
             "anyOf": [
               {
                 "type": "string",
-                "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
               },
               {
                 "type": "null"
@@ -32807,7 +32807,7 @@
             "enum": [
               "capability-call",
               "turn",
-              "agent-session",
+              "launch",
               "workspace",
               "server"
             ]
@@ -32869,7 +32869,7 @@
           "userId",
           "subjectSummary",
           "targetAgentId",
-          "targetAgentSessionId",
+          "targetLaunchId",
           "targetCapabilityId",
           "allowedInjectionPaths",
           "lifetime",
@@ -32952,11 +32952,11 @@
               }
             ]
           },
-          "targetAgentSessionId": {
+          "targetLaunchId": {
             "anyOf": [
               {
                 "type": "string",
-                "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
               },
               {
                 "type": "null"
@@ -32986,7 +32986,7 @@
             "enum": [
               "capability-call",
               "turn",
-              "agent-session",
+              "launch",
               "workspace",
               "server"
             ]
@@ -33048,7 +33048,7 @@
           "userId",
           "subjectSummary",
           "targetAgentId",
-          "targetAgentSessionId",
+          "targetLaunchId",
           "targetCapabilityId",
           "allowedInjectionPaths",
           "lifetime",
@@ -33288,11 +33288,11 @@
                     }
                   ]
                 },
-                "targetAgentSessionId": {
+                "targetLaunchId": {
                   "anyOf": [
                     {
                       "type": "string",
-                      "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     {
                       "type": "null"
@@ -33322,7 +33322,7 @@
                   "enum": [
                     "capability-call",
                     "turn",
-                    "agent-session",
+                    "launch",
                     "workspace",
                     "server"
                   ]
@@ -33384,7 +33384,7 @@
                 "userId",
                 "subjectSummary",
                 "targetAgentId",
-                "targetAgentSessionId",
+                "targetLaunchId",
                 "targetCapabilityId",
                 "allowedInjectionPaths",
                 "lifetime",
@@ -33588,11 +33588,11 @@
                   "type": "string",
                   "pattern": "^grant_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                 },
-                "agentSessionId": {
+                "launchId": {
                   "anyOf": [
                     {
                       "type": "string",
-                      "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     {
                       "type": "null"
@@ -33694,7 +33694,7 @@
                 "receiptId",
                 "planId",
                 "grantId",
-                "agentSessionId",
+                "launchId",
                 "capabilityCallId",
                 "backendSummary",
                 "injectedAt",
@@ -33815,11 +33815,11 @@
                     }
                   ]
                 },
-                "agentSessionId": {
+                "launchId": {
                   "anyOf": [
                     {
                       "type": "string",
-                      "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     {
                       "type": "null"
@@ -33884,7 +33884,7 @@
                 "grantId",
                 "planId",
                 "receiptId",
-                "agentSessionId",
+                "launchId",
                 "capabilityCallId",
                 "outcome",
                 "failureCode",
@@ -33991,11 +33991,11 @@
                     }
                   ]
                 },
-                "agentSessionId": {
+                "launchId": {
                   "anyOf": [
                     {
                       "type": "string",
-                      "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     {
                       "type": "null"
@@ -34060,7 +34060,7 @@
                 "grantId",
                 "planId",
                 "receiptId",
-                "agentSessionId",
+                "launchId",
                 "capabilityCallId",
                 "outcome",
                 "failureCode",
@@ -34179,9 +34179,9 @@
                   "type": "string",
                   "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                 },
-                "agentSessionId": {
+                "launchId": {
                   "type": "string",
-                  "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                 },
                 "agentId": {
                   "type": "string",
@@ -34220,7 +34220,7 @@
                 "workspaceId",
                 "turnId",
                 "threadId",
-                "agentSessionId",
+                "launchId",
                 "agentId",
                 "packageId",
                 "runtimeKind",
@@ -34277,9 +34277,9 @@
             "type": "string",
             "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
           },
-          "agentSessionId": {
+          "launchId": {
             "type": "string",
-            "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+            "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
           },
           "agentId": {
             "type": "string",
@@ -34318,7 +34318,7 @@
           "workspaceId",
           "turnId",
           "threadId",
-          "agentSessionId",
+          "launchId",
           "agentId",
           "packageId",
           "runtimeKind",
@@ -48344,9 +48344,9 @@
                     "type": "string",
                     "minLength": 1
                   },
-                  "agentSessionId": {
+                  "launchId": {
                     "type": "string",
-                    "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   "aepSnapshotId": {
                     "type": "string",
@@ -139027,9 +139027,9 @@
             "type": "string",
             "minLength": 1
           },
-          "targetAgentSessionId": {
+          "targetLaunchId": {
             "type": "string",
-            "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+            "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
           },
           "targetCapabilityId": {
             "type": "string",
@@ -139095,11 +139095,11 @@
               }
             ]
           },
-          "targetAgentSessionId": {
+          "targetLaunchId": {
             "anyOf": [
               {
                 "type": "string",
-                "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
               },
               {
                 "type": "null"
@@ -139185,7 +139185,7 @@
           "userId",
           "subjectSummary",
           "targetAgentId",
-          "targetAgentSessionId",
+          "targetLaunchId",
           "targetCapabilityId",
           "allowedInjectionPaths",
           "lifetime",
@@ -139259,11 +139259,11 @@
                     }
                   ]
                 },
-                "targetAgentSessionId": {
+                "targetLaunchId": {
                   "anyOf": [
                     {
                       "type": "string",
-                      "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     {
                       "type": "null"
@@ -139349,7 +139349,7 @@
                 "userId",
                 "subjectSummary",
                 "targetAgentId",
-                "targetAgentSessionId",
+                "targetLaunchId",
                 "targetCapabilityId",
                 "allowedInjectionPaths",
                 "lifetime",
@@ -139433,11 +139433,11 @@
               }
             ]
           },
-          "targetAgentSessionId": {
+          "targetLaunchId": {
             "anyOf": [
               {
                 "type": "string",
-                "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
               },
               {
                 "type": "null"
@@ -139523,7 +139523,7 @@
           "userId",
           "subjectSummary",
           "targetAgentId",
-          "targetAgentSessionId",
+          "targetLaunchId",
           "targetCapabilityId",
           "allowedInjectionPaths",
           "lifetime",
@@ -139550,9 +139550,9 @@
                 "type": "string",
                 "minLength": 1
               },
-              "targetAgentSessionId": {
+              "targetLaunchId": {
                 "type": "string",
-                "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
               },
               "targetCapabilityId": {
                 "type": "string",
@@ -139645,11 +139645,11 @@
                   }
                 ]
               },
-              "targetAgentSessionId": {
+              "targetLaunchId": {
                 "anyOf": [
                   {
                     "type": "string",
-                    "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   {
                     "type": "null"
@@ -139735,7 +139735,7 @@
               "userId",
               "subjectSummary",
               "targetAgentId",
-              "targetAgentSessionId",
+              "targetLaunchId",
               "targetCapabilityId",
               "allowedInjectionPaths",
               "lifetime",
@@ -139797,11 +139797,11 @@
                   }
                 ]
               },
-              "targetAgentSessionId": {
+              "targetLaunchId": {
                 "anyOf": [
                   {
                     "type": "string",
-                    "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   {
                     "type": "null"
@@ -139887,7 +139887,7 @@
               "userId",
               "subjectSummary",
               "targetAgentId",
-              "targetAgentSessionId",
+              "targetLaunchId",
               "targetCapabilityId",
               "allowedInjectionPaths",
               "lifetime",
@@ -148326,11 +148326,11 @@
                     }
                   ]
                 },
-                "agentSessionId": {
+                "launchId": {
                   "anyOf": [
                     {
                       "type": "string",
-                      "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     {
                       "type": "null"
@@ -148658,7 +148658,7 @@
                 "turnId",
                 "itemId",
                 "agentId",
-                "agentSessionId",
+                "launchId",
                 "packageSnapshotId",
                 "schemaSnapshotId",
                 "runtimeOriginRef",
@@ -148864,12 +148864,12 @@
                     }
                   ]
                 },
-                "agentSessionId": {
+                "launchId": {
                   "default": null,
                   "anyOf": [
                     {
                       "type": "string",
-                      "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     {
                       "type": "null"
@@ -148977,7 +148977,7 @@
                 "capabilityCallId",
                 "requestId",
                 "agentId",
-                "agentSessionId",
+                "launchId",
                 "sourceIds",
                 "category",
                 "unit",
@@ -149395,12 +149395,12 @@
                     }
                   ]
                 },
-                "agentSessionId": {
+                "launchId": {
                   "default": null,
                   "anyOf": [
                     {
                       "type": "string",
-                      "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     {
                       "type": "null"
@@ -150236,7 +150236,7 @@
                 "actor",
                 "subject",
                 "agentId",
-                "agentSessionId",
+                "launchId",
                 "category",
                 "action",
                 "resource",
@@ -150642,12 +150642,12 @@
                     }
                   ]
                 },
-                "agentSessionId": {
+                "launchId": {
                   "default": null,
                   "anyOf": [
                     {
                       "type": "string",
-                      "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     {
                       "type": "null"
@@ -151483,7 +151483,7 @@
                 "actor",
                 "subject",
                 "agentId",
-                "agentSessionId",
+                "launchId",
                 "category",
                 "action",
                 "resource",
@@ -151576,11 +151576,11 @@
                     }
                   ]
                 },
-                "agentSessionId": {
+                "launchId": {
                   "anyOf": [
                     {
                       "type": "string",
-                      "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     {
                       "type": "null"
@@ -151703,7 +151703,7 @@
                 "threadId",
                 "goalId",
                 "turnId",
-                "agentSessionId",
+                "launchId",
                 "backendType",
                 "sourceKind",
                 "summary",
@@ -151805,11 +151805,11 @@
                     }
                   ]
                 },
-                "agentSessionId": {
+                "launchId": {
                   "anyOf": [
                     {
                       "type": "string",
-                      "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     {
                       "type": "null"
@@ -152155,7 +152155,7 @@
                 "turnId",
                 "goalId",
                 "taskId",
-                "agentSessionId",
+                "launchId",
                 "backendType",
                 "backendVersion",
                 "placement",
@@ -171860,11 +171860,11 @@
                           "type": "string",
                           "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                         },
-                        "agentSessionId": {
+                        "launchId": {
                           "anyOf": [
                             {
                               "type": "string",
-                              "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                             },
                             {
                               "type": "null"
@@ -171878,7 +171878,7 @@
                         "workspaceId",
                         "threadId",
                         "turnId",
-                        "agentSessionId"
+                        "launchId"
                       ],
                       "additionalProperties": false
                     },
@@ -171988,11 +171988,11 @@
                                   "type": "string",
                                   "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                 },
-                                "agentSessionId": {
+                                "launchId": {
                                   "anyOf": [
                                     {
                                       "type": "string",
-                                      "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                      "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                     },
                                     {
                                       "type": "null"
@@ -172006,7 +172006,7 @@
                                 "workspaceId",
                                 "threadId",
                                 "turnId",
-                                "agentSessionId"
+                                "launchId"
                               ],
                               "additionalProperties": false
                             }
@@ -172054,11 +172054,11 @@
                               "type": "string",
                               "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                             },
-                            "agentSessionId": {
+                            "launchId": {
                               "anyOf": [
                                 {
                                   "type": "string",
-                                  "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                  "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                 },
                                 {
                                   "type": "null"
@@ -172072,7 +172072,7 @@
                             "workspaceId",
                             "threadId",
                             "turnId",
-                            "agentSessionId"
+                            "launchId"
                           ],
                           "additionalProperties": false
                         }
@@ -172131,9 +172131,9 @@
                           "type": "string",
                           "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                         },
-                        "agentSessionId": {
+                        "launchId": {
                           "type": "string",
-                          "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                         }
                       },
                       "required": [
@@ -172142,7 +172142,7 @@
                         "workspaceId",
                         "threadId",
                         "turnId",
-                        "agentSessionId"
+                        "launchId"
                       ],
                       "additionalProperties": false
                     },
@@ -172278,9 +172278,9 @@
                                   "type": "string",
                                   "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                 },
-                                "agentSessionId": {
+                                "launchId": {
                                   "type": "string",
-                                  "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                  "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                 }
                               },
                               "required": [
@@ -172289,7 +172289,7 @@
                                 "workspaceId",
                                 "threadId",
                                 "turnId",
-                                "agentSessionId"
+                                "launchId"
                               ],
                               "additionalProperties": false
                             }
@@ -172337,9 +172337,9 @@
                               "type": "string",
                               "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                             },
-                            "agentSessionId": {
+                            "launchId": {
                               "type": "string",
-                              "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                             }
                           },
                           "required": [
@@ -172348,7 +172348,7 @@
                             "workspaceId",
                             "threadId",
                             "turnId",
-                            "agentSessionId"
+                            "launchId"
                           ],
                           "additionalProperties": false
                         }
@@ -172397,7 +172397,7 @@
                         },
                         "launchId": {
                           "type": "string",
-                          "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                         },
                         "workspaceId": {
                           "type": "string",
@@ -172523,7 +172523,7 @@
                                 },
                                 "launchId": {
                                   "type": "string",
-                                  "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                  "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                 },
                                 "workspaceId": {
                                   "type": "string",
@@ -172577,7 +172577,7 @@
                             },
                             "launchId": {
                               "type": "string",
-                              "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                             },
                             "workspaceId": {
                               "type": "string",
@@ -178363,9 +178363,9 @@
                     "type": "string",
                     "minLength": 1
                   },
-                  "agentSessionId": {
+                  "launchId": {
                     "type": "string",
-                    "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   "aepSnapshotId": {
                     "type": "string",
@@ -178619,9 +178619,9 @@
                     "type": "string",
                     "minLength": 1
                   },
-                  "agentSessionId": {
+                  "launchId": {
                     "type": "string",
-                    "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
                   "aepSnapshotId": {
                     "type": "string",
@@ -183128,9 +183128,9 @@
                       "type": "string",
                       "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
-                    "agentSessionId": {
+                    "launchId": {
                       "type": "string",
-                      "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
                     "status": {
                       "type": "string",
@@ -183163,7 +183163,7 @@
                     "workspaceId",
                     "threadId",
                     "turnId",
-                    "agentSessionId",
+                    "launchId",
                     "status",
                     "issuedAt",
                     "expiresAt"
@@ -186227,9 +186227,9 @@
             "type": "string",
             "minLength": 1
           },
-          "targetAgentSessionId": {
+          "targetLaunchId": {
             "type": "string",
-            "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+            "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
           },
           "targetCapabilityId": {
             "type": "string",
@@ -186347,11 +186347,11 @@
               }
             ]
           },
-          "targetAgentSessionId": {
+          "targetLaunchId": {
             "anyOf": [
               {
                 "type": "string",
-                "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                "pattern": "^launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
               },
               {
                 "type": "null"
@@ -186381,7 +186381,7 @@
             "enum": [
               "capability-call",
               "turn",
-              "agent-session",
+              "launch",
               "workspace",
               "server"
             ]
@@ -186443,7 +186443,7 @@
           "userId",
           "subjectSummary",
           "targetAgentId",
-          "targetAgentSessionId",
+          "targetLaunchId",
           "targetCapabilityId",
           "allowedInjectionPaths",
           "lifetime",
@@ -186521,5 +186521,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:2ceba3c81f1fa9f799889cd176bbcbf8414f33a300b46af3b9288564d5c59aa3"
+  "x-openkit-source-digest": "sha256:2743421f7c99b9ada811f900a29c12a354442667dbad172fb3f456569bddc0fe"
 }

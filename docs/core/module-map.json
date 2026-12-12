@@ -1123,7 +1123,7 @@
           "path": "apps/nanocore/src/runtime/aep-snapshot-ledger.ts",
           "exports": [
             "findNamedAgentEnvironmentPackageSnapshotAtDataRoot",
-            "agentSessionCompatibilityKeyFromPackage",
+            "sessionCompatibilityKeyFromPackage",
             "listExportableAgentEnvironmentPackageSnapshots"
           ]
         },

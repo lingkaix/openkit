@@ -47,7 +47,7 @@ The protocol is not a raw agent-runtime protocol. ACP, A2A, MCP, Codex app-serve
 
 ## Agent Control Model
 
-Worker evidence and requests use `agentSessionId` as the immutable launch ID. Public Turn records omit this field. Worker inventory reports participant state and Turn occupancy. A Thread report supplies no live execution authority.
+Worker evidence and requests use `launchId` as the immutable launch ID. Public Turn records omit this field. Worker inventory reports participant state and Turn occupancy. A Thread report supplies no live execution authority.
 
 [Runtime](runtime-model.md#worker-continuity) owns the relationship between an Agent, a Worker run, a participant and Thread continuity.
 

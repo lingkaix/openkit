@@ -759,7 +759,7 @@
           "path": "apps/nanocore/src/runtime/nanohost-harness-records.test.ts",
           "lineStart": 2526,
           "lineEnd": 2526,
-          "name": "removes only the closed AgentSession binding and decrements open_session_count"
+          "name": "removes only the closed Harness handle and decrements open_session_count"
         }
       ]
     },

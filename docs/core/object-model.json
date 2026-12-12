@@ -376,7 +376,7 @@
         },
         {
           "id": "worker-launch",
-          "fields": ["agentSessionId"],
+          "fields": ["launchId"],
           "writers": [
             {
               "module": "M4",
@@ -1264,7 +1264,7 @@
             "workspaceId",
             "threadId",
             "turnId",
-            "agentSessionId",
+            "launchId",
             "packageSnapshotId",
             "backendKind",
             "deploymentId",
@@ -2750,10 +2750,10 @@
           "id": "handle-lineage",
           "fields": [
             "harnessInstanceId",
-            "agentSessionId",
+            "launchId",
             "workspaceId",
             "threadId",
-            "agentSessionCompatibilityKey",
+            "bindingCompatibilityKey",
             "effectiveSetupGeneration",
             "imageDigest"
           ],
@@ -2856,16 +2856,16 @@
               "operation": "write environment versions",
               "citation": {
                 "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
-                "lineStart": 4727,
-                "lineEnd": 4732
+                "lineStart": 4691,
+                "lineEnd": 4706
               }
             }
           ],
           "citations": [
             {
               "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
-              "lineStart": 4727,
-              "lineEnd": 4732
+              "lineStart": 4691,
+              "lineEnd": 4706
             }
           ]
         }
@@ -3002,7 +3002,7 @@
             "state",
             "revision",
             "attachmentGeneration",
-            "currentAgentSessionId",
+            "reservationLaunchId",
             "currentThreadId",
             "currentWorkSlotRef",
             "currentSandboxBindingRef",
@@ -3513,7 +3513,7 @@
             "userId",
             "subjectSummary",
             "targetAgentId",
-            "targetAgentSessionId",
+            "targetLaunchId",
             "targetCapabilityId",
             "allowedInjectionPaths",
             "lifetime",
@@ -3625,7 +3625,7 @@
       "links": [
         {
           "to": "worker_backend_sessions",
-          "fields": ["targetAgentSessionId via launch"],
+          "fields": ["targetLaunchId via launch"],
           "evidence": {
             "path": "apps/nanocore/src/storage/schema/vault-grants.ts",
             "lineStart": 48,

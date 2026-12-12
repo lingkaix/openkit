@@ -118,7 +118,7 @@ Runtime is separate from permission. Runtime may enforce sandbox constraints, bu
 
 A Thread carries one binding with the current run, the reference to the native conversation and the prior reporting run. To resume, read the original report and the T1 admission for that run. They pin the launch ID, package, storage reference, work slot, attachment generation and native digest. A new run can use the prior report until its own first report. Only a report for the current run and Harness kind can advance the binding. Keep a late report as history.
 
-The `as_` identifier names an immutable launch. The wire field `agentSessionId` retains that meaning in evidence, Worker control, packages and Vault scope. It has no product record, status, event or separate lifetime. Each Worker Turn stores only the run reference for the original admission. Its admission identifies the exact participant and physical generation.
+The `launch_` identifier names an immutable launch. The wire field `launchId` retains that meaning in evidence, Worker control, packages and Vault scope. It has no product record, status, event or separate lifetime. Each Worker Turn stores only the run reference for the original admission. Its admission identifies the exact participant and physical generation.
 
 A Sandbox participant owns membership and current run occupancy. JOIN and BIND reserve a place. A successful start occupies a Turn slot. Only clean terminal inspection, close or physical proof covering that member releases it. Keep a closing member exclusive until release. A Harness handle supplies the native proof and sequence. Removing it leaves the Thread report intact.
 

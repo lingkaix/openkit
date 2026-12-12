@@ -2532,7 +2532,7 @@ describe('private NanoHost Harness records', () => {
     }
   );
 
-  it('removes only the closed AgentSession binding and decrements open_session_count', async () => {
+  it('removes only the closed Harness handle and decrements open_session_count', async () => {
     let coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-harness-session-close-')));
     try {
       applyMigrations(coreDb);
