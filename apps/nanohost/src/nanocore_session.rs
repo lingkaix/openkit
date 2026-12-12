@@ -2625,6 +2625,8 @@ async fn poll_reference_import(
     request_body
         .send_data(Bytes::from_static(b"{}"), true)
         .map_err(|_| reconnect_without_status("reference.import poll body send failed"))?;
+    #[cfg(all(test, target_os = "linux"))]
+    crate::slow_pull_tests::note_poll_send();
     let response = response
         .await
         .map_err(|_| reconnect_without_status("reference.import response failed"))?;
@@ -3543,6 +3545,10 @@ async fn send_effect_request(
     request_body
         .send_data(Bytes::copy_from_slice(body), true)
         .map_err(|_| (None, "effect request body send failed"))?;
+    #[cfg(all(test, target_os = "linux"))]
+    if EFFECT_PATHS.iter().any(|(poll, _, _)| *poll == path) {
+        crate::slow_pull_tests::note_poll_send();
+    }
     let response = response
         .await
         .map_err(|_| (None, "effect response failed"))?;

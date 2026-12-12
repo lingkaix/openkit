@@ -1,22 +1,18 @@
 //! App replacement through the native Core listener, resident shim, and NanoHost session owner.
 
-use crate::credential_slots::{
-    CredentialSelectionContext, CredentialSlot, SlotPairPaths, SlotWriteMaterial,
-    write_credential_slot,
-};
 use crate::epoch_coordinator::{EpochCoordinator, EpochFault};
-use crate::nanocore_session::{TlsTrustMaterial, prepare_verified_session_transport};
 use crate::openshell_client::{WorkerBootstrapCompletion, WorkerBootstrapMonitor};
 use crate::sandbox_bridge::OpenSandboxBridge;
+use crate::session_test_peer::{AppPeer, FixtureRoot, session_inputs};
 use serde::Deserialize;
-use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::process::{Child, ChildStdout, Command};
+use tokio::process::Command;
 
+const PEER: &str = "nanohost-app-replacement-peer.ts";
 const BINDING: &str = "app-replacement-idle-sandbox";
 const DEADLINE: Duration = Duration::from_secs(15);
 
@@ -26,52 +22,6 @@ const DEADLINE: Duration = Duration::from_secs(15);
 struct HarnessPorts {
     integration_port: u16,
     native_port: u16,
-}
-
-/// Owns the temporary Core data and NanoHost root.
-struct FixtureRoot(PathBuf);
-
-impl Drop for FixtureRoot {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Owns one native Core process and reads its bounded observations.
-struct AppPeer {
-    process: Child,
-    lines: Lines<BufReader<ChildStdout>>,
-}
-
-impl AppPeer {
-    fn start(core: &Path, root: &Path, port: Option<u16>) -> Self {
-        let mut command = Command::new("node");
-        command
-            .arg("--import")
-            .arg(core.join("node_modules/tsx/dist/loader.mjs"))
-            .arg(core.join("src/test-support/nanohost-app-replacement-peer.ts"))
-            .arg(root);
-        if let Some(port) = port {
-            command.arg(port.to_string());
-        }
-        let mut process = command
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let lines = BufReader::new(process.stdout.take().unwrap()).lines();
-        Self { process, lines }
-    }
-
-    async fn observation(&mut self, stage: &str) -> Value {
-        let line = tokio::time::timeout(DEADLINE, self.lines.next_line())
-            .await
-            .unwrap_or_else(|_| panic!("App observation timed out at {stage}"))
-            .unwrap()
-            .unwrap_or_else(|| panic!("App exited before observation at {stage}"));
-        serde_json::from_str(&line).unwrap_or_else(|_| panic!("invalid App observation at {stage}"))
-    }
 }
 
 /// Keeps one NanoHost loop, Epoch, and real idle Worker shim across a SIGTERM and fresh Core process.
@@ -86,39 +36,10 @@ async fn idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch() {
     let host_root = root.0.join("host");
     std::fs::create_dir(&host_root).unwrap();
     let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../nanocore");
-    let mut old_app = AppPeer::start(&core, &root.0, None);
+    let mut old_app = AppPeer::start(&core, &root.0, PEER, None);
     let address = old_app.observation("old listener").await;
     let port = address["port"].as_u64().unwrap() as u16;
-    let url = format!("http://127.0.0.1:{port}");
-    let slot_paths = SlotPairPaths {
-        slot_a_secret: host_root.join("token-a"),
-        slot_a_companion: host_root.join("token-a-meta"),
-        slot_b_secret: host_root.join("token-b"),
-        slot_b_companion: host_root.join("token-b-meta"),
-    };
-    let selection_context = CredentialSelectionContext {
-        identity_id: "nanohost-a".into(),
-        deployment_id: address["deploymentId"].as_str().unwrap().to_owned(),
-    };
-    write_credential_slot(
-        &slot_paths,
-        CredentialSlot::A,
-        &SlotWriteMaterial {
-            token_id: "app-replacement-fixture".into(),
-            issuance_generation: 1,
-            identity_id: selection_context.identity_id.clone(),
-            deployment_id: selection_context.deployment_id.clone(),
-            secret: address["secret"].as_str().unwrap().to_owned(),
-        },
-    )
-    .unwrap();
-    let inputs = crate::NanoHostSessionInputs {
-        rebuild_marker: host_root.join("fence-started"),
-        transport: prepare_verified_session_transport(&url, &TlsTrustMaterial::Platform).unwrap(),
-        rendezvous_url: url,
-        slot_paths,
-        selection_context,
-    };
+    let inputs = session_inputs(&host_root, &address);
     let (mut coordinator, _) = EpochCoordinator::collection_fixture(&host_root);
     coordinator.fixture_invalidation_reports(&host_root);
     let physical_epoch = coordinator.physical_epoch().to_string();
@@ -248,7 +169,7 @@ async fn idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch() {
         );
         assert_eq!(shutdown["streamDestroyed"], true);
 
-        let mut new_app = AppPeer::start(&core, &root.0, Some(port));
+        let mut new_app = AppPeer::start(&core, &root.0, PEER, Some(&port.to_string()));
         assert_eq!(
             new_app.observation("replacement listener").await["port"],
             port

@@ -2331,6 +2331,20 @@ pub(crate) mod tests {
         PersistentVolumeStore::open_at(root.to_path_buf(), PathBuf::from("/missing"), uid).unwrap()
     }
 
+    /// Returns the observed layout of the controlled registry fixture for the Core peer.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn prepared_layout(digest: &str) -> ImageStorageLayout {
+        ImageStorageLayout {
+            digest: digest.to_owned(),
+            release_identity: json!({"sourceCommit": "a".repeat(40), "releaseTag": null}),
+            architecture: crate::image_acquisition::host_oci_platform()
+                .unwrap()
+                .1
+                .into(),
+            ..stored_layout()
+        }
+    }
+
     /// Returns the image facts used by the admitted retained-volume fixture.
     pub(crate) fn stored_layout() -> ImageStorageLayout {
         let uid = unsafe { libc::geteuid() };

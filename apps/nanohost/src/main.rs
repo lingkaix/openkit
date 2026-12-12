@@ -2246,6 +2246,10 @@ mod credential_carrier_acceptance_tests;
 mod openshell_provider_tests;
 #[cfg(test)]
 mod openshell_upgrade_tests;
+#[cfg(test)]
+mod session_test_peer;
+#[cfg(all(test, target_os = "linux"))]
+mod slow_pull_tests;
 
 #[cfg(test)]
 mod startup_tls_tests;
@@ -4339,17 +4343,22 @@ mod tests {
         assert!(!session_call.contains("|_generation, _sender|"));
         assert!(!session_call.contains("std::future::pending"));
         assert!(session_call.contains("coordinator.wait()"));
-        assert!(session_call.contains("execute_effect_command(coordinator"));
+        assert!(session_call.contains("poll_effect_command("));
         assert!(session_call.contains("route_projection"));
         let effect_owner = production
-            .split_once("fn execute_effect_command(")
-            .expect("fixed effect execution owner")
+            .split_once("RuntimeEffectKind::ExportFile =>")
+            .expect("terminal export")
             .1
-            .split_once("async fn run()")
-            .expect("end of fixed effect execution owner")
+            .split_once("RuntimeEffectKind::ImportReference =>")
+            .expect("end of terminal export")
             .0;
-        assert!(effect_owner.contains("final_status"));
-        assert!(!effect_owner.contains("process_group_absent"));
+        let barrier = effect_owner.find("let terminal_barrier_proved").unwrap();
+        let final_status = effect_owner.find("let final_status").unwrap();
+        let export = effect_owner
+            .find("export_file(&request, terminal_barrier_proved, final_status)")
+            .expect("both proofs reach the export owner");
+        assert!(barrier < export && final_status < export);
+        assert!(!production.contains("process_group_absent"));
         let epoch_source = include_str!("epoch_coordinator.rs");
         let export_owner = epoch_source
             .split_once("pub fn export_file(")
@@ -4594,16 +4603,15 @@ mod tests {
         let poll = run
             .find("poll_effect_command(")
             .expect("accepted metadata and input poll");
-        let local_effect = run
-            .find("execute_effect_command(coordinator, &mut command)")
-            .expect("local effect dispatch");
-        assert!(poll < local_effect);
+        let accepted = run.find("if let Some(mut command) = command").unwrap();
+        let completion = run.find("let result = match executed").unwrap();
+        assert!(poll < accepted && accepted < completion);
         assert!(
             run.contains("empty_effect_polls == nanocore_session::EFFECT_OPERATION_COUNT")
                 && run.contains("tokio::time::sleep(EFFECT_POLL_IDLE_DELAY).await"),
             "one fully empty fair poll cycle must yield before polling again"
         );
-        let definite_failure = &run[local_effect..];
+        let definite_failure = &run[completion..];
         assert!(definite_failure.contains("RuntimeEffectKind::BuildImage"));
         assert!(definite_failure.contains("\"failureCode\": \"effect_failed\""));
         assert!(definite_failure.contains("continue;"));

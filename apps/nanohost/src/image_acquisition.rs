@@ -626,7 +626,10 @@ impl RegistryAcquisition {
                 .reference
                 .digest()
                 .ok_or(AcquisitionError::InvalidRegistryReference)?;
-            let raw_manifest = fixture_manifest(digest)?;
+            let (raw_manifest, delay) = fixture_manifest(digest)?;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             self.verify_content(&raw_manifest)?;
             return Ok(raw_manifest);
         }
@@ -3596,6 +3599,7 @@ struct RegistryFixture {
     blobs: BTreeMap<String, Vec<u8>>,
     blob_downloads: u64,
     manifest_fetches: BTreeMap<String, u64>,
+    manifest_gate: Option<(Duration, tokio::sync::oneshot::Sender<()>)>,
 }
 
 #[cfg(test)]
@@ -3612,6 +3616,7 @@ fn install_registry_fixture(
         blobs,
         blob_downloads: 0,
         manifest_fetches: BTreeMap::new(),
+        manifest_gate: None,
     });
 }
 
@@ -3652,7 +3657,7 @@ fn fixture_active() -> bool {
 }
 
 #[cfg(test)]
-fn fixture_manifest(digest: &str) -> Result<Vec<u8>, AcquisitionError> {
+fn fixture_manifest(digest: &str) -> Result<(Vec<u8>, Duration), AcquisitionError> {
     let mut fixture_lock = REGISTRY_FIXTURE.lock().expect("registry fixture lock");
     let fixture = fixture_lock
         .as_mut()
@@ -3666,7 +3671,14 @@ fn fixture_manifest(digest: &str) -> Result<Vec<u8>, AcquisitionError> {
         .manifest_fetches
         .entry(digest.to_string())
         .or_insert(0) += 1;
-    Ok(bytes)
+    let delay = fixture
+        .manifest_gate
+        .take()
+        .map_or(Duration::ZERO, |(delay, entered)| {
+            entered.send(()).expect("manifest observer");
+            delay
+        });
+    Ok((bytes, delay))
 }
 
 #[cfg(test)]
@@ -3695,6 +3707,9 @@ fn json_string(input: &str, key: &str) -> Option<String> {
         .as_str()
         .map(str::to_string)
 }
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::session_registry;
 
 #[cfg(test)]
 mod tests {
@@ -5470,6 +5485,27 @@ mod tests {
             error.static_reason(),
             "image index host platform is ambiguous"
         );
+    }
+
+    /// Delays manifest delivery inside the real acquisition allowance, before verification.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn session_registry(
+        delay: Duration,
+        entered: tokio::sync::oneshot::Sender<()>,
+    ) -> (String, impl Drop, impl Drop) {
+        let lock = REGISTRY_TEST_LOCK.lock().await;
+        let (os, architecture) = host_oci_platform().unwrap();
+        let image = host_platform_bytes_for(os, architecture);
+        install_registry_fixture(
+            BTreeMap::from([(image.selected_digest.clone(), image.selected_manifest)]),
+            BTreeMap::from([
+                (image.selected_config_digest, image.selected_config),
+                (image.layer_digest, image.layer),
+            ]),
+        );
+        let mut fixture = super::REGISTRY_FIXTURE.lock().unwrap();
+        fixture.as_mut().unwrap().manifest_gate = Some((delay, entered));
+        (image.selected_digest, lock, clear_fixture_on_drop())
     }
 
     /// Exercises fresh-epoch staging and preserves create-new and parent refusals.

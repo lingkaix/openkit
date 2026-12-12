@@ -3155,6 +3155,19 @@ impl EpochCoordinator {
     #[cfg(test)]
     pub(crate) const COLLECTION_FIXTURE_NAME: &str = "nh-asjzlhxwhcrey2dr";
 
+    /// Keep the original writer when the empty daemon takes over the fixture ledger.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn fixture_sibling_stop(
+        &mut self,
+        root: &Path,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        let reads = self.fixture_empty_stop_daemon(root);
+        let ingress = self.docker_ingress.as_mut().unwrap();
+        ingress.incarnation_bindings = std::mem::take(&mut self.fixture_incarnation_bindings);
+        ingress.admit(Self::COLLECTION_FIXTURE_NAME).unwrap();
+        reads
+    }
+
     /// Connects the real stop and projection owners to the S0 lab's private daemon.
     #[cfg(test)]
     pub(crate) fn fixture_s0_docker(
@@ -3425,6 +3438,13 @@ impl EpochCoordinator {
 
     /// Inspects one exact verified local image without acquisition.
     pub fn inspect_image(&self, digest: &str) -> Result<serde_json::Value, &'static str> {
+        #[cfg(test)]
+        if let Some(layout) = &self.fixture_storage_layout {
+            if layout.digest != digest {
+                return Err("fixture image digest mismatch");
+            }
+            return Ok(layout.result_json());
+        }
         self.persistent_volumes
             .inspect_image(digest)
             .map(|layout| layout.result_json())
