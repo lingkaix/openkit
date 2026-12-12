@@ -12,10 +12,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { listSqliteAuditEvents, recordServerAuditEvent } from '../audit-events.js';
 import { AutomationStore } from '../lib/automation-store.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
-import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
+import { cancelSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { workspaceMembershipDecisionFixture } from '../test-support/resource-policy.js';
-import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { queueTestOccurrence } from '../test-support/scheduling.js';
+import { createTestStore } from '../test-support/store.js';
 import {
   readPublishedWorkspaceRevision,
   recordWorkspaceOwnerMembership,
@@ -30,7 +31,7 @@ import {
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
 import { type CoreDb, openCoreDb, readWorkspaceLifecycle } from './db.js';
-import { insertExternalTriggerAdmission } from './external-trigger-admissions.js';
+
 import { workspaceGenerationPath } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import { nativeProductScope } from './workspace-file-records.js';
@@ -99,11 +100,15 @@ afterEach(async () => {
 });
 
 /** Reads membership from the selected Workspace generation. Registry stays on Core. */
-function readRetainedMembership(
+function readGenerationRows(
   corePath: string,
   reader: Database.Database,
   workspaceId: string,
-  table: 'workspace_members' | 'workspace_invitations'
+  table:
+    | 'workspace_members'
+    | 'workspace_invitations'
+    | 'recurring_schedules'
+    | 'recurring_occurrences'
 ): Array<Record<string, unknown>> {
   const suffix = '/server/db/core.sqlite';
   if (!corePath.endsWith(suffix)) return [];
@@ -121,6 +126,10 @@ function readRetainedMembership(
   if (!existsSync(generationPath)) return [];
   const sqlite = new Database(generationPath, { readonly: true, fileMustExist: true });
   try {
+    if (table.startsWith('recurring_'))
+      return sqlite.prepare(`SELECT * FROM ${table} ORDER BY id`).all() as Array<
+        Record<string, unknown>
+      >;
     const order = table === 'workspace_members' ? 'user_id' : 'invitation_id';
     return sqlite
       .prepare(`SELECT * FROM ${table} WHERE workspace_id = ? ORDER BY ${order}`)
@@ -139,29 +148,57 @@ function retained(path: string, workspaceId: string) {
       registry: reader
         .prepare('SELECT * FROM workspace_registry WHERE workspace_id = ?')
         .get(workspaceId),
-      members: readRetainedMembership(path, reader, workspaceId, 'workspace_members'),
-      invitations: readRetainedMembership(path, reader, workspaceId, 'workspace_invitations'),
-      schedules: reader
-        .prepare('SELECT * FROM recurring_schedules WHERE workspace_id = ? ORDER BY id')
-        .all(workspaceId),
-      occurrences: reader
-        .prepare('SELECT * FROM recurring_occurrences WHERE workspace_id = ? ORDER BY id')
-        .all(workspaceId),
-      ranges: reader
-        .prepare('SELECT * FROM recurring_expired_ranges WHERE workspace_id = ? ORDER BY id')
-        .all(workspaceId),
-      // No join: a dangling child must still be visible after a wrong parent-first purge.
-      external: reader
-        .prepare(
-          "SELECT * FROM idempotency_requests WHERE command_name = 'scheduler.external-trigger.admit' ORDER BY request_key"
-        )
-        .all(),
+      members: readGenerationRows(path, reader, workspaceId, 'workspace_members'),
+      invitations: readGenerationRows(path, reader, workspaceId, 'workspace_invitations'),
+      schedules: readGenerationRows(path, reader, workspaceId, 'recurring_schedules'),
+      occurrences: readGenerationRows(path, reader, workspaceId, 'recurring_occurrences'),
       audit: listSqliteAuditEvents(reader, workspaceId),
       receipts: readCommandRequestRecordsFromSqlite(reader),
     };
   } finally {
     reader.close();
   }
+}
+
+async function seedHistory(
+  coreDb: CoreDb,
+  products: ReturnType<typeof createTestStore>,
+  workspaceId: string,
+  threadId: string,
+  actorId: string
+) {
+  let instant = '2026-10-16T00:00:00.000Z';
+  const schedules = new AutomationStore(coreDb, () => instant);
+  const schedule = await schedules.createAutomation(actorId, {
+    workspaceId,
+    threadId,
+    name: 'Retained deletion graph',
+    prompt: 'Inspect history.',
+    agentId: 'agent_codex_host',
+    intervalSeconds: 3600,
+  });
+  await schedules.updateAutomation(actorId, schedule.id, {
+    expectedRevision: 1,
+    status: 'active',
+    scheduledAt: instant,
+  });
+  instant = '2026-10-16T03:00:00.000Z';
+  const slot = (await schedules.collectScanCandidates(instant)).find(
+    (r) => r.scheduleId === schedule.id
+  )!;
+  const entry = await queueTestOccurrence(schedules, products, slot);
+  const event = await schedules.event(workspaceId, {
+    scheduleId: schedule.id,
+    eventKey: 'external-1',
+    sourceTurnId: entry.turnId,
+    queueEntryId: entry.queueEntryId,
+    threadId: allocateEntityId('th'),
+    prompt: 'External event',
+  });
+  await schedules.settle(event, { kind: 'refused', reason: 'authority_denied', at: instant });
+  cancelSchedulerAdmissionEntry(coreDb, entry);
+  await products.completeTurn(entry.turnId, { status: 'cancelled', completedAt: instant });
+  return schedule;
 }
 
 /** Uses existing domain owners for membership and every recurring/external graph edge. */
@@ -172,8 +209,9 @@ async function fixture(lostAck = false) {
   handles.push(coreDb);
   applyMigrations(coreDb);
   const actorId = ensureLocalUser(coreDb);
-  const workspaceId = allocateEntityId('ws');
-  const threadId = allocateEntityId('th');
+  const products = createTestStore({ dataRoot: root });
+  const { id: workspaceId } = await products.createWorkspace('Native deletion');
+  const { id: threadId } = await products.createThread(workspaceId, 'Poll');
   recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: actorId });
   const memberId = allocateEntityId('usr');
   const inviteeId = allocateEntityId('usr');
@@ -209,47 +247,7 @@ async function fixture(lostAck = false) {
   if (pending.kind !== 'created')
     throw new Error('Owner fixture could not create a pending invitation.');
 
-  let instant = '2026-10-16T00:00:00.000Z';
-  const schedules = new AutomationStore(coreDb, () => instant);
-  const schedule = await schedules.createAutomation(actorId, {
-    workspaceId,
-    threadId,
-    name: 'Retained deletion graph',
-    prompt: 'Inspect history.',
-    intervalSeconds: 3600,
-  });
-  await schedules.updateAutomation(actorId, schedule.id, {
-    expectedRevision: 1,
-    status: 'active',
-    scheduledAt: instant,
-  });
-  const occurrence = (await schedules.collectScanCandidates(instant))[0]!;
-  for (let attempt = 0; attempt < 3; attempt++)
-    await schedules.commitAttempt(occurrence.id, 2, {
-      kind: 'failure',
-      code: 'selection_unavailable',
-    });
-  instant = '2026-10-16T03:10:00.000Z';
-  await schedules.collectScanCandidates(instant);
-  coreDb.sqlite.transaction(() => {
-    const fixtureTurnId = allocateEntityId('tu');
-    const entry = createSchedulerAdmissionEntry(coreDb, {
-      queueEntryId: `external-${randomUUID()}`,
-      backendId: 'nanohost',
-      requestedAgentId: 'fixture-worker',
-      workspaceId,
-      threadId,
-      turnId: fixtureTurnId,
-      inputRef: schedulerFixtureInput(workspaceId, fixtureTurnId, 'Retained external event.'),
-      triggerActor: schedule.actor,
-    });
-    insertExternalTriggerAdmission(coreDb, {
-      scheduleId: schedule.id,
-      eventKey: 'source/retained-event',
-      sourceTurnId: allocateEntityId('tu'),
-      queueEntryId: entry.queueEntryId,
-    });
-  })();
+  const schedule = await seedHistory(coreDb, products, workspaceId, threadId, actorId);
   const untouchedAudit = recordServerAuditEvent({
     coreDb,
     workspaceId,
@@ -258,12 +256,8 @@ async function fixture(lostAck = false) {
     outcome: 'succeeded',
     summary: 'This action is outside the selected recurring Audit set.',
   });
-  const selectedAuditIds = listSqliteAuditEvents(coreDb.sqlite, workspaceId, true).map(
-    (event) => event.id
-  );
-  expect(selectedAuditIds.length).toBeGreaterThan(0);
   const scope = nativeProductScope(root, { kind: 'server' });
-  // This native Core fixture has no Workspace DB. Persist both registry edges before the W2 freeze.
+  // Persist both registry edges before the native deletion freeze.
   const owner = { coreDb, workspaceId };
   await runWorkspaceLifecycleExclusive(owner, async (freeze) => {
     const active = readWorkspaceLifecycle(coreDb.sqlite, workspaceId)!;
@@ -274,11 +268,8 @@ async function fixture(lostAck = false) {
     await commitWorkspaceLifecycle(owner, freeze, 'W5', archiving);
   });
   const before = retained(scope.path, workspaceId);
-  expect(
-    [before.schedules, before.occurrences, before.ranges, before.external].every(
-      (rows) => rows.length > 0
-    )
-  ).toBe(true);
+  expect(before.schedules).toHaveLength(1);
+  expect(before.occurrences.map((row) => row.kind).sort()).toEqual(['event', 'range', 'slot']);
   // Fixture writers finish before the exact native owner is reopened with instrumentation.
   await shutdownControlStoreWorkerClient();
   if (lostAck) {
@@ -343,7 +334,6 @@ async function fixture(lostAck = false) {
     pendingId: pending.invitation.invitationId,
     before,
     untouchedAudit,
-    selectedAuditIds,
     client,
     database,
     open,
@@ -356,7 +346,7 @@ async function fixture(lostAck = false) {
   };
 }
 
-/** Owner predicates: one terminal tuple, selected graph purge, original attribution and original receipt identity. */
+/** Owner predicates: one terminal tuple, retained Workspace history, original attribution and original receipt identity. */
 function expectComplete(f: Awaited<ReturnType<typeof fixture>>) {
   const tuple = f.snapshot();
   expect(tuple.registry).toMatchObject({
@@ -365,28 +355,15 @@ function expectComplete(f: Awaited<ReturnType<typeof fixture>>) {
     status: 'deleted',
     revision: f.begin.expectedRegistryRevision + 2,
   });
-  expect(tuple.members.find((row) => row.user_id === f.actorId)).toEqual(
-    f.before.members.find((row) => row.user_id === f.actorId)
-  );
-  expect(tuple.members.find((row) => row.user_id === f.memberId)).toMatchObject({
-    status: 'removed',
-    revision: 2,
-    removed_at: expect.any(String),
-  });
-  expect(tuple.invitations.find((row) => row.invitation_id === f.pendingId)).toMatchObject({
-    status: 'revoked',
-    revision: 2,
-    revoked_at: expect.any(String),
-  });
-  expect(tuple.schedules).toEqual([]);
-  expect(tuple.occurrences).toEqual([]);
-  expect(tuple.ranges).toEqual([]);
-  expect(tuple.external).toEqual([]);
-  expect(tuple.audit.filter((event) => f.selectedAuditIds.includes(event.id))).toEqual([]);
+  // Core terminal publication does not rewrite the closed Workspace generation.
+  expect(tuple.members).toEqual(f.before.members);
+  expect(tuple.invitations).toEqual(f.before.invitations);
+  expect(tuple.schedules).toEqual(f.before.schedules);
+  expect(tuple.occurrences).toEqual(f.before.occurrences);
   expect(tuple.audit.find((event) => event.id === f.untouchedAudit.id)).toEqual(f.untouchedAudit);
   const deletion = tuple.audit.filter((event) => event.action === 'workspace.delete');
   expect(deletion).toHaveLength(1);
-  expect(tuple.audit).toHaveLength(f.before.audit.length - f.selectedAuditIds.length + 1);
+  expect(tuple.audit).toHaveLength(f.before.audit.length + 1);
   expect(deletion[0]).toMatchObject({
     actor: { kind: 'user', id: f.actorId },
     workspaceId: f.workspaceId,
@@ -397,10 +374,8 @@ function expectComplete(f: Awaited<ReturnType<typeof fixture>>) {
   });
   const receipts = tuple.receipts.filter((record) => record.key === f.key);
   expect(receipts).toHaveLength(1);
-  expect(tuple.receipts).toHaveLength(f.before.receipts.length - f.before.external.length + 1);
-  expect(tuple.receipts.filter((record) => record.key !== f.key)).toEqual(
-    f.before.receipts.filter((record) => record.command !== 'scheduler.external-trigger.admit')
-  );
+  expect(tuple.receipts).toHaveLength(f.before.receipts.length + 1);
+  expect(tuple.receipts.filter((record) => record.key !== f.key)).toEqual(f.before.receipts);
   expect(receipts[0]).toMatchObject({
     command: 'workspace.delete',
     requestId: f.complete.request.requestId,
@@ -513,7 +488,7 @@ describe('native Core Workspace deletion tuple', () => {
 });
 
 /** The original target freeze must still own authority when the existing Core posting hold resumes. */
-describe('native Core Workspace deletion tuple', () => {
+describe('native Workspace deletion freeze', () => {
   it('refuses deferred terminal posting after the exact lifecycle freeze is released without changing any SQL tuple member', async () => {
     const f = await fixture();
     const frozen = f.freeze;
@@ -671,11 +646,12 @@ describe('native Core Workspace deletion current administrator credential', () =
   );
 });
 
-describe('S4P W2 — M2 deletion failure after first child rolls back all families and retry commits only A once', () => {
-  it('rolls back registry, all recurring/trigger child families, Audit and receipt on mid-child failure, then commits only A once while leaving sibling B intact', async () => {
+describe('S4P W2 — terminal registry failure rolls back all families and retry commits only A once', () => {
+  it('rolls back registry, Audit and receipt on terminal registry failure, then commits only A once while leaving sibling B intact', async () => {
     const f = await fixture();
-    const siblingId = allocateEntityId('ws');
-    const siblingThreadId = allocateEntityId('th');
+    const products = createTestStore({ dataRoot: f.root });
+    const { id: siblingId } = await products.createWorkspace('Sibling');
+    const { id: siblingThreadId } = await products.createThread(siblingId, 'Sibling poll');
     const seeder = openCoreDb(f.root);
     try {
       recordWorkspaceOwnerMembership({
@@ -683,48 +659,13 @@ describe('S4P W2 — M2 deletion failure after first child rolls back all famili
         workspaceId: siblingId,
         ownerUserId: f.actorId,
       });
-      let siblingInstant = '2026-10-16T00:00:00.000Z';
-      const siblingSchedules = new AutomationStore(seeder, () => siblingInstant);
-      const siblingSchedule = await siblingSchedules.createAutomation(f.actorId, {
-        workspaceId: siblingId,
-        threadId: siblingThreadId,
-        name: 'Sibling B retained graph',
-        prompt: 'Keep sibling B untouched.',
-        intervalSeconds: 3600,
-      });
-      await siblingSchedules.updateAutomation(f.actorId, siblingSchedule.id, {
-        expectedRevision: 1,
-        status: 'active',
-        scheduledAt: siblingInstant,
-      });
-      const siblingOccurrence = (await siblingSchedules.collectScanCandidates(siblingInstant))[0]!;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        await siblingSchedules.commitAttempt(siblingOccurrence.id, 2, {
-          kind: 'failure',
-          code: 'selection_unavailable',
-        });
-      }
-      siblingInstant = '2026-10-16T03:10:00.000Z';
-      await siblingSchedules.collectScanCandidates(siblingInstant);
-      seeder.sqlite.transaction(() => {
-        const siblingTurnId = allocateEntityId('tu');
-        const entry = createSchedulerAdmissionEntry(seeder, {
-          queueEntryId: `sibling-external-${randomUUID()}`,
-          backendId: 'nanohost',
-          requestedAgentId: 'fixture-worker',
-          workspaceId: siblingId,
-          threadId: siblingThreadId,
-          turnId: siblingTurnId,
-          inputRef: schedulerFixtureInput(siblingId, siblingTurnId, 'Sibling external trigger.'),
-          triggerActor: siblingSchedule.actor,
-        });
-        insertExternalTriggerAdmission(seeder, {
-          scheduleId: siblingSchedule.id,
-          eventKey: 'source/sibling-event',
-          sourceTurnId: allocateEntityId('tu'),
-          queueEntryId: entry.queueEntryId,
-        });
-      })();
+      const siblingSchedule = await seedHistory(
+        seeder,
+        products,
+        siblingId,
+        siblingThreadId,
+        f.actorId
+      );
       recordServerAuditEvent({
         coreDb: seeder,
         workspaceId: siblingId,
@@ -742,13 +683,13 @@ describe('S4P W2 — M2 deletion failure after first child rolls back all famili
     const beforeB = retained(f.path, siblingId);
     expect(beforeB.schedules.length).toBe(1);
     expect(beforeB.occurrences.length).toBeGreaterThan(0);
-    expect(beforeB.ranges.length).toBeGreaterThan(0);
+    expect(beforeB.occurrences.map((row) => row.kind).sort()).toEqual(['event', 'range', 'slot']);
 
-    // Inject failure AFTER the first deletion child (idempotency_requests trigger child and recurring_occurrences).
+    // Inject a failure after the terminal registry update but before Audit and receipt.
     const fault = new Database(f.path, { fileMustExist: true });
     try {
       fault.exec(
-        `CREATE TRIGGER deletion_mid_child_failure BEFORE DELETE ON recurring_expired_ranges WHEN OLD.workspace_id = '${f.workspaceId}' BEGIN SELECT RAISE(ABORT, 'injected mid-child deletion failure'); END`
+        `CREATE TRIGGER deletion_mid_child_failure AFTER UPDATE ON workspace_registry WHEN NEW.status='deleted' AND OLD.workspace_id = '${f.workspaceId}' BEGIN SELECT RAISE(ABORT, 'injected mid-child deletion failure'); END`
       );
     } finally {
       fault.close();
@@ -773,19 +714,17 @@ describe('S4P W2 — M2 deletion failure after first child rolls back all famili
       status: 'deleted',
       revision: f.begin.expectedRegistryRevision + 2,
     });
-    expect(afterA.schedules).toEqual([]);
-    expect(afterA.occurrences).toEqual([]);
-    expect(afterA.ranges).toEqual([]);
+    expect(afterA.schedules).toEqual(beforeA.schedules);
+    expect(afterA.occurrences).toEqual(beforeA.occurrences);
     expect(afterA.audit.filter((event) => event.action === 'workspace.delete')).toHaveLength(1);
     expect(afterA.receipts.filter((record) => record.key === f.key)).toHaveLength(1);
 
-    // Sibling B's registry, recurring schedules/occurrences/ranges, external trigger receipt, and Audits remain untouched.
+    // Sibling B's registry, recurring schedules/occurrences/ranges, event keys, and Audits remain untouched.
     const afterB = retained(f.path, siblingId);
     expect(afterB.registry).toEqual(beforeB.registry);
     expect(afterB.schedules).toEqual(beforeB.schedules);
     expect(afterB.occurrences).toEqual(beforeB.occurrences);
-    expect(afterB.ranges).toEqual(beforeB.ranges);
+
     expect(afterB.audit).toEqual(beforeB.audit);
-    expect(afterB.external).toHaveLength(1);
   }, 30_000);
 });

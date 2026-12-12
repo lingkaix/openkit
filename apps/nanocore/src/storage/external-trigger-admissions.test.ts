@@ -1,178 +1,115 @@
-import { randomUUID } from 'node:crypto';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { expect, it } from 'vitest';
 import { AutomationStore } from '../lib/automation-store.js';
-import {
-  createSchedulerAdmissionEntry,
-  requireSchedulerAdmissionEntry,
-} from '../scheduler-records.js';
 import { testEntityId } from '../test-support/entity-ids.js';
-import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
-import { disposeTestStore } from '../test-support/store.js';
-import { type CoreDb, openCoreDb } from './db.js';
-import {
-  findExternalTriggerAdmission,
-  insertExternalTriggerAdmission,
-  listWorkspaceExternalTriggerAdmissions,
-} from './external-trigger-admissions.js';
-import { applyMigrations } from './migrate.js';
+import { createScheduleFixture, queueTestOccurrence } from '../test-support/scheduling.js';
+import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
+import { findOccurrence } from './recurring-records.js';
 
-const fixtures: { root: string; db: CoreDb }[] = [];
-const workspaceId = testEntityId('ws', 'external-events');
-const sourceTurnId = testEntityId('tu', 'poll');
-
-/** Creates ordinary Core schedule and queue owners for the retained join regressions. */
-async function fixture() {
-  const root = mkdtempSync(join(tmpdir(), 'external-trigger-admissions-'));
-  const db = openCoreDb(root);
-  applyMigrations(db);
-  fixtures.push({ root, db });
-  const schedules = new AutomationStore(db);
-  const schedule = await schedules.createAutomation(testEntityId('usr', 'owner'), {
-    workspaceId,
-    threadId: testEntityId('th', 'poll'),
-    name: 'Poll source',
-    intervalSeconds: 60,
-    prompt: 'Read selected source',
-  });
-  return { root, db, schedule };
+async function poll() {
+  const f = await createScheduleFixture();
+  const active = await f.enable();
+  const [slot] = await f.schedules.collectScanCandidates(f.now());
+  const entry = await queueTestOccurrence(f.schedules, f.store, slot!);
+  const event = {
+    scheduleId: active.id,
+    sourceTurnId: entry.turnId,
+    queueEntryId: entry.queueEntryId,
+    threadId: testEntityId('th', 'case'),
+    eventKey: 'mail:1',
+    prompt: 'Handle only this event.',
+  };
+  return { ...f, entry, event };
 }
 
-/** Creates a real scheduler queue entry inside its caller's Core transaction. */
-function queue(
-  db: CoreDb,
-  schedule: Awaited<ReturnType<typeof fixture>>['schedule'],
-  key: string,
-  targetWorkspaceId = workspaceId
-) {
-  const turnId = testEntityId('tu', key);
-  return createSchedulerAdmissionEntry(db, {
-    queueEntryId: `queue_${randomUUID()}_event`,
-    backendId: 'backend',
-    triggerActor: schedule.actor,
-    workspaceId: targetWorkspaceId,
-    threadId: testEntityId('th', key),
-    turnId,
-    inputRef: schedulerFixtureInput(targetWorkspaceId, turnId, `Handle ${key}`),
-    requestedAgentId: 'worker',
+it('keeps the original event, input and reserved target across concurrent delivery and reopen', async () => {
+  const f = await poll();
+  const [first, second] = await Promise.all([
+    f.schedules.event(f.workspaceId, f.event),
+    f.schedules.event(f.workspaceId, f.event),
+  ]);
+  expect(second).toEqual(first);
+  expect(first.source).toMatchObject({
+    kind: 'event',
+    sourceTurnId: f.entry.turnId,
+    eventKey: f.event.eventKey,
   });
-}
-
-afterEach(async () => {
-  const remaining = fixtures.splice(0);
-  for (const root of new Set(remaining.map((entry) => entry.root)))
-    await disposeTestStore(
-      root,
-      ...remaining.filter((entry) => entry.root === root).map((entry) => entry.db)
-    );
+  expect(first.snapshot).toMatchObject({ threadId: f.event.threadId, prompt: f.event.prompt });
+  expect(first.outcome).toBeNull();
+  expect(first.queueEntryId).not.toBe(f.entry.queueEntryId);
+  await shutdownControlStoreWorkerClient();
+  const reopened = new AutomationStore(f.coreDb, f.now);
+  const different = { ...f.event, threadId: testEntityId('th', 'another'), prompt: 'Replacement' };
+  expect(await reopened.event(f.workspaceId, different)).toEqual(first);
+  const another = await reopened.event(f.workspaceId, { ...different, eventKey: 'mail:2' });
+  expect(another.id).not.toBe(first.id);
+  expect(another.turnId).not.toBe(first.turnId);
+  expect(another.requestId).not.toBe(first.requestId);
+  expect(
+    findOccurrence(f.db, { scheduleId: f.event.scheduleId, eventKey: f.event.eventKey })
+  ).toEqual(first);
+  expect(
+    f.db.sqlite
+      .prepare("SELECT count(*) FROM recurring_occurrences WHERE kind='event'")
+      .pluck()
+      .get()
+  ).toBe(2);
 });
 
-describe('ExternalTriggerAdmission Core joins', () => {
-  it('retains immutable event admission across reopen and allows distinct events from one poll', async () => {
-    const { root, db, schedule } = await fixture();
-    const admissions = db.sqlite.transaction(() =>
-      ['mail:one', 'mail:two'].map((eventKey) => {
-        const entry = queue(db, schedule, eventKey);
-        return insertExternalTriggerAdmission(db, {
-          scheduleId: schedule.id,
-          eventKey,
-          sourceTurnId,
-          queueEntryId: entry.queueEntryId,
-        });
-      })
-    )();
-    expect(admissions).toHaveLength(2);
-    expect(new Set(admissions.map((record) => record.queueEntryId)).size).toBe(2);
-    db.sqlite.close();
-    const reopened = openCoreDb(root);
-    fixtures.push({ root, db: reopened });
-    applyMigrations(reopened);
-    expect(listWorkspaceExternalTriggerAdmissions(reopened, workspaceId)).toEqual(admissions);
-    expect(listWorkspaceExternalTriggerAdmissions(reopened, testEntityId('ws', 'other'))).toEqual(
-      []
-    );
-    expect(findExternalTriggerAdmission(reopened, schedule.id, 'mail:absent')).toBeNull();
-    const original = admissions[0]!;
-    const duplicate = reopened.sqlite.transaction(() =>
-      insertExternalTriggerAdmission(reopened, {
-        ...original,
-        sourceTurnId: testEntityId('tu', 'later-poll'),
-        queueEntryId: randomUUID(),
-      })
-    )();
-    expect(duplicate).toEqual(original);
-    expect(requireSchedulerAdmissionEntry(reopened, original.queueEntryId).inputRef).toEqual(
-      schedulerFixtureInput(workspaceId, testEntityId('tu', 'mail:one'), 'Handle mail:one')
-    );
-    expect(listWorkspaceExternalTriggerAdmissions(reopened, workspaceId)).toHaveLength(2);
+it('rolls back event key and staged input on a late Workspace Audit refusal before Core publication', async () => {
+  const f = await poll();
+  const inputs = () =>
+    f.db.sqlite.prepare('SELECT turn_id FROM workspace_work_inputs ORDER BY turn_id').all();
+  const original = inputs();
+  f.db.sqlite.exec(
+    "CREATE TRIGGER stop_event BEFORE INSERT ON audit_events WHEN NEW.action='recurring.occurrence.record' BEGIN SELECT RAISE(ABORT,'stop'); END"
+  );
+  await expect(f.schedules.event(f.workspaceId, f.event)).rejects.toMatchObject({
+    commit: 'not-committed',
   });
+  expect(inputs()).toEqual(original);
+  expect(
+    findOccurrence(f.db, { scheduleId: f.event.scheduleId, eventKey: f.event.eventKey })
+  ).toBeNull();
+  expect(
+    f.coreDb.sqlite.prepare('SELECT queue_entry_id FROM scheduler_admission_entries').pluck().all()
+  ).toEqual([f.entry.queueEntryId]);
+});
 
-  it('rolls back the join and the real queue entry together', async () => {
-    const { db, schedule } = await fixture();
-    let queueEntryId = '';
-    expect(() =>
-      db.sqlite.transaction(() => {
-        const entry = queue(db, schedule, 'rollback');
-        queueEntryId = entry.queueEntryId;
-        insertExternalTriggerAdmission(db, {
-          scheduleId: schedule.id,
-          eventKey: 'mail:rollback',
-          sourceTurnId,
-          queueEntryId,
-        });
-        throw new Error('abort enclosing admission');
-      })()
-    ).toThrow('abort enclosing admission');
-    expect(findExternalTriggerAdmission(db, schedule.id, 'mail:rollback')).toBeNull();
-    expect(() => requireSchedulerAdmissionEntry(db, queueEntryId)).toThrow();
+it('refuses missing, mismatched or stale poll authority without retaining the event', async () => {
+  const f = await poll();
+  const sibling = await f.store.createWorkspace('Separate');
+  await expect(f.schedules.event(sibling.id, f.event)).rejects.toThrow();
+  for (const patch of [
+    { queueEntryId: 'absent' },
+    { sourceTurnId: testEntityId('tu', 'wrong') },
+    { scheduleId: testEntityId('auto', 'wrong') },
+    { eventKey: '' },
+    { prompt: '' },
+  ]) {
+    await expect(f.schedules.event(f.workspaceId, { ...f.event, ...patch })).rejects.toThrow();
+  }
+  await f.schedules.updateAutomation(f.userId, f.event.scheduleId, {
+    expectedRevision: 2,
+    status: 'paused',
   });
+  await expect(f.schedules.event(f.workspaceId, f.event)).rejects.toThrow();
+  expect(
+    f.db.sqlite
+      .prepare("SELECT count(*) FROM recurring_occurrences WHERE kind='event'")
+      .pluck()
+      .get()
+  ).toBe(0);
+});
 
-  it('refuses missing or cross-Workspace lineage and invalid required fields without retaining a join', async () => {
-    const { db, schedule } = await fixture();
-    const entry = queue(db, schedule, 'invalid', testEntityId('ws', 'other'));
-    const record = {
-      scheduleId: schedule.id,
-      eventKey: 'mail:invalid',
-      sourceTurnId,
-      queueEntryId: entry.queueEntryId,
-    };
-    expect(() => insertExternalTriggerAdmission(db, record)).toThrow(/transaction/);
-    expect(() => db.sqlite.transaction(() => insertExternalTriggerAdmission(db, record))()).toThrow(
-      /Workspace/
-    );
-    for (const patch of [
-      { scheduleId: testEntityId('auto', 'missing') },
-      { sourceTurnId: 'invalid' },
-      { eventKey: '' },
-      { eventKey: 'x'.repeat(1025) },
-      { queueEntryId: randomUUID() },
-    ])
-      expect(() =>
-        db.sqlite.transaction(() => insertExternalTriggerAdmission(db, { ...record, ...patch }))()
-      ).toThrow();
-    expect(listWorkspaceExternalTriggerAdmissions(db, workspaceId)).toEqual([]);
-  });
-
-  it('refuses invalid retained core fields', async () => {
-    const { db, schedule } = await fixture();
-    const record = db.sqlite.transaction(() => {
-      const entry = queue(db, schedule, 'retained');
-      return insertExternalTriggerAdmission(db, {
-        scheduleId: schedule.id,
-        eventKey: 'mail:retained',
-        sourceTurnId,
-        queueEntryId: entry.queueEntryId,
-      });
-    })();
-    expect(findExternalTriggerAdmission(db, schedule.id, record.eventKey)).toEqual(record);
-    db.sqlite
-      .prepare(
-        "UPDATE idempotency_requests SET scope_json = json_set(scope_json,'$.sourceTurnId',?) WHERE command_name = 'scheduler.external-trigger.admit'"
-      )
-      .run('invalid');
-    expect(() => findExternalTriggerAdmission(db, schedule.id, record.eventKey)).toThrow();
-    expect(() => listWorkspaceExternalTriggerAdmissions(db, workspaceId)).toThrow();
-  });
+it('refuses a retained event whose original queue identity was replaced', async () => {
+  const f = await poll();
+  const r = await f.schedules.event(f.workspaceId, f.event);
+  f.db.sqlite
+    .prepare(
+      "UPDATE recurring_occurrences SET record_json=json_set(record_json,'$.requestId',?) WHERE id=?"
+    )
+    .run(crypto.randomUUID(), r.id);
+  expect(() =>
+    findOccurrence(f.db, { scheduleId: f.event.scheduleId, eventKey: f.event.eventKey })
+  ).toThrow('Inconsistent occurrence identity');
 });

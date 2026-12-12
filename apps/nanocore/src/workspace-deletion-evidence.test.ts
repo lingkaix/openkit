@@ -5,20 +5,19 @@ import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { AutomationStore } from './lib/automation-store.js';
 import { FsStore } from './lib/store.js';
-import { createSchedulerAdmissionEntry } from './scheduler-records.js';
+
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './storage/db.js';
-import { insertExternalTriggerAdmission } from './storage/external-trigger-admissions.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser } from './test-support/local-user.js';
-import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
+import { queueTestOccurrence } from './test-support/scheduling.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import {
   createWorkspaceDeletionClosure,
   existingWorkspaceDeletionClosureRoot,
   verifyWorkspaceDeletionClosure,
 } from './workspace-deletion-evidence.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 it('verifies extended descriptive closure bytes after reopen while inventory and requirements stay exact', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-closure-extensions-'));
@@ -91,7 +90,7 @@ it('verifies extended descriptive closure bytes after reopen while inventory and
   }
 });
 
-it('retains the immutable external admission join in deletion evidence before its Core rows are purged', async () => {
+it('retains the original external event and poll in the Workspace deletion closure', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-external-event-closure-'));
   const coreDb = openCoreDb(dataRoot);
   try {
@@ -108,6 +107,7 @@ it('retains the immutable external admission join in deletion evidence before it
       workspaceId: workspace.id,
       threadId: pollThread.id,
       name: 'Poll',
+      agentId: 'agent_codex_host',
       prompt: 'Read selected source.',
       intervalSeconds: 30,
     });
@@ -117,44 +117,20 @@ it('retains the immutable external admission join in deletion evidence before it
       scheduledAt: instant,
     });
     const occurrence = (await schedules.collectScanCandidates(instant))[0]!;
-    const accepted = (await schedules.commitAttempt(occurrence.id, 2, {
-      kind: 'ready',
-      payload: {
-        backendId: 'nanohost',
-        requestedAgentId: 'closure-worker',
-        profileRef: null,
-        modelId: 'closure-model',
-        workspaceRoots: [],
-        workspaceCwd: null,
-      },
-    }))!;
-    const target = await store.createThread(workspace.id, 'Case', undefined, 'conversation', {
-      visibility: 'workspace',
-      threadSource: 'worker',
-      parentThreadId: pollThread.id,
+    const entry = await queueTestOccurrence(schedules, store, occurrence);
+    const event = await schedules.event(workspace.id, {
+      scheduleId: schedule.id,
+      eventKey: 'source/message-1',
+      sourceTurnId: entry.turnId,
+      queueEntryId: entry.queueEntryId,
+      threadId: testEntityId('th', 'child'),
+      prompt: 'One case.',
     });
-    const retained = coreDb.sqlite.transaction(() => {
-      const entry = createSchedulerAdmissionEntry(coreDb, {
-        queueEntryId: 'closure-case-queue',
-        backendId: 'nanohost',
-        requestedAgentId: 'closure-worker',
-        workspaceId: workspace.id,
-        threadId: target.id,
-        turnId: testEntityId('tu', 'tu_closure_case'),
-        inputRef: schedulerFixtureInput(
-          workspace.id,
-          testEntityId('tu', 'tu_closure_case'),
-          'One case.'
-        ),
-        triggerActor: schedule.actor,
-      });
-      return insertExternalTriggerAdmission(coreDb, {
-        scheduleId: schedule.id,
-        eventKey: 'source/message-1',
-        sourceTurnId: accepted.turnId!,
-        queueEntryId: entry.queueEntryId,
-      });
-    })();
+    const retained = await schedules.settle(event, {
+      kind: 'refused',
+      reason: 'authority_denied',
+      at: instant,
+    });
     const input = {
       coreDb,
       dataRoot,
@@ -181,7 +157,15 @@ it('retains the immutable external admission join in deletion evidence before it
     const captured = JSON.parse(
       readFileSync(join(closureRoot, 'records/recurring-history.jsonl'), 'utf8')
     );
-    expect(captured.sources[0].externalAdmissions).toEqual([retained]);
+    expect(captured.occurrences).toHaveLength(2);
+    expect(captured.occurrences).toContainEqual(retained);
+    expect(captured.occurrences).toContainEqual(
+      expect.objectContaining({
+        turnId: entry.turnId,
+        queueEntryId: entry.queueEntryId,
+        outcome: { kind: 'accepted', at: instant },
+      })
+    );
     expect(() => verifyWorkspaceDeletionClosure({ ...input, closureRoot })).not.toThrow();
   } finally {
     coreDb.sqlite.close();

@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,14 +10,15 @@ import { createApp } from '../test-support/app.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
-import { verifyWorkspaceDeletionClosure } from '../workspace-deletion-evidence.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { verifyWorkspaceDeletionClosure } from '../workspace-deletion-evidence.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
-import { openCoreDb, readWorkspaceLifecycle } from './db.js';
+import { openCoreDb, openWorkspaceReadDb, readWorkspaceLifecycle } from './db.js';
 import { ensureLayout } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
+import { exportRecurringPortableHistory } from './recurring-portable-history.js';
 
-it('seals the complete recurring graph before deletion removes its Core rows and Audit', async () => {
+it('seals the complete Workspace graph and its Audit before W8 retires the generation', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'recurrence-deletion-'));
   const coreDb = openCoreDb(dataRoot);
   try {
@@ -48,24 +48,25 @@ it('seals the complete recurring graph before deletion removes its Core rows and
       scheduledAt: instant,
     });
     const occurrence = (await automationStore.collectScanCandidates(instant))[0]!;
-    for (let attempt = 0; attempt < 3; attempt++)
-      await automationStore.commitAttempt(occurrence.id, 2, {
-        kind: 'failure',
-        code: 'selection_unavailable',
-      });
+    await automationStore.settle(occurrence, {
+      kind: 'refused',
+      reason: 'selection_unavailable',
+      at: instant,
+    });
     instant = '2026-10-16T03:10:00.000Z';
     await automationStore.collectScanCandidates(instant);
-    const tables = ['recurring_schedules', 'recurring_occurrences', 'recurring_expired_ranges'];
-    const readGraph = () =>
-      tables.map((table) =>
-        (
-          coreDb.sqlite
-            .prepare(`SELECT record_json FROM ${table} WHERE workspace_id = ? ORDER BY id`)
-            .all(workspace.id) as { record_json: string }[]
-        ).map((row) => JSON.parse(row.record_json))
-      );
+    const readGraph = () => {
+      const db = openWorkspaceReadDb(dataRoot, workspace.id);
+      try {
+        return exportRecurringPortableHistory(db.sqlite, workspace.id);
+      } finally {
+        db.sqlite.close();
+      }
+    };
     const before = readGraph();
-    expect(before.every((records) => records.length > 0)).toBe(true);
+    expect(before.schedules).toHaveLength(1);
+    expect(before.occurrences).toHaveLength(1);
+    expect(before.expiredRanges).toHaveLength(1);
     const retainedCoreAudit = recordServerAuditEvent({
       coreDb,
       workspaceId: workspace.id,
@@ -75,7 +76,7 @@ it('seals the complete recurring graph before deletion removes its Core rows and
       summary: 'Non-portable Core action remains under its existing disposition.',
     });
     const requestId = randomUUID();
-    const sourceCommit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const sourceCommit = '1'.repeat(40);
     const app = createApp({
       coreDb,
       dataRoot,
@@ -166,24 +167,18 @@ it('seals the complete recurring graph before deletion removes its Core rows and
     const history = JSON.parse(
       readFileSync(join(root, 'records', 'recurring-history.jsonl'), 'utf8')
     );
-    expect(history.sources).toEqual([
-      {
-        workspaceId: workspace.id,
-        schedules: before[0],
-        occurrences: before[1],
-        expiredRanges: before[2],
-        externalAdmissions: [],
-      },
-    ]);
+    expect(history).toEqual(before);
+    expect(readFileSync(join(root, 'records', 'workspace-audit-events.jsonl'), 'utf8')).toContain(
+      'recurring.expired-range.record'
+    );
     const audit = readFileSync(join(root, 'records', 'core-audit-events.jsonl'), 'utf8');
-    expect(audit).toContain('recurring.expired-range.record');
     expect(audit).toContain(retainedCoreAudit.id);
-    for (const table of tables)
-      expect(
-        coreDb.sqlite
-          .prepare(`SELECT count(*) AS n FROM ${table} WHERE workspace_id = ?`)
-          .get(workspace.id)
-      ).toEqual({ n: 0 });
+    expect(readWorkspaceLifecycle(coreDb.sqlite, workspace.id)?.state).toBe('deleted');
+    expect(
+      coreDb.sqlite
+        .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name LIKE 'recurring_%'")
+        .all()
+    ).toEqual([]);
     expect(
       coreDb.sqlite
         .prepare(
