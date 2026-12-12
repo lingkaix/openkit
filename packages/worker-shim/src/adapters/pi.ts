@@ -1057,15 +1057,19 @@ export class PiResidentBinding implements WorkerResidentSession {
       { op: 'close' },
       deadline.workRemainingMs(this.#requestTimeoutMs)
     ).catch(() => null);
-    const stopDeadlineAfterReply = createLifecycleDeadline(
-      deadline.remainingMs(this.#closeExitTimeoutMs),
-      0,
-      this.#clock
-    );
-    const stopped = await this.#haltHost(stopDeadlineAfterReply);
+    // The close reply precedes exit. Give the host the remaining work time to exit normally
+    // and leave the supervisor its cleanup tail for a host that stays alive.
+    const workMs = deadline.workRemainingMs(this.#closeExitTimeoutMs);
+    const tailMs = deadline.remainingMs(LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs);
+    this.#processExitEvaluated = true;
+    const stopped = await this.#proc.stop({
+      deadline: createLifecycleDeadline(workMs + tailMs, tailMs, this.#clock),
+      graceful: response?.ok && response.result.state === 'closed' ? () => this.exited : undefined,
+      termGraceMs: 0,
+    });
     this.#pipesDrainEvaluated = true;
     if (
-      !stopped ||
+      !stopped.stopProved ||
       !response?.ok ||
       response.result.state !== 'closed' ||
       !this.nativeEvidence().pipesDrained ||
