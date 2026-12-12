@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AutomationRecord } from '@openkit/app-api-schemas';
 import { afterEach, expect, it, vi } from 'vitest';
-import { listServerAuditEvents } from '../audit-events.js';
+import { listWorkspaceAuditEvents } from '../audit-events.js';
 import {
   createOpenKitAccessTokenRecord,
   revokeOpenKitAccessTokenRecord,
@@ -23,17 +23,15 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import { type CoreDb, openCoreDb } from './db.js';
+import { type CoreDb, openCoreDb, openWorkspaceDb, type WorkspaceDb } from './db.js';
 import { applyMigrations } from './migrate.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
-const fixtures: { root: string; db: CoreDb }[] = [];
+const fixtures: { root: string; db: CoreDb; workspaceDb: WorkspaceDb }[] = [];
 const start = '2026-11-02T00:00:00.000Z';
 const sealedAt = '2026-11-02T00:11:00.000Z';
 const otherUser = testEntityId('usr', 'definition-editor');
-const definition = {
-  workspaceId: testEntityId('ws', 'definition-owner'),
-  threadId: testEntityId('th', 'definition-owner'),
+const defaults = {
   name: 'Inspect status',
   prompt: '  Keep the exact instruction.\nInspect status. 🚀  ',
   intervalSeconds: 60,
@@ -45,19 +43,25 @@ const definition = {
 afterEach(async () => {
   for (const { db } of fixtures) if (db.sqlite.open) db.sqlite.pragma('query_only = OFF');
   await shutdownControlStoreWorkerClient();
-  for (const { root, db } of fixtures.splice(0)) {
+  for (const { root, db, workspaceDb } of fixtures.splice(0)) {
+    workspaceDb.sqlite.close();
     if (db.sqlite.open) db.sqlite.close();
     rmSync(root, { recursive: true, force: true });
   }
 });
 
 /** Completes real Core setup before the connection-local Main write prohibition. */
-function fixture() {
+async function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'automation-definition-owner-'));
   const db = openCoreDb(root);
-  fixtures.push({ root, db });
   applyMigrations(db);
   const userId = ensureLocalUser(db);
+  const products = new FsStore({ dataRoot: root });
+  const workspace = await products.createWorkspace('Schedule owner');
+  const thread = await products.createThread(workspace.id, 'Target');
+  const definition = { ...defaults, workspaceId: workspace.id, threadId: thread.id };
+  const workspaceDb = openWorkspaceDb(root, workspace.id);
+  fixtures.push({ root, db, workspaceDb });
   recordWorkspaceOwnerMembership({
     coreDb: db,
     workspaceId: definition.workspaceId,
@@ -67,6 +71,9 @@ function fixture() {
   const store = new AutomationStore(db, () => timestamp);
   return {
     db,
+    workspaceDb,
+    definition,
+    products,
     userId,
     store,
     setTime: (value: string) => {
@@ -76,14 +83,14 @@ function fixture() {
 }
 
 /** Opens the actual existing native owner before making only Main query-only. */
-async function prohibitMainWrites(db: CoreDb) {
-  const scope = nativeProductScope(db.dataRoot, { kind: 'server' });
+async function prohibitMainWrites(db: WorkspaceDb) {
+  const scope = nativeProductScope(db.dataRoot, { kind: 'workspace', workspaceId: db.workspaceId });
   await getControlStoreWorkerClient().open({
-    database: `core:${scope.path}`,
+    database: `workspace:${scope.path}`,
     path: scope.path,
     dataRoot: db.dataRoot,
     create: false,
-    initialize: 'core',
+    initialize: 'workspace',
     productOwner: scope.owner,
     contentMount: scope.contentMount,
   });
@@ -95,7 +102,10 @@ async function prohibitMainWrites(db: CoreDb) {
 }
 
 /** Observes all committed Core rows, including untouched families, without writing. */
-function coreRows(db: CoreDb) {
+function allRows(f: Awaited<ReturnType<typeof fixture>>) {
+  return [rows(f.db), rows(f.workspaceDb)];
+}
+function rows(db: CoreDb | WorkspaceDb) {
   const tables = db.sqlite
     .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
     .all() as { name: string }[];
@@ -110,8 +120,12 @@ function coreRows(db: CoreDb) {
 }
 
 /** Checks both the public record and the indexed canonical definition after acknowledgement. */
-function expectDefinition(db: CoreDb, store: AutomationStore, expected: AutomationRecord) {
-  expect(store.getAutomation(expected.id)).toEqual(expected);
+async function expectDefinition(
+  db: WorkspaceDb,
+  store: AutomationStore,
+  expected: AutomationRecord
+) {
+  expect(await store.getAutomation(expected.id)).toEqual(expected);
   const row = db.sqlite
     .prepare('SELECT * FROM recurring_schedules WHERE id = ?')
     .get(expected.id) as Record<string, unknown>;
@@ -129,8 +143,9 @@ function expectDefinition(db: CoreDb, store: AutomationStore, expected: Automati
 }
 
 it('publishes exact definitions, old-cadence history and attributed Audit while Main cannot write', async () => {
-  const f = fixture();
-  await prohibitMainWrites(f.db);
+  const f = await fixture();
+  const { definition } = f;
+  await prohibitMainWrites(f.workspaceDb);
   // Expected RED before cutover: the real create attempts a write on the query-only Main handle.
   const created = await f.store.createAutomation(f.userId, definition);
   const expected: AutomationRecord = {
@@ -139,6 +154,7 @@ it('publishes exact definitions, old-cadence history and attributed Audit while 
     responsibleUserId: f.userId,
     actor: { kind: 'automation', id: created.id, responsibleUserId: f.userId },
     status: 'paused',
+    authorization: null,
     revision: 1,
     nextScheduledAt: null,
     greatestAccountedScheduledAt: null,
@@ -147,13 +163,19 @@ it('publishes exact definitions, old-cadence history and attributed Audit while 
     deletedAt: null,
   };
   expect(created).toEqual(expected);
-  expectDefinition(f.db, f.store, expected);
+  await expectDefinition(f.workspaceDb, f.store, expected);
   const active = await f.store.updateAutomation(otherUser, created.id, {
     expectedRevision: 1,
     status: 'active',
     scheduledAt: start,
   });
-  expect(active).toEqual({ ...expected, status: 'active', revision: 2, nextScheduledAt: start });
+  expect(active).toEqual({
+    ...expected,
+    status: 'active',
+    authorization: { userId: otherUser, revision: 2 },
+    revision: 2,
+    nextScheduledAt: start,
+  });
   f.setTime(sealedAt);
   const paused = await f.store.updateAutomation(otherUser, created.id, {
     expectedRevision: 2,
@@ -165,10 +187,10 @@ it('publishes exact definitions, old-cadence history and attributed Audit while 
     greatestAccountedScheduledAt: sealedAt,
     updatedAt: sealedAt,
   });
-  expectDefinition(f.db, f.store, paused);
-  const history = f.store.listHistory(created.id, 128);
+  await expectDefinition(f.workspaceDb, f.store, paused);
+  const history = await f.store.listHistory(created.id, 128);
   expect(history.nextBefore).toBeNull();
-  expect(history.items).toHaveLength(11);
+  expect(history.items).toHaveLength(1);
   const snapshot = {
     threadId: definition.threadId,
     actor: expected.actor,
@@ -185,41 +207,13 @@ it('publishes exact definitions, old-cadence history and attributed Audit while 
     definitionRevision: 2,
     intervalSeconds: 60,
     firstScheduledAt: start,
-    lastScheduledAt: '2026-11-02T00:01:00.000Z',
-    count: 2,
+    lastScheduledAt: sealedAt,
+    count: 12,
     snapshot,
     reason: 'deadline_elapsed',
     createdAt: sealedAt,
     terminalAt: sealedAt,
   });
-  const cancelled = history.items
-    .filter((entry) => entry.kind === 'occurrence')
-    .map((entry) => entry.record);
-  expect(cancelled.map((record) => record.scheduledAt).sort()).toEqual(
-    Array.from(
-      { length: 10 },
-      (_, index) => `2026-11-02T00:${String(index + 2).padStart(2, '0')}:00.000Z`
-    )
-  );
-  for (const occurrence of cancelled) {
-    expect(occurrence).toEqual({
-      id: expect.any(String),
-      requestId: expect.any(String),
-      scheduleId: created.id,
-      workspaceId: definition.workspaceId,
-      definitionRevision: 2,
-      scheduledAt: occurrence.scheduledAt,
-      deadline: new Date(Date.parse(occurrence.scheduledAt) + 600_000).toISOString(),
-      snapshot,
-      resolvedPayload: null,
-      state: 'cancelled',
-      attempts: [],
-      queueEntryId: null,
-      turnId: null,
-      createdAt: sealedAt,
-      terminalAt: sealedAt,
-    });
-  }
   const edited = await f.store.updateAutomation(otherUser, created.id, {
     expectedRevision: 3,
     prompt: '  New instruction.\nKeep exact bytes.  ',
@@ -241,13 +235,14 @@ it('publishes exact definitions, old-cadence history and attributed Audit while 
   });
   expect(resumed).toEqual({
     ...edited,
+    authorization: { userId: otherUser, revision: 5 },
     revision: 5,
     status: 'active',
     nextScheduledAt: '2026-11-02T00:12:00.000Z',
   });
   f.setTime('2026-11-02T00:14:00.000Z');
   await f.store.deleteAutomation(otherUser, created.id);
-  expectDefinition(f.db, f.store, {
+  await expectDefinition(f.workspaceDb, f.store, {
     ...edited,
     revision: 6,
     status: 'deleted',
@@ -255,28 +250,24 @@ it('publishes exact definitions, old-cadence history and attributed Audit while 
     updatedAt: '2026-11-02T00:14:00.000Z',
     deletedAt: '2026-11-02T00:14:00.000Z',
   });
-  const deletedHistory = f.store.listHistory(created.id, 128);
-  expect(deletedHistory.items.slice(2)).toEqual(history.items);
-  expect(deletedHistory.items.slice(0, 2).map((entry) => entry.record)).toEqual(
-    ['2026-11-02T00:14:00.000Z', '2026-11-02T00:12:00.000Z'].map((scheduledAt) => ({
+  const deletedHistory = await f.store.listHistory(created.id, 128);
+  expect(deletedHistory.items.slice(1)).toEqual(history.items);
+  expect(deletedHistory.items[0]).toEqual({
+    kind: 'expired-range',
+    record: {
+      ...range.record,
       id: expect.any(String),
-      requestId: expect.any(String),
-      scheduleId: created.id,
-      workspaceId: definition.workspaceId,
       definitionRevision: 5,
-      scheduledAt,
-      deadline: new Date(Date.parse(scheduledAt) + 600_000).toISOString(),
+      intervalSeconds: 120,
+      firstScheduledAt: '2026-11-02T00:12:00.000Z',
+      lastScheduledAt: '2026-11-02T00:14:00.000Z',
+      count: 2,
       snapshot: { ...snapshot, prompt: edited.prompt, agentId: undefined },
-      resolvedPayload: null,
-      state: 'cancelled',
-      attempts: [],
-      queueEntryId: null,
-      turnId: null,
       createdAt: '2026-11-02T00:14:00.000Z',
       terminalAt: '2026-11-02T00:14:00.000Z',
-    }))
-  );
-  const audits = listServerAuditEvents(f.db);
+    },
+  });
+  const audits = listWorkspaceAuditEvents(f.workspaceDb, definition.workspaceId);
   const definitions = audits
     .filter((event) => event.action.startsWith('recurring.schedule.'))
     .sort((left, right) => left.resourceRevision! - right.resourceRevision!);
@@ -305,51 +296,34 @@ it('publishes exact definitions, old-cadence history and attributed Audit while 
       summary: `Recurring schedule ${action}.`,
     }))
   );
-  const terminal = audits.filter((event) => event.action === 'recurring.occurrence.terminal');
-  expect(terminal).toHaveLength(12);
-  expect(terminal.map((event) => event.resource).sort()).toEqual(
-    deletedHistory.items
-      .filter((entry) => entry.kind === 'occurrence')
-      .map((entry) => entry.record.id)
-      .sort()
-  );
-  for (const event of terminal)
-    expect(event).toMatchObject({
-      actor: expected.actor,
-      workspaceId: definition.workspaceId,
-      threadId: definition.threadId,
-      outcome: 'cancelled',
-      resourceRevision: null,
-      summary: 'Recurring occurrence terminal: cancelled.',
-    });
-  expect(audits.filter((event) => event.action === 'recurring.expired-range.record')).toEqual([
-    expect.objectContaining({
-      resource: range.record.id,
-      actor: expected.actor,
-      workspaceId: definition.workspaceId,
-      threadId: definition.threadId,
-      resourceRevision: 2,
-      outcome: 'failed',
-      summary:
-        'Expired nominal range 2026-11-02T00:00:00.000Z through 2026-11-02T00:01:00.000Z; count 2.',
-    }),
-  ]);
-  const committed = coreRows(f.db);
+  const ranges = audits.filter((event) => event.action === 'recurring.expired-range.record');
+  expect(ranges).toHaveLength(2);
+  for (const { record } of deletedHistory.items) {
+    if (!('count' in record)) throw new Error('Expected sealed prefix');
+    expect(ranges).toContainEqual(
+      expect.objectContaining({
+        resource: record.id,
+        actor: expected.actor,
+        workspaceId: definition.workspaceId,
+        threadId: definition.threadId,
+        resourceRevision: record.definitionRevision,
+        outcome: 'failed',
+        summary: `Expired nominal range ${record.firstScheduledAt} through ${record.lastScheduledAt}; count ${record.count}.`,
+      })
+    );
+  }
+  const committed = allRows(f);
   await f.store.deleteAutomation(otherUser, created.id);
-  expect(coreRows(f.db)).toEqual(committed);
-  expect(f.db.sqlite.pragma('query_only', { simple: true })).toBe(1);
+  expect(allRows(f)).toEqual(committed);
+  expect(f.workspaceDb.sqlite.pragma('query_only', { simple: true })).toBe(1);
 });
 
 it('refuses a public definition mutation when its real bearer is revoked after post-open admission', async () => {
-  const f = fixture();
-  const store = new FsStore({ dataRoot: f.db.dataRoot });
-  const workspace = await store.createWorkspace('Definition authorization');
-  const thread = await store.createThread(workspace.id, 'Exact public target');
-  recordWorkspaceOwnerMembership({
-    coreDb: f.db,
-    workspaceId: workspace.id,
-    ownerUserId: f.userId,
-  });
+  const f = await fixture();
+  const { definition } = f;
+  const store = f.products;
+  const workspace = { id: definition.workspaceId };
+  const thread = { id: definition.threadId };
   const input = { ...definition, workspaceId: workspace.id, threadId: thread.id };
   const target = await f.store.createAutomation(f.userId, input);
   const active = await f.store.updateAutomation(f.userId, target.id, {
@@ -359,7 +333,7 @@ it('refuses a public definition mutation when its real bearer is revoked after p
   });
   const [pending] = await f.store.collectScanCandidates(start);
   expect(pending?.scheduleId).toBe(target.id);
-  const scanned = f.store.getAutomation(target.id);
+  const scanned = await f.store.getAutomation(target.id);
   expect(scanned).toEqual({
     ...active,
     greatestAccountedScheduledAt: start,
@@ -400,7 +374,7 @@ it('refuses a public definition mutation when its real bearer is revoked after p
     automationStore: f.store,
   });
   expect(isWorkspaceOperationAuthorized(f.db, actor, workspace.id, access)).toBe(true);
-  await prohibitMainWrites(f.db);
+  await prohibitMainWrites(f.workspaceDb);
   // A real admitted public Actor must publish; unconditional refusal cannot satisfy this case.
   const control = await operations['automation.create'](input, context);
   expect(control).toEqual({
@@ -409,6 +383,7 @@ it('refuses a public definition mutation when its real bearer is revoked after p
     responsibleUserId: f.userId,
     actor: { kind: 'automation', id: control.id, responsibleUserId: f.userId },
     status: 'paused',
+    authorization: null,
     revision: 1,
     nextScheduledAt: null,
     greatestAccountedScheduledAt: null,
@@ -416,9 +391,13 @@ it('refuses a public definition mutation when its real bearer is revoked after p
     updatedAt: start,
     deletedAt: null,
   });
-  expectDefinition(f.db, f.store, control);
+  await expectDefinition(f.workspaceDb, f.store, control);
   expect(rechecks).toBe(1);
-  expect(listServerAuditEvents(f.db).filter((event) => event.resource === control.id)).toEqual([
+  expect(
+    listWorkspaceAuditEvents(f.workspaceDb, definition.workspaceId).filter(
+      (event) => event.resource === control.id
+    )
+  ).toEqual([
     expect.objectContaining({
       action: 'recurring.schedule.create',
       resourceRevision: 1,
@@ -431,41 +410,39 @@ it('refuses a public definition mutation when its real bearer is revoked after p
 
   f.setTime(sealedAt);
   const client = getControlStoreWorkerClient();
-  const submit = client.transition.bind(client);
-  let revokedRows: ReturnType<typeof coreRows> | undefined;
-  const posted = vi.spyOn(client, 'transition').mockImplementation(async (database, request) => {
-    if (
-      database !== `core:${f.db.sqlite.name}` ||
-      !('kind' in request) ||
-      request.kind !== 'scheduler-work'
-    )
+  const submit = client.automationScanner.bind(client);
+  let revokedRows: ReturnType<typeof allRows> | undefined;
+  const posted = vi
+    .spyOn(client, 'automationScanner')
+    .mockImplementation(async (database, request) => {
+      if (database !== `workspace:${f.workspaceDb.sqlite.name}` || request.action !== 'definition')
+        return await submit(database, request);
+      expect(rechecks).toBe(2);
+      expect(isWorkspaceOperationAuthorized(f.db, actor, workspace.id, access)).toBe(true);
+      // Change only the real credential owner after preparation, immediately before native submission.
+      const authority = openCoreDb(f.db.dataRoot);
+      try {
+        expect(
+          revokeOpenKitAccessTokenRecord(authority, issued.tokenId, new Date(sealedAt))
+        ).toMatchObject({
+          tokenId: issued.tokenId,
+          status: 'revoked',
+          revokedAt: sealedAt,
+        });
+      } finally {
+        authority.sqlite.close();
+      }
+      expect(isWorkspaceOperationAuthorized(f.db, actor, workspace.id, access)).toBe(false);
+      revokedRows = allRows(f);
       return await submit(database, request);
-    expect(rechecks).toBe(2);
-    expect(isWorkspaceOperationAuthorized(f.db, actor, workspace.id, access)).toBe(true);
-    // Change only the real credential owner after preparation, immediately before native submission.
-    const authority = openCoreDb(f.db.dataRoot);
-    try {
-      expect(
-        revokeOpenKitAccessTokenRecord(authority, issued.tokenId, new Date(sealedAt))
-      ).toMatchObject({
-        tokenId: issued.tokenId,
-        status: 'revoked',
-        revokedAt: sealedAt,
-      });
-    } finally {
-      authority.sqlite.close();
-    }
-    expect(isWorkspaceOperationAuthorized(f.db, actor, workspace.id, access)).toBe(false);
-    revokedRows = coreRows(f.db);
-    return await submit(database, request);
-  });
+    });
   try {
     const refused = operations['automation.update'](
       { automationId: target.id, expectedRevision: active.revision, status: 'paused' },
       context
     );
     await expect(refused).rejects.toBeInstanceOf(OperationError);
-    await expect(refused).rejects.toMatchObject({
+    await expect.soft(refused).rejects.toMatchObject({
       code: 'workspace_access_denied',
       status: 403,
       message: 'Workspace access denied.',
@@ -473,23 +450,25 @@ it('refuses a public definition mutation when its real bearer is revoked after p
     expect(
       posted.mock.calls.filter(
         ([database, transition]) =>
-          database === `core:${f.db.sqlite.name}` &&
-          'kind' in transition &&
-          transition.kind === 'scheduler-work'
+          database === `workspace:${f.workspaceDb.sqlite.name}` &&
+          transition.action === 'definition'
       )
     ).toHaveLength(1);
     expect(revokedRows).toBeDefined();
-    expect(coreRows(f.db)).toEqual(revokedRows);
-    expect(f.store.getAutomation(target.id)).toEqual(scanned);
-    expect(f.store.getOccurrence(pending!.id)).toEqual(pending);
-    expect(f.db.sqlite.pragma('query_only', { simple: true })).toBe(1);
+    expect(allRows(f)).toEqual(revokedRows);
+    expect(await f.store.getAutomation(target.id)).toEqual(scanned);
+    expect(
+      await f.store.occurrence(definition.workspaceId, { queueEntryId: pending!.queueEntryId })
+    ).toEqual(pending);
+    expect(f.workspaceDb.sqlite.pragma('query_only', { simple: true })).toBe(1);
   } finally {
     posted.mockRestore();
   }
 });
 
 it('preserves every Core row on frozen, stale-revision and audit-failed definition mutations', async () => {
-  const f = fixture();
+  const f = await fixture();
+  const { definition } = f;
   const created = await f.store.createAutomation(f.userId, definition);
   const active = await f.store.updateAutomation(f.userId, created.id, {
     expectedRevision: 1,
@@ -498,14 +477,14 @@ it('preserves every Core row on frozen, stale-revision and audit-failed definiti
   });
   expect(active.status).toBe('active');
   const [pending] = await f.store.collectScanCandidates(start);
-  expect(pending?.state).toBe('pending');
+  expect(pending?.outcome).toBeNull();
   // Reject the final definition Audit after old-cadence rows have been prepared.
-  f.db.sqlite.exec(
+  f.workspaceDb.sqlite.exec(
     "CREATE TRIGGER reject_definition_audit BEFORE INSERT ON audit_events WHEN NEW.action = 'recurring.schedule.pause' BEGIN SELECT RAISE(ABORT, 'definition audit rejected'); END;"
   );
-  await prohibitMainWrites(f.db);
+  await prohibitMainWrites(f.workspaceDb);
   f.setTime(sealedAt);
-  const before = coreRows(f.db);
+  const before = allRows(f);
   const freeze = getControlStoreWorkerClient().tryFreezeWorkspace(
     f.db.dataRoot,
     definition.workspaceId,
@@ -523,13 +502,18 @@ it('preserves every Core row on frozen, stale-revision and audit-failed definiti
         }),
       () => f.store.deleteAutomation(otherUser, created.id),
     ];
-    for (const mutate of mutations) {
+    for (const [index, mutate] of mutations.entries()) {
       const result = Promise.resolve().then(async () => {
         await mutate();
       });
-      await expect(result).rejects.toBeInstanceOf(AutomationMutationError);
-      await expect(result).rejects.toThrow(/^Workspace mutations are fenced\.$/);
-      expect(coreRows(f.db)).toEqual(before);
+      // Updates and deletes have to resolve their opaque identifier first.
+      if (index !== 0)
+        await expect(result).rejects.toMatchObject({ code: 'busy', commit: 'not-committed' });
+      else {
+        await expect(result).rejects.toBeInstanceOf(AutomationMutationError);
+        await expect(result).rejects.toThrow(/^Workspace mutations are fenced\.$/);
+      }
+      expect(allRows(f)).toEqual(before);
     }
   } finally {
     freeze.release();
@@ -539,7 +523,7 @@ it('preserves every Core row on frozen, stale-revision and audit-failed definiti
   );
   await expect(stale).rejects.toBeInstanceOf(AutomationMutationError);
   await expect(stale).rejects.toThrow(/^Recurring schedule revision or lifecycle conflicts\.$/);
-  expect(coreRows(f.db)).toEqual(before);
+  expect(allRows(f)).toEqual(before);
   // The native fault boundary returns closed failure facts, never SQLite trigger diagnostics.
   const auditFailure = Promise.resolve().then(() =>
     f.store.updateAutomation(otherUser, created.id, {
@@ -554,7 +538,9 @@ it('preserves every Core row on frozen, stale-revision and audit-failed definiti
     commit: 'not-committed',
     message: 'Control database writer operation failed.',
   });
-  expect(coreRows(f.db)).toEqual(before);
-  expect(f.store.getOccurrence(pending!.id)).toEqual(pending);
-  expect(f.db.sqlite.pragma('query_only', { simple: true })).toBe(1);
+  expect(allRows(f)).toEqual(before);
+  expect(
+    await f.store.occurrence(definition.workspaceId, { queueEntryId: pending!.queueEntryId })
+  ).toEqual(pending);
+  expect(f.workspaceDb.sqlite.pragma('query_only', { simple: true })).toBe(1);
 });
