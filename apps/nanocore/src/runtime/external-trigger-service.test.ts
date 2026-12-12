@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { AdmitExternalTriggerResponseSchema } from '@openkit/app-api-schemas';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, deriveEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuthoredAgentConfigSchema } from '../agents/manifest.js';
 import { createBetterAuth } from '../auth/better-auth.js';
@@ -17,6 +17,7 @@ import { createOperationInvocation } from '../operation-composition.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import {
   cancelSchedulerAdmissionEntry,
+  createSchedulerAdmissionEntry,
   requireSchedulerAdmissionEntry,
 } from '../scheduler-records.js';
 import {
@@ -26,9 +27,9 @@ import {
 } from '../storage/control-store-worker-client.js';
 import { isControlWorkerRequest } from '../storage/control-store-worker-protocol.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb } from '../storage/db.js';
-import { findExternalTriggerAdmission } from '../storage/external-trigger-admissions.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
+import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
@@ -36,11 +37,13 @@ import {
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { startTestPollWorker } from '../test-support/poll-worker.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import {
   managedThreadPolicy,
   workspaceMembershipDecisionFixture,
 } from '../test-support/resource-policy.js';
+import { createScheduleFixture, queueHistoricalEvent } from '../test-support/scheduling.js';
 import { createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
@@ -53,10 +56,14 @@ import {
 } from '../workspace-sharing.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import {
+  closeSchedulerExecutionAttemptWithoutEffects,
+  createSchedulerExecutionAttempt,
+} from './execution-attempt-records.js';
+import {
   admitExternalTriggerEvent,
   type ExternalTriggerServiceInput,
 } from './external-trigger-service.js';
-import { inspectExternalTriggerAdmission } from './external-trigger-source.js';
+
 import { dispatchOpenkitWorkTool } from './openkit-work-mcp.js';
 import { readScheduledAdmissionText } from './scheduler-dispatch-input.js';
 import { stageSchedulerStartInput } from './scheduler-input-staging.js';
@@ -83,7 +90,15 @@ afterEach(async () => {
 });
 
 /** Uses real schedule, queue, canonical history and package-attempt lineage without a backend effect. */
-async function fixture(options: { privateSource?: boolean } = {}) {
+async function fixture(
+  options: {
+    retarget?: boolean;
+    priorStatus?: 'failed' | 'interrupted';
+    privateSource?: boolean;
+    inherited?: boolean;
+    agentId?: string;
+  } = {}
+) {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime('2026-10-18T00:00:00.000Z');
   const root = mkdtempSync(join(tmpdir(), 'external-trigger-'));
@@ -103,7 +118,7 @@ async function fixture(options: { privateSource?: boolean } = {}) {
   recordWorkspaceOwnerMembership({ coreDb: db, workspaceId: workspace.id, ownerUserId: userId });
   let instant = '2026-10-18T00:00:00.000Z';
   const schedules = new AutomationStore(db, () => instant);
-  const agentSetup = createTestAgentSetup();
+  const agentSetup = createTestAgentSetup({ agentId: options.agentId ?? 'agent_codex_host' });
   const manifest = agentSetup.manifest;
   const created = await schedules.createAutomation(userId, {
     name: 'Poll',
@@ -111,7 +126,7 @@ async function fixture(options: { privateSource?: boolean } = {}) {
     threadId: thread.id,
     intervalSeconds: 5,
     prompt: 'Read new events',
-    agentId: manifest.id,
+    ...(options.inherited ? {} : { agentId: manifest.id }),
   });
   const schedule = await schedules.updateAutomation(userId, created.id, {
     expectedRevision: 1,
@@ -135,29 +150,25 @@ async function fixture(options: { privateSource?: boolean } = {}) {
   });
   async function poll() {
     const occurrence = (await schedules.collectScanCandidates(instant))[0]!;
-    const accepted = (await schedules.commitAttempt(occurrence.id, occurrence.definitionRevision, {
-      kind: 'ready',
-      payload: {
-        backendId: 'test-backend',
-        requestedAgentId: manifest.id,
-        profileRef: null,
-        modelId: 'openai/gpt-5.2',
-        workspaceCwd: null,
-        workspaceRoots: [],
-      },
-    }))!;
-    const entry = requireSchedulerAdmissionEntry(db, accepted.queueEntryId!);
-    const agentSessionId = allocateEntityId('as');
-    await store.createAgentSession({
-      id: agentSessionId,
-      agentId: manifest.id,
+    const entry = createSchedulerAdmissionEntry(db, {
       workspaceId: workspace.id,
       threadId: thread.id,
-      status: 'busy',
-      message: null,
-      createdAt: instant,
-      updatedAt: instant,
+      requestId: occurrence.requestId,
+      queueEntryId: occurrence.queueEntryId,
+      turnId: occurrence.turnId,
+      backendId: 'nanohost',
+      requestedAgentId: manifest.id,
+      triggerActor: schedule.actor,
+      profileRef: null,
+      modelId: null,
+      inputRef: {
+        owner: { kind: 'workspace', workspaceId: workspace.id },
+        inputId: deriveEntityId('it', ['task-user', occurrence.turnId]),
+        digest: occurrence.inputDigest,
+      },
     });
+    await schedules.settle(occurrence, { kind: 'accepted', at: instant });
+    const agentSessionId = allocateEntityId('as');
     const turn = await store.createTurn(
       workspace.id,
       thread.id,
@@ -168,8 +179,8 @@ async function fixture(options: { privateSource?: boolean } = {}) {
         turnId: entry.turnId,
         status: 'running',
         agentId: manifest.id,
-        agentSessionId,
         executorKind: 'worker',
+        triggerSource: { kind: 'automation', summary: 'Recurring schedule admission.' },
       }
     );
     const environmentPackage = await resolveAgentEnvironmentPackage({
@@ -198,12 +209,17 @@ async function fixture(options: { privateSource?: boolean } = {}) {
     const ws = openWorkspaceDb(root, workspace.id);
     try {
       await recordAgentEnvironmentPackageSnapshot(ws, { environmentPackage, createdAt: instant });
-      await store.updateAgentSession(agentSessionId, {
-        environmentPackageSnapshotId: packageSnapshotId,
-      });
-      // Admit original obligations before this source can request an outside effect.
       const journalIntents = prepareWorkerTurnJournalIntents(ws, environmentPackage, attempt, null);
-      await store.updateTurn(entry.turnId, { agentSessionId }, { journalIntents });
+      await store.updateTurn(entry.turnId, { agentId: manifest.id }, { journalIntents });
+      await startTestPollWorker(db, entry, {
+        agentId: manifest.id,
+        agentSessionId,
+        principalId: userId,
+        packageSnapshotId,
+        attemptId: attempt.attemptId,
+        generation: occurrence.generation,
+        timestamp: instant,
+      });
     } finally {
       ws.sqlite.close();
     }
@@ -217,7 +233,50 @@ async function fixture(options: { privateSource?: boolean } = {}) {
       environmentPackage,
     };
   }
-  const source = await poll();
+  let original: Awaited<ReturnType<typeof queueHistoricalEvent>> | undefined;
+  if (options.retarget || options.priorStatus) {
+    const [slot] = await schedules.collectScanCandidates(instant);
+    original = await queueHistoricalEvent(
+      schedules,
+      store,
+      slot!,
+      'mail:message-1',
+      'Handle this one message only.',
+      'test-backend'
+    );
+    if (options.priorStatus) {
+      const attempt = createSchedulerExecutionAttempt(db, {
+        entry: original.entry,
+        preparationInput: { admission: original.entry },
+      });
+      await store.updateTurn(original.turn.id, {
+        status: options.priorStatus,
+        completedAt: '2026-10-18T00:01:00.000Z',
+      });
+      closeSchedulerExecutionAttemptWithoutEffects(db, {
+        attemptId: attempt.attemptId,
+        noOutstandingEffects: true,
+        cause: options.priorStatus,
+      });
+    }
+    const paused = await schedules.updateAutomation(userId, schedule.id, {
+      expectedRevision: (await schedules.getAutomation(schedule.id)).revision,
+      status: 'paused',
+    });
+    thread = await store.createThread(workspace.id, 'Later scheduled poll');
+    const edited = await schedules.updateAutomation(userId, schedule.id, {
+      expectedRevision: paused.revision,
+      threadId: thread.id,
+    });
+    instant = '2026-10-26T00:00:00.000Z';
+    vi.setSystemTime(instant);
+    await schedules.updateAutomation(userId, schedule.id, {
+      expectedRevision: edited.revision,
+      status: 'active',
+      scheduledAt: instant,
+    });
+  }
+  const { environmentPackage, ...source } = await poll();
   const dependencies: ExternalTriggerServiceInput = {
     schedules,
     store,
@@ -241,26 +300,10 @@ async function fixture(options: { privateSource?: boolean } = {}) {
     source,
     dependencies,
     admit,
-    nextPoll: async () => {
-      // A paused target edit admits another real poll without inventing completion of the first.
-      const paused = await schedules.updateAutomation(userId, schedule.id, {
-        expectedRevision: schedules.getAutomation(schedule.id).revision,
-        status: 'paused',
-      });
-      thread = await store.createThread(workspace.id, 'Later scheduled poll');
-      const edited = await schedules.updateAutomation(userId, schedule.id, {
-        expectedRevision: paused.revision,
-        threadId: thread.id,
-      });
-      instant = '2026-10-26T00:00:00.000Z';
-      vi.setSystemTime(instant);
-      await schedules.updateAutomation(userId, schedule.id, {
-        expectedRevision: edited.revision,
-        status: 'active',
-        scheduledAt: instant,
-      });
-      return await poll();
-    },
+    environmentPackage,
+    event: (eventKey = dependencies.eventKey) =>
+      schedules.occurrence(workspace.id, { scheduleId: schedule.id, eventKey }),
+    original,
   };
 }
 
@@ -277,7 +320,7 @@ describe('bounded scheduled poll event admission', () => {
     'retains original event work across initial native publication: %s',
     async (outcome) => {
       const f = await fixture();
-      const duplicateSource = await f.nextPoll();
+      const duplicateSource = f.source;
       const before = queueCount(f.db);
       const createTurn = vi.spyOn(f.store, 'createTurn');
       // Hold the actual native reply after COMMIT; admission and SQL remain unchanged.
@@ -336,12 +379,20 @@ describe('bounded scheduled poll event admission', () => {
         return results[0]!;
       });
       try {
-        await reached;
-        const accepted = findExternalTriggerAdmission(
-          f.db,
-          f.schedule.id,
-          f.dependencies.eventKey
-        )!;
+        await Promise.race([
+          reached,
+          original.then((result) => {
+            throw result.status === 'rejected' ? result.reason : new Error('Turn ACK hold missed');
+          }),
+        ]);
+        const record = await f.event();
+        expect(record?.outcome).toBeNull();
+        const accepted = {
+          scheduleId: f.schedule.id,
+          eventKey: f.dependencies.eventKey,
+          sourceTurnId: f.source.turnId,
+          queueEntryId: record!.queueEntryId,
+        };
         const entry = requireSchedulerAdmissionEntry(f.db, accepted.queueEntryId);
         duplicate = Promise.allSettled([
           f.admit({
@@ -395,7 +446,12 @@ describe('bounded scheduled poll event admission', () => {
         if (outcome === 'lost-ack') {
           // A valid committed tuple can be inspected; reply loss alone does not prove damage.
           for (const result of [first, repeated]) {
-            if (result.status === 'rejected')
+            if (result.status === 'rejected' && result.reason instanceof ControlStoreWorkerError)
+              expect(result.reason).toMatchObject({
+                code: 'unavailable',
+                commit: result === first ? 'unknown' : 'not-committed',
+              });
+            else if (result.status === 'rejected')
               expect(result.reason).toMatchObject({ code: 'recovery_required' });
             else {
               expect(result.value.admission).toEqual(accepted);
@@ -403,14 +459,17 @@ describe('bounded scheduled poll event admission', () => {
             }
           }
           await shutdownControlStoreWorkerClient();
+          await openAdmittedTestNanoHost(f.db);
         }
+        if (outcome === 'revoked-source')
+          f.store.setWorkspaceResourcePolicyProjection(() => undefined);
         const replay = await f.admit({ input: 'No replacement after publication uncertainty.' });
         expect(replay.admission).toEqual(accepted);
         expect(replay.entry).toEqual(entry);
         expect(readScheduledAdmissionText(f.db, replay.entry)).toBe(f.dependencies.input);
         expect(replay.admission.sourceTurnId).toBe(f.source.turnId);
         expect(replay.turn.status).toBe('pending');
-        expect(replay.turn.agentSessionId ?? null).toBeNull();
+        expect(replay.turn).not.toHaveProperty('agentSessionId');
         expect(createTurn).toHaveBeenCalledTimes(2);
         expect(queueCount(f.db)).toBe(before + 2);
       } finally {
@@ -438,7 +497,7 @@ describe('bounded scheduled poll event admission', () => {
         coreDb: f.db,
         store: f.store,
         workspaceDb,
-        environmentPackage: f.source.environmentPackage,
+        environmentPackage: f.environmentPackage,
         automationStore: f.schedules,
         turnStartServices: services,
         knowledgeCallId: 'capability-event-1',
@@ -501,7 +560,7 @@ describe('bounded scheduled poll event admission', () => {
 
   it('refuses a managed poll brief before publishing an unmanaged child despite current source grants', async () => {
     const f = await fixture();
-    const agentId = f.store.getAgentSession(f.source.agentSessionId).agentId;
+    const agentId = f.store.getTurnById(f.source.turnId).agentId!;
     const policy = managedThreadPolicy({
       workspaceId: f.source.workspaceId,
       threadId: f.source.threadId,
@@ -525,7 +584,7 @@ describe('bounded scheduled poll event admission', () => {
             coreDb: f.db,
             store: f.store,
             workspaceDb,
-            environmentPackage: f.source.environmentPackage,
+            environmentPackage: f.environmentPackage,
             automationStore: f.schedules,
             turnStartServices: {
               coreDb: f.db,
@@ -542,7 +601,7 @@ describe('bounded scheduled poll event admission', () => {
         )
       ).rejects.toMatchObject({ code: 'external_event_denied' });
       expect(createThread).not.toHaveBeenCalled();
-      expect(findExternalTriggerAdmission(f.db, f.schedule.id, 'mail:protected')).toBeNull();
+      expect(await f.event('mail:protected')).toBeNull();
       expect(queueCount(f.db)).toBe(1);
     } finally {
       workspaceDb.sqlite.close();
@@ -552,7 +611,6 @@ describe('bounded scheduled poll event admission', () => {
   it.each(['explicit', 'inherited'] as const)(
     'refuses the shipped disabled Agent through %s selection before event effects',
     async (selection) => {
-      const f = await fixture();
       const manifestPath = new URL(
         '../../data-templates/config/agents/deepseek.agent.jsonc',
         import.meta.url
@@ -560,10 +618,13 @@ describe('bounded scheduled poll event admission', () => {
       const disabled = AuthoredAgentConfigSchema.parse(
         parseJsoncObject(readFileSync(manifestPath, 'utf8'), manifestPath.pathname)
       );
-      const ready = f.dependencies.snapshot.agentManifests[0]!;
+      const f = await fixture({
+        inherited: selection === 'inherited',
+        agentId: selection === 'explicit' ? disabled.id : 'agent_codex_host',
+      });
       const snapshot: typeof f.dependencies.snapshot = {
         ...f.dependencies.snapshot,
-        agentManifests: [ready, disabled],
+        agentManifests: [disabled],
         openKitConfig: {
           ...f.dependencies.snapshot.openKitConfig,
           defaults: {
@@ -572,19 +633,6 @@ describe('bounded scheduled poll event admission', () => {
           },
         },
       };
-      const paused = await f.schedules.updateAutomation(f.userId, f.schedule.id, {
-        expectedRevision: f.schedule.revision,
-        status: 'paused',
-      });
-      const edited = await f.schedules.updateAutomation(f.userId, f.schedule.id, {
-        expectedRevision: paused.revision,
-        agentId: selection === 'explicit' ? disabled.id : null,
-      });
-      await f.schedules.updateAutomation(f.userId, f.schedule.id, {
-        expectedRevision: edited.revision,
-        status: 'active',
-        scheduledAt: '2026-10-18T00:00:05.000Z',
-      });
       const threadsBefore = f.store.listThreads(f.schedule.workspaceId).map((thread) => thread.id);
       const createThread = vi.spyOn(f.store, 'createThread');
 
@@ -597,92 +645,32 @@ describe('bounded scheduled poll event admission', () => {
       expect(f.store.listThreads(f.schedule.workspaceId).map((thread) => thread.id)).toEqual(
         threadsBefore
       );
-      expect(findExternalTriggerAdmission(f.db, f.schedule.id, f.dependencies.eventKey)).toBeNull();
+      expect(await f.event()).toBeNull();
       expect(queueCount(f.db)).toBe(1);
     }
   );
 
-  it('rolls back the losing native queue after two callers pass the absent event preflight', async () => {
+  it('reserves just one child when two callers pass the absent event preflight', async () => {
     const f = await fixture();
-    const before = queueCount(f.db);
-    const firstCreated = Promise.withResolvers<void>();
-    const secondCreated = Promise.withResolvers<void>();
-    const releaseFirst = Promise.withResolvers<void>();
-    const releaseSecond = Promise.withResolvers<void>();
-    const createThread = f.store.createThread.bind(f.store);
-    const children: string[] = [];
-    vi.spyOn(f.store, 'createThread').mockImplementation(async (...args) => {
-      const index = children.length;
-      // Reserve order before the real awaited owner creates either child.
-      children.push('');
-      const child = await createThread(...args);
-      children[index] = child.id;
-      if (index === 0) {
-        firstCreated.resolve();
-        await releaseFirst.promise;
-      } else {
-        secondCreated.resolve();
-        await releaseSecond.promise;
-      }
-      return child;
+    const reserve = f.schedules.event.bind(f.schedules);
+    const both = Promise.withResolvers<void>();
+    let count = 0;
+    vi.spyOn(f.schedules, 'event').mockImplementation(async (...args) => {
+      if (++count === 2) both.resolve();
+      await both.promise;
+      return reserve(...args);
     });
-    const native = vi.spyOn(getControlStoreWorkerClient(), 'transition');
-    const first = f.admit();
-    let second: ReturnType<typeof f.admit> | undefined;
-    try {
-      await firstCreated.promise;
-      second = f.admit({ input: 'This losing input must not replace the original event.' });
-      await secondCreated.promise;
-      // Both public callers passed the absent-join check; neither scheduler request was submitted yet.
-      expect(findExternalTriggerAdmission(f.db, f.schedule.id, f.dependencies.eventKey)).toBeNull();
-      expect(
-        native.mock.calls.filter(
-          ([database, transition]) =>
-            database === `core:${f.db.sqlite.name}` &&
-            'kind' in transition &&
-            transition.kind === 'scheduler-work'
-        )
-      ).toHaveLength(0);
-      releaseFirst.resolve();
-      const winner = await first;
-      expect(winner.duplicate).toBe(false);
-      expect(readScheduledAdmissionText(f.db, winner.entry)).toBe(f.dependencies.input);
-      releaseSecond.resolve();
-      const duplicate = await second;
-      expect(duplicate).toEqual({ ...winner, duplicate: true });
-      const schedulerCalls = native.mock.calls.filter(
-        ([database, transition]) =>
-          database === `core:${f.db.sqlite.name}` &&
-          'kind' in transition &&
-          transition.kind === 'scheduler-work'
-      );
-      expect(schedulerCalls).toHaveLength(2);
-      const losingTransition = schedulerCalls[1]![1];
-      if (!('kind' in losingTransition) || losingTransition.kind !== 'scheduler-work')
-        throw new Error('The losing event did not submit a scheduler transition.');
-      const losing = losingTransition.input;
-      expect(losing.mode).toBe('create');
-      if (losing.mode !== 'create') throw new Error('The losing event did not submit admission.');
-      expect(losing.entry.threadId).toBe(children[1]);
-      // Observe the real native losing transition, not only the service's duplicate recovery result.
-      await expect(
-        native.mock.results[native.mock.calls.indexOf(schedulerCalls[1]!)]!.value
-      ).rejects.toMatchObject({
-        code: 'recovery_required',
-        status: 409,
-      });
-      expect(() => requireSchedulerAdmissionEntry(f.db, losing.entry.queueEntryId)).toThrow();
-      expect(f.store.listThreadTurns(f.schedule.workspaceId, children[1]!)).toEqual([]);
-      expect(findExternalTriggerAdmission(f.db, f.schedule.id, f.dependencies.eventKey)).toEqual(
-        winner.admission
-      );
-      expect(requireSchedulerAdmissionEntry(f.db, winner.entry.queueEntryId)).toEqual(winner.entry);
-      expect(queueCount(f.db)).toBe(before + 1);
-    } finally {
-      releaseFirst.resolve();
-      releaseSecond.resolve();
-      await Promise.allSettled([first, ...(second ? [second] : [])]);
-    }
+    const create = vi.spyOn(f.store, 'createThread');
+    const [first, second] = await Promise.all([f.admit(), f.admit({ input: 'Changed input' })]);
+    expect(first.admission).toEqual(second.admission);
+    expect(first.duplicate).not.toBe(second.duplicate);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(queueCount(f.db)).toBe(2);
+    expect(await f.event()).toMatchObject({
+      queueEntryId: first.admission.queueEntryId,
+      outcome: { kind: 'accepted' },
+      snapshot: { threadId: first.turn.threadId },
+    });
   });
 
   it('isolates two events in fresh shared child Threads while the first case is pending', async () => {
@@ -711,7 +699,7 @@ describe('bounded scheduled poll event admission', () => {
         goalId: null,
         taskId: null,
       });
-      expect(result.turn.agentSessionId ?? null).toBeNull();
+      expect(result.turn).not.toHaveProperty('agentSessionId');
       expect(result.turn.items).toEqual([]);
       expect(result.entry.triggerActor).toEqual(f.schedule.actor);
       expect(result.admission.sourceTurnId).toBe(f.source.turnId);
@@ -723,9 +711,20 @@ describe('bounded scheduled poll event admission', () => {
   });
 
   it('returns immutable original work after a later retargeted poll, Store/SQLite reopen and command receipt expiry', async () => {
-    const f = await fixture();
-    const first = await f.admit();
-    const source = await f.nextPoll();
+    const f = await fixture({ retarget: true });
+    const { entry, turn, source: prior } = f.original!;
+    const first = {
+      entry,
+      turn,
+      admission: {
+        scheduleId: f.schedule.id,
+        sourceTurnId: prior.turnId,
+        queueEntryId: entry.queueEntryId,
+        eventKey: f.dependencies.eventKey,
+      },
+    };
+    const source = f.source;
+    expect(source.threadId).not.toBe(prior.threadId);
     const sourceRow = f.db.sqlite
       .prepare(
         'SELECT enqueued_at AS enqueuedAt FROM scheduler_admission_entries WHERE turn_id = ?'
@@ -759,20 +758,17 @@ describe('bounded scheduled poll event admission', () => {
   it.each(['failed', 'interrupted'] as const)(
     'never relaunches accepted %s work',
     async (status) => {
-      const f = await fixture();
-      const first = await f.admit();
-      f.db.sqlite
-        .prepare(
-          "UPDATE scheduler_admission_entries SET status = 'admitted' WHERE queue_entry_id = ?"
-        )
-        .run(first.entry.queueEntryId);
-      await f.store.updateTurn(first.turn.id, { status, completedAt: '2026-10-18T00:01:00.000Z' });
+      const f = await fixture({ priorStatus: status });
+      const first = f.original!;
       const createTurn = vi.spyOn(f.store, 'createTurn');
       const repeated = await f.admit({ input: 'Try a replacement' });
       expect(repeated.turn.status).toBe(status);
-      expect(repeated.admission).toEqual(first.admission);
+      expect(repeated.admission).toMatchObject({
+        queueEntryId: first.entry.queueEntryId,
+        sourceTurnId: first.source.turnId,
+      });
       expect(createTurn).not.toHaveBeenCalled();
-      expect(queueCount(f.db)).toBe(2);
+      expect(queueCount(f.db)).toBe(3);
     }
   );
 
@@ -792,20 +788,19 @@ describe('bounded scheduled poll event admission', () => {
   });
 
   it('retains accepted work with an unknown execution outcome without another admission', async () => {
-    const f = await fixture();
-    const first = await f.admit();
+    const f = await createScheduleFixture();
+    await f.enable();
+    const [slot] = await f.schedules.collectScanCandidates(f.now());
+    const first = await queueHistoricalEvent(
+      f.schedules,
+      f.store,
+      slot!,
+      'mail:message-1',
+      'Original brief',
+      'test-backend'
+    );
     const sessionId = allocateEntityId('as');
-    await f.store.createAgentSession({
-      id: sessionId,
-      agentId: first.entry.requestedAgentId,
-      workspaceId: first.entry.workspaceId,
-      threadId: first.entry.threadId,
-      status: 'busy',
-      message: null,
-      createdAt: '2026-10-18T00:00:01.000Z',
-      updatedAt: '2026-10-18T00:00:01.000Z',
-    });
-    recordTestExecutionAttempt(f.db, {
+    recordTestExecutionAttempt(f.coreDb, {
       entry: first.entry,
       attemptId: testEntityId('attempt', first.turn.id),
       agentSessionId: sessionId,
@@ -815,24 +810,30 @@ describe('bounded scheduled poll event admission', () => {
       operationId: 'unknown-case-operation',
       now: () => '2026-10-18T00:00:01.000Z',
     });
-    await f.store.updateTurn(first.turn.id, { status: 'running', agentSessionId: sessionId });
+    await f.store.updateTurn(first.turn.id, { status: 'running' });
     const createTurn = vi.spyOn(f.store, 'createTurn');
-    expect((await f.admit()).admission).toEqual(first.admission);
+    const replay = await f.schedules.event(f.workspaceId, {
+      ...first.input,
+      prompt: 'Do not replace',
+    });
+    expect(replay).toEqual(first.record);
+    expect(requireSchedulerAdmissionEntry(f.coreDb, first.entry.queueEntryId).turnId).toBe(
+      first.turn.id
+    );
     expect(createTurn).not.toHaveBeenCalled();
-    expect(queueCount(f.db)).toBe(2);
+    expect(queueCount(f.coreDb)).toBe(2);
   });
 
   it('returns recovery_required when the accepted queue is corrupt during publication failure handling', async () => {
     const f = await fixture();
     vi.spyOn(f.store, 'createTurn').mockImplementation(() => {
       f.db.sqlite
-        .prepare(
-          "UPDATE scheduler_admission_entries SET workspace_id = ? WHERE queue_entry_id IN (SELECT response_id FROM idempotency_requests WHERE command_name = 'scheduler.external-trigger.admit')"
-        )
-        .run(allocateEntityId('ws'));
+        .prepare('UPDATE scheduler_admission_entries SET workspace_id = ? WHERE turn_id<>?')
+        .run(allocateEntityId('ws'), f.source.turnId);
       throw new Error('injected accepted-history damage');
     });
-    await expect(f.admit()).rejects.toMatchObject({ code: 'recovery_required' });
+    await expect(f.admit()).rejects.toThrow('injected accepted-history damage');
+    expect((await f.event())?.outcome).toBeNull();
     const createThread = vi.spyOn(f.store, 'createThread');
     await expect(f.admit()).rejects.toMatchObject({ code: 'recovery_required' });
     expect(createThread).not.toHaveBeenCalled();
@@ -841,18 +842,21 @@ describe('bounded scheduled poll event admission', () => {
 
   it('rolls back both queue and join under a read-only Main and retries the same request', async () => {
     const f = await fixture();
-    f.db.sqlite.exec(
-      "CREATE TRIGGER reject_external BEFORE INSERT ON idempotency_requests WHEN NEW.command_name = 'scheduler.external-trigger.admit' BEGIN SELECT RAISE(ABORT, 'injected join refusal'); END"
-    );
-    f.db.sqlite.pragma('query_only = ON');
-    const refused = f.admit();
-    await expect(refused).rejects.toBeInstanceOf(ControlStoreWorkerError);
-    await expect(refused).rejects.toMatchObject({ code: 'constraint', commit: 'not-committed' });
-    expect(findExternalTriggerAdmission(f.db, f.schedule.id, f.dependencies.eventKey)).toBeNull();
-    expect(queueCount(f.db)).toBe(1);
-    f.db.sqlite.pragma('query_only = OFF');
-    f.db.sqlite.exec('DROP TRIGGER reject_external');
-    f.db.sqlite.pragma('query_only = ON');
+    const ws = openWorkspaceDb(f.root, f.schedule.workspaceId);
+    try {
+      ws.sqlite.exec(
+        "CREATE TRIGGER reject_external BEFORE INSERT ON recurring_occurrences WHEN NEW.kind='event' BEGIN SELECT RAISE(ABORT,'injected event refusal'); END"
+      );
+      f.db.sqlite.pragma('query_only = ON');
+      const refused = f.admit();
+      await expect(refused).rejects.toBeInstanceOf(ControlStoreWorkerError);
+      await expect(refused).rejects.toMatchObject({ code: 'sql-failed', commit: 'not-committed' });
+      expect(await f.event()).toBeNull();
+      expect(queueCount(f.db)).toBe(1);
+      ws.sqlite.exec('DROP TRIGGER reject_external');
+    } finally {
+      ws.sqlite.close();
+    }
     const accepted = await f.admit();
     expect(accepted.duplicate).toBe(false);
     expect(accepted.admission.eventKey).toBe(f.dependencies.eventKey);
@@ -913,17 +917,18 @@ describe('bounded scheduled poll event admission', () => {
     expect(retained.inputHash).toMatch(/^sha256:[a-f0-9]{64}$/);
   });
 
-  it('does not retry canonical publication after queue acceptance', async () => {
+  it('restores canonical publication from the original queue after lost acknowledgement', async () => {
     const f = await fixture();
-    const createTurn = vi.spyOn(f.store, 'createTurn').mockImplementation(() => {
-      throw new Error('injected publication failure');
-    });
-    await expect(f.admit()).rejects.toMatchObject({ code: 'recovery_required' });
-    expect(
-      findExternalTriggerAdmission(f.db, f.schedule.id, f.dependencies.eventKey)
-    ).not.toBeNull();
-    await expect(f.admit()).rejects.toMatchObject({ code: 'recovery_required' });
-    expect(createTurn).toHaveBeenCalledTimes(1);
+    const createTurn = vi
+      .spyOn(f.store, 'createTurn')
+      .mockRejectedValueOnce(new Error('injected publication failure'));
+    await expect(f.admit()).rejects.toThrow();
+    const pending = await f.event();
+    expect(pending?.outcome).toBeNull();
+    const repaired = await f.admit();
+    expect(repaired.entry.queueEntryId).toBe(pending!.queueEntryId);
+    expect(repaired.turn.id).toBe(pending!.turnId);
+    expect(createTurn).toHaveBeenCalledTimes(2);
     expect(queueCount(f.db)).toBe(2);
   });
 
@@ -933,7 +938,6 @@ describe('bounded scheduled poll event admission', () => {
       const f = await fixture();
       const first = await f.admit();
       if (damage === 'missing') {
-        await shutdownControlStoreWorkerClient();
         const db = openWorkspaceDb(f.root, first.entry.workspaceId);
         try {
           // Deliberate canonical-history loss after acknowledged admission, never successful setup.
@@ -965,9 +969,7 @@ describe('bounded scheduled poll event admission', () => {
       status: 'interrupted',
       completedAt: '2026-10-18T00:01:00.000Z',
     });
-    expect(inspectExternalTriggerAdmission(f.db, earlier, first.admission).turn.status).toBe(
-      'interrupted'
-    );
+    expect((await f.admit({ store: earlier })).turn.status).toBe('interrupted');
   });
 
   it.each([
@@ -1073,8 +1075,14 @@ describe('bounded scheduled poll event admission', () => {
         ...source,
         triggerActor: { ...source.triggerActor, id: allocateEntityId('auto') },
       };
-    if (reason === 'missing-occurrence')
-      f.db.sqlite.prepare('DELETE FROM recurring_occurrences').run();
+    if (reason === 'missing-occurrence') {
+      const ws = openWorkspaceDb(f.root, f.schedule.workspaceId);
+      try {
+        ws.sqlite.prepare('DELETE FROM recurring_occurrences').run();
+      } finally {
+        ws.sqlite.close();
+      }
+    }
     if (reason === 'closed-workspace')
       await getControlStoreWorkerClient().closeWorkspaceMutations(
         f.schedules.coreDb.dataRoot,

@@ -1,13 +1,17 @@
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { deriveEntityId } from '@openkit/protocol';
 import { onTestFinished } from 'vitest';
 import { createInMemoryRuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { AutomationStore } from '../lib/automation-store.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { publishOccurrence } from '../runtime/recurring-schedule-service.js';
 import type { TurnExecutor } from '../runtime/types.js';
-import { findSchedulerAdmissionForStart } from '../scheduler-records.js';
+import {
+  createSchedulerAdmissionEntry,
+  findSchedulerAdmissionForStart,
+} from '../scheduler-records.js';
 import { openWorkspaceDb } from '../storage/db.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './agent-environment.js';
 import { ensureLocalUser } from './local-user.js';
@@ -115,4 +119,64 @@ export async function createScheduleFixture() {
       instant = value;
     },
   };
+}
+
+/** Exercise dispatch or replay from a historical event without claiming a live poll Worker. */
+export async function queueHistoricalEvent(
+  schedules: AutomationStore,
+  store: Publication['store'],
+  slot: Parameters<typeof publishOccurrence>[1],
+  eventKey: string,
+  prompt: string,
+  backendId: string
+) {
+  const { workspaceId, scheduleId } = slot;
+  const source = await queueTestOccurrence(schedules, store, slot);
+  const thread = await store.createThread(
+    workspaceId,
+    'Isolated event case',
+    undefined,
+    'conversation',
+    {
+      visibility: 'workspace',
+      threadSource: 'worker',
+      parentThreadId: source.threadId,
+    }
+  );
+  const input = {
+    scheduleId,
+    sourceTurnId: source.turnId,
+    queueEntryId: source.queueEntryId,
+    threadId: thread.id,
+    eventKey,
+    prompt,
+  };
+  const r = await schedules.event(workspaceId, input);
+  const entry = createSchedulerAdmissionEntry(schedules.coreDb, {
+    backendId,
+    workspaceId,
+    threadId: thread.id,
+    turnId: r.turnId,
+    requestId: r.requestId,
+    queueEntryId: r.queueEntryId,
+    requestedAgentId: source.requestedAgentId,
+    triggerActor: r.snapshot.actor,
+    profileRef: r.snapshot.profileId ?? null,
+    modelId: r.snapshot.modelId ?? null,
+    workerStorageChoice: { kind: 'fresh', goalId: null, taskId: null },
+    inputRef: {
+      owner: { kind: 'workspace', workspaceId },
+      inputId: deriveEntityId('it', ['task-user', r.turnId]),
+      digest: r.inputDigest,
+    },
+  });
+  const record = await publishOccurrence(
+    scheduleDependencies(schedules, store),
+    r,
+    () => r.createdAt
+  );
+  if (record.outcome?.kind !== 'accepted')
+    throw new Error('Expected recovery of the original event queue.');
+  const turn = store.getTurnById(entry.turnId);
+  return { source, thread, entry, turn, record, input };
 }
