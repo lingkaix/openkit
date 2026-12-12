@@ -78,6 +78,10 @@
       "state": "active",
       "digest": "sha256:57c59e32c7ba894adcf16f6c5cfb8dde81b89154eec9da175b1042ff68f9a352"
     },
+    "agent.start": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "app-update.preflight": {
       "stability": "settled",
       "state": "active",
@@ -500,12 +504,12 @@
     "goal.completion.accept": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:4ae34c2ece37be668357e8798ad7454c9ea8580ad140643b1873e0d6a707db0d"
+      "digest": "sha256:b5c5d739bb031d4a44af11c1961987629727e12ecbd1a9e7ef306dd8d612cae8"
     },
     "goal.create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:d0cdd6f5fe4baee75e92a49ecf810d3b7a5becf3bc986a586b030976c1f8d0e0"
+      "digest": "sha256:5cbae9ed38de191b836e41e621e388099d337814bfbfbb1a5bbcc8c53034275c"
     },
     "goal.intent.revise": {
       "stability": "release-coupled",
@@ -514,7 +518,7 @@
     "goal.plan.approve": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:f046d5a82eb69584d3e7424cf8f4b35bba3afa1ce2883d209f003f04010d17ef"
+      "digest": "sha256:83551aac7398cbfa5346c17f2549d1842c8bc1d40fdec6c56b03a5419e2612cd"
     },
     "goal.plan.propose": {
       "stability": "release-coupled",
@@ -523,7 +527,7 @@
     "goal.read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:1776f4e91f2d2b670c5d1ccca54bd9aeb9bc0d51c7bfdf1cc902916947c9384d"
+      "digest": "sha256:2e0119d83508eadcf559a80723c952659d70c354044df67f4452e9e113797bc6"
     },
     "kernel.apps.create": {
       "stability": "release-coupled",
@@ -1508,7 +1512,7 @@
     "workspace.deleted-recover": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:1076a0bb1cfc599030b62486d82d0b37b4ccbf3ffa574c4d88c262dad4a40ac3"
+      "digest": "sha256:f56fa3609059439993a9de1f2fb79294916e564cbf2ac84253d32c48dc10417d"
     },
     "workspace.export": {
       "stability": "release-coupled",
