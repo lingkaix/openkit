@@ -39,9 +39,9 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { getVaultInjectionPlan, listVaultInjectionPlans } from '../vault-injection-plans.js';
 import { listVaultInjectionReceipts } from '../vault-injection-receipts.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createLockedVaultBackend, VaultBackendError } from './vault-backend.js';
 import { createEncryptedFileVaultBackend } from './vault-encrypted-file-backend.js';
 import { createVaultGrant, getVaultGrant, revokeVaultGrant } from './vault-grants.js';
@@ -1319,44 +1319,66 @@ describe('reviewed Workspace grant to User Login material boundary', () => {
     }
   );
 
-  it('withholds material when the actual Workspace Use publication scope cannot open', async () => {
-    const f = await reviewedLoginUseFixture();
-    const dbPath = workspaceDbPath(f.dataRoot, f.workspaceDb.workspaceId);
-    const dbDirectory = join(dbPath, '..');
-    const heldDirectory = `${dbDirectory}.use-publication-fault`;
-    let obstructed = false;
-    const prepared = vi.spyOn(f.backend, 'resolve');
-    let restorePublication = () => {};
-    try {
-      await shutdownControlStoreWorkerClient();
-      const use = vi.spyOn(getControlStoreWorkerClient(), 'vault');
-      restorePublication = () => use.mockRestore();
-      // Deliberate private-fixture filesystem fault after valid consent; no SQL or writer reply is replaced.
-      renameSync(dbDirectory, heldDirectory);
-      obstructed = true;
-      mkdirSync(dbPath, { recursive: true });
-      expect(await loginUseOutcome(f.resolve(), f.material)).toEqual({ ok: false, matches: false });
-      expect(prepared).toHaveBeenCalledOnce();
-      expect(
-        use.mock.calls.some(
-          ([db, kind, input]) =>
-            db === f.workspaceDb &&
-            kind === 'use-create' &&
-            (input as { outcome?: unknown }).outcome === 'succeeded'
-        )
-      ).toBe(true);
-      expect(listVaultUseRecords(f.workspaceDb).some((use) => use.outcome === 'succeeded')).toBe(
-        false
-      );
-    } finally {
-      await shutdownControlStoreWorkerClient();
-      restorePublication();
-      prepared.mockRestore();
-      if (obstructed) {
-        rmSync(dbDirectory, { recursive: true, force: true });
-        renameSync(heldDirectory, dbDirectory);
+  it.each(['grant read', 'Use publication'] as const)(
+    'withholds material when the Workspace store cannot open for %s',
+    async (stage) => {
+      const f = await reviewedLoginUseFixture();
+      const dbPath = workspaceDbPath(f.dataRoot, f.workspaceDb.workspaceId);
+      const dbDirectory = join(dbPath, '..');
+      const heldDirectory = `${dbDirectory}.use-publication-fault`;
+      let obstructed = false;
+      const resolve = f.backend.resolve.bind(f.backend);
+      const prepared = vi.spyOn(f.backend, 'resolve');
+      let restorePublication = () => {};
+      try {
+        await shutdownControlStoreWorkerClient();
+        const use = vi.spyOn(getControlStoreWorkerClient(), 'vault');
+        restorePublication = () => use.mockRestore();
+        const obstruct = () => {
+          renameSync(dbDirectory, heldDirectory);
+          obstructed = true;
+          mkdirSync(dbPath, { recursive: true });
+        };
+        if (stage === 'grant read') obstruct();
+        else {
+          // Let the real owner authorize and prepare material, then prevent the native Use commit.
+          prepared.mockImplementationOnce((input) => {
+            const material = resolve(input);
+            obstruct();
+            return material;
+          });
+        }
+        expect(await loginUseOutcome(f.resolve(), f.material)).toEqual({
+          ok: false,
+          matches: false,
+        });
+        expect(obstructed).toBe(true);
+        const submissions = use.mock.calls.filter(([, kind]) => kind === 'use-create');
+        if (stage === 'grant read') {
+          expect(prepared).not.toHaveBeenCalled();
+          expect(submissions.length).toBe(0);
+        } else {
+          expect(prepared).toHaveBeenCalledOnce();
+          expect(
+            submissions.some(
+              ([db, , input]) =>
+                db === f.workspaceDb && (input as { outcome?: unknown }).outcome === 'succeeded'
+            )
+          ).toBe(true);
+        }
+        expect(listVaultUseRecords(f.workspaceDb).some((use) => use.outcome === 'succeeded')).toBe(
+          false
+        );
+      } finally {
+        await shutdownControlStoreWorkerClient();
+        restorePublication();
+        prepared.mockRestore();
+        if (obstructed) {
+          rmSync(dbDirectory, { recursive: true, force: true });
+          renameSync(heldDirectory, dbDirectory);
+        }
+        await f.close();
       }
-      await f.close();
     }
-  });
+  );
 });

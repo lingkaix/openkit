@@ -26,6 +26,7 @@ import {
   readPolicyStatementUseCount,
 } from '../policy/permission-decisions.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createVaultGrant, getVaultGrant, listVaultGrants } from '../vault/vault-grants.js';
 import {
   createVaultReference,
@@ -38,7 +39,6 @@ import {
   createVaultInjectionReceipt,
   getVaultInjectionReceipt,
 } from '../vault-injection-receipts.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { getWorkspaceMember } from '../workspace-sharing.js';
 import {
   getControlStoreWorkerClient,
@@ -693,7 +693,7 @@ describe('departed User owner withdrawal', () => {
     );
   });
 
-  it('initializes a cold User evidence home natively before the first finite-use gate', async () => {
+  it('records the first cold User decision and Audit at the finite-use withdrawal gate', async () => {
     const f = await fixture({ coldUserHome: true });
     await installPolicy(f, 'gate', 1);
     const binding = readAdmittedPolicyDocument(
@@ -705,14 +705,9 @@ describe('departed User owner withdrawal', () => {
       state: 'active',
       lifetime: { uses: 1 },
     });
-    // Only a missing real schema proves first-use initialization. No table is dropped or replaced.
-    expect(
-      f.userDb.sqlite
-        .prepare(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('permission_decisions', 'audit_events')"
-        )
-        .all()
-    ).toEqual([]);
+    // User Vault authority initializes the schema, not a Policy decision or its Audit.
+    expect(listUserPermissionDecisions(f.userDb)).toEqual([]);
+    expect(listSqliteAuditEvents(f.userDb.sqlite)).toEqual([]);
     const beforeReferences = listVaultReferences(f.coreDb);
     f.coreDb.sqlite.pragma('query_only = ON');
     f.userDb.sqlite.pragma('query_only = ON');
@@ -1105,16 +1100,12 @@ describe('personal Login metadata operations', () => {
     }
   );
 
-  it('initializes the cold actual User evidence home on its first Login request', async () => {
+  it('records the first cold User decision and Audit at the Login gate', async () => {
     const f = await loginFixture({ coldUserHome: true });
     await installPolicy(f, 'gate', 1, 'vault.login-quarantine');
-    expect(
-      f.userDb.sqlite
-        .prepare(
-          "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('permission_decisions','audit_events')"
-        )
-        .all()
-    ).toEqual([]);
+    // User Vault authority initializes the schema, not a Policy decision or its Audit.
+    expect(listUserPermissionDecisions(f.userDb)).toEqual([]);
+    expect(listSqliteAuditEvents(f.userDb.sqlite)).toEqual([]);
     f.coreDb.sqlite.pragma('query_only = ON');
     f.userDb.sqlite.pragma('query_only = ON');
     const openActual = databases.openUserDb;
