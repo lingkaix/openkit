@@ -51,6 +51,7 @@ import { shutdownControlStoreWorkerClient } from './storage/control-store-worker
 import type { CoreDb } from './storage/db.js';
 import { openCoreDb, openWorkspaceDb } from './storage/db.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
+import { readTurnSandboxRun } from './storage/turn-launch-records.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './test-support/agent-environment.js';
 import {
   type CreateAppOptions,
@@ -63,6 +64,7 @@ import { admitTestNativeEnvironmentForRoot } from './test-support/native-environ
 import { createNativeTaskAdmissionFixture } from './test-support/native-task-admission.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { disposeTestStore } from './test-support/store.js';
+import { admitTestWorkerTurn } from './test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { admitPlacementTestMember } from './test-support/workspace-membership-location.js';
 
@@ -86,6 +88,7 @@ function testProviderRegistry(): ProviderRegistry {
 
 /** Minimal turn executor that records route calls and applies deterministic turn transitions. */
 class RecordingTurnExecutor implements TurnExecutor {
+  public readonly usesSandboxTurnAdmission = true;
   public readonly capabilities: TurnExecutor['capabilities'];
   public readonly eventFamilies: TurnExecutor['eventFamilies'] = [];
   public interruptCalls = 0;
@@ -175,17 +178,7 @@ class RecordingTurnExecutor implements TurnExecutor {
     if (!this.coreDb || !this.executionBackend || !context.attemptId || !context.agentSessionId)
       throw new Error('Modeled Turn has no exact Core preparation.');
     const turn = store.getTurnById(turnId);
-    const timestamp = new Date().toISOString();
-    await store.createAgentSession({
-      id: context.agentSessionId,
-      agentId: turn.agentId!,
-      workspaceId: workspaceIdForOwner(turn.owner),
-      threadId: turn.threadId,
-      status: 'busy',
-      message: null,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    });
+    admitTestWorkerTurn(store, turn, context.agentSessionId, { attemptId: context.attemptId });
     const attempt = await recordSchedulerExecutionOperation(this.coreDb, {
       attemptId: context.attemptId,
       operationId: `recording:${turnId}`,
@@ -461,10 +454,17 @@ async function createNativeTurnFixture(slug: string) {
     native,
     async waitForLaunch(turnId: string) {
       await native.executionFor(turnId).launched.promise;
-      const session = store.getAgentSession(store.getTurnById(turnId).agentSessionId!);
-      const index = submissions.mock.calls.findIndex(
-        ([input]) => input.inputRef === session.environmentPackageSnapshotId
-      );
+      const db = openWorkspaceDb(dataRoot, workspaceId);
+      const turn = store.getTurnById(turnId);
+      let packageId: string;
+      try {
+        const run = readTurnSandboxRun(db.sqlite, { workspaceId, threadId: turn.threadId, turnId });
+        if (!run) throw new Error('Missing T1 for the launched Worker.');
+        packageId = run.launch.packageSnapshotId;
+      } finally {
+        db.sqlite.close();
+      }
+      const index = submissions.mock.calls.findIndex(([input]) => input.inputRef === packageId);
       expect(index).toBeGreaterThanOrEqual(0);
       const result = submissions.mock.results[index]!;
       if (result.type !== 'return') throw new Error('Native submit did not return its promise.');
@@ -675,7 +675,7 @@ describe('generic turn routes', () => {
     });
   });
 
-  it('omits AgentSession identity from ordinary turn reads while the durable Turn retains it', async () => {
+  it('keeps the original launch out of ordinary Turn reads', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-native-http-'));
     onTestFinished(async () => {
       await shutdownControlStoreWorkerClient();
@@ -686,19 +686,12 @@ describe('generic turn routes', () => {
       'ws_00000000-0000-7000-8000-000000000001',
       'th_00000000-0000-7000-8000-000000000001',
       'Hide AgentSession identity',
-      LOCAL_ACTOR
+      LOCAL_ACTOR,
+      null,
+      { status: 'pending', executorKind: 'worker', agentId: 'agent_codex_host' }
     );
-    await store.createAgentSession({
-      id: 'as_00000000-0000-7271-8ba3-bea82b217022',
-      agentId: 'agent_codex_host',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      status: 'ready',
-      message: null,
-      createdAt: turn.startedAt!,
-      updatedAt: turn.startedAt!,
-    });
-    await store.updateTurn(turn.id, { agentSessionId: 'as_00000000-0000-7271-8ba3-bea82b217022' });
+    const launchId = 'as_00000000-0000-7271-8ba3-bea82b217022';
+    admitTestWorkerTurn(store, turn, launchId);
     const app = createApp({ store, turnExecutor: new RecordingTurnExecutor() });
 
     const response = await app.request('/api/app/operations/turn.read', {
@@ -714,13 +707,8 @@ describe('generic turn routes', () => {
 
     expect(response.status).toBe(200);
     expect(JSON.stringify(body)).not.toContain('agentSessionId');
-    expect(
-      store.getTurn(
-        'ws_00000000-0000-7000-8000-000000000001',
-        'th_00000000-0000-7000-8000-000000000001',
-        turn.id
-      ).agentSessionId
-    ).toBe('as_00000000-0000-7271-8ba3-bea82b217022');
+    expect(JSON.stringify(body)).not.toContain(launchId);
+    expect(store.getTurnLineage(turn)?.launchId).toBe(launchId);
   });
 
   it('does not read a turn through a different workspace or thread path', async () => {

@@ -8,6 +8,7 @@ import { shutdownControlStoreWorkerClient } from './storage/control-store-worker
 import { createApp } from './test-support/app.js';
 import { createDemoStore } from './test-support/demo-store.js';
 import { testEntityId } from './test-support/entity-ids.js';
+import { admitTestWorkerTurn } from './test-support/thread-session-report.js';
 
 /**
  * Parses a complete SSE response body into JSON event payloads.
@@ -410,8 +411,14 @@ describe('turn event routes', () => {
     expect(ApiErrorSchema.parse(await res.json()).code).toBe('not_found');
   });
 
-  it('omits AgentSession identity from ordinary SSE while retained events may still carry it', async () => {
-    const store = await createDemoStore();
+  it('keeps the original launch out of ordinary SSE', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-turn-event-routes-'));
+    onTestFinished(async () => {
+      await shutdownControlStoreWorkerClient();
+      closeWorkspaceProductReadHandles(dataRoot);
+      rmSync(dataRoot, { recursive: true, force: true });
+    });
+    const store = await createDemoStore({ dataRoot });
     const app = createApp({ store });
     const thread = await store.createThread(
       'ws_00000000-0000-7000-8000-000000000001',
@@ -424,29 +431,12 @@ describe('turn event routes', () => {
       {
         kind: 'user',
         id: 'usr_00000000-0000-7000-8000-000000000001',
-      }
+      },
+      null,
+      { status: 'pending', executorKind: 'worker', agentId: 'agent_codex_host' }
     );
-    const agentSession = await store.createAgentSession({
-      id: 'as_00000000-0000-7271-8ba3-bea82b217022',
-      agentId: 'agent_codex_host',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      threadId: thread.id,
-      status: 'busy',
-      message: null,
-      createdAt: turn.startedAt ?? new Date().toISOString(),
-      updatedAt: turn.startedAt ?? new Date().toISOString(),
-    });
-    const hiddenTurn = await store.updateTurn(turn.id, { agentSessionId: agentSession.id });
-    store.emitTurnEvent(
-      turn.id,
-      await store.persistTurnEvent(turn.id, {
-        event: 'agent.session.updated',
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: thread.id,
-        turnId: turn.id,
-        data: { type: 'agent-session-updated', agentSession },
-      })
-    );
+    const launchId = 'as_00000000-0000-7271-8ba3-bea82b217022';
+    const hiddenTurn = admitTestWorkerTurn(store, turn, launchId);
     store.emitTurnEvent(
       turn.id,
       await store.persistTurnEvent(turn.id, {
@@ -481,12 +471,12 @@ describe('turn event routes', () => {
     expect(JSON.stringify(events)).not.toContain('agentSessionId');
     expect(JSON.stringify(events)).not.toContain('agent-session-updated');
     expect(JSON.stringify(events)).not.toContain('agent.session.updated');
-    expect(
-      store.getTurnEvents(turn.id).some((event) => event.event === 'agent.session.updated')
-    ).toBe(true);
-    expect(
-      store.getTurn('ws_00000000-0000-7000-8000-000000000001', thread.id, turn.id).agentSessionId
-    ).toBe('as_00000000-0000-7271-8ba3-bea82b217022');
+    expect(events.map((event) => SseEventEnvelopeSchema.parse(event).event)).toEqual([
+      'turn.updated',
+      'turn.completed',
+    ]);
+    expect(JSON.stringify(events)).not.toContain(launchId);
+    expect(store.getTurnLineage(turn)?.launchId).toBe(launchId);
   });
 });
 
