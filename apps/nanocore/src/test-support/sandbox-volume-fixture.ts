@@ -8,6 +8,7 @@ import {
   createWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
   reserveWorkerStorageAttachment,
+  type WorkerStorageLayout,
 } from '../runtime/worker-storage-binding-records.js';
 import type { SandboxVolumeAllocationInput } from '../runtime/worker-storage-bindings.js';
 import type { CoreDb } from '../storage/db.js';
@@ -97,16 +98,24 @@ export function setTestNanoHostCensusNonempty(
 
 type HarnessInput = Parameters<typeof createNanoHostHarnessRuntime>[1];
 
+type TestVolume =
+  | { storageRef: string; revision: number }
+  | {
+      workspaceId: string;
+      threadId: string;
+      responsibleUserId: string;
+      agentSessionId: string;
+      layout: WorkerStorageLayout;
+    };
+
 /** Test setup only: stage the real V1+Allocating and S1 owner writes before registering a Harness. */
 export async function createTestHarnessOnReadySandbox(
   coreDb: CoreDb,
   writer: Parameters<typeof createNanoHostHarnessRuntime>[0],
   runtime: HarnessInput,
-  released?: { storageRef: string; revision: number }
+  volume?: TestVolume
 ): Promise<void> {
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-    prepareTestReadySandbox(sqlite, runtime, released)
-  );
+  mutateAdmittedTestNanoHost(coreDb, (sqlite) => prepareTestReadySandbox(sqlite, runtime, volume));
   await createNanoHostHarnessRuntime(writer, runtime);
 }
 
@@ -114,7 +123,7 @@ export async function createTestHarnessOnReadySandbox(
 export function prepareTestReadySandbox(
   sqlite: Database.Database,
   runtime: HarnessInput,
-  released?: { storageRef: string; revision: number }
+  volume?: TestVolume
 ): void {
   if (
     sqlite
@@ -154,8 +163,9 @@ export function prepareTestReadySandbox(
       platform: { architecture: 'amd64', os: 'linux' },
       targets: [{ target: '/workspace' }],
     },
+    ...(volume && 'workspaceId' in volume ? volume : {}),
   };
-  const idle = released ?? createWorkerStorageBinding(owner, facts);
+  const idle = volume && 'storageRef' in volume ? volume : createWorkerStorageBinding(owner, facts);
   const attachment = reserveWorkerStorageAttachment(owner, {
     ...facts,
     storageRef: idle.storageRef,

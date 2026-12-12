@@ -17,23 +17,19 @@ import type { Actor } from '../auth/identity.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import type { FsStore } from '../lib/store.js';
-import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
-import { closeSchedulerExecutionAttemptWithoutEffects } from '../runtime/execution-attempts.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
+import { openNanoHostAgentSessionBinding } from '../runtime/nanohost-harness.js';
 import { readAdmittedWorkerImageEnvironment } from '../runtime/worker-image-settlements.js';
 import {
-  activateWorkerStorageAttachment,
-  createAndReserveWorkerStorageAttachment,
+  getWorkerStorageBindingForSandbox,
   type WorkerStorageLayout,
 } from '../runtime/worker-storage-bindings.js';
-import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
@@ -41,14 +37,14 @@ import {
 } from '../test-support/admitted-nanohost.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
-import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { joinTestHarnessRun } from '../test-support/nanohost-harness.js';
 import {
   recordTestNativeRuntimeTarget,
   seedTestNativeImageSettlement,
 } from '../test-support/native-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
-import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   type CreateWorkerEnvironmentActivationInput,
@@ -930,127 +926,60 @@ async function createResidentFixture(): Promise<ResidentFixture> {
   });
   const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
   const workspaceId = workspace.id;
-  const scope = nativeProductScope(coreDb.dataRoot, { kind: 'workspace', workspaceId });
-  await getControlStoreWorkerClient().open({
-    database: `workspace:${scope.path}`,
-    path: scope.path,
-    dataRoot: coreDb.dataRoot,
-    create: false,
-    initialize: 'workspace',
-    productOwner: scope.owner,
-    contentMount: scope.contentMount,
-  });
   const agentSessionId = testEntityId('as', 'agent_session_activation');
-  const turnId = testEntityId('tu', 'resident-activation-setup');
-  const attemptId = testEntityId('attempt', 'resident-activation-setup');
-  const entry = createSchedulerAdmissionEntry(coreDb, {
-    backendId: 'nanohost',
-    queueEntryId: 'resident-activation-setup',
-    requestedAgentId: TARGET.agentId,
+  const sandboxRuntimeId = testEntityId('sbxi', 'activation');
+  const sandboxBindingRef = 'sandbox_binding_activation';
+  const harnessInstanceId = 'harness_activation';
+  await createTestHarnessOnReadySandbox(
+    coreDb,
+    owner,
+    {
+      sandboxRuntimeId,
+      sandboxBindingRef,
+      harnessInstanceId,
+      sandboxIntegrationBindingRef: 'sandbox_integration_activation',
+      sandboxCompatibilityKey: 'c'.repeat(64),
+      harnessCompatibilityKey: 'b'.repeat(64),
+      harnessBindingRef: 'harness_binding_activation',
+      adapterId: 'future-adapter',
+      adapterVersion: '1',
+      imageDigest: `sha256:${'f'.repeat(64)}`,
+      originPhysicalEpoch: target.physicalEpoch!,
+      runtimeTargetId: target.targetId,
+      timestamp: NOW,
+    },
+    {
+      workspaceId,
+      threadId: thread.id,
+      responsibleUserId: ACTOR.userId,
+      agentSessionId,
+      layout: LAYOUT,
+    }
+  );
+  const handle = {
+    agentSessionId,
+    harnessInstanceId,
     workspaceId,
     threadId: thread.id,
-    turnId,
-    inputRef: schedulerFixtureInput(workspaceId, turnId, 'Prepare a retained Worker environment.'),
-    triggerActor: { kind: 'user', id: ACTOR.userId },
-    now: () => NOW,
-  });
-  recordTestExecutionAttempt(coreDb, {
-    entry,
-    attemptId,
-    agentSessionId,
-    inputRef: 'resident-activation-package',
-    bindingRef: 'sandbox_binding_activation',
-    now: () => NOW,
-  });
-  const authorizeContributor = () => true;
-  const attachmentOwner = {
-    attemptId,
-    target,
-    read: owner.read,
-    write: owner.writeStorageAttachment,
-    authorizeContributor,
-    isCurrentAttempt: () => requireSchedulerExecutionAttempt(coreDb, attemptId).phase === 'open',
+    timestamp: NOW,
+    agentSessionRuntimeBindingId: 'binding_activation',
+    agentSessionCompatibilityKey: 'd'.repeat(64),
+    effectiveSetupGeneration: 1,
   };
-  const reserved = await createAndReserveWorkerStorageAttachment(
-    coreDb,
-    {
-      agentSessionId,
-      authorizeContributor,
-      deploymentId: target.deploymentId,
-      layout: LAYOUT,
-      now: NOW,
-      purpose: 'work',
-      responsibleUserId: ACTOR.userId,
-      runtimeTargetId: target.targetId,
-      threadId: thread.id,
-      workspaceId,
-    },
-    attachmentOwner
+  await openNanoHostAgentSessionBinding(owner, handle);
+  mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+    joinTestHarnessRun(sqlite, {
+      ...handle,
+      sandboxRuntimeId,
+      harnessSequence: 1,
+      originalLaunchRef: 'activation-launch',
+      turnId: testEntityId('tu', 'resident-activation-setup'),
+      attemptId: testEntityId('attempt', 'resident-activation-setup'),
+    })
   );
-  const attached = await activateWorkerStorageAttachment(
-    coreDb,
-    {
-      attachmentGeneration: reserved.attachmentGeneration,
-      expectedRevision: reserved.revision,
-      sandboxBindingRef: 'sandbox_binding_activation',
-      storageRef: reserved.storageRef,
-      targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
-    },
-    attachmentOwner
-  );
-  await closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
-    attemptId,
-    cause: 'fixture-no-worker-submitted',
-    noOutstandingEffects: true,
-    now: () => NOW,
-  });
-
-  // Model a persisted resident from an unrecognized adapter; no live writer owns these rows.
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-    sqlite
-      .prepare(
-        `INSERT INTO sandbox_runtime_records (
-           sandbox_runtime_id, runtime_target_id, sandbox_binding_ref,
-           sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest, origin_physical_epoch,
-           environment_class, max_open_sessions, max_harnesses, max_active_turns,
-           lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
-         ) VALUES (
-           'sandbox_runtime_activation', 'target_activation', 'sandbox_binding_activation',
-           'sandbox_integration_activation', 'compatibility_activation', ?, ?,
-           'worker', 8, 8, 1, 'open', 'ready', 'accepting', 'clean', ?, ?
-         )`
-      )
-      .run(`sha256:${'f'.repeat(64)}`, 'a'.repeat(64), NOW, NOW);
-    sqlite
-      .prepare(
-        `INSERT INTO harness_instance_records (
-           harness_instance_id, sandbox_runtime_id, harness_binding_ref,
-           harness_compatibility_key, runtime_family, adapter_id, adapter_version,
-           protocol_version, capabilities_json, max_open_sessions, max_active_turns,
-           open_session_count, active_turn_count, lifecycle_state, drain_state,
-           next_sequence, operation_state, created_at, updated_at
-         ) VALUES (
-           'harness_activation', 'sandbox_runtime_activation', 'harness_binding_activation',
-           'harness_compatibility_activation', 'future-runtime', 'future-adapter', '1',
-           1, '[]', 8, 1, 1, 0, 'open', 'accepting', 0, 'idle', ?, ?
-         )`
-      )
-      .run(NOW, NOW);
-    sqlite
-      .prepare(
-        `INSERT INTO agent_session_runtime_bindings (
-           agent_session_runtime_binding_id, harness_instance_id, agent_session_id,
-           workspace_id, thread_id, agent_session_compatibility_key,
-           effective_setup_generation, native_handle_state, lifecycle_state,
-           next_turn_sequence, cleanup_state, created_at, updated_at, image_digest
-         ) VALUES (
-           'binding_activation', 'harness_activation', ?,
-           ?, ?, 'session_compatibility_activation', 1, 'ready', 'open', 0, 'clean', ?, ?,
-           'sha256:${'a'.repeat(64)}'
-         )`
-      )
-      .run(testEntityId('as', 'agent_session_activation'), workspace.id, thread.id, NOW, NOW);
-  });
+  const attached = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+    getWorkerStorageBindingForSandbox({ sqlite }, { sandboxBindingRef })
+  )!;
   return {
     ...fixture,
     bindingRevision: attached.revision,

@@ -44,10 +44,7 @@ import {
   NANO_HOST_HEARTBEAT_BUDGET_MS,
   nanoHostStartupDeadline,
 } from './runtime/nanohost-attempt-clocks.js';
-import {
-  createNanoHostHarnessRuntime,
-  openNanoHostAgentSessionBinding,
-} from './runtime/nanohost-harness.js';
+import { openNanoHostAgentSessionBinding } from './runtime/nanohost-harness.js';
 import {
   dispatchNanoHostHarnessOperation,
   prepareNanoHostHarnessOperation,
@@ -95,10 +92,14 @@ import { createAppWithLocalIdentity as createApp } from './test-support/app.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js';
 import { ensureLocalUser } from './test-support/local-user.js';
-import { testNanoHostParticipantOwner } from './test-support/nanohost-harness.js';
+import {
+  joinTestHarnessRun,
+  testNanoHostParticipantOwner,
+} from './test-support/nanohost-harness.js';
 import { submitTestNanoHostWorkerLease } from './test-support/nanohost-worker-lease.js';
 import { recordTestNativeRuntimeTarget } from './test-support/native-environment.js';
 import { operationRequest } from './test-support/operation-request.js';
+import { createTestHarnessOnReadySandbox } from './test-support/sandbox-volume-fixture.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import {
@@ -528,7 +529,7 @@ it.each(WORKSPACE_DELETION_LEGAL_HOLD_OWNERS)(
   }
 );
 
-it('refuses direct Active deletion without disturbing a busy AgentSession', async () => {
+it('refuses direct Active deletion without disturbing an occupied Worker run', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-workspace-deletion-route-'));
   const coreDb = openCoreDb(dataRoot);
   const workerMcpGateway = createDefaultWorkerMcpGateway(coreDb);
@@ -566,15 +567,56 @@ it('refuses direct Active deletion without disturbing a busy AgentSession', asyn
     );
     const timestamp = new Date().toISOString();
     const sessionId = testEntityId('as', 'session_workspace_deletion_blocker');
-    await store.createAgentSession({
-      agentId: 'agent_codex_host',
-      createdAt: timestamp,
-      id: sessionId,
-      message: null,
-      status: 'busy',
-      threadId: thread.id,
-      updatedAt: timestamp,
+    const target = await recordTestNativeRuntimeTarget(coreDb);
+    const writer = (await openAdmittedTestNanoHost(coreDb)).value.owner;
+    const sandboxRuntimeId = testEntityId('sbxi', 'deletion-busy');
+    const harnessInstanceId = 'harness-deletion-busy';
+    await createTestHarnessOnReadySandbox(coreDb, writer, {
+      sandboxRuntimeId,
+      harnessInstanceId,
+      runtimeTargetId: target.targetId,
+      adapterId: 'codex',
+      adapterVersion: 'test',
+      timestamp,
+      originPhysicalEpoch: target.physicalEpoch!,
+      sandboxBindingRef: 'deletion-busy',
+      sandboxIntegrationBindingRef: 'integration-deletion-busy',
+      harnessBindingRef: 'harness-binding-deletion-busy',
+      harnessCompatibilityKey: 'a'.repeat(64),
+      sandboxCompatibilityKey: 'b'.repeat(64),
+      imageDigest: `sha256:${'f'.repeat(64)}`,
+    });
+    const handle = {
+      harnessInstanceId,
+      agentSessionRuntimeBindingId: 'handle-deletion-busy',
+      agentSessionCompatibilityKey: 'c'.repeat(64),
+      effectiveSetupGeneration: 1,
       workspaceId: workspace.id,
+      threadId: thread.id,
+      agentSessionId: sessionId,
+      timestamp,
+    };
+    await openNanoHostAgentSessionBinding(writer, handle);
+    const turnId = testEntityId('tu', 'deletion-busy');
+    const attemptId = testEntityId('attempt', 'deletion-busy');
+    mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+      joinTestHarnessRun(sqlite, {
+        ...handle,
+        sandboxRuntimeId,
+        turnId,
+        attemptId,
+        originalLaunchRef: 'deletion-busy-launch',
+        harnessSequence: 1,
+      });
+      testNanoHostParticipantOwner.settleParticipantRun(sqlite, {
+        incarnationId: sandboxRuntimeId,
+        harnessId: harnessInstanceId,
+        handleId: handle.agentSessionRuntimeBindingId,
+        sequence: 1,
+        timestamp,
+        originalKey: 'deletion-busy-start',
+        result: { operation: 'turn.start', turnId, attemptId },
+      });
     });
 
     const requestId = '00000000-0000-4000-8000-000000000010';
@@ -629,7 +671,19 @@ it('refuses direct Active deletion without disturbing a busy AgentSession', asyn
     expect(lstatSync(sourceRoot).ino).toBe(sourceInode);
     expect(store.getThread(workspace.id, thread.id)).toEqual(thread);
 
-    expect(store.getAgentSession(sessionId).status).toBe('busy');
+    expect(
+      readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        sqlite
+          .prepare(
+            'SELECT participant_state, occupied_turn_id, occupied_attempt_id FROM harness_residency WHERE agent_session_id=? AND run_occurrence_id=?'
+          )
+          .get(sessionId, attemptId)
+      )
+    ).toEqual({
+      participant_state: 'claimed',
+      occupied_turn_id: turnId,
+      occupied_attempt_id: attemptId,
+    });
   } finally {
     await workerMcpGateway.close();
     coreDb.sqlite.close();
@@ -779,19 +833,9 @@ it.each([
       } finally {
         workspaceDb.sqlite.close();
       }
-      await store.createAgentSession({
-        id: environmentPackage.scope.agentSessionId,
-        agentId: environmentPackage.agent.agentId,
-        workspaceId: workspace.id,
-        threadId: thread.id,
-        environmentPackageSnapshotId: environmentPackage.snapshotId,
-        status: 'idle',
-        message: null,
-        createdAt: timestamp,
-        updatedAt: timestamp,
-      });
       const target = await recordTestNativeRuntimeTarget(coreDb);
-      await createNanoHostHarnessRuntime(nanoHostStorage.value.owner, {
+      const sandboxRuntimeId = testEntityId('sbxi', 'deletion-idle');
+      await createTestHarnessOnReadySandbox(coreDb, nanoHostStorage.value.owner, {
         maxActiveTurns: 1,
         adapterId: 'codex',
         adapterVersion: 'test',
@@ -803,7 +847,7 @@ it.each([
         sandboxBindingRef: 'sandbox-binding-deletion-idle',
         sandboxCompatibilityKey: 'c'.repeat(64),
         sandboxIntegrationBindingRef: 'integration-binding-deletion-idle',
-        sandboxRuntimeId: 'sandbox-runtime-deletion-idle',
+        sandboxRuntimeId,
         runtimeTargetId: target.targetId,
         timestamp,
       });
@@ -819,6 +863,15 @@ it.each([
       await openNanoHostAgentSessionBinding(nanoHostStorage.value.owner, { ...binding, timestamp });
       const { harnessInstanceId, ...sessionOpen } = binding;
       mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+        joinTestHarnessRun(sqlite, {
+          ...binding,
+          sandboxRuntimeId,
+          timestamp,
+          harnessSequence: 1,
+          originalLaunchRef: 'deletion-idle-launch',
+          turnId: environmentPackage.scope.turnId,
+          attemptId: testEntityId('attempt', 'deletion-idle'),
+        });
         const owner = { sqlite };
         const queued = {
           body: { ...sessionOpen, adapterId: 'codex', resume: null },
@@ -876,11 +929,15 @@ it.each([
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite
             .prepare(
-              'SELECT lifecycle_state, native_handle_state FROM agent_session_runtime_bindings'
+              'SELECT participant_state, occupied_turn_id, native_handle_state FROM harness_residency'
             )
             .get()
         )
-      ).toEqual({ lifecycle_state: 'open', native_handle_state: 'ready' });
+      ).toEqual({
+        participant_state: 'claimed',
+        occupied_turn_id: null,
+        native_handle_state: 'ready',
+      });
     } else {
       const workspaceDb = openWorkspaceDb(dataRoot, workspace.id);
       try {

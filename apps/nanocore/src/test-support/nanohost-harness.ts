@@ -9,6 +9,7 @@ import {
   withdrawOrContradictP3InspectionInTransaction,
 } from '../storage/sandbox-participant-native.js';
 import { reopenAdmittedTestNanoHost } from './admitted-nanohost.js';
+import { testEntityId } from './entity-ids.js';
 
 /** The same SandboxParticipant owner the Harness lifecycle assembly passes. */
 export const testNanoHostParticipantOwner: NanoHostParticipantOwner = {
@@ -59,4 +60,41 @@ export async function acknowledgeTestExternalWorkspaceConsumer(
   input: Parameters<typeof acknowledgeExternal>[1]
 ) {
   return acknowledgeExternal(coreDb, input, await harnessOwner(coreDb));
+}
+
+/** Claims an isolated fixture's original worker run using the same JOIN as Harness submission. */
+export function joinTestHarnessRun(
+  sqlite: Parameters<typeof joinSandboxParticipantInTransaction>[0],
+  input: Pick<
+    Parameters<typeof joinSandboxParticipantInTransaction>[1],
+    | 'workspaceId'
+    | 'threadId'
+    | 'agentSessionId'
+    | 'attemptId'
+    | 'turnId'
+    | 'sandboxRuntimeId'
+    | 'harnessInstanceId'
+    | 'agentSessionRuntimeBindingId'
+    | 'harnessSequence'
+    | 'timestamp'
+    | 'originalLaunchRef'
+  >
+) {
+  const participantId = testEntityId('sp', input.attemptId);
+  joinSandboxParticipantInTransaction(sqlite, {
+    ...input,
+    participantId,
+    dbGeneration: 1,
+    agentId: 'agent_worker',
+    principalId: 'fixture-principal',
+    role: 'worker',
+    runOccurrenceId: input.attemptId,
+    physicalGroupId: input.attemptId,
+    sharingGroup: input.harnessInstanceId,
+    exposureDigest: 'digest',
+    exposureVersion: '1',
+    launchSpecDigest: 'spec',
+    originalPlacementRef: input.sandboxRuntimeId,
+  });
+  return participantId;
 }
