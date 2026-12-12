@@ -2,13 +2,13 @@ import { expect, it } from 'vitest';
 import { scopeAdmissionFailures } from '../bootstrap/readiness.js';
 import { listWorkspaceCapabilityCalls } from '../capability/usage-ledger.js';
 import { verifyAndMigrateExistingScopedDatabases } from '../storage/workspace-storage-migration.js';
+import { fixture } from '../test-support/goal-task-runtime-policy.fixture.js';
 import { createTestServerWorkStore } from '../test-support/server-work-store.js';
 import {
   closeWorkspaceProductReadHandles,
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
 import { reconcileWorkerMcpItems } from '../worker-mcp-routes.js';
-import { fixture } from './goal-task-runtime-policy.fixture.js';
 
 it('admits the Workspace on reopen after a Task MCP call escalates to the Goal Coordinator', async () => {
   const f = await fixture({ taskGrant: false, uses: 2 });

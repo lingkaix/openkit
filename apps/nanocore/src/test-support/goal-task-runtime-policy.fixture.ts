@@ -38,6 +38,22 @@ import { PolicyInterception } from '../policy/interception.js';
 import { listExportableWorkspacePermissionDecisions } from '../policy/permission-decisions.js';
 import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { closeRetrievalServices } from '../retrieval-service.js';
+import { recordAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
+import {
+  acceptSchedulerExecutionObservation,
+  closeSchedulerExecutionAttemptWithFence,
+  markSchedulerExecutionAttemptClosing,
+  recordSchedulerExecutionOperation,
+  schedulerExecutionCorrelation,
+} from '../runtime/execution-attempt-records.js';
+import { executeGoalOperation } from '../runtime/goal-owner.js';
+import { readGoalTaskPolicyContext } from '../runtime/goal-task-policy-context.js';
+import { commandInputHash } from '../runtime/idempotent-command.js';
+import { createCoordinatorTaskTool } from '../runtime/task-admission.js';
+import { recordTaskTerminalFact } from '../runtime/task-terminal-fact.js';
+import { upsertWorkerCheckpoint } from '../runtime/worker-checkpoints.js';
+import type { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
+import type { WorkerMcpGateway } from '../runtime/worker-mcp-gateway.js';
 import { applyControlAdmission } from '../storage/control-store-admission.js';
 import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
 import {
@@ -48,40 +64,24 @@ import {
 } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { loadWorkspaceFileRecords } from '../storage/workspace-file-records.js';
-import { createTestAgentSetup } from '../test-support/agent-environment.js';
-import { testEntityId } from '../test-support/entity-ids.js';
-import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
-import { ensureLocalUser } from '../test-support/local-user.js';
-import { admitTestMcpToolCondition } from '../test-support/mcp-tool-policy.js';
-import {
-  resolveAgentEnvironmentPackage,
-  resolveAgentEnvironmentPackageMetadata,
-} from '../test-support/prepared-agent-environment.js';
-import { writeManagedThreadPolicyFixture } from '../test-support/resource-policy.js';
-import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
-import { createTestServerWorkStore } from '../test-support/server-work-store.js';
-import { shutdownTestStoreWorker } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createVaultGrant } from '../vault/vault-grants.js';
 import { createVaultReference } from '../vault/vault-references.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { registerWorkerMcpRoutes } from '../worker-mcp-routes.js';
-import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
+import { createTestAgentSetup } from './agent-environment.js';
+import { testEntityId } from './entity-ids.js';
+import { recordTestExecutionAttempt } from './execution-attempt.js';
+import { ensureLocalUser } from './local-user.js';
+import { admitTestMcpToolCondition } from './mcp-tool-policy.js';
 import {
-  acceptSchedulerExecutionObservation,
-  closeSchedulerExecutionAttemptWithFence,
-  markSchedulerExecutionAttemptClosing,
-  recordSchedulerExecutionOperation,
-  schedulerExecutionCorrelation,
-} from './execution-attempt-records.js';
-import { executeGoalOperation } from './goal-owner.js';
-import { readGoalTaskPolicyContext } from './goal-task-policy-context.js';
-import { commandInputHash } from './idempotent-command.js';
-import { createCoordinatorTaskTool } from './task-admission.js';
-import { recordTaskTerminalFact } from './task-terminal-fact.js';
-import { upsertWorkerCheckpoint } from './worker-checkpoints.js';
-import type { WorkerControlGateway } from './worker-control-gateway.js';
-import type { WorkerMcpGateway } from './worker-mcp-gateway.js';
+  resolveAgentEnvironmentPackage,
+  resolveAgentEnvironmentPackageMetadata,
+} from './prepared-agent-environment.js';
+import { writeManagedThreadPolicyFixture } from './resource-policy.js';
+import { createTestQueueEntry } from './scheduler-admissions.js';
+import { createTestServerWorkStore } from './server-work-store.js';
+import { shutdownTestStoreWorker } from './store.js';
+import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 /** Rebuilds a stopped private fixture through native history admission, without claiming a live Worker outcome. */
 async function retainCompletedTaskFixture(

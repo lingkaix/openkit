@@ -26,6 +26,11 @@ import {
 } from '../test-support/agent-environment.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import {
+  cleanup,
+  fixture,
+  prohibitFixtureThread,
+} from '../test-support/goal-task-runtime-policy.fixture.js';
+import {
   admitTestNativeEnvironmentForRoot,
   recordTestNativeRuntimeTarget,
 } from '../test-support/native-environment.js';
@@ -44,7 +49,6 @@ import {
 import { createGoalCoordinator, createGoalTools } from './goal-coordinator.js';
 import { executeGoalOperation, readGoalView } from './goal-owner.js';
 import { readGoalTaskPolicyContext } from './goal-task-policy-context.js';
-import { cleanup, fixture, prohibitFixtureThread } from './goal-task-runtime-policy.fixture.js';
 import { TurnStartValidationError } from './orchestrator.js';
 import { respondRecordedApproval } from './pending-request-flow.js';
 import {
