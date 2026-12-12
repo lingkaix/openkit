@@ -45,7 +45,8 @@ const STOP_POLL: &str = "/api/nanohost/transport/effects/sandbox.delete";
 const STOP_RESULT: &str = "/api/nanohost/transport/effects/sandbox.delete/result";
 // The stock Core command fixture maps this original incarnation to this provider name.
 const INCARNATION: &str = "sbxi_00000000-0000-7000-8000-000000000001";
-const SANDBOX: &str = "nh-asjzlhxwhcrey2dr";
+const SANDBOX: &str = INCARNATION;
+const LOCATOR: &str = "nh-asjzlhxwhcrey2dr";
 const EPOCH: &str = "hepoch_019af584-0000-7abc-8123-456789abcdef";
 const ORIGIN_EPOCH_HEADER: &str = "x-openkit-origin-physical-epoch";
 /// Section 3: each receipt file is at most 16 KiB.
@@ -76,7 +77,7 @@ fn receipt_root(test_root: &Path) -> PathBuf {
 /// distinct `root` paths; the physical Epoch of every run is the fixture Epoch.
 fn witness_coordinator(receipts: &Path, root: &Path) -> EpochCoordinator {
     let _ = receipts;
-    let (mut coordinator, _) = EpochCoordinator::collection_fixture_for(root, SANDBOX);
+    let (mut coordinator, _) = EpochCoordinator::collection_fixture_for(root, LOCATOR);
     coordinator.fixture_invalidation_reports(root);
     coordinator.fixture_image_probe("/usr/bin/true".into());
     coordinator.fixture_storage_layout = Some(stored_layout());
@@ -87,7 +88,7 @@ fn witness_coordinator(receipts: &Path, root: &Path) -> EpochCoordinator {
 async fn create_gateway_fixture(
     case: &'static str,
 ) -> (openshell_sdk::OpenShellClient, CreateGatewayFixture) {
-    create_gateway_fixture_for(case, SANDBOX, Some((INCARNATION, EPOCH))).await
+    create_gateway_fixture_for(case, LOCATOR, Some((INCARNATION, EPOCH))).await
 }
 
 /// Starts the production outer-session loop for one witness Host run.
@@ -1326,15 +1327,9 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                             storage["targets"][0]["volumeRef"] = json!("storage-one-moved-volume");
                             let mut input = create_input(2, storage);
                             let replacement = "sbxi_00000000-0000-7000-8000-000000000002";
-                            let (_, suffix) = input["backendSessionId"]
-                                .as_str()
-                                .unwrap()
-                                .rsplit_once('-')
-                                .unwrap();
-                            input["backendSessionId"] = json!(format!("{replacement}-{suffix}"));
+                            input["backendSessionId"] = json!(replacement);
                             input["incarnationId"] = json!(replacement);
-                            input["sandboxId"] =
-                                json!(crate::openshell_address::sandbox_name(replacement).unwrap());
+                            input["sandboxId"] = json!(replacement);
                             command(&input)
                         }
                         "conflicting-attachment" => {

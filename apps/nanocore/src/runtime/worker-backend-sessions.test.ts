@@ -767,7 +767,10 @@ describe('worker backend sessions', () => {
       await expect(
         recordWorkerBackendSessionMaterializing(coreDb, {
           ...materializingInput(),
-          identity: { ...materializingInput().identity, backendSessionId: 'openkit-conflict' },
+          identity: {
+            ...materializingInput().identity,
+            backendSessionId: 'sbxi_01890f3e-0000-7000-8000-000000000002',
+          },
         })
       ).rejects.toThrow('Worker backend session identity conflicts with its durable lease.');
       await expect(
@@ -1489,7 +1492,10 @@ describe('native worker backend session ownership', () => {
     await expect(
       recordWorkerBackendSessionMaterializing(coreDb, {
         ...materializingInput(),
-        identity: { ...materializingInput().identity, backendSessionId: 'openkit-conflict' },
+        identity: {
+          ...materializingInput().identity,
+          backendSessionId: 'sbxi_01890f3e-0000-7000-8000-000000000002',
+        },
       })
     ).rejects.toThrow('Worker backend session identity conflicts with its durable lease.');
     expect(nativeBackendTuple(coreDb)).toEqual(before);

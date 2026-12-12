@@ -181,18 +181,21 @@ impl<'row, 'scope> BoundAddress<'row, 'scope> {
     }
 }
 
-/// Resolves Core identity slots. Old committed commands carry both v1 projections.
-/// Neither projection can select another incarnation or another package.
+/// The Core-issued ID is the only Sandbox identity on commands and receipts.
+pub(crate) fn is_incarnation(value: &str) -> bool {
+    canonical_v7(value, "sbxi_")
+}
+
+/// Resolves only a Core-issued identity. A file export has no separate incarnationId.
 pub(crate) fn command_address(input: &serde_json::Value) -> Option<(&str, String)> {
-    let backend = input["backendSessionId"].as_str()?;
-    let subject = input["sandboxId"].as_str()?;
-    let package = input["packageSnapshotId"].as_str().filter(|id| !id.is_empty())?;
-    let id = input.get("incarnationId").map_or(Some(backend), serde_json::Value::as_str)?;
-    let name = sandbox_name(id).ok()?;
-    if !(subject == id && backend == id || subject == name && backend == backend_binding(id, package)) {
+    let id = input["backendSessionId"].as_str()?;
+    if input["sandboxId"].as_str() != Some(id)
+        || input.get("incarnationId").is_some_and(|value| value.as_str() != Some(id))
+        || input["packageSnapshotId"].as_str().is_none_or(str::is_empty)
+    {
         return None;
     }
-    Some((id, name))
+    Some((id, sandbox_name(id).ok()?))
 }
 
 fn backend_binding(id: &str, package: &str) -> String {
@@ -203,6 +206,9 @@ fn backend_binding(id: &str, package: &str) -> String {
 /// Host-only evidence carried by the original Create receipt and its live reply.
 pub(crate) fn receipt_binding(input: &serde_json::Value) -> Option<serde_json::Value> {
     let (id, locator) = command_address(input)?;
+    if input["incarnationId"].as_str()? != id {
+        return None;
+    }
     let package = input["packageSnapshotId"].as_str()?;
     Some(serde_json::json!({
         "locator": locator,
@@ -214,7 +220,7 @@ pub(crate) fn receipt_binding(input: &serde_json::Value) -> Option<serde_json::V
 /// OpenShell Gateway, Physical Sandbox Address. The domain tag and all 41
 /// canonical ASCII identity bytes precede truncation to the first 80 bits.
 pub(crate) fn sandbox_name(incarnation: &str) -> Result<String, AddressError> {
-    if !canonical_v7(incarnation, "sbxi_") {
+    if !is_incarnation(incarnation) {
         return Err(AddressError::Conflict);
     }
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
@@ -270,6 +276,24 @@ mod tests {
             sandbox_name(&VECTOR.replace("-7abc-", "-4abc-")),
             Err(AddressError::Conflict)
         );
+    }
+
+    #[test]
+    fn receipt_projections_never_address_a_command() {
+        let mut input = serde_json::json!({
+            "incarnationId": VECTOR,
+            "sandboxId": VECTOR,
+            "backendSessionId": VECTOR,
+            "packageSnapshotId": "snapshot_producer_pin",
+        });
+        let evidence = receipt_binding(&input).unwrap();
+        assert_eq!(command_address(&input).unwrap().0, VECTOR);
+        input["sandboxId"] = evidence["locator"].clone();
+        assert!(command_address(&input).is_none());
+        input["backendSessionId"] = evidence["backendSessionId"].clone();
+        assert!(command_address(&input).is_none());
+        input["sandboxId"] = serde_json::json!(VECTOR);
+        assert!(command_address(&input).is_none());
     }
 
     #[test]

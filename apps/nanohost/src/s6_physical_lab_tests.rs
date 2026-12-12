@@ -1232,7 +1232,8 @@ fn s6_lab_policy() -> SandboxPolicy {
 
 /// Uses the shipping Create reservation and actual provider path before a wire Stop.
 fn create_stock_subject(coordinator: &mut EpochCoordinator, command: &Value) {
-    let name = command["sandboxId"].as_str().unwrap();
+    let (_, locator) = crate::openshell_address::command_address(command).unwrap();
+    let name = locator.as_str();
     let incarnation = command["incarnationId"].as_str().unwrap();
     let request = LifecycleEffectRequest::new(
         command["requestId"].as_str().unwrap(),
@@ -1463,7 +1464,7 @@ fn w2_lab_physically_isolated_sibling_io_continues() {
                 let (mut coordinator, _sources, _) =
                     lab.start_stock_coordinator("coord-w2", 17675).await;
                 let create_cmd =
-                    create_command_for(&coordinator, VECTOR_SBXI, name_a, 1, "storage-one", 2);
+                    create_command_for(&coordinator, VECTOR_SBXI, VECTOR_SBXI, 1, "storage-one", 2);
                 create_stock_subject(&mut coordinator, &create_cmd);
                 let delete_cmd = delete_command_for(&create_cmd);
                 let session_root = S6Root::new("w2-lab-delete");
@@ -1554,7 +1555,7 @@ fn run_w4_delayed_create_case(lab: &mut S0LabEnv, release: W4Release) {
         let create = create_command_for(
             &coordinator,
             VECTOR_SBXI,
-            VECTOR_NH_NAME,
+            VECTOR_SBXI,
             1,
             "storage-one",
             2,
@@ -1808,7 +1809,7 @@ fn w5_lab_q4_controls_ordered_cgroup_source_withdrawal_and_successor_volume() {
                 let create_cmd = create_command_for(
                     &coordinator,
                     VECTOR_SBXI,
-                    VECTOR_NH_NAME,
+                    VECTOR_SBXI,
                     1,
                     "storage-one",
                     2,
@@ -1886,7 +1887,7 @@ fn w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1() {
                 let create_cmd = create_command_for(
                     &coordinator,
                     VECTOR_SBXI,
-                    VECTOR_NH_NAME,
+                    VECTOR_SBXI,
                     1,
                     "storage-w6",
                     1,
@@ -1989,7 +1990,7 @@ fn w7_lab_same_epoch_stop_worker_crash_cuts_and_double_replay() {
                 let create_cmd = create_command_for(
                     &worker1,
                     VECTOR_SBXI,
-                    VECTOR_NH_NAME,
+                    VECTOR_SBXI,
                     1,
                     "storage-one",
                     2,

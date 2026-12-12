@@ -12,9 +12,9 @@ import {
 } from '../auth/nanohost-transport-session.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import { transitionTestNativeRuntimeTargetFields } from '../test-support/native-environment.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
-import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
 import { createNanoHostSessionDispatch } from './nanohost-session-dispatch.js';
 import { removeNanoHostStagedExport } from './worker-governance-backend.js';
@@ -90,8 +90,8 @@ it('propagates completed export cleanup failure, preserves sibling bytes and per
       agentSessionId: 'as_00000000-0000-7000-8000-000000000001',
       packageSnapshotId: 'package-lifetime',
       leaseId: 'lease-lifetime',
-      backendSessionId: 'backend-lifetime',
-      sandboxId: 'sandbox-lifetime',
+      backendSessionId: 'sbxi_01890f3e-0000-7000-8000-000000000001',
+      sandboxId: 'sbxi_01890f3e-0000-7000-8000-000000000001',
       maxByteLength: bytes.length,
       presence: 'optional',
       slot: 'turn-output',

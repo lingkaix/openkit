@@ -4,13 +4,13 @@
     "kind": "image.acquire",
     "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "input": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001-4ee8b09a747f9257",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
       "packageSnapshotId": "snapshot_producer_pin",
       "imageReference": "docker.io/library/alpine@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     },
     "command": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001-4ee8b09a747f9257",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
       "packageSnapshotId": "snapshot_producer_pin",
       "imageReference": "docker.io/library/alpine@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -34,7 +34,7 @@
     "kind": "sandbox.create",
     "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "input": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001-4ee8b09a747f9257",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
       "packageSnapshotId": "snapshot_producer_pin",
       "credentialBindings": [],
@@ -64,7 +64,7 @@
           }
         ]
       },
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "storage": {
         "attachmentGeneration": 1,
         "layoutDigest": "sha256:a33512fffa3932fb8f3b989b67f3790fbf4b5d66f69d0e3c2b6eb9ae1f02b87c",
@@ -87,7 +87,7 @@
       }
     },
     "command": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001-4ee8b09a747f9257",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
       "packageSnapshotId": "snapshot_producer_pin",
       "credentialBindings": [],
@@ -117,7 +117,7 @@
           }
         ]
       },
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "storage": {
         "attachmentGeneration": 1,
         "layoutDigest": "sha256:a33512fffa3932fb8f3b989b67f3790fbf4b5d66f69d0e3c2b6eb9ae1f02b87c",
@@ -164,14 +164,14 @@
     "kind": "reference.import",
     "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "input": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001-4ee8b09a747f9257",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
       "packageSnapshotId": "snapshot_producer_pin",
       "incarnationId": "sbxi_00000000-0000-7000-8000-000000000001",
       "attachmentGeneration": 1,
       "entryKind": "file",
       "relativePath": "as_00000000-0000-7000-8000-000000000001/config/package.json",
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "slot": "package-config",
       "body": {
         "type": "Buffer",
@@ -193,7 +193,7 @@
       "executable": false,
       "relativePath": "as_00000000-0000-7000-8000-000000000001/config/package.json",
       "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "sha256": "sha256:bddc6d04d7df9a8f01ea9cacdd0b8944e490aabf07b44ba6178fa66e7eca834e",
       "slot": "package-config"
     }
@@ -203,14 +203,14 @@
     "kind": "reference.import",
     "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "input": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001-4ee8b09a747f9257",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
       "packageSnapshotId": "snapshot_producer_pin",
       "incarnationId": "sbxi_00000000-0000-7000-8000-000000000001",
       "attachmentGeneration": 1,
       "entryKind": "file",
       "relativePath": "as_00000000-0000-7000-8000-000000000001/supply/inputs/repo-guidelines/SKILL.md",
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "slot": "worker-supply",
       "body": {
         "type": "Buffer",
@@ -232,7 +232,7 @@
       "executable": false,
       "relativePath": "as_00000000-0000-7000-8000-000000000001/supply/inputs/repo-guidelines/SKILL.md",
       "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "sha256": "sha256:1f493bd51184521999f65194b3dfedf4b933470eaf3c573a2b62ea9733b6b5ec",
       "slot": "worker-supply"
     }
@@ -242,14 +242,14 @@
     "kind": "reference.import",
     "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "input": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001-4ee8b09a747f9257",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
       "packageSnapshotId": "snapshot_producer_pin",
       "incarnationId": "sbxi_00000000-0000-7000-8000-000000000001",
       "attachmentGeneration": 1,
       "entryKind": "directory",
       "relativePath": "as_00000000-0000-7000-8000-000000000001/supply/inputs/repo-guidelines/empty-dir",
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "slot": "worker-supply"
     },
     "command": {
@@ -258,7 +258,7 @@
       "entryKind": "directory",
       "relativePath": "as_00000000-0000-7000-8000-000000000001/supply/inputs/repo-guidelines/empty-dir",
       "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "slot": "worker-supply"
     }
   },
@@ -267,14 +267,14 @@
     "kind": "reference.import",
     "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "input": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001-4ee8b09a747f9257",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
       "packageSnapshotId": "snapshot_producer_pin",
       "incarnationId": "sbxi_00000000-0000-7000-8000-000000000001",
       "attachmentGeneration": 1,
       "entryKind": "file",
       "relativePath": "as_00000000-0000-7000-8000-000000000001/supply/inputs/repo-guidelines/run.sh",
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "slot": "worker-supply",
       "body": {
         "type": "Buffer",
@@ -296,7 +296,7 @@
       "executable": true,
       "relativePath": "as_00000000-0000-7000-8000-000000000001/supply/inputs/repo-guidelines/run.sh",
       "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "sha256": "sha256:77baf7373f2931aa08d1d77c9bc13b058d4da1844119f37c85f1475267944bae",
       "slot": "worker-supply"
     }
@@ -306,13 +306,13 @@
     "kind": "workspace.collect",
     "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "input": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001-4ee8b09a747f9257",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
       "packageSnapshotId": "snapshot_producer_pin",
       "storageRef": "wst_00000000-0000-7ac8-9f6c-13552db6aa87",
       "scopeDigest": "sha256:b1972271ce78ebae26eec398a1259a340c7dc7f8b41a30dde2717b6bd4feb530",
       "attachmentGeneration": 1,
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "workSlot": "wsl_5ab65a2b8a289fa27d69b76fad6527e1",
       "collectionId": "baseline",
       "checkValues": {
@@ -332,7 +332,7 @@
       "storageRef": "wst_00000000-0000-7ac8-9f6c-13552db6aa87",
       "scopeDigest": "sha256:b1972271ce78ebae26eec398a1259a340c7dc7f8b41a30dde2717b6bd4feb530",
       "attachmentGeneration": 1,
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "workSlot": "wsl_5ab65a2b8a289fa27d69b76fad6527e1",
       "collectionId": "baseline",
       "checkValues": {
@@ -352,26 +352,26 @@
     "kind": "file.export",
     "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "input": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001-4ee8b09a747f9257",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
       "packageSnapshotId": "snapshot_producer_pin",
       "finalStatusAccepted": true,
       "maxByteLength": 268435456,
       "presence": "required",
       "relativePath": "th_00000000-0000-7000-8000-000000000001/codex/capture/tu_00000000-0000-7000-8000-000000000001/events.jsonl",
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "slot": "session",
       "terminalBarrierProved": true
     },
     "command": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001-4ee8b09a747f9257",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
       "packageSnapshotId": "snapshot_producer_pin",
       "finalStatusAccepted": true,
       "maxByteLength": 268435456,
       "presence": "required",
       "relativePath": "th_00000000-0000-7000-8000-000000000001/codex/capture/tu_00000000-0000-7000-8000-000000000001/events.jsonl",
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "slot": "session",
       "terminalBarrierProved": true,
       "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -382,26 +382,26 @@
     "kind": "file.export",
     "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "input": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001-4ee8b09a747f9257",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
       "packageSnapshotId": "snapshot_producer_pin",
       "finalStatusAccepted": true,
       "maxByteLength": 268435456,
       "presence": "required",
       "relativePath": "th_00000000-0000-7000-8000-000000000001/codex/capture/tu_00000000-0000-7000-8000-000000000001/items.jsonl",
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "slot": "session",
       "terminalBarrierProved": true
     },
     "command": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001-4ee8b09a747f9257",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
       "packageSnapshotId": "snapshot_producer_pin",
       "finalStatusAccepted": true,
       "maxByteLength": 268435456,
       "presence": "required",
       "relativePath": "th_00000000-0000-7000-8000-000000000001/codex/capture/tu_00000000-0000-7000-8000-000000000001/items.jsonl",
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "slot": "session",
       "terminalBarrierProved": true,
       "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -412,13 +412,13 @@
     "kind": "workspace.collect",
     "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "input": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001-4ee8b09a747f9257",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
       "packageSnapshotId": "snapshot_producer_pin",
       "storageRef": "wst_00000000-0000-7ac8-9f6c-13552db6aa87",
       "scopeDigest": "sha256:b1972271ce78ebae26eec398a1259a340c7dc7f8b41a30dde2717b6bd4feb530",
       "attachmentGeneration": 1,
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "workSlot": "wsl_5ab65a2b8a289fa27d69b76fad6527e1",
       "collectionId": "turn-end-4ee8b09a747f92574a61e4e1efb806137b5baac79bd7d9a3d291cdab885ccf1a",
       "checkValues": {
@@ -444,7 +444,7 @@
       "storageRef": "wst_00000000-0000-7ac8-9f6c-13552db6aa87",
       "scopeDigest": "sha256:b1972271ce78ebae26eec398a1259a340c7dc7f8b41a30dde2717b6bd4feb530",
       "attachmentGeneration": 1,
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "workSlot": "wsl_5ab65a2b8a289fa27d69b76fad6527e1",
       "collectionId": "turn-end-4ee8b09a747f92574a61e4e1efb806137b5baac79bd7d9a3d291cdab885ccf1a",
       "checkValues": {
@@ -470,18 +470,18 @@
     "kind": "bridge.close",
     "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "input": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001-4ee8b09a747f9257",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
       "packageSnapshotId": "snapshot_producer_pin",
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "incarnationId": "sbxi_00000000-0000-7000-8000-000000000001",
       "attachmentGeneration": 1
     },
     "command": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001-4ee8b09a747f9257",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
       "packageSnapshotId": "snapshot_producer_pin",
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "incarnationId": "sbxi_00000000-0000-7000-8000-000000000001",
       "attachmentGeneration": 1,
       "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -492,17 +492,17 @@
     "kind": "sandbox.delete",
     "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "input": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001-4ee8b09a747f9257",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
       "packageSnapshotId": "snapshot_producer_pin",
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "incarnationId": "sbxi_00000000-0000-7000-8000-000000000001"
     },
     "command": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001-4ee8b09a747f9257",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000001",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
       "packageSnapshotId": "snapshot_producer_pin",
-      "sandboxId": "nh-asjzlhxwhcrey2dr",
+      "sandboxId": "sbxi_00000000-0000-7000-8000-000000000001",
       "incarnationId": "sbxi_00000000-0000-7000-8000-000000000001",
       "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     }
@@ -512,7 +512,7 @@
     "kind": "image.build",
     "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "input": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000002-bc01baec9b4f94b4",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000002",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000002",
       "packageSnapshotId": "snapshot_producer_pin_build",
       "arguments": {},
@@ -532,7 +532,7 @@
       "timeLimitSeconds": 60
     },
     "command": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000002-bc01baec9b4f94b4",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000002",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000002",
       "packageSnapshotId": "snapshot_producer_pin_build",
       "arguments": {},
@@ -570,13 +570,13 @@
     "kind": "image.acquire",
     "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "input": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000003-87bdb09380bef614",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000003",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000003",
       "packageSnapshotId": "snapshot_producer_pin_confirmed",
       "imageReference": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     },
     "command": {
-      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000003-87bdb09380bef614",
+      "backendSessionId": "sbxi_00000000-0000-7000-8000-000000000003",
       "leaseId": "attempt_00000000-0000-7000-8000-000000000003",
       "packageSnapshotId": "snapshot_producer_pin_confirmed",
       "imageReference": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

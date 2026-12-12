@@ -33,7 +33,10 @@ it('preserves the three retained encodings for an undefined object member', () =
 it.each([0.5, 2 ** 53, -(2 ** 53), NaN, Infinity])('refuses %s in a nested effect input', (n) => {
   expect(() =>
     createNanoHostEffectRequest(
-      { backendSessionId: 'backend', packageSnapshotId: 'package' },
+      {
+        backendSessionId: 'sbxi_01890f3e-0000-7000-8000-000000000001',
+        packageSnapshotId: 'package',
+      },
       'attempt',
       'sandbox.create',
       { storage: { targets: [{ generation: n }] } }

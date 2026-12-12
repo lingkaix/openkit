@@ -62,7 +62,7 @@ async function createFixture(options: { omitBackendStatus?: boolean } = {}) {
           : { backendStatus: { health: 'ready', version: '0.0.80' } }),
         packageSnapshotId: environmentPackage.snapshotId,
         requiredCapabilities: environmentPackage.backend.requiredCapabilities,
-        sandbox: { name: 'openkit-as_cleanup_projection', state: 'created' },
+        sandbox: { name: 'sbxi_01890f3e-0000-7000-8000-000000000001', state: 'created' },
         workspaceInputs: environmentPackage.workspace.inputs.map((input) => ({
           id: input.id,
           target: input.target,
@@ -100,7 +100,7 @@ function cleanupInput(
     backendVersion: '0.0.80',
     completedAt: '2026-07-15T00:01:00.000Z',
     outcome: 'succeeded' as const,
-    backendSessionId: 'openkit-as_cleanup_projection',
+    backendSessionId: 'sbxi_01890f3e-0000-7000-8000-000000000001',
     environmentPackage,
     packageSnapshotId: environmentPackage.snapshotId,
     placement: 'local' as const,

@@ -29,7 +29,6 @@ import { readProduct } from '../storage/control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import { readOriginalTurnRun } from '../storage/turn-launch-records.js';
-import { readRetainedCaptureSandboxId } from '../storage/workspace-capture-native.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import {
   getWorkerBackendSession,
@@ -125,7 +124,6 @@ export function listExportableWorkspaceReconciliationRecords(
 
 /** Derives original capture lineage from admitted records, never replacement attachment state. */
 function originalCaptureIdentity(
-  coreDb: CoreDb,
   db: WorkspaceDb,
   anchor: WorkerBackendSessionRecord,
   retained: AgentEnvironmentPackage
@@ -175,12 +173,7 @@ function originalCaptureIdentity(
     workSlot: original.workSlotRef,
     historicalGeneration: original.attachmentGeneration,
     scopeDigest: workerStorageScopeDigest(anchor.workspaceId),
-    sandboxId:
-      anchor.backendSessionId === incarnationId
-        ? incarnationId
-        : requireNanoHostObservation(coreDb, (sqlite) =>
-            readRetainedCaptureSandboxId(sqlite, anchor)
-          ),
+    sandboxId: incarnationId,
   };
 }
 
@@ -261,7 +254,7 @@ export async function hasPendingWorkspaceCapture(
         anchor.workspaceId,
         anchor.packageSnapshotId
       ).snapshot;
-      original = originalCaptureIdentity(coreDb, db, owner, environmentPackage);
+      original = originalCaptureIdentity(db, owner, environmentPackage);
     }
     const { historicalGeneration, ...lineage } = original;
     const expected = { ...lineage, collectionId };

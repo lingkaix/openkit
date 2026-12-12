@@ -2,6 +2,7 @@ import {
   BackendWorkspaceHandleSchema,
   RuntimeEvidenceRecordSchema,
 } from '@openkit/app-api-schemas';
+import { SandboxIncarnationIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import type { ProjectWorkerBackendCleanupInput } from './worker-backend-cleanup-projection.js';
 
@@ -27,7 +28,7 @@ export const ProjectWorkerBackendCleanupCommandSchema: z.ZodType<ProjectWorkerBa
       workerImage: z.string().nullable(),
       workspaceId: z.string().min(1),
       packageDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-      backendSessionId: z.string().min(1),
+      backendSessionId: SandboxIncarnationIdSchema,
       workspaceHandoffState: z.enum(['pending', 'complete']),
       materializationNotPublished: z.boolean().optional(),
     })

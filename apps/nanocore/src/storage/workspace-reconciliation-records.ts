@@ -154,9 +154,7 @@ export function recordWorkspaceCaptureRecovery(
     identity.agentSessionId !== anchor.agentSessionId ||
     identity.packageSnapshotId !== anchor.packageSnapshotId ||
     identity.scopeDigest !== workerStorageScopeDigest(anchor.workspaceId) ||
-    (identity.sandboxId !== incarnationId &&
-      (anchor.backendSessionId === incarnationId ||
-        !/^nh-[a-z2-7]{16}$/.test(identity.sandboxId))) ||
+    identity.sandboxId !== incarnationId ||
     !['turn-end', 'release', 'successor', 'launch'].some(
       (boundary) => identity.collectionId === `${boundary}-${hash}`
     ) ||
@@ -171,9 +169,6 @@ export function recordWorkspaceCaptureRecovery(
   const prior = listWorkspaceReconciliationRecords(db, identity.workspaceId).find(
     (row) => row.id === id
   );
-  // A retained address can only replay the exact original evidence. It cannot claim a new capture.
-  if (identity.sandboxId !== incarnationId && !prior && !source)
-    throw new Error('Workspace capture lacks its original source.');
   const priorSuccessor =
     typeof prior?.backendHandleSummary.successorAttemptId === 'string'
       ? prior.backendHandleSummary.successorAttemptId

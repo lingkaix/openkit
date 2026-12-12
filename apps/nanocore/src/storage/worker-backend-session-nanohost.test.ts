@@ -56,7 +56,7 @@ const original: WorkerBackendSessionRecord = {
     resultingImageDigest: `sha256:${'e'.repeat(64)}`,
   },
   sandboxBindingRef: 'fixture-sandbox-binding-a',
-  backendSessionId: 'fixture-native-session-a',
+  backendSessionId: 'sbxi_01890f3e-0000-7000-8000-000000000001',
   stagingDirectoryRef: 'server/runtime/worker-backend-sessions/fixture-package-a',
   transientProviderInstanceId: 'fixture-provider-a',
   workspaceHandoffState: 'pending',
@@ -74,7 +74,7 @@ const sibling: WorkerBackendSessionRecord = {
   packageSnapshotId: 'fixture-package-b',
   backendLineage: { imageRef: `sha256:${'f'.repeat(64)}` },
   sandboxBindingRef: 'fixture-sandbox-binding-b',
-  backendSessionId: 'fixture-native-session-b',
+  backendSessionId: 'sbxi_01890f3e-0000-7000-8000-000000000002',
   stagingDirectoryRef: 'server/runtime/worker-backend-sessions/fixture-package-b',
   transientProviderInstanceId: null,
 };

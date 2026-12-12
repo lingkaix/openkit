@@ -169,9 +169,7 @@ export function readCreateReceiptSubject(
       create,
       anchor,
       preGrant,
-      sandboxId:
-        anchor.originalPlacement?.sandboxId ??
-        nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId),
+      sandboxId: nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId),
     };
   } finally {
     workspace.sqlite.close();
@@ -650,7 +648,7 @@ export const bindCreateReceiptRecovery =
           ? getWorkerBackendSession({ sqlite }, retained.attemptId)?.originalPlacement
           : undefined;
         if (placement && placement.incarnationId !== retained.sandboxRuntimeId) return null;
-        return { ...retained, sandboxId: placement?.sandboxId ?? retained.sandboxRuntimeId };
+        return retained;
       });
       if (
         !intent?.attemptId ||
@@ -669,7 +667,7 @@ export const bindCreateReceiptRecovery =
             requestId: exactRequestId,
             attemptId,
             originPhysicalEpoch,
-            sandboxId: intent.sandboxId ?? sandboxRuntimeId,
+            sandboxId: nanoHostIncarnationIdFromBackendSessionId(sandboxRuntimeId),
             storageRef,
             attachmentGeneration,
             hold: async () => {},

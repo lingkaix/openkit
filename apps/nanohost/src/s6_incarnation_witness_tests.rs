@@ -61,7 +61,7 @@ async fn older_epoch_delete_on_a_successor_body() {
     let retained = worktree.join("retained.txt");
     let bytes = b"keep the current writer's bytes\n";
     fs::write(&retained, bytes).unwrap();
-    let create = create_command_for(&coordinator, VECTOR_SBXI, VECTOR_NH_NAME, 1, "storage-one", 1);
+    let create = create_command_for(&coordinator, VECTOR_SBXI, VECTOR_SBXI, 1, "storage-one", 1);
     let mut command = delete_command_for(&create);
     let request_id = command["requestId"].clone();
     command["fixtureOriginEpoch"] = json!(ORIGIN);
@@ -178,12 +178,6 @@ pub(super) fn effect_request_id(operation: &str, input: &Value) -> String {
     )
 }
 
-/// Derives the canonical per-package backend session binding from a full incarnation and package snapshot.
-pub(super) fn backend_session_id_for(incarnation_id: &str, package_snapshot_id: &str) -> String {
-    let digest = format!("{:x}", Sha256::digest(package_snapshot_id.as_bytes()));
-    format!("{incarnation_id}-{}", &digest[..16])
-}
-
 pub(super) fn create_command_for(
     coordinator: &EpochCoordinator,
     incarnation_id: &str,
@@ -208,7 +202,6 @@ pub(super) fn create_command_for(
         .map(str::to_owned)
         .unwrap_or_else(|| format!("sha256:{}", "b".repeat(64)));
     let package_snapshot_id = format!("aepsnap_s6_{attempt_seq}");
-    let backend_session_id = backend_session_id_for(incarnation_id, &package_snapshot_id);
     let obj = input.as_object_mut().unwrap();
     obj.remove("requestId");
     if coordinator.has_s0_docker() {
@@ -220,7 +213,7 @@ pub(super) fn create_command_for(
     obj.insert("credentialBindings".into(), json!([]));
     obj.insert("incarnationId".into(), json!(incarnation_id));
     obj.insert("sandboxId".into(), json!(sandbox_id));
-    obj.insert("backendSessionId".into(), json!(backend_session_id));
+    obj.insert("backendSessionId".into(), json!(incarnation_id));
     obj.insert(
         "leaseId".into(),
         json!(format!(
@@ -1322,7 +1315,7 @@ fn w1_input_conflicts_and_provider_discrepancies_refuse_with_zero_foreign_mutati
                 let create_a = create_command_for(
                     &coordinator,
                     VECTOR_SBXI,
-                    VECTOR_NH_NAME,
+                    VECTOR_SBXI,
                     1,
                     "storage-one",
                     2,
@@ -1332,7 +1325,7 @@ fn w1_input_conflicts_and_provider_discrepancies_refuse_with_zero_foreign_mutati
                 let colliding_create = create_command_for(
                     &coordinator,
                     SECOND_SBXI,
-                    VECTOR_NH_NAME,
+                    VECTOR_SBXI,
                     99,
                     "storage-one",
                     3,
@@ -1430,7 +1423,7 @@ fn w2_lifecycle_receiver_open_poll_close_and_lineage_guards() {
                 let create_a = create_command_for(
                     &coordinator,
                     VECTOR_SBXI,
-                    VECTOR_NH_NAME,
+                    VECTOR_SBXI,
                     1,
                     "storage-one",
                     2,
@@ -1446,7 +1439,7 @@ fn w2_lifecycle_receiver_open_poll_close_and_lineage_guards() {
                 let stale_close = close_bridge_command_for(&create_command_for(
                     &coordinator,
                     SECOND_SBXI,
-                    VECTOR_NH_NAME,
+                    VECTOR_SBXI,
                     88,
                     "storage-one",
                     1,
@@ -1573,7 +1566,7 @@ fn w3_create_receipt_resident_reservation_and_closed_ingress_race() {
                 let create_a = create_command_for(
                     &coordinator,
                     VECTOR_SBXI,
-                    VECTOR_NH_NAME,
+                    VECTOR_SBXI,
                     1,
                     "storage-one",
                     2,
@@ -1584,7 +1577,7 @@ fn w3_create_receipt_resident_reservation_and_closed_ingress_race() {
                 let mut late_create_after_stop = create_command_for(
                     &coordinator,
                     VECTOR_SBXI,
-                    VECTOR_NH_NAME,
+                    VECTOR_SBXI,
                     1,
                     "storage-one",
                     3,
@@ -1751,7 +1744,7 @@ fn w10_serial_same_epoch_stop_preserves_epoch_and_admits_fresh_incarnation() {
                 let create_a = create_command_for(
                     &coordinator,
                     VECTOR_SBXI,
-                    &address_a,
+                    VECTOR_SBXI,
                     1,
                     "storage-one",
                     2,
@@ -1760,7 +1753,7 @@ fn w10_serial_same_epoch_stop_preserves_epoch_and_admits_fresh_incarnation() {
                 let create_b = create_command_for(
                     &coordinator,
                     SECOND_SBXI,
-                    &address_b,
+                    SECOND_SBXI,
                     2,
                     "storage-one",
                     3,

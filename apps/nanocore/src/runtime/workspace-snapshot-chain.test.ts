@@ -34,7 +34,7 @@ const identity: WorkspaceCollectionIdentity = {
   storageRef: 'wst_01890f3e-0000-7000-8000-000000000001',
   scopeDigest: `sha256:${'1'.repeat(64)}`,
   attachmentGeneration: 1,
-  sandboxId: 'sandbox',
+  sandboxId: 'sbxi_01890f3e-0000-7000-8000-000000000001',
   workSlot: 'slot',
   collectionId: 'baseline',
   agentSessionId: 'as_01890f3e-0000-7000-8000-000000000001',
@@ -212,7 +212,7 @@ describe('durable snapshot chain', () => {
       linkWorkspaceSnapshotReview(db, first, 'first-review');
       db.sqlite
         .prepare(
-          "INSERT INTO staged_workspace_reviews (review_id, workspace_id, change_set_id, artifact_id, status, payload_json, created_at, updated_at) VALUES ('review', ?, 'first-review', 'artifact', 'pending', '{}', 'now', 'now')"
+          "INSERT INTO staged_workspace_reviews (review_id, workspace_id, change_set_id, artifact_id, status, payload_json, created_at, updated_at) VALUES ('review', ?, 'first-review', 'artifact', 'pending', json_object('status','pending'), 'now', 'now')"
         )
         .run(identity.workspaceId);
       const later = { ...identity, collectionId: 'later-cumulative' };
@@ -226,7 +226,11 @@ describe('durable snapshot chain', () => {
       const bytes = Buffer.from('first and second changes');
       const receipt = acceptWorkspaceCapture(db, later, result, bytes);
       expect(receipt.result.pendingEarlierLinks).toEqual(['first-pending']);
-      db.sqlite.prepare("UPDATE staged_workspace_reviews SET status = 'accepted'").run();
+      db.sqlite
+        .prepare(
+          "UPDATE staged_workspace_reviews SET status = 'accepted', payload_json = json_object('status','accepted')"
+        )
+        .run();
       expect(acceptWorkspaceCapture(db, later, result, bytes)).toEqual(receipt);
     } finally {
       db.sqlite.close();
@@ -427,9 +431,12 @@ describe('durable snapshot chain', () => {
       expect(() =>
         acceptWorkspaceCapture(db, { ...capture, collectionId: 'gap' }, result, bytes)
       ).toThrow('previous_head_mismatch');
-      expect(() => readWorkspaceCollection(db, { ...capture, sandboxId: 'foreign' })).toThrow(
-        'identity conflicts'
-      );
+      expect(() =>
+        readWorkspaceCollection(db, {
+          ...capture,
+          sandboxId: 'sbxi_01890f3e-0000-7000-8000-000000000002',
+        })
+      ).toThrow('identity conflicts');
     } finally {
       db.sqlite.close();
     }
@@ -647,7 +654,7 @@ describe('native baseline owner deciding cases', () => {
       { ...identity, storageRef: 'wst_01890f3e-0000-7000-8000-000000000002' },
       { ...identity, scopeDigest: `sha256:${'f'.repeat(64)}` },
       { ...identity, attachmentGeneration: 2 },
-      { ...identity, sandboxId: 'other-sandbox' },
+      { ...identity, sandboxId: 'sbxi_01890f3e-0000-7000-8000-000000000003' },
       { ...identity, workSlot: 'other-slot' },
       { ...identity, collectionId: 'other-collection' },
       { ...identity, packageSnapshotId: 'other-package' },

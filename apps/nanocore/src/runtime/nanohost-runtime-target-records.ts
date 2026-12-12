@@ -942,6 +942,7 @@ export function isNanoHostReadyObservation(
   if (!input.predecessorFenced || !input.ready) return false;
   const { liveSandboxes, liveMounts } = input;
   if (!liveSandboxes || !liveMounts) return input.freshEmpty && !liveSandboxes && !liveMounts;
+  if (!liveSandboxes.every((id) => isEntityId('sbxi', id))) return false;
   const empty = liveSandboxes.length === 0 && liveMounts.length === 0;
   return input.freshEmpty === empty && (empty || sameEpoch);
 }

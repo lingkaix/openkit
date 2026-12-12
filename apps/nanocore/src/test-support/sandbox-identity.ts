@@ -7,8 +7,8 @@ export function fixtureSandboxIdentity(incarnationId: string, _packageSnapshotId
 
 export { nanoHostIncarnationIdFromBackendSessionId };
 
-/** Read the Host's retained command corpus as current Core fixture inputs. */
-export function readSandboxCommandFixture(key: string, value: unknown) {
+/** Read the shared command corpus without translating any identity. */
+export function readSandboxCommandFixture(_key: string, value: unknown) {
   if (
     typeof value === 'object' &&
     value &&
@@ -18,9 +18,5 @@ export function readSandboxCommandFixture(key: string, value: unknown) {
     typeof value.hex === 'string'
   )
     return Buffer.from(value.hex, 'hex');
-  if (key === 'backendSessionId' && typeof value === 'string')
-    return nanoHostIncarnationIdFromBackendSessionId(value);
-  if (key === 'sandboxId' && value === 'nh-asjzlhxwhcrey2dr')
-    return 'sbxi_00000000-0000-7000-8000-000000000001';
   return value;
 }

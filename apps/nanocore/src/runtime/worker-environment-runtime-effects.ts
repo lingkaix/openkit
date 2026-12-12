@@ -9,7 +9,7 @@ import {
   EMPTY_BUILD_CONTEXT_DIGEST,
   EMPTY_BUILD_CONTEXT_REF,
 } from '@openkit/config-schema';
-import type { ActorRef } from '@openkit/protocol';
+import { type ActorRef, SandboxIncarnationIdSchema } from '@openkit/protocol';
 import {
   canonicalNativeEnvironment,
   NativeEnvironmentValuesSchema,
@@ -535,7 +535,7 @@ export function requireStorageInspection(value: unknown): WorkerEnvironmentStora
 
     attachment = {
       generation: positiveInteger(entry.generation, 'attachment generation'),
-      sandboxId: requiredString(entry.sandboxId, 'Sandbox'),
+      sandboxId: SandboxIncarnationIdSchema.parse(entry.sandboxId),
     };
   }
   const availableBytes = nonNegativeInteger(capacity.availableBytes, 'available bytes');

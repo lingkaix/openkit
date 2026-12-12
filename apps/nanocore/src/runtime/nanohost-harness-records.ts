@@ -8,6 +8,7 @@ import {
   isEntityId,
   readRetainedV1,
   responsibleUserIdForActor,
+  SandboxIncarnationIdSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
@@ -430,7 +431,7 @@ export function requireReleasedLoginPredecessor(
       // Include other residents' materialized attempts in this SAME physical domain. Never
       // equate an attempt bindingRef with the resident's physical Sandbox bindingRef.
       const neighbours = z
-        .array(z.object({ attemptId: z.string(), backendSessionId: z.string() }))
+        .array(z.object({ attemptId: z.string(), backendSessionId: SandboxIncarnationIdSchema }))
         .parse(
           native.sqlite
             .prepare(
@@ -442,8 +443,7 @@ export function requireReleasedLoginPredecessor(
       if (
         neighbours.some(
           (value) =>
-            nanoHostIncarnationIdFromBackendSessionId(value.backendSessionId) ===
-              oldIncarnationId &&
+            value.backendSessionId === oldIncarnationId &&
             requireSchedulerExecutionAttempt(db, value.attemptId).phase !== 'closed'
         )
       )

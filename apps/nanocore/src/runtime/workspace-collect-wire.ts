@@ -1,3 +1,4 @@
+import { SandboxIncarnationIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 
 /** Private-store references always use SHA-1, independently of the transport digest. */
@@ -34,10 +35,7 @@ const AssociationSchema = z.object({
     ),
   scopeDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
   attachmentGeneration: z.number().int().positive(),
-  sandboxId: z
-    .string()
-    .min(1)
-    .refine((value) => Buffer.byteLength(value) <= 512 && !/\p{Cc}/u.test(value)),
+  sandboxId: SandboxIncarnationIdSchema,
   workSlot: IdentitySchema,
   collectionId: IdentitySchema,
   checkValues: z.object({

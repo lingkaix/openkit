@@ -328,19 +328,11 @@ export function matchesNanoHostSandboxBindingIncarnation(
   backendSessionId: string
 ): boolean {
   const incarnationId = nanoHostIncarnationIdFromBackendSessionId(backendSessionId);
-  return !owner.sqlite
-    .prepare(`SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND sandbox_runtime_id<>?
-      UNION ALL SELECT 1 FROM worker_backend_sessions WHERE sandbox_binding_ref=?
-      AND backend_session_id<>? AND (?='' OR substr(backend_session_id, 1, ?)<>?) LIMIT 1`)
-    .get(
-      sandboxBindingRef,
-      incarnationId,
-      sandboxBindingRef,
-      backendSessionId,
-      incarnationId,
-      incarnationId.length,
-      incarnationId
-    );
+  return !drizzle(owner.sqlite).get(sql`SELECT 1 FROM sandbox_runtime_records
+    WHERE sandbox_binding_ref=${sandboxBindingRef} AND sandbox_runtime_id<>${incarnationId}
+    UNION ALL SELECT 1 FROM worker_backend_sessions
+    WHERE sandbox_binding_ref=${sandboxBindingRef} AND backend_session_id<>${incarnationId}
+    LIMIT 1`);
 }
 
 /**
@@ -1076,7 +1068,7 @@ function mapWorkerBackendSessionRow(row: WorkerBackendSessionRow): WorkerBackend
       ? {}
       : { originalPlacement: readOriginalPlacement(row) }),
     sandboxBindingRef: row.sandbox_binding_ref,
-    backendSessionId: row.backend_session_id,
+    backendSessionId: nanoHostIncarnationIdFromBackendSessionId(row.backend_session_id),
     stagingDirectoryRef: row.staging_directory_ref,
     transientProviderInstanceId: row.transient_provider_instance_id,
     workspaceHandoffState: row.workspace_handoff_state,
@@ -1099,11 +1091,7 @@ function validateOriginalPlacementBinding(
     placement.deploymentId !== identity.deploymentId ||
     placement.incarnationId !==
       nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId) ||
-    (placement.sandboxId !== placement.incarnationId &&
-      !(
-        identity.backendSessionId !== placement.incarnationId &&
-        /^nh-[a-z2-7]{16}$/.test(placement.sandboxId)
-      ))
+    placement.sandboxId !== placement.incarnationId
   )
     throw new BackendSessionRefusal('Original Sandbox placement conflicts with its creator.');
 }
@@ -1250,22 +1238,14 @@ export function readNanoHostOriginalPlacementForSandbox(
 ): ReturnType<typeof readNanoHostOriginalPlacement> {
   if (!isEntityId('sbxi', input.incarnationId))
     throw new BackendSessionRefusal('Original Sandbox incarnation is invalid.');
-  const prefix = input.incarnationId;
-  const rows = owner.sqlite
-    .prepare(`SELECT attempt_id FROM worker_backend_sessions
-    WHERE (? IS NULL OR workspace_id = ?) AND (? IS NULL OR sandbox_binding_ref = ?)
-      AND runtime_target_id = ? AND origin_physical_epoch = ?
-      AND substr(backend_session_id, 1, ?) = ? AND original_placement_json IS NOT NULL LIMIT 2`)
-    .all(
-      input.workspaceId ?? null,
-      input.workspaceId ?? null,
-      input.sandboxBindingRef ?? null,
-      input.sandboxBindingRef ?? null,
-      input.runtimeTargetId,
-      input.originPhysicalEpoch,
-      prefix.length,
-      prefix
-    ) as { attempt_id: string }[];
+  const rows = drizzle(owner.sqlite).all<{
+    attempt_id: string;
+  }>(sql`SELECT attempt_id FROM worker_backend_sessions
+    WHERE backend_session_id = ${input.incarnationId}
+      AND (${input.workspaceId ?? null} IS NULL OR workspace_id = ${input.workspaceId ?? null})
+      AND (${input.sandboxBindingRef ?? null} IS NULL OR sandbox_binding_ref = ${input.sandboxBindingRef ?? null})
+      AND runtime_target_id = ${input.runtimeTargetId} AND origin_physical_epoch = ${input.originPhysicalEpoch}
+      AND original_placement_json IS NOT NULL LIMIT 2`);
   if (rows.length > 1) throw new BackendSessionRefusal('Original Sandbox placement is ambiguous.');
   return rows[0]
     ? readNanoHostOriginalPlacement(owner, `worker_backend_sessions:${rows[0].attempt_id}`)

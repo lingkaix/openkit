@@ -15,7 +15,7 @@ const command = {
   storageRef: 'store',
   scopeDigest: `sha256:${'b'.repeat(64)}`,
   attachmentGeneration: 1,
-  sandboxId: 'sandbox',
+  sandboxId: 'sbxi_01890f3e-0000-7000-8000-000000000001',
   workSlot: 'slot',
   collectionId: 'collect',
   mode: 'capture' as const,

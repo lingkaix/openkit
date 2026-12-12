@@ -4,7 +4,7 @@ id: sandbox_locator
 date: "2026-12-13"
 level: L2
 decider: engineer
-ruling: ENG-FORMAT-ALL-1212, substrate-locator-v1
+ruling: ENG-FORMAT-ALL-1212, SUP-SUBSTRATE-REVIEW-1212, substrate-locator-v1b
 ---
 
 # Keep The Physical Sandbox Address In NanoHost
@@ -24,6 +24,8 @@ One issuer, one physical mapping, exact replay of retained evidence and refusal 
 ## Choice
 
 Core sends the full incarnation in the Sandbox identity slots. For example, a Create for `sbxi_019af584-1234-7abc-8123-456789abcdef` with a pinned package and lease admits the original request once. NanoHost records the locator `nh-keplbp5c6sa3ohuf` and the package binding in the Create receipt. A label mismatch, conflicting reservation or unknown mapping version blocks the provider call. A lost reply uses the original receipt. Neither returned string selects a Core object.
+
+The [v0.2.0 fresh installation rule](../core/contract-evolution.md#retained-data-continuity) starts retention at the frozen baseline. Core and NanoHost reject prerelease identity forms. In a command or stored Core row, `sandboxId` and `backendSessionId` each identify the full Core incarnation. Only the Host receipt and its live reply carry `hostBinding.locator` and `hostBinding.backendSessionId` as physical evidence. A package suffix or locator in an identity field stops the read. No migration or reset runs at startup.
 
 ## Premises
 

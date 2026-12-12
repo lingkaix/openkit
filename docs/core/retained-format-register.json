@@ -26,8 +26,8 @@
       "openkit.dev/sbxi": "Full original incarnation, identical to the Core order.",
       "openkit.dev/hepoch": "Full original physical hepoch_ UUIDv7 of the authenticated gateway."
     },
-    "readerBoundary": "BoundAddress refuses duplicate rows, reserved label overrides, missing or mismatched labels, foreign scope, conflicting native ID or a name collision before mutation. The provider name never selects a Core row.",
-    "receipt": "Create v1 extensions.hostBinding and live hostBinding carry mappingVersion 1, locator and backendSessionId. The binding is the full incarnation, hyphen and the first 16 lowercase hexadecimal digits of SHA-256 over the UTF-8 package snapshot ID. Older v1 receipts carry the original locator in sandboxId. Read them against the original placement and original request digest.",
+    "readerBoundary": "BoundAddress refuses duplicate rows, reserved label overrides, missing or mismatched labels, foreign scope, conflicting native ID or a name collision before mutation. Core and NanoHost accept only the full Core-issued sbxi_ identity in sandboxId and in command or Native backendSessionId. A locator or package suffix in an identity field is invalid. Only NanoHost resolves the provider name.",
+    "receipt": "Create v1 extensions.hostBinding and live hostBinding carry mappingVersion 1, locator and backendSessionId. The binding is the full incarnation, hyphen and the first 16 lowercase hexadecimal digits of SHA-256 over the UTF-8 package snapshot ID. Only hostBinding.locator carries the physical name. Only hostBinding.backendSessionId carries the package binding. Neither grants authority or selects a Core record.",
     "vectors": {
       "v1": {
         "incarnationId": "sbxi_019af584-1234-7abc-8123-456789abcdef",
@@ -37,9 +37,9 @@
         "backendSessionId": "sbxi_019af584-1234-7abc-8123-456789abcdef-4ee8b09a747f9257"
       },
       "collision": "Force sbxi_019af584-1234-7abc-8123-456789abcdee to the same name as v1. Refuse both orders in overlapping scope, including a stopped predecessor. Issue zero provider calls.",
-      "upgrade": "Read v1 unchanged. Reject mappingVersion 2 even on another actionable row in scope. Refuse a missing label or either label from a successor. Never fall back to name lookup."
+      "upgrade": "Install v0.2.0 on a fresh root. Reject prerelease locator and package-binding identities. Read the frozen v1 vector unchanged. Reject mappingVersion 2 even on another actionable row in scope. Refuse a missing label or either label from a successor. Never fall back to name lookup."
     },
-    "fixtureSources": "apps/nanohost/src/openshell_address.rs tests and C/runtime/sandbox-incarnation.test.ts"
+    "fixtureSources": "apps/nanohost/src/openshell_address.rs tests and C/storage/sandbox-incarnation-boundary.test.ts"
   },
   "sqliteAuthorityFamilies": [
     {
@@ -228,7 +228,7 @@
       "predecessorOwner": "L; legacy:docs/specs/20260802-nanohost_runtime_and_transport.md; V",
       "class": "canonical authority and lineage",
       "versionMarkerOrIdentity": "schema_version 1 on owned Harness, handle, participant, backend-session, image-settlement and accepted control JSON; J(extensions/nanohost) on scalar Sandbox, contributor, fingerprint and rejection relations",
-      "readerBoundary": "backend_session_id and sandbox_id carry the full Core incarnation. The package column distinguishes members. Read pre-cut package suffixes only for original lineage and preserve pinned locator bytes for digest replay. C/runtime/{nanohost-harness-records,worker-storage-binding-records,worker-backend-session-records,worker-image-settlements-records,worker-control-records}.ts check marked payloads before decoding; C/storage/sandbox-participant-native.ts charges the current run only at successful start. The original JOIN pins the launch ID. The run-end original pins the first release time and cover through later BIND and process retirement",
+      "readerBoundary": "backend_session_id and sandbox_id carry the full Core incarnation. The package column distinguishes members. The NanoHost session reader rejects locators and package bindings in those identity columns. Binding and creator lookups use exact incarnation equality. C/runtime/{nanohost-harness-records,worker-storage-binding-records,worker-backend-session-records,worker-image-settlements-records,worker-control-records}.ts check marked payloads before decoding; C/storage/sandbox-participant-native.ts charges the current run only at successful start. The original JOIN pins the launch ID. The run-end original pins the first release time and cover through later BIND and process retirement",
       "fixtureSources": "C/runtime/{worker-storage-bindings,worker-backend-sessions,worker-control-records}.test.ts; C/storage/migrate.test.ts",
       "gapOrLimit": "Scalar rows have no independent payload-major marker. Populated current-row migration does not prove native history readability."
     },

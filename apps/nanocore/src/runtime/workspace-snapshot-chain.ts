@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   AgentSessionIdSchema,
   readRetainedV1,
+  SandboxIncarnationIdSchema,
   ThreadIdSchema,
   TimestampSchema,
   TurnIdSchema,
@@ -44,7 +45,7 @@ export const WorkspaceCollectionIdentitySchema = z.object({
   scopeDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
   workSlot: z.string().min(1),
   attachmentGeneration: z.number().int().positive(),
-  sandboxId: z.string().min(1),
+  sandboxId: SandboxIncarnationIdSchema,
   collectionId: z.string().min(1),
   agentSessionId: AgentSessionIdSchema,
   threadId: ThreadIdSchema,

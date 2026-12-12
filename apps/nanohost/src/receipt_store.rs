@@ -296,6 +296,13 @@ impl ReceiptStore {
             outcome: None,
             extensions: serde_json::Map::new(),
         };
+        // A conflicting tuple of current IDs can settle only as a typed no-effect refusal.
+        // Non-Core identities cannot even enter the receipt store.
+        for key in ["incarnationId", "sandboxId", "backendSessionId"] {
+            if !crate::openshell_address::is_incarnation(required_id(input, key)?) {
+                return Err(invalid());
+            }
+        }
         if let Some(binding) = crate::openshell_address::receipt_binding(input) {
             record.extensions.insert("hostBinding".to_owned(), binding);
         }
@@ -303,10 +310,6 @@ impl ReceiptStore {
             Ok(mut previous) => {
                 let outcome = previous.outcome.take().ok_or_else(invalid)?;
                 previous.extensions.retain(|key, _| key == "hostBinding");
-                if !previous.extensions.contains_key("hostBinding") && previous.sandbox_id.starts_with("nh-") {
-                    // Pre-cut v1 rows retain the old locator in the original digest.
-                    record.extensions.remove("hostBinding");
-                }
                 if previous != record {
                     return Err(invalid());
                 }
@@ -331,8 +334,8 @@ impl ReceiptStore {
         self.check_identity()?;
         if origin_epoch != self.identity.current_physical_epoch
             || !hex_id(request_id)
-            || !valid_id(sandbox_id)
-            || !valid_id(incarnation_id)
+            || !crate::openshell_address::is_incarnation(sandbox_id)
+            || sandbox_id != incarnation_id
         {
             return Ok(None);
         }
@@ -383,8 +386,8 @@ impl ReceiptStore {
         self.check_identity()?;
         if origin_epoch != self.identity.current_physical_epoch
             || !hex_id(request_id)
-            || !valid_id(sandbox_id)
-            || !valid_id(incarnation_id)
+            || !crate::openshell_address::is_incarnation(sandbox_id)
+            || sandbox_id != incarnation_id
             || !valid_id(storage_ref)
             || !(1..=9_007_199_254_740_991).contains(&attachment_generation)
             || self.identity.retired_in_current_epoch.contains(request_id)
@@ -718,7 +721,8 @@ impl ReceiptStore {
             || record.deployment_id != self.identity.deployment_id
             || !crate::nanocore_session::is_physical_epoch(&record.origin_physical_epoch)
             || !valid_id(&record.attempt_id)
-            || !valid_id(&record.sandbox_id)
+            || !crate::openshell_address::is_incarnation(&record.sandbox_id)
+            || (record.operation == "sandbox.delete" && record.attempt_id != record.sandbox_id)
             || !valid_id(&record.storage_ref)
             || !(1..=9_007_199_254_740_991).contains(&record.attachment_generation)
             || record
@@ -1025,10 +1029,11 @@ mod tests {
 
         fn command() -> Value {
             json!({
-                "backendSessionId": "nh-1111111111111111-2222222222222222",
+                "incarnationId": "sbxi_019af584-1234-7abc-8123-456789abcdef",
+                "backendSessionId": "sbxi_019af584-1234-7abc-8123-456789abcdef",
                 "leaseId": "attempt-one",
                 "packageSnapshotId": "package-one",
-                "sandboxId": "nh-1111111111111111",
+                "sandboxId": "sbxi_019af584-1234-7abc-8123-456789abcdef",
                 "environment": {"WITNESS": "transient value"},
                 "storage": {"storageRef": "storage-one", "attachmentGeneration": 1}
             })
@@ -1356,8 +1361,8 @@ mod tests {
             store.admit_stop(
                 &key,
                 EPOCH_1,
-                "sandbox-a",
-                "incarnation-a",
+                "sbxi_019af584-1234-7abc-8123-456789abcdef",
+                "sbxi_019af584-1234-7abc-8123-456789abcdef",
                 "volume-a",
                 &scope,
                 1,

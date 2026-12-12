@@ -5,6 +5,7 @@ import {
   NanoHostPhysicalEpochSchema,
   PolicyDocumentV1Schema,
   RequestIdSchema,
+  SandboxIncarnationIdSchema,
   ThreadIdSchema,
   TurnIdSchema,
   WorkspaceIdSchema,
@@ -64,7 +65,7 @@ export const ControlCoreIdleDeleteScopeSchema = z.strictObject({
 /** Original storage and Host selection recorded before the read-only system request. */
 export const RetirementInspectionIntentSchema = z.object({
   requestId: z.string().regex(/^[0-9a-f]{64}$/),
-  incarnationId: text,
+  incarnationId: SandboxIncarnationIdSchema,
   target: imageTarget.extend({ receiptStoreId: text }),
   storageRef: text,
   workspaceId: text,
@@ -97,7 +98,10 @@ export const RetirementInspectionReceiptSchema = z.object({
       layoutDigest: text.nullable(),
       scopeDigest: text.nullable(),
       attachment: z
-        .object({ generation: z.number().int().positive().safe(), sandboxId: text })
+        .object({
+          generation: z.number().int().positive().safe(),
+          sandboxId: SandboxIncarnationIdSchema,
+        })
         .nullable(),
       capacity: z
         .object({
@@ -129,7 +133,7 @@ const ControlCoreRetirementInspectionIntentSchema = z.strictObject({
   kind: z.literal('retirement-inspection-intent'),
   openingRequestId: ControlCoreIdleDeleteScopeSchema.shape.openingRequestId,
   workspaceId: WorkspaceIdSchema,
-  incarnationId: text,
+  incarnationId: SandboxIncarnationIdSchema,
   targetId: text,
   originPhysicalEpoch: NanoHostPhysicalEpochSchema,
   releaseAttemptId: ExecutionAttemptIdSchema.optional(),
@@ -552,7 +556,7 @@ export const ControlCoreJournalInputSchema = z.discriminatedUnion('kind', [
         .object({
           agentSessionId: text,
           backendKind: z.literal('openshell'),
-          backendSessionId: text,
+          backendSessionId: SandboxIncarnationIdSchema,
           deploymentId: text,
           packageSnapshotId: text,
           runtimeTargetId: text,
@@ -572,7 +576,7 @@ export const ControlCoreJournalInputSchema = z.discriminatedUnion('kind', [
         .strict(),
       originPhysicalEpoch: text,
       sandboxBindingRef: text,
-      sandboxId: text.optional(),
+      sandboxId: SandboxIncarnationIdSchema.optional(),
       incomingRetirementClaim: z
         .object({
           attemptId: text,

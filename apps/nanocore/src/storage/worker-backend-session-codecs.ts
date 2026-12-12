@@ -1,5 +1,6 @@
 import {
   NanoHostPhysicalEpochSchema,
+  SandboxIncarnationIdSchema,
   SandboxParticipantIncarnationSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
@@ -24,7 +25,7 @@ const identity = z
   .object({
     agentSessionId: z.string(),
     backendKind: z.string(),
-    backendSessionId: z.string(),
+    backendSessionId: SandboxIncarnationIdSchema,
     deploymentId: z.string(),
     packageSnapshotId: z.string(),
     runtimeTargetId: z.string(),
@@ -103,7 +104,7 @@ export const ControlBackendSessionResultSchema = z.object({
   backendLineage: z.union([referenceLineage, buildLineage]),
   originalPlacement: NanoHostOriginalPlacementSchema.optional(),
   sandboxBindingRef: z.string(),
-  backendSessionId: z.string(),
+  backendSessionId: SandboxIncarnationIdSchema,
   stagingDirectoryRef: z.string(),
   transientProviderInstanceId: z.string().nullable(),
   workspaceHandoffState: z.enum(['pending', 'complete']),

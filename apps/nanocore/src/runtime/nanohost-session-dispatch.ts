@@ -1309,6 +1309,17 @@ export function createNanoHostSessionDispatch(
               'NanoHost effect first carriage is held.'
             );
           }
+          const { backendSessionId, sandboxId } = request.input;
+          if (
+            (backendSessionId !== undefined && !isEntityId('sbxi', backendSessionId)) ||
+            (sandboxId !== undefined &&
+              (!isEntityId('sbxi', sandboxId) ||
+                (backendSessionId !== undefined && backendSessionId !== sandboxId)))
+          )
+            throw effectTransportError(
+              400,
+              'NanoHost command requires the Core Sandbox incarnation.'
+            );
           let command: Readonly<Record<string, unknown>>;
           let deliveryDeadlineUnixMs = request.deliveryDeadlineUnixMs;
           if (operation === 'reference.import') {
@@ -2253,7 +2264,7 @@ export function createNanoHostSessionDispatch(
       }
       if (
         !Array.isArray(readiness.liveSandboxes) ||
-        !readiness.liveSandboxes.every((item) => typeof item === 'string') ||
+        !readiness.liveSandboxes.every((item) => isEntityId('sbxi', item)) ||
         !Array.isArray(readiness.liveMounts) ||
         !readiness.liveMounts.every((item) => typeof item === 'string')
       ) {
@@ -6040,6 +6051,8 @@ function readNanoHostEffectResult(
       return summary.success ? { ...proof.data, resourceSummary: summary.data } : proof.data;
     }
     case 'bridge.close':
+      if (result.sandboxId !== undefined && !isEntityId('sbxi', result.sandboxId))
+        throw effectTransportError(409, 'NanoHost bridge result has an invalid Sandbox identity.');
       return resultFields(result, ['requestId', 'sandboxId', 'state']);
     case 'bridge.open':
       return resultFields(result, ['requestId', 'accepted', 'integrationReady', 'state']);
@@ -6066,8 +6079,15 @@ function readNanoHostEffectResult(
         'storageRef',
         'targets',
       ]);
-      if (core.attachment !== null && core.attachment !== undefined)
-        core.attachment = resultFields(core.attachment, ['generation', 'sandboxId']);
+      if (core.attachment !== null && core.attachment !== undefined) {
+        const attachment = resultFields(core.attachment, ['generation', 'sandboxId']);
+        if (!isEntityId('sbxi', attachment.sandboxId))
+          throw effectTransportError(
+            409,
+            'NanoHost storage attachment has an invalid Sandbox identity.'
+          );
+        core.attachment = attachment;
+      }
       core.capacity = resultFields(core.capacity, ['availableBytes', 'totalBytes']);
       if (Array.isArray(core.targets))
         core.targets = core.targets.map((target) =>

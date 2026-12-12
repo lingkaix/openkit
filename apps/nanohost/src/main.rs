@@ -2330,7 +2330,7 @@ mod tests {
         let proof = serde_json::json!({
             "state": "deleted",
             "proofKind": "exact",
-            "sandboxId": "nh-keplbp5c6sa3ohuf",
+            "sandboxId": "sbxi_019af584-1234-7abc-8abc-aabbccddeeff",
             "incarnationId": "sbxi_019af584-1234-7abc-8abc-aabbccddeeff",
             "originPhysicalEpoch": epoch,
             "observingPhysicalEpoch": epoch,
@@ -2576,7 +2576,8 @@ mod tests {
                     use crate::openshell_client::tests::create_gateway_fixture_for;
 
                     const INCARNATION: &str = "sbxi_00000000-0000-7000-8000-000000000001";
-                    const SANDBOX: &str = "nh-asjzlhxwhcrey2dr";
+                    const SANDBOX: &str = INCARNATION;
+                    const LOCATOR: &str = "nh-asjzlhxwhcrey2dr";
                     const EPOCH: &str = "hepoch_019af584-0000-7abc-8123-456789abcdef";
                     use std::task::Poll;
                     use tokio::net::TcpListener;
@@ -2619,9 +2620,9 @@ mod tests {
                             &format!("http://{}", listener.local_addr().unwrap()),
                         );
                         let (client, gateway) =
-                            create_gateway_fixture_for(case, SANDBOX, Some((INCARNATION, EPOCH))).await;
+                            create_gateway_fixture_for(case, LOCATOR, Some((INCARNATION, EPOCH))).await;
                         let (mut coordinator, worktree) =
-                            EpochCoordinator::collection_fixture_for(&root, SANDBOX);
+                            EpochCoordinator::collection_fixture_for(&root, LOCATOR);
                         let docker_reads = coordinator.fixture_empty_stop_daemon(&root);
                         let layout = crate::persistent_volume::tests::stored_layout();
                         let storage = coordinator.inspect_storage("storage-one", 1);
@@ -3501,7 +3502,7 @@ mod tests {
     fn b3_failing_acquire_command() -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "requestId": B3_REQUEST_ID,
-            "backendSessionId": "nh-1111111111111111-2222222222222222",
+            "backendSessionId": "sbxi_019af584-1234-7abc-8abc-aabbccddeeff",
             "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
             "packageSnapshotId": "snapshot_producer_pin",
             "imageReference": format!("sha256:{}", "c".repeat(64)),

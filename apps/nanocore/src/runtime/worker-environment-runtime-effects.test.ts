@@ -344,7 +344,11 @@ describe('Worker environment runtime effects', () => {
     } satisfies WorkerStorageBinding;
     const dispatch = createDispatch(async () => ({
       note: 'ignored',
-      attachment: { generation: 2, sandboxId: 'sandbox_test', note: 'ignored' },
+      attachment: {
+        generation: 2,
+        sandboxId: 'sbxi_01890f3e-0000-7000-8000-000000000001',
+        note: 'ignored',
+      },
       capacity: { availableBytes: 2048, totalBytes: 4096, note: 'ignored' },
       layoutDigest: binding.layoutDigest,
       scopeDigest: `sha256:${'f'.repeat(64)}`,
@@ -473,7 +477,7 @@ describe('Worker environment runtime effects', () => {
       attachmentGeneration: 2,
     } as WorkerStorageBinding;
     const core = {
-      attachment: { generation: 2, sandboxId: 'sandbox_test' },
+      attachment: { generation: 2, sandboxId: 'sbxi_01890f3e-0000-7000-8000-000000000001' },
       capacity: { availableBytes: 1, totalBytes: 2 },
       layoutDigest: null,
       scopeDigest: null,
@@ -486,7 +490,10 @@ describe('Worker environment runtime effects', () => {
       missing,
       { ...core, state: 'future' },
       { ...core, capacity: { availableBytes: 3, totalBytes: 2 } },
-      { ...core, attachment: { generation: 0, sandboxId: 'sandbox_test' } },
+      {
+        ...core,
+        attachment: { generation: 0, sandboxId: 'sbxi_01890f3e-0000-7000-8000-000000000001' },
+      },
       { ...core, targets: [{ target: '/workspace', volumeRef: 'wsv_test' }] },
     ]) {
       const effects = createWorkerEnvironmentRuntimeEffects(

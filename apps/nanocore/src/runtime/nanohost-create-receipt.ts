@@ -1,4 +1,8 @@
-import { NanoHostPhysicalEpochSchema } from '@openkit/protocol';
+import {
+  isEntityId,
+  NanoHostPhysicalEpochSchema,
+  SandboxIncarnationIdSchema,
+} from '@openkit/protocol';
 import { z } from 'zod';
 
 /** Symmetric application bound below the native control-carriage ceiling. */
@@ -29,7 +33,11 @@ export type CreateReceiptOutcome = z.infer<typeof CreateReceiptOutcomeSchema>;
 // The Host owns these opaque diagnostics. They never grant Core placement authority.
 const hostBinding = z.object({
   locator: z.string().regex(/^nh-[a-z2-7]{16}$/),
-  backendSessionId: identity,
+  backendSessionId: identity.refine(
+    (binding) =>
+      isEntityId('sbxi', binding.slice(0, -17)) && /^-[0-9a-f]{16}$/.test(binding.slice(-17)),
+    'NanoHost receipt has an invalid package binding.'
+  ),
   mappingVersion: z.literal(1),
 });
 
@@ -66,7 +74,7 @@ const receipt = z.strictObject({
   identityId: identity,
   deploymentId: identity,
   originPhysicalEpoch: NanoHostPhysicalEpochSchema,
-  sandboxId: identity,
+  sandboxId: SandboxIncarnationIdSchema,
   storageRef: identity,
   attachmentGeneration: generation,
   outcome: CreateReceiptOutcomeSchema.nullable(),
