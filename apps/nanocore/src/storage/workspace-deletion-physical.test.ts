@@ -16,16 +16,18 @@ import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { retainWorkObservationBody } from '../evidence-bundles.js';
 import { FsStore } from '../lib/store.js';
+import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { archiveTestWorkspaceForOfflineMove } from '../test-support/archived-workspace.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   createWorkspaceDeletionClosure,
   existingWorkspaceDeletionClosureRoot,
   verifyWorkspaceDeletionClosure,
 } from '../workspace-deletion-evidence.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { beginWorkspaceDeletion, getWorkspaceRegistryLifecycleFact } from '../workspace-sharing.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
-import { openCoreDb, openWorkspaceDb, type WorkspaceDb } from './db.js';
+import { openCoreDb, openWorkspaceDb, openWorkspaceReadDb, type WorkspaceDb } from './db.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
 
 const physical = vi.hoisted(() => ({
@@ -137,6 +139,8 @@ async function fixture() {
   } finally {
     evidenceDb.sqlite.close();
   }
+  await openAdmittedTestNanoHost(coreDb);
+  await archiveTestWorkspaceForOfflineMove({ coreDb, store, workspaceId: workspace.id, ownerId });
   const before = getWorkspaceRegistryLifecycleFact(coreDb, workspace.id)!;
   const registry = coreDb.sqlite
     .transaction(() =>
@@ -153,7 +157,7 @@ async function fixture() {
     coreDb,
     dataRoot,
     repositoryWorkspaceDb: (workspaceId: string) => {
-      selectedDb = openWorkspaceDb(dataRoot, workspaceId);
+      selectedDb = openWorkspaceReadDb(dataRoot, workspaceId);
       return selectedDb;
     },
     workspaceId: workspace.id,

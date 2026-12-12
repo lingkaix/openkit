@@ -29,11 +29,12 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import { type CoreDb, openCoreDb } from './db.js';
+import { type CoreDb, openCoreDb, readWorkspaceLifecycle } from './db.js';
 import { insertExternalTriggerAdmission } from './external-trigger-admissions.js';
 import { workspaceGenerationPath } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import { nativeProductScope } from './workspace-file-records.js';
+import { commitWorkspaceLifecycle, runWorkspaceLifecycleExclusive } from './workspace-lifecycle.js';
 
 const interception = vi.hoisted(() => ({
   gate: undefined as SharedArrayBuffer | undefined,
@@ -262,6 +263,16 @@ async function fixture(lostAck = false) {
   );
   expect(selectedAuditIds.length).toBeGreaterThan(0);
   const scope = nativeProductScope(root, { kind: 'server' });
+  // This native Core fixture has no Workspace DB. Persist both registry edges before the W2 freeze.
+  const owner = { coreDb, workspaceId };
+  await runWorkspaceLifecycleExclusive(owner, async (freeze) => {
+    const active = readWorkspaceLifecycle(coreDb.sqlite, workspaceId)!;
+    const archiving = await commitWorkspaceLifecycle(owner, freeze, 'W4', active, {
+      actor: { kind: 'local', userId: actorId },
+      deleteAfter: false,
+    });
+    await commitWorkspaceLifecycle(owner, freeze, 'W5', archiving);
+  });
   const before = retained(scope.path, workspaceId);
   expect(
     [before.schedules, before.occurrences, before.ranges, before.external].every(

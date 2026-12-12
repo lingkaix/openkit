@@ -82,6 +82,7 @@ import {
   WORKSPACE_BACKUP_MANIFEST_FILE,
   withVerifiedWorkspaceBackupBundle,
 } from './storage/workspace-backup-bundle.js';
+import { archiveWorkspace } from './storage/workspace-lifecycle.js';
 import {
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
@@ -1648,17 +1649,19 @@ it('restores registry-owned boot fences without relying on a nonterminal request
 
   try {
     applyMigrations(coreDb);
-    ensureLocalUser(coreDb);
+    const ownerUserId = ensureLocalUser(coreDb);
     const store = new FsStore({ dataRoot });
     const deletingWorkspace = await store.createWorkspace('Deleting registry fixture');
     const deletedWorkspace = await store.createWorkspace('Deleted registry fixture');
+    await openAdmittedTestNanoHost(coreDb);
     let deletedBoundRevision = 0;
     for (const workspace of [deletingWorkspace, deletedWorkspace]) {
-      recordWorkspaceOwnerMembership({
-        coreDb,
-        ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-        workspaceId: workspace.id,
-      });
+      recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId: workspace.id });
+      await archiveWorkspace(
+        { coreDb, store, workspaceId: workspace.id },
+        { kind: 'session', userId: ownerUserId },
+        false
+      );
       const revision = readWorkspaceLifecycle(coreDb.sqlite, workspace.id)!.revision;
       if (workspace.id === deletedWorkspace.id) deletedBoundRevision = revision;
       coreDb.sqlite.transaction(() =>
