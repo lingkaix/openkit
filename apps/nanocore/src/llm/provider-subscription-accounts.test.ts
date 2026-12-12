@@ -61,6 +61,7 @@ import {
   testServerWorkOptions,
 } from '../test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { type VaultBackend, VaultBackendError } from '../vault/vault-backend.js';
 import { createVaultGrant } from '../vault/vault-grants.js';
 import { closeRevokedCredentialBindings } from '../vault/vault-operation-implementations.js';
@@ -74,7 +75,6 @@ import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { listVaultUseRecords } from '../vault/vault-use-records.js';
 import { createVaultInjectionPlan } from '../vault-injection-plans.js';
 import { createVaultInjectionReceipt } from '../vault-injection-receipts.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { dispatchLogicalModel } from './gateway-routes.js';
 import { resolveLogicalModel, resolveLogicalModelCatalog } from './logical-models.js';
 import { PiAiGatewayClient } from './pi-ai-client.js';
@@ -3625,6 +3625,98 @@ describe('ProviderSubscriptionAccountManager', () => {
     expect(codexHandle.models.getProviders().map((provider) => provider.id)).toEqual([
       'openai-codex',
     ]);
+  });
+
+  describe('xAI login import', () => {
+    const pair = accountPair('transfer', 'xai');
+    const credential = {
+      type: 'oauth',
+      access: 'test-access-marker',
+      refresh: 'test-refresh-marker',
+      expires: Date.parse('2027-08-23T00:00:00.000Z'),
+    };
+    const url = '/api/app/operations/provider-subscription.login-import';
+    const request = (value = credential): RequestInit => ({
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...pair, credential: value }),
+    });
+
+    it('stores one login in an empty slot and redacts responses, audit and logs', async () => {
+      const f = createFixture();
+      ensureLocalUser(f.coreDb);
+      const app = createApp({
+        coreDb: f.coreDb,
+        dataRoot: f.dataRoot,
+        providerSubscriptionAccountManager: f.manager,
+      });
+      await f.manager.createAccount(pair);
+      f.queueReferenceIds('vault_00000000-0000-7856-bb50-e3f9342f4e6a');
+      const logs = (['log', 'info', 'warn', 'error', 'debug'] as const).map((method) =>
+        vi.spyOn(console, method).mockImplementation(() => {})
+      );
+      const first = await app.request(url, request());
+      expect(first.status).toBe(200);
+      const result = await first.json();
+      expect(result).toEqual({ status: 'logged_in' });
+      const repeat = await app.request(url, request({ ...credential, access: 'replacement' }));
+      expect(repeat.status).toBe(409);
+      const handle = await f.manager.getPairHandle(pair);
+      expect(await handle.credentials.read('xai')).toMatchObject(credential);
+      const audit = f.coreDb.sqlite.prepare('SELECT * FROM audit_events').all();
+      expect(audit).toContainEqual(
+        expect.objectContaining({ action: 'provider_subscription.credential.store' })
+      );
+      const visible = JSON.stringify([
+        result,
+        await repeat.text(),
+        audit,
+        logs.map((log) => log.mock.calls),
+      ]);
+      for (const marker of [credential.access, credential.refresh, 'replacement'])
+        expect(visible).not.toContain(marker);
+    });
+
+    it('rejects a remote peer even in local mode', async () => {
+      const f = createFixture();
+      ensureLocalUser(f.coreDb);
+      const app = createApp({
+        coreDb: f.coreDb,
+        dataRoot: f.dataRoot,
+        providerSubscriptionAccountManager: f.manager,
+      });
+      await f.manager.createAccount(pair);
+      const response = await app.fetch(new Request(`http://localhost${url}`, request()), {
+        incoming: { socket: { remoteAddress: '192.0.2.1' } },
+      });
+      expect(response.status).toBe(401);
+      expect((await f.manager.getStatus(pair)).status).toBe('logged_out');
+    });
+
+    it('rejects a signed-in non-owner without touching the slot', async () => {
+      const f = createFixture();
+      ensureLocalUser(f.coreDb);
+      const id = 'usr_00000000-0000-7691-add4-fc1fc8769319';
+      f.coreDb.sqlite
+        .prepare(
+          "INSERT INTO users (id,display_name,email,email_verified,created_at,updated_at,kind) VALUES (?,?,?,false,?,?,'human')"
+        )
+        .run(id, 'Other', ['other', 'example.invalid'].join('@'), Date.now(), Date.now());
+      const app = createApp({
+        mode: 'server',
+        auth: {
+          api: { getSession: async () => ({ session: { id: 'test-session' }, user: { id } }) },
+          handler: async () => Response.json({}),
+        },
+        coreDb: f.coreDb,
+        dataRoot: f.dataRoot,
+        providerSubscriptionAccountManager: f.manager,
+      });
+      await f.manager.createAccount(pair);
+      const response = await app.request(url, request());
+      expect(response.status).toBe(403);
+      expect((await f.manager.getStatus(pair)).status).toBe('logged_out');
+    });
   });
 
   it('keeps the admitted account caller and credential on lifecycle success and failure', async () => {
