@@ -56,8 +56,8 @@ it('P2/SC-36: holds an unproved Volume across reopen while disjoint V1 can proce
     sqlite
       .prepare(`INSERT INTO nanohost_runtime_targets (
       target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
-      ready, fresh_empty, observed_at, slot_count
-    ) VALUES ('fixture-target', 'fixture-identity', 'fixture-deployment', 1, 1, 1, 1, ?, 1)`)
+      ready, fresh_empty, observed_at, slot_count, lifecycle_state
+    ) VALUES ('fixture-target', 'fixture-identity', 'fixture-deployment', 1, 1, 1, 1, ?, 1, 'Online')`)
       .run(held.now);
     createWorkerStorageBinding({ sqlite }, held);
     sqlite.exec(`CREATE TEMP TRIGGER refuse_contributor BEFORE INSERT ON worker_storage_contributors

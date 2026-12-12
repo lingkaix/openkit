@@ -23,6 +23,8 @@ interface SandboxAllocationReadRow {
   readonly originPhysicalEpoch: string;
   readonly lifecycleState: string;
   readonly healthState: string;
+  readonly membershipRevision: number;
+  readonly idleExpiresAt: string | null;
   readonly createRequestId: string | null;
 }
 
@@ -41,8 +43,8 @@ function selectSandboxRow(
               runtime_target_id AS runtimeTargetId,
               origin_physical_epoch AS originPhysicalEpoch,
               lifecycle_state AS lifecycleState,
-              health_state AS healthState,
-              create_request_id AS createRequestId
+              health_state AS healthState, membership_revision AS membershipRevision,
+              idle_expires_at AS idleExpiresAt, create_request_id AS createRequestId
        FROM sandbox_runtime_records
        WHERE (? IS NOT NULL AND sandbox_binding_ref = ?)
           OR (? IS NOT NULL AND create_request_id = ?)
@@ -64,7 +66,13 @@ export function isSandboxReadyByBinding(
   sandboxBindingRef: string
 ): boolean {
   const row = selectSandboxRow(sqlite, { sandboxBindingRef });
-  return row?.lifecycleState === 'open' && row.healthState === 'ready';
+  // S1 publishes the initial idle deadline atomically. S4 clears it on the first JOIN.
+  return (
+    row?.lifecycleState === 'open' &&
+    row.healthState === 'ready' &&
+    (row.membershipRevision > 0 ||
+      (row.idleExpiresAt !== null && Number.isFinite(Date.parse(row.idleExpiresAt))))
+  );
 }
 
 /**

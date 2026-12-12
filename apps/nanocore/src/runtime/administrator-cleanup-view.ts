@@ -82,8 +82,7 @@ const sourceSelects: Record<Exclude<RuntimeSource, 'execution-attempt'>, string>
     FROM sandbox_runtime_records ORDER BY sandbox_runtime_id LIMIT ?`,
   'worker-storage': `SELECT storage_ref, workspace_id, runtime_target_id, state, revision,
     purged_at, updated_at,
-    (current_agent_session_id IS NULL AND current_sandbox_binding_ref IS NULL
-      AND current_thread_id IS NULL AND current_work_slot_ref IS NULL) AS unattached,
+    (current_sandbox_binding_ref IS NULL AND current_work_slot_ref IS NULL) AS unattached,
     EXISTS (SELECT 1 FROM worker_storage_contributors AS contributor
       WHERE contributor.storage_ref = worker_storage_bindings.storage_ref) AS has_contributors
     FROM worker_storage_bindings ORDER BY storage_ref LIMIT ?`,

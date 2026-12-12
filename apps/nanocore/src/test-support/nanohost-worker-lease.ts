@@ -304,8 +304,8 @@ export function submitTestNanoHostWorkerLease(
           sqlite
             .prepare(`INSERT INTO nanohost_runtime_targets (
           target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
-          ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count, last_fresh_ready_at
-        ) VALUES (?, ?, ?, ?, 1, 1, 1, ?, ?, ?, 1, ?)`)
+          ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count, last_fresh_ready_at, lifecycle_state
+        ) VALUES (?, ?, ?, ?, 1, 1, 1, ?, ?, ?, 1, ?, 'Online')`)
             .run(
               targetId,
               targetId,

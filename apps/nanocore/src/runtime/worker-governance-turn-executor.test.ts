@@ -5883,7 +5883,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
         sqlite
           .prepare(
-            "UPDATE worker_storage_bindings SET state = 'idle', current_agent_session_id = NULL, current_thread_id = NULL, current_work_slot_ref = NULL WHERE storage_ref = ?"
+            "UPDATE worker_storage_bindings SET state = 'idle', current_sandbox_binding_ref = NULL, current_work_slot_ref = NULL WHERE storage_ref = ?"
           )
           .run(binding.storageRef);
       });

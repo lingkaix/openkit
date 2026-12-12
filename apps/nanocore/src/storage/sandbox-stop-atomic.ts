@@ -65,8 +65,7 @@ export function beginSandboxStopInTransaction(
         !row ||
         row.lifecycleState === 'closing' ||
         row.lifecycleState === 'lost' ||
-        row.lifecycleState === 'stopped' ||
-        row.lifecycleState === 'cleaned'
+        row.lifecycleState === 'stopped'
       ) {
         return { kind: 'idempotent', value: undefined };
       }
@@ -271,7 +270,7 @@ export function completeSandboxStopAtomicInTransaction(
         readonly participantId: string;
         readonly state: 'claimed' | 'closing';
       }>;
-      const fromLost = row.lifecycleState === 'lost' || row.lifecycleState === 'failed';
+      const fromLost = row.lifecycleState === 'lost';
       return {
         kind: 'proceed',
         evidence: { row, sandboxLocator, closingMembers, fromLost, originalKey },

@@ -1608,8 +1608,8 @@ it.each([
           owner.sqlite
             .prepare(`INSERT INTO nanohost_runtime_targets (
         target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
-        ready, fresh_empty, physical_epoch, observed_at, slot_count
-      ) VALUES ('nanohost', 'identity', 'deployment', 1, 1, 1, 1, ?, ?, 1)`)
+        ready, fresh_empty, physical_epoch, observed_at, slot_count, lifecycle_state
+      ) VALUES ('nanohost', 'identity', 'deployment', 1, 1, 1, 1, ?, ?, 1, 'Online')`)
             .run('hepoch_019af584-eeee-7abc-8123-456789abcdef', at);
           createNanoHostHarnessRuntime(owner, {
             adapterId: 'codex',

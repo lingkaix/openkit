@@ -2852,8 +2852,8 @@ function deletionStorageFixture(
   db.sqlite
     .prepare(`INSERT INTO nanohost_runtime_targets (
     target_id, identity_id, deployment_id, connection_generation,
-    predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-  ) VALUES ('delete-target', 'delete-identity', 'delete-deployment', 1, 1, 1, 1, ?, ?, 1)`)
+    predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count, lifecycle_state
+  ) VALUES ('delete-target', 'delete-identity', 'delete-deployment', 1, 1, 1, 1, ?, ?, 1, 'Online')`)
     .run('a'.repeat(64), '2026-11-18T00:00:00.000Z');
   const binding = createWorkerStorageBinding(db, {
     workspaceId: f.workspace.id,
@@ -3050,14 +3050,13 @@ it.each([
     if (['idle', 'attached', 'unknown', 'purge-pending'].includes(shape)) {
       db.sqlite
         .prepare(`UPDATE worker_storage_bindings SET state = ?,
-        current_agent_session_id = ?, current_thread_id = ?, current_work_slot_ref = ?,
-        current_sandbox_binding_ref = ?`)
-        .run(
-          shape,
-          ...(shape === 'attached'
-            ? ['writer', 'private-thread', 'private-slot', 'delete-fixture-sandbox']
-            : [null, null, null, null])
-        );
+        current_work_slot_ref = CASE WHEN ? = 'attached' THEN (
+          SELECT work_slot_ref FROM worker_storage_contributors
+          WHERE storage_ref = worker_storage_bindings.storage_ref
+            AND attachment_generation = worker_storage_bindings.attachment_generation
+            AND reservation_agent_session_id IS NOT NULL
+        ) END, current_sandbox_binding_ref = ?`)
+        .run(shape, shape, shape === 'attached' ? 'delete-fixture-sandbox' : null);
       expect(
         listWorkerStorageBindings(db, {
           workspaceId: f.workspace.id,

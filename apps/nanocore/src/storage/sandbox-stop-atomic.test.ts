@@ -554,7 +554,7 @@ it('A9/D13: unreadable inspect preserves the writer; exact V3 loss cannot be rel
   f.owner.setup((sqlite) => {
     sqlite
       .prepare(
-        "UPDATE sandbox_runtime_records SET lifecycle_state = 'lost' WHERE sandbox_runtime_id = ?"
+        "UPDATE sandbox_runtime_records SET lifecycle_state = 'lost', cleanup_state = 'unknown' WHERE sandbox_runtime_id = ?"
       )
       .run(f.sandboxRuntimeId);
     completeSandboxStopAtomicInTransaction(sqlite, {

@@ -1,4 +1,5 @@
 import { writeRetainedV1 } from '@openkit/protocol';
+import { sql } from 'drizzle-orm';
 import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 
 /** Closed lifecycle states for one private retained Worker storage association. */
@@ -6,7 +7,6 @@ export type WorkerStorageBindingState =
   | 'idle'
   | 'attached'
   | 'unknown'
-  | 'abandoned'
   | 'purge-pending'
   | 'purged';
 
@@ -50,10 +50,6 @@ export const workerStorageBindings = sqliteTable(
     attachmentGeneration: integer('attachment_generation').notNull(),
     /** Current lifecycle and attachment certainty. */
     state: text('state').$type<WorkerStorageBindingState>().notNull(),
-    /** AgentSession that owns the current reservation or attachment. */
-    currentAgentSessionId: text('current_agent_session_id'),
-    /** Thread that owns the current reservation or attachment. */
-    currentThreadId: text('current_thread_id'),
     /** Stable private work slot selected for the current attachment. */
     currentWorkSlotRef: text('current_work_slot_ref'),
     /** Exact Sandbox binding after attachment is proven. */
@@ -88,6 +84,8 @@ export const workerStorageContributors = sqliteTable(
     responsibleUserId: text('responsible_user_id').notNull(),
     /** Contributing Thread. */
     threadId: text('thread_id').notNull(),
+    /** Only the contributor that reserved this generation carries its creator session. */
+    reservationAgentSessionId: text('reservation_agent_session_id'),
     /** Optional contributing Goal. */
     goalId: text('goal_id'),
     /** Optional contributing Task. */
@@ -100,6 +98,9 @@ export const workerStorageContributors = sqliteTable(
     createdAt: text('created_at').notNull(),
   },
   (table) => [
+    uniqueIndex('worker_storage_contributors_reservation_idx')
+      .on(table.storageRef, table.attachmentGeneration)
+      .where(sql`${table.reservationAgentSessionId} IS NOT NULL`),
     index('worker_storage_contributors_generation_idx').on(
       table.storageRef,
       table.attachmentGeneration

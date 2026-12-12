@@ -204,7 +204,7 @@ describe('Agent public native environment administration', () => {
     f.native.setup((sqlite) =>
       sqlite
         .prepare(
-          `INSERT INTO nanohost_runtime_targets (target_id, identity_id, deployment_id, connection_generation, predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count) VALUES ('target-native', 'identity-native', 'deployment-native', 1, 1, 1, 1, ?, ?, 1)`
+          `INSERT INTO nanohost_runtime_targets (target_id, identity_id, deployment_id, connection_generation, predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count, lifecycle_state) VALUES ('target-native', 'identity-native', 'deployment-native', 1, 1, 1, 1, ?, ?, 1, 'Online')`
         )
         .run('hepoch_019af584-0000-7abc-8123-456789abcdef', now)
     );

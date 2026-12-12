@@ -86,7 +86,8 @@ CREATE TABLE `nanohost_runtime_targets` (
 	`observed_at` text NOT NULL,
 	`slot_count` integer NOT NULL,
 	`last_fresh_ready_at` text,
-	`vault_epoch_fence_json` text, `lifecycle_state` text DEFAULT 'Unreachable' NOT NULL CHECK (`lifecycle_state` IN ('Online', 'Unreachable', 'Fenced')), `reattach_pending` integer DEFAULT 0 NOT NULL
+	`vault_epoch_fence_json` text, `lifecycle_state` text DEFAULT 'Unreachable' NOT NULL CHECK (`lifecycle_state` IN ('Online', 'Unreachable', 'Fenced')), `reattach_pending` integer DEFAULT 0 NOT NULL,
+	CONSTRAINT `nanohost_ready_online` CHECK (`ready` = 0 OR `lifecycle_state` = 'Online')
 );
 --> statement-breakpoint
 CREATE TABLE `nanohost_physical_epochs` (
@@ -169,12 +170,13 @@ CREATE TABLE `sandbox_runtime_records` (
 	`max_open_sessions` integer NOT NULL,
 	`max_harnesses` integer NOT NULL,
 	`max_active_turns` integer NOT NULL,
-	`lifecycle_state` text NOT NULL,
-	`health_state` text NOT NULL,
-	`drain_state` text NOT NULL,
-	`cleanup_state` text NOT NULL,
+	`lifecycle_state` text NOT NULL CHECK (`lifecycle_state` IN ('allocating', 'open', 'closing', 'lost', 'stopped')),
+	`health_state` text NOT NULL CHECK (`health_state` IN ('allocating', 'ready', 'unknown')),
+	`drain_state` text NOT NULL CHECK (`drain_state` IN ('accepting', 'draining')),
+	`cleanup_state` text NOT NULL CHECK (`cleanup_state` IN ('clean', 'unknown')),
 	`created_at` text NOT NULL,
-	`updated_at` text NOT NULL, `create_request_id` text, `alloc_deadline_at` text, `stop_request_id` text, `stop_deadline_at` text, `first_send_state` text, `membership_revision` integer DEFAULT 0 NOT NULL, `whole_retirement_pinned` integer DEFAULT 0 NOT NULL, `adoption_boot_id` text, `adoption_membership_revision` integer, `delete_repeat_count` integer DEFAULT 0 NOT NULL, `delete_next_repeat_at` text, `idle_expires_at` text,
+	`updated_at` text NOT NULL, `create_request_id` text, `alloc_deadline_at` text, `stop_request_id` text, `stop_deadline_at` text, `first_send_state` text CHECK (`first_send_state` IN ('unsent', 'sent')), `membership_revision` integer DEFAULT 0 NOT NULL, `whole_retirement_pinned` integer DEFAULT 0 NOT NULL, `adoption_boot_id` text, `adoption_membership_revision` integer, `delete_repeat_count` integer DEFAULT 0 NOT NULL, `delete_next_repeat_at` text, `idle_expires_at` text,
+	CONSTRAINT `sandbox_runtime_records_cleanup_check` CHECK ((`cleanup_state` = 'unknown') = (`lifecycle_state` = 'lost')),
 	CONSTRAINT `sandbox_runtime_records_open_capacity_check` CHECK (`max_open_sessions` >= 2),
 	CONSTRAINT `sandbox_runtime_records_harness_capacity_check` CHECK (`max_harnesses` >= 2),
 	CONSTRAINT `sandbox_runtime_records_turn_capacity_check` CHECK (`max_active_turns` >= 1)
@@ -306,8 +308,6 @@ CREATE TABLE `worker_storage_bindings` (
 	`revision` integer NOT NULL,
 	`attachment_generation` integer NOT NULL,
 	`state` text NOT NULL,
-	`current_agent_session_id` text,
-	`current_thread_id` text,
 	`current_work_slot_ref` text,
 	`current_sandbox_binding_ref` text,
 	`created_at` text NOT NULL,
@@ -316,12 +316,11 @@ CREATE TABLE `worker_storage_bindings` (
 	CONSTRAINT `worker_storage_bindings_revision_check` CHECK (`revision` >= 1),
 	CONSTRAINT `worker_storage_bindings_generation_check` CHECK (`attachment_generation` >= 0),
 	CONSTRAINT `worker_storage_bindings_owner_check` CHECK (`owner_uid` >= 0 AND `owner_gid` >= 0),
-	CONSTRAINT `worker_storage_bindings_state_check` CHECK (`state` IN ('idle', 'attached', 'unknown', 'abandoned', 'purge-pending', 'purged')),
+	CONSTRAINT `worker_storage_bindings_state_check` CHECK (`state` IN ('idle', 'attached', 'unknown', 'purge-pending', 'purged')),
 	CONSTRAINT `worker_storage_bindings_attachment_check` CHECK (
-		(`state` = 'idle' AND `current_agent_session_id` IS NULL AND `current_thread_id` IS NULL AND `current_work_slot_ref` IS NULL AND `current_sandbox_binding_ref` IS NULL)
-		OR (`state` = 'attached' AND `current_sandbox_binding_ref` IS NOT NULL AND `current_agent_session_id` IS NOT NULL AND `current_thread_id` IS NOT NULL AND `current_work_slot_ref` IS NOT NULL)
-		OR (`state` = 'unknown' AND ((`current_agent_session_id` IS NOT NULL AND `current_thread_id` IS NOT NULL AND `current_work_slot_ref` IS NOT NULL) OR (`current_agent_session_id` IS NULL AND `current_thread_id` IS NULL AND `current_work_slot_ref` IS NULL AND `current_sandbox_binding_ref` IS NULL)))
-		OR (`state` IN ('abandoned', 'purge-pending', 'purged') AND `current_agent_session_id` IS NULL AND `current_thread_id` IS NULL AND `current_work_slot_ref` IS NULL AND `current_sandbox_binding_ref` IS NULL)
+		(`state` = 'attached' AND `current_sandbox_binding_ref` IS NOT NULL AND `current_work_slot_ref` IS NOT NULL)
+		OR (`state` = 'unknown' AND `current_work_slot_ref` IS NOT NULL)
+		OR (`state` <> 'attached' AND `current_sandbox_binding_ref` IS NULL AND `current_work_slot_ref` IS NULL)
 	),
 	CONSTRAINT `worker_storage_bindings_purge_check` CHECK ((`state` = 'purged') = (`purged_at` IS NOT NULL))
 );
@@ -333,6 +332,7 @@ CREATE TABLE `worker_storage_contributors` (
 	`workspace_id` text NOT NULL,
 	`responsible_user_id` text NOT NULL,
 	`thread_id` text NOT NULL,
+	`reservation_agent_session_id` text,
 	`goal_id` text,
 	`task_id` text,
 	`purpose` text NOT NULL,
@@ -393,6 +393,8 @@ CREATE INDEX `worker_storage_bindings_target_idx` ON `worker_storage_bindings` (
 CREATE INDEX `worker_storage_bindings_workspace_idx` ON `worker_storage_bindings` (`workspace_id`,`state`);
 --> statement-breakpoint
 CREATE INDEX `worker_storage_contributors_audience_idx` ON `worker_storage_contributors` (`workspace_id`,`responsible_user_id`,`thread_id`);
+--> statement-breakpoint
+CREATE UNIQUE INDEX `worker_storage_contributors_reservation_idx` ON `worker_storage_contributors` (`storage_ref`,`attachment_generation`) WHERE `reservation_agent_session_id` IS NOT NULL;
 --> statement-breakpoint
 CREATE INDEX `worker_storage_contributors_generation_idx` ON `worker_storage_contributors` (`storage_ref`,`attachment_generation`);
 --> statement-breakpoint
