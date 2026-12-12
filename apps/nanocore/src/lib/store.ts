@@ -3,7 +3,6 @@ import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
 import {
   contextInfluenceWasCleared,
-  contextIsExternallyInfluenced,
   receivedItemInfluences,
 } from '../security/context-influence.js';
 import { notebookWriteInfluence } from '../security/notebook-influence.js';
@@ -6087,11 +6086,6 @@ export class FsStore {
       ...(options.externallyInfluenced !== undefined
         ? { externallyInfluenced: options.externallyInfluenced }
         : {}),
-      ...(!this.dataRoot &&
-      options.agentSessionId &&
-      contextIsExternallyInfluenced(this.agentSessions.get(options.agentSessionId) ?? {})
-        ? { externallyInfluenced: true }
-        : {}),
       ...(options.triggerSource !== undefined ? { triggerSource: options.triggerSource } : {}),
     });
   }
@@ -7423,15 +7417,10 @@ export class FsStore {
 
   /** Matches the native transaction's restrictive facts without adding another state owner. */
   private retainInMemoryInfluence(turn: Turn, item?: Item): Turn {
-    const session = turn.agentSessionId ? this.agentSessions.get(turn.agentSessionId) : undefined;
-    const received = item !== undefined && receivedItemInfluences(item, turn.triggerActor);
-    const inherited = turn.agentSessionId != null && contextIsExternallyInfluenced(session ?? {});
     const retained =
-      turn.externallyInfluenced === false && (received || inherited)
+      turn.externallyInfluenced === false && item && receivedItemInfluences(item, turn.triggerActor)
         ? { ...turn, externallyInfluenced: true }
         : turn;
-    if (session?.externallyInfluenced === false && contextIsExternallyInfluenced(retained))
-      this.agentSessions.set(session.id, { ...session, externallyInfluenced: true });
     return retained;
   }
 

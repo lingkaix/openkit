@@ -298,23 +298,10 @@ export interface PrepareAgentSessionForTurnInput {
   readonly workspaceSourceRefs?: Record<string, string>;
 }
 
-/** Immutable current AgentSession fields retained for post-dispatch compare-and-set validation. */
-export interface PreparedCurrentAgentSession {
-  /** Stable current AgentSession identity. */
-  readonly id: string;
-  /** Agent identity selected when the current AgentSession was created. */
-  readonly agentId: string;
-  /** Launch-policy snapshot required for exact reuse. */
-  readonly policySnapshotId: string | null;
-  /** Compatibility key retained by the current AgentSession. */
-  readonly sessionCompatibilityKey: string | null;
-  /** Whether durable configuration invalidated the current AgentSession. */
-  readonly stale: boolean;
-  /** Current lifecycle status observed before dispatch. */
-  readonly status: AgentSessionStatus;
-  /** Last durable mutation timestamp used as the compare-and-set token. */
-  readonly updatedAt: string;
-}
+/** Exact released participant and immutable package compared again after dispatch. */
+export type PreparedCurrentAgentSession = NonNullable<
+  ReturnType<typeof import('./nanohost-attempt-records.js').readReleasedResident>
+>;
 
 /** Runtime-owned AgentSession identity and exact key accepted before lease acquisition. */
 export interface PreparedAgentSessionForTurn {
@@ -325,7 +312,7 @@ export interface PreparedAgentSessionForTurn {
   /** Exact authored or native-continuation selection captured before slot planning. */
   readonly workerStorageChoice?: SchedulerWorkerStorageChoice;
   /** Current predecessor snapshot, or null when the Thread had no current AgentSession. */
-  readonly currentAgentSession: PreparedCurrentAgentSession | null;
+  readonly currentAgentSession: Pick<PreparedCurrentAgentSession, 'agentId' | 'id'> | null;
   /** Whether post-dispatch commit must close the current predecessor before starting the Turn. */
   readonly replacementRequired: boolean;
   /** Exact SessionCompatibilityKey that the lease and final AEP must retain. */
@@ -422,6 +409,8 @@ export interface TurnStartRuntimeContext {
   /** Exact attempt that owns preparation and native submission. */
   /** Ends the existing preparation claim after the exact submit operation settles. */
   readonly onSubmissionSettled?: () => void;
+  /** Fences capacity retry before the first published materialization effect. */
+  readonly onMaterialization?: () => void;
   readonly attemptId?: string;
   /** Scheduler-owned AgentSession id used when a lease already reserved lineage. */
   agentSessionId?: string;

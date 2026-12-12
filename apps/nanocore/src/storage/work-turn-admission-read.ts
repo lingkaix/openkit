@@ -1,17 +1,13 @@
 import { isDeepStrictEqual } from 'node:util';
-import { AgentSessionIdSchema, WorkerStorageTargetIdSchema } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { z } from 'zod';
 import { readGoalState } from '../runtime/goal-native.js';
 import { getWorkspaceProductReadHandle } from './control-store-product-records.js';
 import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
-import {
-  type SandboxTurnAdmission,
-  SandboxTurnAdmissionSchema,
-} from './sandbox-turn-admission-codecs.js';
+import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';
 import { controlThreads, controlTurns } from './schema/work-product.js';
+import { readOriginalTurnRun, readTurnSandboxRun } from './turn-launch-records.js';
 import type { ThreadBindingFact } from './work-lifecycle-native.js';
 import { parseRecordObject } from './work-turn-transition-native.js';
 import { retainedTurnAgent } from './workspace-agent-native.js';
@@ -55,67 +51,16 @@ export function readQueuedSandboxTurn(
   };
 }
 
-export const LaunchEvidenceSchema = z.strictObject({
-  launchId: AgentSessionIdSchema,
-  packageSnapshotId: z.string().min(1),
-  retainedStorage: z.strictObject({
-    storageRef: WorkerStorageTargetIdSchema,
-    workSlotRef: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
-    attachmentGeneration: z.number().int().positive(),
-  }),
-});
-
-/** The original T1 survives T5 and later BINDs of the same physical participant. */
-export function readOriginalTurnRun(
-  sqlite: Database.Database,
-  workspaceId: string,
-  threadId: string,
-  turnId: string,
-  runId: string
-) {
-  const rows = drizzle(sqlite).all<{
-    key: string;
-    intent: string;
-  }>(sql`SELECT original_key AS key, intent_json AS intent
-    FROM lifecycle_original_commits WHERE request_id=${turnId} AND edge_id='T1'
-    AND owner_module='History' AND object_name='Turn' AND committed_state='Running'
-    AND json_extract(intent_json,'$.runOccurrenceId')=${runId} LIMIT 2`);
-  if (rows.length !== 1) throw new Error('Missing or ambiguous original Turn admission.');
-  const fact = parseRecordObject(rows[0]!.intent);
-  const reservation = SandboxTurnAdmissionSchema.parse(fact.sandboxAdmission);
-  const participantId = fact.sandboxParticipantId;
-  if (
-    rows[0]!.key !== `turn-admit:${turnId}:${reservation.expectedTurnRevision}` ||
-    fact.threadId !== threadId ||
-    fact.turnId !== turnId ||
-    fact.harnessKind !== reservation.harnessKind ||
-    reservation.workspaceId !== workspaceId ||
-    reservation.threadId !== threadId ||
-    reservation.turnId !== turnId ||
-    reservation.attemptId !== runId ||
-    typeof participantId !== 'string' ||
-    !participantId ||
-    fact.participantClaimRef !== `participant-run:${runId}:${reservation.operationId}`
-  )
-    throw new Error('Contradictory original Turn admission.');
-  return { reservation, participantId, launch: LaunchEvidenceSchema.parse(fact.launch) };
-}
-
-/** A pre-launch refusal has no sandbox run. Never substitute another admission of this Turn. */
-export function readTurnSandboxRun(
-  sqlite: Database.Database,
+/** Uses the Turn reader already admitted before dispatch. */
+export function readPublishedTurnRun(
+  path: string,
   address: { workspaceId: string; threadId: string; turnId: string }
 ) {
-  const row = drizzle(sqlite)
-    .select({ recordJson: controlTurns.recordJson })
-    .from(controlTurns)
-    .where(and(eq(controlTurns.id, address.turnId), eq(controlTurns.threadId, address.threadId)))
-    .get();
-  if (!row) throw new Error('Missing Turn for sandbox admission.');
-  const runId = parseRecordObject(row.recordJson).runOccurrenceId;
-  if (runId === undefined) return null;
-  if (typeof runId !== 'string' || !runId) throw new Error('Invalid Turn run.');
-  return readOriginalTurnRun(sqlite, address.workspaceId, address.threadId, address.turnId, runId);
+  const handle = getWorkspaceProductReadHandle(path, {
+    kind: 'workspace',
+    workspaceId: address.workspaceId,
+  });
+  return readTurnSandboxRun(handle.sqlite, address);
 }
 
 /** Read the immutable report even when a later T1 is still waiting for its first digest. */

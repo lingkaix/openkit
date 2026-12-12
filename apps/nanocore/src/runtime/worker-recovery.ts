@@ -2,14 +2,14 @@ import {
   type InterruptedWorkerRetryDecision,
   resolveInterruptedWorkerRetryWorkspaceDecision,
 } from '../storage/control-store-checkpoints.js';
-import { readTurnSandboxRun } from '../storage/work-turn-admission-read.js';
+import { readSingleFileSnapshot } from '../storage/lifecycle-commit-p03.js';
+import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 
 export type { InterruptedWorkerRetryDecision } from '../storage/control-store-checkpoints.js';
 
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  AgentSessionSchema,
   deriveEntityId,
   readRetainedV1,
   type StopReason,
@@ -264,7 +264,7 @@ export function hasWorkerCheckpointNeverSubmittedProof(
     if (native.recoveryState !== null || native.recoveryDeadline !== null) return false;
   }
   const turn = store.getTurn(checkpoint.workspaceId, checkpoint.threadId, checkpoint.turnId);
-  const session = store.getAgentSession(checkpoint.workerSessionId);
+  const launchId = checkpoint.workerSessionId;
   const pkg = requireAgentEnvironmentPackageSnapshot(
     workspaceDb,
     checkpoint.workspaceId,
@@ -306,22 +306,13 @@ export function hasWorkerCheckpointNeverSubmittedProof(
     preparation.admission.queueEntryId !== admission.queueEntryId ||
     schedulerAdmissionInputHash(preparation.admission) !== admission.inputHash ||
     !isDeepStrictEqual(turn.triggerActor, admission.triggerActor) ||
-    turn.agentSessionId !== session.id ||
     originalAdmission ||
     !['pending', 'running', 'failed'].includes(turn.status) ||
-    session.workspaceId !== checkpoint.workspaceId ||
-    session.threadId !== checkpoint.threadId ||
-    session.agentId !== turn.agentId ||
-    session.stale ||
-    session.nativeHandleDigest != null ||
-    !['created', 'failed'].includes(session.status) ||
-    (session.status === 'created' && session.message !== null) ||
-    session.environmentPackageSnapshotId !== pkg.snapshotId ||
     pkg.agent.agentId !== turn.agentId ||
     pkg.scope.workspaceId !== checkpoint.workspaceId ||
     pkg.scope.threadId !== checkpoint.threadId ||
     pkg.scope.turnId !== checkpoint.turnId ||
-    pkg.scope.agentSessionId !== session.id ||
+    pkg.scope.agentSessionId !== launchId ||
     pkg.scope.requestId !== checkpoint.requestId ||
     !isDeepStrictEqual(pkg.scope.triggerActor, admission.triggerActor) ||
     (requiresInitiatingItem &&
@@ -334,7 +325,7 @@ export function hasWorkerCheckpointNeverSubmittedProof(
         !isDeepStrictEqual(initiatingItem.actor, turn.triggerActor) ||
         initiatingItem.text !== originalText)) ||
     // The optional navigation projection is fixed; arbitrary additions still invalidate lineage.
-    ![originalText, workerInputWithKnowledgeOverview(originalText, session.id)].includes(
+    ![originalText, workerInputWithKnowledgeOverview(originalText, launchId)].includes(
       (pkg.extensions.openkit as { turnInput?: unknown }).turnInput as string
     ) ||
     !checkpoint.contextDigest ||
@@ -347,48 +338,46 @@ export function hasWorkerCheckpointNeverSubmittedProof(
       'Never-submitted checkpoint has contradictory input or product lineage.'
     );
   const native = getControlStoreWorkerClient().readAdmittedNanoHost(coreDb.dataRoot, (sqlite) =>
-    sqlite
-      .transaction(() => {
-        const owner = { sqlite };
-        if (
-          attempts.some(
-            (sibling, index) =>
-              sibling.attemptId !== attempt.attemptId &&
-              (!isSchedulerExecutionBusyRefusal(sibling) ||
-                index >= attempts.indexOf(attempt) ||
-                sibling.createdAt > attempt.createdAt ||
-                !hasNanoHostAttemptPreEffectProof(coreDb, sibling.attemptId, owner))
-          )
+    readSingleFileSnapshot(sqlite, () => {
+      const owner = { sqlite };
+      if (
+        attempts.some(
+          (sibling, index) =>
+            sibling.attemptId !== attempt.attemptId &&
+            (!isSchedulerExecutionBusyRefusal(sibling) ||
+              index >= attempts.indexOf(attempt) ||
+              sibling.createdAt > attempt.createdAt ||
+              !hasNanoHostAttemptPreEffectProof(coreDb, sibling.attemptId, owner))
         )
-          return false;
-        if (
-          sqlite
-            .prepare(`SELECT 1 FROM worker_backend_sessions
+      )
+        return false;
+      if (
+        sqlite
+          .prepare(`SELECT 1 FROM worker_backend_sessions
           WHERE (turn_id = ? OR agent_session_id = ?) AND attempt_id <> ? LIMIT 1`)
-            .get(turn.id, session.id, attempt.attemptId)
-        )
-          return false;
-        if (
-          sqlite
-            .prepare(`SELECT 1 FROM worker_control_records WHERE turn_id = @turn
+          .get(turn.id, launchId, attempt.attemptId)
+      )
+        return false;
+      if (
+        sqlite
+          .prepare(`SELECT 1 FROM worker_control_records WHERE turn_id = @turn
         UNION ALL SELECT 1 FROM worker_control_rejected_evidence WHERE turn_id = @turn
         UNION ALL SELECT 1 FROM worker_control_sequence_fingerprints WHERE turn_id = @turn LIMIT 1`)
-            .get({ turn: turn.id })
-        )
-          return false;
-        return attempt.terminalCause === 'restart-before-effects'
-          ? hasNanoHostAttemptPreEffectProof(coreDb, attempt.attemptId, owner) ||
-              readRestartUnusedNanoHostPreparation(coreDb, sqlite, workspaceDb, pkg, attempt)
-                ?.session.state === 'cleaned'
-          : hasNanoHostUnusedFailedStartAnchorProof(
-              coreDb,
-              workspaceDb,
-              pkg,
-              attempt.attemptId,
-              owner
-            );
-      })
-      .deferred()
+          .get({ turn: turn.id })
+      )
+        return false;
+      return attempt.terminalCause === 'restart-before-effects'
+        ? hasNanoHostAttemptPreEffectProof(coreDb, attempt.attemptId, owner) ||
+            readRestartUnusedNanoHostPreparation(coreDb, sqlite, workspaceDb, pkg, attempt)?.session
+              .state === 'cleaned'
+        : hasNanoHostUnusedFailedStartAnchorProof(
+            coreDb,
+            workspaceDb,
+            pkg,
+            attempt.attemptId,
+            owner
+          );
+    })
   );
   if (native.state !== 'ready' || !native.value) return false;
   if (
@@ -401,7 +390,7 @@ export function hasWorkerCheckpointNeverSubmittedProof(
       .prepare(
         "SELECT 1 FROM scheduler_execution_attempts WHERE agent_session_id = ? AND attempt_id <> ? AND phase <> 'closed' LIMIT 1"
       )
-      .get(session.id, attempt.attemptId) ||
+      .get(launchId, attempt.attemptId) ||
     workspaceDb.sqlite
       .prepare(
         'SELECT 1 FROM pending_requests WHERE raising_turn_id = ? OR delivery_turn_id = ? LIMIT 1'
@@ -430,7 +419,6 @@ export function hasWorkerCheckpointNeverSubmittedProof(
       .some(
         (other) =>
           other.id !== turn.id &&
-          other.agentSessionId === session.id &&
           !['completed', 'failed', 'cancelled', 'interrupted'].includes(other.status)
       ) ||
     (attempt.terminalCause === 'restart-before-effects' &&
@@ -445,13 +433,11 @@ export function hasWorkerCheckpointNeverSubmittedProof(
   // Validate existing partial publications before invoking a lifecycle owner that can repair missing writes.
   const events = store.getTurnEvents(turn.id);
   const terminals = events.filter((event) => event.event === 'turn.completed');
-  const sessionEvents = events.filter((event) => event.event === 'agent.session.updated');
   const requestId = projectTurnEventRequestId(
     checkpoint.requestId,
     workspaceIdForOwner(turn.owner),
     turn.threadId
   );
-  const completedAt = turn.completedAt ?? (session.status === 'failed' ? session.updatedAt : null);
   if (
     (turn.status !== 'failed' && (turn.error !== null || turn.completedAt !== null)) ||
     (turn.status === 'failed' && (!turn.error?.code || !turn.error.message || !turn.completedAt)) ||
@@ -476,44 +462,7 @@ export function hasWorkerCheckpointNeverSubmittedProof(
         !turn.items
           .slice(event.data.turn.items.length)
           .every((item) => isAlreadyDecidedWorkerMcpItem(workspaceDb, pkg, item, turn.completedAt))
-    ) ||
-    sessionEvents.filter(
-      (event) =>
-        event.data.type === 'agent-session-updated' && event.data.agentSession.status === 'created'
-    ).length > 1 ||
-    sessionEvents.filter(
-      (event) =>
-        event.data.type === 'agent-session-updated' && event.data.agentSession.status === 'failed'
-    ).length > 1 ||
-    sessionEvents.some(
-      (event) =>
-        event.requestId !== requestId ||
-        event.workspaceId !== workspaceIdForOwner(turn.owner) ||
-        event.threadId !== turn.threadId ||
-        event.turnId !== turn.id ||
-        event.data.type !== 'agent-session-updated' ||
-        event.data.agentSession.id !== session.id ||
-        event.data.agentSession.agentId !== session.agentId ||
-        event.data.agentSession.workspaceId !== session.workspaceId ||
-        event.data.agentSession.threadId !== session.threadId ||
-        event.data.agentSession.createdAt !== session.createdAt ||
-        Date.parse(event.data.agentSession.updatedAt) > Date.parse(event.timestamp) ||
-        !['created', 'failed'].includes(event.data.agentSession.status) ||
-        (event.data.agentSession.status === 'failed' &&
-          (session.status !== 'failed' ||
-            event.data.agentSession.updatedAt !== completedAt ||
-            !isDeepStrictEqual(event.data.agentSession, AgentSessionSchema.parse(session)))) ||
-        (event.data.agentSession.status === 'created' &&
-          events.some(
-            (closeout) =>
-              (closeout.event === 'turn.completed' ||
-                (closeout.data.type === 'agent-session-updated' &&
-                  closeout.data.agentSession.status === 'failed')) &&
-              event.sequence >= closeout.sequence
-          ))
-    ) ||
-    (session.status === 'failed' &&
-      (session.updatedAt !== completedAt || (turn.error && session.message !== turn.error.message)))
+    )
   )
     throw workerCheckpointProofRefusal(
       'Never-submitted checkpoint has contradictory terminal publication.'

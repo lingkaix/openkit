@@ -13,10 +13,10 @@ import { retainedItemState } from './retained-work-items-v1.js';
 import { turnRowJson } from './retained-work-metadata-v1.js';
 import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';
 import { controlThreads, controlTurns } from './schema/work-product.js';
+import { LaunchEvidenceSchema, readOriginalTurnRun } from './turn-launch-records.js';
 import {
   assertSandboxTurnRunning,
-  LaunchEvidenceSchema,
-  readOriginalTurnRun,
+  readThreadResumeProof,
   wasSandboxTurnNeverAdmitted,
 } from './work-turn-admission-read.js';
 import {
@@ -240,6 +240,21 @@ export function admitTurnWithThreadBindingInTransaction(
       const retained = parseRecordObject(turn.recordJson);
       if (retained.agentScope === undefined) delete turnRecord.agentScope;
       else turnRecord.agentScope = retained.agentScope;
+      // A resumed context inherits the exact reporting Turn, even if its process was retired.
+      if (
+        input.sandboxAdmission &&
+        (input.sessionRef || input.sandboxAdmission.kind === 'bind') &&
+        turnRecord.externallyInfluenced === false
+      ) {
+        const report = readThreadResumeProof(db, input.sandboxAdmission.workspaceId, thread.id);
+        const source =
+          report &&
+          drizzle(db).get<{
+            clear: number;
+          }>(sql`SELECT json_type(record_json,'$.externallyInfluenced')='false' AS clear
+         FROM control_turns WHERE id=${report.turnId} AND thread_id=${thread.id}`);
+        if (source?.clear !== 1) turnRecord.externallyInfluenced = true;
+      }
       turnRecord.startedAt = turnRecord.startedAt ?? input.timestamp;
       if (input.sandboxAdmission || runOccurrenceId !== turn.id)
         turnRecord.runOccurrenceId = runOccurrenceId;

@@ -16,8 +16,8 @@ import {
   readRawWorkspaceCapture,
   WorkspaceCaptureRecoveryRequired,
 } from '../runtime/workspace-snapshot-chain.js';
-import { readProduct } from './control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
+import { readOriginalTurnRun } from './turn-launch-records.js';
 import type {
   ControlWorkspaceCapture,
   ControlWorkspaceCaptureResult,
@@ -26,7 +26,6 @@ import {
   ControlWorkspaceCaptureResultSchema,
   WorkspaceCaptureAnchorSchema,
 } from './workspace-capture-codecs.js';
-import { AgentSessionRecordSchema } from './workspace-file-records.js';
 import {
   completeWorkspaceCaptureRecovery,
   recordWorkspaceCaptureRecovery,
@@ -59,16 +58,17 @@ function requireIdleCaptureAttachment(
   input: Extract<ControlWorkspaceCapture, { action: 'claim' }>,
   proof: { readonly core: CoreDb; readonly native: CoreDb['sqlite'] } | undefined
 ): void {
-  const session = AgentSessionRecordSchema.parse(
-    readProduct(
-      db.sqlite,
-      { kind: 'workspace', workspaceId: db.workspaceId },
-      'agent-session',
-      input.identity.agentSessionId
-    )?.record
+  const { launch } = readOriginalTurnRun(
+    db.sqlite,
+    db.workspaceId,
+    input.identity.threadId,
+    input.identity.turnId,
+    input.anchor.attemptId
   );
-  const original = session.retainedStorage;
+  const original = launch.retainedStorage;
   if (
+    launch.launchId !== input.identity.agentSessionId ||
+    launch.packageSnapshotId !== input.identity.packageSnapshotId ||
     !original ||
     original.storageRef !== input.identity.storageRef ||
     original.workSlotRef !== input.identity.workSlot

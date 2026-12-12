@@ -56,7 +56,6 @@ import type {
   HumanResponseCommandRuntimeContext,
   PrepareAgentSessionForTurnInput,
   PreparedAgentSessionForTurn,
-  PreparedCurrentAgentSession,
   RuntimeCapabilities,
   RuntimeEventFamily,
   RuntimeItemDeltaKind,
@@ -197,7 +196,7 @@ export const SIMULATOR_ITEM_DELTA_KINDS: readonly RuntimeItemDeltaKind[] = [
 /** Captures immutable current AgentSession fields for post-dispatch compare-and-set validation. */
 function simulatorCurrentAgentSessionSnapshot(
   agentSession: ReturnType<FsStore['getAgentSession']>
-): PreparedCurrentAgentSession {
+) {
   return {
     agentId: agentSession.agentId,
     id: agentSession.id,

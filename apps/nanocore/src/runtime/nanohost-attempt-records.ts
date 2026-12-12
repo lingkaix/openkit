@@ -1,3 +1,6 @@
+import type { Database } from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { OperationError } from '../operation-error.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
@@ -8,7 +11,11 @@ import {
 } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import { resolveAdmittedNanoHostWorkerBinding } from '../storage/nanohost-worker-binding.js';
-import { findNamedAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
+import {
+  agentSessionCompatibilityKeyFromPackage,
+  findNamedAgentEnvironmentPackageSnapshot,
+  findNamedAgentEnvironmentPackageSnapshotAtDataRoot,
+} from './aep-snapshot-ledger.js';
 import {
   bindSchedulerExecutionAttemptSession,
   finalizeSchedulerExecutionAttemptInput,
@@ -55,6 +62,159 @@ function readAttemptEvidence<Value>(
       503
     );
   return observed.value;
+}
+
+/** JOIN identifies the launch. A current participant identifies the run, even after BIND. */
+export function readResidentWorker(
+  sqlite: Database,
+  scope: { workspaceId: string; threadId: string }
+) {
+  const rows = drizzle(sqlite).all<{
+    id: string;
+    threadId: string;
+    workspaceId: string;
+    agentId: string | null;
+    participantId: string | null;
+    runId: string | null;
+    incarnationId: string | null;
+    dbGeneration: number | null;
+    state: string | null;
+    turnId: string | null;
+    occupiedTurnId: string | null;
+    releasedAt: string | null;
+    environmentPackageSnapshotId: string | null;
+    nativeHandleDigest: string | null;
+    storageRef: string | null;
+    workSlotRef: string | null;
+    attachmentGeneration: number | null;
+  }>(sql`SELECT b.agent_session_id AS id,b.workspace_id AS workspaceId,b.thread_id AS threadId,
+ p.agent_id AS agentId,p.participant_id AS participantId,p.attempt_id AS runId,
+ p.sandbox_incarnation AS incarnationId,p.db_generation AS dbGeneration,p.state,p.turn_id AS turnId,
+ b.occupied_turn_id AS occupiedTurnId,b.run_end_at AS releasedAt,
+ w.package_snapshot_id AS environmentPackageSnapshotId,
+ CASE WHEN b.native_handle_state='ready' THEN b.native_handle_digest END AS nativeHandleDigest,
+ p.storage_ref AS storageRef,p.work_slot_ref AS workSlotRef,p.attachment_generation AS attachmentGeneration
+ FROM harness_residency b
+ LEFT JOIN participant_launches p ON p.workspace_id=b.workspace_id AND p.thread_id=b.thread_id
+ AND p.db_generation=b.db_generation AND p.sandbox_incarnation=b.sandbox_incarnation
+ AND p.participant_id=b.participant_id AND p.harness_handle_id=b.harness_handle_id
+ AND p.harness_instance_id=b.harness_instance_id AND p.agent_session_id=b.agent_session_id
+ AND p.run_occurrence_id=b.run_occurrence_id AND p.attempt_id=b.run_occurrence_id
+ LEFT JOIN worker_backend_sessions w ON w.attempt_id=p.attempt_id AND w.workspace_id=p.workspace_id
+ AND w.thread_id=p.thread_id AND w.turn_id=p.turn_id AND w.agent_session_id=b.agent_session_id
+ WHERE b.workspace_id=${scope.workspaceId} AND b.thread_id=${scope.threadId} LIMIT 2`);
+  if (!rows.length) return null;
+  const row = rows[0]!;
+  if (
+    rows.length !== 1 ||
+    !row.agentId ||
+    !row.runId ||
+    !row.environmentPackageSnapshotId ||
+    !row.participantId ||
+    !row.dbGeneration ||
+    !row.incarnationId
+  )
+    throw new Error('Ambiguous or incomplete resident Worker evidence.');
+  const { storageRef, workSlotRef, attachmentGeneration, ...rest } = row;
+  return {
+    ...rest,
+    agentId: row.agentId,
+    runId: row.runId,
+    environmentPackageSnapshotId: row.environmentPackageSnapshotId,
+    participantId: row.participantId,
+    dbGeneration: row.dbGeneration,
+    incarnationId: row.incarnationId,
+    retainedStorage:
+      storageRef && workSlotRef && attachmentGeneration
+        ? { storageRef, workSlotRef, attachmentGeneration }
+        : null,
+  };
+}
+
+/** A successor may only replace or reuse a resident after its original run ended. */
+export function readReleasedResident(
+  core: CoreDb | null,
+  scope: { workspaceId: string; threadId: string },
+  launchId: string | undefined
+) {
+  if (!launchId) return null;
+  if (!core) throw new Error('Missing resident Worker owner.');
+  const row = readAttemptEvidence(core, (sqlite) => readResidentWorker(sqlite, scope));
+  if (
+    !row ||
+    row.id !== launchId ||
+    row.state !== 'claimed' ||
+    row.occupiedTurnId ||
+    !row.releasedAt
+  )
+    throw new Error('Missing original participant release.');
+  const pkg = findNamedAgentEnvironmentPackageSnapshotAtDataRoot(
+    core.dataRoot,
+    scope.workspaceId,
+    row.id,
+    row.environmentPackageSnapshotId
+  )?.snapshot;
+  if (!pkg || pkg.scope.threadId !== scope.threadId || pkg.scope.turnId !== row.turnId)
+    throw new Error('Invalid resident Worker package.');
+  return { ...row, sessionCompatibilityKey: agentSessionCompatibilityKeyFromPackage(pkg) };
+}
+
+/** Only the scheduler input that published this package can locate the receipt owner. */
+export function receiptWorkspace(core: CoreDb, launchId: string, packageId: string) {
+  const rows = drizzle(core.sqlite).all<{
+    workspaceId: string;
+  }>(sql`SELECT workspace_id AS workspaceId
+ FROM scheduler_execution_attempts WHERE agent_session_id=${launchId} AND input_ref=${packageId} LIMIT 2`);
+  if (rows.length !== 1) throw new Error('Missing unique credential attempt.');
+  return rows[0]!.workspaceId;
+}
+
+/** A UI projection cannot confer control authority. */
+export function observeResidentWorker(
+  core: CoreDb,
+  scope: { workspaceId: string; threadId: string }
+) {
+  const observed = readNanoHostObservation(core.dataRoot, (sqlite) =>
+    readResidentWorker(sqlite, scope)
+  );
+  return observed.state === 'ready' ? observed.value : null;
+}
+
+/** Match occupancy with the exact submitted Core attempt and its package. */
+export function readOccupiedWorker(
+  core: CoreDb,
+  target: { workspaceId: string; threadId: string; turnId: string },
+  allowClosing = false
+) {
+  const row = observeResidentWorker(core, target);
+  if (
+    !row ||
+    row.occupiedTurnId !== target.turnId ||
+    row.turnId !== target.turnId ||
+    (row.state !== 'claimed' && !(allowClosing && row.state === 'closing')) ||
+    row.releasedAt
+  )
+    return null;
+  const attempt = requireSchedulerExecutionAttempt(core, row.runId);
+  return attempt.workspaceId === target.workspaceId &&
+    attempt.threadId === target.threadId &&
+    attempt.turnId === target.turnId &&
+    attempt.agentSessionId === row.id &&
+    attempt.inputRef === row.environmentPackageSnapshotId &&
+    attempt.operationId &&
+    (attempt.phase === 'open' || (allowClosing && attempt.phase === 'closing'))
+    ? row
+    : null;
+}
+
+/** No other run of this Turn can prove or disprove a capacity refusal. */
+export function hasNoWorkerPlacement(core: CoreDb, attemptId: string) {
+  return readAttemptEvidence(
+    core,
+    (sqlite) =>
+      !drizzle(sqlite).get(sql`SELECT 1 FROM worker_backend_sessions WHERE attempt_id=${attemptId}
+ UNION ALL SELECT 1 FROM sandbox_participants WHERE attempt_id=${attemptId} LIMIT 1`)
+  );
 }
 
 /** Core-only frames cannot write Native liveness or publish a Native receipt. */

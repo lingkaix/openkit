@@ -11,7 +11,11 @@ export function admitTestThreadRun(
   db: WorkspaceDb,
   threadId: string,
   turnId: string,
-  agentSessionId: string
+  agentSessionId: string,
+  launch?: {
+    environmentPackageSnapshotId: string;
+    retainedStorage: { storageRef: string; workSlotRef: string; attachmentGeneration: number };
+  }
 ) {
   const workspaceId = db.workspaceId;
   const selection = readQueuedSandboxTurn(db.sqlite, { workspaceId, threadId, turnId })!;
@@ -33,12 +37,14 @@ export function admitTestThreadRun(
     deadlineAt: '2099-01-01T00:00:00.000Z',
     kind: 'join' as const,
   };
-  const session = JSON.parse(
-    db.sqlite
-      .prepare('SELECT record_json FROM control_agent_sessions WHERE id=?')
-      .pluck()
-      .get(agentSessionId) as string
-  );
+  const session =
+    launch ??
+    JSON.parse(
+      db.sqlite
+        .prepare('SELECT record_json FROM control_agent_sessions WHERE id=?')
+        .pluck()
+        .get(agentSessionId) as string
+    );
   const admitted = admitTurnWithThreadBindingInTransaction(db.sqlite, {
     ...reservation,
     agentSessionId,

@@ -28,7 +28,7 @@ import type { FsStore } from '../lib/store.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
-import { AgentSessionRecordSchema } from '../storage/workspace-file-records.js';
+import { readOriginalTurnRun } from '../storage/turn-launch-records.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import { nanoHostSandboxIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import {
@@ -127,8 +127,7 @@ export function listExportableWorkspaceReconciliationRecords(
 function originalCaptureIdentity(
   db: WorkspaceDb,
   anchor: WorkerBackendSessionRecord,
-  retained: AgentEnvironmentPackage,
-  store?: FsStore
+  retained: AgentEnvironmentPackage
 ): Omit<WorkspaceCollectionIdentity, 'collectionId' | 'attachmentGeneration'> & {
   historicalGeneration: number | undefined;
 } {
@@ -143,24 +142,23 @@ function originalCaptureIdentity(
   )
     throw new Error('Workspace capture original package or backend lineage conflicts.');
   const owner = { kind: 'workspace' as const, workspaceId: db.workspaceId };
-  const session = AgentSessionRecordSchema.parse(
-    store
-      ? store.getAgentSession(anchor.agentSessionId)
-      : readProduct(db.sqlite, owner, 'agent-session', anchor.agentSessionId)?.record
+  const { launch } = readOriginalTurnRun(
+    db.sqlite,
+    anchor.workspaceId,
+    anchor.threadId,
+    anchor.turnId,
+    anchor.attemptId
   );
   const turn = readProduct(db.sqlite, owner, 'turn', anchor.turnId)?.record;
   const slot = (retained.extensions.openkit as { workerStorage?: { workSlotRef?: string } })
     .workerStorage?.workSlotRef;
-  const original = session.retainedStorage;
+  const original = launch.retainedStorage;
   if (
     !turn ||
     turn.threadId !== anchor.threadId ||
-    turn.agentSessionId !== anchor.agentSessionId ||
+    launch.launchId !== anchor.agentSessionId ||
+    launch.packageSnapshotId !== anchor.packageSnapshotId ||
     turn.agentId !== retained.agent.agentId ||
-    session.id !== anchor.agentSessionId ||
-    session.workspaceId !== anchor.workspaceId ||
-    session.threadId !== anchor.threadId ||
-    session.agentId !== retained.agent.agentId ||
     !original ||
     original.workSlotRef !== slot
   )
@@ -209,7 +207,7 @@ export async function hasPendingWorkspaceCapture(
       >
     >,
   environmentPackage?: AgentEnvironmentPackage,
-  store?: FsStore,
+  _store?: FsStore,
   beforePublication?: () => void,
   publicationGuard?: NanoHostFinalPublicationGuard
 ): Promise<boolean> {
@@ -256,7 +254,7 @@ export async function hasPendingWorkspaceCapture(
         anchor.workspaceId,
         anchor.packageSnapshotId
       ).snapshot;
-      original = originalCaptureIdentity(db, fullOwner!, environmentPackage, store);
+      original = originalCaptureIdentity(db, fullOwner!, environmentPackage);
     }
     const { historicalGeneration, ...lineage } = original;
     const expected = { ...lineage, collectionId };

@@ -772,7 +772,6 @@
     "apps/nanocore/src/auth/run-bound-access-token-native.ts": {
       "apps/nanocore/src/audit-events.ts|auditEventFromRow": 1,
       "apps/nanocore/src/audit-events.ts|recordServerAuditEvent": 1,
-      "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|findNamedAgentEnvironmentPackageSnapshotAtDataRoot": 1,
       "apps/nanocore/src/runtime/execution-attempt-records.ts|EXECUTION_ATTEMPT_BUDGET_MS": 1,
       "apps/nanocore/src/runtime/execution-attempt-records.ts|requireSchedulerExecutionAttempt": 1,
       "apps/nanocore/src/runtime/worker-credential-authority.ts|assertCurrentWorkerCredentialAuthority": 1,
@@ -2204,7 +2203,6 @@
       "apps/nanocore/src/runtime/pending-requests.ts|preflightPendingRequest": 1,
       "apps/nanocore/src/runtime/types.ts|RuntimeAgent": 1,
       "apps/nanocore/src/security/context-influence.ts|contextInfluenceWasCleared": 1,
-      "apps/nanocore/src/security/context-influence.ts|contextIsExternallyInfluenced": 1,
       "apps/nanocore/src/security/context-influence.ts|receivedItemInfluences": 1,
       "apps/nanocore/src/security/identifiers.ts|securityPublicationIds": 1,
       "apps/nanocore/src/security/identifiers.ts|securityReportArtifactId": 1,
@@ -2623,7 +2621,6 @@
       "apps/nanocore/src/storage/fs-layout.ts|resolveDataRootPath": 1,
       "apps/nanocore/src/storage/work-observations.ts|ObservationCollectionStoppedError": 1,
       "apps/nanocore/src/storage/work-observations.ts|readWorkspaceObservationCutoff": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts|isCurrentAgentSessionStatus": 1,
       "apps/nanocore/src/storage/workspace-file-records.ts|verifyTurnFileInputs": 1
     },
     "apps/nanocore/src/nanohost-listener.ts": {
@@ -3340,8 +3337,6 @@
       "apps/nanocore/src/storage/db.ts|openAdmittedWorkspaceReadDb": 1,
       "apps/nanocore/src/storage/db.ts|readWorkspaceLifecycle": 1,
       "apps/nanocore/src/storage/nanohost-observation-reader.ts|readNanoHostObservation": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts|AgentSessionRecordSchema": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts|isCurrentAgentSessionStatus": 1,
       "apps/nanocore/src/storage/workspace-import-authority.ts|isTargetIssuedEffectAuthority": 1
     },
     "apps/nanocore/src/runtime/idempotent-command.ts": {
@@ -3414,7 +3409,6 @@
     },
     "apps/nanocore/src/runtime/nanohost-harness-records.ts": {
       "apps/nanocore/src/operation-contract.ts|HarnessLoginReplacement": 1,
-      "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|findNamedAgentEnvironmentPackageSnapshotAtDataRoot": 1,
       "apps/nanocore/src/runtime/harness-login-authority.ts|assertCurrentSchedulerRetirementSelection": 1,
       "apps/nanocore/src/runtime/harness-login-authority.ts|requireHarnessLoginBinding": 1,
       "apps/nanocore/src/runtime/harness-login-selection.ts|HarnessLoginReplacementRead": 1,
@@ -3423,12 +3417,10 @@
       "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts|NanoHostRuntimeTargetRecord": 1,
       "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts|getNanoHostRuntimeTarget": 1,
       "apps/nanocore/src/runtime/worker-control-gateway.ts|hashWorkerRouteToken": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|readProduct": 1,
       "apps/nanocore/src/storage/db.ts|CoreDb": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/db.ts|readWorkspaceLifecycle": 1,
       "apps/nanocore/src/storage/nanohost-observation.ts|requireNanoHostObservation": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts|AgentSessionRecordSchema": 1,
       "apps/nanocore/src/storage/workspace-file-records.ts|AgentSessionRetainedStorageSchema": 1
     },
     "apps/nanocore/src/runtime/nanohost-harness.ts": {
@@ -3852,7 +3844,6 @@
       "apps/nanocore/src/operation-error.ts|OperationError": 1,
       "apps/nanocore/src/policy/interception.ts|PolicyInterception": 5,
       "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|AgentEnvironmentPackageSnapshotReadRecord": 1,
-      "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|agentSessionCompatibilityKeyFromPackage": 1,
       "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|findNamedAgentEnvironmentPackageSnapshot": 1,
       "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|requireAgentEnvironmentPackageSnapshot": 1,
       "apps/nanocore/src/runtime/agent-environment.ts|AgentEnvironmentPackagePreview": 1,
@@ -3917,7 +3908,6 @@
       "apps/nanocore/src/runtime/workspace-snapshot-chain.ts|requireWorkspaceBaselineInitialization": 1,
       "apps/nanocore/src/runtime/workspace-source-admission.ts|assertCurrentWorkspaceSources": 1,
       "apps/nanocore/src/storage/command-request-records.ts|readAppliedNanoHostPhysicalEpochFence": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|decode": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|openControlStoreProductReadHandle": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|readProduct": 1,
       "apps/nanocore/src/storage/control-store-worker-client.ts|NanoHostOwnerBinding": 1,
@@ -3935,11 +3925,7 @@
       "apps/nanocore/src/storage/native-thread-login.ts|NativeThreadLoginSchema": 1,
       "apps/nanocore/src/storage/storage-owner.ts|StorageResult": 1,
       "apps/nanocore/src/storage/work-observations.ts|readWorkObservations": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts|AgentSessionRecordSchema": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts|assertCanonicalDirectory": 1,
       "apps/nanocore/src/storage/workspace-file-records.ts|nativeProductMetadataScope": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts|readCanonicalTextFile": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts|readNativeProduct": 1,
       "apps/nanocore/src/telemetry.ts|withLifecycleStageTelemetry": 1,
       "apps/nanocore/src/vault-injection-plans.ts|getVaultInjectionPlan": 1,
       "apps/nanocore/src/vault-injection-receipts.ts|getVaultInjectionReceipt": 1,
@@ -4169,7 +4155,6 @@
       "apps/nanocore/src/context/worker-overview-input.ts|workerInputWithKnowledgeOverview": 1,
       "apps/nanocore/src/internal-agents/assistant-handoff-source.ts|readAssistantTaskHandoffSource": 1,
       "apps/nanocore/src/lib/store.ts|FsStore": 1,
-      "apps/nanocore/src/lib/store.ts|StoreRecordNotFoundError": 1,
       "apps/nanocore/src/lib/store.ts|TerminalTurnPublication": 1,
       "apps/nanocore/src/operation-composition.ts|OperationInvocationDependencies": 2,
       "apps/nanocore/src/operation-error.ts|OperationError": 1,
@@ -4177,7 +4162,6 @@
       "apps/nanocore/src/policy/interception.ts|PolicyInterception": 2,
       "apps/nanocore/src/policy/permission-decisions.ts|WORKER_TURN_LAUNCH_POLICY_SNAPSHOT_ID": 1,
       "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|AgentEnvironmentSnapshotReadError": 1,
-      "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|agentSessionCompatibilityKeyFromPackage": 2,
       "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|recordAgentEnvironmentPackageSnapshot": 1,
       "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|requireAgentEnvironmentPackageSnapshot": 1,
       "apps/nanocore/src/runtime/agent-environment.ts|AgentEnvironmentPackagePreview": 1,
@@ -4228,7 +4212,6 @@
       "apps/nanocore/src/storage/work-observations.ts|readWorkObservationTurnBinding": 1,
       "apps/nanocore/src/storage/work-observations.ts|readWorkspaceObservationCutoff": 1,
       "apps/nanocore/src/storage/workspace-file-records.ts|AgentSessionRetainedStorageSchema": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts|isCurrentAgentSessionStatus": 1,
       "apps/nanocore/src/telemetry.ts|withLifecycleStageTelemetry": 1,
       "apps/nanocore/src/vault-injection-plans.ts|getVaultInjectionPlan": 1,
       "apps/nanocore/src/vault-injection-receipts.ts|CreateVaultInjectionReceiptInput": 1,
@@ -4430,8 +4413,7 @@
       "apps/nanocore/src/storage/control-store-product-records.ts|readProduct": 1,
       "apps/nanocore/src/storage/db.ts|CoreDb": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
-      "apps/nanocore/src/storage/nanohost-observation.ts|requireNanoHostObservation": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts|AgentSessionRecordSchema": 1
+      "apps/nanocore/src/storage/nanohost-observation.ts|requireNanoHostObservation": 1
     },
     "apps/nanocore/src/runtime/workspace-review-application.ts": {
       "apps/nanocore/src/artifact-reviews.ts|listArtifactReviews": 1,
@@ -5897,7 +5879,6 @@
       "apps/nanocore/src/storage/storage-owner.ts|StorageReceiptLookup": 1,
       "apps/nanocore/src/storage/storage-owner.ts|StorageResult": 1,
       "apps/nanocore/src/storage/storage-owner.ts|storageRequestId": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts|AgentSessionRecordSchema": 1,
       "apps/nanocore/src/storage/workspace-file-records.ts|nativeProductScope": 1,
       "apps/nanocore/src/storage/workspace-file-records.ts|readNativeProductEntries": 1,
       "apps/nanocore/src/storage/workspace-handoff-read.ts|listBackendWorkspaceHandles": 1,
@@ -6279,7 +6260,6 @@
     "apps/nanocore/src/storage/security-canary-audit-native.ts": {
       "apps/nanocore/src/audit-events.ts|auditEventFromRow": 1,
       "apps/nanocore/src/audit-events.ts|recordServerAuditEvent": 1,
-      "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|findNamedAgentEnvironmentPackageSnapshotAtDataRoot": 1,
       "apps/nanocore/src/scheduler-records.ts|requireSchedulerExecutionAttemptAdmissionContext": 1,
       "apps/nanocore/src/storage/core-journal-codecs.ts|SECURITY_CONTAINMENT_LIMITS": 1,
       "apps/nanocore/src/storage/core-journal-codecs.ts|SECURITY_OBSERVATION_LIMITS": 1,
@@ -6667,10 +6647,8 @@
       "apps/nanocore/src/runtime/worker-backend-session-records.ts|getWorkerBackendSession": 1,
       "apps/nanocore/src/runtime/worker-backend-session-records.ts|readNanoHostCreatorForSession": 1,
       "apps/nanocore/src/runtime/worker-storage-binding-records.ts|getWorkerStorageBindingForSandbox": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|readProduct": 1,
       "apps/nanocore/src/storage/db.ts|CoreDb": 1,
-      "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts|AgentSessionRecordSchema": 1
+      "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1
     },
     "apps/nanocore/src/storage/workspace-capture-protection.ts": {
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1
@@ -9043,7 +9021,6 @@
       "apps/nanocore/src/runtime/worker-governance-backend.ts": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts": 1,
       "apps/nanocore/src/storage/nanohost-observation-reader.ts": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts": 1,
       "apps/nanocore/src/storage/workspace-import-authority.ts": 1
     },
     "apps/nanocore/src/runtime/idempotent-command.ts": {
@@ -9518,8 +9495,7 @@
       "apps/nanocore/src/runtime/worker-storage-binding-records.ts": 1,
       "apps/nanocore/src/runtime/worker-storage-bindings.ts": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts": 1,
-      "apps/nanocore/src/storage/nanohost-observation.ts": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts": 1
+      "apps/nanocore/src/storage/nanohost-observation.ts": 1
     },
     "apps/nanocore/src/runtime/workspace-review-application.ts": {
       "apps/nanocore/src/artifact-reviews.ts": 1,
@@ -10421,9 +10397,7 @@
       "apps/nanocore/src/runtime/execution-attempt-records.ts": 1,
       "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts": 1,
       "apps/nanocore/src/runtime/worker-backend-session-records.ts": 1,
-      "apps/nanocore/src/runtime/worker-storage-binding-records.ts": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts": 1
+      "apps/nanocore/src/runtime/worker-storage-binding-records.ts": 1
     },
     "apps/nanocore/src/storage/workspace-deletion-native.ts": {
       "apps/nanocore/src/audit-events.ts": 1,
@@ -11045,8 +11019,7 @@
       "apps/nanocore/src/runtime/aep-snapshot-ledger.ts": 1,
       "apps/nanocore/src/runtime/execution-attempt-records.ts": 1,
       "apps/nanocore/src/runtime/native-resume-selection.ts": 1,
-      "apps/nanocore/src/runtime/worker-credential-authority.ts": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts": 1
+      "apps/nanocore/src/runtime/worker-credential-authority.ts": 1
     },
     "apps/nanocore/src/runtime/idempotent-command.ts": {
       "apps/nanocore/src/lib/store.ts": 1

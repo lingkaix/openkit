@@ -38,7 +38,7 @@ import { commandInputHash, presentControlFacts } from './control-store-input.js'
 import { ControlProductPreconditionError, readProduct } from './control-store-product-records.js';
 import type { WorkspaceDb } from './db.js';
 import { StoredTurnV1Schema } from './retained-work-metadata-v1.js';
-import { readTurnSandboxRun } from './work-turn-admission-read.js';
+import { readTurnSandboxRun } from './turn-launch-records.js';
 import { listExportableAgentEnvironmentPackageSnapshots } from './workspace-file-records.js';
 
 const scope = { workspaceId: WorkspaceIdSchema, threadId: ThreadIdSchema, turnId: TurnIdSchema };

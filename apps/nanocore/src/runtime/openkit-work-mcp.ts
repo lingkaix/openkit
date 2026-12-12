@@ -289,7 +289,7 @@ export async function dispatchOpenkitWorkTool(
         (sqlite) =>
           drizzle(sqlite).all(sql`
       SELECT peer.harness_handle_id AS bindingId,
-             peer.agent_session_id AS agentSessionId, peer.workspace_id AS workspaceId,
+             m.agent_id AS agentId,peer.agent_session_id AS agentSessionId, peer.workspace_id AS workspaceId,
              peer.thread_id AS threadId, peer_harness.adapter_id AS runtime
       FROM harness_residency caller
       JOIN harness_instance_records caller_harness ON caller_harness.harness_instance_id = caller.harness_instance_id
@@ -297,6 +297,8 @@ export async function dispatchOpenkitWorkTool(
       JOIN nanohost_runtime_targets target ON target.target_id = physical.runtime_target_id
       JOIN harness_instance_records peer_harness ON peer_harness.sandbox_runtime_id = caller_harness.sandbox_runtime_id
       JOIN harness_handles peer ON peer.harness_instance_id = peer_harness.harness_instance_id
+      JOIN participant_launches m ON m.harness_handle_id=peer.harness_handle_id AND m.agent_session_id=peer.agent_session_id
+       AND m.workspace_id=peer.workspace_id AND m.thread_id=peer.thread_id AND m.state='claimed' AND m.sandbox_incarnation=physical.sandbox_runtime_id
       WHERE caller.workspace_id = ${scope.workspaceId} AND caller.thread_id = ${scope.threadId} AND caller.agent_session_id = ${scope.agentSessionId}
         AND caller.occupied_turn_id = ${scope.turnId} AND caller.occupied_turn_id IS NOT NULL AND caller.occupied_attempt_id IS NOT NULL
         AND target.ready=1 AND target.fresh_empty=1 AND target.predecessor_fenced=1
@@ -305,6 +307,7 @@ export async function dispatchOpenkitWorkTool(
       ORDER BY peer.harness_handle_id
     `) as Array<{
             bindingId: string;
+            agentId: string;
             agentSessionId: string;
             workspaceId: string;
             threadId: string;
@@ -347,7 +350,7 @@ export async function dispatchOpenkitWorkTool(
       projection = {
         peers: peers.map((peer) => ({
           handle: handleFor(peer.bindingId),
-          agentId: input.store.getAgentSession(peer.agentSessionId).agentId,
+          agentId: peer.agentId,
           runtime: peer.runtime,
           ...(canRead(peer)
             ? {

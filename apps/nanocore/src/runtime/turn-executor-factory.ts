@@ -1,5 +1,4 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { ReleaseBuildIdentity } from '@openkit/app-api-schemas';
 import {
@@ -66,7 +65,6 @@ import {
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
 import {
-  decode as decodeControlProduct,
   openControlStoreProductReadHandle,
   readProduct,
 } from '../storage/control-store-product-records.js';
@@ -113,14 +111,11 @@ import { readSandboxTurnAdmission } from '../storage/sandbox-turn-admission.js';
 import type { SandboxTurnAdmission } from '../storage/sandbox-turn-admission-codecs.js';
 import type { StorageResult } from '../storage/storage-owner.js';
 import { readWorkObservations } from '../storage/work-observations.js';
-import { readQueuedSandboxTurn } from '../storage/work-turn-admission-read.js';
 import {
-  AgentSessionRecordSchema,
-  assertCanonicalDirectory,
-  nativeProductMetadataScope,
-  readCanonicalTextFile,
-  readNativeProduct,
-} from '../storage/workspace-file-records.js';
+  readQueuedSandboxTurn,
+  readThreadResumeProof,
+} from '../storage/work-turn-admission-read.js';
+import { nativeProductMetadataScope } from '../storage/workspace-file-records.js';
 import { readWorkspaceTaskForTurn } from '../storage/workspace-task-native.js';
 import { withLifecycleStageTelemetry } from '../telemetry.js';
 import type { VaultBackend } from '../vault/vault-backend.js';
@@ -5588,9 +5583,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
 
     const resident = this.inspectIncompatibleIdleSandbox(environmentPackage, true);
     if (!resident || resident === 'capacity-saturated') this.unavailableNanoHostRuntime();
-    const store = this.sharedStore ?? new FsStore({ dataRoot: this.coreDb.dataRoot });
-    const original = store.getAgentSession(predecessorId);
+    const binding = resident.bindings.find((binding) => binding.agentSessionId === predecessorId);
+    if (!binding) this.unavailableNanoHostRuntime();
+    const original = this.readNativeProofAnchor(binding, resident);
     if (
+      !original ||
       original.workspaceId !== input.workspaceId ||
       (original.threadId !== input.threadId &&
         (resident.bindings.length !== 1 || input.loginDeparture !== undefined))
@@ -5612,7 +5609,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         return null;
       // The physical-only cohort can prove A even when the reusable/local-close reader must refuse.
       return resident.closeCleanupRequired
-        ? resident.bindings.find((binding) => binding.agentSessionId === predecessorId)
+        ? binding
         : inspectNanoHostAgentSessionContinuity(this.coreDb, originalSubject, owner);
     });
     if (
@@ -5633,10 +5630,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     );
     if (
       !proof ||
-      original.environmentPackageSnapshotId !== proof.diagnostic.packageSnapshotId ||
-      (original.nativeHandleDigest !== null &&
-        original.nativeHandleDigest !== predecessor.nativeHandleDigest) ||
-      !isDeepStrictEqual(original.retainedStorage, proof.retainedStorage)
+      original.packageSnapshotId !== proof.diagnostic.packageSnapshotId ||
+      original.attemptId !== proof.diagnostic.attemptId
     )
       this.unavailableNanoHostRuntime();
 
@@ -10932,35 +10927,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     inspection: NanoHostAgentSessionContinuityInspection,
     retirement?: Pick<NanoHostIdleSandboxEviction, 'sandboxBindingRef' | 'originPhysicalEpoch'>
   ) {
-    const closedWithoutEffects = this.coreDb.sqlite.prepare(`
-      SELECT 1 FROM scheduler_execution_attempts AS a
-      JOIN scheduler_admission_entries AS q
-        ON q.queue_entry_id = a.queue_entry_id AND q.workspace_id = a.workspace_id
-        AND q.thread_id = a.thread_id AND q.turn_id = a.turn_id
-      WHERE a.attempt_id = ? AND a.schema_version = 1 AND q.schema_version = 1 AND a.phase = 'closed' AND a.disposition = 'not_accepted'
-        AND a.operation_id IS NULL AND a.deadline IS NULL
-        AND a.agent_session_id = ? AND a.workspace_id = ? AND a.thread_id = ? AND a.turn_id = ?
-        AND a.input_ref = ? AND a.binding_ref = ? AND q.backend_id = 'nanohost'
-    `);
     return this.readNanoHost(({ sqlite }) => {
-      const anchors = drizzle(
-        sqlite
-      ).all(sql`SELECT schema_version AS schemaVersion, attempt_id AS attemptId,
-          workspace_id AS workspaceId, thread_id AS threadId,
-          turn_id AS turnId, package_snapshot_id AS packageSnapshotId,
-          sandbox_binding_ref AS sandboxBindingRef, runtime_target_id AS runtimeTargetId,
-          origin_physical_epoch AS originPhysicalEpoch,
-          worker_route_binding_json AS routeBinding, worker_recovery_json AS recovery
-          FROM worker_backend_sessions a WHERE agent_session_id = ${inspection.agentSessionId}
-          AND ((a.sandbox_binding_ref=${retirement?.sandboxBindingRef ?? null} AND a.origin_physical_epoch=${retirement?.originPhysicalEpoch ?? null}) OR (${retirement?.sandboxBindingRef ?? null} IS NULL AND EXISTS (
-            SELECT 1 FROM harness_handles b
-            JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
-            JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-            WHERE b.harness_handle_id=${inspection.agentSessionRuntimeBindingId} AND b.harness_instance_id=${inspection.harnessInstanceId}
-            AND b.agent_session_id=a.agent_session_id AND b.workspace_id=a.workspace_id AND b.thread_id=a.thread_id
-            AND s.sandbox_binding_ref=a.sandbox_binding_ref AND s.runtime_target_id=a.runtime_target_id
-            AND s.origin_physical_epoch=a.origin_physical_epoch)))
-          ORDER BY created_at DESC, attempt_id DESC`) as Array<
+      const anchors = drizzle(sqlite).all<
         Pick<
           WorkerBackendSessionRecord,
           | 'attemptId'
@@ -10971,29 +10939,28 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           | 'sandboxBindingRef'
           | 'runtimeTargetId'
           | 'originPhysicalEpoch'
-        > & { schemaVersion: unknown; routeBinding: string | null; recovery: string | null }
-      >;
-      const noEffectPackages = new Set<string>();
-      for (const anchor of anchors) {
-        readRetainedV1(anchor, () => anchor);
-        if (
-          anchor.routeBinding === null &&
-          anchor.recovery === null &&
-          closedWithoutEffects.get(
-            anchor.attemptId,
-            inspection.agentSessionId,
-            anchor.workspaceId,
-            anchor.threadId,
-            anchor.turnId,
-            anchor.packageSnapshotId,
-            anchor.sandboxBindingRef
-          )
-        ) {
-          noEffectPackages.add(anchor.packageSnapshotId);
-          continue;
-        }
-        return { ...anchor, noEffectPackages };
-      }
+        > & { schemaVersion: unknown }
+      >(sql`SELECT a.schema_version AS schemaVersion, a.attempt_id AS attemptId,
+          a.workspace_id AS workspaceId, a.thread_id AS threadId,
+          a.turn_id AS turnId, a.package_snapshot_id AS packageSnapshotId,
+          a.sandbox_binding_ref AS sandboxBindingRef, a.runtime_target_id AS runtimeTargetId,
+          a.origin_physical_epoch AS originPhysicalEpoch FROM participant_launches p
+          JOIN worker_backend_sessions a ON a.attempt_id=p.run_occurrence_id AND a.attempt_id=p.attempt_id AND a.workspace_id=p.workspace_id AND a.thread_id=p.thread_id AND a.turn_id=p.turn_id AND a.agent_session_id=p.agent_session_id
+          JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation AND s.sandbox_binding_ref=a.sandbox_binding_ref
+          AND s.runtime_target_id=a.runtime_target_id AND s.origin_physical_epoch=a.origin_physical_epoch
+          WHERE p.harness_handle_id=${inspection.agentSessionRuntimeBindingId} AND p.harness_instance_id=${inspection.harnessInstanceId}
+          AND p.agent_session_id=${inspection.agentSessionId} AND p.state IN ('claimed','closing')
+          LIMIT 2`);
+      const anchor = anchors[0];
+      if (
+        !anchor ||
+        anchors.length !== 1 ||
+        (retirement &&
+          (anchor.sandboxBindingRef !== retirement.sandboxBindingRef ||
+            anchor.originPhysicalEpoch !== retirement.originPhysicalEpoch))
+      )
+        return;
+      return readRetainedV1(anchor, () => anchor);
     });
   }
 
@@ -11059,65 +11026,21 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (!inspection.nativeHandleDigest) return false;
     const latest = this.readNativeProofAnchor(inspection, retirement);
     if (!latest) return false;
-    // The cleanup owner already knows the exact Workspace; opaque executable discovery excludes it.
-    const scope = nativeProductMetadataScope(this.coreDb.dataRoot, {
-      kind: 'workspace',
-      workspaceId: latest.workspaceId,
-    });
-    const row = readNativeProduct(scope, 'agent-session', inspection.agentSessionId);
-    const ownerAdmitted =
-      this.readRetiringWorkspaceStatus(latest.workspaceId) === 'active' &&
-      isScopeAdmitted(this.coreDb.dataRoot, 'workspace', latest.workspaceId);
-    if (!row && ownerAdmitted) return false;
-    let session: ReturnType<typeof AgentSessionRecordSchema.parse>;
-    if (row) session = AgentSessionRecordSchema.parse(row.record);
-    else {
-      // Only this exact non-admitted cleanup owner can read retained-only metadata; never migrate it.
-      const workspaceRoot = join(this.coreDb.dataRoot, 'workspaces', latest.workspaceId);
-      const runtimeRoot = join(workspaceRoot, 'runtime');
-      const sessionsRoot = join(runtimeRoot, 'agent-sessions');
-      const sessionRoot = join(sessionsRoot, inspection.agentSessionId);
-      try {
-        for (const directory of [workspaceRoot, runtimeRoot, sessionsRoot, sessionRoot])
-          assertCanonicalDirectory(directory);
-        const value = JSON.parse(readCanonicalTextFile(join(sessionRoot, 'session.json')));
-        try {
-          // The existing family decoder checks required semantics before projecting retained V1.
-          session = AgentSessionRecordSchema.parse(
-            decodeControlProduct('agent-session', value, scope.owner)
-          );
-        } catch {
-          throw new WorkerNativeProofValidationError('retiring-proof-handoff/lineage-conflict');
-        }
-      } catch (cause) {
-        if (cause instanceof WorkerNativeProofValidationError) throw cause;
-        const missing =
-          cause instanceof SyntaxError ||
-          (cause instanceof Error && 'code' in cause && cause.code === 'ENOENT');
-        throw new WorkerNativeProofValidationError(
-          missing
-            ? 'retiring-proof-handoff/missing-proof'
-            : 'retiring-proof-handoff/owner-discovery-refused'
-        );
-      }
+    const db = this.openRetiringWorkspaceDb(latest.workspaceId);
+    let report: ReturnType<typeof readThreadResumeProof>;
+    try {
+      report = readThreadResumeProof(db.sqlite, latest.workspaceId, latest.threadId);
+    } finally {
+      db.sqlite.close();
     }
     if (
-      session.id !== inspection.agentSessionId ||
-      session.nativeHandleDigest !== inspection.nativeHandleDigest ||
-      !session.retainedStorage ||
-      (workSlotRef !== undefined && session.retainedStorage.workSlotRef !== workSlotRef)
+      !report ||
+      report.launchId !== inspection.agentSessionId ||
+      report.nativeHandleDigest !== inspection.nativeHandleDigest ||
+      (workSlotRef !== undefined && report.retainedStorage.workSlotRef !== workSlotRef)
     )
       return false;
-    if (
-      session.environmentPackageSnapshotId === null ||
-      (session.environmentPackageSnapshotId !== latest.packageSnapshotId &&
-        !latest.noEffectPackages.has(session.environmentPackageSnapshotId)) ||
-      session.workspaceId !== latest.workspaceId ||
-      session.threadId !== latest.threadId ||
-      latest.sandboxBindingRef !== retirement.sandboxBindingRef ||
-      latest.originPhysicalEpoch !== retirement.originPhysicalEpoch
-    )
-      return false;
+    const session = { ...latest, retainedStorage: report.retainedStorage };
     const storage = this.readNanoHost((owner) =>
       getWorkerStorageBindingForSandbox(owner, {
         sandboxBindingRef: retirement.sandboxBindingRef,

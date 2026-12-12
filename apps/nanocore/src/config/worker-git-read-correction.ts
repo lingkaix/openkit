@@ -12,6 +12,7 @@ import { isThreadIdVisible } from '../auth/thread-visibility.js';
 import type { FsStore } from '../lib/store.js';
 import { findNamedAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import { parseJsoncObject } from './jsonc.js';
 import type { RuntimeConfigSnapshot } from './runtime-config.js';
 import {
@@ -74,29 +75,18 @@ export function prepareWorkerGitReadCorrection(input: {
     refuse();
   const turn = store.getTurn(workspaceId, threadId, turnId);
   const explanation = GitFailureExplanationReaderSchema.safeParse(turn.error?.explanation);
-  if (
-    turn.status !== 'failed' ||
-    turn.agentId !== request.targetId ||
-    !turn.agentSessionId ||
-    !explanation.success
-  )
-    refuse('configuration_failure_unproved');
-  const session = store.getAgentSession(turn.agentSessionId);
-  if (
-    !session.environmentPackageSnapshotId ||
-    session.workspaceId !== workspaceId ||
-    session.threadId !== threadId ||
-    session.agentId !== request.targetId
-  )
+  if (turn.status !== 'failed' || turn.agentId !== request.targetId || !explanation.success)
     refuse('configuration_failure_unproved');
   const snapshotDb = input.repositoryWorkspaceDb(workspaceId);
   let retained: ReturnType<typeof findNamedAgentEnvironmentPackageSnapshot>;
   try {
+    const run = readTurnSandboxRun(snapshotDb.sqlite, { workspaceId, threadId, turnId });
+    if (!run) refuse('configuration_failure_unproved');
     retained = findNamedAgentEnvironmentPackageSnapshot(
       snapshotDb,
       workspaceId,
-      session.id,
-      session.environmentPackageSnapshotId
+      run.launch.launchId,
+      run.launch.packageSnapshotId
     );
   } finally {
     snapshotDb.sqlite.close();
@@ -105,7 +95,6 @@ export function prepareWorkerGitReadCorrection(input: {
   if (
     retained.turnId !== turnId ||
     retained.threadId !== threadId ||
-    retained.agentSessionId !== turn.agentSessionId ||
     retained.agentId !== request.targetId
   ) {
     refuse('configuration_failure_unproved');
@@ -186,7 +175,7 @@ export function prepareWorkerGitReadCorrection(input: {
       binaries: grant.binaries,
     },
     failureEvidence: {
-      agentSessionId: turn.agentSessionId,
+      agentSessionId: retained.agentSessionId,
       snapshotId: retained.snapshotId,
       snapshotDigest: retained.contentDigest,
       repositoryInputId: repository.id,

@@ -136,6 +136,7 @@ export interface StartTurnInput
    * Callers that need a bounded acceptance signal must filter to the exact requested Turn.
    */
   onSubmissionSettled?: () => void;
+  onMaterialization?: () => void;
   onTurnCreated?: (turn: z.infer<typeof TurnSchema>) => void | Promise<void>;
 }
 
@@ -429,6 +430,7 @@ export async function startTurn(input: StartTurnInput): Promise<TurnHandle> {
   await input.onTurnCreated?.(input.store.getTurnById(turn.id));
   input.assertAgentWorkAvailable?.();
   await input.turnExecutor.startTurn(input.store, turn.id, input.input, {
+    ...(input.onMaterialization ? { onMaterialization: input.onMaterialization } : {}),
     ...(input.onSubmissionSettled ? { onSubmissionSettled: input.onSubmissionSettled } : {}),
     ...(input.attemptId ? { attemptId: input.attemptId } : {}),
     ...(input.agentSessionId ? { agentSessionId: input.agentSessionId } : {}),

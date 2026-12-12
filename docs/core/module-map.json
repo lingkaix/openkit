@@ -180,9 +180,15 @@
         "apps/nanocore/src/storage/standalone-audit-native.ts",
         "apps/nanocore/src/storage/storage-owner.ts",
         "apps/nanocore/src/storage/task-terminal-wake.ts",
+        "apps/nanocore/src/storage/turn-launch-records.ts",
         "apps/nanocore/src/storage/workspace-agent-bootstrap-codec.ts"
       ],
       "ports": [
+        {
+          "id": "P61",
+          "path": "apps/nanocore/src/storage/turn-launch-records.ts",
+          "exports": ["LaunchEvidenceSchema", "readOriginalTurnRun", "readTurnSandboxRun"]
+        },
         {
           "id": "P33",
           "path": "apps/nanocore/src/storage/control-store-input.ts",
@@ -544,7 +550,7 @@
             "captureSandboxTurnRunningRead",
             "readQueuedSandboxTurn",
             "readThreadResumeProof",
-            "readTurnSandboxRun"
+            "readPublishedTurnRun"
           ]
         },
         {
@@ -748,6 +754,11 @@
           "id": "P55",
           "path": "apps/nanocore/src/storage/recurring-records.ts",
           "exports": ["acceptedOccurrence"]
+        },
+        {
+          "id": "P59",
+          "path": "apps/nanocore/src/runtime/nanohost-attempt-records.ts",
+          "exports": ["observeResidentWorker"]
         },
         {
           "id": "P54",
@@ -1041,6 +1052,14 @@
         "apps/nanocore/src/workspace/**"
       ],
       "ports": [
+        {
+          "id": "P60",
+          "path": "apps/nanocore/src/runtime/aep-snapshot-ledger.ts",
+          "exports": [
+            "findNamedAgentEnvironmentPackageSnapshotAtDataRoot",
+            "agentSessionCompatibilityKeyFromPackage"
+          ]
+        },
         {
           "id": "P13",
           "path": "apps/nanocore/src/agents/setup-resolver.ts",

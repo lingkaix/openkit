@@ -45,6 +45,7 @@ import {
   openWorkspaceReadDb,
 } from '../storage/db.js';
 import { acceptedOccurrence } from '../storage/recurring-records.js';
+import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import { withTurnDispatchTelemetry } from '../telemetry.js';
 import { DeterministicAgentPreparationError } from './agent-preparation-error.js';
 import { readReleasedSandboxRefusalPredecessor } from './execution-attempt-records.js';
@@ -58,6 +59,7 @@ import {
 } from './execution-attempts.js';
 import type { ExecutionBackend } from './execution-backend.js';
 import { applyPreparedHarnessLoginSelection } from './harness-login-selection.js';
+import { hasNoWorkerPlacement } from './nanohost-attempt-records.js';
 import {
   type StartTurnDependencies,
   startTurn,
@@ -353,21 +355,25 @@ function schedulerEntryPublicationComplete(
   entry: CoreSchedulerQueueEntry,
   turnInput: string
 ): boolean | { sourceThreadId: string } {
+  let running = false;
   try {
     const turn = input.store.getTurn(entry.workspaceId, entry.threadId, entry.turnId);
     if (turn.agentId !== entry.requestedAgentId) return false;
-    if (turn.status === 'running')
-      return (
-        readReleasedSandboxRefusalPredecessor(input.coreDb, entry)?.agentSessionId ===
-        turn.agentSessionId
-      );
-    if (turn.status !== 'pending') return false;
+    running = turn.status === 'running';
+    if (!running && turn.status !== 'pending') return false;
   } catch (error) {
     if (error instanceof StoreRecordNotFoundError) return false;
     throw error;
   }
   const workspaceDb = openWorkspaceReadDb(input.coreDb.dataRoot, entry.workspaceId);
   try {
+    if (running) {
+      const prior = readReleasedSandboxRefusalPredecessor(input.coreDb, entry);
+      return (
+        !!prior &&
+        readTurnSandboxRun(workspaceDb.sqlite, entry)?.reservation.attemptId === prior.attemptId
+      );
+    }
     if (entry.triggerActor.kind === 'automation') {
       const r = acceptedOccurrence(workspaceDb, entry);
       if (!r || recurringTurnPublicationIssue(input.coreDb, input.store, entry)) return false;
@@ -580,6 +586,7 @@ async function dispatchSchedulerAdmission(
       return { startedTurns: [], terminalResult: { status: 'queued', reason: 'thread-busy' } };
     throw error;
   }
+  let materializationPublished = false;
   const expiration = Promise.withResolvers<never>();
   const expirationKey = JSON.stringify([input.coreDb.dataRoot, attempt.attemptId]);
   preparationExpirations.set(expirationKey, expiration.reject);
@@ -667,6 +674,9 @@ async function dispatchSchedulerAdmission(
     admittedDb.sqlite.close();
     const handle = await startTurn({
       assertAgentWorkAvailable: () => assertAgentWorkNotPaused(input.agentWorkPaused?.()),
+      onMaterialization: () => {
+        materializationPublished = true;
+      },
       onSubmissionSettled: () => {
         const settled = requireSchedulerExecutionAttempt(input.coreDb, attempt.attemptId);
         // Preparation effects can also be accepted; only submit fixes the absolute deadline.
@@ -777,9 +787,11 @@ async function dispatchSchedulerAdmission(
       current.phase === 'open' &&
       current.operationId === null &&
       input.store.getTurnById(entry.turnId).status === 'pending' &&
-      !input.store
-        .listThreadAgentSessions(entry.workspaceId, entry.threadId)
-        .some((session) => session.id === current.agentSessionId && session.status === 'busy')
+      !materializationPublished &&
+      current.disposition === 'not_accepted' &&
+      current.deadline === null &&
+      (!input.turnExecutor.usesSandboxTurnAdmission ||
+        hasNoWorkerPlacement(input.coreDb, current.attemptId))
     ) {
       await closeSchedulerExecutionAttemptWithoutEffects(input.coreDb, {
         attemptId: attempt.attemptId,

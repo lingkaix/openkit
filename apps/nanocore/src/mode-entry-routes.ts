@@ -143,6 +143,7 @@ import {
   type InflightIdempotentCommand,
   runIdempotentCommand,
 } from './runtime/idempotent-command.js';
+import { observeResidentWorker } from './runtime/nanohost-attempt-records.js';
 import { hasNanoHostAttemptPreEffectProof } from './runtime/nanohost-attempt-recovery.js';
 import { TurnStartValidationError } from './runtime/orchestrator.js';
 import { PendingRequestCommandError } from './runtime/pending-request-error.js';
@@ -220,10 +221,7 @@ import {
   ObservationCollectionStoppedError,
   readWorkspaceObservationCutoff,
 } from './storage/work-observations.js';
-import {
-  isCurrentAgentSessionStatus,
-  verifyTurnFileInputs,
-} from './storage/workspace-file-records.js';
+import { verifyTurnFileInputs } from './storage/workspace-file-records.js';
 
 /** Shared absolute deadline for an ordinary Assistant run, including summaries and its answer. */
 const ConversationCommandBodySchema = SubmitConversationResponseSchema.omit({
@@ -1162,21 +1160,16 @@ async function replayTaskModeCommand(
  */
 async function publishCheckpointNeverSubmittedFailure(input: TaskCheckpointOwners): Promise<void> {
   if (!hasTaskCheckpointNeverSubmittedProof(input)) return;
-  const { turn, session } = readTaskCheckpointProof(() => ({
-    turn: input.store.getTurnById(input.checkpoint.turnId),
-    session: input.store.getAgentSession(input.checkpoint.workerSessionId!),
-  }));
+  const turn = readTaskCheckpointProof(() => input.store.getTurnById(input.checkpoint.turnId));
   await terminalizeGovernedWorkerTurn({
     store: input.store,
     turnId: turn.id,
-    agentSessionId: session.id,
+    agentSessionId: input.checkpoint.workerSessionId,
     requestId: input.checkpoint.requestId,
-    completedAt:
-      turn.completedAt ??
-      (session.status === 'failed' ? session.updatedAt : new Date().toISOString()),
+    completedAt: turn.completedAt ?? new Date().toISOString(),
     outcome: 'failed',
     errorCode: turn.error?.code ?? 'worker_governance_turn_failed',
-    message: turn.error?.message ?? session.message ?? 'The worker attempt failed to start.',
+    message: turn.error?.message ?? 'The worker attempt failed to start.',
   });
   await cancelNeverAllocatedWorkerJournal(
     input.coreDb,
@@ -3219,10 +3212,11 @@ export function createConversationService({
           (cut) => cut.activeTurn()?.record
         )
       : undefined;
-    for (const session of requestedThreadId
-      ? store.listThreadAgentSessions(workspaceId, requestedThreadId)
-      : []) {
-      if (!session.threadId || !isCurrentAgentSessionStatus(session.status)) continue;
+    const resident =
+      requestedThreadId && coreDb
+        ? observeResidentWorker(coreDb, { workspaceId, threadId: requestedThreadId })
+        : null;
+    for (const session of resident ? [resident] : []) {
       const manifest = snapshot.agentManifests.find((entry) => entry.id === session.agentId);
       if (!manifest) continue;
       const setup = resolveAgentSetup(manifest, {
@@ -3233,10 +3227,10 @@ export function createConversationService({
         ...(workspaceConfig ? { workspaceConfig } : {}),
         ...(userConfig ? { userConfig } : {}),
       }).setup;
-      const ready = !session.stale && ['ready', 'idle'].includes(session.status) && setup;
-      const busy = !session.stale && session.status === 'busy';
+      const busy = !!session.occupiedTurnId;
+      const ready = !busy && session.state === 'claimed' && session.releasedAt && setup;
       const activeTurnId =
-        activeTask?.agentSessionId === session.id ? (activeTask.id as string) : null;
+        activeTask?.id === session.occupiedTurnId ? session.occupiedTurnId : null;
       const steer =
         activeTurnId && session.threadId && readSteer
           ? readSteer({ workspaceId, threadId: session.threadId, turnId: activeTurnId })

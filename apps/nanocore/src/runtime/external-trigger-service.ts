@@ -13,6 +13,7 @@ import {
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { matchesOccurrence } from '../storage/recurring-records.js';
 import { readPublishedTurnFileRecords } from '../storage/workspace-file-records.js';
+import { readOccupiedWorker } from './nanohost-attempt-records.js';
 
 import { TurnStartValidationError } from './orchestrator.js';
 import {
@@ -91,7 +92,7 @@ export async function admitExternalTriggerEvent(input: ExternalTriggerServiceInp
             source.turnId
           )?.turn ?? null)
         : null;
-      const session = input.store.getAgentSession(source.agentSessionId);
+      const session = readOccupiedWorker(coreDb, source);
       if (
         schedule.status !== 'active' ||
         schedule.workspaceId !== source.workspaceId ||
@@ -101,11 +102,9 @@ export async function admitExternalTriggerEvent(input: ExternalTriggerServiceInp
         !isDeepStrictEqual(occurrence.snapshot.actor, source.triggerActor) ||
         recurringCanonicalTurnPublicationIssue(entry, turn) ||
         turn?.status !== 'running' ||
-        turn.agentSessionId !== source.agentSessionId ||
-        session.workspaceId !== source.workspaceId ||
-        session.threadId !== source.threadId ||
+        session?.id !== source.agentSessionId ||
+        session.environmentPackageSnapshotId !== source.packageSnapshotId ||
         session.agentId !== turn.agentId ||
-        session.status !== 'busy' ||
         input.store.getThread(source.workspaceId, source.threadId).visibility !== 'workspace' ||
         !canDiscloseThreadToAudience(
           input.store,

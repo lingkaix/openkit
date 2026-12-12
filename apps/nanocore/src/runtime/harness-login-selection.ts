@@ -25,6 +25,7 @@ import {
   NativeThreadLoginSchema,
   nextNativeThreadLogin,
 } from '../storage/native-thread-login.js';
+import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import {
   getVaultGrant,
   getVaultInjectionPlan,
@@ -35,10 +36,6 @@ import {
   readCurrentExhaustedLoginAccounts,
   type VaultGrantRecord,
 } from '../storage/vault-native-codecs.js';
-import {
-  AgentSessionRecordSchema,
-  isCurrentAgentSessionStatus,
-} from '../storage/workspace-file-records.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
 import {
   type HarnessLoginCandidate,
@@ -514,28 +511,26 @@ export function applyPreparedHarnessLoginSelection(
   };
 }
 
-// The current-session unique index bounds this check to the named successor.
-function readLoginSession(db: WorkspaceDb, pkg: AgentEnvironmentPackage, sessionId: string) {
-  const row = readProduct(
-    db.sqlite,
-    { kind: 'workspace', workspaceId: db.workspaceId },
-    'agent-session',
-    sessionId
-  );
-  const session = AgentSessionRecordSchema.parse(row?.record);
+function readLoginSuccessor(db: WorkspaceDb, pkg: AgentEnvironmentPackage) {
+  const run = readTurnSandboxRun(db.sqlite, pkg.scope);
   if (
-    session.threadId !== pkg.scope.threadId ||
-    isCurrentAgentSessionStatus(session.status) !== (sessionId === pkg.scope.agentSessionId)
+    !run ||
+    run.launch.launchId !== pkg.scope.agentSessionId ||
+    run.launch.packageSnapshotId !== pkg.snapshotId
   )
     throw unavailable();
-  return session;
+  return {
+    id: run.launch.launchId,
+    runId: run.reservation.attemptId,
+    retainedStorage: run.launch.retainedStorage,
+  };
 }
 
 /** Canonical read set only; native publication repeats physical release and current authority. */
 export interface HarnessLoginReplacementRead {
   readonly threadRevision: number;
   readonly session: NonNullable<ReturnType<typeof selectThreadNativeResumeSource>>;
-  readonly successor: ReturnType<typeof AgentSessionRecordSchema.parse>;
+  readonly successor: ReturnType<typeof readLoginSuccessor>;
   readonly packages: readonly ReturnType<typeof requireAgentEnvironmentPackageSnapshot>[];
   readonly predecessor: {
     readonly agentSessionId: string;
@@ -604,7 +599,7 @@ export function readHarnessLoginPredecessor(
     old.scope.threadId !== pkg.scope.threadId
   )
     throw unavailable();
-  const successor = readLoginSession(db, pkg, pkg.scope.agentSessionId);
+  const successor = readLoginSuccessor(db, pkg);
   const planId = `plan_${old.snapshotId}_${original.id}`;
   const plan = getVaultInjectionPlan(coreDb, planId);
   const grant = getVaultGrant(coreDb, original.vaultGrantId);
@@ -811,7 +806,7 @@ export function assertPreparedHarnessLoginReplacement(
     prepared.session.runId !== prepared.predecessor.attemptId ||
     prepared.session.environmentPackageSnapshotId !== prepared.predecessor.packageSnapshotId ||
     prepared.session.nativeHandleDigest !== replacement.nativeResume.digest ||
-    !isDeepStrictEqual(readLoginSession(db, pkg, pkg.scope.agentSessionId), prepared.successor) ||
+    !isDeepStrictEqual(readLoginSuccessor(db, pkg), prepared.successor) ||
     !db.sqlite
       .prepare(`SELECT 1 FROM vault_use_records u JOIN audit_events a ON a.audit_event_id=u.audit_event_id
       WHERE u.owner_scope='workspace' AND u.workspace_id=? AND u.vault_reference_id=? AND u.grant_id=?

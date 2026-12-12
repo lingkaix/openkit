@@ -53,11 +53,7 @@ export function notebookWritingContextInfluence(input: {
   if (!input.sourceTurnId) return input.producer.kind !== 'user';
   if (!input.store) throw new Error('Notebook writing context is unavailable.');
   const turn = readContextInfluenceTurn(input.store, input.sourceTurnId);
-  return (
-    contextIsExternallyInfluenced(turn) ||
-    (turn.agentSessionId != null &&
-      contextIsExternallyInfluenced(input.store.getAgentSession(turn.agentSessionId)))
-  );
+  return contextIsExternallyInfluenced(turn);
 }
 
 /** Carries exact disclosed Notebook revision provenance into a local model invocation before its result returns. */

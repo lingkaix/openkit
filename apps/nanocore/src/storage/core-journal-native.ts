@@ -161,7 +161,6 @@ import type { WorkerEnvironmentStorageInspection } from '../runtime/worker-envir
 import {
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
-  markWorkerStorageAttachmentUnknown,
   releaseWorkerStorageAttachment,
 } from '../runtime/worker-storage-binding-records.js';
 import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
@@ -271,6 +270,7 @@ import {
   type StorageResult,
   storageRequestId,
 } from './storage-owner.js';
+import { readOriginalTurnRun, readTurnSandboxRun } from './turn-launch-records.js';
 import { BackendSessionRefusal } from './worker-backend-session-codecs.js';
 import {
   type ControlWorkerFinalStatusCommand,
@@ -279,11 +279,7 @@ import {
   refuseWorkerFinalEvidence,
   WorkerFinalStatusRefusal,
 } from './worker-control-final-status-codecs.js';
-import {
-  AgentSessionRecordSchema,
-  nativeProductScope,
-  readNativeProductEntries,
-} from './workspace-file-records.js';
+import { nativeProductScope, readNativeProductEntries } from './workspace-file-records.js';
 import {
   listBackendWorkspaceHandles,
   listWorkspaceMaterializationRecords,
@@ -1862,7 +1858,7 @@ export function readCoveredInterruptedCollectionAuthority(
   if (
     !turn ||
     turn.status !== 'interrupted' ||
-    turn.agentSessionId !== attempt.agentSessionId ||
+    readTurnSandboxRun(workspace.sqlite, attempt)?.reservation.attemptId !== attempt.attemptId ||
     turn.threadId !== attempt.threadId ||
     !turn.completedAt
   )
@@ -2419,9 +2415,7 @@ function provesSelectedVolumeRelease(
 
   const owner = { kind: 'workspace' as const, workspaceId: attempt.workspaceId };
   const turn = readProduct(workspace.sqlite, owner, 'turn', grant.turnId)?.record;
-  const product = AgentSessionRecordSchema.safeParse(
-    readProduct(workspace.sqlite, owner, 'agent-session', attempt.agentSessionId)?.record
-  ).data;
+  const run = readTurnSandboxRun(workspace.sqlite, attempt);
   const pkg = findNamedAgentEnvironmentPackageSnapshot(
     workspace,
     attempt.workspaceId,
@@ -2431,14 +2425,13 @@ function provesSelectedVolumeRelease(
   const memberWorkSlotRef = (
     pkg?.extensions.openkit as { workerStorage?: { workSlotRef?: string } } | undefined
   )?.workerStorage?.workSlotRef;
-  const retained = product?.retainedStorage;
+  const retained = run?.launch.retainedStorage;
   const originalScopeMatches =
     turn?.threadId === attempt.threadId &&
-    turn.agentSessionId === attempt.agentSessionId &&
-    product?.workspaceId === attempt.workspaceId &&
-    product.threadId === attempt.threadId &&
-    product.agentId === admission.requestedAgentId &&
-    product.environmentPackageSnapshotId === grant.inputRef &&
+    run?.reservation.attemptId === attempt.attemptId &&
+    run.launch.launchId === attempt.agentSessionId &&
+    turn.agentId === admission.requestedAgentId &&
+    run.launch.packageSnapshotId === grant.inputRef &&
     pkg?.scope.turnId === grant.turnId &&
     pkg.scope.threadId === attempt.threadId &&
     pkg.scope.agentSessionId === attempt.agentSessionId &&
@@ -3466,7 +3459,7 @@ function readCoreNanoHostSubmittedUnknownReleaseProof(
   if (
     !turn ||
     turn.record.threadId !== attempt.threadId ||
-    turn.record.agentSessionId !== attempt.agentSessionId ||
+    readTurnSandboxRun(workspace.sqlite, attempt)?.reservation.attemptId !== attempt.attemptId ||
     !['failed', 'interrupted'].includes(String(turn.record.status)) ||
     attempt.outcomeRef !== `turn:${attempt.turnId}:${turn.record.status}` ||
     !teardown ||
@@ -4432,7 +4425,7 @@ function requireReleaseRefusalHandoff(
   if (
     root.phase !== 'open' ||
     !workspace.db.get(sql`SELECT 1 FROM control_turns
-      WHERE id=${attempt.turnId} AND thread_id=${attempt.threadId} AND agent_session_id=${attempt.agentSessionId} AND status='Running'`) ||
+      WHERE id=${attempt.turnId} AND thread_id=${attempt.threadId} AND json_extract(record_json,'$.runOccurrenceId')=${attempt.attemptId} AND status='Running'`) ||
     entry.status !== 'admitted' ||
     entry.threadId !== attempt.threadId ||
     entry.turnId !== attempt.turnId
@@ -4463,13 +4456,12 @@ export function detachSandboxReleaseRefusalInDb(
     anchor.agentSessionId,
     anchor.packageSnapshotId
   )?.snapshot;
-  const agentSession = AgentSessionRecordSchema.safeParse(
-    readProduct(
-      workspace.sqlite,
-      { kind: 'workspace', workspaceId: workspace.workspaceId },
-      'agent-session',
-      anchor.agentSessionId
-    )?.record
+  const { launch } = readOriginalTurnRun(
+    workspace.sqlite,
+    anchor.workspaceId,
+    anchor.threadId,
+    anchor.turnId,
+    anchor.attemptId
   );
   const workSlotRef = (
     snapshot?.extensions.openkit as { workerStorage?: { workSlotRef?: string } } | undefined
@@ -4479,8 +4471,10 @@ export function detachSandboxReleaseRefusalInDb(
     !storage ||
     storage.state !== 'attached' ||
     storage.storageRef !== expected.storageRef ||
-    agentSession.data?.retainedStorage?.storageRef !== expected.storageRef ||
-    agentSession.data.retainedStorage.workSlotRef !== expected.workSlotRef ||
+    launch.launchId !== anchor.agentSessionId ||
+    launch.packageSnapshotId !== anchor.packageSnapshotId ||
+    launch.retainedStorage.storageRef !== expected.storageRef ||
+    launch.retainedStorage.workSlotRef !== expected.workSlotRef ||
     storage.workspaceId !== anchor.workspaceId ||
     storage.runtimeTargetId !== anchor.runtimeTargetId ||
     storage.deploymentId !== anchor.deploymentId ||
@@ -4694,10 +4688,7 @@ function requireUndeliveredRefusalSuccessor(
   )
     throw held('operation');
 
-  const workspaceOwner = { kind: 'workspace' as const, workspaceId };
-  const agentSession = AgentSessionRecordSchema.parse(
-    readProduct(workspace.sqlite, workspaceOwner, 'agent-session', attempt.agentSessionId)?.record
-  );
+  const run = readTurnSandboxRun(workspace.sqlite, attempt);
   const snapshot = findNamedAgentEnvironmentPackageSnapshot(
     workspace,
     workspaceId,
@@ -4707,7 +4698,7 @@ function requireUndeliveredRefusalSuccessor(
   const workSlotRef = (
     snapshot?.extensions.openkit as { workerStorage?: { workSlotRef?: string } } | undefined
   )?.workerStorage?.workSlotRef;
-  const retained = agentSession.retainedStorage;
+  const retained = run?.launch.retainedStorage;
   const storage = retained && getWorkerStorageBinding({ sqlite: native }, retained);
   const reservedGeneration =
     retained?.attachmentGeneration === undefined ? null : retained.attachmentGeneration + 1;
@@ -4717,10 +4708,9 @@ function requireUndeliveredRefusalSuccessor(
     snapshot.scope.threadId !== attempt.threadId ||
     snapshot.agent.agentId !== admission.requestedAgentId ||
     !isDeepStrictEqual(snapshot.scope.triggerActor, admission.triggerActor) ||
-    agentSession.workspaceId !== workspaceId ||
-    agentSession.threadId !== attempt.threadId ||
-    agentSession.agentId !== admission.requestedAgentId ||
-    agentSession.environmentPackageSnapshotId !== session.packageSnapshotId ||
+    run?.reservation.attemptId !== predecessor.attemptId ||
+    run.launch.launchId !== attempt.agentSessionId ||
+    run.launch.packageSnapshotId !== prior.packageSnapshotId ||
     !retained ||
     reservedGeneration === null ||
     !workSlotRef ||
@@ -4759,7 +4749,7 @@ function requireUndeliveredRefusalSuccessor(
   }>(
     sql`SELECT status, json_extract(record_json,'$.terminalReason') AS reason, json_extract(record_json,'$.error.code') AS errorCode,
     json_extract(record_json,'$.completedAt') AS completedAt FROM control_turns
-    WHERE id=${attempt.turnId} AND thread_id=${attempt.threadId} AND agent_session_id=${attempt.agentSessionId}`
+    WHERE id=${attempt.turnId} AND thread_id=${attempt.threadId} AND json_extract(record_json,'$.runOccurrenceId')=${predecessor.attemptId}`
   );
   const interrupted =
     turn?.status === 'Cancelled' &&

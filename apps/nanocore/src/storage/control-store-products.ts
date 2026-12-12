@@ -37,7 +37,6 @@ import type {
 import { applyControlPendingCommand } from '../runtime/pending-requests.js';
 import {
   contextInfluenceWasCleared,
-  contextIsExternallyInfluenced,
   receivedItemInfluences,
 } from '../security/context-influence.js';
 import { prepareControlPendingCommands } from './control-store-pending.js';
@@ -395,25 +394,25 @@ function withReceivedInfluence(
     if (planned.has(key)) throw new ControlProductPreconditionError();
     planned.set(key, mutation);
   }
-  const load = (kind: 'turn' | 'agent-session', id: string): ControlProductMutation => {
-    const key = `${kind}:${id}`;
+  const load = (id: string): ControlProductMutation => {
+    const key = `turn:${id}`;
     const cached = planned.get(key) ?? observed.get(key);
     if (cached) return cached;
-    const head = readProduct(sqlite, owner, kind, id);
+    const head = readProduct(sqlite, owner, 'turn', id);
     if (!head) throw new ControlProductPreconditionError();
     const mutation = {
-      kind,
+      kind: 'turn' as const,
       expectedRevision: head.revision,
       record: writeRetainedV1(head.record),
     };
     observed.set(key, mutation);
     return mutation;
   };
-  const restrict = (kind: 'turn' | 'agent-session', id: string): void => {
-    const mutation = load(kind, id);
+  const restrict = (id: string): void => {
+    const mutation = load(id);
     // Unknown is already influenced. Do not backfill historical context records.
     if (mutation.record.externallyInfluenced !== false) return;
-    planned.set(`${kind}:${id}`, {
+    planned.set(`turn:${id}`, {
       ...mutation,
       record: writeRetainedV1({ ...mutation.record, externallyInfluenced: true }),
     });
@@ -426,18 +425,8 @@ function withReceivedInfluence(
       ...JSON.parse(entry.identityJson),
       ...JSON.parse(entry.readMetadataJson),
     };
-    const turn = StoredTurnV1Schema.parse(load('turn', item.turnId).record);
-    if (receivedItemInfluences(item, turn.triggerActor)) restrict('turn', turn.id);
-  }
-  // A sessionless Turn is its own context. Bound Turns inherit the actual session,
-  // and received influence restricts that same session before the Item ACK.
-  for (const mutation of [...planned.values()].filter((value) => value.kind === 'turn')) {
-    const turn = StoredTurnV1Schema.parse(mutation.record);
-    if (turn.agentSessionId == null) continue;
-    const session = load('agent-session', turn.agentSessionId);
-    if (contextIsExternallyInfluenced(session.record)) restrict('turn', turn.id);
-    if (contextIsExternallyInfluenced(load('turn', turn.id).record))
-      restrict('agent-session', turn.agentSessionId);
+    const turn = StoredTurnV1Schema.parse(load(item.turnId).record);
+    if (receivedItemInfluences(item, turn.triggerActor)) restrict(turn.id);
   }
   return [...planned.values()];
 }

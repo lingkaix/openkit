@@ -37,8 +37,6 @@ import {
   WorkspaceSnapshotReportSchema,
 } from '@openkit/app-api-schemas';
 import {
-  AgentSessionSchema,
-  AgentSessionStatusSchema,
   allocateEntityId,
   isEntityId,
   readRetainedV1,
@@ -291,9 +289,13 @@ function readNativeWorkspaceObstructions(
         return binding;
       });
       const bindings = drizzle(sqlite).all(
-        sql`SELECT schema_version AS schemaVersion,agent_session_id AS id,thread_id AS threadId FROM harness_handles WHERE workspace_id=${workspaceId}`
+        sql`SELECT schema_version AS schemaVersion,agent_session_id AS id,thread_id AS threadId FROM harness_handles WHERE workspace_id=${workspaceId}
+          UNION SELECT 1,agent_session_id,thread_id FROM participant_launches WHERE workspace_id=${workspaceId} AND state IN ('claimed','closing')`
       ) as { schemaVersion: number; id: string; threadId: string }[];
-      for (const row of bindings) readRetainedV1(row, () => undefined);
+      for (const row of bindings) {
+        if (!row.id) throw new Error('Missing participant launch.');
+        readRetainedV1(row, () => undefined);
+      }
       // A terminal Core row alone does not prove release of a submitted Native placement.
       const unproved = (
         core.sqlite
@@ -578,11 +580,6 @@ function readWorkspaceBlockerFacts(
       ) ||
       db
         .prepare(
-          `SELECT 1 FROM control_agent_sessions WHERE workspace_id=? AND status NOT IN (${AgentSessionStatusSchema.options.map(() => '?').join(',')}) LIMIT 1`
-        )
-        .get(workspaceId, ...AgentSessionStatusSchema.options) ||
-      db
-        .prepare(
           // These closed scalar sets are owned by runtime/pending-requests.ts.
           `SELECT 1 FROM pending_requests WHERE workspace_id=? AND
           (claim NOT IN ('unclaimed','claimed','finished') OR state NOT IN ('pending','resolved','ended')
@@ -656,26 +653,6 @@ function readWorkspaceBlockerFacts(
         },
         session.threadId ?? undefined
       );
-    for (const id of db
-      .prepare(
-        "SELECT id FROM control_agent_sessions WHERE workspace_id=? AND status IN ('created','initializing','busy')"
-      )
-      .pluck()
-      .all(workspaceId) as string[]) {
-      const row = reader.get('agent-session', id);
-      if (!row) throw new Error('Missing AgentSession authority.');
-      const session = AgentSessionSchema.parse(row.record);
-      if (['created', 'initializing', 'busy'].includes(session.status))
-        add(
-          {
-            kind: 'worker-residency',
-            reason: 'active-work',
-            reference: { agentSessionId: session.id },
-            actions: [{ operationId: 'administration.cleanup-read', input: {} }],
-          },
-          session.threadId ?? undefined
-        );
-    }
     for (const binding of native.storage)
       add(
         {

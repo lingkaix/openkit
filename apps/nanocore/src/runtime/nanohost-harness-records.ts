@@ -31,7 +31,6 @@ import {
   requireSchedulerExecutionAttemptAdmissionContext,
 } from '../scheduler-records.js';
 import { commandInputHash } from '../storage/control-store-input.js';
-import { readProduct } from '../storage/control-store-product-records.js';
 import { type CoreDb, readWorkspaceLifecycle, type WorkspaceDb } from '../storage/db.js';
 import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
@@ -55,6 +54,7 @@ import {
   recordSandboxTurnSession,
 } from '../storage/sandbox-turn-admission.js';
 import type { SandboxTurnAdmission } from '../storage/sandbox-turn-admission-codecs.js';
+import { readThreadResumeProof } from '../storage/work-turn-admission-read.js';
 
 /** Worker-injected SandboxParticipant & P3 slot owner callbacks (keeps P08 native writers Worker-only). */
 export interface NanoHostParticipantOwner {
@@ -97,10 +97,7 @@ import {
   type readNanoHostCleanupOnly,
 } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
-import {
-  AgentSessionRecordSchema,
-  AgentSessionRetainedStorageSchema,
-} from '../storage/workspace-file-records.js';
+import { AgentSessionRetainedStorageSchema } from '../storage/workspace-file-records.js';
 import { findNamedAgentEnvironmentPackageSnapshotAtDataRoot } from './aep-snapshot-ledger.js';
 import {
   inspectCoreHarnessConsumption,
@@ -3718,20 +3715,20 @@ export function readNanoHostReadyBindingCleanup(
   )
     return;
   const owner = { kind: 'workspace' as const, workspaceId: session.workspaceId };
-  const row = readProduct(workspace.sqlite, owner, 'agent-session', session.agentSessionId);
-  const product = row && AgentSessionRecordSchema.parse(row.record);
-  const retained = product && product.retainedStorage;
+  const product = readThreadResumeProof(workspace.sqlite, session.workspaceId, session.threadId);
+  const retained = product?.retainedStorage;
   const extension = pkg.extensions.openkit as
     | { workerStorage?: { workSlotRef?: string } }
     | undefined;
   if (
     !product?.nativeHandleDigest ||
     !retained?.attachmentGeneration ||
-    product.environmentPackageSnapshotId !== pkg.snapshotId ||
+    product.packageSnapshotId !== pkg.snapshotId ||
+    product.runId !== session.attemptId ||
+    product.launchId !== session.agentSessionId ||
     pkg.snapshotId !== session.packageSnapshotId ||
-    product.workspaceId !== session.workspaceId ||
-    product.threadId !== session.threadId ||
-    product.agentId !== pkg.agent.agentId ||
+    pkg.scope.threadId !== session.threadId ||
+    pkg.scope.workspaceId !== session.workspaceId ||
     extension?.workerStorage?.workSlotRef !== retained.workSlotRef
   )
     return;
