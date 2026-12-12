@@ -490,7 +490,9 @@ export function createServerMcpOperationImplementations(
     'vault.server-mcp-reference-list': () => {
       root();
       return {
-        items: listVaultReferences(coreDb!).filter(isServerMcpReference).map(projectReference),
+        items: listVaultReferences(coreDb!, { ownerScope: 'server' })
+          .filter(isServerMcpReference)
+          .map(projectReference),
       };
     },
     'vault.server-mcp-secret-create': (input, context) =>
@@ -637,7 +639,7 @@ export function createServerMcpOperationImplementations(
     'vault.server-mcp-grant-list': () => {
       root();
       return {
-        items: listVaultGrants(coreDb!)
+        items: listVaultGrants(coreDb!, { ownerScope: 'server' })
           .filter(
             (item) =>
               item.ownerScope === 'server' &&

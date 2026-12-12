@@ -1775,7 +1775,7 @@ export function createVaultOperationImplementations(
   /** Retained Server shared-MCP history stays scoped to the current supported reference family. */
   function serverMcpGrantIds(): string[] {
     if (!coreDb) return vaultFailure('Core DB is not available.', 'not_found', 404);
-    return listVaultGrants(coreDb)
+    return listVaultGrants(coreDb, { ownerScope: 'server' })
       .filter(
         (grant) =>
           grant.ownerScope === 'server' &&

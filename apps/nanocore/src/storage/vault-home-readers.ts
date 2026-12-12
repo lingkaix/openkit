@@ -28,6 +28,19 @@ export function vaultHomeReader(
   if (!stat.isFile() || realpathSync(key) !== key) throw new ControlProductPreconditionError();
   if (readers.size >= 32) closeVaultReaders(readers.keys().next().value);
   const sqlite = open(key, scope);
+  // An empty file can precede first User publication. Do not cache absence
+  // or mistake an existing partial schema for a new authority home.
+  if (scope === 'user') {
+    try {
+      if (!sqlite.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()) {
+        sqlite.close();
+        return undefined;
+      }
+    } catch (error) {
+      sqlite.close();
+      throw error;
+    }
+  }
   readers.set(key, sqlite);
   return sqlite;
 }

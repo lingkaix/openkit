@@ -34,7 +34,13 @@ import type {
   VaultUseOwnerScope,
   VaultUseResolvingPath,
 } from './schema/index.js';
-import { orderVaultRows, vaultOrigin, vaultRow, vaultRows } from './vault-homes.js';
+import {
+  orderVaultRows,
+  type VaultOwner,
+  vaultOrigin,
+  vaultRow,
+  vaultRows,
+} from './vault-homes.js';
 
 /** Explicit metadata on one User-owned harness refresh family; no material or use authority. */
 export interface HarnessLoginMetadata {
@@ -218,12 +224,13 @@ export function getVaultReference(
  * Lists vault references in deterministic order.
  *
  * @param coreDb Open Core database handle.
+ * @param only Restrict enumeration to a known owner when inventory is scope-local.
  * @returns Stored vault reference records.
  */
-export function listVaultReferences(coreDb: CoreDb): VaultReferenceRecord[] {
+export function listVaultReferences(coreDb: CoreDb, only?: VaultOwner): VaultReferenceRecord[] {
   return (
     orderVaultRows(
-      vaultRows(coreDb, vaultReferenceSelectSql()),
+      vaultRows(coreDb, vaultReferenceSelectSql(), [], only),
       'reference_id'
     ) as unknown as VaultReferenceRow[]
   ).map(mapVaultReferenceRow);
@@ -607,12 +614,13 @@ export function getVaultGrant(coreDb: CoreDb, grantId: string): VaultGrantRecord
  * Lists vault grants in deterministic order.
  *
  * @param coreDb Open Core database handle.
+ * @param only Restrict enumeration to a known owner when inventory is scope-local.
  * @returns Stored vault grant records.
  */
-export function listVaultGrants(coreDb: CoreDb): VaultGrantRecord[] {
+export function listVaultGrants(coreDb: CoreDb, only?: VaultOwner): VaultGrantRecord[] {
   return (
     orderVaultRows(
-      vaultRows(coreDb, vaultGrantSelectSql()),
+      vaultRows(coreDb, vaultGrantSelectSql(), [], only),
       'grant_id'
     ) as unknown as VaultGrantRow[]
   ).map((row) => linkedVaultGrant(coreDb, row));

@@ -537,7 +537,7 @@ function cascadeGrantRevocation(coreDb: CoreDb, grantId: string): void {
       "UPDATE vault_injection_plans SET status = 'revoked' WHERE grant_id = ? AND status = 'active' AND grant_scope=? AND grant_owner_id=? AND grant_generation=?"
     )
     .run(grantId, origin.scope, origin.id, origin.generation);
-  revokeGrantTokens(coreDb, grantId, origin);
+  revokeGrantTokens(coreDb, { ...origin, grantId });
   revokeVaultInjectionReceipts(coreDb, { grantId });
 }
 

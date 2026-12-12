@@ -13,12 +13,18 @@ const liveTokens = `FROM openkit_access_tokens t JOIN vault_injection_plans p
   AND p.grant_id=json_extract(t.run_subject_json,'$.grantId')
   WHERE t.run_subject_json IS NOT NULL AND t.revoked_at IS NULL`;
 
-export function revokeGrantTokens(db: CoreDb, grantId: string, origin: VaultOrigin) {
+export function revokeGrantTokens(db: CoreDb, target: Derived | { workspaceId: string }) {
+  const [predicate, values] =
+    'workspaceId' in target
+      ? (["p.grant_scope='workspace' AND p.grant_owner_id=?", [target.workspaceId]] as const)
+      : ([
+          'p.grant_id=? AND p.grant_scope=? AND p.grant_owner_id=? AND p.grant_generation=?',
+          [target.grantId, target.scope, target.id, target.generation],
+        ] as const);
   const tokens = db.sqlite
-    .prepare(`SELECT t.token_id ${liveTokens}
-    AND p.grant_id=? AND p.grant_scope=? AND p.grant_owner_id=? AND p.grant_generation=?`)
+    .prepare(`SELECT t.token_id ${liveTokens} AND ${predicate}`)
     .pluck()
-    .all(grantId, origin.scope, origin.id, origin.generation) as string[];
+    .all(...values) as string[];
   for (const id of tokens) revokeOpenKitAccessTokenRecord(db, id);
 }
 
@@ -88,11 +94,7 @@ export function repairVaultSupply(db: CoreDb, cascade: (core: CoreDb, grantId: s
 
 /** Deletion seals evidence for every retired generation. It cannot attest that guest bytes were removed. */
 export function sealWorkspaceVault(db: CoreDb, workspaceId: string) {
-  const tokens = db.sqlite
-    .prepare(`SELECT t.token_id ${liveTokens} AND p.grant_scope='workspace' AND p.grant_owner_id=?`)
-    .pluck()
-    .all(workspaceId) as string[];
-  for (const id of tokens) revokeOpenKitAccessTokenRecord(db, id);
+  revokeGrantTokens(db, { workspaceId });
   db.sqlite
     .prepare(
       "UPDATE vault_injection_plans SET status='revoked' WHERE grant_scope='workspace' AND grant_owner_id=? AND status='active'"
