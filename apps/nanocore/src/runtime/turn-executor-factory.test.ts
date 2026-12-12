@@ -2369,11 +2369,11 @@ describe('createConfiguredTurnExecutor', () => {
         expect(members).toMatchObject([{ state: 'claimed', launch: command.operationId }]);
         const [claim] = members;
         expect.soft(atJoin).toMatchObject({
-          turn: { status: 'pending' },
+          turn: { status: 'Queued' },
           t1: null,
           agent: { state: 'Active', active_turn_id: turnId },
         });
-        if (atJoin.turn.status === 'pending') {
+        if (atJoin.turn.status === 'Queued') {
           const { sandbox, target, storage } = readAdmittedTestNanoHost(coreDb, (sqlite) => {
             const sandbox = sqlite
               .prepare(`SELECT runtime_target_id AS targetId, sandbox_binding_ref AS binding,
@@ -2896,7 +2896,9 @@ describe('createConfiguredTurnExecutor', () => {
     const { digest } = JSON.parse(before.previousReport!.intentJson) as { digest: string };
     const older = `turn-session-report:${previous.attemptId}`;
     const history = () => workspace((sqlite) => readDurableOriginalCommitByKey(sqlite, older));
-    expect(history()).toBeNull();
+    // Reconciliation has already delivered the Native digest. Delayed delivery is an exact replay.
+    const recovered = history();
+    expect(recovered).toMatchObject({ committedState: 'SessionReported' });
     expect(delayed?.[1]).toEqual({
       kind: 'record-sandbox-turn-session',
       reservation: previous,
@@ -2904,7 +2906,7 @@ describe('createConfiguredTurnExecutor', () => {
     });
     await expect(journal(...delayed!)).resolves.toBe('null');
     const retained = history();
-    expect(retained).toMatchObject({ committedState: 'SessionReported' });
+    expect(retained).toEqual(recovered);
     expect(JSON.parse(retained!.intentJson)).toMatchObject({
       runId: previous.attemptId,
       sessionRef: `sha256:${digest}`,
@@ -3540,13 +3542,13 @@ describe('createConfiguredTurnExecutor', () => {
         const incarnation = backend.originalPlacement?.incarnationId;
         expect(incarnation).toBeDefined();
         const member = sqlite
-          .prepare(`SELECT participant_id AS id, state FROM sandbox_participants
+          .prepare(`SELECT participant_id AS id, state FROM participant_launches
         WHERE sandbox_incarnation = ? AND agent_session_id = ?`)
           .get(incarnation, agentSessionId);
         const binding = sqlite
-          .prepare(`SELECT current_turn_id AS turn, current_attempt_id AS attempt
-        FROM agent_session_runtime_bindings WHERE agent_session_id = ?`)
-          .get(agentSessionId);
+          .prepare(`SELECT occupied_turn_id AS turn, occupied_attempt_id AS attempt
+        FROM harness_residency WHERE agent_session_id = ? AND sandbox_incarnation = ? AND run_occurrence_id = ?`)
+          .get(agentSessionId, incarnation, attemptId);
         return { incarnation, member, binding, image: sqlite.serialize() };
       });
     const boot = (cut: Awaited<ReturnType<typeof readBack>>) => {
