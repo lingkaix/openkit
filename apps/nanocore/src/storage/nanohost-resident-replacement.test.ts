@@ -8,6 +8,7 @@ import {
 } from '../config/runtime-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
+import { readResidentWorker } from '../runtime/nanohost-attempt-records.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import {
   mutateAdmittedTestNanoHost,
@@ -28,9 +29,9 @@ import {
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
-import { openCoreDb } from './db.js';
+import { openCoreDb, openWorkspaceReadDb } from './db.js';
 import { applyMigrations } from './migrate.js';
-import { isCurrentAgentSessionStatus } from './workspace-file-records.js';
+import { readOriginalTurnRun } from './turn-launch-records.js';
 
 it.each([
   'compatible',
@@ -119,12 +120,38 @@ it.each([
           candidateAgentSessionId: first.agentSessionId,
         })
       ).complete();
-      const original = store.getAgentSession(first.agentSessionId);
+      const resident = () =>
+        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readResidentWorker(sqlite, { workspaceId, threadId })
+        );
+      const originalRun = (run: typeof first) => {
+        const scoped = openWorkspaceReadDb(root, workspaceId);
+        try {
+          return readOriginalTurnRun(
+            scoped.sqlite,
+            workspaceId,
+            threadId,
+            run.entry.turnId,
+            run.attemptId
+          );
+        } finally {
+          scoped.sqlite.close();
+        }
+      };
+      const original = resident()!;
+      const admissionHistory = originalRun(first);
+      expect(admissionHistory.launch).toMatchObject({
+        launchId: first.agentSessionId,
+        retainedStorage: original.retainedStorage,
+      });
       const history = store.getTurnEvents(first.entry.turnId);
       const originalAttempt = requireSchedulerExecutionAttempt(coreDb, first.attemptId);
       expect(originalAttempt.phase).toBe('closed');
       expect(original).toMatchObject({
-        status: 'idle',
+        state: 'claimed',
+        occupiedTurnId: null,
+        releasedAt: expect.any(String),
+        runId: first.attemptId,
         nativeHandleDigest: 'a'.repeat(64),
         retainedStorage: { attachmentGeneration: expect.any(Number) },
       });
@@ -191,8 +218,8 @@ it.each([
           await (await admission).complete();
           expect(store.getTurnById(second.entry.turnId)).toMatchObject({
             status: 'completed',
-            agentSessionId,
           });
+          expect(originalRun(second).launch.launchId).toBe(agentSessionId);
           if (compatible) {
             expect(retirementAttempted).toBe(false);
             expect(commands.some(({ operation }) => operation === 'session.close')).toBe(false);
@@ -208,11 +235,13 @@ it.each([
             expect(opened).toBeGreaterThan(closed);
             expect(commands[closed]?.agentSessionId).toBe(first.agentSessionId);
             expect(commands[opened]).toMatchObject({ agentSessionId, hasResume: false });
-            expect(store.getAgentSession(first.agentSessionId)).toMatchObject({
-              status: 'closed',
-              nativeHandleDigest: original.nativeHandleDigest,
-              retainedStorage: original.retainedStorage,
-            });
+            expect(
+              readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                sqlite
+                  .prepare('SELECT 1 FROM harness_handles WHERE agent_session_id=?')
+                  .get(first.agentSessionId)
+              )
+            ).toBeUndefined();
           }
         } else {
           await expect(admission).rejects.toMatchObject({ code: 'recovery_required' });
@@ -232,7 +261,7 @@ it.each([
                   .prepare(`SELECT s.drain_state AS drain, h.operation_state AS operation
                 FROM sandbox_runtime_records s JOIN harness_instance_records h
                   ON h.sandbox_runtime_id=s.sandbox_runtime_id
-                JOIN agent_session_runtime_bindings b ON b.harness_instance_id=h.harness_instance_id
+                JOIN harness_handles b ON b.harness_instance_id=h.harness_instance_id
                 WHERE b.agent_session_id=?`)
                   .get(first.agentSessionId)
               )
@@ -241,16 +270,20 @@ it.each([
             expect(commands).toEqual([]);
             expect(retiredEffects()).toEqual([]);
           }
-          expect(store.getAgentSession(first.agentSessionId)).toEqual(original);
+          expect(resident()).toMatchObject({
+            id: original.id,
+            runId: original.runId,
+            participantId: original.participantId,
+            nativeHandleDigest: original.nativeHandleDigest,
+            retainedStorage: original.retainedStorage,
+          });
         }
         expect(store.getTurnEvents(first.entry.turnId)).toEqual(history);
         expect(requireSchedulerExecutionAttempt(coreDb, first.attemptId)).toEqual(originalAttempt);
-        expect(
-          store
-            .listThreadAgentSessions(workspaceId, threadId)
-            .filter((session) => isCurrentAgentSessionStatus(session.status))
-            .map(({ id }) => id)
-        ).toEqual([scenario === 'switch agent' ? second.agentSessionId : first.agentSessionId]);
+        expect(originalRun(first)).toEqual(admissionHistory);
+        expect(resident()?.id).toBe(
+          scenario === 'switch agent' ? second.agentSessionId : first.agentSessionId
+        );
       } finally {
         predecessorSpy.mockRestore();
         commandSpy.mockRestore();
