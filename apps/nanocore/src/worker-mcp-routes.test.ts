@@ -12,6 +12,7 @@ import {
   type ControlWorkerReply,
   type ControlWorkerRequest,
 } from './storage/control-store-worker-protocol.js';
+import * as observations from './storage/nanohost-observation.js';
 import { vaultFixtureFile } from './storage/test-support/vault-owner-files.js';
 import { importWorkspaceVaultGrants } from './storage/test-support/vault-retained-fixtures.js';
 import { admitTestMcpApproval } from './test-support/mcp-tool-policy.js';
@@ -144,7 +145,6 @@ import {
   recordMcpToolSchemaSnapshot,
 } from './runtime/mcp-tool-schema-snapshots.js';
 import {
-  createNanoHostHarnessRuntime,
   openNanoHostAgentSessionBinding,
   readNanoHostThreadAgentSessionBinding,
 } from './runtime/nanohost-harness.js';
@@ -190,7 +190,7 @@ import { openCoreDb, openWorkspaceDb, type WorkspaceDb } from './storage/db.js';
 import { workspaceDbPath } from './storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './storage/nanohost-transport-owner.js';
-import { findAcceptedRecurringOccurrenceForQueue } from './storage/recurring-records.js';
+import { acceptedOccurrence } from './storage/recurring-records.js';
 import { verifyAndMigrateExistingScopedDatabases } from './storage/workspace-storage-migration.js';
 import {
   mutateAdmittedTestNanoHost,
@@ -208,6 +208,7 @@ import { testEntityId } from './test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { createMcpHttpStub } from './test-support/mcp-http-stub.js';
+import { joinTestHarnessRun } from './test-support/nanohost-harness.js';
 import { testNanoHostReadiness } from './test-support/nanohost-readiness.js';
 import {
   admitTestNativeEnvironmentForRoot,
@@ -219,7 +220,12 @@ import {
 } from './test-support/native-task-admission.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { resolveAgentEnvironmentPackage } from './test-support/prepared-agent-environment.js';
+import {
+  createTestHarnessOnReadySandbox,
+  setTestNanoHostSandboxSlots,
+} from './test-support/sandbox-volume-fixture.js';
 import { openTestNativeWorkspace } from './test-support/store.js';
+import { admitTestThreadRun } from './test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import {
   admitPlacementTestMember,
@@ -287,6 +293,26 @@ function recordMcpWorkerLineage(
       outcomeRef: null,
     })?.disposition
   ).toBe('accepted');
+}
+
+function admitMcpRun(coreDb: ReturnType<typeof openCoreDb>, pkg: AgentEnvironmentPackage) {
+  const { workspaceId, threadId, turnId, agentSessionId } = pkg.scope;
+  const db = openWorkspaceDb(coreDb.dataRoot, workspaceId);
+  try {
+    db.sqlite.transaction(() =>
+      admitTestThreadRun(db, threadId, turnId, agentSessionId, {
+        attemptId: testEntityId('attempt', `lease_${turnId}`),
+        environmentPackageSnapshotId: pkg.snapshotId,
+        retainedStorage: {
+          storageRef: testEntityId('wst', turnId),
+          attachmentGeneration: 1,
+          workSlotRef: 'fixture',
+        },
+      })
+    )();
+  } finally {
+    db.sqlite.close();
+  }
 }
 
 /** Observes the admitted physical binding for a suite-owned Thread fixture. */
@@ -580,18 +606,7 @@ describe('worker MCP routes', () => {
         { kind: 'user', id: userId }
       );
       const agentSessionId = testEntityId('as', 'i16_route');
-      await store.createAgentSession({
-        id: agentSessionId,
-        agentId: 'agent_codex_host',
-        workspaceId,
-        threadId: turn.threadId,
-        status: 'busy',
-        message: null,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      });
       await store.updateTurn(turn.id, {
-        agentSessionId,
         agentId: 'agent_codex_host',
         status: 'running',
       });
@@ -1262,23 +1277,10 @@ describe('worker MCP routes', () => {
         {
           id: 'usr_00000000-0000-7000-8000-000000000001',
           kind: 'user',
-        }
+        },
+        null,
+        { status: 'pending', executorKind: 'worker' }
       );
-      await store.createAgentSession({
-        agentId: 'agent_codex_host',
-        createdAt: '2026-10-05T00:00:00.000Z',
-        id: testEntityId('as', 'as_capture_wait'),
-        message: null,
-        status: 'busy',
-        threadId: turn.threadId,
-        updatedAt: '2026-10-05T00:00:00.000Z',
-        workspaceId: workspaceIdForOwner(turn.owner),
-      });
-      await store.updateTurn(turn.id, {
-        agentSessionId: testEntityId('as', 'as_capture_wait'),
-        agentId: 'agent_codex_host',
-        status: 'running',
-      });
       const pkg = await resolveAgentEnvironmentPackage({
         captureCoverage: { scope: 'server', value: 'off' },
         agentSessionId: testEntityId('as', 'as_capture_wait'),
@@ -1300,6 +1302,7 @@ describe('worker MCP routes', () => {
         },
       ];
       recordMcpWorkerLineage(coreDb, pkg);
+      admitMcpRun(coreDb, pkg);
       const authority = createNanoHostTransportSessionAuthority();
       const target = {
         deploymentId: 'capture-wait',
@@ -1347,9 +1350,9 @@ describe('worker MCP routes', () => {
           turnId: turn.id,
           agentSessionId: pkg.scope.agentSessionId,
           packageSnapshotId: pkg.snapshotId,
-          leaseId: `lease_${turn.id}`,
-          backendSessionId: 'backend_capture_wait',
-          sandboxId: 'sandbox_capture_wait',
+          leaseId: testEntityId('attempt', `lease_${turn.id}`),
+          backendSessionId: testEntityId('sbxi', 'capture_wait'),
+          sandboxId: testEntityId('sbxi', 'capture_wait'),
           maxByteLength: 1024,
           presence: 'optional',
           relativePath: 'report.md',
@@ -1563,22 +1566,10 @@ describe('worker MCP routes', () => {
       {
         id: 'usr_00000000-0000-7000-8000-000000000001',
         kind: 'user',
-      }
+      },
+      null,
+      { status: 'pending', executorKind: 'worker' }
     );
-    await store.createAgentSession({
-      agentId: 'agent_codex_host',
-      createdAt: '2026-09-03T00:00:00.000Z',
-      id: testEntityId('as', 'as_mcp_era'),
-      message: null,
-      status: 'busy',
-      threadId: turn.threadId,
-      updatedAt: '2026-09-03T00:00:00.000Z',
-      workspaceId: workspaceIdForOwner(turn.owner),
-    });
-    await store.updateTurn(turn.id, {
-      agentId: 'agent_codex_host',
-      agentSessionId: testEntityId('as', 'as_mcp_era'),
-    });
     const environmentPackage = await resolveAgentEnvironmentPackage({
       captureCoverage: { scope: 'server', value: 'off' },
       agentSessionId: testEntityId('as', 'as_mcp_era'),
@@ -1592,6 +1583,7 @@ describe('worker MCP routes', () => {
       workspaceRoots: [],
     });
     recordMcpWorkerLineage(coreDb, environmentPackage);
+    admitMcpRun(coreDb, environmentPackage);
     const workerMcpGateway = createDefaultWorkerMcpGateway(coreDb);
     const app = new Hono();
     const knowledgeAnswer = {
@@ -2243,6 +2235,7 @@ describe('worker MCP routes', () => {
           },
         ]),
         workspaceConfigs: loadRuntimeConfig(dataRoot).workspaceConfigs,
+        openKitConfig: { nanohost: { maxActiveTurnsPerSandbox: 4 } },
         agentManifests: [setup.manifest],
       });
       const manager = createRuntimeConfigManager({ dataRoot, initialSnapshot: snapshot });
@@ -2281,6 +2274,8 @@ describe('worker MCP routes', () => {
       const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
       const client = new Client({ name: 'work-peers', version: '1.0.0' });
       const laterClient = new Client({ name: 'later-work-peers', version: '1.0.0' });
+      const observe = observations.requireNanoHostObservation;
+      const observation = vi.spyOn(observations, 'requireNanoHostObservation');
       const task = (requestId: string, secret: string) =>
         taskApp.request(
           ...operationRequest(
@@ -2357,20 +2352,17 @@ describe('worker MCP routes', () => {
           )
         );
         // These peer bindings are unstarted Core inputs. No private history or native execution is admitted.
-        const sessions: ReturnType<typeof store.getAgentSession>[] = [];
-        for (const thread of threads) {
-          const session = await store.createAgentSession({
-            id: testEntityId('as', `as_native_${thread.name}`),
-            agentId: 'agent_codex_host',
-            workspaceId,
-            threadId: thread.id,
-            status: 'initializing',
-            message: 'native-state-canary credential-canary',
-            createdAt: timestamp,
-            updatedAt: timestamp,
-          });
-          sessions.push(session);
-        }
+        const sessions = threads.map((thread) => ({
+          id: testEntityId('as', `as_native_${thread.name}`),
+        }));
+        const residency = () =>
+          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+            sqlite
+              .prepare(
+                'SELECT * FROM harness_residency WHERE workspace_id=? ORDER BY harness_handle_id'
+              )
+              .all(workspaceId)
+          );
         const bindingInputs = sessions.map((session, index) => ({
           agentSessionCompatibilityKey: 'c'.repeat(64),
           agentSessionId: session.id,
@@ -2383,7 +2375,7 @@ describe('worker MCP routes', () => {
         }));
         for (const binding of bindingInputs.slice(0, 3))
           await openNanoHostAgentSessionBinding(nativeStorage.value.owner, binding);
-        const [peerSession, , withdrawnSession, foreignSession] = sessions as [
+        const [peerSession, , , foreignSession] = sessions as [
           (typeof sessions)[number],
           (typeof sessions)[number],
           (typeof sessions)[number],
@@ -2414,12 +2406,7 @@ describe('worker MCP routes', () => {
             triggerSource: { kind: 'user-input', summary: 'Read peers' },
           }
         );
-        // Preparing Core correlation is real; no native start or ready proof is supplied for this peer.
-        await store.updateTurn(peer.id, {
-          agentId: 'agent_codex_host',
-          agentSessionId: peerSession.id,
-        });
-        expect(store.getTurnById(peer.id).agentSessionId).toBe(peerSession.id);
+        await store.updateTurn(peer.id, { agentId: 'agent_codex_host' });
         const itemFields = {
           owner: peer.owner,
           threadId: peer.threadId,
@@ -2495,6 +2482,52 @@ describe('worker MCP routes', () => {
           null,
           { status: 'pending' }
         );
+        // The queued and protected peers have no backend effect. Join them only in the
+        // observation snapshot. A real Task close must account for every physical launch.
+        const peersByIndex = new Map<number, string>();
+        const claimPeer = (index: number, turnId: string) => {
+          peersByIndex.set(index, turnId);
+        };
+        for (const [index, turn] of [peer, protectedTurn, queued].entries())
+          claimPeer(index, turn.id);
+        observation.mockImplementation((db, query, read) =>
+          observe(
+            db,
+            (sqlite) => {
+              if (db.dataRoot !== coreDb.dataRoot || !peersByIndex.size) return query(sqlite);
+              const path = join(dataRoot, `peer-observation-${randomUUID()}.sqlite`);
+              writeFileSync(path, sqlite.serialize(), { flag: 'wx' });
+              const snapshot = new Database(path, { fileMustExist: true });
+              try {
+                return snapshot.transaction(() => {
+                  for (const [index, turnId] of peersByIndex) {
+                    const binding = bindingInputs[index]!;
+                    const sandboxRuntimeId = snapshot
+                      .prepare(
+                        'SELECT sandbox_runtime_id FROM harness_instance_records WHERE harness_instance_id=?'
+                      )
+                      .pluck()
+                      .get(binding.harnessInstanceId) as string;
+                    joinTestHarnessRun(snapshot, {
+                      ...binding,
+                      turnId,
+                      sandboxRuntimeId,
+                      attemptId: testEntityId('attempt', binding.agentSessionId),
+                      agentId: 'agent_codex_host',
+                      harnessSequence: 1,
+                      originalLaunchRef: binding.agentSessionId,
+                    });
+                  }
+                  return query(snapshot);
+                })();
+              } finally {
+                snapshot.close();
+                rmSync(path);
+              }
+            },
+            read
+          )
+        );
         const rawEvidence = Buffer.from('restricted-raw-canary credential-canary');
         retainWorkObservationBody(workspaceDb, {
           bundleId: 'evidence_peer_private',
@@ -2555,7 +2588,7 @@ describe('worker MCP routes', () => {
               .map((turn) => store.getTurnEventsForExport(turn.id))
           ),
           requests: listThreadPendingRequests(workspaceDb.sqlite, workspaceId, peer.threadId),
-          sessions: sessions.map((session) => store.getAgentSession(session.id)),
+          residency: residency(),
           bindings: threads.map((thread) =>
             readFixtureThreadBinding(coreDb, { workspaceId, threadId: thread.id })
           ),
@@ -2723,7 +2756,7 @@ describe('worker MCP routes', () => {
               .map((turn) => store.getTurnEventsForExport(turn.id))
           ),
           requests: listThreadPendingRequests(workspaceDb.sqlite, workspaceId, peer.threadId),
-          sessions: sessions.map((session) => store.getAgentSession(session.id)),
+          residency: residency(),
           bindings: threads.map((thread) =>
             readFixtureThreadBinding(coreDb, { workspaceId, threadId: thread.id })
           ),
@@ -2731,8 +2764,10 @@ describe('worker MCP routes', () => {
           effects: native.effects.length,
         };
         expect(after).toEqual(before);
+        peersByIndex.clear();
         first.completion.resolve();
         await first.execution;
+        await taskAdmissions.mock.results[0]!.value.closeout;
         const replay = await task(firstRequestId, issued.secret);
         expect(replay.status).toBe(202);
         expect(StartTaskModeResponseSchema.parse(await replay.json()).turn.id).toBe(caller.id);
@@ -2744,8 +2779,22 @@ describe('worker MCP routes', () => {
         const second = native.executionFor(successor.id);
         await second.launched.promise;
         await native.waitForStartup(native.executor.nativeLineage!.turnId);
+        const nextCommand = commands.mock.calls.findLast(
+          ([command]) => command.operation === 'turn.start'
+        )![0];
+        for (const [index, turn] of [peer, protectedTurn, queued].entries()) {
+          const binding = bindingInputs[index]!;
+          binding.harnessInstanceId = nextCommand.harnessInstanceId;
+          binding.agentSessionId = testEntityId('as', `successor-${turn.id}`);
+          binding.agentSessionRuntimeBindingId = `next_${binding.agentSessionRuntimeBindingId}`;
+          await openNanoHostAgentSessionBinding(nativeStorage.value.owner, binding);
+          claimPeer(index, turn.id);
+        }
         const target = await recordTestNativeRuntimeTarget(coreDb);
-        await createNanoHostHarnessRuntime(nativeStorage.value.owner, {
+        mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+          setTestNanoHostSandboxSlots(sqlite, target.targetId, 2)
+        );
+        await createTestHarnessOnReadySandbox(coreDb, nativeStorage.value.owner, {
           adapterId: 'codex',
           adapterVersion: 'test',
           harnessBindingRef: 'harness_binding_foreign',
@@ -2756,7 +2805,7 @@ describe('worker MCP routes', () => {
           sandboxBindingRef: 'sandbox_binding_foreign',
           sandboxCompatibilityKey: 'a'.repeat(64),
           sandboxIntegrationBindingRef: 'integration_foreign',
-          sandboxRuntimeId: 'sandbox_foreign',
+          sandboxRuntimeId: testEntityId('sbxi', 'sandbox_foreign'),
           runtimeTargetId: target.targetId,
           timestamp,
         });
@@ -2767,8 +2816,10 @@ describe('worker MCP routes', () => {
             threadId: threads[3]!.id,
           })
         ).toEqual({ agentSessionId: foreignSession.id });
+        claimPeer(3, testEntityId('tu', 'foreign-peer'));
         const beforeAudience = {
           ...before,
+          residency: residency(),
           bindings: threads.map((thread) =>
             readFixtureThreadBinding(coreDb, { workspaceId, threadId: thread.id })
           ),
@@ -2793,7 +2844,7 @@ describe('worker MCP routes', () => {
           `Bearer ${native.executor.capabilityToken}`,
           { tokenFamily: 'capability' }
         );
-        expect(currentPackage.scope.agentSessionId).toBe(firstPackage.scope.agentSessionId);
+        expect(currentPackage.scope.agentSessionId).not.toBe(firstPackage.scope.agentSessionId);
         expect(currentPackage.scope.turnId).toBe(successor.id);
         expect(currentPackage.snapshotId).not.toBe(firstPackage.snapshotId);
         expect(
@@ -2910,7 +2961,7 @@ describe('worker MCP routes', () => {
               .map((turn) => store.getTurnEventsForExport(turn.id))
           ),
           requests: listThreadPendingRequests(workspaceDb.sqlite, workspaceId, peer.threadId),
-          sessions: sessions.map((session) => store.getAgentSession(session.id)),
+          residency: residency(),
           bindings: threads.map((thread) =>
             readFixtureThreadBinding(coreDb, { workspaceId, threadId: thread.id })
           ),
@@ -2926,15 +2977,23 @@ describe('worker MCP routes', () => {
             })
           ).structuredContent!.turns
         ).toEqual([expect.objectContaining({ id: queued.id, status: 'pending' })]);
+        peersByIndex.delete(2);
         // Lose only the valid, unstarted binding; the fixture claims no physical close.
         mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
           const { changes } = sqlite
-            .prepare(`DELETE FROM agent_session_runtime_bindings
-            WHERE agent_session_runtime_binding_id = ? AND agent_session_id = ?
+            .prepare(`DELETE FROM harness_handles
+            WHERE harness_handle_id = ? AND agent_session_id = ?
               AND workspace_id = ? AND thread_id = ?
-              AND lifecycle_state = 'opening' AND native_environment_applied = 0
-              AND current_turn_id IS NULL AND current_attempt_id IS NULL`)
-            .run('binding_withdrawn', withdrawnSession.id, workspaceId, threads[2]!.id);
+              AND native_handle_state = 'pending' AND native_environment_applied = 0
+              AND next_turn_sequence = 0 AND NOT EXISTS (
+                SELECT 1 FROM harness_residency r WHERE r.harness_handle_id=harness_handles.harness_handle_id
+                  AND (r.occupied_attempt_id IS NOT NULL OR r.occupied_turn_id IS NOT NULL))`)
+            .run(
+              bindingInputs[2]!.agentSessionRuntimeBindingId,
+              bindingInputs[2]!.agentSessionId,
+              workspaceId,
+              threads[2]!.id
+            );
           expect(changes).toBe(1);
         });
         expect(
@@ -2967,7 +3026,9 @@ describe('worker MCP routes', () => {
             'Route bulk output through artifacts or the data plane.'
           ),
         });
+        peersByIndex.clear();
       } finally {
+        observation.mockRestore();
         await Promise.allSettled([client.close(), laterClient.close()]);
         native.executor.completion.resolve();
         for (const turn of store.listThreadTurns(workspaceId, threadId))
@@ -6154,17 +6215,7 @@ describe('worker MCP routes', () => {
     });
     const authorizedEnvironmentPackage = environmentPackage;
     recordMcpWorkerLineage(coreDb, environmentPackage);
-    // Retain the canonical AgentSession and named AEP for publication repair.
-    await store.createAgentSession({
-      agentId: environmentPackage.agent.agentId,
-      createdAt: '2026-09-03T00:00:00.000Z',
-      id: environmentPackage.scope.agentSessionId,
-      message: null,
-      status: 'busy',
-      threadId: turn.threadId,
-      updatedAt: '2026-09-03T00:00:00.000Z',
-      workspaceId: workspaceIdForOwner(turn.owner),
-    });
+    // Publication repair uses the named package for this launch.
     const snapshotDb = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
     applyScopedMigrations(snapshotDb);
     try {
@@ -6916,17 +6967,16 @@ describe('worker MCP routes', () => {
             .listThreads(workspaceId)
             .find((row) => row.name === `MCP backfill ${suffix}`)!;
           const turn = store.listThreadTurns(workspaceId, thread.id)[0]!;
-          const session = store.getAgentSession(turn.agentSessionId!);
+          const launchId = testEntityId('as', turn.id);
           expect(turn).toMatchObject({
             status: 'completed',
-            agentId: session.agentId,
-            agentSessionId: session.id,
+            agentId: 'agent_codex_host',
+            threadId: thread.id,
           });
-          expect(session).toMatchObject({ workspaceId, threadId: turn.threadId, status: 'idle' });
           const environmentPackage = await resolveAgentEnvironmentPackage({
             coreDb,
             agentSetup: createTestAgentSetup(),
-            agentSessionId: session.id,
+            agentSessionId: launchId,
             backend: { kind: 'openshell' },
             requestId: `req_mcp_${suffix}`,
             createdAt: turn.startedAt!,
@@ -6944,14 +6994,14 @@ describe('worker MCP routes', () => {
             snapshotLedger.findNamedAgentEnvironmentPackageSnapshot(
               workspaceDb,
               workspaceId,
-              session.id,
+              launchId,
               environmentPackage.snapshotId
             )
           ).toMatchObject({
             workspaceId,
             threadId: thread.id,
             turnId: turn.id,
-            agentSessionId: session.id,
+            agentSessionId: launchId,
             snapshotId: environmentPackage.snapshotId,
           });
           packages.push(environmentPackage);
@@ -6959,8 +7009,8 @@ describe('worker MCP routes', () => {
             workspaceDb,
             workspaceId,
             authorityActor: turn.triggerActor,
-            agentId: session.agentId,
-            agentSessionId: session.id,
+            agentId: turn.agentId!,
+            agentSessionId: launchId,
             callId: testEntityId('cap', `cap_mcp_${suffix}`),
             itemId: testEntityId('it', `it_mcp_${suffix}`),
             capabilityId: 'mcp.call-tool',
@@ -7188,7 +7238,7 @@ describe('worker MCP routes', () => {
       .listThreads(workspaceId)
       .find((row) => row.name === 'MCP terminal Item recovery')!;
     const turn = store.listThreadTurns(workspaceId, thread.id)[0]!;
-    const session = store.getAgentSession(turn.agentSessionId!);
+    const launchId = testEntityId('as', turn.id);
     const coreDb = openCoreDb(dataRoot);
     const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
     let beforeCalls: ReturnType<typeof listWorkspaceCapabilityCalls> = [];
@@ -7197,13 +7247,13 @@ describe('worker MCP routes', () => {
       await openTestNativeWorkspace(workspaceDb);
       expect(turn).toMatchObject({
         status: 'completed',
-        agentId: session.agentId,
-        agentSessionId: session.id,
+        agentId: 'agent_codex_host',
+        threadId: thread.id,
       });
       const environmentPackage = await resolveAgentEnvironmentPackage({
         coreDb,
         agentSetup: createTestAgentSetup(),
-        agentSessionId: session.id,
+        agentSessionId: launchId,
         backend: { kind: 'openshell' },
         requestId: 'req_mcp_recovery',
         createdAt: turn.startedAt!,
@@ -7221,11 +7271,11 @@ describe('worker MCP routes', () => {
         workspaceId,
         threadId: turn.threadId,
         turnId: turn.id,
-        agentSessionId: session.id,
+        agentSessionId: launchId,
       });
       const call = await startCapabilityCall({
-        agentId: session.agentId,
-        agentSessionId: session.id,
+        agentId: turn.agentId!,
+        agentSessionId: launchId,
         authorityActor: turn.triggerActor,
         callId: testEntityId('cap', 'cap_mcp_recovery'),
         capabilityId: 'mcp.call-tool',
@@ -8590,65 +8640,6 @@ async function createMcpCommitFixture(
   recordWorkspaceOwnerMembership({ coreDb, ownerUserId: actor.id, workspaceId });
   let turn: Awaited<ReturnType<FsStore['createTurn']>>;
   let commandRequestId: string;
-  if (options.recurring) {
-    const now = new Date().toISOString();
-    const schedules = new AutomationStore(coreDb, () => now);
-    const created = await schedules.createAutomation(actor.id, {
-      name: 'Recurring MCP witness',
-      workspaceId,
-      threadId,
-      intervalSeconds: 5,
-      prompt: 'Count MCP commits',
-    });
-    await schedules.updateAutomation(actor.id, created.id, {
-      expectedRevision: 1,
-      status: 'active',
-      scheduledAt: now,
-    });
-    const service = startRecurringScheduleService({
-      schedules,
-      store,
-      now: () => now,
-      setInterval: () => null,
-      clearInterval: () => {},
-      prepare: async () => ({
-        kind: 'ready',
-        payload: {
-          backendId: 'nanohost',
-          requestedAgentId: 'agent_codex_host',
-          profileRef: null,
-          modelId: 'openai/gpt-5.2',
-          workspaceCwd: '/workspace',
-          workspaceRoots: [],
-        },
-      }),
-      onError: (error) => {
-        throw error;
-      },
-    });
-    try {
-      await service.runOnce();
-    } finally {
-      service.stop();
-    }
-    const historyItem = schedules.listHistory(created.id).items[0];
-    if (historyItem?.kind !== 'occurrence')
-      throw new Error('Recurring witness requires native accepted publication.');
-    const occurrence = historyItem.record;
-    if (!occurrence.turnId || !occurrence.queueEntryId)
-      throw new Error('Recurring witness requires native accepted publication.');
-    turn = store.getTurn(workspaceId, threadId, occurrence.turnId);
-    actor = turn.triggerActor;
-    commandRequestId = occurrence.requestId;
-  } else {
-    ({ turn, requestId: commandRequestId } = await createMcpCommandTurn(
-      store,
-      workspaceId,
-      threadId,
-      'Count MCP commits',
-      actor
-    ));
-  }
   const catalog = {
     schemaVersion: 1 as const,
     servers: [
@@ -8681,6 +8672,7 @@ async function createMcpCommitFixture(
         {
           id: 'agent-openrouter',
           displayName: 'Recurring native fixture',
+          defaultModel: 'openai/gpt-5.2',
           kind: 'local',
           models: ['openai/gpt-5.2'],
         },
@@ -8695,6 +8687,49 @@ async function createMcpCommitFixture(
       readRuntimeConfig: () => configuration,
     });
     await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+    const now = new Date().toISOString();
+    const schedules = new AutomationStore(coreDb, () => now);
+    const created = await schedules.createAutomation(actor.id, {
+      name: 'Recurring MCP witness',
+      agentId: setup.manifest.id,
+      workspaceId,
+      threadId,
+      intervalSeconds: 5,
+      prompt: 'Count MCP commits',
+    });
+    await schedules.updateAutomation(actor.id, created.id, {
+      expectedRevision: 1,
+      status: 'active',
+      scheduledAt: now,
+    });
+    const service = startRecurringScheduleService({
+      schedules,
+      store,
+      now: () => now,
+      setInterval: () => null,
+      clearInterval: () => {},
+      turnExecutor: native.executor,
+      workerPlacement: 'local',
+      snapshot: () => configuration,
+      onError: (error) => {
+        throw error;
+      },
+    });
+    try {
+      await service.runOnce();
+    } finally {
+      service.stop();
+    }
+    const historyItem = (await schedules.listHistory(created.id)).items[0];
+    if (historyItem?.kind !== 'occurrence')
+      throw new Error('Recurring witness requires native accepted publication.');
+    const occurrence = historyItem.record;
+    expect(occurrence.outcome?.kind, occurrence.outcome?.code).toBe('accepted');
+    if (!occurrence.turnId || !occurrence.queueEntryId)
+      throw new Error('Recurring witness requires native accepted publication.');
+    turn = store.getTurn(workspaceId, threadId, occurrence.turnId);
+    actor = turn.triggerActor;
+    commandRequestId = occurrence.requestId;
     const entry = findSchedulerAdmissionForTurn(coreDb, { workspaceId, threadId, turnId: turn.id });
     if (!entry) throw new Error('Native recurring Turn has no scheduler owner.');
     const candidate = allocateEntityId('as');
@@ -8709,6 +8744,14 @@ async function createMcpCommitFixture(
       await native.restore();
     };
   } else {
+    ({ turn, requestId: commandRequestId } = await createMcpCommandTurn(
+      store,
+      workspaceId,
+      threadId,
+      'Count MCP commits',
+      actor
+    ));
+
     environmentPackage = await resolveAgentEnvironmentPackage({
       captureCoverage: { scope: 'server', value: 'off' },
       agentSessionId: testEntityId('as', 'mcp-commit'),
@@ -8984,9 +9027,7 @@ it('keeps a native recurring Worker MCP call live without a turn.start receipt',
     const scope = f.environmentPackage.scope;
     const entry = findSchedulerAdmissionForTurn(f.coreDb, scope);
     expect(entry).not.toBeNull();
-    expect(findAcceptedRecurringOccurrenceForQueue(f.coreDb, entry!.queueEntryId)?.turnId).toBe(
-      scope.turnId
-    );
+    expect(acceptedOccurrence(f.db, entry!)?.turnId).toBe(scope.turnId);
     expect(
       f.store.getTurn(scope.workspaceId, scope.threadId, scope.turnId).triggerSource?.kind
     ).toBe('automation');

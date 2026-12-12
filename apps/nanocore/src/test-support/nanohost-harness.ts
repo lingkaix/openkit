@@ -78,14 +78,14 @@ export function joinTestHarnessRun(
     | 'harnessSequence'
     | 'timestamp'
     | 'originalLaunchRef'
-  >
+  > & { agentId?: string }
 ) {
   const participantId = testEntityId('sp', input.attemptId);
   joinSandboxParticipantInTransaction(sqlite, {
     ...input,
     participantId,
     dbGeneration: 1,
-    agentId: 'agent_worker',
+    agentId: input.agentId ?? 'agent_worker',
     principalId: 'fixture-principal',
     role: 'worker',
     runOccurrenceId: input.attemptId,
