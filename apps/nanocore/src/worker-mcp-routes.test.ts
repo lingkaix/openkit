@@ -12,6 +12,7 @@ import {
   type ControlWorkerReply,
   type ControlWorkerRequest,
 } from './storage/control-store-worker-protocol.js';
+import { vaultFixtureFile } from './storage/test-support/vault-owner-files.js';
 import { importWorkspaceVaultGrants } from './storage/test-support/vault-retained-fixtures.js';
 import { admitTestMcpApproval } from './test-support/mcp-tool-policy.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
@@ -7509,7 +7510,9 @@ describe('worker MCP routes', () => {
           return;
         }
         if (issuance === 'imported-history') {
-          coreDb.sqlite.prepare('DELETE FROM vault_grants WHERE grant_id = ?').run(grant.grantId);
+          vaultFixtureFile(coreDb, grant.workspaceId!)
+            .prepare('DELETE FROM vault_grants WHERE grant_id = ?')
+            .run(grant.grantId);
           importWorkspaceVaultGrants(coreDb, [grant]);
           const resolve = vi.spyOn(vaultUnlockState.backend(), 'resolve');
           const upstreamBefore = upstream.observed.length;
@@ -7816,7 +7819,7 @@ describe('worker MCP routes', () => {
           .prepare('SELECT COUNT(*) AS count FROM vault_use_records')
           .get();
         useDb.sqlite.close();
-        coreDb.sqlite
+        vaultFixtureFile(coreDb, grant.workspaceId!)
           .prepare('UPDATE vault_grants SET expires_at = ? WHERE grant_id = ?')
           .run('not-a-date', 'grant_00000000-0000-7018-b534-d496e34b4c6a');
         const closeFailure = vi
@@ -7837,7 +7840,7 @@ describe('worker MCP routes', () => {
           rejectedUseDb.sqlite.prepare('SELECT COUNT(*) AS count FROM vault_use_records').get()
         ).toEqual(usesBeforeMalformedExpiry);
         rejectedUseDb.sqlite.close();
-        coreDb.sqlite
+        vaultFixtureFile(coreDb, grant.workspaceId!)
           .prepare('UPDATE vault_grants SET expires_at = NULL WHERE grant_id = ?')
           .run('grant_00000000-0000-7018-b534-d496e34b4c6a');
 

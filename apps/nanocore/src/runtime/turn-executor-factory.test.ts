@@ -9981,7 +9981,7 @@ describe('createConfiguredTurnExecutor', () => {
       ).not.toContain(originalMaterial);
       resolve.mockImplementation(resolveMaterial);
       // Only deliberate negative faults alter retained authority after its real owners created it.
-      f.coreDb.sqlite
+      workspaceDb.sqlite
         .prepare("UPDATE vault_grants SET issuance = 'imported-history' WHERE grant_id = ?")
         .run(grantId);
       try {
@@ -9991,7 +9991,7 @@ describe('createConfiguredTurnExecutor', () => {
           .rejects.toThrow('check_values_unavailable');
         expect.soft(resolve).toHaveBeenCalledTimes(resolutions);
       } finally {
-        f.coreDb.sqlite
+        workspaceDb.sqlite
           .prepare("UPDATE vault_grants SET issuance = 'target' WHERE grant_id = ?")
           .run(grantId);
       }

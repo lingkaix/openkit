@@ -45,6 +45,7 @@ import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import { vaultFixtureFile } from '../storage/test-support/vault-owner-files.js';
 import { importWorkspaceVaultGrants } from '../storage/test-support/vault-retained-fixtures.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { createTestGatewayConfig } from '../test-support/agent-environment.js';
@@ -2134,7 +2135,9 @@ describe('agent environment package resolver', () => {
       });
 
       if (issuance === 'imported-history') {
-        coreDb.sqlite.prepare('DELETE FROM vault_grants WHERE grant_id = ?').run(grant.grantId);
+        vaultFixtureFile(coreDb, grant.workspaceId!)
+          .prepare('DELETE FROM vault_grants WHERE grant_id = ?')
+          .run(grant.grantId);
         importWorkspaceVaultGrants(coreDb, [grant]);
       }
       const backendResolver = vi.fn(() => vaultUnlockState.backend());
