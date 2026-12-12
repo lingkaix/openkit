@@ -692,6 +692,12 @@ async function submitArtifact(
   const key = commandRequestKey('artifact.submit', metadata.requestId, commandScope);
   const replay = async () => {
     const accepted = readArtifactVersionCommit(workspaceDb.sqlite, key);
+    const receipt = store.getCommandRequest(
+      'artifact.submit',
+      metadata.requestId,
+      commandScope,
+      workspaceDb
+    );
     if (accepted) {
       if (accepted.inputHash !== inputHash)
         throw new OperationError(
@@ -700,22 +706,24 @@ async function submitArtifact(
           409
         );
       const sourceTurn = store.getTurn(scope.workspaceId, scope.threadId, scope.turnId);
+      const reference = sourceTurn.items.find((item) => item.id === accepted.referenceId);
       if (
+        !receipt ||
+        receipt.inputHash !== inputHash ||
+        receipt.response.kind !== 'artifact' ||
+        receipt.response.id !== artifactId ||
         sourceTurn.agentId !== environmentPackage.agent.agentId ||
         sourceTurn.agentSessionId !== scope.agentSessionId ||
         accepted.artifactId !== artifactId ||
         accepted.version !== 1 ||
         accepted.threadId !== scope.threadId ||
         accepted.turnId !== scope.turnId ||
-        !sourceTurn.items.some(
-          (item) =>
-            item.id === accepted.referenceId &&
-            item.type === 'artifact-reference' &&
-            item.status === 'completed' &&
-            item.artifactId === artifactId &&
-            item.artifactVersion === 1 &&
-            item.lastMutationRequestId === metadata.requestId
-        )
+        reference?.type !== 'artifact-reference' ||
+        reference.status !== 'completed' ||
+        reference.artifactId !== artifactId ||
+        reference.artifactVersion !== 1 ||
+        reference.lastMutationRequestId !== metadata.requestId ||
+        reference.createdAt !== receipt.createdAt
       )
         throw new OperationError(
           'recovery_required',
@@ -730,7 +738,7 @@ async function submitArtifact(
         sourceTurnId: scope.turnId,
         sourceAgentId: environmentPackage.agent.agentId,
         materialProposal: metadata.materialProposal ?? null,
-        createdAt: sourceTurn.items.find(({ id }) => id === accepted.referenceId)!.createdAt,
+        createdAt: reference.createdAt,
       });
       const publication = await store.commitArtifactVersion({
         replay: {
@@ -752,7 +760,7 @@ async function submitArtifact(
       return artifactResult(artifactId);
     }
     if (
-      store.getCommandRequest('artifact.submit', metadata.requestId, commandScope, workspaceDb) ||
+      receipt ||
       store.listArtifacts(scope.workspaceId).some(({ id }) => id === artifactId) ||
       store
         .listThreadItems(scope.workspaceId, scope.threadId)

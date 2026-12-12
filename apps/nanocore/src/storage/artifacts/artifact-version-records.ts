@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync } from 'node:fs';
+import { lstat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { Item, Turn } from '@openkit/protocol';
@@ -420,6 +421,17 @@ async function stageAndAccept(input: VersionPublication): Promise<ArtifactVersio
   let installed = false;
   let submitting = false;
   let retain = false;
+  const cleanup = async () => {
+    try {
+      if (candidate) await removePrivateTree(candidate);
+      // Another process's same-key candidate is never removed on this request's refusal.
+      if (installed && !retain && !input.readAccepted()) await removePrivateTree(stage);
+      if (retain && reservation) heldPublicationReservations.set(stage, reservation);
+      else reservation?.release();
+    } catch (error) {
+      throw new ArtifactPayloadCleanupError([error]);
+    }
+  };
   try {
     const existing = input.readAccepted();
     if (existing) {
@@ -429,6 +441,18 @@ async function stageAndAccept(input: VersionPublication): Promise<ArtifactVersio
           'The requestId was already used for different command input.'
         );
       return await publishCommittedArtifactVersion(workspaceRoot, existing);
+    }
+    const artifacts = join(workspaceRoot, 'artifacts');
+    const artifact = join(artifacts, commit.artifactId);
+    for (const path of [workspaceRoot, artifacts, artifact, join(artifact, 'versions')]) {
+      const entry = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return undefined;
+        throw error;
+      });
+      if (!entry) break;
+      if (entry.isSymbolicLink())
+        throw new Error(`Canonical path must not be a symbolic link: ${path}.`);
+      if (!entry.isDirectory()) throw new Error(`Canonical path must be a directory: ${path}.`);
     }
     await ensureTreeDirectory(dirname(stage));
     if (!(await readCanonicalPathIdentity(stage))) {
@@ -489,15 +513,7 @@ async function stageAndAccept(input: VersionPublication): Promise<ArtifactVersio
       retain = true;
     throw error;
   } finally {
-    try {
-      if (candidate) await removePrivateTree(candidate);
-      // Another process's same-key candidate is never removed on this request's refusal.
-      if (installed && !retain && !input.readAccepted()) await removePrivateTree(stage);
-      if (retain && reservation) heldPublicationReservations.set(stage, reservation);
-      else reservation?.release();
-    } catch (error) {
-      throw new ArtifactPayloadCleanupError([error]);
-    }
+    await cleanup();
   }
 }
 

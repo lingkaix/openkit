@@ -8673,12 +8673,16 @@ export class FsStore {
       canonicalIdentifierName(versionRecord.version.actor);
     const scope = this.nativeScope({ kind: 'workspace', workspaceId: artifact.workspaceId });
     const workspaceRoot = this.workspaceRootPath(artifact.workspaceId);
-    const receiptScope = { actorId, workspaceId: artifact.workspaceId };
     const requestId = artifact.lastMutationRequestId;
-    const commandKey = commandRequestKey('artifact.submit', requestId, {
-      ...receiptScope,
+    const receiptScope = {
+      actorId,
+      workspaceId: artifact.workspaceId,
       threadId: reference.threadId,
       turnId: reference.turnId,
+    };
+    const commandKey = commandRequestKey('artifact.submit', requestId, {
+      ...receiptScope,
+      artifactId: artifact.id,
     });
     const commit: ArtifactVersionCommit = {
       artifactId: artifact.id,
@@ -8696,15 +8700,25 @@ export class FsStore {
       record: versionRecord,
       commit,
       ...(filePayload && { payloadPath: filePayload.path }),
-      readAccepted: () =>
-        readArtifactVersionCommit(
-          getWorkspaceProductReadHandle(
-            scope.path,
-            { kind: 'workspace', workspaceId: artifact.workspaceId },
-            scope.sqlite
-          ).sqlite,
-          commandKey
-        ),
+      readAccepted: () => {
+        const { sqlite } = getWorkspaceProductReadHandle(
+          scope.path,
+          { kind: 'workspace', workspaceId: artifact.workspaceId },
+          scope.sqlite
+        );
+        const accepted = readArtifactVersionCommit(sqlite, commandKey);
+        if (accepted) return accepted;
+        // Older outputs share a command key. Only its exact Artifact can reuse it.
+        const prior = readArtifactVersionCommit(
+          sqlite,
+          commandRequestKey('artifact.submit', requestId, receiptScope)
+        );
+        return prior?.artifactId === artifact.id ? prior : undefined;
+      },
+      beforeCommit: () => {
+        const turn = this.getTurn(artifact.workspaceId, reference.threadId, reference.turnId);
+        checkControlItemAppend(reference, turn, undefined, turn.items, admission?.category);
+      },
       accept: async () => {
         await this.createItem(reference, undefined, undefined, commit, admission);
       },

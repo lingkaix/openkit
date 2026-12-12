@@ -1153,7 +1153,8 @@ export function assertArtifactReviewPublication(
   db: WorkspaceDb,
   input: CreateArtifactReviewInput
 ): ArtifactReviewView {
-  const row = requireReview(db, input.artifactId, input.artifactVersion);
+  const row = findReview(db, input.artifactId, input.artifactVersion);
+  if (!row) throw reviewError('recovery_required', 'The retained Artifact Review is unavailable.');
   assertImmutableReview(
     row,
     parseInputView(
