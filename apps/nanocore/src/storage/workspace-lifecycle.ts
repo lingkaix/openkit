@@ -974,6 +974,7 @@ export async function deleteArchived(
   const openRetention = (fallback: () => WorkspaceDb) => () =>
     tryOpenImmutableArchivedWorkspaceDb(dataRoot, workspaceId) ?? fallback();
   let closure: ReturnType<typeof createWorkspaceDeletionClosure> | undefined;
+  let capturedSource: { bytes: number; sha256: string } | undefined;
   const captured = await captureArchivedWorkspaceForDeletion({
     ...WORKSPACE_BACKUP_POLICY,
     dataRoot,
@@ -986,6 +987,9 @@ export async function deleteArchived(
     expectedRelease: deletion.release,
     expectedSourceDeploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
     retention: {
+      sourceCaptured: (identity) => {
+        capturedSource = identity;
+      },
       checkRetention: (open) => admitWorkspaceLifecycle(owner, actor, true, openRetention(open)),
       sealClosure: (open, manifestDigest) => {
         admitWorkspaceLifecycle(owner, actor, true, openRetention(open));
@@ -1022,11 +1026,12 @@ export async function deleteArchived(
   const selected = captured.manifest.inventory.find(
     (entry) => entry.path === 'db/workspace.sqlite'
   );
-  if (!selected) throw workspaceLifecycleConflict('Workspace deletion cut is unavailable.');
+  if (!selected || !capturedSource)
+    throw workspaceLifecycleConflict('Workspace deletion cut is unavailable.');
   await copyVerifiedFile({
     sourcePath: workspaceDbPath(dataRoot, workspaceId),
-    expectedBytes: selected.bytes,
-    expectedSha256: selected.sha256,
+    expectedBytes: capturedSource.bytes,
+    expectedSha256: capturedSource.sha256,
   });
   assertSameVolumes(await readVolumes());
   const deleted = await commitWorkspaceLifecycle(owner, freeze, 'W8', fact, {

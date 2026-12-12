@@ -1769,6 +1769,7 @@ export async function createWorkspaceBackup(
 }
 
 interface ArchivedDeletionCut {
+  sourceCaptured(identity: { bytes: number; sha256: string }): void;
   checkRetention(open: () => ReturnType<typeof bindWorkspaceSqlite>): void;
   sealClosure(open: () => ReturnType<typeof bindWorkspaceSqlite>, manifestDigest: string): void;
 }
@@ -2673,12 +2674,15 @@ async function captureWorkspaceBackup(
       if (readOnlyCut && path === sourceDatabaseEntry) {
         // W5 synced and closed this selected database. A raw read avoids creating
         // derived WAL or SHM files when the retired source directory is read-only.
-        await copyFileForCut({
+        const raw = {
           sourcePath: original,
           destinationPath: destination,
           mode,
           maxBytes: 2_147_483_648,
-        });
+        };
+        // W8 rechecks the exact selected bytes, not the scrubbed portable image.
+        if (archivedCut) archivedCut.sourceCaptured(await copyStorageFile(raw));
+        else await copyFileForCut(raw);
         continue;
       }
       if (live && !currentDatabase) {
