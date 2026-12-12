@@ -18,6 +18,10 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
+  admitPlacementTestMember,
+  removePlacementTestMember,
+} from '../test-support/workspace-membership-location.js';
+import {
   createWorkerEnvironmentIdleStopOperation,
   type WorkerEnvironmentIdleStopOwner,
   type WorkerEnvironmentIdleStopPreview,
@@ -180,11 +184,7 @@ async function idleStopFixture() {
       `INSERT INTO users (id, kind, email, display_name, status, created_at, updated_at) VALUES (?, 'human', 'idle-stop@example.test', 'Idle stop member', 'active', ?, ?)`
     )
     .run(MEMBER_ID, now, now);
-  coreDb.sqlite
-    .prepare(
-      `INSERT INTO workspace_members (workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at) VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)`
-    )
-    .run(WORKSPACE_ID, MEMBER_ID, now, now, now);
+  admitPlacementTestMember(coreDb, WORKSPACE_ID, MEMBER_ID, new Date(now));
   actor = createTestSessionActor(coreDb, MEMBER_ID);
   const operation = createWorkerEnvironmentIdleStopOperation({ coreDb, retirementOwner: owner });
   return {
@@ -200,11 +200,7 @@ async function idleStopFixture() {
       current = value;
     },
     revoke() {
-      coreDb.sqlite
-        .prepare(
-          `UPDATE workspace_members SET status = 'removed', removed_at = ? WHERE workspace_id = ? AND user_id = ?`
-        )
-        .run(now, WORKSPACE_ID, MEMBER_ID);
+      removePlacementTestMember(coreDb, WORKSPACE_ID, MEMBER_ID, new Date(now));
     },
     call(request = IDLE_STOP_REQUEST) {
       return operation({ actor, workspaceId: WORKSPACE_ID }, request);

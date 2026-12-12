@@ -58,6 +58,7 @@ import { admitTestNativeEnvironmentForRoot } from '../test-support/native-enviro
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { managedThreadPolicy } from '../test-support/resource-policy.js';
+import { readOwnerMembershipRows } from '../test-support/workspace-membership-location.js';
 import { createVaultInjectionPlan } from '../vault-injection-plans.js';
 import { createVaultInjectionReceipt } from '../vault-injection-receipts.js';
 import { createVaultGrant, getVaultGrant, listVaultGrants } from './vault-grants.js';
@@ -1441,9 +1442,9 @@ it.each(['workspace', 'server'] as const)(
         disposition: 'approved-executed',
       });
       expect(
-        f.coreDb.sqlite
-          .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-          .all(source.workspaceId, reviewerId)
+        readOwnerMembershipRows(f.coreDb, source.workspaceId).filter(
+          (row) => row.user_id === reviewerId
+        )
       ).toEqual([]);
       const grant = getVaultGrant(f.coreDb, result.grantId)!;
       expect(grant.approvalId).toBe(request.approvalRequestId);
@@ -2337,9 +2338,9 @@ describe('governed User Login Workspace sharing', () => {
         disposition: 'approved-executed',
       });
       expect(
-        f.coreDb.sqlite
-          .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-          .all(f.command.workspaceId, f.admin.id)
+        readOwnerMembershipRows(f.coreDb, f.command.workspaceId).filter(
+          (row) => row.user_id === f.admin.id
+        )
       ).toEqual([]);
       const db = openWorkspaceDb(f.dataRoot, f.command.workspaceId);
       try {

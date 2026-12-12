@@ -20,8 +20,12 @@ import { knowledgeOperationRequest } from './test-support/knowledge-operation.js
 import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
-import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import {
+  admitPlacementTestMember,
+  removePlacementTestMember,
+} from './test-support/workspace-membership-location.js';
+import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
 
 afterEach(closeRetrievalServices);
 
@@ -380,14 +384,12 @@ describe('search app API', () => {
                      'search-replacement@example.com', false, ?, ?, 'human')`
           )
           .run(Date.now(), Date.now());
-        coreDb.sqlite
-          .prepare(
-            `INSERT INTO workspace_members (
-              workspace_id, user_id, status, invitation_id,
-              joined_at, removed_at, revision, created_at, updated_at
-            ) VALUES (?, 'usr_00000000-0000-7cfc-ba59-df60b2f09c20', 'active', NULL, ?, NULL, 1, ?, ?)`
-          )
-          .run(allowedWorkspace.id, transferredAt, transferredAt, transferredAt);
+        admitPlacementTestMember(
+          coreDb,
+          allowedWorkspace.id,
+          'usr_00000000-0000-7cfc-ba59-df60b2f09c20',
+          new Date(transferredAt)
+        );
         coreDb.sqlite
           .prepare(
             `UPDATE workspace_registry
@@ -395,18 +397,12 @@ describe('search app API', () => {
              WHERE workspace_id = ?`
           )
           .run(transferredAt, allowedWorkspace.id);
-        coreDb.sqlite
-          .prepare(
-            `UPDATE workspace_members
-             SET status = 'removed', removed_at = ?, revision = revision + 1, updated_at = ?
-             WHERE workspace_id = ? AND user_id = ?`
-          )
-          .run(
-            transferredAt,
-            transferredAt,
-            allowedWorkspace.id,
-            'usr_00000000-0000-7000-8000-000000000001'
-          );
+        removePlacementTestMember(
+          coreDb,
+          allowedWorkspace.id,
+          'usr_00000000-0000-7000-8000-000000000001',
+          new Date(transferredAt)
+        );
       })();
       app = createApp({ auth, coreDb, dataRoot, mode: 'server', store });
 

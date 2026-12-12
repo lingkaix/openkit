@@ -45,8 +45,6 @@ const k8Tables = {
     'vault_references',
     'vault_use_records',
     'verification',
-    'workspace_invitations',
-    'workspace_members',
     'workspace_registry',
   ],
   'extensions/nanohost': [

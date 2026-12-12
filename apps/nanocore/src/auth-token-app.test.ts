@@ -15,6 +15,10 @@ import { applyMigrations } from './storage/migrate.js';
 import { createAppWithLocalIdentity as createApp } from './test-support/app.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
+import {
+  admitPlacementTestMember,
+  removePlacementTestMember,
+} from './test-support/workspace-membership-location.js';
 
 const OWNER_SESSION_HEADER = 'x-openkit-test-owner-session';
 const MEMBER_SESSION_HEADER = 'x-openkit-test-member-session';
@@ -914,25 +918,26 @@ describe('server-mode access-token auth', () => {
                      'token-replacement@example.com', false, ?, ?, 'human')`
           )
           .run(Date.now(), Date.now());
-        coreDb.sqlite
-          .prepare(
-            `INSERT INTO workspace_members (
-              workspace_id, user_id, status, invitation_id,
-              joined_at, removed_at, revision, created_at, updated_at
-            ) VALUES (?, 'usr_00000000-0000-7cfc-ba59-df60b2f09c20', 'active', NULL, ?, NULL, 1, ?, ?)`
-          )
-          .run(allowedWorkspace.id, transferredAt, transferredAt, transferredAt);
-        coreDb.sqlite
-          .prepare(
-            `UPDATE workspace_registry
+      })();
+      admitPlacementTestMember(
+        coreDb,
+        allowedWorkspace.id,
+        'usr_00000000-0000-7cfc-ba59-df60b2f09c20',
+        new Date(transferredAt)
+      );
+      coreDb.sqlite
+        .prepare(
+          `UPDATE workspace_registry
              SET owner_user_id = 'usr_00000000-0000-7cfc-ba59-df60b2f09c20', revision = revision + 1, updated_at = ?
              WHERE workspace_id = ?`
-          )
-          .run(transferredAt, allowedWorkspace.id);
-        coreDb.sqlite
-          .prepare('DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-          .run(allowedWorkspace.id, 'usr_00000000-0000-7011-88df-c2b1e8466b6f');
-      })();
+        )
+        .run(transferredAt, allowedWorkspace.id);
+      removePlacementTestMember(
+        coreDb,
+        allowedWorkspace.id,
+        'usr_00000000-0000-7011-88df-c2b1e8466b6f',
+        new Date(transferredAt)
+      );
       const listedAfterMembershipRemoval = await app.request('/api/app/operations/workspace.list', {
         ...{
           headers: { authorization: `Bearer ${workspaceToken.secret}` },

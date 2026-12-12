@@ -57,6 +57,12 @@ import { workspaceMembershipDecisionFixture } from '../test-support/resource-pol
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import {
+  admitPlacementTestMember,
+  readOwnerMembershipRow,
+  readOwnerMembershipRows,
+  removePlacementTestMember,
+} from '../test-support/workspace-membership-location.js';
 import { createWorkerEnvironmentOperations } from '../worker-environments/worker-environment-operations.js';
 import {
   acceptWorkspaceInvitation,
@@ -155,31 +161,30 @@ async function createPersistedAuthFixture(coreDb: ReturnType<typeof openCoreDb>,
       workspaceId: ownedWorkspace.id,
     });
   }
-  coreDb.sqlite
-    .prepare(
-      `INSERT INTO workspace_members (
-        workspace_id, user_id, status, invitation_id,
-        joined_at, removed_at, revision, created_at, updated_at
-      ) VALUES
-        (?, 'usr_00000000-0000-7171-af76-f9d024000442', 'removed', NULL, ?, ?, 2, ?, ?),
-        (?, 'usr_00000000-0000-7b43-8df8-fd24a5ccdbe8', 'active', NULL, ?, NULL, 1, ?, ?),
-        (?, 'usr_00000000-0000-7e63-b85a-c188de8ee1c3', 'active', NULL, ?, NULL, 1, ?, ?)`
-    )
-    .run(
-      workspace.id,
-      timestamp,
-      timestamp,
-      timestamp,
-      timestamp,
-      workspace.id,
-      timestamp,
-      timestamp,
-      timestamp,
-      workspace.id,
-      timestamp,
-      timestamp,
-      timestamp
-    );
+  admitPlacementTestMember(
+    coreDb,
+    workspace.id,
+    'usr_00000000-0000-7171-af76-f9d024000442',
+    new Date(timestamp)
+  );
+  removePlacementTestMember(
+    coreDb,
+    workspace.id,
+    'usr_00000000-0000-7171-af76-f9d024000442',
+    new Date(timestamp)
+  );
+  admitPlacementTestMember(
+    coreDb,
+    workspace.id,
+    'usr_00000000-0000-7b43-8df8-fd24a5ccdbe8',
+    new Date(timestamp)
+  );
+  admitPlacementTestMember(
+    coreDb,
+    workspace.id,
+    'usr_00000000-0000-7e63-b85a-c188de8ee1c3',
+    new Date(timestamp)
+  );
 
   const demoThread = store.listThreads(workspace.id)[0];
   if (!demoThread) {
@@ -695,12 +700,7 @@ describe('central Workspace operation authorizer', () => {
          VALUES (?, 'Former Administrator', 'former-admin@example.com', false, ?, ?, 'human', 'active')`
       )
       .run(issuerId, Date.now(), Date.now());
-    fixture.coreDb.sqlite
-      .prepare(
-        `INSERT INTO workspace_members (workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at)
-         VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)`
-      )
-      .run(fixture.workspace.id, issuerId, now, now, now);
+    admitPlacementTestMember(fixture.coreDb, fixture.workspace.id, issuerId, new Date(now));
     const tokenId = 'token_delegated_refresh_client';
     createOpenKitAccessTokenRecord(fixture.coreDb, {
       expiresAt: '2099-01-01T00:00:00.000Z',
@@ -1221,9 +1221,14 @@ describe('central Workspace operation authorizer', () => {
       for (const check of evaluate(strict)) expect(check()).toBe(authority);
       const capture = vi.fn<(event: WorkspaceAuthorityEvaluation) => void>();
       const capturedOptions = { ...strict, onEvaluation: capture };
-      const membership = fixture.coreDb.sqlite
-        .prepare('SELECT revision FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-        .get(entry.workspaceId, actor.id) as { revision: number };
+      const membership = (
+        readOwnerMembershipRow(fixture.coreDb, entry.workspaceId, actor.id)
+          ? {
+              revision: readOwnerMembershipRow(fixture.coreDb, entry.workspaceId, actor.id)
+                .revision,
+            }
+          : undefined
+      ) as { revision: number };
       const expectedFacts = {
         workspaceId: entry.workspaceId,
         operation: 'tool.use',
@@ -1355,9 +1360,7 @@ describe('central Workspace operation authorizer', () => {
       if (token) {
         revokeOpenKitAccessTokenRecord(fixture.coreDb, token.tokenId);
       } else {
-        fixture.coreDb.sqlite
-          .prepare('DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-          .run(entry.workspaceId, actor.id);
+        removePlacementTestMember(fixture.coreDb, entry.workspaceId, actor.id, new Date());
       }
       for (const check of evaluate(capturedOptions)) expect(check()).toBeNull();
       expect(capture).not.toHaveBeenCalled();
@@ -1796,9 +1799,12 @@ describe('central Workspace operation authorizer', () => {
                 sessionId: (await fixture.createSession()).id,
               };
             if (change === 'membership')
-              fixture.coreDb.sqlite
-                .prepare('DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-                .run(fixture.workspace.id, fixture.actorState.current.userId);
+              removePlacementTestMember(
+                fixture.coreDb,
+                fixture.workspace.id,
+                fixture.actorState.current.userId,
+                new Date()
+              );
           }
           if (change === 'lost-response' && response.ok)
             throw new TypeError('Connection lost after admission.');
@@ -2324,14 +2330,18 @@ describe('central Workspace operation authorizer', () => {
         ) VALUES (?, 'usr_00000000-0000-7241-80d8-0d46cb74b40d', 'active', 1, ?, ?)`
       )
       .run(actorQuickChatId, now, now);
-    fixture.coreDb.sqlite
-      .prepare(
-        `INSERT INTO workspace_members (
-          workspace_id, user_id, status, invitation_id,
-          joined_at, removed_at, revision, created_at, updated_at
-        ) VALUES (?, 'usr_00000000-0000-7241-80d8-0d46cb74b40d', 'removed', NULL, ?, ?, 2, ?, ?)`
-      )
-      .run(actorQuickChatId, now, now, now, now);
+    admitPlacementTestMember(
+      fixture.coreDb,
+      actorQuickChatId,
+      'usr_00000000-0000-7241-80d8-0d46cb74b40d',
+      new Date(now)
+    );
+    removePlacementTestMember(
+      fixture.coreDb,
+      actorQuickChatId,
+      'usr_00000000-0000-7241-80d8-0d46cb74b40d',
+      new Date(now)
+    );
     presentServerAdmin(
       'usr_00000000-0000-7241-80d8-0d46cb74b40d',
       testEntityId('tok', 'token_admin_removed_qc')
@@ -2339,9 +2349,7 @@ describe('central Workspace operation authorizer', () => {
 
     const beforeThreads = fixture.store.listThreads(actorQuickChatId);
     const beforeReceipts = fixture.store.listCommandRequests();
-    const beforeMembership = fixture.coreDb.sqlite
-      .prepare('SELECT * FROM workspace_members WHERE workspace_id = ?')
-      .all(actorQuickChatId);
+    const beforeMembership = readOwnerMembershipRows(fixture.coreDb, actorQuickChatId);
     const beforeRegistry = fixture.coreDb.sqlite
       .prepare('SELECT * FROM workspace_registry WHERE workspace_id = ?')
       .all(actorQuickChatId);
@@ -2370,11 +2378,7 @@ describe('central Workspace operation authorizer', () => {
     expect(fixture.administrationHandlerReads()).toBe(0);
     expect(fixture.store.listThreads(actorQuickChatId)).toEqual(beforeThreads);
     expect(fixture.store.listCommandRequests()).toEqual(beforeReceipts);
-    expect(
-      fixture.coreDb.sqlite
-        .prepare('SELECT * FROM workspace_members WHERE workspace_id = ?')
-        .all(actorQuickChatId)
-    ).toEqual(beforeMembership);
+    expect(readOwnerMembershipRows(fixture.coreDb, actorQuickChatId)).toEqual(beforeMembership);
     expect(
       fixture.coreDb.sqlite
         .prepare('SELECT * FROM workspace_registry WHERE workspace_id = ?')
@@ -2614,9 +2618,11 @@ async function submitAdministrationConversationMcp(input: Record<string, unknown
 
 /** Reads one Workspace membership status. */
 function ownerMembershipStatus(workspaceId: string, userId: string): string | undefined {
-  const row = fixture.coreDb.sqlite
-    .prepare(`SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?`)
-    .get(workspaceId, userId) as { status: string } | undefined;
+  const row = (
+    readOwnerMembershipRow(fixture.coreDb, workspaceId, userId)
+      ? { status: readOwnerMembershipRow(fixture.coreDb, workspaceId, userId).status }
+      : undefined
+  ) as { status: string } | undefined;
   return row?.status;
 }
 

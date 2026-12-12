@@ -1,7 +1,24 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import type { CoreDb } from '../storage/db.js';
-import { acceptWorkspaceInvitation, createWorkspaceInvitation } from '../workspace-sharing.js';
+import type {
+  WorkspaceInvitationRowData,
+  WorkspaceMemberRowData,
+} from '../auth/workspace-membership-context.js';
+import {
+  readWorkspaceInvitationRowsFromSqlite,
+  readWorkspaceMembershipRowsFromSqlite,
+  withWorkspaceMembershipWriteTransaction,
+} from '../auth/workspace-membership-native.js';
+import { type CoreDb, readWorkspaceLifecycle } from '../storage/db.js';
+import { workspaceGenerationPath } from '../storage/fs-layout.js';
+import {
+  acceptWorkspaceInvitation,
+  createWorkspaceInvitation,
+  listRegisteredWorkspaceIds,
+  removeWorkspaceMember,
+} from '../workspace-sharing.js';
 import { workspaceMembershipDecisionFixture } from './resource-policy.js';
 
 /** Observe only this SQLite file, not a fallback membership projection or live writer. */
@@ -63,7 +80,8 @@ export function createPlacementTestInvite(
 export function acceptPlacementTestInvite(
   coreDb: CoreDb,
   invite: ReturnType<typeof createPlacementTestInvite>,
-  expectedRevision = invite.revision
+  expectedRevision = invite.revision,
+  now?: Date
 ) {
   return coreDb.sqlite
     .transaction(() =>
@@ -73,7 +91,168 @@ export function acceptPlacementTestInvite(
         invitationId: invite.invitationId,
         inviteeUserId: invite.inviteeUserId,
         expectedRevision,
+        ...(now ? { now } : {}),
       })
     )
     .immediate();
+}
+
+function publishedGeneration(coreDb: CoreDb, workspaceId: string): number | null {
+  const selected = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
+  return selected?.generation ?? null;
+}
+
+function withOwnerGeneration<T>(
+  coreDb: CoreDb,
+  workspaceId: string,
+  read: (sqlite: Database.Database) => T,
+  empty: T
+): T {
+  const generation = publishedGeneration(coreDb, workspaceId);
+  if (generation === null) return empty;
+  const path = workspaceGenerationPath(
+    join(coreDb.dataRoot, 'workspaces', workspaceId),
+    workspaceId,
+    generation
+  );
+  if (!existsSync(path)) return empty;
+  const sqlite = new Database(path, { readonly: true, fileMustExist: true });
+  try {
+    return read(sqlite);
+  } finally {
+    sqlite.close();
+  }
+}
+
+/** Reads one Workspace generation's membership rows through the P04 owner. */
+export function readOwnerMembershipRows(
+  coreDb: CoreDb,
+  workspaceId: string
+): WorkspaceMemberRowData[] {
+  return withOwnerGeneration(
+    coreDb,
+    workspaceId,
+    (sqlite) => readWorkspaceMembershipRowsFromSqlite(sqlite, workspaceId),
+    []
+  );
+}
+
+/** Reads one Workspace generation's invitation rows through the P04 owner. */
+export function readOwnerInvitationRows(
+  coreDb: CoreDb,
+  workspaceId: string
+): WorkspaceInvitationRowData[] {
+  return withOwnerGeneration(
+    coreDb,
+    workspaceId,
+    (sqlite) => readWorkspaceInvitationRowsFromSqlite(sqlite, workspaceId),
+    []
+  );
+}
+
+/** Reads one member row through the P04 owner. */
+export function readOwnerMembershipRow(
+  coreDb: CoreDb,
+  workspaceId: string,
+  userId: string
+): WorkspaceMemberRowData | undefined {
+  return readOwnerMembershipRows(coreDb, workspaceId).find((row) => row.user_id === userId);
+}
+
+function compareRows(
+  left: { workspace_id: string; user_id?: string | null; invitation_id?: string | null },
+  right: { workspace_id: string; user_id?: string | null; invitation_id?: string | null }
+): number {
+  if (left.workspace_id !== right.workspace_id) {
+    return left.workspace_id < right.workspace_id ? -1 : 1;
+  }
+  const leftId = left.user_id ?? left.invitation_id ?? '';
+  const rightId = right.user_id ?? right.invitation_id ?? '';
+  return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
+}
+
+/** Reads every published Workspace's membership rows through the P04 owner. */
+export function readAllOwnerMembershipRows(coreDb: CoreDb): WorkspaceMemberRowData[] {
+  return listRegisteredWorkspaceIds(coreDb)
+    .flatMap((workspaceId) => readOwnerMembershipRows(coreDb, workspaceId))
+    .sort(compareRows);
+}
+
+/** Reads every published Workspace's invitation rows through the P04 owner. */
+export function readAllOwnerInvitationRows(coreDb: CoreDb): WorkspaceInvitationRowData[] {
+  return listRegisteredWorkspaceIds(coreDb)
+    .flatMap((workspaceId) => readOwnerInvitationRows(coreDb, workspaceId))
+    .sort(compareRows);
+}
+
+/**
+ * Admits one existing canonical user through the P04 invitation owner.
+ * An active row is left unchanged. The Workspace owner is admitted by W1.
+ */
+export function admitPlacementTestMember(
+  coreDb: CoreDb,
+  workspaceId: string,
+  userId: string,
+  now = new Date()
+): void {
+  const ownerId = readWorkspaceLifecycle(coreDb.sqlite, workspaceId)?.ownerId;
+  if (!ownerId) throw new Error('Placement membership has no Workspace owner.');
+  if (ownerId === userId) return;
+  const current = readOwnerMembershipRow(coreDb, workspaceId, userId);
+  if (current?.status === 'active') return;
+  const email = coreDb.sqlite.prepare('SELECT email FROM users WHERE id = ?').pluck().get(userId);
+  if (typeof email !== 'string' || email.length === 0) {
+    throw new Error('Placement member has no canonical user.');
+  }
+  const invite = createPlacementTestInvite(coreDb, workspaceId, ownerId, email, now);
+  if (invite.inviteeUserId !== userId) {
+    throw new Error('Placement invitation bound a different user.');
+  }
+  const accepted = acceptPlacementTestInvite(coreDb, invite, invite.revision, now);
+  if (accepted.kind !== 'accepted') {
+    throw new Error(`Placement member was not admitted (${accepted.kind}).`);
+  }
+}
+
+/** Tombstones one active non-owner member through the P04 removal owner. */
+export function removePlacementTestMember(
+  coreDb: CoreDb,
+  workspaceId: string,
+  userId: string,
+  now = new Date()
+): void {
+  const row = readOwnerMembershipRow(coreDb, workspaceId, userId);
+  if (!row || row.status === 'removed') return;
+  const ownerId = readWorkspaceLifecycle(coreDb.sqlite, workspaceId)?.ownerId;
+  if (!ownerId) throw new Error('Placement membership has no Workspace owner.');
+  if (ownerId === userId) {
+    throw new Error('Placement removal cannot tombstone the Workspace owner.');
+  }
+  const result = coreDb.sqlite
+    .transaction(() =>
+      removeWorkspaceMember({
+        coreDb,
+        workspaceId,
+        authorization: workspaceMembershipDecisionFixture(coreDb, ownerId, workspaceId),
+        actorUserId: ownerId,
+        memberUserId: userId,
+        expectedRevision: row.revision,
+        now,
+      })
+    )
+    .immediate();
+  if (result.kind !== 'removed') {
+    throw new Error(`Placement member was not removed (${result.kind}).`);
+  }
+}
+
+/** Runs one statement on the selected Workspace generation, where the membership table lives. */
+export function runPlacementMembershipSql<T>(
+  coreDb: CoreDb,
+  workspaceId: string,
+  fn: (sqlite: Database.Database) => T
+): T {
+  const generation = publishedGeneration(coreDb, workspaceId);
+  if (generation === null) throw new Error('Placement membership has no published generation.');
+  return withWorkspaceMembershipWriteTransaction(coreDb.dataRoot, workspaceId, generation, fn);
 }

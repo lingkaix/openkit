@@ -50,9 +50,13 @@ import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from './test-support/local-use
 import { operationRequest } from './test-support/operation-request.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { createTestStore } from './test-support/store.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import {
+  admitPlacementTestMember,
+  readOwnerMembershipRow,
+} from './test-support/workspace-membership-location.js';
 import * as materialOwners from './workspace-materials.js';
 import { createWorkspaceMaterial, saveWorkspaceMaterialRevision } from './workspace-materials.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 interface PreparedRemoteBase {
   dataRoot: string;
@@ -2178,17 +2182,14 @@ it('preserves Workspace sharing HTTP/MCP conflict status and safe details withou
   const f = await fixture('server', () => computeBootReadinessSnapshot({ bootId: 'boot_b23_mcp' }));
   try {
     const timestamp = new Date().toISOString();
-    f.coreDb.sqlite
-      .prepare(
-        `INSERT INTO workspace_members (workspace_id,user_id,status,joined_at,revision,created_at,updated_at) VALUES ('${DEMO_WORKSPACE_ID}','${FIXTURE_LOCAL_USER_ID}','active',?,1,?,?)`
-      )
-      .run(timestamp, timestamp, timestamp);
+    admitPlacementTestMember(
+      f.coreDb,
+      DEMO_WORKSPACE_ID,
+      FIXTURE_LOCAL_USER_ID,
+      new Date(timestamp)
+    );
     const token = f.token();
-    const before = f.coreDb.sqlite
-      .prepare(
-        `SELECT * FROM workspace_members WHERE workspace_id = '${DEMO_WORKSPACE_ID}' AND user_id = '${FIXTURE_LOCAL_USER_ID}'`
-      )
-      .get();
+    const before = readOwnerMembershipRow(f.coreDb, DEMO_WORKSPACE_ID, FIXTURE_LOCAL_USER_ID);
     for (const transport of ['http', 'mcp']) {
       const requestId = randomUUID();
       const input = {
@@ -2232,13 +2233,9 @@ it('preserves Workspace sharing HTTP/MCP conflict status and safe details withou
           },
         },
       });
-      expect(
-        f.coreDb.sqlite
-          .prepare(
-            `SELECT * FROM workspace_members WHERE workspace_id = '${DEMO_WORKSPACE_ID}' AND user_id = '${FIXTURE_LOCAL_USER_ID}'`
-          )
-          .get()
-      ).toEqual(before);
+      expect(readOwnerMembershipRow(f.coreDb, DEMO_WORKSPACE_ID, FIXTURE_LOCAL_USER_ID)).toEqual(
+        before
+      );
       expect(
         f.coreDb.sqlite
           .prepare('SELECT * FROM idempotency_requests WHERE request_id = ?')
@@ -2258,11 +2255,11 @@ it('preserves Workspace sharing HTTP/MCP conflict status and safe details withou
       token.secret
     );
     expect(accepted.isError).not.toBe(true);
-    const committedMember = f.coreDb.sqlite
-      .prepare(
-        `SELECT * FROM workspace_members WHERE workspace_id='${DEMO_WORKSPACE_ID}' AND user_id='${FIXTURE_LOCAL_USER_ID}'`
-      )
-      .get();
+    const committedMember = readOwnerMembershipRow(
+      f.coreDb,
+      DEMO_WORKSPACE_ID,
+      FIXTURE_LOCAL_USER_ID
+    );
     const committedReceipt = f.coreDb.sqlite
       .prepare('SELECT * FROM idempotency_requests WHERE request_id = ?')
       .all(requestId);
@@ -2277,13 +2274,9 @@ it('preserves Workspace sharing HTTP/MCP conflict status and safe details withou
       code: 'idempotency_key_conflict',
       status: 409,
     });
-    expect(
-      f.coreDb.sqlite
-        .prepare(
-          `SELECT * FROM workspace_members WHERE workspace_id='${DEMO_WORKSPACE_ID}' AND user_id='${FIXTURE_LOCAL_USER_ID}'`
-        )
-        .get()
-    ).toEqual(committedMember);
+    expect(readOwnerMembershipRow(f.coreDb, DEMO_WORKSPACE_ID, FIXTURE_LOCAL_USER_ID)).toEqual(
+      committedMember
+    );
     expect(
       f.coreDb.sqlite
         .prepare('SELECT * FROM idempotency_requests WHERE request_id = ?')

@@ -40,8 +40,9 @@ import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { createApp } from '../test-support/app.js';
 import { createDemoStore, DEMO_THREAD_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { recordTestWorkspaceReviewMaterialization } from '../test-support/workspace-sync.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { readOwnerMembershipRows } from '../test-support/workspace-membership-location.js';
+import { recordTestWorkspaceReviewMaterialization } from '../test-support/workspace-sync.js';
 import {
   buildFilesystemWorkspaceChangeSet,
   createFilesystemSnapshotManifest,
@@ -554,9 +555,7 @@ function workspaceOwnership(f: ReturnType<typeof fixture>) {
     owner: f.coreDb.sqlite
       .prepare('SELECT owner_user_id FROM workspace_registry WHERE workspace_id = ?')
       .get('ws_00000000-0000-7000-8000-000000000001'),
-    members: f.coreDb.sqlite
-      .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? ORDER BY user_id')
-      .all('ws_00000000-0000-7000-8000-000000000001'),
+    members: readOwnerMembershipRows(f.coreDb, 'ws_00000000-0000-7000-8000-000000000001'),
   };
 }
 

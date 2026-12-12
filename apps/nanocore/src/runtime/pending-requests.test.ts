@@ -33,6 +33,10 @@ import { operationRequest } from '../test-support/operation-request.js';
 import { readRetainedBodyBytes } from '../test-support/retained-body-observation.js';
 import { createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import {
+  admitPlacementTestMember,
+  runPlacementMembershipSql,
+} from '../test-support/workspace-membership-location.js';
 import { mcpToolArgumentsContentDigest } from './mcp-tool-schema-snapshots.js';
 import { TurnStartValidationError } from './orchestrator.js';
 import {
@@ -915,11 +919,12 @@ describe('pending requests', () => {
           `INSERT INTO users (id, display_name, email, email_verified, created_at, updated_at, kind, status) VALUES (?, 'Shared viewer', 'viewer@example.invalid', 0, ?, ?, 'human', 'active')`
         )
         .run(testEntityId('usr', 'another-user'), Date.now(), Date.now());
-      coreDb.sqlite
-        .prepare(
-          `INSERT INTO workspace_members (workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at) VALUES ('ws_00000000-0000-7000-8000-000000000001', ?, 'active', NULL, ?, NULL, 1, ?, ?)`
-        )
-        .run(testEntityId('usr', 'another-user'), NOW, NOW, NOW);
+      admitPlacementTestMember(
+        coreDb,
+        'ws_00000000-0000-7000-8000-000000000001',
+        testEntityId('usr', 'another-user'),
+        new Date(NOW)
+      );
       expect(preview('not for this viewer', testEntityId('usr', 'another-user'))).toMatchObject({
         status: 'unavailable',
       });
@@ -939,11 +944,16 @@ describe('pending requests', () => {
         })
       ).toMatchObject({ status: 'unavailable' });
       expect(
-        coreDb.sqlite
-          .prepare(
-            "UPDATE workspace_members SET status = 'removed', removed_at = '2026-10-01T00:00:00.000Z', updated_at = '2026-10-01T00:00:00.000Z', revision = 2 WHERE user_id = ?"
-          )
-          .run(testEntityId('usr', 'another-user')).changes
+        runPlacementMembershipSql(
+          coreDb,
+          'ws_00000000-0000-7000-8000-000000000001',
+          (db) =>
+            db
+              .prepare(
+                "UPDATE workspace_members SET status = 'removed', removed_at = '2026-10-01T00:00:00.000Z', updated_at = '2026-10-01T00:00:00.000Z', revision = 2 WHERE user_id = ?"
+              )
+              .run(testEntityId('usr', 'another-user')).changes
+        )
       ).toBe(1);
       expect(
         projectApprovalEffect({

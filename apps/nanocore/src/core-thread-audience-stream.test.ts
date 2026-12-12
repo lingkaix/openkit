@@ -14,6 +14,10 @@ import { createApp } from './test-support/app.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import {
+  admitPlacementTestMember,
+  removePlacementTestMember,
+} from './test-support/workspace-membership-location.js';
 
 const STAMP = '2026-09-14T00:00:00.000Z';
 const TOKEN_EXPIRY = '2999-01-01T00:00:00.000Z';
@@ -43,11 +47,12 @@ async function createSharedStreamFixture() {
       `INSERT INTO users (id, display_name, email, email_verified, created_at, updated_at, kind, status, disabled_at) VALUES ('usr_00000000-0000-73d4-904a-d4c4b905df7c', 'Other', 'other@example.invalid', false, ?, ?, 'human', 'active', NULL)`
     )
     .run(now, now);
-  coreDb.sqlite
-    .prepare(
-      `INSERT INTO workspace_members (workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at) VALUES (?, 'usr_00000000-0000-73d4-904a-d4c4b905df7c', 'active', NULL, ?, NULL, 1, ?, ?)`
-    )
-    .run(workspace.id, STAMP, STAMP, STAMP);
+  admitPlacementTestMember(
+    coreDb,
+    workspace.id,
+    'usr_00000000-0000-73d4-904a-d4c4b905df7c',
+    new Date(STAMP)
+  );
   const thread = await store.createThread(
     workspace.id,
     'shared stream',
@@ -140,13 +145,12 @@ type StreamFixture = Awaited<ReturnType<typeof createSharedStreamFixture>>;
  * @param workspaceId Workspace whose membership is revoked.
  */
 function revokeOtherMembership(coreDb: ReturnType<typeof openCoreDb>, workspaceId: string): void {
-  coreDb.sqlite
-    .prepare(
-      `UPDATE workspace_members
-       SET status = 'removed', removed_at = ?, revision = revision + 1, updated_at = ?
-       WHERE workspace_id = ? AND user_id = 'usr_00000000-0000-73d4-904a-d4c4b905df7c'`
-    )
-    .run(STAMP, STAMP, workspaceId);
+  removePlacementTestMember(
+    coreDb,
+    workspaceId,
+    'usr_00000000-0000-73d4-904a-d4c4b905df7c',
+    new Date(STAMP)
+  );
 }
 
 /**

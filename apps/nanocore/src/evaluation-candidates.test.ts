@@ -24,6 +24,10 @@ import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { workspaceMembershipDecisionFixture } from './test-support/resource-policy.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import {
+  admitPlacementTestMember,
+  removePlacementTestMember,
+} from './test-support/workspace-membership-location.js';
 import { removeWorkspaceMember } from './workspace-sharing.js';
 
 const roots: string[] = [];
@@ -52,10 +56,7 @@ async function fixture(privateSecond = false) {
     SELECT ?, 'human', display_name, ?, email_verified, created_at, updated_at, last_seen_at FROM users WHERE id = ?`)
     .run(bob, `${bob}@fixture.invalid`, userId);
   const now = new Date().toISOString();
-  coreDb.sqlite
-    .prepare(`INSERT INTO workspace_members (workspace_id,user_id,status,joined_at,revision,created_at,updated_at)
-    VALUES (?,?,'active',?,1,?,?)`)
-    .run(workspace.id, bob, now, now, now);
+  admitPlacementTestMember(coreDb, workspace.id, bob, new Date(now));
   const workspaceDb = openWorkspaceDb(dataRoot, workspace.id);
   databases.push(workspaceDb);
   applyScopedMigrations(workspaceDb);
@@ -468,11 +469,7 @@ describe('Workspace candidate set authority', () => {
       })
     ).rejects.toMatchObject({ code: 'not_found' });
     expect(readCandidateSet(state.access, original.candidateSetId).judgements).toEqual([]);
-    state.coreDb.sqlite
-      .prepare(
-        "UPDATE workspace_members SET status = 'removed', removed_at = ?, updated_at = ?, revision = revision + 1 WHERE workspace_id = ? AND user_id = ?"
-      )
-      .run(new Date().toISOString(), new Date().toISOString(), state.workspace.id, state.bob);
+    removePlacementTestMember(state.coreDb, state.workspace.id, state.bob, new Date());
     expect(() => listCandidateSets(bobAccess)).toThrow(
       expect.objectContaining({ code: 'workspace_access_denied' })
     );

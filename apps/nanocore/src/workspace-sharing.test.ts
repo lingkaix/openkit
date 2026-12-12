@@ -11,6 +11,11 @@ import {
   recordWorkspaceOwnerMembership,
 } from './test-support/workspace-membership.js';
 import {
+  readOwnerInvitationRows,
+  readOwnerMembershipRows,
+  runPlacementMembershipSql,
+} from './test-support/workspace-membership-location.js';
+import {
   acceptWorkspaceInvitation,
   createWorkspaceInvitation,
   declineWorkspaceInvitation,
@@ -62,23 +67,21 @@ function insertUser(
     );
 }
 
-/** Inserts one active or removed non-owner membership. */
+/** Inserts one active or removed non-owner membership through the P04 owner. */
 function insertMember(
   coreDb: CoreDb,
   workspaceId: string,
   userId: string,
-
   status: 'active' | 'removed' = 'active'
 ): void {
-  const now = new Date('2026-07-19T00:00:00.000Z').toISOString();
-  coreDb.sqlite
-    .prepare(
+  const now = '2026-07-19T00:00:00.000Z';
+  runPlacementMembershipSql(coreDb, workspaceId, (db) => {
+    db.prepare(
       `INSERT INTO workspace_members (
-        workspace_id, user_id, status, invitation_id,
-        joined_at, removed_at, revision, created_at, updated_at
+        workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at
       ) VALUES (?, ?, ?, NULL, ?, ?, 1, ?, ?)`
-    )
-    .run(workspaceId, userId, status, now, status === 'removed' ? now : null, now, now);
+    ).run(workspaceId, userId, status, now, status === 'removed' ? now : null, now, now);
+  });
 }
 
 /** Creates one registered Workspace with its active owner membership. */
@@ -371,9 +374,11 @@ describe('Workspace sharing lifecycle', () => {
     ) {
       throw new Error('Expected invitation fixtures to be created.');
     }
-    coreDb.sqlite
-      .prepare('UPDATE workspace_invitations SET revision = 2 WHERE invitation_id = ?')
-      .run(staleInvitation.invitation.invitationId);
+    runPlacementMembershipSql(coreDb, 'ws_00000000-0000-7978-8378-5b5c5e93f76d', (db) => {
+      db.prepare('UPDATE workspace_invitations SET revision = 2 WHERE invitation_id = ?').run(
+        staleInvitation.invitation.invitationId
+      );
+    });
 
     const accepted = mutate(coreDb, () =>
       acceptWorkspaceInvitation({
@@ -496,18 +501,17 @@ describe('Workspace sharing lifecycle', () => {
           })
         )
       ).toEqual({ kind: 'workspace_access_denied' });
+      const sharedWorkspace = 'ws_00000000-0000-7978-8378-5b5c5e93f76d';
+      const ownerUser = 'usr_00000000-0000-7011-88df-c2b1e8466b6f';
       expect(
-        coreDb.sqlite
-          .prepare('SELECT status, revision FROM workspace_invitations WHERE invitation_id = ?')
-          .get(created.invitation.invitationId)
-      ).toEqual({ revision: 1, status: 'pending' });
+        readOwnerInvitationRows(coreDb, sharedWorkspace)
+          .filter((row) => row.invitation_id === created.invitation.invitationId)
+          .map((row) => ({ revision: row.revision, status: row.status }))
+      ).toEqual([{ revision: 1, status: 'pending' }]);
       expect(
-        coreDb.sqlite
-          .prepare('SELECT user_id FROM workspace_members WHERE workspace_id = ? AND user_id <> ?')
-          .all(
-            'ws_00000000-0000-7978-8378-5b5c5e93f76d',
-            'usr_00000000-0000-7011-88df-c2b1e8466b6f'
-          )
+        readOwnerMembershipRows(coreDb, sharedWorkspace)
+          .filter((row) => row.user_id !== ownerUser)
+          .map((row) => ({ user_id: row.user_id }))
       ).toEqual([]);
     }
   );
@@ -1009,11 +1013,11 @@ describe('Workspace sharing lifecycle', () => {
           'SELECT workspace_id, owner_user_id, revision, status FROM workspace_registry WHERE workspace_id = ?'
         )
         .get(workspaceId),
-      members: coreDb.sqlite
-        .prepare(
-          'SELECT user_id, status, revision FROM workspace_members WHERE workspace_id = ? ORDER BY user_id'
-        )
-        .all(workspaceId),
+      members: readOwnerMembershipRows(coreDb, workspaceId).map((row) => ({
+        user_id: row.user_id,
+        status: row.status,
+        revision: row.revision,
+      })),
     });
     const siblingBefore = snapshotWs(wsB);
     const now = new Date('2026-10-20T00:00:00.000Z');

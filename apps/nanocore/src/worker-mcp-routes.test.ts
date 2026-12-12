@@ -14,10 +14,7 @@ import {
 } from './storage/control-store-worker-protocol.js';
 import { importWorkspaceVaultGrants } from './storage/test-support/vault-retained-fixtures.js';
 import { admitTestMcpApproval } from './test-support/mcp-tool-policy.js';
-import {
-  createTestQueueEntry,
-  schedulerFixtureInput,
-} from './test-support/scheduler-admissions.js';
+import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from './test-support/stock-nanohost-peer.js';
 
 // openkit-test-platform: posix
@@ -150,7 +147,6 @@ import {
   openNanoHostAgentSessionBinding,
   readNanoHostThreadAgentSessionBinding,
 } from './runtime/nanohost-harness.js';
-import { getNanoHostRuntimeTarget } from './runtime/nanohost-runtime-target.js';
 import {
   createNanoHostSessionDispatch,
   type NanoHostSessionEffectRequest,
@@ -171,7 +167,6 @@ import {
   getSchedulerPreparationClaims,
   runSchedulerDispatchLoop,
 } from './runtime/scheduler-dispatch-loop.js';
-import { getWorkerBackendSession } from './runtime/worker-backend-sessions.js';
 import { getWorkerCheckpoint } from './runtime/worker-checkpoints.js';
 import type { WorkerControlGateway } from './runtime/worker-control-gateway.js';
 import { isAlreadyDecidedWorkerMcpItem } from './runtime/worker-mcp-decision.js';
@@ -213,7 +208,6 @@ import { recordTestExecutionAttempt } from './test-support/execution-attempt.js'
 import { ensureLocalUser } from './test-support/local-user.js';
 import { createMcpHttpStub } from './test-support/mcp-http-stub.js';
 import { testNanoHostReadiness } from './test-support/nanohost-readiness.js';
-import { submitTestNanoHostWorkerLease } from './test-support/nanohost-worker-lease.js';
 import {
   admitTestNativeEnvironmentForRoot,
   recordTestNativeRuntimeTarget,
@@ -226,6 +220,10 @@ import { operationRequest } from './test-support/operation-request.js';
 import { resolveAgentEnvironmentPackage } from './test-support/prepared-agent-environment.js';
 import { openTestNativeWorkspace } from './test-support/store.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import {
+  admitPlacementTestMember,
+  runPlacementMembershipSql,
+} from './test-support/workspace-membership-location.js';
 import { createVaultGrant, narrowVaultGrant, revokeVaultGrant } from './vault/vault-grants.js';
 import { createVaultReference } from './vault/vault-references.js';
 import { createVaultUnlockState } from './vault/vault-unlock-state.js';
@@ -6085,14 +6083,12 @@ describe('worker MCP routes', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     });
     const memberCreatedAt = new Date().toISOString();
-    coreDb.sqlite
-      .prepare(
-        `INSERT INTO workspace_members (
-          workspace_id, user_id, status, invitation_id, joined_at,
-          removed_at, revision, created_at, updated_at
-        ) VALUES ('ws_00000000-0000-7000-8000-000000000001', 'usr_00000000-0000-7000-8000-000000000001', 'active', NULL, ?, NULL, 1, ?, ?)`
-      )
-      .run(memberCreatedAt, memberCreatedAt, memberCreatedAt);
+    admitPlacementTestMember(
+      coreDb,
+      'ws_00000000-0000-7000-8000-000000000001',
+      'usr_00000000-0000-7000-8000-000000000001',
+      new Date(memberCreatedAt)
+    );
     const { turn, requestId: commandRequestId } = await createMcpCommandTurn(
       store,
       'ws_00000000-0000-7000-8000-000000000001',
@@ -6609,23 +6605,26 @@ describe('worker MCP routes', () => {
         name: 'echo',
       });
       await authorityBarrier.entered;
-      coreDb.sqlite
-        .prepare(
+      const authorityWorkspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+      const authorityUserId = 'usr_00000000-0000-7000-8000-000000000001';
+      const authorityNow = new Date().toISOString();
+      runPlacementMembershipSql(coreDb, authorityWorkspaceId, (db) => {
+        db.prepare(
           `UPDATE workspace_members
            SET status = 'removed', removed_at = ?, revision = revision + 1, updated_at = ?
-           WHERE workspace_id = 'ws_00000000-0000-7000-8000-000000000001' AND user_id = 'usr_00000000-0000-7000-8000-000000000001'`
-        )
-        .run(new Date().toISOString(), new Date().toISOString());
+           WHERE workspace_id = ? AND user_id = ?`
+        ).run(authorityNow, authorityNow, authorityWorkspaceId, authorityUserId);
+      });
       authorityBarrier.release();
       await expect(authorityRaceCall).rejects.toMatchObject({ data: { code: 'mcp-denied' } });
       expect(callTool).toHaveBeenCalledTimes(upstreamCallsBeforeAuthorityRace);
-      coreDb.sqlite
-        .prepare(
+      runPlacementMembershipSql(coreDb, authorityWorkspaceId, (db) => {
+        db.prepare(
           `UPDATE workspace_members
            SET status = 'active', removed_at = NULL, revision = revision + 1, updated_at = ?
-           WHERE workspace_id = 'ws_00000000-0000-7000-8000-000000000001' AND user_id = 'usr_00000000-0000-7000-8000-000000000001'`
-        )
-        .run(new Date().toISOString());
+           WHERE workspace_id = ? AND user_id = ?`
+        ).run(new Date().toISOString(), authorityWorkspaceId, authorityUserId);
+      });
 
       const itemCountBeforeAuditFailure = store.listAllItems().length;
       const auditFailureDb = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');

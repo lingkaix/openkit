@@ -12,6 +12,7 @@ import { createApp } from '../test-support/app.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { createTestStore, disposeTestStore } from '../test-support/store.js';
+import { readOwnerMembershipRows } from '../test-support/workspace-membership-location.js';
 import * as workspaceMembership from '../workspace-membership.js';
 import {
   getControlStoreWorkerClient,
@@ -384,9 +385,7 @@ function history(f: Fixture, workspaceId: string) {
       registry: f.core.sqlite
         .prepare('SELECT * FROM workspace_registry WHERE workspace_id=?')
         .all(workspaceId),
-      members: f.core.sqlite
-        .prepare('SELECT * FROM workspace_members WHERE workspace_id=?')
-        .all(workspaceId),
+      members: readOwnerMembershipRows(f.core, workspaceId),
       workspaceIds: f.store
         .listWorkspaces()
         .map((row) => row.id)

@@ -10,6 +10,7 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { readAllOwnerMembershipRows } from '../test-support/workspace-membership-location.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb } from './db.js';
@@ -85,9 +86,7 @@ async function exportedArchive(fixture: Awaited<ReturnType<typeof archiveFixture
 /** Reads canonical registry and membership bytes so refusal cannot hide a durable import or owner change. */
 function workspaceAuthority(fixture: Awaited<ReturnType<typeof archiveFixture>>) {
   return {
-    members: fixture.coreDb.sqlite
-      .prepare('SELECT * FROM workspace_members ORDER BY workspace_id, user_id')
-      .all(),
+    members: readAllOwnerMembershipRows(fixture.coreDb),
     registry: fixture.coreDb.sqlite
       .prepare('SELECT * FROM workspace_registry ORDER BY workspace_id')
       .all(),

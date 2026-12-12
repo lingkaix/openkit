@@ -33,8 +33,12 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { createTestServerWorkStore } from '../test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
-import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import {
+  admitPlacementTestMember,
+  removePlacementTestMember,
+} from '../test-support/workspace-membership-location.js';
+import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import {
   assembleAssistantCommandRun,
   runAssistantCommand,
@@ -125,11 +129,7 @@ async function fixture(selected = true, description?: string, history = false) {
       (id, display_name, email, email_verified, created_at, updated_at, kind, status)
       VALUES (?, 'Skill reader', ?, 0, ?, ?, 'human', 'active')`)
     .run(SKILL_READER_ID, ['skill-reader', 'example.invalid'].join('@'), Date.now(), Date.now());
-  coreDb.sqlite
-    .prepare(`INSERT INTO workspace_members
-      (workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at)
-      VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)`)
-    .run(workspace.id, SKILL_READER_ID, timestamp, timestamp, timestamp);
+  admitPlacementTestMember(coreDb, workspace.id, SKILL_READER_ID, new Date(timestamp));
   const actor: Actor = { kind: 'session', userId: SKILL_READER_ID };
   const thread = await store.createThread(workspace.id, 'Assistant command');
   if (history) {
@@ -1047,11 +1047,7 @@ describe('ordinary Assistant command capture and Gateway composition', () => {
 
   it('refuses inference and resource access after membership is removed', async () => {
     const f = await fixture();
-    f.coreDb.sqlite
-      .prepare(
-        "UPDATE workspace_members SET status = 'removed', removed_at = updated_at, revision = revision + 1 WHERE workspace_id = ? AND user_id = ?"
-      )
-      .run(f.workspaceId, SKILL_READER_ID);
+    removePlacementTestMember(f.coreDb, f.workspaceId, SKILL_READER_ID, new Date());
     expect(
       authorizeWorkspace(f.coreDb, f.actor, f.workspaceId, {
         mutating: false,
@@ -1093,12 +1089,7 @@ describe('ordinary Assistant command capture and Gateway composition', () => {
               "UPDATE users SET status = 'disabled', disabled_at = '2026-10-16T00:00:00.000Z' WHERE id = ?"
             )
             .run(SKILL_READER_ID);
-        else
-          f.coreDb.sqlite
-            .prepare(
-              "UPDATE workspace_members SET status = 'removed', removed_at = updated_at, revision = revision + 1 WHERE workspace_id = ? AND user_id = ?"
-            )
-            .run(f.workspaceId, SKILL_READER_ID);
+        else removePlacementTestMember(f.coreDb, f.workspaceId, SKILL_READER_ID, new Date());
         return result;
       });
 
@@ -1454,11 +1445,7 @@ describe('ordinary Assistant command capture and Gateway composition', () => {
           },
         };
       if (condition === 'revoked')
-        f.coreDb.sqlite
-          .prepare(
-            "UPDATE workspace_members SET status = 'removed', removed_at = updated_at WHERE workspace_id = ? AND user_id = ?"
-          )
-          .run(f.workspaceId, SKILL_READER_ID);
+        removePlacementTestMember(f.coreDb, f.workspaceId, SKILL_READER_ID, new Date());
       if (condition === 'removed' || condition === 'missing-version') {
         const catalog = loadWorkspaceResourceCatalog(f.dataRoot, f.workspaceId);
         if (condition === 'removed') catalog.skills.entries[0]!.availability = 'removed';

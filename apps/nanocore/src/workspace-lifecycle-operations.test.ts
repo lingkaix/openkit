@@ -76,6 +76,15 @@ import {
   readPublishedWorkspaceRevision,
   recordWorkspaceOwnerMembership,
 } from './test-support/workspace-membership.js';
+import {
+  admitPlacementTestMember,
+  readAllOwnerInvitationRows,
+  readAllOwnerMembershipRows,
+  readOwnerInvitationRows,
+  readOwnerMembershipRow,
+  readOwnerMembershipRows,
+  runPlacementMembershipSql,
+} from './test-support/workspace-membership-location.js';
 import { getWorkspaceInvitation, getWorkspaceMember } from './workspace-sharing.js';
 
 /** Inspects a verified W8 cut in an independent read-only database without opening surviving authority. */
@@ -140,8 +149,8 @@ it('sends unexpected lifecycle admission-read failures to the HTTP error handler
     requestStore: () => f.store,
     inflightCommands: new WeakMap(),
   });
-  const beforeInvitation = f.coreDb.sqlite.prepare('SELECT * FROM workspace_invitations').all();
-  const beforeMembers = f.coreDb.sqlite.prepare('SELECT * FROM workspace_members').all();
+  const beforeInvitation = readAllOwnerInvitationRows(f.coreDb);
+  const beforeMembers = readAllOwnerMembershipRows(f.coreDb);
   const beforeReceipts = f.coreDb.sqlite.prepare('SELECT * FROM idempotency_requests').all();
   const beforeAudit = listServerAuditEvents(f.coreDb);
   const read = vi.spyOn(f.coreDb.sqlite, 'prepare').mockImplementationOnce(() => {
@@ -163,10 +172,8 @@ it('sends unexpected lifecycle admission-read failures to the HTTP error handler
     expect(await response.json()).toEqual({ code: 'framework_failure' });
     expect(onError).toHaveBeenCalledTimes(1);
     expect(onError).toHaveBeenCalledWith(failure, expect.anything());
-    expect(f.coreDb.sqlite.prepare('SELECT * FROM workspace_invitations').all()).toEqual(
-      beforeInvitation
-    );
-    expect(f.coreDb.sqlite.prepare('SELECT * FROM workspace_members').all()).toEqual(beforeMembers);
+    expect(readAllOwnerInvitationRows(f.coreDb)).toEqual(beforeInvitation);
+    expect(readAllOwnerMembershipRows(f.coreDb)).toEqual(beforeMembers);
     expect(f.coreDb.sqlite.prepare('SELECT * FROM idempotency_requests').all()).toEqual(
       beforeReceipts
     );
@@ -205,7 +212,7 @@ it('allows the administrator recovery-state read through a closed mutation gate 
       },
     });
     const beforeRegistry = f.coreDb.sqlite.prepare('SELECT * FROM workspace_registry').all();
-    const beforeMembers = f.coreDb.sqlite.prepare('SELECT * FROM workspace_members').all();
+    const beforeMembers = readAllOwnerMembershipRows(f.coreDb);
     const beforeReceipts = f.coreDb.sqlite.prepare('SELECT * FROM idempotency_requests').all();
     const beforeAudit = listServerAuditEvents(f.coreDb);
     await getControlStoreWorkerClient().closeWorkspaceMutations(f.dataRoot, f.workspaceId);
@@ -240,7 +247,7 @@ it('allows the administrator recovery-state read through a closed mutation gate 
     expect(f.coreDb.sqlite.prepare('SELECT * FROM workspace_registry').all()).toEqual(
       beforeRegistry
     );
-    expect(f.coreDb.sqlite.prepare('SELECT * FROM workspace_members').all()).toEqual(beforeMembers);
+    expect(readAllOwnerMembershipRows(f.coreDb)).toEqual(beforeMembers);
     expect(f.coreDb.sqlite.prepare('SELECT * FROM idempotency_requests').all()).toEqual(
       beforeReceipts
     );
@@ -276,16 +283,24 @@ async function fixture(
     workspaceId,
   });
   const timestamp = new Date().toISOString();
-  coreDb.sqlite
-    .prepare(
-      "INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at) VALUES (?, ?, 'active', ?, 1, ?, ?)"
-    )
-    .run(workspaceId, testEntityId('usr', 'member'), timestamp, timestamp, timestamp);
-  coreDb.sqlite
-    .prepare(
-      "INSERT INTO workspace_invitations (invitation_id, workspace_id, invitee_user_id, inviter_user_id, status, expires_at, revision, created_at, updated_at) VALUES ('inv_00000000-0000-79cc-be8a-99985c4c44e4', ?, 'usr_00000000-0000-7000-8000-000000000001', 'usr_00000000-0000-7000-8000-000000000001', 'pending', ?, 1, ?, ?)"
-    )
-    .run(workspaceId, new Date(Date.now() + 86400000).toISOString(), timestamp, timestamp);
+  admitPlacementTestMember(coreDb, workspaceId, testEntityId('usr', 'member'), new Date(timestamp));
+  runPlacementMembershipSql(coreDb, workspaceId, (db) => {
+    db.prepare(
+      `INSERT INTO workspace_invitations (
+         invitation_id, workspace_id, invitee_user_id, inviter_user_id, status,
+         expires_at, revision, created_at, updated_at
+       ) VALUES (
+         'inv_00000000-0000-79cc-be8a-99985c4c44e4', ?, ?, ?, 'pending', ?, 1, ?, ?
+       )`
+    ).run(
+      workspaceId,
+      'usr_00000000-0000-7000-8000-000000000001',
+      'usr_00000000-0000-7000-8000-000000000001',
+      new Date(Date.now() + 86400000).toISOString(),
+      timestamp,
+      timestamp
+    );
+  });
   const releaseIdentityPath = join(dataRoot, 'fixture-release-identity.json');
   const sourceCommit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
   writeFileSync(releaseIdentityPath, JSON.stringify({ releaseTag: null, sourceCommit }));
@@ -505,9 +520,7 @@ it.each(['session', 'token'] as const)(
           .get(f.workspaceId)
       ).toEqual({ owner_user_id: 'usr_00000000-0000-7000-8000-000000000001' });
       expect(
-        f.coreDb.sqlite
-          .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-          .get(f.workspaceId, testEntityId('usr', 'target'))
+        readOwnerMembershipRow(f.coreDb, f.workspaceId, testEntityId('usr', 'target'))
       ).toBeUndefined();
       expect(
         listServerAuditEvents(f.coreDb).filter((event) => event.requestId === requestId)
@@ -517,9 +530,11 @@ it.each(['session', 'token'] as const)(
           subject: { kind: 'user', id: testEntityId('usr', 'member') },
         }),
       ]);
-      f.coreDb.sqlite
-        .prepare('UPDATE workspace_invitations SET invitee_user_id = ? WHERE invitation_id = ?')
-        .run(testEntityId('usr', 'member'), 'inv_00000000-0000-79cc-be8a-99985c4c44e4');
+      runPlacementMembershipSql(f.coreDb, f.workspaceId, (db) => {
+        db.prepare(
+          'UPDATE workspace_invitations SET invitee_user_id = ? WHERE invitation_id = ?'
+        ).run(testEntityId('usr', 'member'), 'inv_00000000-0000-79cc-be8a-99985c4c44e4');
+      });
       const accepted = await f.invoke(
         'workspace.my-invitation-accept',
         {
@@ -534,9 +549,7 @@ it.each(['session', 'token'] as const)(
         effectiveStatus: 'accepted',
       });
       expect(
-        f.coreDb.sqlite
-          .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-          .get(f.workspaceId, testEntityId('usr', 'target'))
+        readOwnerMembershipRow(f.coreDb, f.workspaceId, testEntityId('usr', 'target'))
       ).toBeUndefined();
       const transfer = await f.invoke(
         'workspace.ownership-transfer',
@@ -551,9 +564,7 @@ it.each(['session', 'token'] as const)(
       expect(transfer.workspace.ownerUserId).toBe(testEntityId('usr', 'member'));
       revokeOpenKitAccessTokenRecord(f.coreDb, admin.record.tokenId);
       const deniedId = randomUUID();
-      const before = f.coreDb.sqlite
-        .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-        .get(f.workspaceId, testEntityId('usr', 'member'));
+      const before = readOwnerMembershipRow(f.coreDb, f.workspaceId, testEntityId('usr', 'member'));
       await expect(
         f.invoke(
           'workspace.member-remove',
@@ -562,9 +573,7 @@ it.each(['session', 'token'] as const)(
         )
       ).rejects.toMatchObject({ status: 403, code: 'workspace_access_denied' });
       expect(
-        f.coreDb.sqlite
-          .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-          .get(f.workspaceId, testEntityId('usr', 'member'))
+        readOwnerMembershipRow(f.coreDb, f.workspaceId, testEntityId('usr', 'member'))
       ).toEqual(before);
       expect(
         f.store.getCommandRequest(
@@ -615,12 +624,10 @@ it.each([
                 expectedRevision: 1,
                 requestId,
               };
-      const beforeInvitation = f.coreDb.sqlite
-        .prepare('SELECT * FROM workspace_invitations WHERE invitation_id = ?')
-        .get('inv_00000000-0000-79cc-be8a-99985c4c44e4');
-      const beforeMembers = f.coreDb.sqlite
-        .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? ORDER BY user_id')
-        .all(f.workspaceId);
+      const beforeInvitation = readOwnerInvitationRows(f.coreDb, f.workspaceId).find(
+        (row) => row.invitation_id === 'inv_00000000-0000-79cc-be8a-99985c4c44e4'
+      );
+      const beforeMembers = readOwnerMembershipRows(f.coreDb, f.workspaceId);
       const response = await f.app.request(
         ...operationRequest(id, {}, { body: JSON.stringify(input) })
       );
@@ -630,15 +637,11 @@ it.each([
         details: { workspaceId: f.workspaceId, retryable: true },
       });
       expect(
-        f.coreDb.sqlite
-          .prepare('SELECT * FROM workspace_invitations WHERE invitation_id = ?')
-          .get('inv_00000000-0000-79cc-be8a-99985c4c44e4')
+        readOwnerInvitationRows(f.coreDb, f.workspaceId).find(
+          (row) => row.invitation_id === 'inv_00000000-0000-79cc-be8a-99985c4c44e4'
+        )
       ).toEqual(beforeInvitation);
-      expect(
-        f.coreDb.sqlite
-          .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? ORDER BY user_id')
-          .all(f.workspaceId)
-      ).toEqual(beforeMembers);
+      expect(readOwnerMembershipRows(f.coreDb, f.workspaceId)).toEqual(beforeMembers);
       expect(
         listServerAuditEvents(f.coreDb).filter((event) => event.requestId === requestId)
       ).toEqual([]);
@@ -1404,10 +1407,12 @@ it('separates the W8 administrator from the original owner and retains Goal resp
     );
     const terminal = readWorkspaceLifecycle(f.coreDb.sqlite, f.workspaceId);
     expect(terminal).toMatchObject({ state: 'deleted', ownerId });
-    const members = f.coreDb.sqlite.prepare(
-      'SELECT user_id,status FROM workspace_members WHERE workspace_id = ? ORDER BY user_id'
-    );
-    const beforeMembers = members.all(f.workspaceId);
+    const members = () =>
+      readOwnerMembershipRows(f.coreDb, f.workspaceId).map((row) => ({
+        user_id: row.user_id,
+        status: row.status,
+      }));
+    const beforeMembers = members();
     const request = await invoke('workspace.deleted-recover', {
       deletionRequestId: requestId,
       requestId: randomUUID(),
@@ -1417,7 +1422,7 @@ it('separates the W8 administrator from the original owner and retains Goal resp
       code: 'recovery_required',
       message: expect.stringContaining('retained backup and deletion closure'),
     });
-    expect(members.all(f.workspaceId)).toEqual(beforeMembers);
+    expect(members()).toEqual(beforeMembers);
     expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspaceId)).toEqual(terminal);
     expect(
       listServerAuditEvents(f.coreDb).filter((event) => event.action === 'workspace.delete')
@@ -1437,9 +1442,7 @@ it('keeps a readonly Workspace credential from changing members or creating a co
       expiresAt: '2099-01-01T00:00:00.000Z',
     });
     const requestId = randomUUID();
-    const before = f.coreDb.sqlite
-      .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-      .get(f.workspaceId, testEntityId('usr', 'member'));
+    const before = readOwnerMembershipRow(f.coreDb, f.workspaceId, testEntityId('usr', 'member'));
     await expect(
       f.invoke(
         'workspace.member-remove',
@@ -1462,11 +1465,9 @@ it('keeps a readonly Workspace credential from changing members or creating a co
         }
       )
     ).rejects.toMatchObject({ status: 403, code: 'workspace_access_denied' });
-    expect(
-      f.coreDb.sqlite
-        .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-        .get(f.workspaceId, testEntityId('usr', 'member'))
-    ).toEqual(before);
+    expect(readOwnerMembershipRow(f.coreDb, f.workspaceId, testEntityId('usr', 'member'))).toEqual(
+      before
+    );
     expect(
       f.coreDb.sqlite
         .prepare('SELECT * FROM idempotency_requests WHERE request_id = ?')
@@ -1630,11 +1631,11 @@ it('lets a non-owner member transfer ownership and replay after another member t
       registryRevision: f.registryRevision + 2,
     });
     expect(
-      f.coreDb.sqlite
-        .prepare(
-          'SELECT user_id, status, revision FROM workspace_members WHERE workspace_id = ? ORDER BY user_id'
-        )
-        .all(f.workspaceId)
+      readOwnerMembershipRows(f.coreDb, f.workspaceId).map((row) => ({
+        user_id: row.user_id,
+        status: row.status,
+        revision: row.revision,
+      }))
     ).toEqual([
       { user_id: 'usr_00000000-0000-7000-8000-000000000001', status: 'active', revision: 1 },
       { user_id: testEntityId('usr', 'member'), status: 'active', revision: 1 },

@@ -26,6 +26,10 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestServerWorkStore } from '../test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import {
+  admitPlacementTestMember,
+  removePlacementTestMember,
+} from '../test-support/workspace-membership-location.js';
 import { openAssistantTimeline } from './assistant-timeline.js';
 import { runInternalAgentLoop } from './internal-agent-loop.js';
 import { readInternalContextEvidence } from './internal-context-evidence.js';
@@ -71,11 +75,7 @@ async function fixture(selected = false, workspaceOwnerUserId?: string) {
     ownerUserId: workspaceOwnerUserId ?? userId,
   });
   if (workspaceOwnerUserId)
-    coreDb.sqlite
-      .prepare(`INSERT INTO workspace_members
-        (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
-        VALUES (?, ?, 'active', ?, 1, ?, ?)`)
-      .run(workspace.id, userId, timestamp, timestamp, timestamp);
+    admitPlacementTestMember(coreDb, workspace.id, userId, new Date(timestamp));
   const writer = {
     coreDb,
     userDb,
@@ -291,11 +291,7 @@ describe('Internal rolling context source failure classification', () => {
           f.access.actor.id
         );
         // Current private-entry eligibility can be revoked; its retained private owner stays immutable.
-        f.coreDb.sqlite
-          .prepare(`UPDATE workspace_members
-          SET status = 'removed', removed_at = ?, revision = revision + 1, updated_at = ?
-          WHERE workspace_id = ? AND user_id = ?`)
-          .run(timestamp, timestamp, f.workspace.id, f.access.actor.id);
+        removePlacementTestMember(f.coreDb, f.workspace.id, f.access.actor.id, new Date(timestamp));
       } else if (fault === 'trace integrity')
         writeFileSync(
           f.tracePath,

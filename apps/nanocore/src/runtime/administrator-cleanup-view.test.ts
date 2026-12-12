@@ -27,24 +27,25 @@ import { type CoreDb, openCoreDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
+import type { ControlRuntimeTargetInput } from '../storage/runtime-target-codecs.js';
 import {
   allocateSandboxInTransaction,
   settleSandboxAllocationInTransaction,
 } from '../storage/sandbox-allocation-native.js';
-import type { ControlRuntimeTargetInput } from '../storage/runtime-target-codecs.js';
 import {
   openAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
-import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { transitionBackendSessionThroughOwner } from '../test-support/tail-port-a.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { readAllOwnerMembershipRows } from '../test-support/workspace-membership-location.js';
 import { readRuntimeCleanupView } from './administrator-cleanup-view.js';
 import { openNanoHostAgentSessionBinding } from './nanohost-harness.js';
 import {
@@ -760,11 +761,9 @@ describe('administrator runtime cleanup view', () => {
     };
     expect((await read(input)).items).toHaveLength(5);
     expect(
-      input.coreDb.sqlite
-        .prepare(
-          "SELECT * FROM workspace_members WHERE user_id = 'usr_00000000-0000-7add-9824-527f8e1d47e2'"
-        )
-        .all()
+      readAllOwnerMembershipRows(input.coreDb).filter(
+        (row) => row.user_id === 'usr_00000000-0000-7add-9824-527f8e1d47e2'
+      )
     ).toEqual([]);
     revokeOpenKitAccessTokenRecord(input.coreDb, input.token.tokenId, new Date(NOW));
     await expect(async () => read(input)).rejects.toBeInstanceOf(DeploymentAdminRequiredError);

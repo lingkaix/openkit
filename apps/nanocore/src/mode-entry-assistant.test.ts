@@ -41,6 +41,11 @@ import {
 import { operationRequest } from './test-support/operation-request.js';
 import { workspaceMembershipDecisionFixture } from './test-support/resource-policy.js';
 import { shutdownTestStoreWorker } from './test-support/store.js';
+import {
+  readOwnerMembershipRow,
+  removePlacementTestMember,
+  runPlacementMembershipSql,
+} from './test-support/workspace-membership-location.js';
 import { getWorkspaceMember, removeWorkspaceMember } from './workspace-sharing.js';
 
 /** Revokes current private-recipient eligibility without changing immutable Thread ownership. */
@@ -357,11 +362,17 @@ describe('#144 real Assistant command wiring', () => {
     );
     f.createResponses.mockImplementationOnce(async () => {
       expect(
-        f.coreDb.sqlite
-          .prepare(
-            "UPDATE workspace_members SET status = 'removed', removed_at = ? WHERE workspace_id = ? AND user_id = ?"
-          )
-          .run(new Date().toISOString(), workspaceIdForOwner(f.thread.owner), f.actorUserId).changes
+        runPlacementMembershipSql(
+          f.coreDb,
+          workspaceIdForOwner(f.thread.owner),
+          (db) =>
+            db
+              .prepare(
+                "UPDATE workspace_members SET status = 'removed', removed_at = ? WHERE workspace_id = ? AND user_id = ?"
+              )
+              .run(new Date().toISOString(), workspaceIdForOwner(f.thread.owner), f.actorUserId)
+              .changes
+        )
       ).toBe(1);
       return {
         id: 'native-read-after-revocation',
@@ -1189,11 +1200,12 @@ describe('#144 real Assistant command wiring', () => {
       const native = observePrivateSkillInvocation({
         beforeInvocation: () => {
           if (condition === 'membership')
-            f.coreDb.sqlite
-              .prepare(
-                "UPDATE workspace_members SET status = 'removed', removed_at = updated_at, revision = revision + 1 WHERE workspace_id = ? AND user_id = ?"
-              )
-              .run('ws_00000000-0000-7000-8000-000000000001', f.actorUserId);
+            removePlacementTestMember(
+              f.coreDb,
+              'ws_00000000-0000-7000-8000-000000000001',
+              f.actorUserId,
+              new Date()
+            );
           if (condition === 'audience') revokeAssistantMemberAccess(f);
           if (condition === 'removed') {
             const catalog = loadWorkspaceResourceCatalog(
@@ -1218,11 +1230,19 @@ describe('#144 real Assistant command wiring', () => {
         expect(bodyReads()).toEqual([]);
         if (condition === 'membership' || condition === 'audience') {
           expect(
-            f.coreDb.sqlite
-              .prepare(
-                'SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?'
-              )
-              .get('ws_00000000-0000-7000-8000-000000000001', f.actorUserId)
+            readOwnerMembershipRow(
+              f.coreDb,
+              'ws_00000000-0000-7000-8000-000000000001',
+              f.actorUserId
+            )
+              ? {
+                  status: readOwnerMembershipRow(
+                    f.coreDb,
+                    'ws_00000000-0000-7000-8000-000000000001',
+                    f.actorUserId
+                  ).status,
+                }
+              : undefined
           ).toMatchObject({ status: 'removed' });
           await expect(native.results[0]).rejects.toMatchObject({
             code: 'workspace_access_denied',

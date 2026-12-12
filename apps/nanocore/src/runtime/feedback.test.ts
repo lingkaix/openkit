@@ -11,6 +11,7 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { admitPlacementTestMember } from '../test-support/workspace-membership-location.js';
 import { feedbackFilePath, readTurnFeedback, updateTurnFeedback } from './feedback.js';
 
 /**
@@ -283,16 +284,12 @@ describe('turn feedback', () => {
       ownerUserId: 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b',
       workspaceId: workspace.id,
     });
-    coreDb.sqlite
-      .prepare(
-        "INSERT INTO workspace_members (workspace_id, user_id, status, revision, joined_at, created_at, updated_at) VALUES (?, 'usr_00000000-0000-7a71-a8b1-dcc65a83481f', 'active', 1, ?, ?, ?)"
-      )
-      .run(
-        workspace.id,
-        new Date().toISOString(),
-        new Date().toISOString(),
-        new Date().toISOString()
-      );
+    admitPlacementTestMember(
+      coreDb,
+      workspace.id,
+      'usr_00000000-0000-7a71-a8b1-dcc65a83481f',
+      new Date(new Date().toISOString())
+    );
     const app = createApp({
       coreDb,
       store: ownerStore,

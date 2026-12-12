@@ -55,8 +55,6 @@ const CORE_TABLES = [
   'vault_references',
   'vault_use_records',
   'verification',
-  'workspace_invitations',
-  'workspace_members',
   'workspace_registry',
 ];
 
@@ -103,9 +101,11 @@ const WORKSPACE_TABLES = [
   'workspace_change_sets',
   'workspace_filesystem_staging_roots',
   'workspace_input_snapshots',
+  'workspace_invitations',
   'workspace_material_revisions',
   'workspace_materialization_records',
   'workspace_materials',
+  'workspace_members',
   'workspace_quarantine_records',
   'workspace_reconciliation_records',
   'workspace_snapshot_collections',
@@ -367,31 +367,6 @@ describe('database setup', () => {
         'lifecycle_state',
         'active_db_generation',
         'delete_after',
-        'revision',
-        'created_at',
-        'updated_at',
-      ]);
-      expect(listColumnNames(coreDb, 'workspace_members')).toEqual([
-        'workspace_id',
-        'user_id',
-        'status',
-        'invitation_id',
-        'joined_at',
-        'removed_at',
-        'revision',
-        'created_at',
-        'updated_at',
-      ]);
-      expect(listColumnNames(coreDb, 'workspace_invitations')).toEqual([
-        'invitation_id',
-        'workspace_id',
-        'invitee_user_id',
-        'inviter_user_id',
-        'status',
-        'expires_at',
-        'accepted_at',
-        'declined_at',
-        'revoked_at',
         'revision',
         'created_at',
         'updated_at',
@@ -726,6 +701,31 @@ describe('database setup', () => {
       applyScopedMigrations(userDb);
       applyScopedMigrations(workspaceDb);
       applyScopedMigrations(workspaceDb);
+      expect(listColumnNames(workspaceDb, 'workspace_members')).toEqual([
+        'workspace_id',
+        'user_id',
+        'status',
+        'invitation_id',
+        'joined_at',
+        'removed_at',
+        'revision',
+        'created_at',
+        'updated_at',
+      ]);
+      expect(listColumnNames(workspaceDb, 'workspace_invitations')).toEqual([
+        'invitation_id',
+        'workspace_id',
+        'invitee_user_id',
+        'inviter_user_id',
+        'status',
+        'expires_at',
+        'accepted_at',
+        'declined_at',
+        'revoked_at',
+        'revision',
+        'created_at',
+        'updated_at',
+      ]);
 
       expect(listMigrationIds(userDb, 'user')).toEqual(['user_0000_baseline']);
       expect(listTableNames(userDb)).toEqual([
@@ -1015,7 +1015,8 @@ describe('database setup', () => {
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
         workspaceId: 'ws_00000000-0000-7c1f-9bfb-ef82611610b6',
       });
-      const insertInvitation = coreDb.sqlite.prepare(
+      const workspaceDb = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7c1f-9bfb-ef82611610b6');
+      const insertInvitation = workspaceDb.sqlite.prepare(
         `INSERT INTO workspace_invitations (
           invitation_id, workspace_id, invitee_user_id,
           inviter_user_id, status, expires_at, accepted_at, declined_at, revoked_at,
@@ -1059,7 +1060,7 @@ describe('database setup', () => {
           .run('usr_00000000-0000-7a9e-8345-2bce44a3dce0')
       ).toThrow();
       expect(
-        coreDb.sqlite
+        workspaceDb.sqlite
           .prepare(
             `SELECT name
              FROM sqlite_master
@@ -1075,6 +1076,7 @@ describe('database setup', () => {
         'workspace_invitations_pending_idx',
         'workspace_invitations_workspace_idx',
       ]);
+      workspaceDb.sqlite.close();
     } finally {
       coreDb.sqlite.close();
     }

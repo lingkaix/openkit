@@ -13,8 +13,13 @@ import { createApp } from './test-support/app.js';
 import { seedRetainedPersonalWorkspace } from './test-support/demo-store.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
-import { ensureUserQuickChatWorkspace } from './workspace-membership.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import {
+  admitPlacementTestMember,
+  readOwnerInvitationRows,
+  readOwnerMembershipRows,
+} from './test-support/workspace-membership-location.js';
+import { ensureUserQuickChatWorkspace } from './workspace-membership.js';
 
 /** Keeps real public admission, file records and Core relationships in one disposable root. */
 async function fixture(retainedHistory = false) {
@@ -129,12 +134,12 @@ describe('Personal Assistant Timeline admission', () => {
     }
     insertUser(current.coreDb, 'usr_00000000-0000-7d50-8000-326c8e4a263a');
     const timestamp = new Date().toISOString();
-    current.coreDb.sqlite
-      .prepare(
-        `INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
-         VALUES (?, 'usr_00000000-0000-7d50-8000-326c8e4a263a', 'active', ?, 1, ?, ?)`
-      )
-      .run(workspace.id, timestamp, timestamp, timestamp);
+    admitPlacementTestMember(
+      current.coreDb,
+      workspace.id,
+      'usr_00000000-0000-7d50-8000-326c8e4a263a',
+      new Date(timestamp)
+    );
     let actor = 'usr_00000000-0000-7000-8000-000000000001';
     const app = createApp({
       coreDb: current.coreDb,
@@ -323,9 +328,10 @@ describe('Personal Assistant Timeline admission', () => {
         .get(home.id)
     ).toEqual({ owner_user_id: 'usr_00000000-0000-7000-8000-000000000001' });
     expect(
-      restarted.coreDb.sqlite
-        .prepare('SELECT user_id, status FROM workspace_members WHERE workspace_id = ?')
-        .all(home.id)
+      readOwnerMembershipRows(restarted.coreDb, home.id).map((row) => ({
+        user_id: row.user_id,
+        status: row.status,
+      }))
     ).toEqual([{ user_id: 'usr_00000000-0000-7000-8000-000000000001', status: 'active' }]);
     expect(home.kind).toBe('personal');
   });
@@ -356,12 +362,8 @@ describe('Personal Assistant Timeline admission', () => {
     const current = await fixture();
     const home = current.store.listWorkspaces()[0]!;
     const inviteeEmail = insertUser(current.coreDb, 'usr_00000000-0000-78b9-8b32-6a5ac623024f');
-    const membersBefore = current.coreDb.sqlite
-      .prepare('SELECT * FROM workspace_members WHERE workspace_id = ?')
-      .all(home.id);
-    const invitationsBefore = current.coreDb.sqlite
-      .prepare('SELECT * FROM workspace_invitations WHERE workspace_id = ?')
-      .all(home.id);
+    const membersBefore = readOwnerMembershipRows(current.coreDb, home.id);
+    const invitationsBefore = readOwnerInvitationRows(current.coreDb, home.id);
     const input = {
       workspaceId: home.id,
       inviteeEmail,
@@ -371,15 +373,7 @@ describe('Personal Assistant Timeline admission', () => {
     expect(refused.status).toBe(409);
     expect(refused.body.code).toBe('quick_chat_not_shareable');
     expect(await request(current.app, 'workspace.invitation-create', input)).toEqual(refused);
-    expect(
-      current.coreDb.sqlite
-        .prepare('SELECT * FROM workspace_members WHERE workspace_id = ?')
-        .all(home.id)
-    ).toEqual(membersBefore);
-    expect(
-      current.coreDb.sqlite
-        .prepare('SELECT * FROM workspace_invitations WHERE workspace_id = ?')
-        .all(home.id)
-    ).toEqual(invitationsBefore);
+    expect(readOwnerMembershipRows(current.coreDb, home.id)).toEqual(membersBefore);
+    expect(readOwnerInvitationRows(current.coreDb, home.id)).toEqual(invitationsBefore);
   });
 });

@@ -67,6 +67,10 @@ import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js'
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
+  admitPlacementTestMember,
+  runPlacementMembershipSql,
+} from '../test-support/workspace-membership-location.js';
+import {
   admittedWorkerStoragePurgeDecisions,
   createWorkerEnvironmentOperations,
 } from './worker-environment-operations.js';
@@ -323,14 +327,12 @@ function addOtherMember(fixture: Fixture): void {
       ) VALUES (?, 'Other Member', 'other@example.com', false, ?, ?, 'human', 'active')`
     )
     .run(testEntityId('usr', 'user_other'), now, now);
-  fixture.coreDb.sqlite
-    .prepare(
-      `INSERT INTO workspace_members (
-        workspace_id, user_id, status, invitation_id,
-        joined_at, removed_at, revision, created_at, updated_at
-      ) VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)`
-    )
-    .run(fixture.workspaceId, testEntityId('usr', 'user_other'), NOW, NOW, NOW);
+  admitPlacementTestMember(
+    fixture.coreDb,
+    fixture.workspaceId,
+    testEntityId('usr', 'user_other'),
+    new Date(NOW)
+  );
 }
 
 /** Prepares a live shared attachment so another authorized caller can contribute during inspection. */
@@ -694,14 +696,12 @@ describe('Worker environment operations', () => {
         ) VALUES ('usr_00000000-0000-73d4-904a-d4c4b905df7c', 'Other Admin', 'other@example.com', false, ?, ?, 'human', 'active')`
       )
       .run(now, now);
-    fixture.coreDb.sqlite
-      .prepare(
-        `INSERT INTO workspace_members (
-          workspace_id, user_id, status, invitation_id,
-          joined_at, removed_at, revision, created_at, updated_at
-        ) VALUES (?, 'usr_00000000-0000-73d4-904a-d4c4b905df7c', 'active', NULL, ?, NULL, 1, ?, ?)`
-      )
-      .run(fixture.workspaceId, NOW, NOW, NOW);
+    admitPlacementTestMember(
+      fixture.coreDb,
+      fixture.workspaceId,
+      'usr_00000000-0000-73d4-904a-d4c4b905df7c',
+      new Date(NOW)
+    );
     createOpenKitAccessTokenRecord(fixture.coreDb, {
       expiresAt: '2099-01-01T00:00:00.000Z',
       ownerUserId: 'usr_00000000-0000-73d4-904a-d4c4b905df7c',
@@ -895,11 +895,11 @@ describe('Worker environment operations', () => {
     const rawSandboxId = 'unknown-native-sandbox-sentinel';
     const fixture = await createFixture({
       inspectStorage: async ({ authorize, binding }) => {
-        fixture.coreDb.sqlite
-          .prepare(
+        runPlacementMembershipSql(fixture.coreDb, fixture.workspaceId, (db) => {
+          db.prepare(
             `UPDATE workspace_members SET status = ?, removed_at = ? WHERE workspace_id = ? AND user_id = 'usr_00000000-0000-7000-8000-000000000001'`
-          )
-          .run('removed', NOW, fixture.workspaceId);
+          ).run('removed', NOW, fixture.workspaceId);
+        });
         await Promise.resolve();
         expect(authorize()).toBe(true);
         return {
@@ -1620,6 +1620,7 @@ import {
   admittedWorkerStoragePurgeDecisions,
   createWorkerEnvironmentOperations,
 } from './src/worker-environments/worker-environment-operations.ts';
+
 
 const { cut, dataRoot, actor, workspaceId, storageRef, expectedRevision, requestId } =
   JSON.parse(readFileSync(0, 'utf8'));

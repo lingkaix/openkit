@@ -59,6 +59,7 @@ import {
   workspaceMembershipDecisionFixture,
 } from './test-support/resource-policy.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import { admitPlacementTestMember } from './test-support/workspace-membership-location.js';
 import { removeWorkspaceMember } from './workspace-sharing.js';
 
 // Intercept the real Worker's genuine post-commit enqueue ACK only. The
@@ -153,10 +154,7 @@ async function fixture(
     ownerUserId: FIXTURE_LOCAL_USER_ID,
     workspaceId: DEMO_WORKSPACE_ID,
   });
-  coreDb.sqlite
-    .prepare(`INSERT INTO workspace_members (workspace_id,user_id,status,joined_at,created_at,updated_at,revision)
-    SELECT workspace_id,?,status,joined_at,created_at,updated_at,revision FROM workspace_members WHERE workspace_id = ? AND user_id = ?`)
-    .run(actor.userId, DEMO_WORKSPACE_ID, FIXTURE_LOCAL_USER_ID);
+  admitPlacementTestMember(coreDb, DEMO_WORKSPACE_ID, actor.userId, new Date());
   const thread = await store.createThread(
     DEMO_WORKSPACE_ID,
     'Exact channel request',

@@ -216,6 +216,7 @@ import {
   ensureLocalUser,
   FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID,
 } from '../test-support/local-user.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import {
   retainPreparedTestNanoHostSubmission,
   seedTestNanoHostWorkerLaunch,
@@ -231,11 +232,10 @@ import {
 } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
-import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
-import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
 import { writeManagedThreadPolicyFixture } from '../test-support/resource-policy.js';
 import { readRetainedBodyBytes } from '../test-support/retained-body-observation.js';
+import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
 import {
   createTestQueueEntry,
   schedulerFixtureInput,
@@ -247,6 +247,8 @@ import {
   TEST_NANOHOST_PHYSICAL_EPOCH,
 } from '../test-support/stock-nanohost-peer.js';
 import { closeTestCoreDb, createTestWorkspaceDb } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { admitPlacementTestMember } from '../test-support/workspace-membership-location.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { recordTestWorkspaceReviewMaterialization } from '../test-support/workspace-sync.js';
 import { interruptProductTurn } from '../turn-routes.js';
@@ -271,7 +273,6 @@ import {
   saveWorkspaceMaterialRevision,
   selectQueuedThreadMaterialRevision,
 } from '../workspace-materials.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import * as snapshotLedger from './aep-snapshot-ledger.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import type { ResolveAgentEnvironmentPackageInput } from './agent-environment.js';
@@ -289,7 +290,6 @@ import type { ExecutionJournalRef } from './execution-step-journal.js';
 import { readGoalTaskPolicyContext, requiredTaskTurn } from './goal-task-policy-context.js';
 import { commandInputHash, type IdempotentCommandReceipt } from './idempotent-command.js';
 import { nanoHostStartupDeadline } from './nanohost-attempt-clocks.js';
-
 import {
   createNanoHostInitialImageRequest,
   nanoHostBackendSessionId,
@@ -10920,11 +10920,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         "INSERT INTO users (id, display_name, email, email_verified, created_at, updated_at, kind, status) VALUES (?, 'Material Policy author', 'material-policy-author@example.test', 0, ?, ?, 'human', 'active')"
       )
       .run(authorId, Date.now(), Date.now());
-    fixture.coreDb.sqlite
-      .prepare(
-        "INSERT INTO workspace_members (workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at) VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)"
-      )
-      .run(workspaceId, authorId, timestamp, timestamp, timestamp);
+    admitPlacementTestMember(fixture.coreDb, workspaceId, authorId, new Date(timestamp));
     writeManagedThreadPolicyFixture({
       dataRoot: fixture.coreDb.dataRoot,
       workspaceId,

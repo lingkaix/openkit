@@ -42,12 +42,17 @@ import {
   runDataRootPublicationAttempt,
   setOwnerOnlyDefaultAcl,
 } from '../test-support/sync-publication.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import {
+  admitPlacementTestMember,
+  removePlacementTestMember,
+  runPlacementMembershipSql,
+} from '../test-support/workspace-membership-location.js';
 import {
   bindThreadMaterial,
   createWorkspaceMaterial,
   saveWorkspaceMaterialRevision,
 } from '../workspace-materials.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import {
   assertBackupMatchesPredecessor,
@@ -656,28 +661,26 @@ describe('data-root backup manifest', () => {
       workspaceId,
       now: new Date(timestamp),
     });
-    sourceDb.sqlite
-      .prepare(
-        `INSERT INTO workspace_members (
-          workspace_id, user_id, status, invitation_id,
-          joined_at, removed_at, revision, created_at, updated_at
-        ) VALUES
-          (?, 'usr_00000000-0000-76cb-b20d-44f52b4392e7', 'active', NULL, ?, NULL, 2, ?, ?),
-          (?, 'usr_00000000-0000-7165-91a2-29989585336e', 'removed', NULL, ?, ?, 3, ?, ?)`
-      )
-      .run(
-        workspaceId,
-        timestamp,
-        timestamp,
-        timestamp,
-        workspaceId,
-        timestamp,
-        '2026-07-06T00:30:00.000Z',
-        timestamp,
-        '2026-07-06T00:30:00.000Z'
-      );
-    sourceDb.sqlite
-      .prepare(
+    admitPlacementTestMember(
+      sourceDb,
+      workspaceId,
+      'usr_00000000-0000-76cb-b20d-44f52b4392e7',
+      new Date(timestamp)
+    );
+    admitPlacementTestMember(
+      sourceDb,
+      workspaceId,
+      'usr_00000000-0000-7165-91a2-29989585336e',
+      new Date(timestamp)
+    );
+    removePlacementTestMember(
+      sourceDb,
+      workspaceId,
+      'usr_00000000-0000-7165-91a2-29989585336e',
+      new Date('2026-07-06T00:30:00.000Z')
+    );
+    runPlacementMembershipSql(sourceDb, workspaceId, (db) => {
+      db.prepare(
         `INSERT INTO workspace_invitations (
           invitation_id, workspace_id, invitee_user_id, inviter_user_id,
           status, expires_at, accepted_at, declined_at, revoked_at, revision, created_at, updated_at
@@ -685,8 +688,8 @@ describe('data-root backup manifest', () => {
           'inv_00000000-0000-7848-9a05-d8546fadfe1d', ?, 'usr_00000000-0000-76b4-848a-9317f97cc918', 'usr_00000000-0000-780b-b93c-e2479beb99f1',
           'pending', '2026-07-13T00:00:00.000Z', NULL, NULL, NULL, 4, ?, ?
         )`
-      )
-      .run(workspaceId, timestamp, timestamp);
+      ).run(workspaceId, timestamp, timestamp);
+    });
     const issuedToken = createOpenKitAccessTokenRecord(sourceDb, {
       expiresAt: '2026-08-06T00:00:00.000Z',
       now: new Date(timestamp),
@@ -710,11 +713,15 @@ describe('data-root backup manifest', () => {
                       FROM openkit_access_tokens WHERE token_id = ?`,
       users: 'SELECT * FROM users ORDER BY id',
     } as const;
+    const sourceWorkspaceDb = new Database(workspaceDbPath(dataRoot, workspaceId), {
+      readonly: true,
+      fileMustExist: true,
+    });
     const expectedAuthority = {
-      invitation: sourceDb.sqlite
+      invitation: sourceWorkspaceDb
         .prepare(authoritySql.invitation)
         .get('inv_00000000-0000-7848-9a05-d8546fadfe1d'),
-      memberships: sourceDb.sqlite.prepare(authoritySql.memberships).all(workspaceId),
+      memberships: sourceWorkspaceDb.prepare(authoritySql.memberships).all(workspaceId),
       registry: sourceDb.sqlite.prepare(authoritySql.registry).get(workspaceId),
       tokenMetadata: sourceDb.sqlite.prepare(authoritySql.tokenMetadata).get(issuedToken.tokenId),
       users: sourceDb.sqlite.prepare(authoritySql.users).all(),
@@ -757,6 +764,7 @@ describe('data-root backup manifest', () => {
     });
 
     sourceDb.sqlite.pragma('user_version = 8');
+    sourceWorkspaceDb.close();
     sourceDb.sqlite.close();
     workspaceDb.sqlite.close();
 
@@ -797,17 +805,22 @@ describe('data-root backup manifest', () => {
     const restoredDb = new Database(join(restoredDataRoot, 'server', 'db', 'core.sqlite'), {
       readonly: true,
     });
+    const restoredWorkspaceDb = new Database(workspaceDbPath(restoredDataRoot, workspaceId), {
+      readonly: true,
+      fileMustExist: true,
+    });
     try {
       expect({
-        invitation: restoredDb
+        invitation: restoredWorkspaceDb
           .prepare(authoritySql.invitation)
           .get('inv_00000000-0000-7848-9a05-d8546fadfe1d'),
-        memberships: restoredDb.prepare(authoritySql.memberships).all(workspaceId),
+        memberships: restoredWorkspaceDb.prepare(authoritySql.memberships).all(workspaceId),
         registry: restoredDb.prepare(authoritySql.registry).get(workspaceId),
         tokenMetadata: restoredDb.prepare(authoritySql.tokenMetadata).get(issuedToken.tokenId),
         users: restoredDb.prepare(authoritySql.users).all(),
       }).toEqual(expectedAuthority);
     } finally {
+      restoredWorkspaceDb.close();
       restoredDb.close();
     }
     const restoredCoreDb = openCoreDb(restoredDataRoot);

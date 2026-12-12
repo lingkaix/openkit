@@ -54,6 +54,7 @@ import { notebookImportFixture } from './test-support/notebook-import.js';
 import { createTestServerWorkStore } from './test-support/server-work-store.js';
 import { createTestStore, shutdownTestStoreWorker } from './test-support/store.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import { admitPlacementTestMember } from './test-support/workspace-membership-location.js';
 
 const aliceId = 'usr_00000000-0000-7000-8000-000000000001';
 const bobId = 'usr_00000000-0000-7000-8000-000000000002';
@@ -119,12 +120,7 @@ async function fixture(imported = false, withServerWork = true) {
   for (const userId of [aliceId, bobId]) {
     if (userId === aliceId)
       recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: userId });
-    else
-      coreDb.sqlite
-        .prepare(
-          "INSERT INTO workspace_members (workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at) VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)"
-        )
-        .run(workspaceId, userId, Date.now(), Date.now(), Date.now());
+    else admitPlacementTestMember(coreDb, workspaceId, userId, new Date(Date.now()));
     const userDb = openUserDb(dataRoot, userId);
     applyScopedMigrations(userDb);
     const actor = { kind: 'session' as const, userId };

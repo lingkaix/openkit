@@ -27,6 +27,10 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
+  admitPlacementTestMember,
+  removePlacementTestMember,
+} from '../test-support/workspace-membership-location.js';
+import {
   AssistantSkillReadInputSchema,
   AssistantSkillResourceError,
   assembleAssistantSkillResources as assembleResources,
@@ -68,11 +72,12 @@ async function fixture(
     (id, display_name, email, email_verified, created_at, updated_at, kind, status)
     VALUES (?, 'Skill reader', 'skill-reader', 0, ?, ?, 'human', 'active')`)
     .run(testEntityId('usr', 'skill-reader'), Date.now(), Date.now());
-  coreDb.sqlite
-    .prepare(`INSERT INTO workspace_members
-    (workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at)
-    VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)`)
-    .run(workspace.id, testEntityId('usr', 'skill-reader'), timestamp, timestamp, timestamp);
+  admitPlacementTestMember(
+    coreDb,
+    workspace.id,
+    testEntityId('usr', 'skill-reader'),
+    new Date(timestamp)
+  );
   const thread = await store.createThread(
     workspace.id,
     'Use selected resources',
@@ -438,11 +443,7 @@ describe('Assistant selected Skill assembly', () => {
           : { visibility: 'workspace' }
       );
       if (condition === 'membership')
-        f.coreDb.sqlite
-          .prepare(
-            "UPDATE workspace_members SET status = 'removed', removed_at = updated_at, revision = revision + 1 WHERE workspace_id = ? AND user_id = ?"
-          )
-          .run(f.workspaceId, f.actor.userId);
+        removePlacementTestMember(f.coreDb, f.workspaceId, f.actor.userId, new Date());
       if (condition === 'user')
         f.coreDb.sqlite
           .prepare("UPDATE users SET status = 'disabled' WHERE id = ?")
@@ -518,21 +519,13 @@ describe('Assistant progressive Skill reads', () => {
         if (String(path) === file && !changed) {
           changed = true;
           if (condition === 'membership')
-            f.coreDb.sqlite
-              .prepare(
-                "UPDATE workspace_members SET status = 'removed', removed_at = updated_at, revision = revision + 1 WHERE workspace_id = ? AND user_id = ?"
-              )
-              .run(f.workspaceId, f.actor.userId);
+            removePlacementTestMember(f.coreDb, f.workspaceId, f.actor.userId, new Date());
           if (condition === 'user')
             f.coreDb.sqlite
               .prepare("UPDATE users SET status = 'disabled' WHERE id = ?")
               .run(f.actor.userId);
           if (condition === 'audience')
-            f.coreDb.sqlite
-              .prepare(
-                "UPDATE workspace_members SET status = 'removed', removed_at = updated_at, revision = revision + 1 WHERE workspace_id = ? AND user_id = ?"
-              )
-              .run(f.workspaceId, f.actor.userId);
+            removePlacementTestMember(f.coreDb, f.workspaceId, f.actor.userId, new Date());
           if (condition === 'completed')
             completion = f.store.updateTurn(f.turnId, {
               status: 'completed',
@@ -854,21 +847,13 @@ describe('Assistant progressive Skill reads', () => {
           else catalog.skills.versions = [];
         });
       if (condition === 'membership')
-        f.coreDb.sqlite
-          .prepare(
-            "UPDATE workspace_members SET status = 'removed', removed_at = updated_at, revision = revision + 1 WHERE workspace_id = ? AND user_id = ?"
-          )
-          .run(f.workspaceId, f.actor.userId);
+        removePlacementTestMember(f.coreDb, f.workspaceId, f.actor.userId, new Date());
       if (condition === 'user')
         f.coreDb.sqlite
           .prepare("UPDATE users SET status = 'disabled' WHERE id = ?")
           .run(f.actor.userId);
       if (condition === 'audience')
-        f.coreDb.sqlite
-          .prepare(
-            "UPDATE workspace_members SET status = 'removed', removed_at = updated_at, revision = revision + 1 WHERE workspace_id = ? AND user_id = ?"
-          )
-          .run(f.workspaceId, f.actor.userId);
+        removePlacementTestMember(f.coreDb, f.workspaceId, f.actor.userId, new Date());
       if (condition === 'turn-lineage')
         Object.assign(contexts.get(assembled)!, {
           threadId: (await f.store.createThread(f.workspaceId, 'Different thread')).id,

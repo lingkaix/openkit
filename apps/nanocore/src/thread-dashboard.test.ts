@@ -27,6 +27,7 @@ import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import { admitPlacementTestMember } from './test-support/workspace-membership-location.js';
 
 vi.mock('./context/worker-context-package.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./context/worker-context-package.js')>();
@@ -1270,14 +1271,12 @@ describe('thread dashboard app API', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     });
     const timestamp = '2026-07-19T00:00:00.000Z';
-    coreDb.sqlite
-      .prepare(
-        `INSERT INTO workspace_members (
-          workspace_id, user_id, status, invitation_id,
-          joined_at, removed_at, revision, created_at, updated_at
-        ) VALUES ('ws_00000000-0000-7000-8000-000000000001', 'usr_00000000-0000-7eb0-931a-b5d2be1d760f', 'active', NULL, ?, NULL, 1, ?, ?)`
-      )
-      .run(timestamp, timestamp, timestamp);
+    admitPlacementTestMember(
+      coreDb,
+      'ws_00000000-0000-7000-8000-000000000001',
+      'usr_00000000-0000-7eb0-931a-b5d2be1d760f',
+      new Date(timestamp)
+    );
     const readonlyToken = createOpenKitAccessTokenRecord(coreDb, {
       expiresAt: '2999-01-01T00:00:00.000Z',
       ownerUserId: 'usr_00000000-0000-7eb0-931a-b5d2be1d760f',

@@ -13,6 +13,7 @@ import { armCommit, releaseCommit } from '../test-support/control-native-transpo
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { runPlacementMembershipSql } from '../test-support/workspace-membership-location.js';
 import {
   ensureUserQuickChatWorkspace,
   publishWorkspaceOwnerMembership as recordWorkspaceOwnerMembership,
@@ -260,14 +261,12 @@ it('does not revive a removed personal owner on re-ensure of a previously publis
   expect(before).toMatchObject({ state: 'active', generation: 1 });
   const originalW1 = w1Receipt(f, workspaceId);
   expect(originalW1).toMatchObject({ workspaceId, generation: 1 });
-  const faultDb = openCoreDb(f.root);
-  handles.push(faultDb);
-  faultDb.sqlite.exec('DROP TRIGGER workspace_owner_member_update_guard');
-  faultDb.sqlite
-    .prepare(
+  const removedAt = new Date().toISOString();
+  runPlacementMembershipSql(f.coreDb, workspaceId, (db) => {
+    db.prepare(
       "UPDATE workspace_members SET status='removed', removed_at=?, revision=revision+1 WHERE workspace_id=? AND user_id=?"
-    )
-    .run(new Date().toISOString(), workspaceId, f.userId);
+    ).run(removedAt, workspaceId, f.userId);
+  });
   const removed = getWorkspaceMember(f.coreDb, workspaceId, f.userId);
   const post = vi.spyOn(getControlStoreWorkerClient(), 'privateWorkspace');
   await expect(ensureUserQuickChatWorkspace(f)).rejects.toBeInstanceOf(

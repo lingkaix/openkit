@@ -23,6 +23,10 @@ import { type CoreDb, openCoreDb, openWorkspaceDb, type WorkspaceDb } from './st
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import {
+  admitPlacementTestMember,
+  removePlacementTestMember,
+} from './test-support/workspace-membership-location.js';
 
 const roots: string[] = [];
 const databases: Array<CoreDb | WorkspaceDb> = [];
@@ -409,10 +413,7 @@ describe('Exact Artifact judgement in the existing Review', () => {
       .prepare(`INSERT INTO users (id,kind,display_name,email,email_verified,created_at,updated_at,last_seen_at)
       SELECT ?,'human',display_name,?,email_verified,created_at,updated_at,last_seen_at FROM users WHERE id = ?`)
       .run(bob, `${bob}@fixture.invalid`, state.userId);
-    state.coreDb.sqlite
-      .prepare(`INSERT INTO workspace_members (workspace_id,user_id,status,joined_at,revision,created_at,updated_at)
-      VALUES (?,?,'active',?,1,?,?)`)
-      .run(state.workspace.id, bob, now, now, now);
+    admitPlacementTestMember(state.coreDb, state.workspace.id, bob, new Date(now));
     const input = {
       artifactId: privateArtifact.id,
       artifactVersion: 1,
@@ -442,11 +443,7 @@ describe('Exact Artifact judgement in the existing Review', () => {
         contentDigest: artifact.contentDigest,
       })
     ).toBeNull();
-    state.coreDb.sqlite
-      .prepare(
-        "UPDATE workspace_members SET status = 'removed', removed_at = ?, updated_at = ?, revision = revision + 1 WHERE workspace_id = ? AND user_id = ?"
-      )
-      .run(now, now, state.workspace.id, bob);
+    removePlacementTestMember(state.coreDb, state.workspace.id, bob, new Date(now));
     expect(() =>
       readArtifactJudgement(denied, {
         ...input,

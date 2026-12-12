@@ -18,6 +18,7 @@ import { createDemoStore } from './test-support/demo-store.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import { admitPlacementTestMember } from './test-support/workspace-membership-location.js';
 
 const roots: string[] = [];
 const ownedDatabases: Array<ReturnType<typeof openCoreDb>> = [];
@@ -338,11 +339,12 @@ it('admits member Workspace updates once and refuses readonly or removed authori
       ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     });
-    coreDb.sqlite
-      .prepare(
-        `INSERT INTO workspace_members (workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at) VALUES ('ws_00000000-0000-7000-8000-000000000001', 'usr_00000000-0000-7609-aed5-db4b5c95e76c', 'active', NULL, ?, NULL, 1, ?, ?)`
-      )
-      .run(timestamp, timestamp, timestamp);
+    admitPlacementTestMember(
+      coreDb,
+      'ws_00000000-0000-7000-8000-000000000001',
+      'usr_00000000-0000-7609-aed5-db4b5c95e76c',
+      new Date(timestamp)
+    );
     const app = createAppWithWorkspaceAuthority({
       store,
       coreDb,

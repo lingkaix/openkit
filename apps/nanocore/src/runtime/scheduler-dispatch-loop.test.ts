@@ -63,6 +63,10 @@ import { managedThreadPolicy } from '../test-support/resource-policy.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import {
+  admitPlacementTestMember,
+  removePlacementTestMember,
+} from '../test-support/workspace-membership-location.js';
 import { DeterministicAgentPreparationError } from './agent-preparation-error.js';
 import * as attemptRecords from './execution-attempt-records.js';
 import * as attemptCommands from './execution-attempts.js';
@@ -3320,14 +3324,12 @@ describe('scheduler dispatch loop', () => {
           )
           .run(now, now);
         if (authorityKind === 'membership') {
-          coreDb.sqlite
-            .prepare(
-              `INSERT INTO workspace_members (
-              workspace_id, user_id, status, invitation_id,
-              joined_at, removed_at, revision, created_at, updated_at
-            ) VALUES ('ws_00000000-0000-7000-8000-000000000001', 'usr_00000000-0000-7997-b89e-2b3070b94b62', 'active', NULL, ?, NULL, 1, ?, ?)`
-            )
-            .run(timestamp, timestamp, timestamp);
+          admitPlacementTestMember(
+            coreDb,
+            'ws_00000000-0000-7000-8000-000000000001',
+            'usr_00000000-0000-7997-b89e-2b3070b94b62',
+            new Date(timestamp)
+          );
         } else {
           createOpenKitAccessTokenRecord(coreDb, {
             expiresAt: '2099-01-01T00:00:00.000Z',
@@ -3356,13 +3358,12 @@ describe('scheduler dispatch loop', () => {
           })
         );
         if (authorityKind === 'membership') {
-          coreDb.sqlite
-            .prepare(
-              `UPDATE workspace_members
-             SET status = 'removed', removed_at = ?, revision = revision + 1, updated_at = ?
-             WHERE workspace_id = 'ws_00000000-0000-7000-8000-000000000001' AND user_id = 'usr_00000000-0000-7997-b89e-2b3070b94b62'`
-            )
-            .run(timestamp, timestamp);
+          removePlacementTestMember(
+            coreDb,
+            'ws_00000000-0000-7000-8000-000000000001',
+            'usr_00000000-0000-7997-b89e-2b3070b94b62',
+            new Date(timestamp)
+          );
         } else {
           coreDb.sqlite
             .prepare(

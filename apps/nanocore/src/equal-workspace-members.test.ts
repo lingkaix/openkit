@@ -18,11 +18,12 @@ import { WORKSPACE_BACKUP_POLICY } from './storage/workspace-backup.js';
 import { withVerifiedWorkspaceBackupBundle } from './storage/workspace-backup-bundle.js';
 import { openAdmittedTestNanoHost } from './test-support/admitted-nanohost.js';
 import { testEntityId } from './test-support/entity-ids.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import { admitPlacementTestMember } from './test-support/workspace-membership-location.js';
 import {
   createWorkspaceDeletionRequest,
   readWorkspaceDeletionRequest,
 } from './workspace-deletion-request.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const USER_IDS = {
   owner: testEntityId('usr', 'equal-owner'),
@@ -90,11 +91,7 @@ it('admits member management while owner-only W8 preserves private history and e
     });
     const now = new Date().toISOString();
     for (const id of [USER_IDS.member, USER_IDS.other, USER_IDS.privateOwner])
-      coreDb.sqlite
-        .prepare(`INSERT INTO workspace_members
-      (workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at)
-      VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)`)
-        .run(workspace.id, id, now, now, now);
+      admitPlacementTestMember(coreDb, workspace.id, id, new Date(now));
     const privateThread = await store.createThread(
       workspace.id,
       'Private history',

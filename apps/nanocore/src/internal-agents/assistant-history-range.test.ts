@@ -18,6 +18,10 @@ import {
 import { notebookImportFixture } from '../test-support/notebook-import.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
+  admitPlacementTestMember,
+  removePlacementTestMember,
+} from '../test-support/workspace-membership-location.js';
+import {
   assertConversationRetrievalTraceReadable,
   createAssistantHistory,
 } from './assistant-history.js';
@@ -110,11 +114,7 @@ async function fixture(
     VALUES (?, 'History owner', ?, 0, ?, ?, 'human', 'active')`)
     .run(ownerUserId, `${ownerUserId}@history.invalid`, Date.now(), Date.now());
   recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspace.id, ownerUserId });
-  coreDb.sqlite
-    .prepare(`INSERT INTO workspace_members
-    (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
-    VALUES (?, ?, 'active', ?, 1, ?, ?)`)
-    .run(workspace.id, LOCAL_USER_ID, timestamp, timestamp, timestamp);
+  admitPlacementTestMember(coreDb, workspace.id, LOCAL_USER_ID, new Date(timestamp));
   const sourceTurn = await store.createTurn(workspace.id, source.id, 'Retained source.', {
     kind: 'user',
     id: LOCAL_USER_ID,
@@ -684,11 +684,7 @@ describe('Assistant exact source-bound history ranges', () => {
       expect(guard).not.toThrow();
       const before = traces(f);
       if (fault === 'membership removal') {
-        f.coreDb.sqlite
-          .prepare(
-            "UPDATE workspace_members SET status = 'removed', removed_at = ?, revision = revision + 1 WHERE workspace_id = ? AND user_id = ?"
-          )
-          .run(timestamp, f.workspace.id, LOCAL_USER_ID);
+        removePlacementTestMember(f.coreDb, f.workspace.id, LOCAL_USER_ID, new Date(timestamp));
       } else if (fault === 'source Turn outcome') {
         // Current canonical source proof includes its accepted outcome, not only Item bytes.
         await f.store.updateTurn(f.sourceTurn.id, {

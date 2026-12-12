@@ -26,6 +26,10 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestStore, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
+  admitPlacementTestMember,
+  removePlacementTestMember,
+} from '../test-support/workspace-membership-location.js';
+import {
   type RecurringScheduleService,
   startRecurringScheduleService,
 } from './recurring-schedule-service.js';
@@ -1034,33 +1038,19 @@ describe('serialized recurring scanner', () => {
     const { service } = start(prepare);
     const scan = service.runOnce();
     await preparationEntered.promise;
-    db.sqlite.transaction(() => {
-      const timestamp = '2026-10-16T00:00:00.000Z';
-      db.sqlite
-        .prepare(`INSERT INTO users
+    const timestamp = '2026-10-16T00:00:00.000Z';
+    const replacementId = testEntityId('usr', 'user_replacement');
+    db.sqlite
+      .prepare(`INSERT INTO users
         (id, display_name, email, email_verified, created_at, updated_at, kind)
         VALUES (?, 'Replacement', 'recurrence-replacement@example.com', false, ?, ?, 'human')`)
-        .run(testEntityId('usr', 'user_replacement'), Date.parse(timestamp), Date.parse(timestamp));
-      db.sqlite
-        .prepare(`INSERT INTO workspace_members
-        (workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at)
-        VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)`)
-        .run(
-          workspace.id,
-          testEntityId('usr', 'user_replacement'),
-          timestamp,
-          timestamp,
-          timestamp
-        );
-      db.sqlite
-        .prepare(`UPDATE workspace_registry SET owner_user_id = ?, revision = revision + 1, updated_at = ?
+      .run(replacementId, Date.parse(timestamp), Date.parse(timestamp));
+    admitPlacementTestMember(db, workspace.id, replacementId, new Date(timestamp));
+    db.sqlite
+      .prepare(`UPDATE workspace_registry SET owner_user_id = ?, revision = revision + 1, updated_at = ?
         WHERE workspace_id = ?`)
-        .run(testEntityId('usr', 'user_replacement'), timestamp, workspace.id);
-      db.sqlite
-        .prepare(`UPDATE workspace_members SET status = 'removed', removed_at = ?, revision = revision + 1, updated_at = ?
-        WHERE workspace_id = ? AND user_id = ?`)
-        .run(timestamp, timestamp, workspace.id, schedule.responsibleUserId);
-    })();
+      .run(replacementId, timestamp, workspace.id);
+    removePlacementTestMember(db, workspace.id, schedule.responsibleUserId, new Date(timestamp));
     release(structuredClone(ready));
     await scan;
     expect(schedules.listHistory(schedule.id).items[0]!.record).toMatchObject({

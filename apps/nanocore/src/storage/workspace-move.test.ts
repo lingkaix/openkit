@@ -28,6 +28,7 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   acceptPlacementTestInvite,
+  admitPlacementTestMember,
   createPlacementTestAccount,
   createPlacementTestInvite,
   readMembershipLocationRows,
@@ -74,6 +75,12 @@ function sha(bytes: string | Uint8Array): string {
 function rows(path: string, table: string): unknown[] {
   const db = new Database(path, { readonly: true, fileMustExist: true });
   try {
+    if (
+      table === 'workspace_members' &&
+      !db.prepare('SELECT 1 FROM sqlite_schema WHERE type = ? AND name = ?').get('table', table)
+    ) {
+      return [];
+    }
     return db.prepare(`SELECT * FROM "${table}" ORDER BY rowid`).all();
   } finally {
     db.close();
@@ -145,12 +152,9 @@ async function fixture(withSourceInvite = false) {
       sourceOwner,
       createPlacementTestAccount(sourceCore).email
     );
-  } else
-    sourceCore.sqlite
-      .prepare(`INSERT INTO workspace_members
-    (workspace_id,user_id,status,invitation_id,joined_at,removed_at,revision,created_at,updated_at)
-    VALUES (?,?,'active',NULL,?,NULL,1,?,?)`)
-      .run(workspaceId, sourceMember, now, now, now);
+  } else {
+    admitPlacementTestMember(sourceCore, workspaceId, sourceMember, new Date(now));
+  }
   await openAdmittedTestNanoHost(sourceCore);
   sourceCore.sqlite.close();
   const mappedThread = await store.createThread(

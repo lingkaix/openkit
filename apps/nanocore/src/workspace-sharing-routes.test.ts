@@ -44,7 +44,11 @@ import {
   readPublishedWorkspaceRevision,
   recordWorkspaceOwnerMembership,
 } from './test-support/workspace-membership.js';
-import { readMembershipLocationRows } from './test-support/workspace-membership-location.js';
+import {
+  admitPlacementTestMember,
+  readMembershipLocationRows,
+  readOwnerMembershipRows,
+} from './test-support/workspace-membership-location.js';
 import {
   getWorkspaceInvitation,
   getWorkspaceMember,
@@ -124,17 +128,9 @@ function insertUser(coreDb: CoreDb, userId: string, email: string): void {
     .run(userId, userId, email, now, now);
 }
 
-/** Inserts one active non-owner membership. */
+/** Inserts one active non-owner membership through the P04 owner. */
 function insertMember(coreDb: CoreDb, workspaceId: string, userId: string): void {
-  const now = '2026-07-19T00:00:00.000Z';
-  coreDb.sqlite
-    .prepare(
-      `INSERT INTO workspace_members (
-        workspace_id, user_id, status, invitation_id,
-        joined_at, removed_at, revision, created_at, updated_at
-      ) VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)`
-    )
-    .run(workspaceId, userId, now, now, now);
+  admitPlacementTestMember(coreDb, workspaceId, userId, new Date('2026-07-19T00:00:00.000Z'));
 }
 
 /** Creates one direct route fixture without duplicating central-authorizer tests. */
@@ -1181,13 +1177,11 @@ describe('Workspace sharing routes', () => {
     const failure = await response.json();
     expect.soft(failure).toMatchObject({ code: 'quick_chat_not_shareable' });
     expect.soft(WorkspaceSharingErrorSchema.safeParse(failure).success).toBe(true);
-    expect(
-      fixture.coreDb.sqlite
-        .prepare(
-          'SELECT COUNT(*) AS count FROM workspace_members WHERE workspace_id = ? AND user_id = ?'
-        )
-        .get(workspaceId, 'usr_00000000-0000-768a-8658-44c33d82c1f5')
-    ).toEqual({ count: 0 });
+    expect({
+      count: readOwnerMembershipRows(fixture.coreDb, workspaceId).filter(
+        (row) => row.user_id === 'usr_00000000-0000-768a-8658-44c33d82c1f5'
+      ).length,
+    }).toEqual({ count: 0 });
   });
 
   it('native sharing owner commits invitation create and accept while Main Core is read-only', async () => {

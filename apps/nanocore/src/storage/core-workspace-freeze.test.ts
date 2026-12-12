@@ -6,6 +6,7 @@ import { Worker } from 'node:worker_threads';
 import { expect, it, vi } from 'vitest';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestStore } from '../test-support/store.js';
+import { readOwnerMembershipRows } from '../test-support/workspace-membership-location.js';
 import { publishWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
   getControlStoreWorkerClient,
@@ -69,9 +70,7 @@ it('ORACLE S7 refuses logical Workspace effects in Core while sibling Core publi
     expect(
       coreDb.sqlite.prepare('SELECT * FROM workspace_registry WHERE workspace_id=?').get(target.id)
     ).toEqual(before);
-    expect(
-      coreDb.sqlite.prepare('SELECT * FROM workspace_members WHERE workspace_id=?').all(target.id)
-    ).toEqual([]);
+    expect(readOwnerMembershipRows(coreDb, target.id)).toEqual([]);
     expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(dataRoot, target.id)).toBe(true);
     releaseFreeze();
     releaseFreeze = undefined;

@@ -42,6 +42,10 @@ import { knowledgePageFixture } from '../test-support/knowledge-page.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { notebookImportFixture } from '../test-support/notebook-import.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import {
+  readAllOwnerMembershipRows,
+  readOwnerMembershipRows,
+} from '../test-support/workspace-membership-location.js';
 import { FsStore, StoreRecordNotFoundError } from './store.js';
 
 /**
@@ -1180,9 +1184,7 @@ describe('native Workspace absence classification', () => {
         registry: coreDb.sqlite
           .prepare('SELECT * FROM workspace_registry ORDER BY workspace_id')
           .all(),
-        membership: coreDb.sqlite
-          .prepare('SELECT * FROM workspace_members ORDER BY workspace_id, user_id')
-          .all(),
+        membership: readAllOwnerMembershipRows(coreDb),
       });
       const healthyAuthority = healthyRows();
       const serverAuthority = serverRows();
@@ -1223,11 +1225,7 @@ describe('native Workspace absence classification', () => {
             .prepare('SELECT * FROM workspace_registry WHERE workspace_id=?')
             .all(absentId)
         ).toEqual([]);
-        expect(
-          coreDb.sqlite
-            .prepare('SELECT * FROM workspace_members WHERE workspace_id=?')
-            .all(absentId)
-        ).toEqual([]);
+        expect(readOwnerMembershipRows(coreDb, absentId)).toEqual([]);
       }
       expect(existsSync(canonicalRoot)).toBe(false);
       const retainedFiles = () =>

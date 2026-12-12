@@ -64,6 +64,7 @@ import { createNativeTaskAdmissionFixture } from './test-support/native-task-adm
 import { operationRequest } from './test-support/operation-request.js';
 import { disposeTestStore } from './test-support/store.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import { admitPlacementTestMember } from './test-support/workspace-membership-location.js';
 
 const LOCAL_ACTOR = { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' } as const;
 
@@ -540,14 +541,12 @@ async function createSharedSchedulerFixture(executor: RecordingTurnExecutor, slu
     ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
     workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
   });
-  coreDb.sqlite
-    .prepare(
-      `INSERT INTO workspace_members (
-        workspace_id, user_id, status, invitation_id,
-        joined_at, removed_at, revision, created_at, updated_at
-      ) VALUES ('ws_00000000-0000-7000-8000-000000000001', 'usr_00000000-0000-73d4-904a-d4c4b905df7c', 'active', NULL, ?, NULL, 1, ?, ?)`
-    )
-    .run(timestamp, timestamp, timestamp);
+  admitPlacementTestMember(
+    coreDb,
+    'ws_00000000-0000-7000-8000-000000000001',
+    'usr_00000000-0000-73d4-904a-d4c4b905df7c',
+    new Date(timestamp)
+  );
 
   executor.coreDb = coreDb;
   executor.executionBackend = new SimulatedTurnExecutor({ coreDb });

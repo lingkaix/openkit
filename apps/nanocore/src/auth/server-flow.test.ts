@@ -27,6 +27,7 @@ import {
   transitionTestNativeRuntimeTargetFields,
 } from '../test-support/native-environment.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { readAllOwnerMembershipRows } from '../test-support/workspace-membership-location.js';
 import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
 import { createBetterAuth } from './better-auth.js';
 
@@ -232,9 +233,7 @@ describe('server auth flow', () => {
             .map((path) => [path, readFileSync(path)]);
         const authority = () => [
           coreDb.sqlite.prepare('SELECT * FROM workspace_registry ORDER BY workspace_id').all(),
-          coreDb.sqlite
-            .prepare('SELECT * FROM workspace_members ORDER BY workspace_id, user_id')
-            .all(),
+          readAllOwnerMembershipRows(coreDb),
         ];
         const beforeAuthority = authority();
         if (entry === 'new sign-in') {

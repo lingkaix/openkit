@@ -43,8 +43,12 @@ import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js'
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
-import { recordTestWorkspaceReviewMaterialization } from './test-support/workspace-sync.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import {
+  admitPlacementTestMember,
+  removePlacementTestMember,
+} from './test-support/workspace-membership-location.js';
+import { recordTestWorkspaceReviewMaterialization } from './test-support/workspace-sync.js';
 
 const timestamp = '2026-05-31T00:00:00.000Z';
 
@@ -825,32 +829,26 @@ describe('action center app API', () => {
       ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     });
-    coreDb.sqlite
-      .prepare(
-        `INSERT INTO workspace_members (
-          workspace_id, user_id, status, invitation_id,
-          joined_at, removed_at, revision, created_at, updated_at
-        ) VALUES
-          ('ws_00000000-0000-7000-8000-000000000001', 'usr_00000000-0000-7eb0-931a-b5d2be1d760f', 'active', NULL, ?, NULL, 1, ?, ?),
-          ('ws_00000000-0000-7000-8000-000000000001', 'usr_00000000-0000-7609-aed5-db4b5c95e76c', 'active', NULL, ?, NULL, 1, ?, ?),
-          ('ws_00000000-0000-7000-8000-000000000001', 'usr_00000000-0000-7b43-8df8-fd24a5ccdbe8', 'active', NULL, ?, NULL, 1, ?, ?),
-          ('ws_00000000-0000-7000-8000-000000000001', 'usr_00000000-0000-7171-af76-f9d024000442', 'removed', NULL, ?, ?, 2, ?, ?)`
-      )
-      .run(
-        timestamp,
-        timestamp,
-        timestamp,
-        timestamp,
-        timestamp,
-        timestamp,
-        timestamp,
-        timestamp,
-        timestamp,
-        timestamp,
-        timestamp,
-        timestamp,
-        timestamp
-      );
+    const actionCenterWorkspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+    for (const memberId of [
+      'usr_00000000-0000-7eb0-931a-b5d2be1d760f',
+      'usr_00000000-0000-7609-aed5-db4b5c95e76c',
+      'usr_00000000-0000-7b43-8df8-fd24a5ccdbe8',
+    ]) {
+      admitPlacementTestMember(coreDb, actionCenterWorkspaceId, memberId, new Date(timestamp));
+    }
+    admitPlacementTestMember(
+      coreDb,
+      actionCenterWorkspaceId,
+      'usr_00000000-0000-7171-af76-f9d024000442',
+      new Date(timestamp)
+    );
+    removePlacementTestMember(
+      coreDb,
+      actionCenterWorkspaceId,
+      'usr_00000000-0000-7171-af76-f9d024000442',
+      new Date(timestamp)
+    );
 
     /** Issues one Workspace-bound token for the table actor. */
     const issueToken = (ownerUserId: string, scope: 'workspace' | 'workspace-readonly') =>

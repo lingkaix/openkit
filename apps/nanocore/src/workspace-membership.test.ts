@@ -21,6 +21,13 @@ import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import {
+  admitPlacementTestMember,
+  readOwnerMembershipRow,
+  readOwnerMembershipRows,
+  removePlacementTestMember,
+  runPlacementMembershipSql,
+} from './test-support/workspace-membership-location.js';
+import {
   ensureUserQuickChatWorkspace,
   WorkspaceOwnerMembershipRemovedError,
 } from './workspace-membership.js';
@@ -244,15 +251,17 @@ describe('workspace membership foundation', () => {
         )
       ).toBe('owner');
       // Seed a retained contradiction directly; normal owner-removal commands prohibit this state.
-      coreDb.sqlite.exec('DROP TRIGGER workspace_owner_member_update_guard');
-      coreDb.sqlite
-        .prepare(
-          "UPDATE workspace_members SET status = 'removed', removed_at = ?, updated_at = ?, revision = revision + 1 WHERE workspace_id = ?"
-        )
-        .run(new Date().toISOString(), new Date().toISOString(), workspace.id);
-      const membership = coreDb.sqlite
-        .prepare('SELECT * FROM workspace_members WHERE workspace_id = ?')
-        .all(workspace.id);
+      const removedAt = new Date().toISOString();
+      const generation = readWorkspaceLifecycle(coreDb.sqlite, workspace.id)?.generation;
+      if (generation == null) throw new Error('Quick Chat has no published generation.');
+      withWorkspaceMembershipWriteTransaction(dataRoot, workspace.id, generation, (db) => {
+        db.prepare(
+          `UPDATE workspace_members
+           SET status = 'removed', removed_at = ?, updated_at = ?, revision = revision + 1
+           WHERE workspace_id = ?`
+        ).run(removedAt, removedAt, workspace.id);
+      });
+      const membership = readOwnerMembershipRows(coreDb, workspace.id);
       const registry = coreDb.sqlite
         .prepare('SELECT * FROM workspace_registry WHERE workspace_id = ?')
         .all(workspace.id);
@@ -262,11 +271,7 @@ describe('workspace membership foundation', () => {
       await expect(ensureUserQuickChatWorkspace(input)).rejects.toThrowError(
         WorkspaceOwnerMembershipRemovedError
       );
-      expect(
-        coreDb.sqlite
-          .prepare('SELECT * FROM workspace_members WHERE workspace_id = ?')
-          .all(workspace.id)
-      ).toEqual(membership);
+      expect(readOwnerMembershipRows(coreDb, workspace.id)).toEqual(membership);
       expect(
         coreDb.sqlite
           .prepare('SELECT * FROM workspace_registry WHERE workspace_id = ?')
@@ -327,13 +332,20 @@ describe('workspace membership foundation', () => {
           'SELECT workspace_id, owner_user_id, status, revision FROM workspace_registry WHERE workspace_id = ?'
         )
         .get(workspace.id);
-      const member = coreDb.sqlite
-        .prepare(
-          `SELECT workspace_id, user_id, status, invitation_id,
-                  joined_at, removed_at, revision
-           FROM workspace_members WHERE workspace_id = ?`
-        )
-        .get(workspace.id);
+      const ownerRow = readOwnerMembershipRow(
+        coreDb,
+        workspace.id,
+        'usr_00000000-0000-7011-88df-c2b1e8466b6f'
+      );
+      const member = ownerRow && {
+        invitation_id: ownerRow.invitation_id,
+        joined_at: ownerRow.joined_at,
+        removed_at: ownerRow.removed_at,
+        revision: ownerRow.revision,
+        status: ownerRow.status,
+        user_id: ownerRow.user_id,
+        workspace_id: ownerRow.workspace_id,
+      };
 
       expect(response.status).toBe(201);
       expect(registry).toEqual({
@@ -465,37 +477,33 @@ describe('workspace membership foundation', () => {
             'ws_00000000-0000-70d7-9c64-1e9a1f80c0e9'
           )
       ).toThrow('workspace_owner_membership_required');
+      const guardedWorkspace = 'ws_00000000-0000-70d7-9c64-1e9a1f80c0e9';
+      const guardedOwner = 'usr_00000000-0000-7036-b7d6-6d53799d5d56';
       expect(() =>
-        coreDb.sqlite
-          .prepare(
+        runPlacementMembershipSql(coreDb, guardedWorkspace, (db) => {
+          db.prepare(
             `UPDATE workspace_members
              SET status = 'removed'
              WHERE workspace_id = ? AND user_id = ?`
-          )
-          .run(
-            'ws_00000000-0000-70d7-9c64-1e9a1f80c0e9',
-            'usr_00000000-0000-7036-b7d6-6d53799d5d56'
-          )
+          ).run(guardedWorkspace, guardedOwner);
+        })
       ).toThrow();
       expect(() =>
-        coreDb.sqlite
-          .prepare(
+        runPlacementMembershipSql(coreDb, guardedWorkspace, (db) => {
+          db.prepare(
             `UPDATE workspace_members
              SET user_id = 'usr_00000000-0000-750e-951f-bebbf278d045'
              WHERE workspace_id = ? AND user_id = ?`
-          )
-          .run(
-            'ws_00000000-0000-70d7-9c64-1e9a1f80c0e9',
-            'usr_00000000-0000-7036-b7d6-6d53799d5d56'
-          )
+          ).run(guardedWorkspace, guardedOwner);
+        })
       ).toThrow();
       expect(() =>
-        coreDb.sqlite
-          .prepare('DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-          .run(
-            'ws_00000000-0000-70d7-9c64-1e9a1f80c0e9',
-            'usr_00000000-0000-7036-b7d6-6d53799d5d56'
-          )
+        runPlacementMembershipSql(coreDb, guardedWorkspace, (db) => {
+          db.prepare('DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?').run(
+            guardedWorkspace,
+            guardedOwner
+          );
+        })
       ).toThrow();
       expect(() =>
         recordWorkspaceOwnerMembership({
@@ -511,14 +519,11 @@ describe('workspace membership foundation', () => {
       });
 
       expect(
-        coreDb.sqlite
-          .prepare(
-            `SELECT workspace_id, user_id, status
-             FROM workspace_members
-             WHERE workspace_id = ?
-             ORDER BY user_id`
-          )
-          .all('ws_00000000-0000-70d7-9c64-1e9a1f80c0e9')
+        readOwnerMembershipRows(coreDb, 'ws_00000000-0000-70d7-9c64-1e9a1f80c0e9').map((row) => ({
+          workspace_id: row.workspace_id,
+          user_id: row.user_id,
+          status: row.status,
+        }))
       ).toEqual([
         {
           workspace_id: 'ws_00000000-0000-70d7-9c64-1e9a1f80c0e9',
@@ -569,22 +574,9 @@ describe('workspace membership foundation', () => {
         workspaceId: removed.id,
       });
       const joinedAt = new Date().toISOString();
-      coreDb.sqlite
-        .prepare(
-          `INSERT INTO workspace_members (
-            workspace_id, user_id, status, invitation_id,
-            joined_at, removed_at, revision, created_at, updated_at
-          )
-          VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)`
-        )
-        .run(removed.id, 'usr_00000000-0000-7011-88df-c2b1e8466b6f', joinedAt, joinedAt, joinedAt);
-      coreDb.sqlite
-        .prepare(
-          `UPDATE workspace_members
-           SET status = 'removed', removed_at = ?, revision = revision + 1, updated_at = ?
-           WHERE workspace_id = ? AND user_id = ?`
-        )
-        .run(joinedAt, joinedAt, removed.id, 'usr_00000000-0000-7011-88df-c2b1e8466b6f');
+      const hiddenUser = 'usr_00000000-0000-7011-88df-c2b1e8466b6f';
+      admitPlacementTestMember(coreDb, removed.id, hiddenUser, new Date(joinedAt));
+      removePlacementTestMember(coreDb, removed.id, hiddenUser, new Date(joinedAt));
       const app = createApp({
         auth: authForUser('usr_00000000-0000-7011-88df-c2b1e8466b6f'),
         coreDb,
@@ -601,15 +593,13 @@ describe('workspace membership foundation', () => {
       expect(response.status, await response.clone().text()).toBe(200);
       await expect(response.json()).resolves.toEqual({ items: [] });
       expect(
-        coreDb.sqlite
-          .prepare('SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-          .get(missing.id, 'usr_00000000-0000-7011-88df-c2b1e8466b6f')
+        readOwnerMembershipRow(coreDb, missing.id, hiddenUser) && {
+          status: readOwnerMembershipRow(coreDb, missing.id, hiddenUser)?.status,
+        }
       ).toBeUndefined();
-      expect(
-        coreDb.sqlite
-          .prepare('SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-          .get(removed.id, 'usr_00000000-0000-7011-88df-c2b1e8466b6f')
-      ).toEqual({ status: 'removed' });
+      expect({
+        status: readOwnerMembershipRow(coreDb, removed.id, hiddenUser)?.status,
+      }).toEqual({ status: 'removed' });
     } finally {
       coreDb.sqlite.close();
     }

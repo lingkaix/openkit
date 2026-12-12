@@ -551,6 +551,11 @@ import {
   authorizeWorkspaceBaselineInitialization,
   readWorkspaceSnapshotCursor,
 } from './workspace-snapshot-chain.js';
+import {
+  admitPlacementTestMember,
+  readOwnerMembershipRow,
+} from '../test-support/workspace-membership-location.js';
+
 
 // The shared hook preserves the real typed commands, Worker and SQLite COMMIT.
 vi.mock('node:worker_threads', async (load) => {
@@ -785,9 +790,7 @@ async function authorizeNanoHostPackage(
   });
   if (
     options.membership === false &&
-    coreDb.sqlite
-      .prepare('SELECT 1 FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-      .get(environmentPackage.scope.workspaceId, userId)
+    readOwnerMembershipRow(coreDb, environmentPackage.scope.workspaceId, userId)
   ) {
     throw new Error('Nonmember fixture accidentally recorded requester membership.');
   }
@@ -20591,16 +20594,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
               : residentPackage.scope.triggerActor.responsibleUserId!,
         });
         insertFactoryUser(coreDb, 'usr_00000000-0000-7000-8000-000000000001');
-        coreDb.sqlite
-          .prepare(
-            "INSERT OR IGNORE INTO workspace_members (workspace_id,user_id,status,revision,joined_at,created_at,updated_at) VALUES (?, 'usr_00000000-0000-7000-8000-000000000001','active',1,?,?,?)"
-          )
-          .run(
-            residentPackage.scope.workspaceId,
-            new Date().toISOString(),
-            new Date().toISOString(),
-            new Date().toISOString()
-          );
+        admitPlacementTestMember(coreDb, residentPackage.scope.workspaceId, 'usr_00000000-0000-7000-8000-000000000001', new Date(new Date().toISOString()));
         const post = () =>
           app.request(
             ...operationRequest(
@@ -22187,9 +22181,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     const fixture = await prepareNonmemberAdminWorkerStorage('admin_success');
     try {
       expect(
-        fixture.coreDb.sqlite
-          .prepare('SELECT 1 FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-          .get(fixture.workspaceId, fixture.adminUserId)
+        readOwnerMembershipRow(fixture.coreDb, fixture.workspaceId, fixture.adminUserId)
       ).toBeUndefined();
       await fixture.backend.materialize(fixture.environmentPackage, {
         sandboxBindingRef: factoryPackageBinding(fixture.coreDb, fixture.environmentPackage),

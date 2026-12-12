@@ -63,12 +63,13 @@ import { submitTestNanoHostWorkerLease } from './test-support/nanohost-worker-le
 import { admitTestNativeEnvironmentForRoot } from './test-support/native-environment.js';
 import { createNativeCommandTurn } from './test-support/native-task-admission.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import { readOwnerMembershipRows } from './test-support/workspace-membership-location.js';
 import { VaultBackendError } from './vault/vault-backend.js';
 import { getVaultGrant, revokeVaultGrant } from './vault/vault-grants.js';
 import { advanceActiveVaultReferenceVersion } from './vault/vault-references.js';
 import { createVaultUnlockState } from './vault/vault-unlock-state.js';
 import { listVaultUseRecords } from './vault/vault-use-records.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const serverId = 'shared-echo';
 const canary = 'synthetic-server-mcp-"quoted\\slash-canary';
@@ -1131,9 +1132,9 @@ describe('Server-shared MCP through governed Worker routes', () => {
       }
     }
     const membership = () =>
-      f.coreDb.sqlite
-        .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-        .all(worker.workspaceId, approvingUserId);
+      readOwnerMembershipRows(f.coreDb, worker.workspaceId).filter(
+        (row) => row.user_id === approvingUserId
+      );
     if (session) expect(membership()).toEqual([]);
     const resolutions = f.materialResolution.mock.calls.length;
     const contacts = f.upstream.methods.length;

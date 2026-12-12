@@ -40,12 +40,16 @@ import {
   FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID,
 } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import {
+  admitPlacementTestMember,
+  removePlacementTestMember,
+} from './test-support/workspace-membership-location.js';
 import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
 import {
   captureWorkspaceSourceFixture,
   readWorkspaceSourceFixture,
 } from './test-support/workspace-source.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const roots: string[] = [];
 const databases: ReturnType<typeof openCoreDb>[] = [];
@@ -792,22 +796,14 @@ function addMember(f: Awaited<ReturnType<typeof fixture>>): string {
       "INSERT INTO users (id, display_name, email, email_verified, created_at, updated_at, kind, status) VALUES (?, 'Fixture member', ?, false, ?, ?, 'human', 'active')"
     )
     .run(id, id, Date.now(), Date.now());
-  f.coreDb.sqlite
-    .prepare(
-      "INSERT INTO workspace_members (workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at) VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)"
-    )
-    .run(f.workspaceId, id, now, now, now);
+  admitPlacementTestMember(f.coreDb, f.workspaceId, id, new Date(now));
   return id;
 }
 
 /** Current membership revocation retains the required tombstone and lifecycle timestamps. */
 function removeMember(f: Awaited<ReturnType<typeof fixture>>, userId: string): void {
   const now = new Date().toISOString();
-  f.coreDb.sqlite
-    .prepare(
-      "UPDATE workspace_members SET status = 'removed', removed_at = ?, updated_at = ?, revision = revision + 1 WHERE workspace_id = ? AND user_id = ?"
-    )
-    .run(now, now, f.workspaceId, userId);
+  removePlacementTestMember(f.coreDb, f.workspaceId, userId, new Date(now));
 }
 
 /** Reads the base retained by the actual Workspace creator. */

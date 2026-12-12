@@ -101,6 +101,14 @@ import { operationRequest } from './test-support/operation-request.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import {
+  admitPlacementTestMember,
+  readAllOwnerMembershipRows,
+  readOwnerInvitationRows,
+  readOwnerMembershipRow,
+  readOwnerMembershipRows,
+  runPlacementMembershipSql,
+} from './test-support/workspace-membership-location.js';
+import {
   admittedWorkerStoragePurgeDecisions,
   createWorkerEnvironmentOperations,
 } from './worker-environments/worker-environment-operations.js';
@@ -164,9 +172,7 @@ it.each(['workspace', 'server-admin'] as const)(
         coreDb.sqlite
           .prepare('SELECT * FROM workspace_registry WHERE workspace_id = ?')
           .get(workspaceId),
-        coreDb.sqlite
-          .prepare('SELECT * FROM workspace_members WHERE workspace_id = ?')
-          .all(workspaceId),
+        readOwnerMembershipRows(coreDb, workspaceId),
       ];
       const homeRoot = join(dataRoot, 'workspaces', workspaceId);
       const homeBytes = () =>
@@ -2275,16 +2281,14 @@ it('terminates ordinary Workspace authority and retains exact Core tombstone lin
         .run(userId, userId, email, now, now);
     }
     const nowIso = new Date(now).toISOString();
-    coreDb.sqlite
-      .prepare(
-        `INSERT INTO workspace_members (
-          workspace_id, user_id, status, invitation_id,
-          joined_at, removed_at, revision, created_at, updated_at
-        ) VALUES (?, 'usr_00000000-0000-7d56-82f8-ec994b63859b', 'active', NULL, ?, NULL, 1, ?, ?)`
-      )
-      .run(workspace.id, nowIso, nowIso, nowIso);
-    coreDb.sqlite
-      .prepare(
+    admitPlacementTestMember(
+      coreDb,
+      workspace.id,
+      'usr_00000000-0000-7d56-82f8-ec994b63859b',
+      new Date(nowIso)
+    );
+    runPlacementMembershipSql(coreDb, workspace.id, (db) => {
+      db.prepare(
         `INSERT INTO workspace_invitations (
           invitation_id, workspace_id, invitee_user_id, inviter_user_id,
           status, expires_at, accepted_at, declined_at, revoked_at, revision, created_at, updated_at
@@ -2292,8 +2296,8 @@ it('terminates ordinary Workspace authority and retains exact Core tombstone lin
           'inv_00000000-0000-74df-bb9f-c7268d65b989', ?, 'usr_00000000-0000-7a9e-8345-2bce44a3dce0', 'usr_00000000-0000-7000-8000-000000000001',
           'pending', '2099-01-01T00:00:00.000Z', NULL, NULL, NULL, 1, ?, ?
         )`
-      )
-      .run(workspace.id, nowIso, nowIso);
+      ).run(workspace.id, nowIso, nowIso);
+    });
     expect(privateThread.privateOwnerUserId).toBe('usr_00000000-0000-7000-8000-000000000001');
     const canonicalWorkspaceRoot = join(dataRoot, 'workspaces', workspace.id);
     const requestId = '00000000-0000-4000-8000-000000000011';
@@ -2367,29 +2371,31 @@ it('terminates ordinary Workspace authority and retains exact Core tombstone lin
       revision: archived.revision + 1,
       status: 'deleted',
     });
+    const deletedOwner = readOwnerMembershipRow(
+      coreDb,
+      workspace.id,
+      'usr_00000000-0000-7000-8000-000000000001'
+    );
+    expect(deletedOwner ? { status: deletedOwner.status } : undefined).toEqual({
+      status: 'active',
+    });
+    const deletedMember = readOwnerMembershipRow(
+      coreDb,
+      workspace.id,
+      'usr_00000000-0000-7d56-82f8-ec994b63859b'
+    );
     expect(
-      coreDb.sqlite
-        .prepare(
-          `SELECT status
-           FROM workspace_members WHERE workspace_id = ? AND user_id = 'usr_00000000-0000-7000-8000-000000000001'`
-        )
-        .get(workspace.id)
-    ).toEqual({ status: 'active' });
-    expect(
-      coreDb.sqlite
-        .prepare(
-          `SELECT status, removed_at
-           FROM workspace_members WHERE workspace_id = ? AND user_id = 'usr_00000000-0000-7d56-82f8-ec994b63859b'`
-        )
-        .get(workspace.id)
+      deletedMember
+        ? { removed_at: deletedMember.removed_at, status: deletedMember.status }
+        : undefined
     ).toEqual({ removed_at: expect.any(String), status: 'removed' });
+    const deletedInvitation = readOwnerInvitationRows(coreDb, workspace.id).find(
+      (row) => row.invitation_id === 'inv_00000000-0000-74df-bb9f-c7268d65b989'
+    );
     expect(
-      coreDb.sqlite
-        .prepare(
-          `SELECT status, revoked_at
-           FROM workspace_invitations WHERE invitation_id = 'inv_00000000-0000-74df-bb9f-c7268d65b989'`
-        )
-        .get()
+      deletedInvitation
+        ? { revoked_at: deletedInvitation.revoked_at, status: deletedInvitation.status }
+        : undefined
     ).toEqual({ revoked_at: expect.any(String), status: 'revoked' });
     expect(
       coreDb.sqlite
@@ -2628,9 +2634,7 @@ it('refuses legacy reactivation with query-only Main and preserves the exact W8 
       registry: f.coreDb.sqlite
         .prepare('SELECT * FROM workspace_registry ORDER BY workspace_id')
         .all(),
-      members: f.coreDb.sqlite
-        .prepare('SELECT * FROM workspace_members ORDER BY workspace_id,user_id')
-        .all(),
+      members: readAllOwnerMembershipRows(f.coreDb),
       audit: f.coreDb.sqlite
         .prepare('SELECT * FROM audit_events WHERE workspace_id = ? ORDER BY audit_event_id')
         .all(f.workspace.id),

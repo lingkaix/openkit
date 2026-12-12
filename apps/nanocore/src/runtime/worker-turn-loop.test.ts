@@ -32,6 +32,10 @@ import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { openTestNativeWorkspace } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import {
+  admitPlacementTestMember,
+  removePlacementTestMember,
+} from '../test-support/workspace-membership-location.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import { resolveAgentEnvironmentPackage } from './agent-environment.js';
 import * as attempts from './execution-attempt-records.js';
@@ -333,14 +337,18 @@ describe('worker turn loop', () => {
         ) VALUES ('usr_00000000-0000-7f44-93c6-043af05a4ae7', 'Removed Worker', 'removed-worker@example.com', false, ?, ?, 'human')`
       )
       .run(now, now);
-    coreDb.sqlite
-      .prepare(
-        `INSERT INTO workspace_members (
-          workspace_id, user_id, status, invitation_id,
-          joined_at, removed_at, revision, created_at, updated_at
-        ) VALUES ('ws_00000000-0000-7000-8000-000000000001', 'usr_00000000-0000-7f44-93c6-043af05a4ae7', 'removed', NULL, ?, ?, 2, ?, ?)`
-      )
-      .run(timestamp, timestamp, timestamp, timestamp);
+    admitPlacementTestMember(
+      coreDb,
+      'ws_00000000-0000-7000-8000-000000000001',
+      'usr_00000000-0000-7f44-93c6-043af05a4ae7',
+      new Date(timestamp)
+    );
+    removePlacementTestMember(
+      coreDb,
+      'ws_00000000-0000-7000-8000-000000000001',
+      'usr_00000000-0000-7f44-93c6-043af05a4ae7',
+      new Date(timestamp)
+    );
     let reserveCalls = 0;
     let workerCalls = 0;
 

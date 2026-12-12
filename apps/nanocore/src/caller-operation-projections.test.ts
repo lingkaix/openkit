@@ -22,6 +22,11 @@ import { createApp } from './test-support/app.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import {
+  admitPlacementTestMember,
+  removePlacementTestMember,
+  runPlacementMembershipSql,
+} from './test-support/workspace-membership-location.js';
 
 const fixtures: Array<{ coreDb: ReturnType<typeof openCoreDb>; dataRoot: string }> = [];
 const timestamp = '2026-10-15T00:00:00.000Z';
@@ -522,23 +527,17 @@ describe('caller operation projections', () => {
       membershipStatus: 'active',
       accessCause: 'administrator',
     });
-    f.coreDb.sqlite
-      .prepare(`INSERT INTO workspace_members (
-      workspace_id, user_id, status, invitation_id, joined_at,
-      removed_at, revision, created_at, updated_at
-    ) VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)`)
-      .run(f.foreign.id, f.userId, timestamp, timestamp, timestamp);
+    admitPlacementTestMember(f.coreDb, f.foreign.id, f.userId, new Date(timestamp));
     for (const membershipStatus of ['active', 'removed', null]) {
       if (membershipStatus === 'removed')
-        f.coreDb.sqlite
-          .prepare(
-            "UPDATE workspace_members SET status='removed', removed_at=?, revision=7 WHERE workspace_id=? AND user_id=?"
-          )
-          .run(timestamp, f.foreign.id, f.userId);
+        removePlacementTestMember(f.coreDb, f.foreign.id, f.userId, new Date(timestamp));
       if (membershipStatus === null)
-        f.coreDb.sqlite
-          .prepare('DELETE FROM workspace_members WHERE workspace_id=? AND user_id=?')
-          .run(f.foreign.id, f.userId);
+        runPlacementMembershipSql(f.coreDb, f.foreign.id, (db) => {
+          db.prepare('DELETE FROM workspace_members WHERE workspace_id=? AND user_id=?').run(
+            f.foreign.id,
+            f.userId
+          );
+        });
       const response = await f.post('caller.read', { workspaceId: f.foreign.id }, headers);
       expect(response.status).toBe(403);
       expect(await response.text()).not.toContain('"counts"');

@@ -85,6 +85,7 @@ import { operationRequest } from './test-support/operation-request.js';
 import { resolveAgentEnvironmentPackage } from './test-support/prepared-agent-environment.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import { admitPlacementTestMember } from './test-support/workspace-membership-location.js';
 
 const fixtureGatewayRegistry = new ProviderRegistry([]);
 
@@ -2117,12 +2118,12 @@ describe('worker inference routes', () => {
         ).status
       ).toBe(200);
       const joinedAt = new Date().toISOString();
-      reloaded.sqlite
-        .prepare(`INSERT INTO workspace_members (
-        workspace_id, user_id, status, invitation_id, joined_at,
-        removed_at, revision, created_at, updated_at
-      ) VALUES ('ws_00000000-0000-7000-8000-000000000001', 'usr_00000000-0000-7e31-ad22-0a4ca76f76f3', 'active', NULL, ?, NULL, 1, ?, ?)`)
-        .run(joinedAt, joinedAt, joinedAt);
+      admitPlacementTestMember(
+        reloaded,
+        'ws_00000000-0000-7000-8000-000000000001',
+        'usr_00000000-0000-7e31-ad22-0a4ca76f76f3',
+        new Date(joinedAt)
+      );
       reloaded.sqlite
         .prepare(
           "UPDATE openkit_access_tokens SET status = 'revoked', revoked_at = ? WHERE token_id = ?"

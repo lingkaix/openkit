@@ -21,6 +21,7 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { admitPlacementTestMember } from '../test-support/workspace-membership-location.js';
 
 const PRIVATE_TITLE = 'Secret private mapping needle';
 const PRIVATE_TEXT = 'Secret private mapping content';
@@ -131,11 +132,12 @@ describe('Generative UI Thread audience', () => {
       )
       .run(now, now);
     const stamp = '2026-09-16T00:00:00.000Z';
-    coreDb.sqlite
-      .prepare(
-        `INSERT INTO workspace_members (workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at) VALUES (?, 'usr_00000000-0000-73d4-904a-d4c4b905df7c', 'active', NULL, ?, NULL, 1, ?, ?)`
-      )
-      .run(workspace.id, stamp, stamp, stamp);
+    admitPlacementTestMember(
+      coreDb,
+      workspace.id,
+      'usr_00000000-0000-73d4-904a-d4c4b905df7c',
+      new Date(stamp)
+    );
 
     const ownPrivateThread = await store.createThread(
       workspace.id,

@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -31,6 +31,7 @@ import {
 } from './control-store-worker-client.js';
 import { type CoreDb, openCoreDb } from './db.js';
 import { insertExternalTriggerAdmission } from './external-trigger-admissions.js';
+import { workspaceGenerationPath } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
@@ -96,6 +97,38 @@ afterEach(async () => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
+/** Reads membership from the selected Workspace generation. Registry stays on Core. */
+function readRetainedMembership(
+  corePath: string,
+  reader: Database.Database,
+  workspaceId: string,
+  table: 'workspace_members' | 'workspace_invitations'
+): Array<Record<string, unknown>> {
+  const suffix = '/server/db/core.sqlite';
+  if (!corePath.endsWith(suffix)) return [];
+  const generation = reader
+    .prepare('SELECT active_db_generation FROM workspace_registry WHERE workspace_id = ?')
+    .pluck()
+    .get(workspaceId);
+  if (typeof generation !== 'number') return [];
+  const dataRoot = corePath.slice(0, -suffix.length);
+  const generationPath = workspaceGenerationPath(
+    join(dataRoot, 'workspaces', workspaceId),
+    workspaceId,
+    generation
+  );
+  if (!existsSync(generationPath)) return [];
+  const sqlite = new Database(generationPath, { readonly: true, fileMustExist: true });
+  try {
+    const order = table === 'workspace_members' ? 'user_id' : 'invitation_id';
+    return sqlite
+      .prepare(`SELECT * FROM ${table} WHERE workspace_id = ? ORDER BY ${order}`)
+      .all(workspaceId) as Array<Record<string, unknown>>;
+  } finally {
+    sqlite.close();
+  }
+}
+
 /** Reads the actual complete SQL tuple on a separate read-only connection. */
 function retained(path: string, workspaceId: string) {
   const reader = new Database(path, { readonly: true, fileMustExist: true });
@@ -105,14 +138,8 @@ function retained(path: string, workspaceId: string) {
       registry: reader
         .prepare('SELECT * FROM workspace_registry WHERE workspace_id = ?')
         .get(workspaceId),
-      members: reader
-        .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? ORDER BY user_id')
-        .all(workspaceId) as Array<Record<string, unknown>>,
-      invitations: reader
-        .prepare(
-          'SELECT * FROM workspace_invitations WHERE workspace_id = ? ORDER BY invitation_id'
-        )
-        .all(workspaceId) as Array<Record<string, unknown>>,
+      members: readRetainedMembership(path, reader, workspaceId, 'workspace_members'),
+      invitations: readRetainedMembership(path, reader, workspaceId, 'workspace_invitations'),
       schedules: reader
         .prepare('SELECT * FROM recurring_schedules WHERE workspace_id = ? ORDER BY id')
         .all(workspaceId),

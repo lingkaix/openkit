@@ -72,9 +72,11 @@ import { createTestCoreDb, openTestNativeWorkspace } from '../test-support/store
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   acceptPlacementTestInvite,
+  admitPlacementTestMember,
   createPlacementTestAccount,
   createPlacementTestInvite,
   readMembershipLocationRows,
+  removePlacementTestMember,
 } from '../test-support/workspace-membership-location.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import {
@@ -248,6 +250,12 @@ function sha(bytes: string | Uint8Array): string {
 function rows(path: string, table: string): unknown[] {
   const db = new Database(path, { readonly: true, fileMustExist: true });
   try {
+    if (
+      (table === 'workspace_members' || table === 'workspace_invitations') &&
+      !db.prepare('SELECT 1 FROM sqlite_schema WHERE type = ? AND name = ?').get('table', table)
+    ) {
+      return [];
+    }
     return db.prepare(`SELECT * FROM "${table}" ORDER BY rowid`).all();
   } finally {
     db.close();
@@ -2392,27 +2400,21 @@ describe('D0-2 same-deployment restore', () => {
       revokeOpenKitAccessTokenRecord(core, f.credential.tokenId);
       const currentOwner = backupOwner === 'old-owner' ? allocateEntityId('usr') : f.ownerId;
       const changedAt = new Date().toISOString();
-      if (backupOwner === 'old-owner')
+      if (backupOwner === 'old-owner') {
         core.sqlite.transaction(() => {
           core.sqlite
             .prepare(`INSERT INTO users
         (id, kind, display_name, email, email_verified, created_at, updated_at, status)
         VALUES (?, 'human', 'Current owner', ?, 0, ?, ?, 'active')`)
             .run(currentOwner, `${currentOwner}@example.invalid`, Date.now(), Date.now());
-          core.sqlite
-            .prepare(`INSERT INTO workspace_members
-        (workspace_id,user_id,status,invitation_id,joined_at,removed_at,revision,created_at,updated_at)
-        VALUES (?,?,'active',NULL,?,NULL,1,?,?)`)
-            .run(workspaceId, currentOwner, changedAt, changedAt, changedAt);
-          core.sqlite
-            .prepare(`UPDATE workspace_registry SET owner_user_id=?, revision=revision+1, updated_at=?
-        WHERE workspace_id=?`)
-            .run(currentOwner, changedAt, workspaceId);
-          core.sqlite
-            .prepare(`UPDATE workspace_members SET status='removed', removed_at=?, revision=revision+1,
-        updated_at=? WHERE workspace_id=? AND user_id=?`)
-            .run(changedAt, changedAt, workspaceId, f.ownerId);
         })();
+        admitPlacementTestMember(core, workspaceId, currentOwner, new Date(changedAt));
+        core.sqlite
+          .prepare(`UPDATE workspace_registry SET owner_user_id=?, revision=revision+1, updated_at=?
+        WHERE workspace_id=?`)
+          .run(currentOwner, changedAt, workspaceId);
+        removePlacementTestMember(core, workspaceId, f.ownerId, new Date(changedAt));
+      }
       core.sqlite.close();
       const db = openWorkspaceDb(f.dataRoot, workspaceId);
       try {

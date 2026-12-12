@@ -39,6 +39,10 @@ import {
   readPublishedWorkspaceRevision,
   recordWorkspaceOwnerMembership,
 } from './test-support/workspace-membership.js';
+import {
+  admitPlacementTestMember,
+  removePlacementTestMember,
+} from './test-support/workspace-membership-location.js';
 
 const PAST_QUERY = 'cedarneedle';
 const CURRENT_QUERY = 'timelinebeacon';
@@ -139,12 +143,7 @@ async function fixture(queries: HistoryQuery[], privateSourceTurnOpen = false) {
      VALUES (?, ?, ?, false, ?, ?, 'human')`
     )
     .run(otherUserId, 'Other history owner', email, Date.now(), Date.now());
-  coreDb.sqlite
-    .prepare(
-      `INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
-     VALUES (?, ?, 'active', ?, 1, ?, ?)`
-    )
-    .run(workspace.id, otherUserId, stamp, stamp, stamp);
+  admitPlacementTestMember(coreDb, workspace.id, otherUserId, new Date(stamp));
 
   const requests: OpenAICompatibleResponsesRequest[] = [];
   const scriptErrors: unknown[] = [];
@@ -679,12 +678,7 @@ describe('Assistant history Tool through canonical Items and real R2', () => {
             text: 'Source content was revised before publication.',
           });
         } else {
-          f.coreDb.sqlite
-            .prepare(
-              `UPDATE workspace_members SET status = 'removed', removed_at = ?, revision = revision + 1
-             WHERE workspace_id = ? AND user_id = ?`
-            )
-            .run(new Date().toISOString(), f.selectors.workspaceId, LOCAL_USER_ID);
+          removePlacementTestMember(f.coreDb, f.selectors.workspaceId, LOCAL_USER_ID, new Date());
         }
         changed = true;
         expect(() => assertConversationRetrievalTraceReadable(readContext)).toThrow();

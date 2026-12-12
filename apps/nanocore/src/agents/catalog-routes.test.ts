@@ -22,6 +22,10 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import {
+  admitPlacementTestMember,
+  removePlacementTestMember,
+} from '../test-support/workspace-membership-location.js';
 
 describe('agent.list and agent.read operations', () => {
   it('opens only the authorized Workspace ids', async () => {
@@ -350,25 +354,26 @@ describe('agent.list and agent.read operations', () => {
                      'catalog-replacement@example.com', false, ?, ?, 'human')`
           )
           .run(Date.now(), Date.now());
-        coreDb.sqlite
-          .prepare(
-            `INSERT INTO workspace_members (
-              workspace_id, user_id, status, invitation_id,
-              joined_at, removed_at, revision, created_at, updated_at
-            ) VALUES (?, 'usr_00000000-0000-7cfc-ba59-df60b2f09c20', 'active', NULL, ?, NULL, 1, ?, ?)`
-          )
-          .run(allowedWorkspace.id, transferredAt, transferredAt, transferredAt);
-        coreDb.sqlite
-          .prepare(
-            `UPDATE workspace_registry
+      })();
+      admitPlacementTestMember(
+        coreDb,
+        allowedWorkspace.id,
+        'usr_00000000-0000-7cfc-ba59-df60b2f09c20',
+        new Date(transferredAt)
+      );
+      coreDb.sqlite
+        .prepare(
+          `UPDATE workspace_registry
              SET owner_user_id = 'usr_00000000-0000-7cfc-ba59-df60b2f09c20', revision = revision + 1, updated_at = ?
              WHERE workspace_id = ?`
-          )
-          .run(transferredAt, allowedWorkspace.id);
-        coreDb.sqlite
-          .prepare('DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-          .run(allowedWorkspace.id, 'usr_00000000-0000-7000-8000-000000000001');
-      })();
+        )
+        .run(transferredAt, allowedWorkspace.id);
+      removePlacementTestMember(
+        coreDb,
+        allowedWorkspace.id,
+        'usr_00000000-0000-7000-8000-000000000001',
+        new Date(transferredAt)
+      );
 
       for (const token of [workspace, readonly]) {
         const headers = { authorization: `Bearer ${token.secret}` };
