@@ -13,7 +13,7 @@ Inputs: source intent, decisions, the proposal or work state, the actual artifac
 
 Leading words: Essential versus Accidental Complexity; Closure property; Additivity and data-directed design; YAGNI; Chesterton's Fence; Open-Closed Principle at an existing variation point; Tolerant Reader.
 
-Root rules that this role applies most: H-8.
+Root rules that this role applies most: H-8, W-13.
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|

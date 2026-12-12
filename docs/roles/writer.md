@@ -13,7 +13,7 @@ Inputs: AGENTS.md, the owning vocabulary (T-5: the owning Core document for a pr
 
 Leading words: Single Source of Truth and normalization; the clean-room rebuild; Chesterton's Fence; Traceability; Design by Contract; Diataxis.
 
-Root rules that this role applies most: T-1, T-3, T-5, T-6, H-2, R-3, P-12, P-13.
+Root rules that this role applies most: T-1, T-3, T-5, T-6, H-2, R-3, P-12, P-13, T-7.
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|

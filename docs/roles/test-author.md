@@ -13,7 +13,7 @@ Inputs: the build input regime (AGENTS.md P-7c), plus the owner of each side of 
 
 Leading words: Test Oracle; Seam and gray-box testing; Test Data Builder; Characterization Test; Invariant and property-based testing; Mutation Testing; Fault Injection; Specification by Example.
 
-Root rules that this role applies most: V-3, V-5, V-7, V-8, Q-3, P-2, P-18.
+Root rules that this role applies most: V-3, V-5, V-7, V-8, Q-3, P-2, P-18, W-13, W-14.
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
