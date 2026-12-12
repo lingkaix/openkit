@@ -16,6 +16,7 @@ export function admitTestThreadRun(
   agentSessionId: string,
   launch: {
     attemptId?: string;
+    harnessKind?: string;
     environmentPackageSnapshotId: string;
     retainedStorage: { storageRef: string; workSlotRef: string; attachmentGeneration: number };
   }
@@ -33,7 +34,7 @@ export function admitTestThreadRun(
     incarnationId: 'sandbox',
     harnessInstanceId: 'harness',
     bindingId: 'binding',
-    harnessKind: 'opencode',
+    harnessKind: launch.harnessKind ?? 'opencode',
     operationId: '1'.repeat(64),
     sequence: 1,
     claimDigest: `sha256:${'a'.repeat(64)}`,
@@ -92,6 +93,7 @@ export function admitTestWorkerTurn(
   try {
     db.sqlite.transaction(() =>
       admitTestThreadRun(db, turn.threadId, turn.id, launchId, {
+        harnessKind: options.harnessKind ?? 'opencode',
         attemptId: options.attemptId ?? testEntityId('attempt', turn.id),
         environmentPackageSnapshotId: options.environmentPackageSnapshotId ?? `aepsnap_${turn.id}`,
         retainedStorage: options.retainedStorage ?? {

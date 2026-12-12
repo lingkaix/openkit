@@ -2,11 +2,10 @@
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { TurnSchema, workspaceIdForOwner } from '@openkit/protocol';
+import { workspaceIdForOwner } from '@openkit/protocol';
 import { expect, it, vi } from 'vitest';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
-import { AgentSessionRecordSchema } from '../storage/workspace-file-records.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import {
   createDemoWorkspaceForUser,
@@ -19,6 +18,7 @@ import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-us
 import { transitionTestNativeRuntimeTargetFields } from '../test-support/native-environment.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { createTestStore, disposeTestStore } from '../test-support/store.js';
+import { admitTestThreadRun } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import { resolveAgentEnvironmentPackage } from './agent-environment.js';
@@ -75,28 +75,35 @@ it.each([
       const store = createTestStore({ dataRoot });
       const demo = createDemoWorkspaceForUser(FIXTURE_LOCAL_USER_ID);
       const oldSessionId = testEntityId('as', 'resume-old-codex');
-      const failedSessionId = testEntityId('as', 'resume-failed-opencode');
       const timestamp = '2026-10-17T15:00:00.000Z';
       const actor = { kind: 'user' as const, id: FIXTURE_LOCAL_USER_ID };
       const storage = {
         storageRef: 'wst_00000000-0000-7ac8-9f6c-13552db6aa87',
         workSlotRef: workerStorageDefaultWorkSlotRef(DEMO_WORKSPACE_ID, DEMO_THREAD_ID),
       };
+      await store.importWorkspaceSnapshot({
+        workspace: demo.workspace,
+        threads: [demo.thread],
+        knowledge: demo.knowledge,
+        turns: [],
+        itemRevisions: [],
+        artifacts: [],
+        turnEvents: [],
+        notebookInitialization: {
+          requestId: '00000000-0000-4000-8000-000000000390',
+          producer: actor,
+          instructionReference: 'test-fixture:retained-native-resume-history',
+        },
+        initialNotebookFiles: Object.fromEntries(
+          demo.knowledge.map((page) => [page.path, page.content])
+        ),
+      });
       const oldTurn = oldAgentId
-        ? TurnSchema.parse({
-            id: testEntityId('tu', 'resume-old-turn'),
-            owner: demo.thread.owner,
-            threadId: DEMO_THREAD_ID,
-            triggerActor: actor,
+        ? await store.createTurn(DEMO_WORKSPACE_ID, DEMO_THREAD_ID, 'Earlier work', actor, null, {
+            status: 'pending',
             agentId: oldAgentId,
-            agentSessionId: oldSessionId,
-            items: [],
-            status: 'completed',
-            error: null,
-            configVersion: null,
+            executorKind: 'worker',
             startedAt: timestamp,
-            completedAt: timestamp,
-            durationMs: 0,
           })
         : null;
       const oldPackage = oldTurn
@@ -112,83 +119,6 @@ it.each([
             workspaceRoots: [],
           })
         : null;
-      const failedTurn = TurnSchema.parse({
-        id: testEntityId('tu', 'resume-failed-turn'),
-        owner: demo.thread.owner,
-        threadId: DEMO_THREAD_ID,
-        triggerActor: actor,
-        agentId: 'agent_opencode_server',
-        agentSessionId: failedSessionId,
-        items: [],
-        status: 'failed',
-        error: {
-          code: 'worker_preparation_failed',
-          message: 'Preparation failed before native open.',
-        },
-        configVersion: null,
-        startedAt: '2026-10-17T15:01:00.000Z',
-        completedAt: '2026-10-17T15:02:00.000Z',
-        durationMs: 60_000,
-      });
-      const historicalSession = {
-        workspaceId: DEMO_WORKSPACE_ID,
-        threadId: DEMO_THREAD_ID,
-        configVersion: null,
-        environmentPackageSnapshotId: null,
-        nativeHandleDigest: null,
-        retainedStorage: null,
-        policySnapshotId: null,
-        sessionCompatibilityKey: null,
-        sandboxSummary: null,
-        stale: false,
-        workspaceRoots: [],
-      };
-      // Import authored retained history, not live worker completion or physical release proof.
-      // The later failed preparation captured no package or native reference; selection must walk past it.
-      await store.importWorkspaceSnapshot({
-        workspace: demo.workspace,
-        threads: [demo.thread],
-        knowledge: demo.knowledge,
-        turns: [...(oldTurn ? [oldTurn] : []), failedTurn],
-        itemRevisions: [],
-        artifacts: [],
-        agentSessions: [
-          ...(oldPackage
-            ? [
-                AgentSessionRecordSchema.parse({
-                  ...historicalSession,
-                  id: oldSessionId,
-                  agentId: oldAgentId,
-                  environmentPackageSnapshotId: oldPackage.snapshotId,
-                  status: 'closed',
-                  message: null,
-                  nativeHandleDigest: 'a'.repeat(64),
-                  retainedStorage: storage,
-                  createdAt: timestamp,
-                  updatedAt: timestamp,
-                }),
-              ]
-            : []),
-          AgentSessionRecordSchema.parse({
-            ...historicalSession,
-            id: failedSessionId,
-            agentId: 'agent_opencode_server',
-            status: 'failed',
-            message: failedTurn.error!.message,
-            createdAt: failedTurn.startedAt,
-            updatedAt: failedTurn.completedAt,
-          }),
-        ],
-        turnEvents: [],
-        notebookInitialization: {
-          requestId: '00000000-0000-4000-8000-000000000390',
-          producer: actor,
-          instructionReference: 'test-fixture:retained-native-resume-history',
-        },
-        initialNotebookFiles: Object.fromEntries(
-          demo.knowledge.map((page) => [page.path, page.content])
-        ),
-      });
       recordWorkspaceOwnerMembership({
         coreDb,
         workspaceId: DEMO_WORKSPACE_ID,
@@ -202,23 +132,43 @@ it.each([
             environmentPackage: oldPackage,
             createdAt: timestamp,
           });
+          const run = admitTestThreadRun(workspaceDb, DEMO_THREAD_ID, oldTurn!.id, oldSessionId, {
+            harnessKind: oldAdapter,
+            environmentPackageSnapshotId: oldPackage.snapshotId,
+            retainedStorage: { ...storage, attachmentGeneration: 1 },
+          });
+          run.report('a'.repeat(64));
+          run.finish();
         } finally {
           workspaceDb.sqlite.close();
         }
       }
-      expect(store.getAgentSession(failedSessionId)).toMatchObject({
+      const failedTurn = await store.createTurn(
+        DEMO_WORKSPACE_ID,
+        DEMO_THREAD_ID,
+        'Preparation failure',
+        actor,
+        null,
+        { status: 'pending', agentId: 'agent_opencode_server', executorKind: 'worker' }
+      );
+      await store.updateTurn(failedTurn.id, {
         status: 'failed',
-        environmentPackageSnapshotId: null,
-        nativeHandleDigest: null,
+        completedAt: new Date().toISOString(),
+        error: {
+          code: 'worker_preparation_failed',
+          message: 'Preparation failed before native open.',
+        },
       });
+      expect(store.getTurnLineage(failedTurn)?.launchId).toBeNull();
 
       const turn = await store.createTurn(
         DEMO_WORKSPACE_ID,
         DEMO_THREAD_ID,
         'Try OpenCode again',
-        actor
+        actor,
+        null,
+        { status: 'pending', agentId: 'agent_opencode_server', executorKind: 'worker' }
       );
-      await store.updateTurn(turn.id, { agentId: 'agent_opencode_server' });
       const agentSessionId = testEntityId('as', 'resume-next-opencode');
       const attemptId = testEntityId('attempt', 'resume-next-attempt');
       const bindingRef = `fixture-binding:${turn.id}`;
@@ -271,7 +221,7 @@ it.each([
         planSession: (pkg) => ({
           agentSessionId: pkg.scope.agentSessionId,
           backendKind: 'openshell',
-          backendSessionId: `fixture-${pkg.scope.agentSessionId}`,
+          backendSessionId: testEntityId('sbxi', pkg.scope.agentSessionId),
           deploymentId: 'deployment_fake_executor',
           packageSnapshotId: pkg.snapshotId,
           runtimeTargetId: 'runtime-target-test',
