@@ -38,7 +38,6 @@ import type { ExecutionJournalIntent } from '../runtime/execution-step-journal.j
 import { requireHarnessLoginBinding } from '../runtime/harness-login-authority.js';
 
 import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
-import { nanoHostBackendSessionId } from '../runtime/nanohost-effect-identity.js';
 import {
   claimNanoHostIdleSandboxDrain,
   restoreNanoHostSandboxAdmissionIfSafe,
@@ -94,6 +93,7 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
+import { fixtureSandboxIdentity as nanoHostBackendSessionId } from '../test-support/sandbox-identity.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { createTestWorkspaceDb, disposeTestStore } from '../test-support/store.js';

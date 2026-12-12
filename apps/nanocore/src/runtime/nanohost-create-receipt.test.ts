@@ -20,6 +20,10 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
 import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import {
+  fixtureSandboxIdentity as nanoHostBackendSessionId,
+  fixtureSandboxIdentity as nanoHostSandboxId,
+} from '../test-support/sandbox-identity.js';
+import {
   readTestNanoHostSandboxOriginEpoch,
   setTestNanoHostSandboxSlots,
   testVolumeAllocation,
@@ -31,11 +35,7 @@ import {
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
 import * as attempts from './execution-attempts.js';
 import { bindCreateReceiptRecovery } from './nanohost-create-settlement.js';
-import {
-  createNanoHostEffectRequest,
-  nanoHostBackendSessionId,
-  nanoHostSandboxId,
-} from './nanohost-effect-identity.js';
+import { createNanoHostEffectRequest } from './nanohost-effect-identity.js';
 import {
   createNanoHostSessionDispatch,
   registerNanoHostSessionEffectRoutes,

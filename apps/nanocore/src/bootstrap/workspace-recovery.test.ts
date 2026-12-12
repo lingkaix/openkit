@@ -29,7 +29,6 @@ import {
   nanoHostHarnessCompatibilityKey,
   nanoHostSandboxCompatibilityKey,
 } from '../runtime/nanohost-compatibility.js';
-import { nanoHostBackendSessionId } from '../runtime/nanohost-effect-identity.js';
 import {
   createNanoHostHarnessRuntime,
   deriveNanoHostAgentSessionCompatibilityKey,
@@ -71,6 +70,7 @@ import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-supp
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
+import { fixtureSandboxIdentity as nanoHostBackendSessionId } from '../test-support/sandbox-identity.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 

@@ -134,6 +134,23 @@ export const DeploymentIdSchema = z.string().regex(entityIdPattern('dep'));
 /** Full authority-bearing identity of one NanoHost physical Epoch. */
 export const NanoHostPhysicalEpochSchema = z.string().regex(entityIdPattern('hepoch'));
 
+/**
+ * Reads the full Sandbox incarnation retained in the original Native backend binding.
+ * The suffix distinguishes per-package sessions that use the same physical Sandbox.
+ */
+export function nanoHostIncarnationIdFromBackendSessionId(backendSessionId: string): string {
+  if (isEntityId('sbxi', backendSessionId)) return backendSessionId;
+  // Read the pre-cut retained form only. Its suffix is opaque evidence, never an address.
+  const separator = backendSessionId.lastIndexOf('-');
+  const incarnationId = backendSessionId.slice(0, separator);
+  if (
+    !isEntityId('sbxi', incarnationId) ||
+    !/^[0-9a-f]{16}$/.test(backendSessionId.slice(separator + 1))
+  )
+    throw new Error('NanoHost backend session identity is invalid.');
+  return incarnationId;
+}
+
 /** Full authority-bearing identity of one Sandbox incarnation. */
 export const SandboxIncarnationIdSchema = z.string().regex(entityIdPattern('sbxi'));
 
@@ -175,7 +192,7 @@ export const SandboxPhysicalStopResultSchema = z.discriminatedUnion('state', [
     state: z.literal('deleted'),
     proofKind: z.enum(['exact', 'epoch-fenced']),
     incarnationId: SandboxIncarnationIdSchema,
-    sandboxId: z.string().regex(/^nh-[a-z2-7]{16}$/),
+    sandboxId: z.union([SandboxIncarnationIdSchema, z.string().regex(/^nh-[a-z2-7]{16}$/)]),
     originPhysicalEpoch: NanoHostPhysicalEpochSchema,
     observingPhysicalEpoch: NanoHostPhysicalEpochSchema,
     // A stop without the original writer observation cannot authorize attachment release.

@@ -35,11 +35,7 @@ import type {
   ExecutionJournalSpan,
 } from '../runtime/execution-step-journal.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
-import {
-  createNanoHostEffectRequest,
-  nanoHostBackendSessionId,
-  nanoHostSandboxId,
-} from '../runtime/nanohost-effect-identity.js';
+import { createNanoHostEffectRequest } from '../runtime/nanohost-effect-identity.js';
 import {
   createNanoHostHarnessRuntime,
   drainNanoHostSandboxAdmission,
@@ -60,6 +56,10 @@ import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-supp
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
+import {
+  fixtureSandboxIdentity as nanoHostBackendSessionId,
+  fixtureSandboxIdentity as nanoHostSandboxId,
+} from '../test-support/sandbox-identity.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';

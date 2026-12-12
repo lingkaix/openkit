@@ -394,7 +394,7 @@ pub(crate) async fn observe_readiness_containers(
             let text = |key: &str| labels.get(key).map(String::as_str);
             let role = text("openshell.ai/isolation-role");
             if text("openshell.ai/managed-by") != Some("openshell")
-                || text("openshell.ai/sandbox-namespace") != Some("default")
+                || text("openshell.ai/sandbox-namespace") != Some(crate::openshell_address::GATEWAY_WORKSPACE)
                 || !matches!(role, Some("identity" | "staging" | "sandbox" | "supervisor"))
             {
                 return Err("Sandbox Docker census cannot attribute a container");

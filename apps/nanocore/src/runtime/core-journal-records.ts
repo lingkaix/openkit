@@ -31,7 +31,6 @@ import type {
   ExecutionJournalSpan,
   ExecutionStepRef,
 } from './execution-step-journal.js';
-import { nanoHostSandboxId } from './nanohost-effect-identity.js';
 
 /** Builds only local Core acknowledgement/recovery decisions, never contact or retry authority. */
 export function localCoreJournalIntent(input: {
@@ -315,7 +314,7 @@ export function isIdleDeleteReceiptFor(
     original.control.target.allocationRef === original.carriage.bindingRef &&
     isDeepStrictEqual(original.control.physicalFenceRefs, [observer.physicalEpoch]) &&
     (!('state' in result) ||
-      (result.sandboxId === nanoHostSandboxId(result.incarnationId) &&
+      ((result.sandboxId === result.incarnationId || /^nh-[a-z2-7]{16}$/.test(result.sandboxId)) &&
         result.originPhysicalEpoch === observer.physicalEpoch &&
         result.observingPhysicalEpoch === observer.physicalEpoch &&
         original.control.inputRefs.at(-1) ===

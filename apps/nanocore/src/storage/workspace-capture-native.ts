@@ -31,6 +31,21 @@ import {
   recordWorkspaceCaptureRecovery,
 } from './workspace-reconciliation-records.js';
 
+/** Reads the pinned source bytes of a pre-cut capture, including a warm member's creator. */
+export function readRetainedCaptureSandboxId(
+  native: CoreDb['sqlite'],
+  member: Parameters<typeof readNanoHostCreatorForSession>[1]
+): string {
+  const placement =
+    member.originalPlacement ??
+    readNanoHostCreatorForSession({ sqlite: native }, member)?.originalPlacement;
+  if (!placement)
+    throw new WorkspaceCaptureRecoveryRequired(
+      'Workspace capture lacks its original Sandbox placement.'
+    );
+  return placement.sandboxId;
+}
+
 /** Reads only the original identity-derived immutable source after admitted predecessors, before SQL. */
 export async function prepareWorkspaceCapture(
   db: WorkspaceDb,
@@ -99,7 +114,7 @@ function requireIdleCaptureAttachment(
     !creator ||
     !placement ||
     !liveMember ||
-    placement.sandboxId !== input.identity.sandboxId ||
+    placement.incarnationId !== input.identity.sandboxId ||
     placement.attachment.kind !== 'attached' ||
     placement.attachment.storageRef !== input.identity.storageRef ||
     placement.attachment.attachmentGeneration !== input.identity.attachmentGeneration

@@ -26,16 +26,25 @@ export const CreateReceiptOutcomeSchema = z.discriminatedUnion('kind', [
 /** Complete compact disposition for journal consumption and storage verification. */
 export type CreateReceiptOutcome = z.infer<typeof CreateReceiptOutcomeSchema>;
 
+// The Host owns these opaque diagnostics. They never grant Core placement authority.
+const hostBinding = z.object({
+  locator: z.string().regex(/^nh-[a-z2-7]{16}$/),
+  backendSessionId: identity,
+  mappingVersion: z.literal(1),
+});
+
 /** Live results carry the same compact outcome under their fixed effect path. */
 export const CreateReceiptLiveResultSchema = z.union([
   z.strictObject({
     requestId: NanoHostSha256Schema,
     state: z.literal('created'),
+    hostBinding: hostBinding.optional(),
     outcomeDigest: digest,
   }),
   z.strictObject({
     requestId: NanoHostSha256Schema,
     failureCode: z.literal('effect_failed'),
+    hostBinding: hostBinding.optional(),
     storageEvidence,
     outcomeDigest: digest,
   }),
@@ -61,7 +70,7 @@ const receipt = z.strictObject({
   storageRef: identity,
   attachmentGeneration: generation,
   outcome: CreateReceiptOutcomeSchema.nullable(),
-  extensions: z.record(z.string(), z.unknown()),
+  extensions: z.object({ hostBinding: hostBinding.optional() }).passthrough(),
 });
 
 /** A requested lookup. Only a settled record carries a Create disposition. */

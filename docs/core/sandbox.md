@@ -73,7 +73,7 @@ Sandbox does not decide whether an action should be allowed. It limits what exec
 
 A Sandbox is a physical isolation boundary that holds a complete working environment for a long time. Several Workers of different Harnesses can work in it together.
 
-- **Sandbox incarnation.** One physical realization of a Sandbox. Core issues its ID once and never reuses it. A wake makes a new incarnation. Every lifecycle operation is keyed by the incarnation ID.
+- **Sandbox incarnation.** One physical realization of a Sandbox. Core issues its ID once and never reuses it. A wake makes a new incarnation. Every lifecycle operation is keyed by the incarnation ID. Only NanoHost maps the full `sbxi_` ID to the private OpenShell locator and the per-package backend binding. Its Create receipt reports both as evidence. Core never selects by either value. The [retained format register](retained-format-register.json) owns the v1 mapping and labels.
 - **Worker incarnation.** One process tree that the Worker Shim started for one authorized start order. It is the runtime host instance of a Harness handle in [Runtime Model](runtime-model.md#runtime-placement-boundaries). Where this document says "a Worker" in a Sandbox, it means a Worker incarnation. Core issues the Worker ID once, before it sends the order. The shim realizes that ID at most once. A stopped Worker never starts again under its ID; a restart is a new Worker. An Sandbox participant has at most one live Worker. The adapter declares how many Sandbox participants one Worker carries.
 - **Worker Shim.** The one control process of OpenKit inside a Sandbox incarnation. It starts once for an incarnation ID, and a second start is refused. It connects outbound to Core, converges on the desired set of Workers that Core sends, and reports a full inventory. It is inside the trust domain of the Sandbox, so its reports are evidence.
 - **Environment provider.** The owner outside the Sandbox that keeps an incarnation present or absent, reports its inventory, and owns its edge and its Volume. It declares its absence proof: exact inside an execution-substrate epoch, or by renewal of the epoch only.
@@ -139,7 +139,7 @@ Draining is a degraded mode of a Sandbox incarnation. It is accepted explicitly,
 5. The recycle stops the incarnation from outside and proves the absence of every process in it. Core settles each sibling by its own key from its own evidence.
 6. Queued Turns of the Threads in that Sandbox run after the wake.
 
-If no sibling attempt in the admitted set is eligible to finish, Core recycles at once. Core also recycles at once if the fence is ineffective for the unproved Worker or if the Sandbox owner or an administrator orders it. In v0.2.0 each Sandbox has one Host slot and one Worker, so Core orders recycle immediately on an unproved stop (`legacy:docs/specs/20260703-durable_scheduler_design.md`, `legacy:docs/specs/20260703-durable_scheduler_design.md`). When co-residency is enabled, eligible sibling attempts may finish before the drain cutoff. Acceptance distinguishes those profiles (`legacy:docs/specs/20260703-durable_scheduler_design.md`).
+If no sibling attempt in the admitted set is eligible to finish, Core recycles at once. Core also recycles at once if the fence is ineffective for the unproved Worker or if the Sandbox owner or an administrator orders it. In a configuration with one Worker per Sandbox, Core orders recycle immediately on an unproved stop (`legacy:docs/specs/20260703-durable_scheduler_design.md`, `legacy:docs/specs/20260703-durable_scheduler_design.md`). When co-residency is enabled, eligible sibling attempts may finish before the drain cutoff. Acceptance distinguishes those profiles (`legacy:docs/specs/20260703-durable_scheduler_design.md`).
 
 The drain bounds the time until Core orders the recycle. It does not prove that sibling work completes. During the drain the unproved Worker still shares one OS user and one filesystem with its siblings, so it can change their work trees, caches and local services. An owner who does not accept this uses the restricted placement.
 
@@ -216,7 +216,7 @@ The slot paths and access envelope are sandbox constraints.
 
 Files in declared source/output slots follow their synchronization owners. Generic retained working volumes also contain arbitrary working data outside Git, Artifact or synchronization inventories; slot refresh MUST NOT erase that data.
 
-When a backend cannot change mount paths, working directories, provider-visible process environment, or static filesystem policy after sandbox start, Core must choose a replacement sandbox rather than pretending the running sandbox changed.
+Core replaces the incarnation on a change to mount paths, working directories, provider-visible process environment or static filesystem policy unless the provider declares that exact change live and proves application to the original incarnation. A gateway configuration update or provider attach API alone proves no change to a running Worker. The stock profile keeps these inputs static.
 
 Live native egress update is post-rc2; a native policy change recycles the Sandbox.
 

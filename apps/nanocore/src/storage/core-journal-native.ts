@@ -118,7 +118,6 @@ import {
   createNanoHostEffectRequest,
   type NanoHostCreatorSession,
   nanoHostIncarnationIdFromBackendSessionId,
-  nanoHostSandboxIdFromBackendSessionId,
   workerEnvironmentEffectRequestId,
 } from '../runtime/nanohost-effect-identity.js';
 import {
@@ -4171,7 +4170,7 @@ export function reserveCoreIdleCleanupInDb(
       'Core idle cleanup immutable package actor or physical lineage conflicts.'
     );
 
-  const sandboxId = nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId);
+  const sandboxId = nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId);
   const resident = native
     .prepare(`SELECT sandbox_runtime_id AS id, drain_state AS drain FROM sandbox_runtime_records
       WHERE sandbox_binding_ref = ? AND runtime_target_id = ? AND origin_physical_epoch = ?
@@ -4403,7 +4402,7 @@ function requireReleaseRefusalHandoff(
     if (!creator) throw new CoreJournalRefusal('Sandbox handoff has no original Sandbox creator.');
     const request = createNanoHostEffectRequest(creator, creator.attemptId, 'sandbox.delete', {
       attemptId: creator.attemptId,
-      sandboxId: nanoHostSandboxIdFromBackendSessionId(creator.backendSessionId),
+      sandboxId: nanoHostIncarnationIdFromBackendSessionId(creator.backendSessionId),
     });
     const original = readExecutionJournalInvocation(db, {
       execution: { owner: { kind: 'server' }, executionId: `idle-cleanup:${request.requestId}` },
@@ -6070,7 +6069,9 @@ export function retainOriginalNanoHostStopInWorkspace(
         throw new ControlProductPreconditionError();
     } else {
       const target = getNanoHostRuntimeTarget({ sqlite: native }, original.session.runtimeTargetId);
-      const sandboxId = nanoHostSandboxIdFromBackendSessionId(original.session.backendSessionId);
+      const sandboxId = nanoHostIncarnationIdFromBackendSessionId(
+        original.session.backendSessionId
+      );
       // A member's retained Stop names the incarnation's Delete, which its creator keys.
       const creator = readNanoHostCreatorForSession({ sqlite: native }, original.session);
       const selected =

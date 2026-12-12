@@ -169,7 +169,7 @@ export interface NanoHostLossEvent {
   readonly targetId: string;
   readonly lostPhysicalEpoch: string | null;
   readonly observedAt: string;
-  readonly survivingSandboxLocators?: readonly string[] | undefined;
+  readonly survivingIncarnations?: readonly string[] | undefined;
 }
 
 /** Applies one original target transition inside its owner's admitted transaction. */
@@ -791,7 +791,7 @@ export function upsertNanoHostRuntimeTarget(
           targetId: input.targetId,
           lostPhysicalEpoch: input.physicalEpoch,
           observedAt: input.observedAt,
-          survivingSandboxLocators: input.liveSandboxes,
+          survivingIncarnations: input.liveSandboxes,
         });
       }
       const update = owner.sqlite

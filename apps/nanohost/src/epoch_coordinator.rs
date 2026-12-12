@@ -2295,13 +2295,13 @@ impl EpochCoordinator {
             // Omit an unverified survivor, not its reservation. Core quarantines the original.
             if item.ready && ledger_matches && entry.stop_deadline.is_none()
                 && receipts.confirms_live_create(
-                    &entry.original_request, &entry.attempt, name, &entry.storage,
+                    &entry.original_request, &entry.attempt, &entry.id, &entry.storage,
                 )
                 && volumes == entry.storage.targets.len()
                 && actual_mounts.len() == expected_mounts && actual_mounts == reported_mounts
                 && carrier.is_none_or(|carrier| carrier.verify_mounts(&item.mounts).is_ok())
             {
-                live_sandboxes.push(name.clone());
+                live_sandboxes.push(entry.id.clone());
             }
         }
         if live_sandboxes.is_empty() && live_mounts.is_empty()
@@ -2373,7 +2373,7 @@ impl EpochCoordinator {
         }
     }
 
-    fn incarnation_id_for_name(&self, name: &str) -> Option<&str> {
+    pub(crate) fn incarnation_id_for_name(&self, name: &str) -> Option<&str> {
         self.incarnation_bindings()?.admitted_slots.values().find_map(|entry| {
             (crate::openshell_address::sandbox_name(&entry.id).as_deref() == Ok(name))
                 .then_some(entry.id.as_str())
@@ -2398,7 +2398,9 @@ impl EpochCoordinator {
             return Err(AddressError::Conflict);
         }
         let scope = self.incarnation_scope();
-        let mut rows = [IncarnationRow {
+        let mut rows: Vec<_> = bindings.admitted_slots.values().chain(bindings.stopped.values())
+            .map(|entry| self.incarnation_row(entry)).collect();
+        rows.push(IncarnationRow {
             scope,
             incarnation: id,
             mapping_version: 1,
@@ -2406,7 +2408,7 @@ impl EpochCoordinator {
             native_id: None,
             attachment_generation: storage.attachment_generation,
             stopped: false,
-        }];
+        });
         let address = BoundAddress::from_rows(scope, &mut rows, id)?;
         if address.name() != request.sandbox_id() {
             return Err(AddressError::Conflict);
@@ -2460,7 +2462,7 @@ impl EpochCoordinator {
     fn incarnation_scope(&self) -> crate::openshell_address::ProviderScope<'_> {
         crate::openshell_address::ProviderScope {
             gateway: self.client.endpoint(),
-            workspace: "default",
+            workspace: crate::openshell_address::GATEWAY_WORKSPACE,
             host_epoch: &self.physical_epoch,
         }
     }
@@ -3102,7 +3104,7 @@ impl EpochCoordinator {
     pub(crate) async fn admitted_collection_fixture(root: &Path) -> (Self, PathBuf) {
         use crate::persistent_volume::{StorageTargetBinding, tests::stored_layout};
 
-        let id = "sbxi_00000000-0000-7000-8000-000000000001";
+        let id = Self::COLLECTION_FIXTURE_ID;
         let name = Self::COLLECTION_FIXTURE_NAME;
         assert_eq!(
             crate::openshell_address::sandbox_name(id).as_deref(),
@@ -3146,6 +3148,9 @@ impl EpochCoordinator {
         coordinator.current_sandbox = Some(sandbox);
         (coordinator, worktree)
     }
+
+    #[cfg(test)]
+    pub(crate) const COLLECTION_FIXTURE_ID: &str = "sbxi_00000000-0000-7000-8000-000000000001";
 
     #[cfg(test)]
     pub(crate) const COLLECTION_FIXTURE_NAME: &str = "nh-asjzlhxwhcrey2dr";
@@ -3621,7 +3626,12 @@ impl EpochCoordinator {
         let routes = bootstrap.as_ref().map(|_| self.route_projection.clone());
         let outcome = tokio::task::block_in_place(|| {
             self.runtime.block_on(self.client.execute_lifecycle_effect(
-                request, None, bridge, bootstrap, routes, None,
+                request,
+                #[cfg(test)]
+                None,
+                bridge, bootstrap, routes,
+                #[cfg(test)]
+                None,
             ))
         }).map_err(|_| "bridge result unavailable")?;
         let state = match outcome {
@@ -4180,7 +4190,7 @@ impl EpochCoordinator {
         });
         match result {
             Ok(proof) => Ok(
-                serde_json::json!({"byteLength": file.length(), "reference": format!("sandbox://{}/runtime-credential/{}", sandbox.name, relative_path.display()), "providerProtection": proof}),
+                serde_json::json!({"byteLength": file.length(), "reference": format!("sandbox://{}/runtime-credential/{}", self.incarnation_id_for_name(&sandbox.name).ok_or("import subject unproved")?, relative_path.display()), "providerProtection": proof}),
             ),
             // An unfinished stock write cannot be converted to definite failure by a racing delete.
             Err(ProviderRefusal::NativeUnproved) => Err("reference.import failed or unknown"),
@@ -4277,7 +4287,7 @@ impl EpochCoordinator {
                     &request.request_id,
                     &format!(
                         "sandbox://{}/{}/{}",
-                        request.sandbox_id,
+                        self.incarnation_id_for_name(&sandbox.name).ok_or("import subject unproved")?,
                         request.slot,
                         request.relative_path.display()
                     ),
@@ -4384,7 +4394,7 @@ impl EpochCoordinator {
             request_id,
             &format!(
                 "sandbox://{}/{}/{}",
-                sandbox.name,
+                self.incarnation_id_for_name(&sandbox.name).ok_or("import subject unproved")?,
                 slot,
                 relative_path.display()
             ),
@@ -8952,6 +8962,8 @@ mod tests {
             coordinator.provider_capture_check_values(&command),
             Err("Provider check material unavailable")
         );
+        let mut raw = raw;
+        raw["sandboxId"] = serde_json::json!(super::EpochCoordinator::COLLECTION_FIXTURE_ID);
         let delivery =
             crate::workspace_collect::execute_collect(&coordinator, &command.request_id, &raw);
         assert_eq!(

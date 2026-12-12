@@ -383,7 +383,7 @@ CREATE UNIQUE INDEX `sandbox_runtime_records_integration_binding_idx` ON `sandbo
 --> statement-breakpoint
 CREATE INDEX `sandbox_runtime_records_target_idx` ON `sandbox_runtime_records` (`runtime_target_id`,`lifecycle_state`);
 --> statement-breakpoint
-CREATE UNIQUE INDEX `worker_backend_sessions_backend_session_idx` ON `worker_backend_sessions` (`backend_session_id`);
+CREATE INDEX `worker_backend_sessions_backend_session_idx` ON `worker_backend_sessions` (`backend_session_id`);
 --> statement-breakpoint
 CREATE INDEX `worker_backend_sessions_lineage_idx` ON `worker_backend_sessions` (`workspace_id`,`thread_id`,`turn_id`,`agent_session_id`,`package_snapshot_id`);
 --> statement-breakpoint

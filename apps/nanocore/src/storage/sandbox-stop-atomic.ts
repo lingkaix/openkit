@@ -2,7 +2,6 @@ import { verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
 import {
   getWorkerStorageBinding,
   markWorkerStorageAttachmentUnknown,
@@ -13,7 +12,10 @@ import {
   commitInSingleFileTransaction,
   readDurableOriginalCommitByKey,
 } from './lifecycle-commit-p03.js';
-import { closeSandboxParticipantInTransaction } from './sandbox-participant-native.js';
+import {
+  closeSandboxParticipantInTransaction,
+  readSandboxStopMembers,
+} from './sandbox-participant-native.js';
 
 const DEFAULT_STOP_DEADLINE_MS = 60_000;
 
@@ -69,14 +71,7 @@ export function beginSandboxStopInTransaction(
       ) {
         return { kind: 'idempotent', value: undefined };
       }
-      const sandboxLocator = nanoHostSandboxId(row.sandboxRuntimeId);
-      const claimedMembers = db
-        .prepare(
-          `SELECT participant_id AS participantId
-           FROM sandbox_participants
-           WHERE sandbox_id = ? AND sandbox_incarnation = ? AND state = 'claimed'`
-        )
-        .all(sandboxLocator, row.sandboxRuntimeId) as Array<{ readonly participantId: string }>;
+      const claimedMembers = readSandboxStopMembers(db, row.sandboxRuntimeId, false);
       const hasOpenHarnesses = db
         .prepare(
           `SELECT 1 FROM harness_instance_records
@@ -89,9 +84,9 @@ export function beginSandboxStopInTransaction(
           : claimedMembers.length > 0 || hasOpenHarnesses
             ? { edgeId: 'S7', fromState: 'InUse' }
             : { edgeId: 'S6', fromState: 'Ready' };
-      return { kind: 'proceed', evidence: { row, sandboxLocator, claimedMembers, edge } };
+      return { kind: 'proceed', evidence: { row, claimedMembers, edge } };
     },
-    ({ row, sandboxLocator, claimedMembers, edge }) => {
+    ({ row, claimedMembers, edge }) => {
       const versionEvidence = {
         kind: 'generation' as const,
         expected: row.originPhysicalEpoch,
@@ -112,7 +107,7 @@ export function beginSandboxStopInTransaction(
           ownerModule: 'Execution',
           object: 'SandboxParticipant',
           edgeId: 'J1',
-          originalKey: `${sandboxLocator}:${row.sandboxRuntimeId}:${member.participantId}`,
+          originalKey: `${row.sandboxRuntimeId}:${member.participantId}`,
           currentState: 'Claimed',
           nextState: 'Closing',
           versionEvidence,
@@ -259,24 +254,14 @@ export function completeSandboxStopAtomicInTransaction(
         }
         return { kind: 'idempotent', value: undefined };
       }
-      const sandboxLocator = nanoHostSandboxId(row.sandboxRuntimeId);
-      const closingMembers = db
-        .prepare(
-          `SELECT participant_id AS participantId, state
-           FROM sandbox_participants
-           WHERE sandbox_id = ? AND sandbox_incarnation = ? AND state IN ('claimed', 'closing')`
-        )
-        .all(sandboxLocator, row.sandboxRuntimeId) as Array<{
-        readonly participantId: string;
-        readonly state: 'claimed' | 'closing';
-      }>;
+      const closingMembers = readSandboxStopMembers(db, row.sandboxRuntimeId, true);
       const fromLost = row.lifecycleState === 'lost';
       return {
         kind: 'proceed',
-        evidence: { row, sandboxLocator, closingMembers, fromLost, originalKey },
+        evidence: { row, closingMembers, fromLost, originalKey },
       };
     },
-    ({ row, sandboxLocator, closingMembers, fromLost }) => {
+    ({ row, closingMembers, fromLost }) => {
       const versionEvidence = {
         kind: 'generation' as const,
         expected: input.originPhysicalEpoch ?? row.originPhysicalEpoch,
@@ -335,7 +320,7 @@ export function completeSandboxStopAtomicInTransaction(
             ownerModule: 'Execution',
             object: 'SandboxParticipant',
             edgeId: 'J1',
-            originalKey: `${sandboxLocator}:${row.sandboxRuntimeId}:${member.participantId}`,
+            originalKey: `${row.sandboxRuntimeId}:${member.participantId}`,
             currentState: 'Claimed',
             nextState: 'Closing',
             versionEvidence,
@@ -346,7 +331,7 @@ export function completeSandboxStopAtomicInTransaction(
           ownerModule: 'Execution',
           object: 'SandboxParticipant',
           edgeId: 'J2',
-          originalKey: `${sandboxLocator}:${row.sandboxRuntimeId}:${member.participantId}`,
+          originalKey: `${row.sandboxRuntimeId}:${member.participantId}`,
           currentState: 'Closing',
           nextState: 'Disposed',
           versionEvidence,

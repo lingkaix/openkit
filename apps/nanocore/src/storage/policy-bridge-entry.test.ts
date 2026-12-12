@@ -17,7 +17,6 @@ import { ProviderRegistry } from '../providers/registry.js';
 import { recordAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import { resolveAgentEnvironmentPackage } from '../runtime/agent-environment.js';
 import { requireHarnessLoginBinding } from '../runtime/harness-login-authority.js';
-import { nanoHostBackendSessionId } from '../runtime/nanohost-effect-identity.js';
 import {
   createNanoHostHarnessRuntime,
   openNanoHostAgentSessionBinding,
@@ -38,8 +37,10 @@ import {
   admitTestNativeEnvironmentForRoot,
   transitionTestNativeRuntimeTargetFields,
 } from '../test-support/native-environment.js';
+import { fixtureSandboxIdentity as nanoHostBackendSessionId } from '../test-support/sandbox-identity.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createTestCoreDb, createTestStore, createTestWorkspaceDb } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { refreshWorkerCodexLogin } from '../vault/codex-login-refresh.js';
 import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
 import { createEncryptedFileVaultBackend } from '../vault/vault-encrypted-file-backend.js';
@@ -47,7 +48,6 @@ import { createVaultGrant } from '../vault/vault-grants.js';
 import { createVaultReference } from '../vault/vault-references.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 import { getVaultInjectionPlan } from '../vault-injection-plans.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { closeWorkspaceProductReadHandles, readProduct } from './control-store-product-records.js';
 import {
   getControlStoreWorkerClient,

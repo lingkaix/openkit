@@ -465,6 +465,11 @@ pub fn execute_collect(
         Ok(command) if command.request_id == request_id => command,
         _ => return effect_failed(request_id),
     };
+    // The gate checks the original reservation and storage attachment before opening a worktree.
+    let Ok(name) = crate::openshell_address::sandbox_name(&command.sandbox_id) else {
+        return effect_failed(request_id);
+    };
+    command.sandbox_id = name;
     let resolved = match coordinator.resolve_collection(&command) {
         Ok(resolved) => resolved,
         Err(_) => return effect_failed(request_id),

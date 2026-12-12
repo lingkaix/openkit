@@ -129,11 +129,7 @@ import {
   nanoHostHarnessCompatibilityKey,
   nanoHostSandboxCompatibilityKey,
 } from './nanohost-compatibility.js';
-import {
-  nanoHostBackendSessionId,
-  nanoHostIncarnationIdFromBackendSessionId,
-  nanoHostSandboxId,
-} from './nanohost-effect-identity.js';
+import { nanoHostIncarnationIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import {
   getNanoHostRuntimeTarget,
   type NanoHostRuntimeTargetRecord,
@@ -390,7 +386,7 @@ export function requireReleasedLoginPredecessor(
       pkg.scope.requestId !== admission.requestId ||
       !isDeepStrictEqual(pkg.scope.triggerActor, admission.triggerActor) ||
       domain.stagingDirectoryRef !== `server/runtime/worker-backend-sessions/${pkg.snapshotId}` ||
-      domain.backendSessionId !== nanoHostBackendSessionId(oldIncarnationId, pkg.snapshotId)
+      nanoHostIncarnationIdFromBackendSessionId(domain.backendSessionId) !== oldIncarnationId
     )
       refuse();
     const image = pkg.runtime.image;
@@ -892,7 +888,7 @@ function releaseHeldSandbox(
     host.state !== 'deleted' ||
     !isEntityId('sbxi', host.incarnationId) ||
     (row.sandboxRuntimeId !== undefined && host.incarnationId !== row.sandboxRuntimeId) ||
-    host.sandboxId !== nanoHostSandboxId(host.incarnationId) ||
+    host.sandboxId !== host.incarnationId ||
     !isEntityId('hepoch', host.originPhysicalEpoch) ||
     !isEntityId('hepoch', host.observingPhysicalEpoch) ||
     (host.proofKind === 'exact' && host.originPhysicalEpoch !== host.observingPhysicalEpoch)
@@ -1905,7 +1901,7 @@ export function hasRc2SandboxParticipantClaim(
     owner.sqlite
   ).all(sql`SELECT participant_id AS participantId, schema_version AS schemaVersion
         FROM participant_launches WHERE workspace_id = ${subject.workspaceId} AND db_generation = ${subject.dbGeneration}
-        AND sandbox_id = ${nanoHostSandboxId(subject.incarnationId)} AND sandbox_incarnation = ${subject.incarnationId} AND agent_session_id = ${subject.agentSessionId}
+        AND sandbox_incarnation = ${subject.incarnationId} AND agent_session_id = ${subject.agentSessionId}
         AND harness_handle_id = ${subject.bindingId} AND harness_instance_id = ${subject.harnessInstanceId} AND state = 'claimed'
         AND (${subject.originalLaunchRef ?? null} IS NULL OR original_launch_ref = ${subject.originalLaunchRef ?? null}) LIMIT 2`) as {
     participantId: string;
@@ -2031,7 +2027,7 @@ export function sealRc2SandboxHarnessIngress(
   const match = drizzle(
     owner.sqlite
   ).get(sql`SELECT 1 FROM participant_launches WHERE participant_id=${claim.participantId}
-    AND workspace_id=${input.workspaceId} AND db_generation=${input.dbGeneration} AND sandbox_id=${nanoHostSandboxId(input.incarnationId)} AND sandbox_incarnation=${input.incarnationId}
+    AND workspace_id=${input.workspaceId} AND db_generation=${input.dbGeneration} AND sandbox_incarnation=${input.incarnationId}
     AND attempt_id=${input.creatorAttemptId} AND agent_session_id=${input.agentSessionId} AND thread_id=${input.threadId} AND turn_id=${input.turnId}
     AND original_placement_ref=${input.placementRef} AND storage_ref=${input.storageRef} AND attachment_generation=${input.generation}
     AND work_slot_ref=${input.workSlotRef} AND role='worker'`);

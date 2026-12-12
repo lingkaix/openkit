@@ -235,6 +235,10 @@ import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-e
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { writeManagedThreadPolicyFixture } from '../test-support/resource-policy.js';
 import { readRetainedBodyBytes } from '../test-support/retained-body-observation.js';
+import {
+  fixtureSandboxIdentity as nanoHostBackendSessionId,
+  fixtureSandboxIdentity as nanoHostSandboxId,
+} from '../test-support/sandbox-identity.js';
 import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
 import {
   createTestQueueEntry,
@@ -290,11 +294,7 @@ import type { ExecutionJournalRef } from './execution-step-journal.js';
 import { readGoalTaskPolicyContext, requiredTaskTurn } from './goal-task-policy-context.js';
 import { commandInputHash, type IdempotentCommandReceipt } from './idempotent-command.js';
 import { nanoHostStartupDeadline } from './nanohost-attempt-clocks.js';
-import {
-  createNanoHostInitialImageRequest,
-  nanoHostBackendSessionId,
-  nanoHostSandboxId,
-} from './nanohost-effect-identity.js';
+import { createNanoHostInitialImageRequest } from './nanohost-effect-identity.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import {
   createProductionNanoHostSessionDispatch,

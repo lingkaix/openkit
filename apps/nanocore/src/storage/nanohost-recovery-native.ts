@@ -40,8 +40,6 @@ import {
   createNanoHostInitialImageRequest,
   type NanoHostCreatorSession,
   nanoHostIncarnationIdFromBackendSessionId,
-  nanoHostSandboxId,
-  nanoHostSandboxIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
 import {
   getNanoHostRuntimeTarget,
@@ -131,7 +129,7 @@ export function readVerifiedStopCompleteDelete(
       receipt.observer.physicalEpoch === physicalEpoch &&
       receipt.result.originPhysicalEpoch === physicalEpoch &&
       receipt.result.observingPhysicalEpoch === physicalEpoch &&
-      receipt.result.sandboxId === nanoHostSandboxId(receipt.result.incarnationId)
+      receipt.result.sandboxId === receipt.result.incarnationId
     );
   } catch {
     return false;
@@ -1241,7 +1239,7 @@ export function prepareNanoHostCleanupOccurrence(
   firstOperation: NanoHostCleanupOccurrence['firstOperation']
 ): NanoHostCleanupOccurrence {
   if (!creator) throw new Error('NanoHost cleanup has no original Sandbox creator.');
-  const sandboxId = nanoHostSandboxIdFromBackendSessionId(session.backendSessionId);
+  const sandboxId = nanoHostIncarnationIdFromBackendSessionId(session.backendSessionId);
   // The bridge belongs to the acting member; the Delete belongs to the incarnation's creator.
   const deleteRequestId = createNanoHostEffectRequest(
     creator,

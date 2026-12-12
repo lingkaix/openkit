@@ -31,7 +31,6 @@ import {
   readRetainedExecutionJournalIntent,
 } from './execution-journal.js';
 import type { ExecutionJournalIntent } from './execution-step-journal.js';
-import { commandInputHash } from './idempotent-command.js';
 import {
   createStorageReceiptMatches,
   prepareCreateJournalConsumption,
@@ -47,8 +46,7 @@ import type {
 } from './nanohost-create-receipt.js';
 import {
   createNanoHostInitialImageRequest,
-  nanoHostSandboxId,
-  nanoHostSandboxIdFromBackendSessionId,
+  nanoHostIncarnationIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
 import {
   getWorkerBackendSession,
@@ -171,7 +169,9 @@ export function readCreateReceiptSubject(
       create,
       anchor,
       preGrant,
-      sandboxId: nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId),
+      sandboxId:
+        anchor.originalPlacement?.sandboxId ??
+        nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId),
     };
   } finally {
     workspace.sqlite.close();
@@ -636,18 +636,22 @@ export const bindCreateReceiptRecovery =
   }) => {
     if (exactRequestId) {
       if (!journalOriginalCreate) return { queries: [], ackRequestIds: [] };
-      const original = readNative((sqlite) =>
-        readDurableOriginalCommitByKey(sqlite, `create:${exactRequestId}`)
-      );
-      const intent =
-        original &&
-        (JSON.parse(original.intentJson) as {
+      const intent = readNative((sqlite) => {
+        const original = readDurableOriginalCommitByKey(sqlite, `create:${exactRequestId}`);
+        if (!original) return null;
+        const retained = JSON.parse(original.intentJson) as {
           attemptId?: string;
           originPhysicalEpoch?: string;
           sandboxRuntimeId?: string;
           storageRef?: string;
           attachmentGeneration?: number;
-        });
+        };
+        const placement = retained.attemptId
+          ? getWorkerBackendSession({ sqlite }, retained.attemptId)?.originalPlacement
+          : undefined;
+        if (placement && placement.incarnationId !== retained.sandboxRuntimeId) return null;
+        return { ...retained, sandboxId: placement?.sandboxId ?? retained.sandboxRuntimeId };
+      });
       if (
         !intent?.attemptId ||
         !intent.originPhysicalEpoch ||
@@ -665,7 +669,7 @@ export const bindCreateReceiptRecovery =
             requestId: exactRequestId,
             attemptId,
             originPhysicalEpoch,
-            sandboxId: nanoHostSandboxId(sandboxRuntimeId),
+            sandboxId: intent.sandboxId ?? sandboxRuntimeId,
             storageRef,
             attachmentGeneration,
             hold: async () => {},

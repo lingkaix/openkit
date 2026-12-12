@@ -22,15 +22,15 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { WorkspaceReconciliationRecord } from '@openkit/app-api-schemas';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { readRetainedV1 } from '@openkit/protocol';
+import { nanoHostIncarnationIdFromBackendSessionId, readRetainedV1 } from '@openkit/protocol';
 import { listStoredWorkspaceEvidenceBundles } from '../evidence-bundles.js';
 import type { FsStore } from '../lib/store.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import { readOriginalTurnRun } from '../storage/turn-launch-records.js';
+import { readRetainedCaptureSandboxId } from '../storage/workspace-capture-native.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
-import { nanoHostSandboxIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import {
   getWorkerBackendSession,
   type WorkerBackendSessionRecord,
@@ -125,6 +125,7 @@ export function listExportableWorkspaceReconciliationRecords(
 
 /** Derives original capture lineage from admitted records, never replacement attachment state. */
 function originalCaptureIdentity(
+  coreDb: CoreDb,
   db: WorkspaceDb,
   anchor: WorkerBackendSessionRecord,
   retained: AgentEnvironmentPackage
@@ -163,6 +164,7 @@ function originalCaptureIdentity(
     original.workSlotRef !== slot
   )
     throw new Error('Workspace capture original AgentSession attachment is unavailable.');
+  const incarnationId = nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId);
   return {
     workspaceId: anchor.workspaceId,
     threadId: anchor.threadId,
@@ -173,7 +175,12 @@ function originalCaptureIdentity(
     workSlot: original.workSlotRef,
     historicalGeneration: original.attachmentGeneration,
     scopeDigest: workerStorageScopeDigest(anchor.workspaceId),
-    sandboxId: nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId),
+    sandboxId:
+      anchor.backendSessionId === incarnationId
+        ? incarnationId
+        : requireNanoHostObservation(coreDb, (sqlite) =>
+            readRetainedCaptureSandboxId(sqlite, anchor)
+          ),
   };
 }
 
@@ -254,7 +261,7 @@ export async function hasPendingWorkspaceCapture(
         anchor.workspaceId,
         anchor.packageSnapshotId
       ).snapshot;
-      original = originalCaptureIdentity(db, fullOwner!, environmentPackage);
+      original = originalCaptureIdentity(coreDb, db, owner, environmentPackage);
     }
     const { historicalGeneration, ...lineage } = original;
     const expected = { ...lineage, collectionId };

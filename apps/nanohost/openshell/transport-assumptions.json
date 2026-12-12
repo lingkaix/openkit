@@ -2,6 +2,11 @@
   "schemaVersion": 1,
   "sourceCommit": "152c59d3178039e3fbb4a5595f9fff7216a6be92",
   "scope": "Finite contributions at the named stock holding points. These values do not alone prove the complete memory bound, HTTP/2 or gRPC holding, in-progress frames, or process RSS. Rebind and review the source slice on every SDK release change.",
+  "mutationAdmission": {
+    "source": "docs/sdk/api-errors.mdx:94-172,293 and crates/openshell-sdk/src/client.rs:399-400,1212-1213,1510-1511,1554-1555 at sourceCommit",
+    "capability": "CreateSandbox and DeleteSandbox admit request_id and can replay a completed result for the configured window (default 24 hours). Unresolved admissions remain protected. Delete replay can return the original sandbox_id.",
+    "limit": "The curated SDK sends empty IDs. Keyed use requires the raw request with the original key and payload. The current adapter cannot infer physical absence from gateway replay."
+  },
   "sources": [
     {
       "path": "crates/openshell-server/src/grpc/sandbox.rs",

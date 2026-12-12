@@ -30,6 +30,7 @@ import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { nanoHostStoreDescriptor } from '../storage/nanohost-store-descriptor.js';
+import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import {
   allocateSandboxInTransaction,
   beginSandboxStopInTransaction,
@@ -37,13 +38,12 @@ import {
   settleAllocatedSandboxInTransaction,
 } from '../storage/sandbox-allocation-native.js';
 import { joinSandboxParticipantInTransaction } from '../storage/sandbox-participant-native.js';
-import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
+import { fixtureSandboxIdentity as nanoHostSandboxId } from '../test-support/sandbox-identity.js';
 import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
-import { nanoHostSandboxId } from './nanohost-effect-identity.js';
 import {
   type AllocateNanoHostRuntimeTargetConnectionGenerationInput,
   getNanoHostRuntimeTarget,

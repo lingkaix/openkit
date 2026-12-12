@@ -290,7 +290,7 @@ export interface HostLossTransactionEvent {
   readonly targetId: string;
   readonly lostPhysicalEpoch: string | null;
   readonly observedAt: string;
-  readonly survivingSandboxLocators?: readonly string[] | undefined;
+  readonly survivingIncarnations?: readonly string[] | undefined;
 }
 
 type HostLossCommitHook = (event: HostLossTransactionEvent) => void;

@@ -33,6 +33,7 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
+import { readSandboxCommandFixture } from '../test-support/sandbox-identity.js';
 import {
   createTestServerThread,
   createTestServerWorkStore,
@@ -61,7 +62,7 @@ const REQUEST_ID = 'b'.repeat(64);
 const NEXT_ID = 'c'.repeat(64);
 const TEST_ALLOWANCE_MS = 10;
 const INCARNATION = 'sbxi_00000000-0000-7000-8000-000000000001';
-const SANDBOX = 'nh-asjzlhxwhcrey2dr';
+const SANDBOX = INCARNATION;
 const sandboxScope = { incarnationId: INCARNATION, sandboxId: SANDBOX };
 const stopProof = stockExactStopProof(sandboxScope, EPOCH);
 
@@ -71,7 +72,7 @@ const sandboxDelete = (requestId = REQUEST_ID): NanoHostSessionEffectRequest => 
   kind: 'sandbox.delete',
   input: {
     ...sandboxScope,
-    backendSessionId: `${INCARNATION}-aaaaaaaaaaaaaaaa`,
+    backendSessionId: INCARNATION,
     leaseId: testEntityId('attempt', 'first-carriage-stop'),
     packageSnapshotId: 'package_first_carriage',
   },
@@ -83,7 +84,7 @@ const pinnedCommands = JSON.parse(
     new URL('../../../nanohost/src/core-effect-command-fixture.json', import.meta.url),
     'utf8'
   ),
-  (_key, value) => (value?.type === 'Buffer' ? Buffer.from(value.hex, 'hex') : value)
+  readSandboxCommandFixture
 ) as Array<NanoHostSessionEffectRequest & { command: Record<string, unknown> }>;
 
 interface NativeWrite {

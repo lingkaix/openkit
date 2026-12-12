@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
@@ -39,11 +41,13 @@ use crate::environment_provider::{
     Present, ProviderInventory,
 };
 use crate::epoch_coordinator::{
-    CreateCertaintyLossPoint, CreateUncertainty, EpochFault, MemberFailureSubject, WatchedTask,
+    CreateCertaintyLossPoint, EpochFault, MemberFailureSubject, WatchedTask,
     record_task_abort, record_task_return,
 };
+#[cfg(test)]
+use crate::epoch_coordinator::CreateUncertainty;
 use crate::nanocore_session::OuterRouteProjection;
-use crate::openshell_address::{AddressError, BoundAddress, IncarnationRow, ProviderScope};
+use crate::openshell_address::{AddressError, BoundAddress, GATEWAY_WORKSPACE, IncarnationRow, ProviderScope};
 use crate::openshell_release;
 use crate::persistent_volume::{PERSISTENT_VOLUME_ROOT, StorageMount};
 use crate::sandbox_bridge::{
@@ -64,13 +68,16 @@ const WORKER_ENTRY_MARKER: &[u8] = b"OPENKIT_WORKER_SHIM_ENTRY_V1\n";
 const READY_POLL_INITIAL_DELAY: Duration = Duration::from_millis(250);
 
 /// Fixed maximum delay between typed Sandbox Ready observations.
+#[cfg(test)]
 const READY_POLL_MAX_DELAY: Duration = Duration::from_secs(2);
 
 /// Fixed Sandbox Ready deadline retained from the pinned SDK behavior.
+#[cfg(test)]
 const READY_POLL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Bounded internal result of classifying one typed Ready observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 enum ReadinessFailure {
     /// The observation lost certainty at one closed point.
     Uncertain(CreateCertaintyLossPoint),
@@ -79,6 +86,7 @@ enum ReadinessFailure {
 }
 
 /// Classifies one typed Ready observation without retaining SDK diagnostics.
+#[cfg(test)]
 fn classify_ready_observation(
     observation: Result<(SandboxPhase, &str, &str), ()>,
     accepted_id: &str,
@@ -455,6 +463,7 @@ pub struct NanoHostOpenShellClient {
     auth_path: PathBuf,
     network_namespace: Option<Arc<OwnedFd>>,
     client: Option<OpenShellClient>,
+    #[cfg(test)]
     ready_timeout: Duration,
     #[cfg(test)]
     fixture_accepted_create: Option<mpsc::UnboundedSender<(String, String)>>,
@@ -540,6 +549,7 @@ impl NanoHostOpenShellClient {
             auth_path,
             network_namespace: None,
             client: None,
+            #[cfg(test)]
             ready_timeout: READY_POLL_TIMEOUT,
             #[cfg(test)]
             fixture_accepted_create: None,
@@ -671,7 +681,7 @@ impl NanoHostOpenShellClient {
             .raw_grpc()
             .get_sandbox_config(GetSandboxConfigRequest {
                 name: sandbox.name.clone(),
-                workspace_scope: Some(workspace_selector("default")),
+                workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
                 ..Default::default()
             })
             .await
@@ -705,7 +715,7 @@ impl NanoHostOpenShellClient {
                 .raw_grpc()
                 .list_sandbox_providers(ListSandboxProvidersRequest {
                     sandbox: sandbox.name.clone(),
-                    workspace_scope: Some(workspace_selector("default")),
+                    workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
                     ..Default::default()
                 })
                 .await
@@ -756,7 +766,7 @@ impl NanoHostOpenShellClient {
                 .attach_sandbox_provider(AttachSandboxProviderRequest {
                     sandbox: sandbox.name.clone(),
                     provider: binding.provider_name.clone(),
-                    workspace_scope: Some(workspace_selector("default")),
+                    workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
                     ..Default::default()
                 })
                 .await
@@ -772,7 +782,7 @@ impl NanoHostOpenShellClient {
             .raw_grpc()
             .list_sandbox_providers(ListSandboxProvidersRequest {
                 sandbox: sandbox.name.clone(),
-                workspace_scope: Some(workspace_selector("default")),
+                workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
                 ..Default::default()
             })
             .await
@@ -807,7 +817,7 @@ impl NanoHostOpenShellClient {
             .raw_grpc()
             .get_sandbox_config(GetSandboxConfigRequest {
                 name: sandbox.name.clone(),
-                workspace_scope: Some(workspace_selector("default")),
+                workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
                 ..Default::default()
             })
             .await
@@ -873,7 +883,7 @@ impl NanoHostOpenShellClient {
                 .raw_grpc()
                 .delete_provider(openshell_sdk::raw::proto::DeleteProviderRequest {
                     name: binding.provider_name.clone(),
-                    workspace_scope: Some(workspace_selector("default")),
+                    workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
                     ..Default::default()
                 })
                 .await
@@ -886,7 +896,7 @@ impl NanoHostOpenShellClient {
                 .raw_grpc()
                 .get_provider(openshell_sdk::raw::proto::GetProviderRequest {
                     name: binding.provider_name.clone(),
-                    workspace_scope: Some(workspace_selector("default")),
+                    workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
                 })
                 .await
             {
@@ -897,12 +907,13 @@ impl NanoHostOpenShellClient {
         Ok(())
     }
 
-    /// Creates one sandbox and rejects a returned identity mismatch.
+    /// Test gateway fault fixture only. Production dispatch requires BoundAddress.
     ///
     /// # Errors
     ///
     /// Returns proved native cleanup for a definite create failure. Identity mismatch,
     /// ambiguous creation, and unproved cleanup remain Epoch faults.
+    #[cfg(test)]
     pub async fn create_sandbox(
         &self,
         spec: SandboxSpec,
@@ -934,7 +945,7 @@ impl NanoHostOpenShellClient {
             policy,
             (storage_mounts, None),
             expected_name.clone(),
-            "default",
+            GATEWAY_WORKSPACE,
         )?;
         let response = client.raw_grpc().create_sandbox(request).await;
         let sandbox = match response {
@@ -1011,6 +1022,7 @@ impl NanoHostOpenShellClient {
     }
 
     /// Bounds the complete exact-name delete and native absence proof after failed creation.
+    #[cfg(test)]
     async fn failed_create_after_absence(
         &self,
         name: &str,
@@ -1030,7 +1042,7 @@ impl NanoHostOpenShellClient {
         }
     }
 
-    /// Shared native envelope for the retained and incarnation-scoped providers.
+    /// Envelope for a bound create in the Epoch-local gateway.
     fn sandbox_create_request(
         spec: SandboxSpec,
         policy: SandboxPolicy,
@@ -1109,6 +1121,7 @@ impl NanoHostOpenShellClient {
     ///
     /// Returns delete uncertainty unless a native acknowledgement or NotFound
     /// is followed by a separate terminal-absence proof through the typed SDK.
+    #[cfg(test)]
     pub async fn delete_sandbox(
         &self,
         name: &str,
@@ -1148,6 +1161,7 @@ impl NanoHostOpenShellClient {
     /// # Errors
     ///
     /// Returns delete uncertainty when terminal absence is not proved.
+    #[cfg(test)]
     pub async fn wait_deleted(&self, name: &str, timeout: Duration) -> Result<(), EpochFault> {
         self.connected()?
             .wait_deleted(name, timeout, None)
@@ -1177,7 +1191,7 @@ impl NanoHostOpenShellClient {
         let session = grpc
             .create_ssh_session(CreateSshSessionRequest {
                 sandbox: sandbox_name.to_string(),
-                workspace_scope: Some(workspace_selector("default")),
+                workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
             })
             .await
             .map_err(|_| EpochFault::MemberExited(None))?
@@ -1200,7 +1214,7 @@ impl NanoHostOpenShellClient {
                 .send(TcpForwardFrame {
                     payload: Some(tcp_forward_frame::Payload::Init(TcpForwardInit {
                         sandbox: sandbox_name.to_string(),
-                        workspace: "default".into(),
+                        workspace: GATEWAY_WORKSPACE.into(),
                         service_id: "openkit-sandbox-integration".to_string(),
                         target: Some(tcp_forward_init::Target::Tcp(TcpRelayTarget {
                             host: host.to_string(),
@@ -1370,10 +1384,7 @@ impl NanoHostOpenShellClient {
         Ok(())
     }
 
-    /// Dispatches one closed lifecycle effect through the existing direct owners.
-    ///
-    /// `create` is required only for `sandbox.create`; `bridge` is required
-    /// only for `bridge.close`. The method remains uncomposed until the final cutover.
+    /// Opens or closes the bridge of a previously proved incarnation.
     ///
     /// # Errors
     ///
@@ -1382,11 +1393,11 @@ impl NanoHostOpenShellClient {
     pub async fn execute_lifecycle_effect(
         &self,
         request: &LifecycleEffectRequest,
-        create: Option<(SandboxSpec, SandboxPolicy, Vec<StorageMount>)>,
+        #[cfg(test)] create: Option<(SandboxSpec, SandboxPolicy, Vec<StorageMount>)>,
         bridge: Option<OpenSandboxBridge>,
         worker_bootstrap: Option<WorkerBootstrapRequest>,
         route_projection: Option<OuterRouteProjection>,
-        deletion_target: Option<(&str, Duration)>,
+        #[cfg(test)] deletion_target: Option<(&str, Duration)>,
     ) -> Result<LifecycleEffectResult, EpochFault> {
         request
             .validate()
@@ -1396,10 +1407,12 @@ impl NanoHostOpenShellClient {
         {
             return Err(EpochFault::IdentityMismatch);
         }
+        #[cfg(test)]
         if request.kind != LifecycleEffectKind::CreateSandbox && create.is_some() {
             return Err(EpochFault::IdentityMismatch);
         }
         match request.kind {
+            #[cfg(test)]
             LifecycleEffectKind::CreateSandbox => {
                 let (template, envelope, attachment) =
                     create.ok_or(EpochFault::IdentityMismatch)?;
@@ -1429,6 +1442,7 @@ impl NanoHostOpenShellClient {
                     .map_err(|_| EpochFault::IdentityMismatch)?;
                 Ok(LifecycleEffectResult::SandboxCreated(Box::new(sandbox)))
             }
+            #[cfg(test)]
             LifecycleEffectKind::DeleteSandbox => {
                 let (native_id, timeout) = deletion_target.ok_or(EpochFault::IdentityMismatch)?;
                 let Absent::AwaitingPhysicalProof = self
@@ -1443,6 +1457,8 @@ impl NanoHostOpenShellClient {
                 };
                 Ok(LifecycleEffectResult::SandboxDeleteObserved)
             }
+            #[cfg(not(test))]
+            LifecycleEffectKind::CreateSandbox | LifecycleEffectKind::DeleteSandbox => Err(EpochFault::IdentityMismatch),
             LifecycleEffectKind::OpenBridge => {
                 let bootstrap = worker_bootstrap.ok_or(EpochFault::IdentityMismatch)?;
                 let routes = route_projection.ok_or(EpochFault::IdentityMismatch)?;
@@ -1504,7 +1520,7 @@ impl NanoHostOpenShellClient {
         let start = ExecSandboxInput {
             payload: Some(exec_sandbox_input::Payload::Start(ExecSandboxRequest {
                 sandbox: sandbox_name.to_string(),
-                workspace_scope: Some(workspace_selector("default")),
+                workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
                 command: command.to_vec(),
                 workdir: String::new(),
                 environment: Default::default(),
@@ -1630,7 +1646,7 @@ impl NanoHostOpenShellClient {
             .raw_grpc()
             .exec_sandbox(ExecSandboxRequest {
                 sandbox: sandbox_name.to_string(),
-                workspace_scope: Some(workspace_selector("default")),
+                workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
                 command: vec!["/usr/local/bin/openkit-worker-shim".to_string()],
                 workdir: "/workspace".to_string(),
                 environment: HashMap::new(),
@@ -1805,7 +1821,7 @@ pub(crate) async fn dormant_provider_create(
         .raw_grpc()
         .create_provider(openshell_sdk::raw::proto::CreateProviderRequest {
             provider: Some(provider),
-            workspace_scope: Some(workspace_selector("default")),
+            workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
             ..Default::default()
         })
         .await
@@ -2159,18 +2175,21 @@ impl EnvironmentProvider for NanoHostOpenShellClient {
 
     async fn keep_present(
         &self,
-        operation_id: &str,
+        _operation_id: &str,
         order: KeepPresent<Self::Template, Self::Envelope, Self::Attachment, Self::CarrierOrder>,
     ) -> Result<Present<Self::Sandbox, Self::Bridge, Self::Monitor>, LifecycleEffectError> {
         match order {
+            #[cfg(test)]
             KeepPresent::Provision {
                 template,
                 envelope,
                 attachment,
             } => self
-                .create_sandbox(template, envelope, operation_id, &attachment)
+                .create_sandbox(template, envelope, _operation_id, &attachment)
                 .await
                 .map(Present::Provisioned),
+            #[cfg(not(test))]
+            KeepPresent::Provision { .. } => Err(EpochFault::IdentityMismatch.into()),
             KeepPresent::Carry((sandbox_name, worker_bootstrap, route_projection)) => {
                 let sandbox_id = worker_bootstrap.sandbox_id.clone();
                 let sandbox_integration_binding_ref =
@@ -2211,10 +2230,13 @@ impl EnvironmentProvider for NanoHostOpenShellClient {
 
     async fn keep_absent(&self, order: KeepAbsent<'_, Self::Bridge>) -> Result<Absent, EpochFault> {
         match order {
+            #[cfg(not(test))]
+            KeepAbsent::Sandbox { .. } => Err(EpochFault::IdentityMismatch),
             KeepAbsent::Carrier(bridge) => {
                 self.close_sandbox_bridge(bridge).await?;
                 Ok(Absent::CarrierClosed)
             }
+            #[cfg(test)]
             KeepAbsent::Sandbox {
                 name,
                 expected_native_id,

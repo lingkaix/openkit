@@ -925,6 +925,10 @@ impl PersistentVolumeStore {
         if path_exists_nofollow(&staging) {
             return Err("persistent storage initialization incomplete");
         }
+        // No request has been issued, so a missing daemon has no seed to join.
+        if !self.docker_socket.try_exists().map_err(|_| "persistent storage seed container failed")? {
+            return Err("persistent storage seed container failed");
+        }
         DirBuilder::new()
             .mode(0o700)
             .create(&staging)
@@ -943,22 +947,29 @@ impl PersistentVolumeStore {
             ])
             .is_err()
         {
+            // A failed CLI call can lose the reply after the daemon accepted Create.
+            // The raw seed socket is outside Sandbox ingress. Only the Epoch fence
+            // can join a delayed create, even if an immediate rm sees no container.
+            let _ = self.docker_status(&["rm", "--volumes", &container]);
             let _ = fs::remove_dir_all(&staging);
-            return Err("persistent storage seed container failed");
+            return Err("persistent storage seed cleanup uncertain");
         }
         let copied = self.docker_extract_seed(&container, &binding.target, &staging);
         let removed = self.docker_status(&["rm", "--volumes", &container]);
         let root_mode = settle_seed_copy(copied, removed, &staging)?;
         if validate_seed_tree(&staging).is_err() {
-            let _ = fs::remove_dir_all(&staging);
+            fs::remove_dir_all(&staging).map_err(|_| "persistent storage seed cleanup uncertain")?;
             return Err("persistent storage seed rejected");
         }
         if finalize_seed_root(&staging, uid, gid, root_mode).is_err() {
-            let _ = fs::remove_dir_all(&staging);
+            fs::remove_dir_all(&staging).map_err(|_| "persistent storage seed cleanup uncertain")?;
             return Err("persistent storage finalization failed");
         }
         let volume = association.join("volumes").join(key);
-        fs::rename(&staging, &volume).map_err(|_| "persistent storage publication failed")?;
+        if fs::rename(&staging, &volume).is_err() {
+            fs::remove_dir_all(&staging).map_err(|_| "persistent storage seed cleanup uncertain")?;
+            return Err("persistent storage publication failed");
+        }
         File::open(association.join("volumes"))
             .and_then(|directory| directory.sync_all())
             .map_err(|_| "persistent storage publication failed")?;

@@ -4,8 +4,11 @@ import {
   type WorkspaceReconciliationRecord,
   WorkspaceReconciliationRecordSchema,
 } from '@openkit/app-api-schemas';
-import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
-import { nanoHostSandboxIdFromBackendSessionId } from '../runtime/nanohost-effect-identity.js';
+import {
+  nanoHostIncarnationIdFromBackendSessionId,
+  readRetainedV1,
+  writeRetainedV1,
+} from '@openkit/protocol';
 import type { WorkerBackendSessionRecord } from '../runtime/worker-backend-session-records.js';
 import { workerStorageScopeDigest } from '../runtime/worker-storage-binding-records.js';
 import {
@@ -142,6 +145,7 @@ export function recordWorkspaceCaptureRecovery(
 ): WorkspaceReconciliationRecord {
   const identity = WorkspaceCollectionIdentitySchema.parse(value);
   const hash = createHash('sha256').update(anchor.packageSnapshotId).digest('hex');
+  const incarnationId = nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId);
   if (
     db.workspaceId !== anchor.workspaceId ||
     identity.workspaceId !== anchor.workspaceId ||
@@ -150,7 +154,9 @@ export function recordWorkspaceCaptureRecovery(
     identity.agentSessionId !== anchor.agentSessionId ||
     identity.packageSnapshotId !== anchor.packageSnapshotId ||
     identity.scopeDigest !== workerStorageScopeDigest(anchor.workspaceId) ||
-    identity.sandboxId !== nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId) ||
+    (identity.sandboxId !== incarnationId &&
+      (anchor.backendSessionId === incarnationId ||
+        !/^nh-[a-z2-7]{16}$/.test(identity.sandboxId))) ||
     !['turn-end', 'release', 'successor', 'launch'].some(
       (boundary) => identity.collectionId === `${boundary}-${hash}`
     ) ||
@@ -165,6 +171,9 @@ export function recordWorkspaceCaptureRecovery(
   const prior = listWorkspaceReconciliationRecords(db, identity.workspaceId).find(
     (row) => row.id === id
   );
+  // A retained address can only replay the exact original evidence. It cannot claim a new capture.
+  if (identity.sandboxId !== incarnationId && !prior && !source)
+    throw new Error('Workspace capture lacks its original source.');
   const priorSuccessor =
     typeof prior?.backendHandleSummary.successorAttemptId === 'string'
       ? prior.backendHandleSummary.successorAttemptId

@@ -6,10 +6,6 @@ import { afterEach, expect, it } from 'vitest';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { closeSchedulerExecutionAttemptWithoutEffects } from '../runtime/execution-attempts.js';
 import {
-  nanoHostBackendSessionId,
-  nanoHostSandboxId,
-} from '../runtime/nanohost-effect-identity.js';
-import {
   claimNanoHostIdleCaptureDrain,
   claimNanoHostIdleSandboxDrain,
   createNanoHostHarnessRuntime,
@@ -34,6 +30,10 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
+import {
+  fixtureSandboxIdentity as nanoHostBackendSessionId,
+  fixtureSandboxIdentity as nanoHostSandboxId,
+} from '../test-support/sandbox-identity.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {

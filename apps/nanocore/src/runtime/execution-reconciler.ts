@@ -23,7 +23,6 @@ import {
   createNanoHostEffectRequest,
   type NanoHostCreatorSession,
   nanoHostIncarnationIdFromBackendSessionId,
-  nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
 import { NanoHostCleanupFencePendingError } from './nanohost-runtime-target-records.js';
 import { logRecoveryMaintenanceFailure } from './scheduler-attempt-maintenance-service.js';
@@ -62,7 +61,7 @@ export function readConsumedIdleDelete(
 ) {
   const { requestId } = createNanoHostEffectRequest(creator, creator.attemptId, 'sandbox.delete', {
     attemptId: creator.attemptId,
-    sandboxId: nanoHostSandboxIdFromBackendSessionId(creator.backendSessionId),
+    sandboxId: nanoHostIncarnationIdFromBackendSessionId(creator.backendSessionId),
   });
   const execution = {
     owner: { kind: 'server' as const },
@@ -248,11 +247,11 @@ export class ExecutionReconciler {
         operation === 'bridge.close'
           ? createNanoHostEffectRequest(session, session.attemptId, operation, {
               attemptId: session.attemptId,
-              sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId),
+              sandboxId: nanoHostIncarnationIdFromBackendSessionId(session.backendSessionId),
             })
           : createNanoHostEffectRequest(creator, creator.attemptId, operation, {
               attemptId: creator.attemptId,
-              sandboxId: nanoHostSandboxIdFromBackendSessionId(creator.backendSessionId),
+              sandboxId: nanoHostIncarnationIdFromBackendSessionId(creator.backendSessionId),
             });
       const executionId = `idle-cleanup:${request.requestId}`;
       if (!db.sqlite.prepare('SELECT 1 FROM control_executions WHERE id = ?').get(executionId))
@@ -418,7 +417,7 @@ export class ExecutionReconciler {
       }
       const next = createNanoHostEffectRequest(creator, creator.attemptId, 'sandbox.delete', {
         attemptId: creator.attemptId,
-        sandboxId: nanoHostSandboxIdFromBackendSessionId(creator.backendSessionId),
+        sandboxId: nanoHostIncarnationIdFromBackendSessionId(creator.backendSessionId),
       });
       if (
         !db.sqlite

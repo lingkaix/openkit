@@ -225,7 +225,6 @@ import {
   type NanoHostCreatorSession,
   nanoHostExactDeleteDigest,
   nanoHostIncarnationIdFromBackendSessionId,
-  nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
 import { drainNanoHostSandboxAdmission } from './nanohost-harness.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
@@ -3432,18 +3431,18 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   /** Reads the exact original Delete for direct material containment; never authorizes a send. */
   private readConsumedContainmentDelete(
     coreDb: CoreDb,
-    placement: WorkerBackendSessionRecord,
-    creator: NanoHostCreatorSession
+    member: WorkerBackendSessionRecord,
+    placement: NanoHostCreatorSession
   ): 'missing' | 'unproved' | 'consumed' {
-    const { attemptId, turnId, workspaceId, sandboxBindingRef } = placement;
-    const sandboxId = nanoHostSandboxIdFromBackendSessionId(placement.backendSessionId);
+    const { attemptId, turnId, workspaceId, sandboxBindingRef } = member;
+    const sandboxId = nanoHostIncarnationIdFromBackendSessionId(member.backendSessionId);
     // B carries the Delete in its own journal, keyed by the incarnation's creator.
     const { requestId } = createNanoHostEffectRequest(
-      creator,
-      creator.attemptId,
+      placement,
+      placement.attemptId,
       'sandbox.delete',
       {
-        attemptId: creator.attemptId,
+        attemptId: placement.attemptId,
         sandboxId,
       }
     );

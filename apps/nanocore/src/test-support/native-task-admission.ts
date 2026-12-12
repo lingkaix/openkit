@@ -27,7 +27,6 @@ import { listOpenSchedulerExecutionAttempts } from '../runtime/execution-attempt
 import { createExecutionStepJournalReader } from '../runtime/execution-journal.js';
 import type { ExecutionJournalRef } from '../runtime/execution-step-journal.js';
 import { runIdempotentCommand } from '../runtime/idempotent-command.js';
-import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
 import * as harnessOwner from '../runtime/nanohost-harness.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import type {
@@ -799,7 +798,7 @@ export async function createNativeTaskAdmissionFixture(
           },
           {
             releaseIdentity,
-            sandboxId: nanoHostSandboxId(sandbox.incarnationId),
+            sandboxId: sandbox.incarnationId,
             liveMounts: [storage.storageRef],
             slotCount: target.slotCount,
             nativeHarnessLifecycle: harnessWriter,

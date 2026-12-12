@@ -26,7 +26,7 @@ async function carriage(source: NanoHostFileImportSource, byteLength: number, sh
     sha256,
     relativePath: 'session/context/original',
     requestId: 'a'.repeat(64),
-    sandboxId: 'nh-asjzlhxwhcrey2dr',
+    sandboxId: 'sbxi_00000000-0000-7000-8000-000000000001',
     incarnationId: 'sbxi_00000000-0000-7000-8000-000000000001',
     attachmentGeneration: 1,
     slot: 'context',

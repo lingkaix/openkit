@@ -16,8 +16,8 @@ import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import { applyMigrations } from '../storage/migrate.js';
 import { recordDurableOriginalCommitInTransaction } from '../storage/lifecycle-commit-p03.js';
+import { applyMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import {
   mutateAdmittedTestNanoHost,
@@ -43,8 +43,8 @@ import {
 } from './worker-backend-sessions.js';
 
 const incarnationId = 'sbxi_00000000-0000-7000-8000-000000000001';
-const sandboxId = 'nh-asjzlhxwhcrey2dr';
-const backendSessionId = `${incarnationId}-2222222222222222`;
+const sandboxId = incarnationId;
+const backendSessionId = incarnationId;
 const originEpoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
 const leaseId = testEntityId('attempt', 'lease_backend_session');
 const packageSnapshotId = 'aepsnap_backend_session';

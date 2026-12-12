@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { compareCodeUnits, isEntityId } from '@openkit/protocol';
+import {
+  compareCodeUnits,
+  isEntityId,
+  nanoHostIncarnationIdFromBackendSessionId,
+} from '@openkit/protocol';
 import { commandInputHash } from '../storage/control-store-input.js';
 import type {
   NanoHostEffectOperation,
@@ -59,6 +63,7 @@ export function createNanoHostEffectRequest(
 export function createNanoHostEffectRequest(
   identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'> & {
     readonly attemptId?: string;
+    readonly originalPlacement?: WorkerBackendSessionRecord['originalPlacement'];
   },
   attemptId: string,
   operation: NanoHostEffectOperation,
@@ -68,7 +73,23 @@ export function createNanoHostEffectRequest(
   // The incarnation's Delete carries its creator's lease; a member's lease would name another ID.
   if (operation === 'sandbox.delete' && identity.attemptId !== attemptId)
     throw new Error('NanoHost Delete identity must come from the original creator.');
-  const { attemptId: _attemptId, ...carriedInput } = input;
+  const { attemptId: _attemptId, ...carriedInput }: Record<string, unknown> = { ...input };
+  // Retained Delete and Close keys include the exact creator placement bytes.
+  // Do not reconstruct a locator from a retained package suffix.
+  const placement = identity.originalPlacement;
+  if (
+    placement &&
+    carriedInput.sandboxId === placement.incarnationId &&
+    (operation === 'sandbox.delete' || operation === 'bridge.close') &&
+    identity.backendSessionId !== placement.incarnationId
+  )
+    carriedInput.sandboxId = placement.sandboxId;
+  if (
+    carriedInput.sandboxId !== undefined &&
+    isEntityId('sbxi', identity.backendSessionId) &&
+    carriedInput.sandboxId !== identity.backendSessionId
+  )
+    throw new Error('NanoHost command does not name the original Sandbox incarnation.');
   const commandInput =
     operation === 'bridge.open' || operation === 'image.inspect'
       ? carriedInput
@@ -185,67 +206,21 @@ export function stableNanoHostEffectJson(value: unknown): string {
   return JSON.stringify(value) ?? 'null';
 }
 
-/**
- * Reads the full Sandbox incarnation retained in the original Native backend binding.
- * The suffix distinguishes per-package sessions that use the same physical Sandbox.
- */
-export function nanoHostIncarnationIdFromBackendSessionId(backendSessionId: string): string {
-  const separator = backendSessionId.lastIndexOf('-');
-  const incarnationId = backendSessionId.slice(0, separator);
-  if (
-    !isEntityId('sbxi', incarnationId) ||
-    !/^[0-9a-f]{16}$/.test(backendSessionId.slice(separator + 1))
-  )
-    throw new Error('NanoHost backend session identity is invalid.');
-  return incarnationId;
-}
-
-/** Produces the per-package attempt identity for one admitted Sandbox incarnation. */
-export function nanoHostBackendSessionId(incarnationId: string, packageSnapshotId: string): string {
-  if (!isEntityId('sbxi', incarnationId))
-    throw new Error('NanoHost Sandbox incarnation identity is invalid.');
-  const suffix = createHash('sha256').update(packageSnapshotId).digest('hex').slice(0, 16);
-  return `${incarnationId}-${suffix}`;
-}
-
-/** Projects the OpenShell v1 locator from a full incarnation. The locator confers no authority. */
-export function nanoHostSandboxId(incarnationId: string): string {
-  if (!isEntityId('sbxi', incarnationId))
-    throw new Error('NanoHost Sandbox incarnation identity is invalid.');
-  const hash = createHash('sha256')
-    .update('openkit/openshell-sandbox-name/v1\0')
-    .update(incarnationId)
-    .digest();
-  const alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
-  let name = 'nh-';
-  let group = 0;
-  let bits = 0;
-  for (const byte of hash.subarray(0, 10)) {
-    group = (group << 8) | byte;
-    bits += 8;
-    while (bits >= 5) {
-      bits -= 5;
-      name += alphabet[(group >>> bits) & 31];
-    }
-  }
-  return name;
-}
-
-/** Projects the provider locator of the original incarnation retained by this backend attempt. */
-export function nanoHostSandboxIdFromBackendSessionId(backendSessionId: string): string {
-  return nanoHostSandboxId(nanoHostIncarnationIdFromBackendSessionId(backendSessionId));
-}
+export { nanoHostIncarnationIdFromBackendSessionId };
 
 /** Derives the journal digest of the exact same-Epoch Delete for the original binding. */
 export function nanoHostExactDeleteDigest(
-  binding: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'originPhysicalEpoch'>
+  binding: Pick<
+    WorkerBackendSessionRecord,
+    'backendSessionId' | 'originPhysicalEpoch' | 'originalPlacement'
+  >
 ): string {
   const incarnationId = nanoHostIncarnationIdFromBackendSessionId(binding.backendSessionId);
   return commandInputHash({
     state: 'deleted',
     proofKind: 'exact',
     incarnationId,
-    sandboxId: nanoHostSandboxId(incarnationId),
+    sandboxId: binding.originalPlacement?.sandboxId ?? incarnationId,
     originPhysicalEpoch: binding.originPhysicalEpoch,
     observingPhysicalEpoch: binding.originPhysicalEpoch,
   });

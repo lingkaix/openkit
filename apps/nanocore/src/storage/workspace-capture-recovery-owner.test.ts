@@ -7,10 +7,6 @@ import { Worker } from 'node:worker_threads';
 import { afterEach, expect, it, vi } from 'vitest';
 import { listStoredWorkspaceEvidenceBundles } from '../evidence-bundles.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
-import {
-  nanoHostBackendSessionId,
-  nanoHostSandboxIdFromBackendSessionId,
-} from '../runtime/nanohost-effect-identity.js';
 import { recordWorkerBackendSessionMaterializing } from '../runtime/worker-backend-sessions.js';
 import { createAndReserveWorkerStorageAttachment } from '../runtime/worker-storage-bindings.js';
 import { publishWorkspaceCapture as acceptWorkspaceCapture } from '../runtime/workspace-capture-publication.js';
@@ -40,10 +36,14 @@ import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environ
 import { heldCommit, releaseCommit } from '../test-support/control-native-transport.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
-import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { transitionTestNativeRuntimeTargetFields } from '../test-support/native-environment.js';
+import {
+  fixtureSandboxIdentity as nanoHostBackendSessionId,
+  nanoHostIncarnationIdFromBackendSessionId as nanoHostSandboxIdFromBackendSessionId,
+} from '../test-support/sandbox-identity.js';
+import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { resolveWorkspaceMembershipRelation } from '../workspace-sharing.js';

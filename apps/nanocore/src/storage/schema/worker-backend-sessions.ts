@@ -52,7 +52,7 @@ export const workerBackendSessions = sqliteTable(
     gatewayName: text('gateway_name'),
     /** Exact direct gateway endpoint, when configured. */
     gatewayEndpoint: text('gateway_endpoint'),
-    /** Backend-native physical session id. */
+    /** Core incarnation shared by the packages of this Sandbox. */
     backendSessionId: text('backend_session_id').notNull(),
     /** Data-root-relative directory containing backend-private staging files. */
     stagingDirectoryRef: text('staging_directory_ref').notNull(),
@@ -92,7 +92,7 @@ export const workerBackendSessions = sqliteTable(
     index('worker_backend_sessions_state_idx').on(table.state, table.updatedAt),
     uniqueIndex('worker_backend_sessions_package_idx').on(table.packageSnapshotId),
     uniqueIndex('worker_backend_sessions_staging_idx').on(table.stagingDirectoryRef),
-    uniqueIndex('worker_backend_sessions_backend_session_idx').on(table.backendSessionId),
+    index('worker_backend_sessions_backend_session_idx').on(table.backendSessionId),
     // Sequential attempts can refer to one physical Sandbox. Each attempt keeps its own identity.
     index('worker_backend_sessions_sandbox_binding_idx')
       .on(table.sandboxBindingRef)
@@ -100,12 +100,6 @@ export const workerBackendSessions = sqliteTable(
     uniqueIndex('worker_backend_sessions_transient_provider_idx')
       .on(table.transientProviderInstanceId)
       .where(sql`${table.transientProviderInstanceId} IS NOT NULL`),
-    uniqueIndex('worker_backend_sessions_named_target_idx')
-      .on(table.backendKind, table.gatewayName, table.backendSessionId)
-      .where(sql`${table.gatewayEndpoint} IS NULL`),
-    uniqueIndex('worker_backend_sessions_endpoint_target_idx')
-      .on(table.backendKind, table.gatewayEndpoint, table.backendSessionId)
-      .where(sql`${table.gatewayEndpoint} IS NOT NULL`),
     uniqueIndex('worker_backend_sessions_named_provider_idx')
       .on(table.backendKind, table.gatewayName, table.transientProviderInstanceId)
       .where(

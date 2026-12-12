@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import { expect, it, onTestFinished } from 'vitest';
-import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor-factory.js';
 import {
@@ -20,6 +19,7 @@ import {
   testNanoHostRecoveryJoins,
 } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { fixtureSandboxIdentity as nanoHostSandboxId } from '../test-support/sandbox-identity.js';
 import { setTestNanoHostCensusNonempty } from '../test-support/sandbox-volume-fixture.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb } from './db.js';

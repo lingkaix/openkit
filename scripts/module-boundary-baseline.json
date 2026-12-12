@@ -3448,8 +3448,6 @@
       "apps/nanocore/src/runtime/nanohost-create-receipt.ts|ReadCreateReceiptRecovery": 1,
       "apps/nanocore/src/runtime/nanohost-create-receipt.ts|liveCreateReceiptOutcome": 1,
       "apps/nanocore/src/runtime/nanohost-effect-identity.ts|nanoHostIncarnationIdFromBackendSessionId": 1,
-      "apps/nanocore/src/runtime/nanohost-effect-identity.ts|nanoHostSandboxId": 1,
-      "apps/nanocore/src/runtime/nanohost-effect-identity.ts|nanoHostSandboxIdFromBackendSessionId": 1,
       "apps/nanocore/src/runtime/nanohost-harness.ts|AdmittedNanoHostHarnessTurnLifecycle": 1,
       "apps/nanocore/src/runtime/nanohost-harness.ts|NANO_HOST_HARNESS_RESULT_BUDGET_MS": 1,
       "apps/nanocore/src/runtime/nanohost-harness.ts|NanoHostHarnessCommand": 1,
@@ -4386,7 +4384,6 @@
       "apps/nanocore/src/evidence-bundles.ts|listStoredWorkspaceEvidenceBundles": 1,
       "apps/nanocore/src/lib/store.ts|FsStore": 1,
       "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|requireAgentEnvironmentPackageSnapshot": 1,
-      "apps/nanocore/src/runtime/nanohost-effect-identity.ts|nanoHostSandboxIdFromBackendSessionId": 1,
       "apps/nanocore/src/runtime/worker-backend-session-records.ts|WorkerBackendSessionRecord": 1,
       "apps/nanocore/src/runtime/worker-backend-session-records.ts|getWorkerBackendSession": 1,
       "apps/nanocore/src/runtime/worker-storage-binding-records.ts|getWorkerStorageBindingForSandbox": 1,
@@ -6611,7 +6608,6 @@
     "apps/nanocore/src/storage/workspace-baseline-native.ts": {
       "apps/nanocore/src/runtime/execution-attempt-records.ts|readReleasedSandboxRefusalPredecessor": 1,
       "apps/nanocore/src/runtime/execution-attempt-records.ts|requireSchedulerExecutionAttempt": 1,
-      "apps/nanocore/src/runtime/nanohost-effect-identity.ts|nanoHostSandboxIdFromBackendSessionId": 1,
       "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts|getNanoHostRuntimeTarget": 1,
       "apps/nanocore/src/runtime/worker-backend-session-records.ts|getWorkerBackendSessionByPackage": 1,
       "apps/nanocore/src/runtime/worker-storage-binding-records.ts|getWorkerStorageBindingForSandbox": 1,
@@ -6836,7 +6832,6 @@
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1
     },
     "apps/nanocore/src/storage/workspace-reconciliation-records.ts": {
-      "apps/nanocore/src/runtime/nanohost-effect-identity.ts|nanoHostSandboxIdFromBackendSessionId": 1,
       "apps/nanocore/src/runtime/worker-backend-session-records.ts|WorkerBackendSessionRecord": 1,
       "apps/nanocore/src/runtime/worker-storage-binding-records.ts|workerStorageScopeDigest": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
@@ -9464,7 +9459,6 @@
       "apps/nanocore/src/evidence-bundles.ts": 1,
       "apps/nanocore/src/lib/store.ts": 1,
       "apps/nanocore/src/runtime/aep-snapshot-ledger.ts": 1,
-      "apps/nanocore/src/runtime/nanohost-effect-identity.ts": 1,
       "apps/nanocore/src/runtime/worker-backend-session-records.ts": 1,
       "apps/nanocore/src/runtime/worker-storage-binding-records.ts": 1,
       "apps/nanocore/src/runtime/worker-storage-bindings.ts": 1,
@@ -10359,7 +10353,6 @@
     },
     "apps/nanocore/src/storage/workspace-baseline-native.ts": {
       "apps/nanocore/src/runtime/execution-attempt-records.ts": 1,
-      "apps/nanocore/src/runtime/nanohost-effect-identity.ts": 1,
       "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts": 1,
       "apps/nanocore/src/runtime/worker-backend-session-records.ts": 1,
       "apps/nanocore/src/runtime/worker-storage-binding-records.ts": 1
@@ -10434,7 +10427,6 @@
       "apps/nanocore/src/operation-error-core.ts": 1
     },
     "apps/nanocore/src/storage/workspace-reconciliation-records.ts": {
-      "apps/nanocore/src/runtime/nanohost-effect-identity.ts": 1,
       "apps/nanocore/src/runtime/worker-backend-session-records.ts": 1,
       "apps/nanocore/src/runtime/worker-storage-binding-records.ts": 1,
       "apps/nanocore/src/storage/evidence-bundle-records.ts": 1

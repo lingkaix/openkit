@@ -25,7 +25,6 @@ import { nanoHostStartupDeadline } from './nanohost-attempt-clocks.js';
 import {
   type NanoHostCreatorSession,
   nanoHostIncarnationIdFromBackendSessionId,
-  nanoHostSandboxId,
 } from './nanohost-effect-identity.js';
 import {
   getNanoHostRuntimeTarget,
@@ -328,8 +327,7 @@ export function matchesNanoHostSandboxBindingIncarnation(
   sandboxBindingRef: string,
   backendSessionId: string
 ): boolean {
-  const incarnationId = backendSessionId.slice(0, backendSessionId.lastIndexOf('-'));
-  const prefix = isEntityId('sbxi', incarnationId) ? `${incarnationId}-` : '';
+  const incarnationId = nanoHostIncarnationIdFromBackendSessionId(backendSessionId);
   return !owner.sqlite
     .prepare(`SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND sandbox_runtime_id<>?
       UNION ALL SELECT 1 FROM worker_backend_sessions WHERE sandbox_binding_ref=?
@@ -339,9 +337,9 @@ export function matchesNanoHostSandboxBindingIncarnation(
       incarnationId,
       sandboxBindingRef,
       backendSessionId,
-      prefix,
-      prefix.length,
-      prefix
+      incarnationId,
+      incarnationId.length,
+      incarnationId
     );
 }
 
@@ -1101,7 +1099,11 @@ function validateOriginalPlacementBinding(
     placement.deploymentId !== identity.deploymentId ||
     placement.incarnationId !==
       nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId) ||
-    placement.sandboxId !== nanoHostSandboxId(placement.incarnationId)
+    (placement.sandboxId !== placement.incarnationId &&
+      !(
+        identity.backendSessionId !== placement.incarnationId &&
+        /^nh-[a-z2-7]{16}$/.test(placement.sandboxId)
+      ))
   )
     throw new BackendSessionRefusal('Original Sandbox placement conflicts with its creator.');
 }
@@ -1248,7 +1250,7 @@ export function readNanoHostOriginalPlacementForSandbox(
 ): ReturnType<typeof readNanoHostOriginalPlacement> {
   if (!isEntityId('sbxi', input.incarnationId))
     throw new BackendSessionRefusal('Original Sandbox incarnation is invalid.');
-  const prefix = `${input.incarnationId}-`;
+  const prefix = input.incarnationId;
   const rows = owner.sqlite
     .prepare(`SELECT attempt_id FROM worker_backend_sessions
     WHERE (? IS NULL OR workspace_id = ?) AND (? IS NULL OR sandbox_binding_ref = ?)

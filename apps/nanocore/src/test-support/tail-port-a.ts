@@ -6,7 +6,6 @@ import {
   NANO_HOST_HEARTBEAT_BUDGET_MS,
   nanoHostStartupDeadline,
 } from '../runtime/nanohost-attempt-clocks.js';
-import { nanoHostBackendSessionId } from '../runtime/nanohost-effect-identity.js';
 import {
   prepareWorkerControlObservation,
   writeWorkerControlAcceptedRecord,
@@ -167,7 +166,7 @@ export function submitPreparedTestNanoHostLease(
         agentSessionId,
         inputRef,
         deploymentId,
-        nanoHostBackendSessionId(testEntityId('sbxi', attemptId), inputRef),
+        testEntityId('sbxi', attemptId),
         `fixture-staging-${attemptId}`,
         observedAt,
         observedAt,
@@ -267,7 +266,7 @@ export function patchTestNanoHostRecoveryProof(
         agentSessionId,
         inputRef,
         target.deploymentId,
-        nanoHostBackendSessionId(testEntityId('sbxi', attemptId), inputRef),
+        testEntityId('sbxi', attemptId),
         `fixture-staging-${attemptId}`,
         attempt.createdAt,
         attempt.createdAt,

@@ -255,7 +255,7 @@ fn exact_container(raw: &str, id: &str, sandbox_id: &str, name: &str) -> Option<
     let labels = &containers[0]["Config"]["Labels"];
     for (key, expected) in [
         ("openshell.ai/managed-by", "openshell"),
-        ("openshell.ai/sandbox-namespace", "default"),
+        ("openshell.ai/sandbox-namespace", crate::openshell_address::GATEWAY_WORKSPACE),
         ("openshell.ai/sandbox-id", sandbox_id),
         ("openshell.ai/sandbox-name", name),
     ] {

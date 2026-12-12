@@ -200,10 +200,7 @@ import { readCreateReceiptSubject, settleCreateReceipt } from './nanohost-create
 import {
   createNanoHostEffectRequest,
   createNanoHostMemberEffectRequest,
-  nanoHostBackendSessionId,
   nanoHostIncarnationIdFromBackendSessionId,
-  nanoHostSandboxId,
-  nanoHostSandboxIdFromBackendSessionId,
   workerEnvironmentEffectRequestId,
 } from './nanohost-effect-identity.js';
 import {
@@ -1471,7 +1468,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const incarnationId = nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId);
     return {
       attemptId,
-      reservation: { incarnationId, sandboxId: nanoHostSandboxId(incarnationId) },
+      reservation: { incarnationId, sandboxId: incarnationId },
       target,
       write,
       read: owner.value.read,
@@ -2844,10 +2841,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     return {
       agentSessionId: environmentPackage.scope.agentSessionId,
       backendKind: 'openshell',
-      backendSessionId: nanoHostBackendSessionId(
-        allocateEntityId('sbxi'),
-        environmentPackage.snapshotId
-      ),
+      backendSessionId: allocateEntityId('sbxi'),
       deploymentId: target.deploymentId,
       packageSnapshotId: environmentPackage.snapshotId,
       runtimeTargetId: target.targetId,
@@ -3515,7 +3509,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       this.requireRc2SoleParticipantStop(identity.agentSessionId, bindingRef);
       const stop = await this.deleteSandbox(
         identity,
-        { attemptId, sandboxId: nanoHostSandboxId(durableSandbox.sandboxRuntimeId) },
+        { attemptId, sandboxId: durableSandbox.sandboxRuntimeId },
         this.shouldCloseOriginalBridge(identity, session),
         durableSandbox.originPhysicalEpoch
       );
@@ -3597,7 +3591,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           scope?.writerCleanupProved &&
           scope.runtimeTargetId === identity.runtimeTargetId &&
           scope.originPhysicalEpoch === epoch &&
-          scope.sandboxId === nanoHostSandboxIdFromBackendSessionId(identity.backendSessionId)
+          scope.sandboxId === nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId)
       );
       if (provedScope) {
         try {
@@ -3750,7 +3744,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             attemptId: attemptId,
             sandboxId:
               session?.sharedHarness.sandbox.sandboxId ??
-              nanoHostSandboxIdFromBackendSessionId(identity.backendSessionId),
+              nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId),
           };
           const recoveryResult =
             !session && !recovery && !options?.resumeAbandonedCapture
@@ -4151,7 +4145,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         'bridge.close',
         {
           attemptId,
-          sandboxId: nanoHostSandboxIdFromBackendSessionId(identity.backendSessionId),
+          sandboxId: nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId),
         },
         originPhysicalEpoch,
         candidate,
@@ -4189,7 +4183,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         'sandbox.delete',
         {
           attemptId,
-          sandboxId: nanoHostSandboxIdFromBackendSessionId(identity.backendSessionId),
+          sandboxId: nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId),
         },
         originPhysicalEpoch,
         candidate,
@@ -4253,7 +4247,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 value.observingPhysicalEpoch !== originPhysicalEpoch ||
                 value.incarnationId !==
                   nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId) ||
-                value.sandboxId !== nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId))
+                value.sandboxId !== value.incarnationId)
             )
               throw new Error(
                 'Retained Sandbox delete result disagrees with its original binding.'
@@ -4842,7 +4836,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             originPhysicalEpoch: sandbox.physicalEpoch,
             runtimeTargetId: sandbox.runtimeTargetId,
             sandboxBindingRef: bindingRef,
-            sandboxId: nanoHostSandboxId(sandbox.sandboxRuntimeId),
+            sandboxId: sandbox.sandboxRuntimeId,
             sandboxCompatibilityKey,
             sandboxIntegrationBindingRef: sandbox.sandboxIntegrationBindingRef,
             sandboxRuntimeId: sandbox.sandboxRuntimeId,
@@ -5537,7 +5531,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           priorEpoch,
           sandboxBindingRef: sandbox.sandboxBindingRef,
           sandboxCompatibilityKey: sandbox.sandboxCompatibilityKey,
-          sandboxId: nanoHostSandboxId(sandbox.sandboxRuntimeId),
+          sandboxId: sandbox.sandboxRuntimeId,
           sandboxRuntimeId: sandbox.sandboxRuntimeId,
           ...(qualification ? { qualification } : {}),
         };
@@ -6469,10 +6463,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         throw new Error('NanoHost reuse has no matching original reservation pin.');
       identity = {
         ...identity,
-        backendSessionId: nanoHostBackendSessionId(
-          sharedSandbox.sandboxRuntimeId,
-          environmentPackage.snapshotId
-        ),
+        backendSessionId: sharedSandbox.sandboxRuntimeId,
       };
     }
     await context.beforeMaterialization?.(identity);
@@ -6582,7 +6573,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       )
         throw new Error('New Sandbox requires every declared credential file binding.');
       const incarnationId = nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId);
-      const sandboxId = nanoHostSandboxId(incarnationId);
+      const sandboxId = incarnationId;
       const selectedChoice =
         choice?.kind === 'selected'
           ? {
@@ -10521,7 +10512,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const attemptId = this.requireAttemptId(identity.packageSnapshotId);
     const cleanupInput = {
       attemptId: attemptId,
-      sandboxId: nanoHostSandboxIdFromBackendSessionId(identity.backendSessionId),
+      sandboxId: nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId),
     };
     if (requireSchedulerExecutionAttempt(this.coreDb, attemptId).phase === 'closed') return null;
     return this.sessionDispatch.expectResultOnly(
@@ -10904,8 +10895,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (!sessionMatchesRuntimeImage(anchor, environmentPackage.runtime.image))
       reject('package-binding-lineage/backend-image');
     if (
-      anchor.backendSessionId !==
-      nanoHostBackendSessionId(attachment.sandboxRuntimeId, environmentPackage.snapshotId)
+      nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId) !==
+      attachment.sandboxRuntimeId
     )
       reject('package-binding-lineage/backend-session');
     if (

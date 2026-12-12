@@ -11,6 +11,8 @@ This document does not own concept semantics, module design, lifecycle design, t
 
 The index starts from the durable objects in the v0.2.0 convergence object map and adds the current wire and receipt concepts needed to join that map to the module map. Every live cited path and line range is checked by `scripts/check-truth-index.mjs`; `legacy:` citations identify archived bytes rather than files in this tree. Schema entries also require the cited symbol in the cited lines, live specification entries require the cited heading text on the cited line, and test entries require an existing file, an integer line range, and the exact test name in that file.
 
+The [NanoHost physical address register](retained-format-register.json) links the Sandbox incarnation row to the name v1, reverse labels, collision and upgrade vectors in [the Host address owner](../../apps/nanohost/src/openshell_address.rs). The Core row keeps the full incarnation.
+
 ## Counts
 
 | Count | Value | Meaning |

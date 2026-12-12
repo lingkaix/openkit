@@ -1,10 +1,9 @@
 import { isDeepStrictEqual } from 'node:util';
-import { readRetainedV1 } from '@openkit/protocol';
+import { nanoHostIncarnationIdFromBackendSessionId, readRetainedV1 } from '@openkit/protocol';
 import {
   readReleasedSandboxRefusalPredecessor,
   requireSchedulerExecutionAttempt,
 } from '../runtime/execution-attempt-records.js';
-import { nanoHostSandboxIdFromBackendSessionId } from '../runtime/nanohost-effect-identity.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { getWorkerBackendSessionByPackage } from '../runtime/worker-backend-session-records.js';
 import { getWorkerStorageBindingForSandbox } from '../runtime/worker-storage-binding-records.js';
@@ -81,7 +80,7 @@ function continueUnfinishedBaseline(
     attempt.agentSessionId !== identity.agentSessionId ||
     attempt.inputRef !== identity.packageSnapshotId ||
     anchor.sandboxBindingRef !== attempt.bindingRef ||
-    nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId) !== identity.sandboxId
+    nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId) !== identity.sandboxId
   )
     return;
   const hold = getWorkerStorageBindingForSandbox({ sqlite: native }, anchor);

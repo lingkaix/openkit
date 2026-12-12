@@ -506,14 +506,10 @@ fn execute_create_command(
             .ok_or("sandbox Create input invalid")
     };
     let parsed = (|| {
-        let sandbox_id = required("sandboxId")?;
         let incarnation_id = required("incarnationId")?;
-        if openshell_address::sandbox_name(incarnation_id).as_deref() != Ok(sandbox_id)
-            || openshell_address::incarnation_from_backend_binding(
-                required("backendSessionId")?,
-                required("packageSnapshotId")?,
-            ) != Some(incarnation_id)
-            || command.origin_physical_epoch.as_deref() != Some(coordinator.physical_epoch())
+        let (_, name) = openshell_address::command_address(input).ok_or("sandbox address invalid")?;
+        let sandbox_id = name.as_str();
+        if command.origin_physical_epoch.as_deref() != Some(coordinator.physical_epoch())
         {
             return Err("sandbox Create scope invalid");
         }
@@ -540,7 +536,7 @@ fn execute_create_command(
             return Err("sandbox storage targets not writable by policy");
         }
         Ok((
-            sandbox_id,
+            name,
             incarnation_id,
             image_digest,
             request,
@@ -550,11 +546,12 @@ fn execute_create_command(
             storage,
         ))
     })();
-    let Ok((sandbox_id, incarnation_id, image_digest, request, spec, credentials, policy, storage)) =
+    let Ok((name, incarnation_id, image_digest, request, spec, credentials, policy, storage)) =
         parsed
     else {
         return create_failure(StorageEvidence::NotTouched, None);
     };
+    let sandbox_id = name.as_str();
     if coordinator
         .reserve_incarnation(incarnation_id, &request, &storage)
         .is_err()
@@ -599,7 +596,7 @@ fn execute_create_command(
         return Err("sandbox storage attachment proof unavailable");
     }
     let result = serde_json::json!({
-        "sandboxId": sandbox_id,
+        "sandboxId": input["sandboxId"],
         "state": "created",
         "storage": create_storage_outcome(&storage, storage.attachment_generation, &inspection),
     });
@@ -662,17 +659,14 @@ fn execute_effect_command(
                 .origin_physical_epoch
                 .as_deref()
                 .ok_or("Sandbox stop origin unavailable")?;
-            let backend = openshell_address::incarnation_from_backend_binding(
-                string("backendSessionId")?,
-                string("packageSnapshotId")?,
-            );
-            let result = if backend != Some(incarnation) {
-                serde_json::json!({"failureCode": "effect_failed"})
-            } else if command.input.get("originalStorage").is_some() {
+            let Some((_, locator)) = openshell_address::command_address(&command.input) else {
+                return Ok(ExecutedEffectResult::Json(serde_json::json!({"failureCode": "effect_failed"})));
+            };
+            let result = if command.input.get("originalStorage").is_some() {
                 // A read-only selector never authorizes a same-Epoch stop.
                 serde_json::json!({"failureCode": "effect_failed"})
             } else {
-                match coordinator.stop_incarnation(incarnation, origin, name) {
+                match coordinator.stop_incarnation(incarnation, origin, &locator) {
                     Ok(proof) if proof.state == "deleted" => {
                         if let Some(storage) = coordinator.stopped_storage(incarnation, origin) {
                             let mut result = serde_json::json!({
@@ -712,12 +706,11 @@ fn execute_effect_command(
             let generation = command.input["attachmentGeneration"]
                 .as_u64()
                 .unwrap_or_default();
-            let sandbox_id = string("sandboxId")?;
+            let Some((_, name)) = openshell_address::command_address(&command.input) else {
+                return Ok(ExecutedEffectResult::Json(serde_json::json!({"failureCode": "effect_failed"})));
+            };
+            let sandbox_id = name.as_str();
             if !coordinator.has_live_incarnation_bridge(incarnation_id)
-                || openshell_address::incarnation_from_backend_binding(
-                    string("backendSessionId")?,
-                    string("packageSnapshotId")?,
-                ) != Some(incarnation_id)
                 || !coordinator
                     .prove_incarnation(incarnation_id, Some(generation))
                     .is_ok_and(|sandbox| sandbox.name == sandbox_id)
@@ -736,7 +729,7 @@ fn execute_effect_command(
             let state = coordinator.execute_incarnation_bridge(incarnation_id, &request, None)?;
             Ok(ExecutedEffectResult::Json(sandbox_lifecycle_result(
                 command.kind,
-                sandbox_id,
+                string("sandboxId")?,
                 state,
             )))
         }
@@ -915,24 +908,18 @@ fn execute_effect_command(
             if !live && max_byte_length != FILE_EFFECT_MAX_BYTES {
                 return Err("file.export terminal maximum invalid");
             }
-            let sandbox_id = string("sandboxId")?;
-            let incarnation = openshell_address::incarnation_from_backend_binding(
-                string("backendSessionId")?,
-                string("packageSnapshotId")?,
-            );
-            if !incarnation.is_some_and(|id| {
-                coordinator
-                    .prove_incarnation(id, None)
-                    .is_ok_and(|sandbox| sandbox.name == sandbox_id)
-            }) {
+            let Some((_, sandbox_id)) = openshell_address::command_address(&command.input)
+                .filter(|(id, name)| coordinator.prove_incarnation(id, None)
+                    .is_ok_and(|sandbox| &sandbox.name == name))
+            else {
                 return Ok(ExecutedEffectResult::Json(serde_json::json!({
                     "state": "refused", "reasonCode": "binding_conflict",
                 })));
-            }
+            };
             let request = FileEffectRequest {
                 artifact_submission: live,
                 request_id: command.request_id.clone(),
-                sandbox_id: sandbox_id.to_owned(),
+                sandbox_id,
                 slot: string("slot")?.to_string(),
                 relative_path: PathBuf::from(string("relativePath")?),
                 sha256: String::new(),
@@ -1019,9 +1006,13 @@ fn execute_effect_command(
                 .and_then(serde_json::Value::as_u64)
                 .filter(|generation| *generation > 0 && *generation <= 9_007_199_254_740_991)
                 .ok_or("storage.inspect attachment generation invalid")?;
-            Ok(ExecutedEffectResult::Json(
-                coordinator.inspect_storage(string("storageRef")?, generation),
-            ))
+            let mut inspection = coordinator.inspect_storage(string("storageRef")?, generation);
+            if let Some(name) = inspection["attachment"]["sandboxId"].as_str() {
+                let id = coordinator.incarnation_id_for_name(name)
+                    .ok_or("storage attachment identity unproved")?;
+                inspection["attachment"]["sandboxId"] = serde_json::json!(id);
+            }
+            Ok(ExecutedEffectResult::Json(inspection))
         }
         RuntimeEffectKind::PurgeStorage => {
             let generation = command
@@ -1763,6 +1754,7 @@ async fn run_sessions(
                             };
                             let stop_admission = if command.kind
                                 == RuntimeEffectKind::DeleteSandbox
+                                && openshell_address::command_address(&command.input).is_some()
                                 && command.origin_physical_epoch.as_deref()
                                     == Some(coordinator.physical_epoch())
                             {
@@ -1934,10 +1926,14 @@ async fn run_sessions(
                                                 "sandbox Create receipt settlement unavailable",
                                             ))?;
                                     }
+                                    let mut live = outcome.live_result();
+                                    if let Some(binding) = openshell_address::receipt_binding(&command.input) {
+                                        live["hostBinding"] = binding;
+                                    }
                                     command.input = serde_json::Value::Null;
                                     tokio::select! {
                                         result = Box::pin(nanocore_session::submit_effect_result(
-                                            authority, &mut sender, &command, outcome.live_result(),
+                                            authority, &mut sender, &command, live,
                                         )) => result?,
                                         fault = coordinator.wait() => {
                                             return Err(attach_member_failure(

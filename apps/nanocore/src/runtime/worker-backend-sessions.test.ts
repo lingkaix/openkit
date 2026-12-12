@@ -34,6 +34,10 @@ import {
 } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
+import {
+  fixtureSandboxIdentity as nanoHostBackendSessionId,
+  fixtureSandboxIdentity as nanoHostSandboxId,
+} from '../test-support/sandbox-identity.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { openTestNativeWorkspace } from '../test-support/store.js';
@@ -42,7 +46,6 @@ import { recordWorkspaceOwnerMembership } from '../test-support/workspace-member
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import * as attemptActionOwners from './execution-attempt-records.js';
 import { readCreateOrReservationOccurrence } from './nanohost-create-journal.js';
-import { nanoHostBackendSessionId, nanoHostSandboxId } from './nanohost-effect-identity.js';
 import {
   createNanoHostHarnessRuntime,
   openNanoHostAgentSessionBinding,
@@ -163,7 +166,7 @@ function materializingInput() {
     identity: {
       agentSessionId: 'as_00000000-0000-741c-b104-26abc3a228bc',
       backendKind: 'openshell',
-      backendSessionId: 'openkit-as_backend_session',
+      backendSessionId: testEntityId('sbxi', 'backend_session'),
       deploymentId: 'deployment-test',
       packageSnapshotId: 'aepsnap_backend_session',
       runtimeTargetId: 'runtime-target-test',

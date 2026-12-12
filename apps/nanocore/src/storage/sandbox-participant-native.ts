@@ -8,7 +8,6 @@ import type Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { SchedulerExecutionAttemptRecord } from '../runtime/execution-attempt-records.js';
-import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
 import {
   commitInSingleFileTransaction,
   readDurableOriginalCommitByKey,
@@ -25,6 +24,56 @@ import {
 } from './sandbox-turn-admission-codecs.js';
 
 const DEFAULT_IDLE_TTL_MS = 300_000;
+
+/** Reads the members affected by Stop or Host loss, including old rows with a physical sandbox_id. */
+export function readSandboxStopMembers(
+  db: Database.Database,
+  incarnationId: string,
+  includeClosing: boolean
+) {
+  return drizzle(db).all<{
+    participantId: string;
+    state: 'claimed' | 'closing';
+  }>(sql`SELECT participant_id AS participantId, state
+    FROM sandbox_participants WHERE sandbox_incarnation = ${incarnationId}
+      AND (state='claimed' OR (${Number(includeClosing)} AND state='closing'))`);
+}
+
+function countActiveParticipants(db: Database.Database, incarnationId: string, except?: string) {
+  const result = drizzle(db).get<{
+    activeCount: number;
+  }>(sql`SELECT COUNT(*) AS activeCount FROM sandbox_participants
+   WHERE sandbox_incarnation = ${incarnationId} AND state IN ('claimed','closing')
+     AND participant_id IS NOT ${except ?? null}`);
+  if (!result) throw new Error('Sandbox participant count is unavailable.');
+  return result;
+}
+
+function readParticipantByIncarnation(
+  db: Database.Database,
+  input: {
+    readonly workspaceId?: string | undefined;
+    readonly dbGeneration?: number | undefined;
+    readonly sandboxRuntimeId: string;
+    readonly participantId: string;
+  }
+) {
+  const rows = drizzle(db).all<{
+    state: string;
+    workspaceId: string;
+    dbGeneration: number;
+    turnId: string;
+    taskId: string | null;
+    runOccurrenceId: string;
+  }>(sql`
+   SELECT state, workspace_id AS workspaceId, db_generation AS dbGeneration,
+          task_id AS taskId, turn_id AS turnId, run_occurrence_id AS runOccurrenceId
+     FROM sandbox_participants WHERE sandbox_incarnation=${input.sandboxRuntimeId} AND participant_id=${input.participantId}
+       AND (${input.workspaceId ?? null} IS NULL OR workspace_id=${input.workspaceId ?? null})
+       AND (${input.dbGeneration ?? null} IS NULL OR db_generation=${input.dbGeneration ?? null}) LIMIT 2`);
+  if (rows.length > 1) throw new Error('SandboxParticipant identity is ambiguous.');
+  return rows[0];
+}
 
 function taskIngressKey(workspaceId: string, dbGeneration: number, taskId: string) {
   return `task-ingress-scope:${JSON.stringify([workspaceId, dbGeneration, taskId])}`;
@@ -684,7 +733,6 @@ export function joinSandboxParticipantInTransaction(
   if (!isEntityId('sp', input.participantId)) {
     throw new Error('SandboxParticipant JOIN requires a valid participantId.');
   }
-  const sandboxLocator = nanoHostSandboxId(input.sandboxRuntimeId);
   const { timestamp, ...spec } = input;
   const keys = {
     ...spec,
@@ -792,13 +840,7 @@ export function joinSandboxParticipantInTransaction(
           'SandboxParticipant JOIN requires an Online Host on origin_physical_epoch.'
         );
       }
-      const counts = db
-        .prepare(
-          `SELECT COUNT(*) AS activeCount
-           FROM sandbox_participants
-           WHERE sandbox_id = ? AND sandbox_incarnation = ? AND state IN ('claimed', 'closing')`
-        )
-        .get(sandboxLocator, input.sandboxRuntimeId) as { readonly activeCount: number };
+      const counts = countActiveParticipants(db, input.sandboxRuntimeId);
       if (counts.activeCount >= Math.max(1, sandbox.maxActiveTurns)) {
         throw new Error('Sandbox participant place capacity N is exhausted.');
       }
@@ -828,7 +870,7 @@ export function joinSandboxParticipantInTransaction(
       verifyObjectFactGate({
         ownerModule: 'Execution',
         object: 'SandboxParticipant',
-        originalKey: `${sandboxLocator}:${sandbox.sandboxRuntimeId}:${input.participantId}`,
+        originalKey: `${sandbox.sandboxRuntimeId}:${input.participantId}`,
         versionEvidence: { kind: 'initial', existingRowPresent: false },
         liveAuthority: true,
       });
@@ -842,7 +884,7 @@ export function joinSandboxParticipantInTransaction(
            attempt_id, volume_id, volume_generation, storage_ref, attachment_generation,
            work_slot_ref, harness_handle_id, harness_instance_id, harness_sequence,
            state, schema_version
-         ) VALUES (${input.workspaceId}, ${input.dbGeneration}, ${sandboxLocator}, ${input.sandboxRuntimeId}, ${input.participantId}, ${input.agentId}, ${input.threadId}, ${input.turnId}, ${input.runOccurrenceId}, ${input.taskId ?? null}, ${input.goalId ?? null}, ${input.principalId}, ${input.role}, ${input.sharingGroup}, ${input.exposureDigest}, ${input.exposureVersion}, ${input.physicalGroupId}, ${input.originalLaunchRef}, ${input.launchSpecDigest}, ${input.originalPlacementRef}, ${input.attemptId}, ${input.volumeId ?? null}, ${input.volumeGeneration ?? null}, ${input.storageRef ?? null}, ${input.attachmentGeneration ?? null}, ${input.workSlotRef ?? null}, ${input.agentSessionRuntimeBindingId}, ${input.harnessInstanceId}, ${input.harnessSequence}, 'claimed', 1)`);
+         ) VALUES (${input.workspaceId}, ${input.dbGeneration}, ${input.sandboxRuntimeId}, ${input.sandboxRuntimeId}, ${input.participantId}, ${input.agentId}, ${input.threadId}, ${input.turnId}, ${input.runOccurrenceId}, ${input.taskId ?? null}, ${input.goalId ?? null}, ${input.principalId}, ${input.role}, ${input.sharingGroup}, ${input.exposureDigest}, ${input.exposureVersion}, ${input.physicalGroupId}, ${input.originalLaunchRef}, ${input.launchSpecDigest}, ${input.originalPlacementRef}, ${input.attemptId}, ${input.volumeId ?? null}, ${input.volumeGeneration ?? null}, ${input.storageRef ?? null}, ${input.attachmentGeneration ?? null}, ${input.workSlotRef ?? null}, ${input.agentSessionRuntimeBindingId}, ${input.harnessInstanceId}, ${input.harnessSequence}, 'claimed', 1)`);
       const nextRevision = sandbox.membershipRevision + 1;
       const updated = db
         .prepare(
@@ -923,7 +965,7 @@ export function settleParticipantRun(
     SELECT workspace_id AS workspaceId,db_generation AS generation,participant_id AS member,
       run_occurrence_id AS run,thread_id AS thread,turn_id AS turn,harness_instance_id AS harness,turn_occupied AS occupied,state
     FROM sandbox_participants WHERE sandbox_incarnation=${proof.incarnationId}
-      AND sandbox_id=${nanoHostSandboxId(proof.incarnationId)} AND ${selector}
+      AND ${selector}
       AND state IN ('claimed','closing') AND attempt_id=run_occurrence_id LIMIT 2`);
   const member = rows[0];
   const start = result?.operation === 'turn.start' ? result : undefined;
@@ -943,7 +985,7 @@ export function settleParticipantRun(
   if (!start && !member.occupied) return;
   const changed = db.run(sql`UPDATE sandbox_participants SET turn_occupied=${start ? 1 : 0}
     WHERE workspace_id=${member.workspaceId} AND db_generation=${member.generation}
-      AND sandbox_id=${nanoHostSandboxId(proof.incarnationId)} AND sandbox_incarnation=${proof.incarnationId}
+      AND sandbox_incarnation=${proof.incarnationId}
       AND participant_id=${member.member} AND run_occurrence_id=${member.run} AND attempt_id=${member.run}
       AND turn_id=${member.turn} AND state=${member.state} AND turn_occupied=${member.occupied}`);
   const counted =
@@ -1013,7 +1055,6 @@ export function bindIdleParticipantInTransaction(
     readonly timestamp: string;
   }
 ): void {
-  const sandboxLocator = nanoHostSandboxId(input.sandboxRuntimeId);
   commitInSingleFileTransaction(
     sqlite,
     (db) => {
@@ -1049,22 +1090,7 @@ export function bindIdleParticipantInTransaction(
       ) {
         throw new Error('Sandbox is not open and accepting participant BIND.');
       }
-      const member = db
-        .prepare(
-          `SELECT state, turn_id AS turnId, run_occurrence_id AS runOccurrenceId
-           FROM sandbox_participants
-           WHERE workspace_id = ? AND db_generation = ? AND sandbox_id = ?
-             AND sandbox_incarnation = ? AND participant_id = ?`
-        )
-        .get(
-          input.workspaceId,
-          input.dbGeneration,
-          sandboxLocator,
-          input.sandboxRuntimeId,
-          input.participantId
-        ) as
-        | { readonly state: string; readonly turnId: string; readonly runOccurrenceId: string }
-        | undefined;
+      const member = readParticipantByIncarnation(db, input);
       if (!member || member.state !== 'claimed') {
         throw new Error('Participant BIND requires a Claimed participant row.');
       }
@@ -1077,7 +1103,7 @@ export function bindIdleParticipantInTransaction(
       verifyObjectFactGate({
         ownerModule: 'Execution',
         object: 'SandboxParticipant',
-        originalKey: `${sandboxLocator}:${sandbox.sandboxRuntimeId}:${input.participantId}`,
+        originalKey: `${sandbox.sandboxRuntimeId}:${input.participantId}`,
         versionEvidence: {
           kind: 'revision',
           expected: sandbox.membershipRevision,
@@ -1089,7 +1115,7 @@ export function bindIdleParticipantInTransaction(
     (db) => {
       const updated = drizzle(db).run(sql`UPDATE sandbox_participants
            SET turn_id = ${input.turnId}, run_occurrence_id = ${input.runOccurrenceId}, attempt_id = ${input.attemptId}, harness_sequence = ${input.harnessSequence}
-           WHERE workspace_id = ${input.workspaceId} AND db_generation = ${input.dbGeneration} AND sandbox_id = ${sandboxLocator}
+           WHERE workspace_id = ${input.workspaceId} AND db_generation = ${input.dbGeneration}
              AND sandbox_incarnation = ${input.sandboxRuntimeId} AND participant_id = ${input.participantId} AND state = 'claimed' AND turn_occupied=0 AND harness_sequence < ${input.harnessSequence}`);
       if (updated.changes !== 1) {
         throw new Error('Participant BIND failed because participant row changed concurrently.');
@@ -1143,7 +1169,6 @@ export function closeSandboxParticipantInTransaction(
     readonly timestamp: string;
   }
 ): { readonly membershipRevision: number; readonly returnedToReady: boolean } {
-  const sandboxLocator = nanoHostSandboxId(input.sandboxRuntimeId);
   return commitInSingleFileTransaction(
     sqlite,
     (db) => {
@@ -1165,31 +1190,7 @@ export function closeSandboxParticipantInTransaction(
       if (!sandbox) {
         throw new Error('SandboxParticipant close requires an existing Sandbox row.');
       }
-      const member = db
-        .prepare(
-          `SELECT state, workspace_id AS workspaceId, db_generation AS dbGeneration,
-                  task_id AS taskId, run_occurrence_id AS runOccurrenceId
-           FROM sandbox_participants
-           WHERE (? IS NULL OR workspace_id = ?) AND (? IS NULL OR db_generation = ?)
-             AND sandbox_id = ? AND sandbox_incarnation = ? AND participant_id = ?`
-        )
-        .get(
-          input.workspaceId ?? null,
-          input.workspaceId ?? null,
-          input.dbGeneration ?? null,
-          input.dbGeneration ?? null,
-          sandboxLocator,
-          input.sandboxRuntimeId,
-          input.participantId
-        ) as
-        | {
-            readonly state: string;
-            readonly workspaceId: string;
-            readonly dbGeneration: number;
-            readonly taskId: string | null;
-            readonly runOccurrenceId: string;
-          }
-        | undefined;
+      const member = readParticipantByIncarnation(db, input);
       if (!member) {
         throw new Error('SandboxParticipant row was not found.');
       }
@@ -1237,18 +1238,9 @@ export function closeSandboxParticipantInTransaction(
         )
           throw new Error('Task member close requires its original output disposition.');
       }
-      const remaining = db
-        .prepare(
-          `SELECT COUNT(*) AS count
-           FROM sandbox_participants
-           WHERE sandbox_id = ? AND sandbox_incarnation = ?
-             AND state IN ('claimed', 'closing') AND participant_id <> ?`
-        )
-        .get(sandboxLocator, input.sandboxRuntimeId, input.participantId) as {
-        readonly count: number;
-      };
+      const remaining = countActiveParticipants(db, input.sandboxRuntimeId, input.participantId);
       const willReturnToReady =
-        remaining.count === 0 &&
+        remaining.activeCount === 0 &&
         sandbox.wholeRetirementPinned === 0 &&
         sandbox.lifecycleState === 'open';
       return {
@@ -1274,7 +1266,7 @@ export function closeSandboxParticipantInTransaction(
         ownerModule: 'Execution',
         object: 'SandboxParticipant',
         edgeId,
-        originalKey: `${sandboxLocator}:${sandbox.sandboxRuntimeId}:${input.participantId}`,
+        originalKey: `${sandbox.sandboxRuntimeId}:${input.participantId}`,
         currentState: edgeId === 'J1' ? 'Claimed' : 'Closing',
         nextState: edgeId === 'J1' ? 'Closing' : 'Disposed',
         versionEvidence,
@@ -1308,7 +1300,7 @@ export function closeSandboxParticipantInTransaction(
       const toState = edgeId === 'J1' ? 'closing' : 'disposed';
       const changed = drizzle(db).run(sql`UPDATE sandbox_participants
            SET state = ${toState}
-           WHERE workspace_id = ${workspaceId} AND db_generation = ${dbGeneration} AND sandbox_id = ${sandboxLocator}
+           WHERE workspace_id = ${workspaceId} AND db_generation = ${dbGeneration}
              AND sandbox_incarnation = ${input.sandboxRuntimeId} AND participant_id = ${input.participantId} AND state = ${fromState} AND (${toState}='closing' OR turn_occupied=0)`);
       if (changed.changes !== 1) {
         throw new Error('SandboxParticipant row changed concurrently during close.');
@@ -1390,7 +1382,6 @@ export function adoptIdleSandboxInTransaction(
   },
   pinUnproved?: () => void
 ): { readonly adoptionBootId: string; readonly adoptionMembershipRevision: number } | null {
-  const sandboxLocator = nanoHostSandboxId(input.sandboxRuntimeId);
   return commitInSingleFileTransaction(
     sqlite,
     (db) => {
@@ -1503,7 +1494,7 @@ export function adoptIdleSandboxInTransaction(
         LEFT JOIN harness_handles b ON b.harness_instance_id=p.harness_instance_id
           AND b.harness_handle_id=p.harness_handle_id
 
-        WHERE p.sandbox_id=${sandboxLocator} AND p.sandbox_incarnation=${input.sandboxRuntimeId} AND p.state IN ('claimed','closing')`) as {
+        WHERE p.sandbox_incarnation=${input.sandboxRuntimeId} AND p.state IN ('claimed','closing')`) as {
         participantId: string;
         state: string;
         agentSessionId: string;

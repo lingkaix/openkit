@@ -435,11 +435,13 @@ import {
 import * as nanoHostEffectIdentity from './nanohost-effect-identity.js';
 import {
   createNanoHostEffectRequest,
-  nanoHostBackendSessionId,
   nanoHostIncarnationIdFromBackendSessionId,
-  nanoHostSandboxId,
-  nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
+import {
+  fixtureSandboxIdentity as nanoHostBackendSessionId,
+  fixtureSandboxIdentity as nanoHostSandboxId,
+  nanoHostIncarnationIdFromBackendSessionId as nanoHostSandboxIdFromBackendSessionId,
+} from '../test-support/sandbox-identity.js';
 import * as harnessRecords from './nanohost-harness.js';
 import {
   deriveNanoHostAgentSessionCompatibilityKey,
@@ -3679,7 +3681,7 @@ describe('createConfiguredTurnExecutor', () => {
       const identity: WorkerGovernanceBackendSessionIdentity = {
         agentSessionId: testEntityId('as', 'as_effect_carriage'),
         backendKind: 'openshell',
-        backendSessionId: nanoHostEffectIdentity.nanoHostBackendSessionId(
+        backendSessionId: nanoHostBackendSessionId(
           testEntityId('sbxi', 'effect-carriage'),
           'aepsnap_effect_carriage'
         ),
@@ -3730,7 +3732,7 @@ describe('createConfiguredTurnExecutor', () => {
         {
           imageDigest,
           incarnationId,
-          sandboxId: nanoHostEffectIdentity.nanoHostSandboxId(incarnationId),
+          sandboxId: nanoHostSandboxId(incarnationId),
           policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
           storage: {
             attachmentGeneration: 1,
@@ -22109,7 +22111,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         const secondPlan = backend.planSession(environmentPackage);
         expect(secondPlan.backendSessionId).toBe(firstPlan.backendSessionId);
         const incarnationId = nanoHostEffectIdentity.nanoHostIncarnationIdFromBackendSessionId(firstPlan.backendSessionId);
-        const sandboxId = nanoHostEffectIdentity.nanoHostSandboxId(incarnationId);
+        const sandboxId = nanoHostSandboxId(incarnationId);
         await expect(
           backend.materialize(environmentPackage, {
             sandboxBindingRef: factoryPackageBinding(coreDb, environmentPackage),

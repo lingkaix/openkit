@@ -1,8 +1,7 @@
 //! NanoHost realization of the three Environment Provider Contract operations.
 //!
-//! See legacy:docs/specs/20261020-compute_neutrality_target.md, Environment Provider
-//! Contract. These are process-local operations on already admitted orders. The
-//! current Host session still carries provision and carrier orders separately.
+//! See docs/core/runtime-model.md, Environment Provider And Worker Shim.
+//! Physical mutations use BoundAddress. Unbound orders exist only in provider fixtures.
 
 use std::time::Duration;
 

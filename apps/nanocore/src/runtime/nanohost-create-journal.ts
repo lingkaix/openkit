@@ -24,7 +24,7 @@ import {
 } from './execution-journal.js';
 import type { ExecutionJournalIntent, ExecutionStepRef } from './execution-step-journal.js';
 import type { CreateReceiptOutcome } from './nanohost-create-receipt.js';
-import { nanoHostSandboxIdFromBackendSessionId } from './nanohost-effect-identity.js';
+import { nanoHostIncarnationIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import type { NanoHostSealedInspectionSlot } from './nanohost-harness-records.js';
 import { getWorkerBackendSession } from './worker-backend-session-records.js';
 import {
@@ -687,13 +687,14 @@ export function retainOriginalCreateInWorkspace(
     placement.hostId !== input.target.identityId ||
     placement.targetId !== input.target.targetId ||
     placement.originalEpoch !== create.originPhysicalEpoch ||
-    placement.sandboxId !== nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId) ||
+    placement.incarnationId !==
+      nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId) ||
     placement.attachment.kind !== 'attached' ||
     placement.attachment.storageRef !== create.storageRef ||
     placement.attachment.attachmentGeneration !== create.generation
   )
     throw new Error('NanoHost Create receipt has no exact original placement.');
-  const sandboxId = nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId);
+  const sandboxId = placement.sandboxId;
   const binding = getWorkerStorageBinding({ sqlite: native }, { storageRef: create.storageRef });
   if (
     !binding ||

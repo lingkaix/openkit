@@ -15,7 +15,7 @@ const DiskDigest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
 export const SandboxParticipantIncarnationSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
   dbGeneration: Generation,
-  sandboxId: z.string().regex(/^nh-[a-z2-7]{16}$/),
+  sandboxId: z.union([SandboxIncarnationIdSchema, z.string().regex(/^nh-[a-z2-7]{16}$/)]),
   incarnationId: SandboxIncarnationIdSchema,
 });
 

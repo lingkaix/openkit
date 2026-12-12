@@ -2,7 +2,6 @@ import { verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
 import {
   getWorkerStorageBinding,
   markWorkerStorageAttachmentUnknown,
@@ -17,7 +16,10 @@ import {
   recordDurableOriginalCommitInTransaction,
   registerHostLossCommitHook,
 } from './lifecycle-commit-p03.js';
-import { closeSandboxParticipantInTransaction } from './sandbox-participant-native.js';
+import {
+  closeSandboxParticipantInTransaction,
+  readSandboxStopMembers,
+} from './sandbox-participant-native.js';
 
 export {
   isSandboxReadyByBinding,
@@ -452,7 +454,7 @@ export function quarantineHostSandboxesOnLoss(
     readonly targetId: string;
     readonly lostPhysicalEpoch: string | null;
     readonly observedAt: string;
-    readonly survivingSandboxLocators?: readonly string[] | undefined;
+    readonly survivingIncarnations?: readonly string[] | undefined;
   }
 ): void {
   commitInSingleFileTransaction(
@@ -489,26 +491,15 @@ export function quarantineHostSandboxesOnLoss(
         readonly hasLiveParticipants: 0 | 1;
         readonly hasOpenHarnesses: 0 | 1;
       }>;
-      const surviving = loss.survivingSandboxLocators
-        ? new Set(loss.survivingSandboxLocators)
-        : null;
+      const surviving = loss.survivingIncarnations ? new Set(loss.survivingIncarnations) : null;
       const affected = surviving
-        ? rows.filter((row) => !surviving.has(nanoHostSandboxId(row.sandboxRuntimeId)))
+        ? rows.filter((row) => !surviving.has(row.sandboxRuntimeId))
         : rows;
       if (affected.length === 0) {
         return { kind: 'idempotent', value: undefined };
       }
       const plan = affected.map((row) => {
-        const sandboxLocator = nanoHostSandboxId(row.sandboxRuntimeId);
-        const claimedMembers = db
-          .prepare(
-            `SELECT participant_id AS participantId
-             FROM sandbox_participants
-             WHERE sandbox_id = ? AND sandbox_incarnation = ? AND state = 'claimed'`
-          )
-          .all(sandboxLocator, row.sandboxRuntimeId) as Array<{
-          readonly participantId: string;
-        }>;
+        const claimedMembers = readSandboxStopMembers(db, row.sandboxRuntimeId, false);
         const mapped: { readonly edgeId: 'S3' | 'S8' | 'S9' | 'S10'; readonly fromState: string } =
           row.lifecycleState === 'allocating'
             ? { edgeId: 'S3', fromState: 'Allocating' }
@@ -519,12 +510,12 @@ export function quarantineHostSandboxesOnLoss(
                   row.hasOpenHarnesses === 1
                 ? { edgeId: 'S9', fromState: 'InUse' }
                 : { edgeId: 'S8', fromState: 'Ready' };
-        return { row, sandboxLocator, mapped, claimedMembers };
+        return { row, mapped, claimedMembers };
       });
       return { kind: 'proceed', evidence: plan };
     },
     (plan) => {
-      for (const { row, sandboxLocator, mapped, claimedMembers } of plan) {
+      for (const { row, mapped, claimedMembers } of plan) {
         const versionEvidence = {
           kind: 'generation' as const,
           expected: loss.lostPhysicalEpoch ?? row.originPhysicalEpoch,
@@ -545,7 +536,7 @@ export function quarantineHostSandboxesOnLoss(
             ownerModule: 'Execution',
             object: 'SandboxParticipant',
             edgeId: 'J1',
-            originalKey: `${sandboxLocator}:${row.sandboxRuntimeId}:${member.participantId}`,
+            originalKey: `${row.sandboxRuntimeId}:${member.participantId}`,
             currentState: 'Claimed',
             nextState: 'Closing',
             versionEvidence,
@@ -589,12 +580,12 @@ export function quarantineHostSandboxesOnLoss(
 
 registerHostLossCommitHook(
   'Execution',
-  ({ db, targetId, lostPhysicalEpoch, observedAt, survivingSandboxLocators }) => {
+  ({ db, targetId, lostPhysicalEpoch, observedAt, survivingIncarnations }) => {
     quarantineHostSandboxesOnLoss(db, {
       targetId,
       lostPhysicalEpoch,
       observedAt,
-      survivingSandboxLocators,
+      survivingIncarnations,
     });
   }
 );

@@ -125,7 +125,6 @@ import {
   canonicalMcpToolSchemas,
   mcpToolSchemaContentDigest,
 } from './runtime/mcp-tool-schema-snapshots.js';
-import { nanoHostSandboxId } from './runtime/nanohost-effect-identity.js';
 import { getNanoHostRuntimeTarget } from './runtime/nanohost-runtime-target.js';
 import { createNanoHostSessionDispatch } from './runtime/nanohost-session-dispatch.js';
 import * as productTurnStart from './runtime/product-turn-start.js';
@@ -237,6 +236,7 @@ import { notebookImportFixture } from './test-support/notebook-import.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { asPiAiGatewayClientDouble } from './test-support/pi-ai-gateway-client-double.js';
 import { resolveAgentEnvironmentPackage } from './test-support/prepared-agent-environment.js';
+import { fixtureSandboxIdentity as nanoHostSandboxId } from './test-support/sandbox-identity.js';
 import {
   createTestQueueEntry,
   schedulerFixtureInput,

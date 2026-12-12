@@ -93,11 +93,7 @@ import {
   NanoHostSha256Schema,
   type ReadCreateReceiptRecovery,
 } from './nanohost-create-receipt.js';
-import {
-  nanoHostIncarnationIdFromBackendSessionId,
-  nanoHostSandboxId,
-  nanoHostSandboxIdFromBackendSessionId,
-} from './nanohost-effect-identity.js';
+import { nanoHostIncarnationIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import {
   type AdmittedNanoHostHarnessTurnLifecycle,
   dispatchNanoHostHarnessOperation,
@@ -1368,9 +1364,8 @@ export function createNanoHostSessionDispatch(
                 request.input;
               if (
                 !isEntityId('sbxi', incarnationId) ||
-                typeof backendSessionId !== 'string' ||
-                nanoHostIncarnationIdFromBackendSessionId(backendSessionId) !== incarnationId ||
-                nanoHostSandboxId(incarnationId) !== sandboxId ||
+                backendSessionId !== incarnationId ||
+                incarnationId !== sandboxId ||
                 (operation === 'bridge.close' &&
                   (typeof attachmentGeneration !== 'number' ||
                     !Number.isSafeInteger(attachmentGeneration) ||
@@ -3113,7 +3108,7 @@ function canDiscardCleanedDeleteResult(
       row.originPhysicalEpoch === result.originPhysicalEpoch &&
       row.originPhysicalEpoch === readiness.physicalEpoch &&
       nanoHostIncarnationIdFromBackendSessionId(row.backendSessionId) === result.incarnationId &&
-      nanoHostSandboxIdFromBackendSessionId(row.backendSessionId) === result.sandboxId
+      result.incarnationId === result.sandboxId
     );
   });
   return (
@@ -5291,7 +5286,7 @@ function requireReferenceImportCommand(
     incarnationId: value.incarnationId,
     attachmentGeneration: value.attachmentGeneration,
   });
-  if (!selector.success || nanoHostSandboxId(selector.data.incarnationId) !== sandboxId)
+  if (!selector.success || selector.data.incarnationId !== sandboxId)
     throw effectTransportError(400, 'NanoHost import attachment selector is invalid.');
   const slot = readSlot(value.slot);
   const providerBinding =
@@ -6036,7 +6031,7 @@ function readNanoHostEffectResult(
       if (
         !proof.success ||
         proof.data.state !== 'deleted' ||
-        proof.data.sandboxId !== nanoHostSandboxId(proof.data.incarnationId) ||
+        proof.data.sandboxId !== proof.data.incarnationId ||
         (proof.data.proofKind === 'exact') !==
           (proof.data.originPhysicalEpoch === proof.data.observingPhysicalEpoch)
       )

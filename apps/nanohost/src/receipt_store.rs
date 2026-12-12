@@ -279,7 +279,7 @@ impl ReceiptStore {
         {
             return Err(invalid());
         }
-        let record = ReceiptRecord {
+        let mut record = ReceiptRecord {
             schema_version: 1,
             request_id: request_id.to_owned(),
             operation: "sandbox.create".to_owned(),
@@ -296,10 +296,17 @@ impl ReceiptStore {
             outcome: None,
             extensions: serde_json::Map::new(),
         };
+        if let Some(binding) = crate::openshell_address::receipt_binding(input) {
+            record.extensions.insert("hostBinding".to_owned(), binding);
+        }
         match self.read_record(request_id) {
             Ok(mut previous) => {
                 let outcome = previous.outcome.take().ok_or_else(invalid)?;
-                previous.extensions.clear();
+                previous.extensions.retain(|key, _| key == "hostBinding");
+                if !previous.extensions.contains_key("hostBinding") && previous.sandbox_id.starts_with("nh-") {
+                    // Pre-cut v1 rows retain the old locator in the original digest.
+                    record.extensions.remove("hostBinding");
+                }
                 if previous != record {
                     return Err(invalid());
                 }
@@ -1032,6 +1039,39 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn incarnation_receipt_replays_the_original_host_binding() {
+        let fixture = Fixture::new();
+        let id = "sbxi_019af584-1234-7abc-8123-456789abcdef";
+        let mut original = Fixture::command();
+        original["sandboxId"] = json!(id);
+        original["backendSessionId"] = json!(id);
+        original["incarnationId"] = json!(id);
+        original["packageSnapshotId"] = json!("snapshot_producer_pin");
+        let q = create_request_id(&original).unwrap();
+        let mut store = fixture.open(EPOCH_1).unwrap();
+        assert!(matches!(
+            store.admit(&q, EPOCH_1, &original).unwrap(),
+            CreateAdmission::First
+        ));
+        let outcome = CreateOutcome::Created {
+            outcome_digest: outcome_digest(&json!("created")).unwrap(),
+        };
+        store.settle(&q, outcome.clone()).unwrap();
+        assert!(matches!(
+            store.admit(&q, EPOCH_1, &original).unwrap(),
+            CreateAdmission::Replay(value) if value == outcome
+        ));
+        let report = store.report(&[q]);
+        let record = &report["reports"][0]["record"];
+        assert_eq!(record["sandboxId"], id);
+        assert_eq!(record["extensions"]["hostBinding"], json!({
+            "mappingVersion": 1,
+            "locator": "nh-keplbp5c6sa3ohuf",
+            "backendSessionId": format!("{id}-4ee8b09a747f9257")
+        }));
     }
 
     #[test]

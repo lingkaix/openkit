@@ -14,7 +14,6 @@ import {
   readCoreHarnessConsumption,
   recordCoreHarnessConsumption,
 } from '../runtime/core-journal-records.js';
-import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
 import {
   acknowledgeNanoHostHarnessResult,
   copyNanoHostMeasuredHarnessIdentity,
@@ -38,6 +37,7 @@ import {
 } from '../runtime/nanohost-runtime-target-records.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { testNanoHostParticipantOwner } from '../test-support/nanohost-harness.js';
+import { fixtureSandboxIdentity as nanoHostSandboxId } from '../test-support/sandbox-identity.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { openCoreDb } from './db.js';
 import { applyMigrations } from './migrate.js';

@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 
 use crate::runtime_identity::canonical_v7;
 
+/// The gateway is private to one Epoch. This scope is independent of OpenKit Workspaces.
+pub(crate) const GATEWAY_WORKSPACE: &str = "default";
 pub(crate) const INCARNATION_LABEL: &str = "openkit.dev/sbxi";
 pub(crate) const EPOCH_LABEL: &str = "openkit.dev/hepoch";
 
@@ -179,14 +181,34 @@ impl<'row, 'scope> BoundAddress<'row, 'scope> {
     }
 }
 
-/// Reads the full incarnation from the existing Core package-scoped backend binding.
-pub(crate) fn incarnation_from_backend_binding<'a>(
-    binding: &'a str,
-    package: &str,
-) -> Option<&'a str> {
-    let (incarnation, suffix) = binding.rsplit_once('-')?;
+/// Resolves Core identity slots. Old committed commands carry both v1 projections.
+/// Neither projection can select another incarnation or another package.
+pub(crate) fn command_address(input: &serde_json::Value) -> Option<(&str, String)> {
+    let backend = input["backendSessionId"].as_str()?;
+    let subject = input["sandboxId"].as_str()?;
+    let package = input["packageSnapshotId"].as_str().filter(|id| !id.is_empty())?;
+    let id = input.get("incarnationId").map_or(Some(backend), serde_json::Value::as_str)?;
+    let name = sandbox_name(id).ok()?;
+    if !(subject == id && backend == id || subject == name && backend == backend_binding(id, package)) {
+        return None;
+    }
+    Some((id, name))
+}
+
+fn backend_binding(id: &str, package: &str) -> String {
     let digest = format!("{:x}", Sha256::digest(package.as_bytes()));
-    (canonical_v7(incarnation, "sbxi_") && suffix == &digest[..16]).then_some(incarnation)
+    format!("{id}-{}", &digest[..16])
+}
+
+/// Host-only evidence carried by the original Create receipt and its live reply.
+pub(crate) fn receipt_binding(input: &serde_json::Value) -> Option<serde_json::Value> {
+    let (id, locator) = command_address(input)?;
+    let package = input["packageSnapshotId"].as_str()?;
+    Some(serde_json::json!({
+        "locator": locator,
+        "backendSessionId": backend_binding(id, package),
+        "mappingVersion": 1,
+    }))
 }
 
 /// OpenShell Gateway, Physical Sandbox Address. The domain tag and all 41
@@ -248,6 +270,35 @@ mod tests {
             sandbox_name(&VECTOR.replace("-7abc-", "-4abc-")),
             Err(AddressError::Conflict)
         );
+    }
+
+    #[test]
+    fn upgrade_never_remaps_an_actionable_row_or_uses_a_foreign_label() {
+        for index in [0, 1] {
+            let mut rows = [row(VECTOR), row(SECOND)];
+            rows[index].mapping_version = 2;
+            assert!(matches!(
+                BoundAddress::from_rows(SCOPE, &mut rows, VECTOR),
+                Err(AddressError::Conflict)
+            ));
+        }
+        let mut rows = [row(VECTOR)];
+        let bound = BoundAddress::from_rows(SCOPE, &mut rows, VECTOR).unwrap();
+        let mut labels = HashMap::new();
+        bound.create_labels("original", &mut labels).unwrap();
+        for key in [INCARNATION_LABEL, EPOCH_LABEL] {
+            let mut changed = labels.clone();
+            changed.remove(key);
+            assert_eq!(
+                bound.observe(SCOPE.workspace, bound.name(), "native", &changed),
+                Err(AddressError::Conflict)
+            );
+            changed.insert(key.to_owned(), SECOND.to_owned());
+            assert_eq!(
+                bound.observe(SCOPE.workspace, bound.name(), "native", &changed),
+                Err(AddressError::Conflict)
+            );
+        }
     }
 
     #[test]

@@ -116,6 +116,8 @@ An exclusive resource returns to use only by proof. The proof has three parts, i
 
 If part 2 cannot be met, the proof comes from the parent: the parent unit is replaced and proved fresh and empty. A timeout, a missed heartbeat, a kill or delete acknowledgement alone, a reconnect and a clock jump are never a proof.
 
+The Host seeds a new Volume from a stopped helper on the private Docker socket before provider Create. Sandbox ingress cannot join that operation. The seed owner must join the copy and extractor, remove the helper and publish or remove staging. An uncertain helper mutation or cleanup fences the Epoch. Retain the initializing generation until its owner settles it. No Sandbox Stop can make an incomplete seed usable.
+
 ### Original Cleanup Readback
 
 A restart MUST use the original owner's proof when it continues cleanup. The original fence, the immutably covered writer and participants, and the acknowledgement of logical cleanup answer different questions. Proof of one MUST NOT stand in for another. See [S12, S13 and J2](lifecycle-contract.json), enforced by the Core Compute Manager and Workspace Runtime owners.
@@ -157,6 +159,8 @@ The owner of an operation changes by phase:
 | Reconnect | The same owner and the same key |
 | The receiver restarted | Its parent proves its end. Then Core reads durable state or settles the operation as unknown. |
 
+A new Host process adopts no Sandbox. Restart ends every warm incarnation on that Host, including unrelated ones. Each required wake pays the cold start cost. A transport reconnect alone leaves the process and its admitted originals in place.
+
 On NanoHost, reconnect does not replay an accepted effect. A live Host finishes the accepted local effect and submits only the exact result under the same re-derived request ID on an authoritative connection. Accepted `bridge.open` keeps the existing Harness monitor and bridge without another Start, create, launch or open. An unaccepted `bridge.open` or uncertain import or export does not authorize re-polling or an inferred launch. Use exact Sandbox deletion, or invalidate the Epoch if deletion is uncertain. An accepted `final_status`, not process death, remains the per-Turn export barrier. The separate ordinary release rules in [One-Slot Closeout And Admission](runtime-model.md#one-slot-closeout-and-admission) decide collection. Image or slot failures alone do not invalidate a healthy Epoch. Gateway, backend or containment uncertainty invalidates the Epoch. Core refuses changed or ambiguous duplicates and requires a new owner-authorized request for any later logical retry.
 
 ### Suspicion And Return
@@ -180,6 +184,8 @@ A hard limit exists only where each use passes a Core gate. There the reservatio
 An observation is replaceable: the next full report replaces it. A receipt is not replaceable. A receipt of a fenced attempt is still accepted as evidence by its original key. A product result advances a Thread only from an attempt that is not fenced.
 
 ### Exit Of Every Hold
+
+For every call that can admit a Worker, mutate a Sandbox or attach a writer, classify a loss at each durable write. Before submission the caller owns cancellation. From possible delivery through the result write, an unproved effect holds its exact stop unit. From result write through Core settlement, read the original receipt. After settlement, a lost acknowledgement repeats only acknowledgement. A missing proof at any cut uses the row for the narrowest outside owner that can join all accepted work.
 
 A wider stop is used only after the bound of the narrower one. Each affected Turn keeps its own result from its own evidence.
 

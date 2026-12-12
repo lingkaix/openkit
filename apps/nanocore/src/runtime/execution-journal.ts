@@ -79,7 +79,7 @@ import { CreateReceiptOutcomeSchema } from './nanohost-create-receipt.js';
 import {
   createNanoHostEffectRequest,
   type NanoHostCreatorSession,
-  nanoHostSandboxIdFromBackendSessionId,
+  nanoHostIncarnationIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
 import { NanoHostCleanupFencePendingError } from './nanohost-runtime-target-records.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
@@ -182,7 +182,7 @@ export function hasIdleCleanupExecution(
   session: WorkerBackendSessionRecord,
   creator: NanoHostCreatorSession | null
 ): boolean {
-  const sandboxId = nanoHostSandboxIdFromBackendSessionId(session.backendSessionId);
+  const sandboxId = nanoHostIncarnationIdFromBackendSessionId(session.backendSessionId);
   for (const operation of ['bridge.close', 'sandbox.delete'] as const) {
     const request =
       operation === 'bridge.close'

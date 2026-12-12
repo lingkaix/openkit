@@ -8563,7 +8563,7 @@ mod tests {
         std::fs::write(worktree.join("a"), b"base").unwrap();
         let mut input: serde_json::Value =
             serde_json::from_slice(&collect_command_body(false)).unwrap();
-        input["sandboxId"] = serde_json::json!(EpochCoordinator::COLLECTION_FIXTURE_NAME);
+        input["sandboxId"] = serde_json::json!(EpochCoordinator::COLLECTION_FIXTURE_ID);
         input["mode"] = serde_json::json!("baseline");
         input["acceptedBase"] = serde_json::Value::Null;
         input["previousHead"] = serde_json::Value::Null;
