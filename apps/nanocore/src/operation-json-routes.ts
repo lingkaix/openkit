@@ -300,9 +300,19 @@ export function registerRetainedOperationRoutes(input: {
           ? { mode: 'workspace', workspaceId: wsId, ...selection }
           : { mode: 'all', ...selection };
       };
-      const selector = routeMembershipSelector();
+      const principalDenied = await authorizeOperationPrincipal(context, route, input);
+      const selector = principalDenied ? null : routeMembershipSelector();
       const execute = async (): Promise<Response | undefined> => {
-        const denied = await authorizeOperation(context, route, input);
+        const denied =
+          principalDenied ??
+          (route.access.scope === 'workspace'
+            ? await authorizeWorkspaceOperation(
+                context,
+                context.get('actor'),
+                { ...route, access: route.access },
+                input
+              )
+            : null);
         if (denied) {
           if (denied.status === 403) {
             const actor = context.get('actor');
@@ -382,14 +392,14 @@ export function registerRetainedOperationRoutes(input: {
 }
 
 /**
- * Authorizes one exact catalog operation and installs its bounded context result.
+ * Checks credential rules that do not need Workspace membership before requesting it.
  *
  * @param context Authenticated Hono request context.
  * @param route Exact catalog route and access metadata.
  * @param input Existing authorization and lineage owners.
  * @returns Uniform denial response, or null after successful authorization.
  */
-async function authorizeOperation(
+async function authorizeOperationPrincipal(
   context: Context<{ Variables: AuthVariables }>,
   route: OperationRoute,
   input: Parameters<typeof registerRetainedOperationRoutes>[0]
@@ -422,7 +432,7 @@ async function authorizeOperation(
     }
   }
 
-  return authorizeWorkspaceOperation(context, actor, { ...route, access: route.access }, input);
+  return null;
 }
 
 /**

@@ -13,6 +13,7 @@ import {
   isCurrentDeploymentAdministrator,
 } from './auth/operation-authorizer.js';
 import { isThreadVisible } from './auth/thread-visibility.js';
+import { withWorkerWorkspaceMembership } from './auth/workspace-membership-worker-read.js';
 import { KernelCommandError } from './generative-kernel/errors.js';
 import { KnowledgePageValidationError } from './knowledge/okf.js';
 import type { FsStore } from './lib/store.js';
@@ -190,9 +191,13 @@ async function createWorkspace(
       responseId: (result) => result.id,
     });
 
-    // A committed command keeps its owned count-projection fallback; this neither retries nor claims rollback.
+    // W1 can publish a Workspace after the entry's membership read.
     try {
-      return projectWorkspace(store, coreDb, workspace.id, actor, administratorEligible);
+      return await withWorkerWorkspaceMembership(
+        coreDb,
+        { mode: 'workspace', workspaceId: workspace.id, memberUserIds: [actor.userId] },
+        () => projectWorkspace(store, coreDb, workspace.id, actor, administratorEligible)
+      );
     } catch (error) {
       throw new OperationError('workspace_create_failed', 'Count projection unavailable.', 404, {
         cause: error,

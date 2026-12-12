@@ -1,4 +1,5 @@
 import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import { WorkspaceIdSchema } from '@openkit/protocol';
 import type { Context } from 'hono';
 import { apiErrorPayload } from './api-errors.js';
 import type { AuthVariables } from './auth/middleware.js';
@@ -7,6 +8,7 @@ import {
   isWorkspaceOperationAuthorized,
 } from './auth/operation-authorizer.js';
 import { isThreadIdVisible } from './auth/thread-visibility.js';
+import { withWorkerWorkspaceMembership } from './auth/workspace-membership-worker-read.js';
 import { ConversationFileBody } from './conversation-file-body.js';
 import type { FsStore } from './lib/store.js';
 import type { createConversationService } from './mode-entry-routes.js';
@@ -59,144 +61,157 @@ export async function submitConversationFiles(
         'Request identity conflicts with its header.',
         403
       );
-    const store = dependencies.requestStore(context);
-    const admitted = await admitOperation(
-      definition,
-      { ...value, requestId },
-      {
-        kind: 'public',
-        actor: context.get('actor'),
-        delivery: 'human',
-        signal: context.req.raw.signal,
-      },
-      { ...dependencies, store }
-    );
-    release = admitted.release;
-    const metadata = definition.inputSchema.parse(admitted.input);
-    if (!metadata.fileInputs?.length)
-      throw new OperationError(
-        'invalid_request',
-        'The file body requires an input inventory.',
-        400
-      );
-    if (!dependencies.dataRoot || store.getDataRoot() !== dependencies.dataRoot)
-      throw new OperationError(
-        'operation_storage_unavailable',
-        'File storage is unavailable.',
-        503
-      );
-    const workspaceRoot = resolveDataRootPath(
-      dependencies.dataRoot,
-      'workspaces',
-      metadata.workspaceId
-    );
-    const assertAuthorized = () => {
-      if (
-        !dependencies.coreDb ||
-        !isWorkspaceOperationAuthorized(
-          dependencies.coreDb,
-          context.get('actor'),
-          metadata.workspaceId,
-          definition
-        ) ||
-        !isThreadIdVisible(
-          store,
-          metadata.workspaceId,
-          metadata.threadId,
-          context.get('actor').userId,
-          isCurrentDeploymentAdministrator(dependencies.coreDb, context.get('actor'))
-        )
-      )
-        throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
-      context.req.raw.signal.throwIfAborted();
-    };
     const frame = body;
-    const result = await dependencies.conversationService.submit(
-      store,
-      metadata,
-      context.get('actor'),
-      undefined,
-      {
-        fileAdmission: dependencies.fileAdmission,
-        assertCurrent: () => {
-          try {
-            assertAuthorized();
-            reservation?.assertAvailable();
-          } catch (error) {
-            if (context.req.raw.signal.aborted)
-              throw new TurnStartValidationError(
-                'file_submission_aborted',
-                'Conversation file transfer was aborted.',
-                499
-              );
-            if (error instanceof OperationError)
-              throw new TurnStartValidationError(error.code, error.message, error.status);
-            if (error instanceof FileAdmissionError)
-              throw new TurnStartValidationError(error.code, error.message, 507);
-            throw error;
-          }
-        },
-        prepare: async () => {
-          try {
-            assertAuthorized();
-            const totalBytes = metadata.fileInputs!.reduce(
-              (total, input) => total + input.sizeBytes,
-              0
-            );
-            reservation = dependencies.fileAdmission.reserve({
-              stagingBytes: BigInt(totalBytes),
-              extractionBytes: 0n,
-              derivativeBytes: 0n,
-              // Directory forecast includes empty originals. The synchronous canonical writer separately reserves exact serialized metadata, including retained additive fields.
-              publicationBytes: BigInt(metadata.fileInputs!.length) * 65_536n,
-            });
-            const submission = new FileByteAdmission();
-            for (const input of metadata.fileInputs!) {
-              staged.push(
-                await stageArtifactPayload({
-                  workspaceRoot,
-                  source: frame.payload(input.sizeBytes),
-                  expectedByteLength: input.sizeBytes,
-                  expectedDigest: input.contentDigest,
-                  reservation,
-                  submission,
-                  signal: context.req.raw.signal,
-                })
-              );
-            }
-            await frame.assertEnd();
-            assertAuthorized();
-            reservation.assertAvailable();
-            return staged.map((payload) => payload.path);
-          } catch (error) {
-            cleanupUnproved ||= error instanceof ArtifactPayloadCleanupError;
-            // The existing conversation owner preserves TurnStartValidationError; classify byte admission before crossing that boundary.
-            if (context.req.raw.signal.aborted)
-              throw new TurnStartValidationError(
-                'file_submission_aborted',
-                'Conversation file transfer was aborted.',
-                499
-              );
-            if (error instanceof OperationError)
-              throw new TurnStartValidationError(error.code, error.message, error.status);
-            if (error instanceof ArtifactPayloadIntegrityError)
-              throw new TurnStartValidationError(error.code, error.message, 400);
-            if (error instanceof FileAdmissionError)
-              throw new TurnStartValidationError(
-                error.code,
-                error.message,
-                error.code === 'file_too_large'
-                  ? 413
-                  : error.code === 'invalid_file_size'
-                    ? 400
-                    : 507
-              );
-            throw error;
-          }
-        },
-      }
+    const actor = context.get('actor');
+    const workspace = WorkspaceIdSchema.safeParse(
+      'workspaceId' in value ? value.workspaceId : undefined
     );
-    return context.json(result.body, result.status);
+    const submit = async () => {
+      const store = dependencies.requestStore(context);
+      const admitted = await admitOperation(
+        definition,
+        { ...value, requestId },
+        {
+          kind: 'public',
+          actor: context.get('actor'),
+          delivery: 'human',
+          signal: context.req.raw.signal,
+        },
+        { ...dependencies, store }
+      );
+      release = admitted.release;
+      const metadata = definition.inputSchema.parse(admitted.input);
+      if (!metadata.fileInputs?.length)
+        throw new OperationError(
+          'invalid_request',
+          'The file body requires an input inventory.',
+          400
+        );
+      if (!dependencies.dataRoot || store.getDataRoot() !== dependencies.dataRoot)
+        throw new OperationError(
+          'operation_storage_unavailable',
+          'File storage is unavailable.',
+          503
+        );
+      const workspaceRoot = resolveDataRootPath(
+        dependencies.dataRoot,
+        'workspaces',
+        metadata.workspaceId
+      );
+      const assertAuthorized = () => {
+        if (
+          !dependencies.coreDb ||
+          !isWorkspaceOperationAuthorized(
+            dependencies.coreDb,
+            context.get('actor'),
+            metadata.workspaceId,
+            definition
+          ) ||
+          !isThreadIdVisible(
+            store,
+            metadata.workspaceId,
+            metadata.threadId,
+            context.get('actor').userId,
+            isCurrentDeploymentAdministrator(dependencies.coreDb, context.get('actor'))
+          )
+        )
+          throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
+        context.req.raw.signal.throwIfAborted();
+      };
+      const result = await dependencies.conversationService.submit(
+        store,
+        metadata,
+        context.get('actor'),
+        undefined,
+        {
+          fileAdmission: dependencies.fileAdmission,
+          assertCurrent: () => {
+            try {
+              assertAuthorized();
+              reservation?.assertAvailable();
+            } catch (error) {
+              if (context.req.raw.signal.aborted)
+                throw new TurnStartValidationError(
+                  'file_submission_aborted',
+                  'Conversation file transfer was aborted.',
+                  499
+                );
+              if (error instanceof OperationError)
+                throw new TurnStartValidationError(error.code, error.message, error.status);
+              if (error instanceof FileAdmissionError)
+                throw new TurnStartValidationError(error.code, error.message, 507);
+              throw error;
+            }
+          },
+          prepare: async () => {
+            try {
+              assertAuthorized();
+              const totalBytes = metadata.fileInputs!.reduce(
+                (total, input) => total + input.sizeBytes,
+                0
+              );
+              reservation = dependencies.fileAdmission.reserve({
+                stagingBytes: BigInt(totalBytes),
+                extractionBytes: 0n,
+                derivativeBytes: 0n,
+                // Directory forecast includes empty originals. The synchronous canonical writer separately reserves exact serialized metadata, including retained additive fields.
+                publicationBytes: BigInt(metadata.fileInputs!.length) * 65_536n,
+              });
+              const submission = new FileByteAdmission();
+              for (const input of metadata.fileInputs!) {
+                staged.push(
+                  await stageArtifactPayload({
+                    workspaceRoot,
+                    source: frame.payload(input.sizeBytes),
+                    expectedByteLength: input.sizeBytes,
+                    expectedDigest: input.contentDigest,
+                    reservation,
+                    submission,
+                    signal: context.req.raw.signal,
+                  })
+                );
+              }
+              await frame.assertEnd();
+              assertAuthorized();
+              reservation.assertAvailable();
+              return staged.map((payload) => payload.path);
+            } catch (error) {
+              cleanupUnproved ||= error instanceof ArtifactPayloadCleanupError;
+              // The existing conversation owner preserves TurnStartValidationError; classify byte admission before crossing that boundary.
+              if (context.req.raw.signal.aborted)
+                throw new TurnStartValidationError(
+                  'file_submission_aborted',
+                  'Conversation file transfer was aborted.',
+                  499
+                );
+              if (error instanceof OperationError)
+                throw new TurnStartValidationError(error.code, error.message, error.status);
+              if (error instanceof ArtifactPayloadIntegrityError)
+                throw new TurnStartValidationError(error.code, error.message, 400);
+              if (error instanceof FileAdmissionError)
+                throw new TurnStartValidationError(
+                  error.code,
+                  error.message,
+                  error.code === 'file_too_large'
+                    ? 413
+                    : error.code === 'invalid_file_size'
+                      ? 400
+                      : 507
+                );
+              throw error;
+            }
+          },
+        }
+      );
+      return context.json(result.body, result.status);
+    };
+    return workspace.success && actor
+      ? await withWorkerWorkspaceMembership(
+          dependencies.coreDb,
+          { mode: 'workspace', workspaceId: workspace.data, memberUserIds: [actor.userId] },
+          submit
+        )
+      : await submit();
   } catch (caught) {
     cleanupUnproved ||= caught instanceof ArtifactPayloadCleanupError;
     let error: unknown = caught;
