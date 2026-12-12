@@ -45,6 +45,21 @@ const spawnCalls = vi.hoisted(
     >
 );
 
+function nativePid(child: (typeof spawnControl.children)[number]): number {
+  expect(child.custodyReport).toMatch(/^[1-9]\d*\n/u);
+  const pid = Number(child.custodyReport.split('\n')[0]);
+  expect(pid).not.toBe(child.pid);
+  return pid;
+}
+
+function expectNativeKilled(child: (typeof spawnControl.children)[number]): void {
+  const pid = nativePid(child);
+  expect(child.custodyReport).toBe(`${pid}\nSIGKILL\n`);
+  expect(() => process.kill(pid, 0)).toThrow();
+  expect(child.exitCode).toBe(0);
+  expect(() => process.kill(child.pid!, 0)).toThrow();
+}
+
 const copyControl = vi.hoisted(() => ({ publishRace: false }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -64,6 +79,7 @@ const spawnControl = vi.hoisted(() => ({
   children: [] as Array<
     import('node:child_process').ChildProcess & {
       realKill?: import('node:child_process').ChildProcess['kill'];
+      custodyReport: string;
     }
   >,
   hideChannel: false,
@@ -86,6 +102,11 @@ vi.mock('node:child_process', async (importOriginal) => {
       );
       const tracked = child as (typeof spawnControl.children)[number];
       tracked.realKill = child.kill.bind(child);
+      // Observe the private launch and wait-status reports, not the reaper's PID or signal.
+      tracked.custodyReport = '';
+      child.stdio[4]?.on('data', (chunk: Buffer) => {
+        tracked.custodyReport += chunk.toString();
+      });
       if (spawnControl.blockKill) child.kill = () => false;
       if (spawnControl.hideChannel) (child.stdio as unknown[])[3] = null;
       spawnControl.children.push(tracked);
@@ -1004,11 +1025,13 @@ describe('Pi resume proof', () => {
         stateRoot: dirs.stateRoot,
       })
     ).rejects.toMatchObject({ code: 'ENOENT' });
-    const call = spawnCalls.find((item) => item[0] === PI_RUNTIME_HOST_EXECUTABLE);
-    expect(call?.[1]).toEqual([]);
+    // The reaper takes the private fd number followed by the exact native argv.
+    // Fds below that number belong to Pi, including its control stream on fd 3.
+    const call = spawnCalls.find((item) => item[1]?.[5] === PI_RUNTIME_HOST_EXECUTABLE);
+    expect(call?.[1]?.slice(4)).toEqual(['4', PI_RUNTIME_HOST_EXECUTABLE]);
     expect(call?.[2]).toMatchObject({
       shell: false,
-      stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
     });
     expect(JSON.stringify(call?.[2]?.env)).not.toContain(inferenceCredential);
     expect(call?.[2]?.env).not.toHaveProperty('DECOY_SECRET');
@@ -1366,8 +1389,7 @@ ${
     expect(outcome).toBeInstanceOf(Error);
     expect(clock.now() - started).toBeLessThan(LIFECYCLE_DEFAULTS.nativeOpenMs);
     expect(clock.pendingTimers()).toBe(0);
-    expect(child.signalCode).toBe('SIGKILL');
-    expect(() => process.kill(child.pid as number, 0)).toThrow();
+    expectNativeKilled(child);
   }, 5_000);
 });
 
@@ -1421,8 +1443,7 @@ describe('Pi controlled channel faults', () => {
       await expect(peer(mode)).rejects.toThrow('Pi unopened host readiness was not proved.');
       const child = spawnControl.children.at(-1);
       if (!child || child.pid === undefined) throw new Error('No host process was spawned.');
-      expect(child.signalCode).toBe('SIGKILL');
-      expect(() => process.kill(child.pid as number, 0)).toThrow();
+      expectNativeKilled(child);
     }
   );
 
@@ -2620,7 +2641,8 @@ describe('Pi resident host', () => {
         inputItemId: allocateEntityId('it'),
         inputDigest: digestOf('slow native input'),
       };
-      child.kill('SIGSTOP');
+      const pid = nativePid(child);
+      process.kill(pid, 'SIGSTOP');
       try {
         const before = performance.now();
         expect(await active.steer!(instruction, new LifecycleDeadline(150))).toEqual({
@@ -2632,7 +2654,7 @@ describe('Pi resident host', () => {
           session.startTurn(turnInput(f.dirs, { turnId: allocateEntityId('tu') }))
         ).rejects.toThrow();
       } finally {
-        child.kill('SIGCONT');
+        process.kill(pid, 'SIGCONT');
       }
       const stopping = performance.now();
       await active.interrupt(new LifecycleDeadline(LIFECYCLE_DEFAULTS.nativeStopMs));

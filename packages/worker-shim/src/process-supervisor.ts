@@ -12,6 +12,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from '
 import { lstat, readdir, realpath, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { type Duplex, PassThrough, type Readable, type Writable } from 'node:stream';
 import {
   createPrivateTree,
@@ -54,6 +55,8 @@ export class ProcessSpawnError extends Error {
 
 /** Specification for launching one supervised child process tree. */
 export interface SupervisedProcessSpec {
+  /** A dedicated native host requires proof for the entire binding, including daemons. */
+  readonly bindingHost?: boolean;
   readonly command: string;
   readonly args: readonly string[];
   readonly cwd?: string | undefined;
@@ -312,11 +315,143 @@ function destroyStreamSafely(
   }
 }
 
-/**
- * Starts one supervised child process in its own POSIX session (`detached: true` / `setsid`),
- * pins `/proc/<pid>/stat` `startTimeTicks` synchronously before returning to the event loop,
- * and returns the narrow lifecycle handle.
- */
+// One single-threaded Linux subreaper per dedicated host. The private socket
+// carries the native PID and, only after ECHILD, the native wait status. It
+// is not among the descriptors passed to the runtime. The Worker's Python
+// runs isolated from the Workspace, user site packages and PYTHON* settings.
+const BINDING_REAPER = String.raw`
+import ctypes, errno, os, signal, subprocess, sys
+
+fd = int(sys.argv[1])
+def report(value):
+    os.write(fd, (str(value) + '\n').encode())
+
+PR_SET_CHILD_SUBREAPER = 36
+prctl = getattr(ctypes.CDLL(None), 'prctl', None)
+if not prctl or prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+    report('no-prctl')
+    os._exit(1)
+children_path = '/proc/thread-self/children'
+try:
+    with open(children_path) as children:
+        children.read()
+except OSError:
+    report('no-children')
+    os._exit(1)
+signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+try:
+    host = subprocess.Popen(sys.argv[2:], start_new_session=True, pass_fds=tuple(range(3, fd)))
+except OSError as error:
+    report(errno.errorcode.get(error.errno, 'EIO'))
+    os._exit(1)
+for stream in range(fd):
+    os.close(stream)
+
+# Never let group escalation kill the reaper. Only the parent sends these
+# requests; block them before publishing readiness and consume synchronously.
+events = {signal.SIGCHLD, signal.SIGTERM, signal.SIGUSR2}
+signal.pthread_sigmask(signal.SIG_BLOCK, events)
+report(host.pid)
+status = None
+WALL = 0x40000000  # include clone children regardless of exit signal
+while True:
+    try:
+        pid, result = os.waitpid(-1, os.WNOHANG | WALL)
+    except ChildProcessError:
+        if status is None:
+            os._exit(1)
+        code = os.waitstatus_to_exitcode(status)
+        report(code if code >= 0 else signal.Signals(-code).name)
+        # The shim must receive the proof before it observes our exit.
+        os._exit(0 if os.read(fd, 1) == b'1' else 1)
+    if pid:
+        if pid == host.pid:
+            status = result
+        continue
+    if status is None:
+        event = signal.sigwait(events)
+        if event != signal.SIGCHLD:
+            try:
+                os.killpg(host.pid, signal.SIGTERM if event == signal.SIGTERM else signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        continue
+
+    # The list can omit children during concurrent exit. It is a work list,
+    # never proof. No other thread reaps, so no PID can be recycled between
+    # this read and the signal. Orphaned grandchildren become direct children.
+    with open(children_path) as children:
+        for child in children.read().split():
+            try:
+                os.kill(int(child), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    signal.sigtimedwait(events, 0.01)
+`;
+
+type BindingCustody = {
+  pid: number;
+  result?: { code: number | null; signal: NodeJS.Signals | null };
+};
+
+function bindingPython(): string {
+  // Never resolve the custody owner on the runtime's configurable PATH.
+  for (const path of ['/usr/local/bin/python3', '/usr/bin/python3']) {
+    if (existsSync(path)) return path;
+  }
+  throw new ProcessSpawnError(
+    'unsupported_platform',
+    'Binding custody requires python3 at /usr/local/bin/python3 or /usr/bin/python3.'
+  );
+}
+
+function superviseBinding(child: ChildProcess, fd: number, command: string) {
+  const custody: BindingCustody = { pid: -1 };
+  const ready = new Promise<void>((resolve, reject) => {
+    const channel = child.stdio[fd] as Duplex;
+    const reports = createInterface({ input: channel });
+    const failed = (error: Error) => reject(mapSpawnError('binding custody python3', error));
+    child.once('error', failed);
+    reports.on('error', () => channel.destroy());
+    reports.on('close', () => {
+      child.off('error', failed);
+      if (custody.pid < 0)
+        reject(
+          new Error('Binding custody launch failed: requires Linux prctl and python3 with ctypes.')
+        );
+    });
+    reports.on('line', (line) => {
+      if (custody.pid < 0) {
+        if (!/^\d+$/u.test(line)) {
+          if (line === 'no-prctl' || line === 'no-children') {
+            const missing =
+              line === 'no-prctl'
+                ? 'Linux prctl(PR_SET_CHILD_SUBREAPER)'
+                : 'readable /proc/thread-self/children';
+            reject(
+              new ProcessSpawnError('unsupported_platform', `Binding custody requires ${missing}.`)
+            );
+          } else {
+            reject(mapSpawnError(command, { code: line }));
+          }
+          return;
+        }
+        custody.pid = Number(line);
+        resolve();
+      } else {
+        if (/^SIG[A-Z0-9]+$/u.test(line)) {
+          custody.result = { code: null, signal: line as NodeJS.Signals };
+        } else if (/^\d+$/u.test(line) && Number(line) <= 255) {
+          custody.result = { code: Number(line), signal: null };
+        }
+        channel.end(custody.result ? '1' : '0');
+      }
+    });
+  });
+  return { custody, ready };
+}
+
+/** Starts a dedicated binding under its own reaper, or pins a utility's POSIX session. */
 export async function startSupervisedProcess(
   spec: SupervisedProcessSpec
 ): Promise<SupervisedProcess> {
@@ -327,7 +462,7 @@ export async function startSupervisedProcess(
     if (process.platform !== 'linux') {
       throw new ProcessSpawnError(
         'unsupported_platform',
-        `Process supervision requires Linux /proc (got ${process.platform}).`
+        `Process supervision requires Linux /proc; binding custody requires Linux prctl and python3 (got ${process.platform}).`
       );
     }
     const selfStat = readProcStat(process.pid);
@@ -368,25 +503,37 @@ export async function startSupervisedProcess(
         ? ['ignore', 'pipe', 'pipe']
         : ['ignore', 'pipe', 'pipe', 'pipe'];
 
+  // An injected peer supplies its own ChildProcess, not a native host launch.
+  const binding = spec.bindingHost && !spec.spawnOverride;
+  const reaperFd = stdioConfig.length;
+  const executable = binding ? bindingPython() : spec.command;
   let child: ChildProcess;
   try {
     child = spec.spawnOverride
       ? spec.spawnOverride(spec.command, spec.args, { cwd: spec.cwd, env: spec.env })
-      : spawn(spec.command, [...spec.args], {
-          ...(spec.cwd === undefined ? {} : { cwd: spec.cwd }),
-          env: spec.env,
-          detached: true,
-          shell: false,
-          stdio: stdioConfig,
-        });
+      : spawn(
+          executable,
+          binding
+            ? ['-I', '-S', '-c', BINDING_REAPER, String(reaperFd), spec.command, ...spec.args]
+            : [...spec.args],
+          {
+            ...(spec.cwd === undefined ? {} : { cwd: spec.cwd }),
+            env: spec.env,
+            detached: true,
+            shell: false,
+            stdio: binding ? [...stdioConfig, 'pipe'] : stdioConfig,
+          }
+        );
   } catch (error) {
-    throw mapSpawnError(spec.command, error);
+    throw mapSpawnError(executable, error);
   }
+
+  const reaper = binding && child.pid ? superviseBinding(child, reaperFd, spec.command) : undefined;
 
   // Synchronously pin `(pid, startTimeTicks, pgrp, session)` before yielding to libuv SIGCHLD.
   let pinnedRoot: PinnedRootIdentity | null = null;
   const knownMembers = new Map<number, string>();
-  if (typeof child.pid === 'number' && child.pid > 0) {
+  if (!reaper && typeof child.pid === 'number' && child.pid > 0) {
     const initial = readProcStat(child.pid);
     if (initial.kind === 'ok') {
       pinnedRoot = {
@@ -471,6 +618,11 @@ export async function startSupervisedProcess(
   });
 
   const snapshotSessionClosure = (): CensusOutcome => {
+    // Only the reaper can attest binding absence. A quiet /proc session or
+    // an unexpected reaper exit cannot substitute for its ECHILD report.
+    if (reaper && rootExited && exitCode === null && exitSignal === null) {
+      return { ok: false };
+    }
     if (!pinnedRoot) {
       return { ok: true, wrapped: false, members: [] };
     }
@@ -617,8 +769,16 @@ export async function startSupervisedProcess(
   const onChildExit = (code: number | null, signal: NodeJS.Signals | null) => {
     if (rootExited) return;
     rootExited = true;
-    exitCode = code ?? child.exitCode;
-    exitSignal = signal ?? child.signalCode;
+    if (reaper) {
+      // Never publish the helper's exit as the native host's exit.
+      const result = code === 0 ? reaper.custody.result : undefined;
+      exitCode = result?.code ?? null;
+      exitSignal = result?.signal ?? null;
+      if (!result) currentState = 'unknown';
+    } else {
+      exitCode = code ?? child.exitCode;
+      exitSignal = signal ?? child.signalCode;
+    }
     resolveExitPromise();
     if (!intentionalWaitEntered) {
       if (!isRealChildProcess) {
@@ -664,7 +824,10 @@ export async function startSupervisedProcess(
       typeof child.pid !== 'number' ||
       child.pid <= 0);
 
-  if (isPendingSpawn) {
+  if (reaper) {
+    await reaper.ready;
+    spawned = true;
+  } else if (isPendingSpawn) {
     await new Promise<void>((resolveSpawn, rejectSpawn) => {
       const onSpawn = () => {
         cleanupListeners();
@@ -673,7 +836,7 @@ export async function startSupervisedProcess(
       };
       const onError = (error: Error) => {
         cleanupListeners();
-        rejectSpawn(mapSpawnError(spec.command, error));
+        rejectSpawn(mapSpawnError(executable, error));
       };
       const onEarlyExit = () => {
         cleanupListeners();
@@ -697,7 +860,7 @@ export async function startSupervisedProcess(
   attachStreamTracking();
 
   // Re-pin `/proc/<pid>/stat` if it was not yet visible before `'spawn'`.
-  if (!pinnedRoot && typeof child.pid === 'number' && child.pid > 0 && !rootExited) {
+  if (!reaper && !pinnedRoot && typeof child.pid === 'number' && child.pid > 0 && !rootExited) {
     const postSpawn = readProcStat(child.pid);
     if (postSpawn.kind === 'ok') {
       pinnedRoot = {
@@ -732,6 +895,10 @@ export async function startSupervisedProcess(
     members: readonly ProcStatRecord[],
     alreadySignaled: Set<string>
   ): { readonly signalFailed: boolean; readonly sentAny: boolean } => {
+    if (reaper) {
+      const sent = deliverCustomChildKill(sig === 'SIGTERM' ? 'SIGTERM' : 'SIGUSR2');
+      return { signalFailed: !sent.ok, sentAny: sent.ok };
+    }
     let sentAny = false;
     if (Object.hasOwn(child, 'kill')) {
       if (!alreadySignaled.has('custom_root') && !rootExited) {
@@ -1226,7 +1393,7 @@ export async function startSupervisedProcess(
   }
 
   return {
-    pid: child.pid ?? -1,
+    pid: reaper?.custody.pid ?? child.pid ?? -1,
     get stdin() {
       return getStdin();
     },

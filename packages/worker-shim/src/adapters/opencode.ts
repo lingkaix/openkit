@@ -324,6 +324,7 @@ async function supervise(
   let proc: SupervisedProcess;
   try {
     proc = await startSupervisedProcess({
+      bindingHost: true,
       command: binary,
       args: ['serve', '--stdio', '--hostname', '127.0.0.1', '--port', '0'],
       cwd: directories.workDir,

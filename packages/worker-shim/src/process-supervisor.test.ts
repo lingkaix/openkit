@@ -8,7 +8,7 @@
  */
 
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import * as fs from 'node:fs';
 import {
   chmodSync,
@@ -179,6 +179,84 @@ afterEach(async () => {
 });
 
 describe('process-supervisor contract witnesses', () => {
+  it.each(['stop', 'natural exit'] as const)(
+    'binding custody reaps a detached double fork with closed stdio on %s without stopping a sibling',
+    async (method) => {
+      // The intermediate child starts a new session and exits before readiness.
+      // Only the runtime's own stdin keeps the leader alive.
+      const runtime = `
+import os
+r, w = os.pipe()
+pid = os.fork()
+if not pid:
+    os.setsid()
+    if os.fork():
+        os._exit(0)
+    for fd in range(3):
+        os.close(fd)
+    os.write(w, str(os.getpid()).encode())
+    os.close(w)
+    import time
+    time.sleep(60)
+    os._exit(0)
+os.close(w)
+os.waitpid(pid, 0)
+os.write(1, os.read(r, 32))
+os.read(0, 1)
+`;
+      const spec = { bindingHost: true, command: 'python3', env: { PATH: process.env.PATH } };
+      const sibling = await startSupervisedProcess({ ...spec, args: ['-c', 'input()'] });
+      try {
+        const host = await startSupervisedProcess({ ...spec, args: ['-c', runtime] });
+        try {
+          const [ready] = await once(host.stdout, 'data');
+          const pid = Number(ready);
+          const daemon = readRealProcStat(pid)!;
+          trackedSurvivors.push({ pid, startTimeTicks: daemon.startTimeTicks });
+          expect(daemon.session).not.toBe(host.pid);
+          expect(daemon.ppid).not.toBe(host.pid);
+          const deadline = new LifecycleDeadline(2_000, 1_000);
+          if (method === 'natural exit') host.stdin!.end();
+          const result =
+            method === 'stop'
+              ? await host.stop({ deadline, termGraceMs: 0 })
+              : await host.waitForNaturalExit(deadline);
+          expect(result.stopProved).toBe(true);
+          expect(result.exitSignal).toBe(method === 'stop' ? 'SIGKILL' : null);
+          expect(result.exitCode).toBe(method === 'stop' ? null : 0);
+          expect(processIsGone(pid)).toBe(true);
+          expect(host.state()).toBe('absent');
+          expect(processIsGone(sibling.pid)).toBe(false);
+        } finally {
+          await host.stop({ termGraceMs: 0 });
+        }
+      } finally {
+        await sibling.stop({ termGraceMs: 0 });
+      }
+    }
+  );
+
+  it('binding custody stays unknown when the reaper dies without proving absence', async () => {
+    const host = await startSupervisedProcess({
+      bindingHost: true,
+      command: process.execPath,
+      args: ['-e', 'setInterval(() => {}, 1000)'],
+      env: { PATH: process.env.PATH },
+    });
+    const root = readRealProcStat(host.pid)!;
+    trackedSurvivors.push({ pid: host.pid, startTimeTicks: root.startTimeTicks });
+    // Kill only the private parent of this fixture, never the Vitest process.
+    expect(root.ppid).not.toBe(process.pid);
+    const owner = readRealProcStat(root.ppid)!;
+    expect(owner.ppid).toBe(process.pid);
+    killVerifiedSurvivor(root.ppid, owner.startTimeTicks);
+    await host.unexpectedExit;
+    killVerifiedSurvivor(host.pid, root.startTimeTicks);
+    const result = await host.stop({ deadline: new LifecycleDeadline(1_000, 500) });
+    expect(result.stopProved).toBe(false);
+    expect(host.state()).toBe('unknown');
+  });
+
   it.each(['closed-stdio', 'inherited-stdout'] as const)(
     'W1 reaps reparented double-fork + setpgid grandchildren (%s) before pipe drain',
     async (mode) => {

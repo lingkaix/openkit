@@ -1937,6 +1937,7 @@ export async function openCodexResidentSession(
     let proc: SupervisedProcess;
     try {
       proc = await startSupervisedProcess({
+        bindingHost: true,
         command: launch?.binaryPath ?? CODEX_PRODUCTION_BINARY,
         args: codexLaunchArguments(
           Boolean(input.hostManagedLogin),

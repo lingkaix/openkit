@@ -164,6 +164,7 @@ RUN set -eux; \
   rm -f "/tmp/${mise_binary}"; \
   mise --version
 
+# Dedicated Worker binding launches require this python3 for the Linux child subreaper.
 RUN uv python install "${PYTHON_VERSION}" \
   && python_path="$(uv python find "${PYTHON_VERSION}")" \
   && ln -s "${python_path}" /usr/local/bin/python3 \

@@ -16,6 +16,7 @@ const children = vi.hoisted(
   () =>
     [] as (import('node:child_process').ChildProcess & {
       sample?: string;
+      custodyReport: string;
     })[]
 );
 vi.mock('node:child_process', async (importOriginal) => {
@@ -24,6 +25,11 @@ vi.mock('node:child_process', async (importOriginal) => {
     ...actual,
     spawn: (...args: Parameters<typeof actual.spawn>) => {
       const child = actual.spawn(...args) as (typeof children)[number];
+      // Compare the runtime sample to its reaper's independent launch report.
+      child.custodyReport = '';
+      child.stdio.at(-1)?.on('data', (chunk: Buffer) => {
+        child.custodyReport += chunk.toString();
+      });
       child.stderr?.on('data', (chunk: Buffer) => {
         const line = chunk.toString().split('NENV_SAMPLE:')[1]?.split('\n')[0];
         if (line) child.sample = line;
@@ -206,6 +212,9 @@ describe('real native child environment through Harness', () => {
         ).toBe('succeeded');
         const primary = children.slice(start).find((child) => child.pid && child.exitCode === null);
         expect(primary?.pid).toBeDefined();
+        expect(primary?.custodyReport).toMatch(/^[1-9]\d*\n$/u);
+        const primaryPid = Number(primary!.custodyReport);
+        expect(primaryPid).not.toBe(primary!.pid);
         if (adapterId === 'opencode') {
           await nativeClients[0]!.location.reload();
           await nativeClients[0]!.model.list();
@@ -213,7 +222,7 @@ describe('real native child environment through Harness', () => {
         await expect
           .poll(() => JSON.parse(primary!.sample ?? '{}'), { timeout: 5000 })
           .toEqual({
-            pid: primary!.pid!,
+            pid: primaryPid,
             value: 'hello',
             empty: '',
             vendor: 'yes',
@@ -228,6 +237,9 @@ describe('real native child environment through Harness', () => {
           .slice(siblingStart)
           .find((child) => child.pid && child.exitCode === null);
         expect(sibling?.pid).toBeDefined();
+        expect(sibling?.custodyReport).toMatch(/^[1-9]\d*\n$/u);
+        const siblingPid = Number(sibling!.custodyReport);
+        expect(siblingPid).not.toBe(sibling!.pid);
         if (adapterId === 'opencode') {
           await nativeClients[1]!.location.reload();
           await nativeClients[1]!.model.list();
@@ -235,7 +247,7 @@ describe('real native child environment through Harness', () => {
         await expect
           .poll(() => JSON.parse(sibling!.sample ?? '{}'), { timeout: 5000 })
           .toEqual({
-            pid: sibling!.pid!,
+            pid: siblingPid,
             value: null,
             empty: null,
             vendor: null,

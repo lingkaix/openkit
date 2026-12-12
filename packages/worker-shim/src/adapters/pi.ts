@@ -469,6 +469,7 @@ export class PiResidentBinding implements WorkerResidentSession {
       } | null = null;
       const proc = await piDeadline(
         startSupervisedProcess({
+          bindingHost: true,
           command: hostCommand[0],
           args: hostCommand.slice(1),
           env: childEnvironment(input.environment, [

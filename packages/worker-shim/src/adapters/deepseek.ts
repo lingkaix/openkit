@@ -369,7 +369,7 @@ class DeepSeekSession implements WorkerResidentSession {
       return host.state() === 'unknown' ? 'unknown' : 'stopping';
     }
     if (!host || host.state() === 'absent') return 'absent';
-    if (this.processExited !== true && host.pid > 0) return 'running';
+    if (!this.ended && this.processExited !== true && host.pid > 0) return 'running';
     return 'unknown';
   }
 
@@ -1388,14 +1388,22 @@ class DeepSeekSession implements WorkerResidentSession {
     const generation = ++this.generation;
     let hostRef: SupervisedProcess | null = null;
     const host = await startSupervisedProcess({
+      bindingHost: true,
       command: process.execPath,
       args: deepseekLaunchArgs(executable, patch),
       cwd: record.cwd || this.input.controlRoot,
       env: deepseekHostEnvironment(this.input),
       onExit: ({ code, signal }) => {
         if (generation === this.generation) {
-          this.processExited = true;
-          this.recordLifecycleFact?.({ label: 'host_exit', code, signal });
+          // A lost reaper cannot authorize replacing this host on a later Turn.
+          this.processExited = code !== null || signal !== null;
+          if (!this.processExited) {
+            this.ended = true;
+            this.exitUnproved = true;
+            this.unknownIdentity = true;
+          } else {
+            this.recordLifecycleFact?.({ label: 'host_exit', code, signal });
+          }
         }
         if (this.host && this.host === hostRef && this.host.state() === 'absent') {
           this.host = null;
