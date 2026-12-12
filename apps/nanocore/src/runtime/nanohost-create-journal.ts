@@ -621,6 +621,7 @@ export function createStorageReceiptMatches(
               : outcome.storageEvidence,
         };
   return (
+    Number.isSafeInteger(storage.attachmentGeneration) &&
     outcome.outcomeDigest === commandInputHash(candidate) &&
     (!priorAvailable ||
       (binding.attachmentGeneration > 1 && binding.targets.every(({ initialized }) => initialized)))

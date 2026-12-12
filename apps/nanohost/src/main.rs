@@ -427,18 +427,21 @@ fn create_storage_outcome(
 }
 
 /// Commits the identity of the complete local failure evidence without retaining its target array.
-fn create_failure(evidence: StorageEvidence, storage: Option<serde_json::Value>) -> CreateOutcome {
+fn create_failure(
+    evidence: StorageEvidence,
+    storage: Option<serde_json::Value>,
+) -> Result<CreateOutcome, &'static str> {
     let mut evidence_body = serde_json::to_value(evidence).expect("closed storage evidence tag");
     if let Some(storage) = storage {
         evidence_body["storage"] = storage;
     }
-    CreateOutcome::EffectFailed {
+    Ok(CreateOutcome::EffectFailed {
         storage_evidence: evidence,
         outcome_digest: outcome_digest(&serde_json::json!({
             "failureCode": "effect_failed",
             "storageEvidence": evidence_body,
-        })),
-    }
+        }))?,
+    })
 }
 
 /// Classifies a no-Sandbox outcome from exact physical Volume evidence.
@@ -446,7 +449,7 @@ fn inspect_create_failure(
     coordinator: &EpochCoordinator,
     sandbox_id: &str,
     storage: &StorageAttachmentRequest,
-) -> CreateOutcome {
+) -> Result<CreateOutcome, &'static str> {
     if !coordinator.has_no_live_sandbox(sandbox_id) {
         return create_failure(StorageEvidence::Unusable, None);
     }
@@ -550,13 +553,13 @@ fn execute_create_command(
     let Ok((sandbox_id, incarnation_id, image_digest, request, spec, credentials, policy, storage)) =
         parsed
     else {
-        return Ok(create_failure(StorageEvidence::NotTouched, None));
+        return create_failure(StorageEvidence::NotTouched, None);
     };
     if coordinator
         .reserve_incarnation(incarnation_id, &request, &storage)
         .is_err()
     {
-        return Ok(create_failure(StorageEvidence::NotTouched, None));
+        return create_failure(StorageEvidence::NotTouched, None);
     }
     let mut mounts = match coordinator.prepare_storage(sandbox_id, image_digest, &storage) {
         Ok(mounts) => mounts,
@@ -565,7 +568,7 @@ fn execute_create_command(
         }
         Err(_) => {
             coordinator.retire_unmaterialized_incarnation(&request);
-            return Ok(inspect_create_failure(coordinator, sandbox_id, &storage));
+            return inspect_create_failure(coordinator, sandbox_id, &storage);
         }
     };
     if coordinator
@@ -576,15 +579,15 @@ fn execute_create_command(
             .release_unsubmitted_storage(sandbox_id, &storage)
             .is_err()
         {
-            return Ok(create_failure(StorageEvidence::Unusable, None));
+            return create_failure(StorageEvidence::Unusable, None);
         }
         coordinator.retire_unmaterialized_incarnation(&request);
-        return Ok(inspect_create_failure(coordinator, sandbox_id, &storage));
+        return inspect_create_failure(coordinator, sandbox_id, &storage);
     }
     if let epoch_coordinator::ReservedCreate::Rejected =
         coordinator.create_reserved_incarnation(&request, spec, policy, &mounts)?
     {
-        return Ok(inspect_create_failure(coordinator, sandbox_id, &storage));
+        return inspect_create_failure(coordinator, sandbox_id, &storage);
     }
     let inspection =
         coordinator.inspect_storage(&storage.storage_ref, storage.attachment_generation);
@@ -601,7 +604,7 @@ fn execute_create_command(
         "storage": create_storage_outcome(&storage, storage.attachment_generation, &inspection),
     });
     Ok(CreateOutcome::Created {
-        outcome_digest: outcome_digest(&result),
+        outcome_digest: outcome_digest(&result)?,
     })
 }
 
@@ -773,7 +776,9 @@ fn execute_effect_command(
                 sandbox_binding_ref: string("sandboxBindingRef")?.to_string(),
             };
             let state = coordinator.execute_incarnation_bridge(
-                incarnation_id, &request, Some(bootstrap),
+                incarnation_id,
+                &request,
+                Some(bootstrap),
             )?;
             Ok(ExecutedEffectResult::Json(serde_json::json!({
                 "accepted": true,
@@ -1894,10 +1899,9 @@ async fn run_sessions(
                                         && val.get("state").and_then(serde_json::Value::as_str)
                                             == Some("deleted")
                                     {
-                                        let digest = outcome_digest(val);
                                         // G5: persist replay proof BEFORE publishing result.
-                                        receipt_store
-                                            .settle_stop(&command.request_id, &digest)
+                                        receipt_store::stop_outcome_digest(val)
+                                            .and_then(|digest| receipt_store.settle_stop(&command.request_id, &digest))
                                             .map_err(|_| {
                                                 OuterSessionFailure::terminal(
                                                     OuterSessionStage::Execute,

@@ -386,7 +386,10 @@ impl ReceiptStore {
             return Err(invalid());
         }
         let mut extensions = serde_json::Map::new();
-        extensions.insert("scopeDigest".to_owned(), Value::String(scope_digest.to_owned()));
+        extensions.insert(
+            "scopeDigest".to_owned(),
+            Value::String(scope_digest.to_owned()),
+        );
         let record = ReceiptRecord {
             schema_version: 1,
             request_id: request_id.to_owned(),
@@ -770,27 +773,38 @@ impl ReceiptStore {
 /// Recreates Core's complete canonical command hash from the private carriage.
 pub(crate) fn create_request_id(input: &Value) -> Option<String> {
     let identity = |name| input.get(name)?.as_str();
-    Some(canonical_hash(&json!({
+    canonical_hash(&json!({
         "backendSessionId": identity("backendSessionId")?,
         "input": input,
         "leaseId": identity("leaseId")?,
         "operation": "sandbox.create",
         "packageSnapshotId": identity("packageSnapshotId")?,
-    })))
+    }))
+    .ok()
 }
 
-/// Hashes a complete canonical JSON outcome without storing its unbounded target array.
-pub(crate) fn outcome_digest(value: &Value) -> String {
-    format!("sha256:{}", canonical_hash(value))
+/// Stop replay proves the same writer observation, not the live resource counters.
+pub(crate) fn stop_outcome_digest(result: &Value) -> io::Result<String> {
+    let mut proof = result.clone();
+    proof
+        .as_object_mut()
+        .ok_or_else(invalid)?
+        .remove("resourceSummary");
+    outcome_digest(&proof).map_err(|_| invalid())
 }
 
-fn canonical_hash(value: &Value) -> String {
+/// Hashes a complete canonical proof without storing its unbounded target array.
+pub(crate) fn outcome_digest(value: &Value) -> Result<String, &'static str> {
+    Ok(format!("sha256:{}", canonical_hash(value)?))
+}
+
+fn canonical_hash(value: &Value) -> Result<String, &'static str> {
     let mut json = String::new();
-    canonical_json(value, &mut json);
-    format!("{:x}", Sha256::digest(json.as_bytes()))
+    canonical_json(value, &mut json)?;
+    Ok(format!("{:x}", Sha256::digest(json.as_bytes())))
 }
 
-fn canonical_json(value: &Value, output: &mut String) {
+fn canonical_json(value: &Value, output: &mut String) -> Result<(), &'static str> {
     match value {
         Value::Object(object) => {
             output.push('{');
@@ -802,7 +816,7 @@ fn canonical_json(value: &Value, output: &mut String) {
                 }
                 output.push_str(&serde_json::to_string(key).expect("JSON string"));
                 output.push(':');
-                canonical_json(value, output);
+                canonical_json(value, output)?;
             }
             output.push('}');
         }
@@ -812,12 +826,20 @@ fn canonical_json(value: &Value, output: &mut String) {
                 if index > 0 {
                     output.push(',');
                 }
-                canonical_json(item, output);
+                canonical_json(item, output)?;
             }
             output.push(']');
         }
+        Value::Number(number) => {
+            let integer = number
+                .as_i64()
+                .filter(|n| n.unsigned_abs() <= 9_007_199_254_740_991)
+                .ok_or("receipt number outside safe integer range")?;
+            output.push_str(&integer.to_string());
+        }
         value => output.push_str(&value.to_string()),
     }
+    Ok(())
 }
 
 /// NanoHost effect identities and digests use unprefixed lowercase SHA-256.
@@ -930,6 +952,43 @@ mod tests {
     const EPOCH_3: &str = "hepoch_019af584-0002-7abc-8123-456789abcdef";
     const EPOCH_4: &str = "hepoch_019af584-8888-7abc-8123-456789abcdef";
 
+    #[test]
+    fn receipt_bytes_match_core_and_reject_non_safe_numbers() {
+        let vectors: Value =
+            serde_json::from_str(include_str!("receipt-json-vectors.json")).unwrap();
+        for vector in vectors.as_array().unwrap() {
+            let mut bytes = String::new();
+            canonical_json(&vector["value"], &mut bytes).unwrap();
+            assert_eq!(bytes, vector["bytes"].as_str().unwrap());
+        }
+        for invalid in [
+            json!(0.5),
+            json!(9_007_199_254_740_992_i64),
+            json!(-9_007_199_254_740_992_i64),
+        ] {
+            let mut command = Fixture::command();
+            command["nested"] = json!([{"invalid": invalid}]);
+            assert!(create_request_id(&command).is_none());
+            assert!(outcome_digest(&command).is_err());
+        }
+    }
+
+    #[test]
+    fn stop_digest_excludes_only_the_diagnostic_summary() {
+        let mut result = json!({
+            "state": "deleted", "proofKind": "exact",
+            "writerObservation": {"attachmentGeneration": 1}
+        });
+        let digest = outcome_digest(&result).unwrap();
+        result["resourceSummary"] = json!({"cpuSeconds": 0.125});
+        assert_eq!(stop_outcome_digest(&result).unwrap(), digest);
+        assert_eq!(result["resourceSummary"]["cpuSeconds"], 0.125);
+        result["writerObservation"]["attachmentGeneration"] = json!(2);
+        assert_ne!(stop_outcome_digest(&result).unwrap(), digest);
+        result["writerObservation"]["attachmentGeneration"] = json!(2.5);
+        assert!(stop_outcome_digest(&result).is_err());
+    }
+
     struct Fixture(PathBuf);
 
     impl Fixture {
@@ -989,7 +1048,7 @@ mod tests {
             .settle(
                 &q,
                 CreateOutcome::Created {
-                    outcome_digest: outcome_digest(&json!("original Create accepted")),
+                    outcome_digest: outcome_digest(&json!("original Create accepted")).unwrap(),
                 },
             )
             .unwrap();
@@ -1094,7 +1153,7 @@ mod tests {
         let complete = json!({"sandboxId": input["sandboxId"], "state": "created", "storage": {"targets": paths}});
         assert!(serde_json::to_vec(&complete).unwrap().len() > MAX_RECEIPT_BYTES);
         let outcome = CreateOutcome::Created {
-            outcome_digest: outcome_digest(&complete),
+            outcome_digest: outcome_digest(&complete).unwrap(),
         };
         store.settle(&key, outcome.clone()).unwrap();
         assert!(fs::metadata(store.record_path(&key)).unwrap().len() <= admitted_bytes);
@@ -1254,11 +1313,22 @@ mod tests {
         let digest = format!("sha256:{}", "c".repeat(64));
         let mut store = fixture.open(EPOCH_1).unwrap();
         let admit = |store: &mut ReceiptStore| {
-            store.admit_stop(&key, EPOCH_1, "sandbox-a", "incarnation-a", "volume-a", &scope, 1)
+            store.admit_stop(
+                &key,
+                EPOCH_1,
+                "sandbox-a",
+                "incarnation-a",
+                "volume-a",
+                &scope,
+                1,
+            )
         };
         assert!(matches!(admit(&mut store).unwrap(), StopAdmission::First));
         let committed = fs::read(store.record_path(&key)).unwrap();
-        assert!(matches!(admit(&mut store).unwrap(), StopAdmission::InFlight));
+        assert!(matches!(
+            admit(&mut store).unwrap(),
+            StopAdmission::InFlight
+        ));
         assert_eq!(fs::read(store.record_path(&key)).unwrap(), committed);
         store.settle_stop(&key, &digest).unwrap();
         assert!(matches!(
