@@ -445,7 +445,7 @@ export const taskTerminalReplayCloseoutOwnership: (input: {
     coreDb,
     dataRoot,
     store,
-    nanoHostStorage,
+    nanoHostStorage: { state: 'ready', value: nanoHostStorage },
     turnExecutor: executor,
     fileAdmission: native.fileAdmission,
     workerControlGateway: native.workerControlGateway,
