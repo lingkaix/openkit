@@ -3732,11 +3732,13 @@ export function createConversationService({
         inputFileOptions = fileOptions,
         agentId = QUICK_CHAT_AGENT_ID
       ) => {
-        const mainThread = store.getThreadSegmentHistory(workspaceId, threadId)[0]!;
+        const segments = store.getThreadSegmentHistory(workspaceId, threadId);
+        const mainThread = segments[0]!;
         const turn = await store.createTurn(
           workspaceId,
           threadId,
-          chatInput.input,
+          // An attachment-only message preserves the receiving segment's nonempty preview.
+          chatInput.input || segments.at(-1)!.preview,
           triggerActor,
           null,
           {
@@ -6067,7 +6069,7 @@ export function createTaskStartOperation({
     const requestInput = {
       input: taskInput.input,
       ...(taskInput.agentId === undefined ? {} : { agentId: taskInput.agentId }),
-      modelId: taskInput.modelId,
+      logicalModelId: taskInput.modelId,
       workerStorageChoice: taskInput.workerStorageChoice,
     };
     const requestInputHash = commandInputHash(requestInput);

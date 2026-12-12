@@ -75,6 +75,14 @@ const KnowledgeMaintenanceOutcomeSchema = z
  */
 const ItemStatusSchema = z.enum(['in_progress', 'completed', 'failed', 'declined']);
 
+// A denial is a definitive result. Keep declined in the revision and seal it via I1.
+export const retainedItemState = {
+  in_progress: 'Open',
+  completed: 'Complete',
+  declined: 'Complete',
+  failed: 'Incomplete',
+} as const satisfies Record<z.infer<typeof ItemStatusSchema>, 'Open' | 'Complete' | 'Incomplete'>;
+
 const BaseItemSchema = z.object({
   id: ItemIdSchema,
   owner: StoredWorkOwnerV1Schema,
@@ -98,7 +106,8 @@ const BaseItemSchema = z.object({
 const UserMessageItemSchema = BaseItemSchema.extend({
   type: z.literal('user-message'),
   actor: RetainedActorRefSchema,
-  text: z.string().min(1),
+  // Turn attachments and Artifact references are verified at submission.
+  text: z.string(),
 });
 
 /**

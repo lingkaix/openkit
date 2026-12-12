@@ -12,6 +12,7 @@ import {
   readDurableOriginalCommitByKey,
   recordDurableOriginalCommitInTransaction,
 } from './lifecycle-commit-p03.js';
+import { retainedItemState } from './retained-work-items-v1.js';
 import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';
 import { goals } from './schema/goals.js';
 import { controlThreads } from './schema/work-product.js';
@@ -526,13 +527,14 @@ export function settleWorkItemInTransaction(
     readonly turnId: string;
     readonly itemId: string;
     readonly callId?: string;
-    readonly outcome: 'completed' | 'failed';
+    readonly outcome: 'completed' | 'declined' | 'failed';
     readonly failureDisposition?: 'not_sent' | 'unknown' | 'error';
     readonly contentDigest: string;
     readonly timestamp: string;
   },
-  appendRevision?: () => void
+  appendRevision: () => void
 ): 'settled' | 'late_evidence' | 'replayed' {
+  const nextState = retainedItemState[input.outcome];
   return commitInSingleFileTransaction(
     sqlite,
     (db) => {
@@ -592,7 +594,7 @@ export function settleWorkItemInTransaction(
         });
         return;
       }
-      if (input.outcome === 'completed') {
+      if (nextState === 'Complete') {
         verifyLifecycleGate({
           ownerModule: 'History',
           object: 'Item',
@@ -624,7 +626,7 @@ export function settleWorkItemInTransaction(
         });
       }
     },
-    (db, { mode, entry }) => {
+    (db, { mode }) => {
       if (mode === 'late_evidence') {
         recordDurableOriginalCommitInTransaction(db, {
           originalKey: `late-evidence:${input.turnId}:${input.callId ?? input.itemId}`,
@@ -644,26 +646,7 @@ export function settleWorkItemInTransaction(
         });
         return 'late_evidence' as const;
       }
-      if (appendRevision) {
-        appendRevision();
-        return 'settled' as const;
-      }
-      const meta = entry!.readMetadataJson ? parseRecordObject(entry!.readMetadataJson) : {};
-      meta.status = input.outcome === 'completed' ? 'complete' : 'incomplete';
-      if (input.outcome === 'failed' && input.failureDisposition) {
-        meta.failureDisposition = input.failureDisposition;
-      }
-      meta.settledAt = input.timestamp;
-      const changed = db
-        .prepare(
-          `UPDATE control_product_entries
-           SET read_metadata_json = ?
-           WHERE kind = 'item' AND turn_id = ? AND id = ? AND sequence = ? AND is_current = 1`
-        )
-        .run(JSON.stringify(meta), input.turnId, input.itemId, entry!.sequence);
-      if (changed.changes !== 1) {
-        throw new Error('Item entry changed concurrently during settlement.');
-      }
+      appendRevision();
       return 'settled' as const;
     },
     (_ev, result) =>
@@ -672,9 +655,9 @@ export function settleWorkItemInTransaction(
             originalKey: `item-settle:${input.turnId}:${input.itemId}`,
             ownerModule: 'History' as const,
             objectName: 'Item',
-            edgeId: input.outcome === 'completed' ? 'I1' : 'I2',
+            edgeId: nextState === 'Complete' ? 'I1' : 'I2',
             requestId: input.callId ?? input.itemId,
-            committedState: input.outcome === 'completed' ? 'Complete' : 'Incomplete',
+            committedState: nextState,
             intent: {
               turnId: input.turnId,
               itemId: input.itemId,

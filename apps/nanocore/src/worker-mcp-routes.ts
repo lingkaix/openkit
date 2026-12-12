@@ -2767,6 +2767,8 @@ function currentMcpPolicyAuthority(
     input.input.coreDb!,
     input.input.runtimeConfig().openKitConfig.policy?.mediation
   );
+  // The caller's Workspace membership and credential are a mandatory human ceiling.
+  // They cannot grant authority to the Task Agent or supply its approval identity.
   const authority = currentWorkerLineageWorkspaceAuthority(
     input.input.coreDb!,
     { ...input.environmentPackage.scope, packageSnapshotId: input.environmentPackage.snapshotId },
@@ -2818,9 +2820,8 @@ function currentMcpPolicyAuthority(
     db: input.workspaceDb,
     lineage,
   });
-  const responsibleHumanId =
-    context?.responsibleUserId ?? responsibleUserIdForActor(scope.triggerActor);
-  if (!responsibleHumanId) throw mcpDeniedError();
+  if (context && context.agentId !== input.environmentPackage.agent.agentId) throw mcpDeniedError();
+  const responsibleHumanId = context?.responsibleUserId ?? initiatingHumanId;
   const thread = input.input.store.getThread(scope.workspaceId, scope.threadId);
   const ancestorThreadIds = readThreadPolicyAncestors(input.input.store, thread);
   const resourcePolicy = readCurrentWorkspacePolicy({
@@ -2829,10 +2830,10 @@ function currentMcpPolicyAuthority(
     policy: input.input.store.getWorkspaceResourceAccess(scope.workspaceId),
   });
   const subject = {
-    principal: context?.goalId
+    principal: context
       ? { kind: 'agent' as const, id: context.agentId }
       : { kind: 'human' as const, id: initiatingHumanId },
-    onBehalfOf: null,
+    onBehalfOf: context?.goalId === null ? context.responsibleUserId : null,
     actor: {
       kind: 'agent' as const,
       id: input.environmentPackage.agent.agentId,
@@ -2852,37 +2853,26 @@ function currentMcpPolicyAuthority(
     ? readCurrentOpenKitAccessTokenLineage(input.input.coreDb!, token)
     : null;
   if (token?.principalRef && !chain?.terminalUserId) throw mcpDeniedError();
-  const restrictingPrincipals = [
-    ...new Set(
-      chain
-        ? [
-            token!.ownerUserId,
-            ...chain.issuers.map((issuer) => issuer.ownerUserId),
-            chain.terminalUserId!,
-          ]
-        : []
-    ),
-  ].map((id) => ({ kind: 'human' as const, id }));
-  // Captured approvals bind the existing mediation subject and proposal digest.
-  // Apply the verified Task Worker only to Tool conditions, keeping the human and issuer restrictions.
-  const directTaskSubject =
-    context?.goalId === null
-      ? {
-          ...subject,
-          principal: { kind: 'agent' as const, id: context.agentId },
-          onBehalfOf: initiatingHumanId,
-        }
-      : null;
+  // The initiating human and credential issuers can still narrow gates and Tool use.
+  const restrictingPrincipals = new Set<string>();
+  if (subject.onBehalfOf) {
+    restrictingPrincipals.add(subject.onBehalfOf);
+    restrictingPrincipals.add(initiatingHumanId);
+  }
+  if (chain) {
+    restrictingPrincipals.add(token!.ownerUserId);
+    for (const issuer of chain.issuers) restrictingPrincipals.add(issuer.ownerUserId);
+    restrictingPrincipals.add(chain.terminalUserId!);
+  }
+  const restrictions = [...restrictingPrincipals].map((id) => ({ kind: 'human' as const, id }));
   const toolConditions = selectHumanToolConditions({
     document,
     proposal: {
       workspaceId: scope.workspaceId,
       serverId: input.serverId,
       toolName: input.toolName,
-      subject: directTaskSubject ?? subject,
-      restrictingPrincipals: directTaskSubject
-        ? [subject.principal, ...restrictingPrincipals]
-        : restrictingPrincipals,
+      subject,
+      restrictingPrincipals: restrictions,
     },
     authorCurrent: (userId) => isCurrentServerPolicyAuthor(input.input.coreDb!, userId),
   });
@@ -2916,15 +2906,7 @@ function currentMcpPolicyAuthority(
   const taskInput = {
     workspaceDb: input.workspaceDb,
     lineage,
-    // The Task ceiling uses the actual selected Worker; it does not replace the
-    // existing human caller/conditions above or provide their baseline authority.
-    subject: context
-      ? {
-          ...subject,
-          principal: { kind: 'agent' as const, id: context.agentId },
-          onBehalfOf: context.goalId === null ? context.responsibleUserId : null,
-        }
-      : subject,
+    subject,
     operation: 'tool.use',
     resource: {
       kind: 'mcp-tool' as const,
@@ -2949,7 +2931,7 @@ function currentMcpPolicyAuthority(
   return {
     document,
     subject,
-    restrictingPrincipals,
+    restrictingPrincipals: restrictions,
     toolConditions,
     kernel: task?.kernel ?? kernel,
     goalTask: task,
@@ -3187,6 +3169,8 @@ function mcpInterceptionInput(
       // the ordinary permissions selected from this same current owner sample.
       const current = currentMcpPolicyAuthority(input, ownDecision);
       return (
+        isDeepStrictEqual(current.subject, proposal.subject) &&
+        isDeepStrictEqual(current.restrictingPrincipals, proposal.restrictingPrincipals) &&
         authorizationRevisionFor(current, selectBindings()) === authorizationRevision &&
         policyDigest(current.document) === policyRevision &&
         policyDigest(input.arguments) === proposal.inputReferences.argumentsDigest

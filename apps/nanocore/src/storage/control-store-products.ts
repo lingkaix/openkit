@@ -1055,7 +1055,7 @@ export function appendProductEntry(
   if (input.kind === 'item' && previous) {
     const before: unknown = JSON.parse(previous.read_metadata_json ?? '{}').status;
     const after: unknown = JSON.parse(entry.readMetadataJson).status;
-    if (before !== after && (after === 'completed' || after === 'failed')) {
+    if (before !== after && (after === 'completed' || after === 'declined' || after === 'failed')) {
       if (!workOwner) throw new ControlProductPreconditionError();
       if (workOwner.isOpenWorkItemStatus(before)) {
         const item = StoredItemV1Schema.parse(readPreparedControlEntry(entry));

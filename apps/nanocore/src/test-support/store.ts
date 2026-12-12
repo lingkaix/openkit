@@ -29,6 +29,7 @@ import {
   type WorkspaceDb,
 } from '../storage/db.js';
 import { coreDbPath } from '../storage/fs-layout.js';
+import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { vaultInjectionReceipts } from '../storage/schema/index.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
@@ -343,6 +344,11 @@ export function deleteTestWorkerCheckpointRow(
     )
     .run(workspaceDb.workspaceId, threadId, turnId);
   if (deleted.changes !== 1) throw new Error('Expected one checkpoint row to delete.');
+}
+
+/** Reads the exact Item revision settlement through the lifecycle owner. */
+export function readTestItemSettlement(workspaceDb: WorkspaceDb, turnId: string, itemId: string) {
+  return readDurableOriginalCommitByKey(workspaceDb.sqlite, `item-settle:${turnId}:${itemId}`);
 }
 
 /** Opens only an already initialized Workspace fixture; creates no records or authority. */
