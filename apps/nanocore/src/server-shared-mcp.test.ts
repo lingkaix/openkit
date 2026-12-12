@@ -63,6 +63,7 @@ import { submitTestNanoHostWorkerLease } from './test-support/nanohost-worker-le
 import { admitTestNativeEnvironmentForRoot } from './test-support/native-environment.js';
 import { createNativeCommandTurn } from './test-support/native-task-admission.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
+import { admitTestWorkerTurn } from './test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { readOwnerMembershipRows } from './test-support/workspace-membership-location.js';
 import { VaultBackendError } from './vault/vault-backend.js';
@@ -270,7 +271,9 @@ async function fixture() {
       workspaceId,
       thread.id,
       'Call echo',
-      { kind: 'user', id: FIXTURE_LOCAL_USER_ID }
+      { kind: 'user', id: FIXTURE_LOCAL_USER_ID },
+      null,
+      { agentId: setup.manifest.id, executorKind: 'worker', status: 'pending' }
     );
     await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
     const pkg = await resolveAgentEnvironmentPackage({
@@ -292,21 +295,6 @@ async function fixture() {
       environmentPackage: pkg,
       createdAt: new Date().toISOString(),
     });
-    await store.createAgentSession({
-      id: pkg.scope.agentSessionId,
-      workspaceId,
-      threadId: thread.id,
-      agentId: pkg.agent.agentId,
-      status: 'busy',
-      message: null,
-      environmentPackageSnapshotId: pkg.snapshotId,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    });
-    await store.updateTurn(turn.id, {
-      agentId: pkg.agent.agentId,
-      agentSessionId: pkg.scope.agentSessionId,
-    });
     const admission = createSchedulerAdmissionEntry(coreDb, {
       backendId: 'nanohost',
       queueEntryId: randomUUID(),
@@ -323,6 +311,10 @@ async function fixture() {
       sandboxBindingRef: bindingRef,
     });
     const attempt = submitTestNanoHostWorkerLease(coreDb, admission, bindingRef, registration);
+    admitTestWorkerTurn(store, turn, pkg.scope.agentSessionId, {
+      attemptId: attempt.attemptId,
+      environmentPackageSnapshotId: pkg.snapshotId,
+    });
     expect(
       acceptSchedulerExecutionObservation(coreDb, {
         ...schedulerExecutionCorrelation(attempt),

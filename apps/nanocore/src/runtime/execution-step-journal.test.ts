@@ -118,6 +118,7 @@ import {
 } from '../test-support/sandbox-identity.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createEncryptedFileVaultBackend } from '../vault/vault-encrypted-file-backend.js';
 import { createVaultReference, revokeVaultReference } from '../vault/vault-references.js';
@@ -2386,21 +2387,17 @@ describe('persisted execution journal contracts', () => {
       ownerUserId: actor.id,
     });
     const thread = await store.createThread(workspace.id, 'Sibling observations');
-    const turn = await store.createTurn(workspace.id, thread.id, 'Test both child results', actor);
+    const turn = await store.createTurn(
+      workspace.id,
+      thread.id,
+      'Test both child results',
+      actor,
+      null,
+      { agentId: 'agent_codex_host', executorKind: 'worker', status: 'pending' }
+    );
     const agentSessionId = allocateEntityId('as');
     const attemptId = allocateEntityId('attempt');
-    const now = new Date().toISOString();
-    await store.createAgentSession({
-      id: agentSessionId,
-      agentId: 'agent_codex_host',
-      workspaceId: workspace.id,
-      threadId: thread.id,
-      status: 'busy',
-      message: null,
-      createdAt: now,
-      updatedAt: now,
-    });
-    await store.updateTurn(turn.id, { agentSessionId });
+    admitTestWorkerTurn(store, turn, agentSessionId, { attemptId });
     const db = openWorkspaceDb(f.root, workspace.id);
     onTestFinished(() => db.sqlite.close());
 

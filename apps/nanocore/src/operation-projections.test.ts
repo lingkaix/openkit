@@ -74,8 +74,9 @@ import { remoteMcpInvocation } from './test-support/remote-mcp-invocation.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { createTestServerWorkDemoStore } from './test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from './test-support/store.js';
-import { registerWorkerMcpRoutes } from './worker-mcp-routes.js';
+import { admitTestWorkerTurn } from './test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import { registerWorkerMcpRoutes } from './worker-mcp-routes.js';
 import { resolveWorkspaceMembershipRelation } from './workspace-sharing.js';
 
 // kernel.records.create calls lightAppsPort.createRecord. The port freezes the function it was built with, so a fault has to replace that port function.
@@ -543,6 +544,9 @@ async function operationProjections(f: Awaited<ReturnType<typeof operationFixtur
         undefined,
         {
           commandReceipt,
+          agentId: 'agent_codex_host',
+          executorKind: 'worker',
+          status: 'pending',
           turnId: deriveEntityId('tu', [
             JSON.stringify(f.command.actor),
             scope.workspaceId,
@@ -553,20 +557,6 @@ async function operationProjections(f: Awaited<ReturnType<typeof operationFixtur
           triggerSource: { kind: 'user-input', summary: 'Direct Worker input.' },
         }
       ),
-  });
-  await f.store.createAgentSession({
-    id: 'as_00000000-0000-7dd2-9c72-030c3ef6118f',
-    agentId: 'agent_codex_host',
-    workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    threadId: 'th_00000000-0000-7000-8000-000000000001',
-    status: 'busy',
-    message: null,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-  });
-  await f.store.updateTurn(turn.id, {
-    agentId: 'agent_codex_host',
-    agentSessionId: 'as_00000000-0000-7dd2-9c72-030c3ef6118f',
   });
   const environmentPackage = await resolveAgentEnvironmentPackage({
     captureCoverage: { scope: 'server', value: 'off' },
@@ -579,6 +569,10 @@ async function operationProjections(f: Awaited<ReturnType<typeof operationFixtur
     turn,
     workspaceCwd: '/workspace',
     workspaceRoots: [],
+  });
+  admitTestWorkerTurn(f.store, turn, environmentPackage.scope.agentSessionId, {
+    attemptId: testEntityId('attempt', 'lease_operation'),
+    environmentPackageSnapshotId: environmentPackage.snapshotId,
   });
   const workerAuthority = createOpenKitAccessTokenRecord(f.coreDb, {
     ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',

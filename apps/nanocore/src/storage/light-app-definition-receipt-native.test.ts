@@ -22,6 +22,7 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
@@ -641,20 +642,14 @@ it('preserves the real admitted Worker agent actor in both original definition r
   const agentId = 'agent_codex_host';
   const actor = { kind: 'agent' as const, id: agentId, responsibleUserId: f.userId };
   const thread = await f.store().createThread(f.workspaceId, 'Worker definition receipt');
-  const turn = await f.store().createTurn(f.workspaceId, thread.id, 'Publish a definition', actor);
+  const turn = await f
+    .store()
+    .createTurn(f.workspaceId, thread.id, 'Publish a definition', actor, null, {
+      agentId: agentId,
+      executorKind: 'worker',
+      status: 'pending',
+    });
   const agentSessionId = testEntityId('as', randomUUID());
-  const now = new Date().toISOString();
-  await f.store().createAgentSession({
-    id: agentSessionId,
-    agentId,
-    workspaceId: f.workspaceId,
-    threadId: thread.id,
-    status: 'created',
-    message: null,
-    createdAt: now,
-    updatedAt: now,
-  });
-  await f.store().updateTurn(turn.id, { agentId, agentSessionId });
   const requestId = randomUUID();
   const packageSnapshotId = `definition-package-${randomUUID()}`;
   const entry = createSchedulerAdmissionEntry(f.coreDb, {
@@ -668,9 +663,14 @@ it('preserves the real admitted Worker agent actor in both original definition r
     inputRef: schedulerFixtureInput(f.workspaceId, turn.id, 'Publish a definition'),
     requestedAgentId: agentId,
   });
+  const attemptId = testEntityId('attempt', randomUUID());
+  admitTestWorkerTurn(f.store(), turn, agentSessionId, {
+    attemptId,
+    environmentPackageSnapshotId: packageSnapshotId,
+  });
   recordTestExecutionAttempt(f.coreDb, {
     entry,
-    attemptId: testEntityId('attempt', randomUUID()),
+    attemptId,
     agentSessionId,
     inputRef: packageSnapshotId,
     bindingRef: `binding_${turn.id}`,

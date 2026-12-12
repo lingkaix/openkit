@@ -23,11 +23,12 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { managedThreadPolicy } from '../test-support/resource-policy.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { corruptTestWorkspaceNotebookCommit } from '../test-support/workspace-notebook-corruption.js';
 import { publishTestWorkspaceNotebook } from '../test-support/workspace-notebook-publication.js';
 import { captureWorkspaceSourceFixture } from '../test-support/workspace-source.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createLightApp, createRecord, getLightApp, getRecord } from './commands.js';
 
 const NOW = '2026-10-19T00:00:00.000Z';
@@ -329,25 +330,16 @@ describe('native Light App meaning discovery', () => {
   it('keeps Worker Source reads under the exact Agent grant rather than its responsible User grant', async () => {
     const f = await fixture();
     const thread = await f.store.createThread(f.workspace.id, 'Managed Worker Source');
+    const agentId = 'domain-reader';
     const turn = await f.store.createTurn(
       f.workspace.id,
       thread.id,
       'Interpret case state',
-      f.actor
+      f.actor,
+      null,
+      { agentId: agentId, executorKind: 'worker', status: 'pending' }
     );
-    const agentId = 'domain-reader';
     const agentSessionId = allocateEntityId('as');
-    await f.store.createAgentSession({
-      id: agentSessionId,
-      agentId,
-      workspaceId: f.workspace.id,
-      threadId: thread.id,
-      status: 'busy',
-      message: null,
-      createdAt: NOW,
-      updatedAt: NOW,
-    });
-    await f.store.updateTurn(turn.id, { agentId, agentSessionId });
     const environmentPackage = await resolveAgentEnvironmentPackage({
       captureCoverage: { scope: 'server', value: 'off' },
       agentSessionId,
@@ -371,9 +363,14 @@ describe('native Light App meaning discovery', () => {
       inputRef: schedulerFixtureInput(f.workspace.id, turn.id, 'Interpret case state'),
       requestedAgentId: agentId,
     });
+    const attemptId = allocateEntityId('attempt');
+    admitTestWorkerTurn(f.store, turn, agentSessionId, {
+      attemptId,
+      environmentPackageSnapshotId: environmentPackage.snapshotId,
+    });
     recordTestExecutionAttempt(f.coreDb, {
       entry,
-      attemptId: allocateEntityId('attempt'),
+      attemptId,
       agentSessionId,
       inputRef: environmentPackage.snapshotId,
       bindingRef: 'domain-reader-binding',

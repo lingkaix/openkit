@@ -14,6 +14,7 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   createOpenkitGenerativeMcpSupply,
@@ -109,22 +110,13 @@ describe('openkit-generative MCP', () => {
       {
         kind: 'user',
         id: 'usr_00000000-0000-7000-8000-000000000001',
-      }
+      },
+      null,
+      { agentId: 'agent_codex_host', executorKind: 'worker', status: 'pending' }
     );
-    const sessionTimestamp = turn.startedAt ?? new Date().toISOString();
-    await store.createAgentSession({
-      id: testEntityId('as', 'session_demo'),
-      agentId: 'agent_codex_host',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      status: 'created',
-      message: null,
-      createdAt: sessionTimestamp,
-      updatedAt: sessionTimestamp,
-    });
-    await store.updateTurn(turn.id, {
-      agentId: 'agent_codex_host',
-      agentSessionId: testEntityId('as', 'session_demo'),
+    admitTestWorkerTurn(store, turn, testEntityId('as', 'session_demo'), {
+      attemptId: testEntityId('attempt', 'lease_test'),
+      environmentPackageSnapshotId: 'package_test',
     });
     const coreDb = workerAuthority(dataRoot, turn.id);
     const supply = createOpenkitGenerativeMcpSupply();
@@ -249,22 +241,13 @@ describe('openkit-generative MCP', () => {
       {
         kind: 'user',
         id: 'usr_00000000-0000-7000-8000-000000000001',
-      }
+      },
+      null,
+      { agentId: 'agent_codex_host', executorKind: 'worker', status: 'pending' }
     );
-    const sessionTimestamp = turn.startedAt ?? new Date().toISOString();
-    await store.createAgentSession({
-      id: testEntityId('as', 'session_demo'),
-      agentId: 'agent_codex_host',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      status: 'created',
-      message: null,
-      createdAt: sessionTimestamp,
-      updatedAt: sessionTimestamp,
-    });
-    await store.updateTurn(turn.id, {
-      agentId: 'agent_codex_host',
-      agentSessionId: testEntityId('as', 'session_demo'),
+    admitTestWorkerTurn(store, turn, testEntityId('as', 'session_demo'), {
+      attemptId: testEntityId('attempt', 'lease_test'),
+      environmentPackageSnapshotId: 'package_test',
     });
     const coreDb = workerAuthority(dataRoot, turn.id);
     const sourceItem = await store.createItem({

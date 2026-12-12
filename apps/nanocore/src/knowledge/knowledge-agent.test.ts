@@ -51,8 +51,9 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { writeManagedThreadPolicyFixture } from '../test-support/resource-policy.js';
 import { createTestStore } from '../test-support/store.js';
-import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { askKnowledgeAgent, type KnowledgeAgentDependencies } from './knowledge-agent.js';
 import { saveMemoryPage } from './memory-lifecycle.js';
 import { appendMemorySuppression } from './memory-maintenance.js';
@@ -740,7 +741,11 @@ it('binds Worker dispatch to its package Workspace and shared audience, refusing
   });
   expect(knowledgeSourceAudienceReadable(sourceAccess, f.sourceId)).toBe(false);
   const thread = await f.store.createThread(f.workspace.id, 'Shared Worker output');
-  const turn = await f.store.createTurn(f.workspace.id, thread.id, 'Ask knowledge', f.actor);
+  const turn = await f.store.createTurn(f.workspace.id, thread.id, 'Ask knowledge', f.actor, null, {
+    agentId: 'agent_codex_host',
+    executorKind: 'worker',
+    status: 'pending',
+  });
   // This fixture proves the dispatch binding after admission; it does not simulate an authenticated MCP transport or CapabilityCall delivery.
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb: f.coreDb,
@@ -754,21 +759,8 @@ it('binds Worker dispatch to its package Workspace and shared audience, refusing
     workspaceCwd: '/workspace',
     workspaceRoots: [],
   });
-  await f.store.createAgentSession({
-    id: environmentPackage.scope.agentSessionId,
-    agentId: environmentPackage.agent.agentId,
-    workspaceId: f.workspace.id,
-    threadId: turn.threadId,
-    status: 'busy',
-    message: null,
+  admitTestWorkerTurn(f.store, turn, environmentPackage.scope.agentSessionId, {
     environmentPackageSnapshotId: environmentPackage.snapshotId,
-    createdAt: environmentPackage.createdAt,
-    updatedAt: environmentPackage.createdAt,
-  });
-  await f.store.updateTurn(turn.id, {
-    status: 'running',
-    agentId: environmentPackage.agent.agentId,
-    agentSessionId: environmentPackage.scope.agentSessionId,
   });
   let step = 0;
   f.createResponses.mockImplementation(async (_provider, request) => {

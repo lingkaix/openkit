@@ -28,6 +28,7 @@ import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-us
 import { operationRequest } from '../test-support/operation-request.js';
 import { managedThreadPolicy } from '../test-support/resource-policy.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import type { AuthVariables } from './middleware.js';
 
@@ -154,20 +155,10 @@ it('preserves the exact admitted Worker Agent in concrete Thread resource decisi
   const thread = await store.createThread(workspace.id, 'Worker resource');
   const actor = { kind: 'user' as const, id: FIXTURE_LOCAL_USER_ID };
   const agentSessionId = allocateEntityId('as');
-  const timestamp = new Date().toISOString();
-  await store.createAgentSession({
-    id: agentSessionId,
-    agentId: 'researcher',
-    workspaceId: workspace.id,
-    threadId: thread.id,
-    status: 'busy',
-    message: null,
-    createdAt: timestamp,
-    updatedAt: timestamp,
-  });
   const turn = await store.createTurn(workspace.id, thread.id, 'Request access', actor, null, {
     agentId: 'researcher',
-    agentSessionId,
+    executorKind: 'worker',
+    status: 'pending',
   });
   const entry = createSchedulerAdmissionEntry(db, {
     backendId: 'nanohost',
@@ -181,9 +172,14 @@ it('preserves the exact admitted Worker Agent in concrete Thread resource decisi
     requestedAgentId: 'researcher',
   });
   const packageSnapshotId = 'resource-policy-worker-snapshot';
+  const attemptId = allocateEntityId('attempt');
+  admitTestWorkerTurn(store, turn, agentSessionId, {
+    attemptId,
+    environmentPackageSnapshotId: packageSnapshotId,
+  });
   recordTestExecutionAttempt(db, {
     entry,
-    attemptId: allocateEntityId('attempt'),
+    attemptId,
     agentSessionId,
     inputRef: packageSnapshotId,
     bindingRef: 'resource-policy-worker-binding',

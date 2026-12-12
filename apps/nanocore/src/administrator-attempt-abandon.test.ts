@@ -59,6 +59,7 @@ import { testEntityId } from './test-support/entity-ids.js';
 import { submitTestNanoHostWorkerLease } from './test-support/nanohost-worker-lease.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { createTestStore } from './test-support/store.js';
+import { admitTestWorkerTurn } from './test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const OPERATION = 'administration.attempt-abandon';
@@ -260,21 +261,16 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
     await store.createThread(workspaceId, 'Original worker', threadId);
     await store.createTurn(workspaceId, threadId, 'Original abandoned worker input.', actor, null, {
       turnId,
+      ...(failedExport
+        ? { agentId: pkg.agent.agentId, executorKind: 'worker', status: 'pending' }
+        : {}),
     });
   }
   if (failedExport) {
-    await store.createAgentSession({
-      id: agentSessionId,
-      agentId: pkg.agent.agentId,
+    admitTestWorkerTurn(store, store.getTurnById(turnId), agentSessionId, {
+      attemptId: attempt.attemptId,
       environmentPackageSnapshotId: pkg.snapshotId,
-      workspaceId,
-      threadId,
-      status: 'busy',
-      message: null,
-      createdAt: attempt.createdAt,
-      updatedAt: attempt.createdAt,
     });
-    await store.updateTurn(turnId, { agentSessionId });
   }
   if (options.acceptedFinal) {
     await nanoHostStorage.value.owner.workerControlFinalStatus({
