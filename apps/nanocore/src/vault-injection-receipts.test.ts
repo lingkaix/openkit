@@ -7,6 +7,7 @@ import { recordServerAuditEvent } from './audit-events.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import { type CoreDb, openCoreDb } from './storage/db.js';
 import { applyMigrations } from './storage/migrate.js';
+import { provisionVaultWorkspace } from './storage/test-support/vault-retained-fixtures.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { createVaultGrant, revokeVaultGrant } from './vault/vault-grants.js';
 import { createVaultReference } from './vault/vault-references.js';
@@ -35,6 +36,7 @@ function createCoreDb(): CoreDb {
   fixtureRoots.add(dataRoot);
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
+  provisionVaultWorkspace(coreDb, 'ws_00000000-0000-73c3-900f-8d310e4ba201');
   return coreDb;
 }
 

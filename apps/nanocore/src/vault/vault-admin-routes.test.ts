@@ -24,6 +24,7 @@ import {
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { vaultFixtureFile } from '../storage/test-support/vault-owner-files.js';
 import { importUnboundWorkspaceVaultReference } from '../storage/test-support/vault-retained-fixtures.js';
 import { createApp } from '../test-support/app.js';
 import { seedDemoWorkspace } from '../test-support/demo-store.js';
@@ -254,7 +255,11 @@ describe('vault admin app API', () => {
       });
       expect(rollback.status).toBe(409);
       expect(getVaultGrant(coreDb, result.grant.grantId)).toEqual(result.grant);
-      expect(coreDb.sqlite.prepare('SELECT COUNT(*) AS count FROM vault_grants').get()).toEqual({
+      expect(
+        vaultFixtureFile(coreDb, workspaceId)
+          .prepare('SELECT COUNT(*) AS count FROM vault_grants')
+          .get()
+      ).toEqual({
         count: 3,
       });
       expect(
@@ -712,7 +717,8 @@ describe('vault admin app API', () => {
   it('destroys newly stored material when Core reference persistence fails', async () => {
     const { app, coreDb, masterKey, vaultUnlockState } = await createVaultAdminApp();
     vaultUnlockState.unlock({ masterKey });
-    coreDb.sqlite.exec(
+    const owner = vaultFixtureFile(coreDb, 'ws_00000000-0000-7000-8000-000000000001');
+    owner.exec(
       "CREATE TRIGGER reject_secret_insert BEFORE INSERT ON vault_references BEGIN SELECT RAISE(ABORT, 'persistence-error-canary'); END"
     );
     try {
@@ -740,7 +746,7 @@ describe('vault admin app API', () => {
       expect(() =>
         vaultUnlockState.backend().resolve({ referenceId: inventory[0]!.referenceId })
       ).toThrow();
-      expect(coreDb.sqlite.prepare('SELECT * FROM vault_references').all()).toEqual([]);
+      expect(owner.prepare('SELECT * FROM vault_references').all()).toEqual([]);
     } finally {
       await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();

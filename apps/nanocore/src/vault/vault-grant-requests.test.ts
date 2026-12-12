@@ -46,6 +46,7 @@ import {
 } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { vaultFixtureFile } from '../storage/test-support/vault-owner-files.js';
 import { readAdmittedTestNanoHostSettled } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
@@ -229,7 +230,9 @@ describe('supported Vault grant request and review', () => {
       expect(raised.status).toBe(200);
       const body = await raised.json();
       expect(body).toMatchObject({ workspaceId, threadId, state: 'pending', terms, grantId: null });
-      expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_grants').all()).toHaveLength(0);
+      expect(
+        vaultFixtureFile(f.coreDb, workspaceId).prepare('SELECT * FROM vault_grants').all()
+      ).toHaveLength(0);
       const same = await f.send('vault.grant-request', {
         workspaceId,
         threadId,
@@ -294,6 +297,13 @@ async function prepare(
   return { workspaceId, threadId, terms };
 }
 
+/** Read the same grant inventory from the issuing owner, independent of reference placement. */
+function grantRows(db: ReturnType<typeof openCoreDb>, source: Awaited<ReturnType<typeof prepare>>) {
+  const owner =
+    source.terms.ownerScope === 'server' ? db.sqlite : vaultFixtureFile(db, source.workspaceId);
+  return owner.prepare('SELECT * FROM vault_grants').all();
+}
+
 /** Resolve the existing approval owner after the raising Turn has completed. */
 function decision(
   request: {
@@ -336,7 +346,7 @@ it.each(['workspace', 'server'] as const)(
       expect(unapproved.status).toBe(409);
       const approved = await f.send('approval.respond', decision(request, 'granted'));
       expect(approved.status).toBe(200);
-      expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_grants').all()).toHaveLength(0);
+      expect(grantRows(f.coreDb, source)).toHaveLength(0);
       const input = {
         workspaceId: source.workspaceId,
         threadId: source.threadId,
@@ -386,7 +396,7 @@ it.each(['workspace', 'server'] as const)(
       const again = await f.send('vault.grant-issue', input);
       expect(again.status).toBe(200);
       expect((await again.json()).grantId).toBe(result.grantId);
-      expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_grants').all()).toHaveLength(1);
+      expect(grantRows(f.coreDb, source)).toHaveLength(1);
       const audit = f.coreDb.sqlite
         .prepare(
           "SELECT actor_json, vault_grant_id, resource FROM audit_events WHERE action = 'vault.grant-issue'"
@@ -455,7 +465,7 @@ it.each(['denied', 'withdrawn'] as const)(
         approvalRequestId: request.approvalRequestId,
       });
       expect(issue.status).toBe(409);
-      expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_grants').all()).toHaveLength(0);
+      expect(grantRows(f.coreDb, source)).toHaveLength(0);
       const list = await f.send('vault.grant-request-list', {
         workspaceId: source.workspaceId,
         threadId: source.threadId,
@@ -515,7 +525,7 @@ it('refuses a revoked deciding credential even when another administrator consum
       other.secret
     );
     expect(issue.status).toBe(403);
-    expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_grants').all()).toHaveLength(0);
+    expect(grantRows(f.coreDb, source)).toHaveLength(0);
     const list = await f.serverSend(
       'vault.grant-request-list',
       { workspaceId: source.workspaceId, threadId: source.threadId },
@@ -568,7 +578,7 @@ it('refuses a revoked initiating credential without substituting current members
       admin.secret
     );
     expect(issue.status).toBe(403);
-    expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_grants').all()).toHaveLength(0);
+    expect(grantRows(f.coreDb, source)).toHaveLength(0);
   } finally {
     await f.cleanup();
   }
@@ -620,7 +630,7 @@ it('refuses issuance after the human requester loses only request-Thread write r
     });
     expect(issue.status).toBe(403);
     expect((await issue.json()).code).toBe('workspace_access_denied');
-    expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_grants').all()).toHaveLength(0);
+    expect(grantRows(f.coreDb, source)).toHaveLength(0);
   } finally {
     await f.cleanup();
   }
@@ -661,7 +671,7 @@ it('retains an interrupted claim as unknown after restart and never issues again
       disposition: 'outcome-unknown',
       grantId: null,
     });
-    expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_grants').all()).toHaveLength(0);
+    expect(grantRows(f.coreDb, source)).toHaveLength(0);
   } finally {
     await f.cleanup();
   }
@@ -746,7 +756,7 @@ it('records a committed grant with uncertain request settlement without retrying
     expect(record).toMatchObject({ claim: 'finished', disposition: 'outcome-unknown' });
     expect(getVaultGrant(f.coreDb, record.grantId)?.status).toBe('active');
     expect((await f.send('vault.grant-issue', command)).status).toBe(409);
-    expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_grants').all()).toHaveLength(1);
+    expect(grantRows(f.coreDb, source)).toHaveLength(1);
     expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_injection_receipts').all()).toHaveLength(0);
   } finally {
     vi.restoreAllMocks();
@@ -813,7 +823,7 @@ it('permits deny and withdraw when exact disclosure is unavailable and prevents 
         )
       ).status
     ).toBe(200);
-    expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_grants').all()).toHaveLength(0);
+    expect(grantRows(f.coreDb, source)).toHaveLength(0);
   } finally {
     await f.cleanup();
   }
@@ -1004,7 +1014,7 @@ it.each(['workspace', 'server', 'revoked-agent'] as const)(
           )
         ).rejects.toMatchObject({ code: 'workspace_access_denied' });
       }
-      expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_grants').all()).toHaveLength(1);
+      expect(grantRows(f.coreDb, source)).toHaveLength(1);
       const request = response.structuredContent as {
         workspaceId: string;
         threadId: string;
@@ -1065,7 +1075,7 @@ it.each(['workspace', 'server', 'revoked-agent'] as const)(
         });
         expect(refused.status).toBe(403);
         expect((await refused.json()).code).toBe('workspace_access_denied');
-        expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_grants').all()).toHaveLength(1);
+        expect(grantRows(f.coreDb, source)).toHaveLength(1);
         return;
       }
       const issue = await f.send('vault.grant-issue', {
@@ -1081,7 +1091,7 @@ it.each(['workspace', 'server', 'revoked-agent'] as const)(
         lifetime: ownerScope,
         allowedInjectionPaths: ['gateway-only'],
       });
-      expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_grants').all()).toHaveLength(2);
+      expect(grantRows(f.coreDb, source)).toHaveLength(2);
       expect(f.store.getTurnById(turn.id).status).toBe('running');
       expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_injection_plans').all()).toHaveLength(0);
       expect(JSON.stringify(response)).not.toContain('synthetic-resolution-canary');
@@ -1267,7 +1277,7 @@ it.each(['workspace', 'server', 'revoked-agent'] as const)(
         ],
       });
       expect(f.store.getAgentSession(sessionId).status).toBe('closed');
-      expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_grants').all()).toHaveLength(2);
+      expect(grantRows(f.coreDb, source)).toHaveLength(2);
     } finally {
       try {
         native?.executor.completion.resolve();
@@ -1408,7 +1418,7 @@ it('releases its Core-local raising Turn when atomic request publication fails',
     // Retained partial tuples are covered by the Pending owner; live publication is atomic.
     expect(observed.status).toBe(200);
     expect((await observed.json()).items).toEqual([]);
-    expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_grants').all()).toHaveLength(0);
+    expect(grantRows(f.coreDb, source)).toHaveLength(0);
   } finally {
     vi.restoreAllMocks();
     await f.cleanup();
@@ -1456,7 +1466,7 @@ it('does not substitute a session replacement Token for the credential that deci
       approvalRequestId: request.approvalRequestId,
     });
     expect(issue.status).toBe(403);
-    expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_grants').all()).toHaveLength(0);
+    expect(grantRows(f.coreDb, source)).toHaveLength(0);
   } finally {
     await f.cleanup();
   }
@@ -1903,7 +1913,7 @@ it.each(['pending', 'approved'] as const)(
         approvalRequestId: request.approvalRequestId,
       });
       expect(issue.status).toBeGreaterThanOrEqual(400);
-      expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_grants').all()).toHaveLength(0);
+      expect(grantRows(f.coreDb, source)).toHaveLength(0);
       expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_injection_receipts').all()).toHaveLength(
         0
       );
@@ -1931,7 +1941,7 @@ it('refuses a now-expired approved request without issuing or resolving material
     });
     expect(issue.status).toBe(409);
     expect((await issue.json()).code).toBe('vault_request_stale');
-    expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_grants').all()).toHaveLength(0);
+    expect(grantRows(f.coreDb, source)).toHaveLength(0);
     expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_injection_receipts').all()).toHaveLength(0);
   } finally {
     vi.restoreAllMocks();
@@ -1974,7 +1984,7 @@ it.each(['workspace', 'server'] as const)(
         disposition: 'denied-not-executed',
         grantId: null,
       });
-      expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_grants').all()).toHaveLength(0);
+      expect(grantRows(f.coreDb, source)).toHaveLength(0);
       expect(f.coreDb.sqlite.prepare('SELECT * FROM vault_injection_receipts').all()).toHaveLength(
         0
       );

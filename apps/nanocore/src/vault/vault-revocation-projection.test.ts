@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { provisionVaultWorkspace } from '../storage/test-support/vault-retained-fixtures.js';
 import { createVaultInjectionPlan, getVaultInjectionPlan } from '../vault-injection-plans.js';
 import {
   type CreateVaultInjectionReceiptInput,
@@ -57,6 +58,8 @@ describe('Vault receipt revocation projection', () => {
       const db = openCoreDb(root);
       try {
         applyMigrations(db);
+        const workspaceId = allocateEntityId('ws');
+        provisionVaultWorkspace(db, workspaceId);
         const referenceId = allocateEntityId('vault');
         const grantId = allocateEntityId('grant');
         await createVaultReference(db, {
@@ -70,7 +73,7 @@ describe('Vault receipt revocation projection', () => {
           grantId,
           vaultReferenceId: referenceId,
           ownerScope: 'workspace',
-          workspaceId: allocateEntityId('ws'),
+          workspaceId,
           allowedInjectionPaths: visibilities,
           lifetime: 'workspace',
         });

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { vaultFixtureFile } from '../storage/test-support/vault-owner-files.js';
 import { importWorkspaceVaultGrants } from '../storage/test-support/vault-retained-fixtures.js';
 import { createVaultInjectionPlan, listVaultInjectionPlans } from '../vault-injection-plans.js';
 import {
@@ -31,6 +32,7 @@ async function fixture() {
   const db = openCoreDb(root);
   databases.push(db);
   applyMigrations(db);
+  vaultFixtureFile(db, workspaceId);
   await createVaultReference(db, {
     backendKind: 'encrypted-file',
     displayName: 'Synthetic reference',
@@ -70,7 +72,8 @@ describe('immutable VaultGrant issuance', () => {
   });
   it('forces imported history even when the source claims target and refuses effects after reopen and re-export', async () => {
     const { root, db, grant } = await fixture();
-    db.sqlite.prepare('DELETE FROM vault_grants WHERE grant_id = ?').run(grantId);
+    const owner = vaultFixtureFile(db, workspaceId);
+    owner.prepare('DELETE FROM vault_grants WHERE grant_id = ?').run(grantId);
     importWorkspaceVaultGrants(db, [grant]);
     expect(getVaultGrant(db, grantId)).toMatchObject({
       issuance: 'imported-history',
@@ -79,7 +82,7 @@ describe('immutable VaultGrant issuance', () => {
     });
     await expect(plan(db)).rejects.toThrow();
     expect(listVaultInjectionPlans(db)).toEqual([]);
-    db.sqlite
+    owner
       .prepare(
         "UPDATE vault_references SET status = 'unbound', backend_locator = NULL WHERE reference_id = ?"
       )
@@ -110,9 +113,10 @@ describe('immutable VaultGrant issuance', () => {
   });
   it('does not promote an imported row through duplicate live issuance', async () => {
     const { db, grant } = await fixture();
-    db.sqlite.prepare('DELETE FROM vault_grants WHERE grant_id = ?').run(grantId);
+    const owner = vaultFixtureFile(db, workspaceId);
+    owner.prepare('DELETE FROM vault_grants WHERE grant_id = ?').run(grantId);
     importWorkspaceVaultGrants(db, [grant]);
-    const before = db.sqlite.serialize();
+    const before = owner.serialize();
     await expect(
       createVaultGrant(db, {
         allowedInjectionPaths: ['gateway-only'],
@@ -123,7 +127,7 @@ describe('immutable VaultGrant issuance', () => {
         vaultReferenceId: referenceId,
       })
     ).rejects.toThrow();
-    expect(db.sqlite.serialize().equals(before)).toBe(true);
+    expect(owner.serialize().equals(before)).toBe(true);
     expect(getVaultGrant(db, grantId)).toMatchObject({ issuance: 'imported-history' });
   });
   it('fails closed on unknown canonical provenance before plan creation', async () => {
