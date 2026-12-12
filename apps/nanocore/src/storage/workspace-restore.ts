@@ -5,6 +5,7 @@ import {
   type WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS,
   WorkspaceSnapshotReportSchema,
 } from '@openkit/app-api-schemas';
+import { compareCodeUnits } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import {
   createPrivateMetadataDirectory,
@@ -599,7 +600,7 @@ export async function moveInWorkspaceBackup(input: {
     manifestDigest,
     targetOwnerId: input.targetOwnerId,
     memberMappings: [...input.memberMappings].sort((left, right) =>
-      left.sourceAccountId.localeCompare(right.sourceAccountId)
+      compareCodeUnits(left.sourceAccountId, right.sourceAccountId)
     ),
   })}`;
 

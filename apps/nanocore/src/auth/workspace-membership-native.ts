@@ -2,7 +2,7 @@ import { existsSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { WorkspaceInvitation, WorkspaceMember } from '@openkit/app-api-schemas';
-import { allocateEntityId, verifyObjectFactGate } from '@openkit/protocol';
+import { allocateEntityId, compareCodeUnits, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { and, asc, desc, eq, gt, inArray, isNotNull, or, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -1045,7 +1045,7 @@ export function reconcileRestoredWorkspaceMembershipInDb(
     const orderedPredecessorInvites = [...input.predecessorInvitations].sort((left, right) => {
       if (left.status === 'pending' && right.status !== 'pending') return 1;
       if (left.status !== 'pending' && right.status === 'pending') return -1;
-      return left.invitation_id.localeCompare(right.invitation_id);
+      return compareCodeUnits(left.invitation_id, right.invitation_id);
     });
     for (const pred of orderedPredecessorInvites) {
       candidateSqlite
