@@ -29,6 +29,16 @@ export async function sizeVaultReaderPool(): Promise<number> {
 // Retain query-only connections, never rows or read transactions. A replaced
 // file at the same path must not keep serving reads from the previous inode.
 const readers = new Map<string, { sqlite: Database.Database; dev: number; ino: number }>();
+// Eviction closes a query handle, but a cold User still needs a writable last close.
+// Keep only the admitted file identity, including for overflow and evicted readers.
+const userHomes = new Map<string, string>();
+
+export function takeVaultUserHomes(): [string, string][] {
+  const homes = [...userHomes];
+  userHomes.clear();
+  return homes;
+}
+
 export function closeVaultReaders(selected?: string): void {
   for (const [path, { sqlite }] of readers) {
     if (selected && path !== selected && !path.startsWith(selected + sep)) continue;
@@ -69,6 +79,7 @@ export function vaultHomeReader(
       sqlite.close();
       throw error;
     }
+    userHomes.set(`${stat.dev}:${stat.ino}`, key);
   }
   if (retain && readers.size < capacity) readers.set(key, { sqlite, dev: stat.dev, ino: stat.ino });
   return sqlite;

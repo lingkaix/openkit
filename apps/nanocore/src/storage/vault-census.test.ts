@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -46,7 +46,7 @@ import {
   workspaceDbPath,
 } from './db.js';
 import { userDbPath } from './fs-layout.js';
-import { applyMigrations } from './migrate.js';
+import { applyMigrations, applyScopedMigrations } from './migrate.js';
 import { moveVaultFixtureRow, vaultFixtureFile } from './test-support/vault-owner-files.js';
 import { provisionVaultWorkspace } from './test-support/vault-retained-fixtures.js';
 import { prepareVaultHomes } from './vault-home-boot.js';
@@ -163,6 +163,35 @@ it.each(['live', 'restarted'])(
   },
   120_000
 );
+
+it('closes Vault User readers before both a resident writer and a cold final close', async () => {
+  const core = fixture();
+  const cold = ensureLocalUser(core);
+  const resident = allocateEntityId('usr');
+  for (const id of [cold, resident]) {
+    const user = openUserDb(core.dataRoot, id);
+    try {
+      applyScopedMigrations(user);
+    } finally {
+      user.sqlite.close();
+    }
+  }
+  const writer = getControlStoreWorkerClient();
+  const reader = await writer.openInitializedUserReadDb(core.dataRoot, resident);
+  reader.sqlite.close();
+  await writer.vault(core, 'supply-repair', {});
+  await warm(core);
+  for (const id of [cold, resident]) {
+    expect(existsSync(`${userDbPath(core.dataRoot, id)}-wal`)).toBe(true);
+  }
+  await shutdownControlStoreWorkerClient();
+  for (const id of [cold, resident]) {
+    const path = userDbPath(core.dataRoot, id);
+    expect(existsSync(path)).toBe(true);
+    expect(existsSync(`${path}-wal`)).toBe(false);
+    expect(existsSync(`${path}-shm`)).toBe(false);
+  }
+});
 
 it('reopens the same Workspace path after its database directory is replaced', async () => {
   const core = fixture(a);

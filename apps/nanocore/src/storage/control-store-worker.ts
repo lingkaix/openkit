@@ -375,6 +375,7 @@ import {
   bindCoreSqlite,
   bindWorkspaceSqlite,
   type CoreDb,
+  closeColdVaultUser,
   inspectServerOwnerFile,
   openAdmittedWorkspaceReadDb,
   openCoreReadDb,
@@ -474,6 +475,7 @@ import {
   ThreadReadItemIdsSchema,
 } from './thread-read-membership-codecs.js';
 import { applyControlThreadReadReceipt } from './thread-read-membership-native.js';
+import { takeVaultUserHomes } from './vault-home-readers.js';
 import { lastVaultHomeCommit } from './vault-home-transaction.js';
 import {
   applyControlVault,
@@ -743,7 +745,7 @@ type OpenRequest = Extract<ControlWorkerRequest, { operation: 'open' }> & {
   readonly ready: false;
 };
 const pendingIds = new Map<number, OpenRequest | null>();
-let stopping = false;
+let shutdownPhase: 'draining' | 'readers-closed' | undefined;
 
 /** Binds the admitted physical App to this exact existing owner connection. */
 function appDatabase(owner: OwnedDatabase): AppDb {
@@ -5844,18 +5846,38 @@ function maintainDatabase(
 }
 
 /** Stops new admission and drains every accepted preparation and SQL body before closing the actual worker. */
-function shutdownWorker(id: number): void {
-  stopping = true;
+function shutdownWorker(
+  request: Extract<ControlWorkerRequest, { operation: 'shutdown-readers' | 'shutdown' }>
+): void {
+  const { id, operation } = request;
+  const drained = shutdownPhase === 'readers-closed';
+  shutdownPhase = 'draining';
   for (const owner of databases.values()) owner.closing = true;
   const finish = async () => {
     try {
-      // These accepted requests do not have an OwnedDatabase until their original OPEN settles.
-      await Promise.allSettled(
-        [...pendingIds.values()].flatMap((request) => request?.preparation ?? [])
-      );
-      for (const owner of databases.values()) owner.closing = true;
+      if (!drained) {
+        // These accepted requests do not have an OwnedDatabase until their original OPEN settles.
+        await Promise.allSettled(
+          [...pendingIds.values()].flatMap((request) => request?.preparation ?? [])
+        );
+        for (const owner of databases.values()) owner.closing = true;
+        for (const owner of databases.values()) await drain(owner);
+        closeWorkspaceProductReadHandles();
+      }
+      if (operation === 'shutdown-readers') {
+        shutdownPhase = 'readers-closed';
+        reply({
+          version: CONTROL_WORKER_VERSION,
+          id,
+          status: 'ok',
+          operation,
+          vaultUsers: takeVaultUserHomes(),
+        });
+        return;
+      }
+      for (const [identity, path] of request.coldUsers ?? [])
+        closeColdVaultUser(path, identity, paths);
       for (const owner of databases.values()) {
-        await drain(owner);
         if (owner.sqlite.open) owner.sqlite.close();
       }
       databases.clear();
@@ -6464,12 +6486,16 @@ function receive(value: unknown, privateResultPort = false): void {
   }
   pendingIds.set(value.id, null);
   try {
-    if (stopping) {
+    if (shutdownPhase && !(shutdownPhase === 'readers-closed' && value.operation === 'shutdown')) {
       reply(failure(value.id, 'unavailable'));
       return;
     }
-    if (value.operation === 'shutdown') {
-      shutdownWorker(value.id);
+    if (value.operation === 'shutdown-readers' || value.operation === 'shutdown') {
+      if (value.operation === 'shutdown' && value.coldUsers && !shutdownPhase) {
+        reply(failure(value.id, 'invalid-request'));
+        return;
+      }
+      shutdownWorker(value);
       return;
     }
     if (value.operation === 'open') {
@@ -7339,7 +7365,7 @@ if (nanoHostResultPort instanceof MessagePort) {
 }
 port.on('close', () => {
   if (nanoHostResultPort instanceof MessagePort) nanoHostResultPort.close();
-  stopping = true;
+  shutdownPhase = 'draining';
   for (const owner of databases.values()) {
     unschedule(owner);
     owner.pending.length = 0;

@@ -449,6 +449,7 @@ import {
   type ControlThreadReadMembership,
   THREAD_READ_RECEIPT_INVALID,
 } from './thread-read-membership-codecs.js';
+import { takeVaultUserHomes } from './vault-home-readers.js';
 import {
   type ControlVaultInput,
   ControlVaultInputSchema,
@@ -1966,7 +1967,10 @@ class ControlStoreWorkerClient {
     materialBytes: number,
     creditedCloseout: boolean
   ): readonly NativeCapacityReservation[] {
-    if (['shutdown', 'close', 'checkpoint', 'reclaim'].includes(command.operation)) return [];
+    if (
+      ['shutdown-readers', 'shutdown', 'close', 'checkpoint', 'reclaim'].includes(command.operation)
+    )
+      return [];
     const path = command.operation === 'open' ? command.path : opening?.path;
     const database = 'database' in command ? command.database : undefined;
     if (!path || database === undefined) return [];
@@ -11200,10 +11204,34 @@ class ControlStoreWorkerClient {
         );
         await drainMainScopeReadHandles([...this.openings.values()].map((opening) => opening.path));
         closeWorkspaceProductReadHandles();
+        // A Worker can hold a Vault reader for a database owned by another Worker.
+        // No writer may close until every live Worker has released its readers.
+        const hosts = this.hosts.filter((host) => host.worker && !host.failed);
+        const releases = await Promise.all(
+          hosts.map((host) => this.request({ operation: 'shutdown-readers' }, undefined, host))
+        );
+        const coldUsers = new Map(takeVaultUserHomes());
+        for (const release of releases) {
+          if (release.operation !== 'shutdown-readers') throw new Error('Reader drain failed.');
+          for (const [identity, path] of release.vaultUsers) coldUsers.set(identity, path);
+        }
+        // Existing owners supply their own final close. One Worker closes cold Users
+        // sequentially so the number of open handles never scales with the inventory.
+        for (const opening of this.openings.values()) {
+          if (opening.identity) coldUsers.delete(opening.identity);
+        }
+        if (coldUsers.size) await drainMainScopeReadHandles([...coldUsers.values()]);
         const shutdowns = await Promise.allSettled(
-          this.hosts
-            .filter((host) => host.worker && !host.failed)
-            .map((host) => this.request({ operation: 'shutdown' }, undefined, host))
+          hosts.map((host) =>
+            this.request(
+              {
+                operation: 'shutdown',
+                ...(host === this.hosts[0] && coldUsers.size ? { coldUsers: [...coldUsers] } : {}),
+              },
+              undefined,
+              host
+            )
+          )
         );
         for (const outcome of shutdowns)
           if (outcome.status === 'rejected') failures.push(outcome.reason);
@@ -11245,7 +11273,7 @@ class ControlStoreWorkerClient {
   ): Promise<Success> {
     if (publicationGuard?.signal.aborted)
       return Promise.reject(new ControlStoreWorkerError('precondition', 'not-committed'));
-    if (command.operation !== 'shutdown') {
+    if (command.operation !== 'shutdown' && command.operation !== 'shutdown-readers') {
       try {
         this.assertAccepting();
       } catch (error) {
@@ -11363,9 +11391,10 @@ class ControlStoreWorkerClient {
       }
       // A funded clone substitutes equal already-booked bytes. It cannot acquire a new
       // aggregate refusal, including when an original exact MCP closeout uses its exemption.
-      // One fixed shutdown message per owned host still drains accepted work at saturation.
+      // Both shutdown phases must still drain accepted work at saturation.
       if (
         command.operation !== 'shutdown' &&
+        command.operation !== 'shutdown-readers' &&
         !closeout &&
         !creditedPublication &&
         (fundsProgress

@@ -329,7 +329,8 @@ import type {
 } from './workspace-takeover-codecs.js';
 
 /** Internal wire version; effect-bearing initialization requires matching peers, not a retained-format migration. */
-export const CONTROL_WORKER_VERSION = 98;
+// Version 99 is the unsupported peer in the parent admission witness.
+export const CONTROL_WORKER_VERSION = 100;
 
 /** Non-retained inputs from the original Main Policy, Review and scope-admission owners. */
 const schemaApplicationActor = ControlCoreSharingActorSchema.transform(
@@ -1321,7 +1322,11 @@ export interface UnscopedOpenFile {
  * An id is transient message correlation, never a replacement command receipt. A database key denotes an already-admitted physical scope, not new ownership. The host must cap outstanding writes before postMessage using the same pending bound: a worker-side cap alone cannot bound a blocked MessagePort's backlog. The typed NanoHost observations use an exact query-only connection on the owner worker.
  */
 export type ControlWorkerCommand =
-  | { readonly operation: 'shutdown' }
+  | { readonly operation: 'shutdown-readers' }
+  | {
+      readonly operation: 'shutdown';
+      readonly coldUsers?: readonly [identity: string, path: string][];
+    }
   | ({ readonly database: string } & (
       | {
           readonly operation: 'open';
@@ -1883,6 +1888,11 @@ export type ControlWorkerReply = {
 } & (
   | {
       readonly status: 'ok';
+      readonly operation: 'shutdown-readers';
+      readonly vaultUsers: readonly [identity: string, path: string][];
+    }
+  | {
+      readonly status: 'ok';
       readonly operation:
         | 'open'
         | 'close'
@@ -2301,6 +2311,7 @@ const controlWorkerOperations = {
   'server-admin-token-default': true,
   'server-work-kernel': true,
   'server-work-owner': true,
+  'shutdown-readers': true,
   shutdown: true,
   'standalone-audit': true,
   terminal: true,
@@ -2339,10 +2350,29 @@ function hasWorkerHeader(value: Record<string, unknown>): boolean {
   );
 }
 
+function isVaultUserHomes(value: unknown): boolean {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (row) =>
+        Array.isArray(row) &&
+        row.length === 2 &&
+        typeof row[0] === 'string' &&
+        /^\d+:\d+$/.test(row[0]) &&
+        typeof row[1] === 'string' &&
+        isAbsolute(row[1])
+    )
+  );
+}
+
 /** Checks the reply envelope. The client correlates the original host, id and operation. */
 export function isControlWorkerReply(value: unknown): value is ControlWorkerReply {
   if (!isRecord(value) || !hasWorkerHeader(value)) return false;
-  if (value.status === 'ok') return isWorkerOperation(value.operation);
+  if (value.status === 'ok')
+    return (
+      isWorkerOperation(value.operation) &&
+      (value.operation !== 'shutdown-readers' || isVaultUserHomes(value.vaultUsers))
+    );
   return (
     value.status === 'error' &&
     CONTROL_WORKER_FAILURE_CODES.some((code) => code === value.code) &&
@@ -2636,8 +2666,15 @@ export function isControlWorkerRequest(
   if (!isRecord(value) || !hasWorkerHeader(value) || !isWorkerOperation(value.operation))
     return false;
   if (
+    value.operation !== 'shutdown-readers' &&
     value.operation !== 'shutdown' &&
     (typeof value.database !== 'string' || value.database.length === 0)
+  )
+    return false;
+  if (
+    value.operation === 'shutdown' &&
+    value.coldUsers !== undefined &&
+    !isVaultUserHomes(value.coldUsers)
   )
     return false;
   const nanoHostResult = value.operation === 'core-journal' && isNanoHostResultInput(value.input);
