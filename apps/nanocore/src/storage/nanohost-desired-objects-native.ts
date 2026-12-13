@@ -793,6 +793,7 @@ export function applyNanoHostDesiredObjectsMutation(
   orm
     .update(nanohostDesiredRevisions)
     .set({
+      ...(closedAnyTombstone ? { revision: revRow.revision + 1 } : {}),
       lastSyncEpoch: inventory.session.physicalEpoch,
       lastSyncGeneration: inventory.session.connectionGeneration,
       lastSyncSeq: inventory.seq,

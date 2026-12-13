@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { canonicalJsonText } from '@openkit/protocol';
 import {
   HostDesiredSetSchema,
   HostObjectInventorySchema,
@@ -349,6 +350,7 @@ describe('nanohost desired objects store and exchange', () => {
         )
       );
       expect(desired3.objects).toEqual([]);
+      expect(desired3.revision).toBeGreaterThan(desired2.revision);
 
       const stored = storage.owner.read((sqlite) =>
         readNanoHostDesiredObject(sqlite, targetId, 'build-1')
@@ -1373,6 +1375,195 @@ describe('nanohost desired objects store and exchange', () => {
           () => {}
         )
       ).rejects.toMatchObject({ status: 409 });
+    } finally {
+      closeTestCoreDb(coreDb);
+    }
+  });
+
+  it('bumps desired revision when closing want=forget tombstones so Host kernel sees no same-revision canonical-byte mismatch', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const targetId = 'host-1';
+      const physicalConnection = {};
+      const readiness = {
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        nativeStorage: storage,
+      };
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: (conn) => {
+          if (conn !== physicalConnection) throw new Error('wrong connection');
+          return readiness;
+        },
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+
+      // Mirror apps/nanohost/src/host_kernel.rs handle_desired equal-revision canonical-bytes check.
+      let appliedRevision = 0;
+      let lastDesiredCanonical: string | null = null;
+      const applyDesiredOnHostKernel = (desired: ReturnType<typeof HostDesiredSetSchema.parse>) => {
+        const canonical = canonicalJsonText(desired);
+        if (desired.revision === appliedRevision && lastDesiredCanonical !== null) {
+          expect(canonical).toBe(lastDesiredCanonical);
+        }
+        if (desired.revision >= appliedRevision) {
+          appliedRevision = desired.revision;
+          lastDesiredCanonical = canonical;
+        }
+      };
+
+      const dockerfileBody = Buffer.from('FROM scratch\n', 'utf8');
+      const dockerfileDigest = `sha256:${createHash('sha256').update(dockerfileBody).digest('hex')}`;
+      const runPromise = exchange.runImageObject({
+        objectId: 'build-forget-rev',
+        operation: 'image.build',
+        dockerfileBody,
+        spec: {
+          operation: 'build',
+          contextRef: 'build-context://empty/v1',
+          contextDigest: `sha256:${'b'.repeat(64)}`,
+          dockerfileDigest,
+          dockerfileByteLength: dockerfileBody.byteLength,
+          arguments: {},
+          argumentsDigest: `sha256:${'c'.repeat(64)}`,
+          egress: [],
+          layerLimit: 10,
+          outputLimitBytes: 1024,
+          timeLimitSeconds: 60,
+        },
+        settlementMeta: {
+          operation: 'image.build',
+          authoredArtifactId: 'ar_forget_rev',
+          authoredArtifactVersion: 1,
+          authoredContentDigest: TEST_DIGEST,
+          inputDigest: TEST_DIGEST,
+        },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      const sync1 = HostDesiredSetSchema.parse(
+        await exchange.exchange(
+          physicalConnection,
+          new TextEncoder().encode(
+            JSON.stringify(
+              HostObjectInventorySchema.parse({
+                schemaVersion: 1,
+                session: {
+                  physicalEpoch: TEST_EPOCH,
+                  connectionGeneration: 1,
+                  receiptStoreId: TEST_STORE,
+                },
+                seq: 1,
+                appliedRevision,
+                health: { status: 'healthy', ownerReviewLagMs: 10 },
+                objects: [],
+              })
+            )
+          )
+        )
+      );
+      expect(sync1.objects).toMatchObject([{ id: 'build-forget-rev', want: 'run' }]);
+      applyDesiredOnHostKernel(sync1);
+
+      // Report terminal image build -> Core advances want to 'forget'.
+      const desiredForget = HostDesiredSetSchema.parse(
+        await exchange.exchange(
+          physicalConnection,
+          new TextEncoder().encode(
+            JSON.stringify(
+              HostObjectInventorySchema.parse({
+                schemaVersion: 1,
+                session: {
+                  physicalEpoch: TEST_EPOCH,
+                  connectionGeneration: 1,
+                  receiptStoreId: TEST_STORE,
+                },
+                seq: 2,
+                appliedRevision,
+                health: { status: 'healthy', ownerReviewLagMs: 10 },
+                objects: [
+                  {
+                    id: 'build-forget-rev',
+                    kind: 'image',
+                    phase: 'succeeded',
+                    attempt: 1,
+                    result: { digest: TEST_DIGEST },
+                  },
+                ],
+              })
+            )
+          )
+        )
+      );
+      expect(desiredForget.revision).toBeGreaterThan(sync1.revision);
+      expect(desiredForget.objects).toMatchObject([{ id: 'build-forget-rev', want: 'forget' }]);
+      applyDesiredOnHostKernel(desiredForget);
+
+      // Host applies desiredForget.revision and omits the forgotten object -> Core closes tombstone.
+      const desiredAfterClosure = HostDesiredSetSchema.parse(
+        await exchange.exchange(
+          physicalConnection,
+          new TextEncoder().encode(
+            JSON.stringify(
+              HostObjectInventorySchema.parse({
+                schemaVersion: 1,
+                session: {
+                  physicalEpoch: TEST_EPOCH,
+                  connectionGeneration: 1,
+                  receiptStoreId: TEST_STORE,
+                },
+                seq: 3,
+                appliedRevision,
+                health: { status: 'healthy', ownerReviewLagMs: 10 },
+                objects: [],
+              })
+            )
+          )
+        )
+      );
+      expect(desiredAfterClosure.objects).toEqual([]);
+      // Verify the Host kernel sees no same-revision canonical-byte mismatch before revision assertion.
+      applyDesiredOnHostKernel(desiredAfterClosure);
+      expect(desiredAfterClosure.revision).toBeGreaterThan(desiredForget.revision);
+      expect(canonicalJsonText(desiredAfterClosure)).not.toBe(canonicalJsonText(desiredForget));
+
+      // Steady-state follow-up Sync with no tombstone closed keeps revision and canonical bytes identical.
+      const desiredSteady = HostDesiredSetSchema.parse(
+        await exchange.exchange(
+          physicalConnection,
+          new TextEncoder().encode(
+            JSON.stringify(
+              HostObjectInventorySchema.parse({
+                schemaVersion: 1,
+                session: {
+                  physicalEpoch: TEST_EPOCH,
+                  connectionGeneration: 1,
+                  receiptStoreId: TEST_STORE,
+                },
+                seq: 4,
+                appliedRevision,
+                health: { status: 'healthy', ownerReviewLagMs: 10 },
+                objects: [],
+              })
+            )
+          )
+        )
+      );
+      expect(desiredSteady.revision).toBe(desiredAfterClosure.revision);
+      expect(canonicalJsonText(desiredSteady)).toBe(canonicalJsonText(desiredAfterClosure));
+      applyDesiredOnHostKernel(desiredSteady);
+
+      await expect(runPromise).resolves.toEqual({ digest: TEST_DIGEST });
     } finally {
       closeTestCoreDb(coreDb);
     }
