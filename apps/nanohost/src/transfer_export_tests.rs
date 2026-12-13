@@ -170,3 +170,7 @@ async fn receive_upload(server: tokio::io::DuplexStream) -> Option<(http::Header
     assert!(peer.accept().await.is_none());
     Some((parts.headers, bytes))
 }
+
+#[cfg(target_os = "linux")]
+#[path = "r5_apply_tests.rs"]
+mod r5_apply_tests;

@@ -1,6 +1,9 @@
 //! Effect gate: T10–T23, G1–G8. The oracles are dispatched work, inventory,
 //! actual Worker joins and the external peers, not private reducer state.
 use super::*;
+#[cfg(target_os = "linux")]
+#[path = "r5_effect_tests.rs"]
+mod r5;
 
 const STOP_AT: u64 = 100;
 const DEADLINE: u64 = STOP_AT + 120_000;
@@ -875,6 +878,8 @@ sys.exit(1)
 
 #[cfg(target_os = "linux")]
 mod transfer_gate {
+    include!("r5_transfer_tests.rs");
+
     use super::*;
     use bytes::Bytes;
     use sha2::{Digest, Sha256};
@@ -1245,6 +1250,8 @@ mod transfer_gate {
 
 #[cfg(target_os = "linux")]
 mod sibling_progress {
+    include!("r5_create_tests.rs");
+
     use super::*;
     use crate::persistent_volume::tests::{stored_association, stored_layout, test_store};
     use sha2::{Digest, Sha256};
