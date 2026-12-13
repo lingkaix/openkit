@@ -149,10 +149,11 @@ async function privateLoginDispatchFixture(
         stream.end(body);
         if (signal?.aborted) abort();
         const [headers] = await (closed ? Promise.race([response, closed]) : response);
-        for await (const _chunk of stream) {
-          // Drain only; this fixture does not retain response bodies or credential material.
+        const chunks: Buffer[] = [];
+        for await (const chunk of stream) {
+          chunks.push(chunk as Buffer);
         }
-        return headers;
+        return Object.assign(headers, { body: Buffer.concat(chunks).toString('utf8') });
       } finally {
         signal?.removeEventListener('abort', abort);
       }
@@ -242,6 +243,32 @@ describe('authoritative NanoHost session dispatch', () => {
     expect(route).not.toHaveBeenCalled();
     expect(owner.read).not.toHaveBeenCalled();
     expect(owner.harnessLifecycle).not.toHaveBeenCalled();
+  });
+
+  it('H2/P1: readiness rejects missing inventory and a stale Host sequence without consuming the next sequence', async () => {
+    const f = await privateLoginDispatchFixture();
+    try {
+      const path = '/api/nanohost/transport/session/readiness';
+      const storeId = 'b'.repeat(64);
+      // The fixture setup consumed hostSequence 1 on this connection: its replay is stale.
+      const stale = await f.post(path, JSON.stringify(testNanoHostReadiness(f.epoch, 1, storeId)));
+      expect(stale[':status']).toBe(409);
+      expect(stale.body).toContain('hostSequence is stale');
+      // The next sequence with a missing liveMounts inventory is refused before consumption.
+      const incompleteBody = testNanoHostReadiness(f.epoch, 2, storeId) as Record<string, unknown>;
+      delete incompleteBody.liveMounts;
+      const incomplete = await f.post(path, JSON.stringify(incompleteBody));
+      expect(incomplete[':status']).toBe(409);
+      expect(incomplete.body).toContain('inventories');
+      // Neither refusal consumed sequence 2: the complete readiness at the same sequence is accepted.
+      const complete = await f.post(
+        path,
+        JSON.stringify(testNanoHostReadiness(f.epoch, 2, storeId))
+      );
+      expect(complete[':status']).toBe(204);
+    } finally {
+      await f.close();
+    }
   });
 });
 
