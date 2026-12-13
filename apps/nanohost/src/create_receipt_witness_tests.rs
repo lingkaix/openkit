@@ -1314,12 +1314,29 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                         let mut active: Option<Value> = None;
                         let mut revision = 0;
                         move |seen, _| {
+                            // Only prior-available has a second Create. T10 retains the
+                            // writer: withdraw the first Sandbox (T17) and wait for T20.
                             if !commands.is_empty()
-                                && active.as_ref().is_none_or(|previous| {
-                                    settled(seen, previous["id"].as_str().unwrap()).is_some()
-                                })
+                                && let Some(prior) = active.as_mut()
                             {
-                                let body = commands.pop_front().unwrap();
+                                let observed = status(seen, prior["id"].as_str().unwrap());
+                                if prior["want"] == "run"
+                                    && observed.is_some_and(|s| s["phase"] == "failed")
+                                {
+                                    prior["want"] = json!("absent");
+                                    revision += 1;
+                                }
+                                if prior["want"] != "absent"
+                                    || !observed.is_some_and(|s| {
+                                        s["phase"] == "absent"
+                                            && s["proof"]["kind"] == "exact_stop"
+                                            && s["proof"]["incarnationId"] == prior["id"]
+                                    })
+                                {
+                                    return exchange(seen, revision, active.as_slice());
+                                }
+                            }
+                            if let Some(body) = commands.pop_front() {
                                 revision += 1;
                                 if commands.is_empty()
                                     && let Some((path, mode, _)) = &fault
