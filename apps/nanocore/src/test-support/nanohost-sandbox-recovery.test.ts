@@ -209,7 +209,7 @@ function expectCleanupCounts(
 
 for (const factory of ['adapter', 'modeled'] as const) {
   describe(`Sandbox cleanup recovery acceptance through the ${factory} double`, () => {
-    it('SC-1 wrong object refuses without consuming the correct object result', async () => {
+    it('SC-1 wrong object waits without consuming the correct object result', async () => {
       const harness = createHarness(factory);
       await createAndOpenSandbox(harness.exchange, SANDBOX_ONE);
       await createAndOpenSandbox(harness.exchange, SANDBOX_TWO);
@@ -219,7 +219,7 @@ for (const factory of ['adapter', 'modeled'] as const) {
       expectCleanupCounts(harness, SANDBOX_TWO, 0, 0);
 
       for (const operation of CLEANUP_OPERATIONS) {
-        await expectRecoveryRequired(recoverCleanup(harness.exchange, SANDBOX_TWO, operation));
+        await expectRecoveryPendingUntilAbort(harness.exchange, SANDBOX_TWO, operation);
         expectCleanupCounts(harness, SANDBOX_ONE, 1, 1);
         expectCleanupCounts(harness, SANDBOX_TWO, 0, 0);
         await expectProjectedRecovery(harness.exchange, SANDBOX_ONE, operation);
@@ -247,12 +247,12 @@ for (const factory of ['adapter', 'modeled'] as const) {
       }
     });
 
-    it('SC-3 wrong operation refuses unless absence already proves the bridge closed', async () => {
+    it('SC-3 wrong operation waits unless absence already proves the bridge closed', async () => {
       const harness = createHarness(factory);
       await createAndOpenSandbox(harness.exchange, SANDBOX_ONE);
       await executeCleanup(harness.exchange, SANDBOX_ONE, 'bridge.close');
       expectCleanupCounts(harness, SANDBOX_ONE, 1, 0);
-      await expectRecoveryRequired(recoverCleanup(harness.exchange, SANDBOX_ONE, 'sandbox.delete'));
+      await expectRecoveryPendingUntilAbort(harness.exchange, SANDBOX_ONE, 'sandbox.delete');
       expectCleanupCounts(harness, SANDBOX_ONE, 1, 0);
       await expectProjectedRecovery(harness.exchange, SANDBOX_ONE, 'bridge.close');
       expectCleanupCounts(harness, SANDBOX_ONE, 1, 0);
@@ -301,7 +301,7 @@ for (const factory of ['adapter', 'modeled'] as const) {
       expectCleanupCounts(harness, SANDBOX_ONE, 1, 1);
 
       for (const operation of CLEANUP_OPERATIONS) {
-        await expectRecoveryRequired(recoverCleanup(harness.exchange, SANDBOX_ONE, operation));
+        await expectRecoveryPendingUntilAbort(harness.exchange, SANDBOX_ONE, operation);
         expectCleanupCounts(harness, SANDBOX_ONE, 1, 1);
       }
     });
@@ -342,7 +342,7 @@ for (const factory of ['adapter', 'modeled'] as const) {
           'simulated peer fault'
         );
         expect(harness.countEffect(operation, SANDBOX_ONE)).toBe(1);
-        await expectRecoveryRequired(recoverCleanup(harness.exchange, SANDBOX_ONE, operation));
+        await expectRecoveryPendingUntilAbort(harness.exchange, SANDBOX_ONE, operation);
         expect(harness.countEffect(operation, SANDBOX_ONE)).toBe(1);
       }
     });
