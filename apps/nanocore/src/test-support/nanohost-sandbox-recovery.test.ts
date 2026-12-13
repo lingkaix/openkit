@@ -137,18 +137,53 @@ function executeCleanup(
 function recoverCleanup(
   exchange: NanoHostObjectExchange,
   incarnationId: string,
-  operation: CleanupOperation
+  operation: CleanupOperation,
+  signal?: AbortSignal
 ) {
   return recoverTurnSandboxCleanup(exchange, {
     identity: { backendSessionId: incarnationId },
     operation,
     originPhysicalEpoch: PHYSICAL_EPOCH,
     deleteRequestId: `recovery-${operation}-${incarnationId}`,
+    ...(signal ? { signal } : {}),
   });
 }
 
 async function expectRecoveryRequired(promise: Promise<unknown>) {
   await expect(promise).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+}
+
+async function expectRecoveryPendingUntilAbort(
+  exchange: NanoHostObjectExchange,
+  incarnationId: string,
+  operation: CleanupOperation
+) {
+  const reason = new Error('caller aborted sandbox recovery');
+  const controller = new AbortController();
+  const pending = recoverCleanup(exchange, incarnationId, operation, controller.signal);
+  let settlement:
+    | { readonly state: 'pending' }
+    | { readonly state: 'fulfilled'; readonly value: unknown }
+    | { readonly state: 'rejected'; readonly reason: unknown } = { state: 'pending' };
+  const observed = pending.then(
+    (value) => {
+      settlement = { state: 'fulfilled', value };
+    },
+    (rejection) => {
+      settlement = { state: 'rejected', reason: rejection };
+    }
+  );
+  try {
+    await new Promise((resolve) => {
+      setTimeout(resolve, 25);
+    });
+    expect(settlement).toEqual({ state: 'pending' });
+    controller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+  } finally {
+    if (!controller.signal.aborted) controller.abort(reason);
+    await observed;
+  }
 }
 
 async function expectProjectedRecovery(
@@ -271,15 +306,23 @@ for (const factory of ['adapter', 'modeled'] as const) {
       }
     });
 
-    it('SC-6 no record refuses for an unknown sandbox and for an opened sandbox without cleanup', async () => {
+    it('SC-6 no record refuses for an unknown sandbox', async () => {
       const harness = createHarness(factory);
       await createAndOpenSandbox(harness.exchange, SANDBOX_TWO);
 
-      for (const incarnationId of [SANDBOX_ONE, SANDBOX_TWO]) {
-        for (const operation of CLEANUP_OPERATIONS) {
-          await expectRecoveryRequired(recoverCleanup(harness.exchange, incarnationId, operation));
-        }
-        expectCleanupCounts(harness, incarnationId, 0, 0);
+      for (const operation of CLEANUP_OPERATIONS) {
+        await expectRecoveryRequired(recoverCleanup(harness.exchange, SANDBOX_ONE, operation));
+      }
+      expectCleanupCounts(harness, SANDBOX_ONE, 0, 0);
+    });
+
+    it('SC-6 an opened sandbox without status waits for evidence or abort', async () => {
+      const harness = createHarness(factory);
+      await createAndOpenSandbox(harness.exchange, SANDBOX_TWO);
+
+      for (const operation of CLEANUP_OPERATIONS) {
+        await expectRecoveryPendingUntilAbort(harness.exchange, SANDBOX_TWO, operation);
+        expectCleanupCounts(harness, SANDBOX_TWO, 0, 0);
       }
     });
 
