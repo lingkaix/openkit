@@ -57,8 +57,8 @@ const NON_APP_API_ROUTE_PATTERNS = [
   /^\/api\/worker-capabilities(?:\/|$)/,
   /^\/api\/channels\/discord\/interactions$/,
   /^\/api\/nanohost\/transport\/session\/admit$/,
-  /^\/api\/nanohost\/transport\/receipts\/(?:poll|report)$/,
-  /^\/api\/nanohost\/transport\/effects\/(?:sandbox\.(?:create|delete)|storage\.(?:inspect|purge)|bridge\.(?:open|close)|image\.(?:acquire|build|inspect)|file\.export|reference\.import|workspace\.collect)(?:\/result)?$/,
+  /^\/api\/nanohost\/transport\/objects\/exchange$/,
+  /^\/api\/nanohost\/transport\/objects\/bytes\/(?:build-input|import|export|collect-checks|collect)$/,
   /^\/api\/workspaces(?:\/|$)/,
   /^\/api\/approvals(?:\/|$)/,
   /^\/api\/user-input-requests(?:\/|$)/,
@@ -75,23 +75,14 @@ const CANONICAL_PATH_PARAMETER_REFS: Record<string, string> = {
   turnId: '#/components/schemas/TurnId',
   workspaceId: '#/components/schemas/WorkspaceId',
 };
-const PRIVATE_NANOHOST_EFFECT_ROUTES = [
-  'sandbox.create',
-  'sandbox.delete',
-  'bridge.open',
-  'bridge.close',
-  'image.acquire',
-  'image.build',
-  'image.inspect',
-  'storage.inspect',
-  'storage.purge',
-  'file.export',
-  'reference.import',
-  'workspace.collect',
-].flatMap((operation) => [
-  `POST /api/nanohost/transport/effects/${operation}`,
-  `POST /api/nanohost/transport/effects/${operation}/result`,
-]);
+const PRIVATE_NANOHOST_OBJECT_ROUTES = [
+  'POST /api/nanohost/transport/objects/exchange',
+  'POST /api/nanohost/transport/objects/bytes/build-input',
+  'POST /api/nanohost/transport/objects/bytes/import',
+  'POST /api/nanohost/transport/objects/bytes/export',
+  'POST /api/nanohost/transport/objects/bytes/collect-checks',
+  'POST /api/nanohost/transport/objects/bytes/collect',
+];
 const SESSION_COOKIE_ONLY_ROUTES = new Set([
   'POST /api/app/workspace-archives/import',
   'POST /api/app/workspace-archives/import-dry-run',
@@ -1762,10 +1753,18 @@ describe('app api openapi projection', () => {
     );
     expect(
       app.routes
-        .filter(({ path }) => path.startsWith('/api/nanohost/transport/effects/'))
+        .filter(({ path }) => path.startsWith('/api/nanohost/transport/objects/'))
         .map(({ method, path }) => `${method} ${path}`)
         .sort()
-    ).toEqual([...PRIVATE_NANOHOST_EFFECT_ROUTES].sort());
+    ).toEqual([...PRIVATE_NANOHOST_OBJECT_ROUTES].sort());
+    // Transport revision 5 deleted the command-carriage routes with no compatibility shim.
+    expect(
+      app.routes.filter(
+        ({ path }) =>
+          path.startsWith('/api/nanohost/transport/effects/') ||
+          path.startsWith('/api/nanohost/transport/receipts/')
+      )
+    ).toEqual([]);
   });
 
   it('keeps the direct Core and Gateway access inventory aligned with live routes', () => {
