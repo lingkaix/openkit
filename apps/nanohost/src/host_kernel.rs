@@ -1156,10 +1156,140 @@ mod tests {
     }
 
     fn starts(actions: &[KernelAction]) -> Vec<&str> {
-        actions.iter().filter_map(|action| match action {
-            KernelAction::StartObject { id, .. } => Some(id.as_str()),
-            _ => None,
-        }).collect()
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                KernelAction::StartObject { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn b7_r6_t04_offline_completion_cannot_admit_a_queued_pull() {
+        use HostObjectWant::Run;
+        let mut kernel = connected_kernel(0);
+        let pulls = vec![
+            image_acquire_obj("first", Run),
+            image_acquire_obj("next", Run),
+        ];
+        assert_eq!(
+            starts(&kernel.decide(desired_event(1, pulls.clone()), 1)),
+            ["first"]
+        );
+        kernel.decide(KernelEvent::SessionDisconnected, 2);
+        let offline = kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "first".into(),
+                attempt: 1,
+                outcome: ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({"digest":format!("sha256:{TEST_STORE}")}),
+                },
+            },
+            3,
+        );
+        assert!(
+            starts(&offline).is_empty(),
+            "B7: offline dispatch: {:?}",
+            starts(&offline)
+        );
+        let connected = kernel.decide(successor_connected(TEST_EPOCH), 4);
+        assert_eq!(connected, [KernelAction::SendExchange]);
+        let resumed = kernel.decide(successor_snapshot(TEST_EPOCH, 2, pulls), 5);
+        assert_eq!(starts(&resumed), ["next"]);
+    }
+
+    #[test]
+    fn b9_r6_t17_unknown_sandbox_requires_release_on_absent() {
+        use HostObjectWant::{Absent, Run};
+        let mut kernel = unknown_sandbox();
+        let release = kernel.decide(
+            desired_event(
+                2,
+                vec![
+                    sandbox_obj("old", "volume", Absent),
+                    sandbox_obj("new", "volume", Run),
+                ],
+            ),
+            3,
+        );
+        assert!(starts(&release).is_empty());
+        assert!(
+            release.iter().any(|action| matches!(action,
+                KernelAction::StopObject { id, .. } if id == "old"
+            ) || matches!(action, KernelAction::EndGeneration { .. })),
+            "B9: absent must drive exact release or end the Epoch: {release:?}"
+        );
+    }
+
+    fn unknown_sandbox() -> HostKernel {
+        let mut kernel = connected_kernel(0);
+        let start = kernel.decide(
+            desired_event(1, vec![sandbox_obj("old", "volume", HostObjectWant::Run)]),
+            1,
+        );
+        assert_eq!(starts(&start), ["old"]);
+        kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "old".into(),
+                attempt: 1,
+                outcome: ExecutorOutcome::Unknown {
+                    what: "sandbox.create".into(),
+                    inspection: "required".into(),
+                    detail: None,
+                },
+            },
+            2,
+        );
+        assert!(
+            matches!(kernel.snapshot_inventory(2).unwrap().objects.as_slice(),
+            [HostObjectStatus::Unknown { id, .. }] if id == "old")
+        );
+        kernel
+    }
+
+    #[test]
+    fn b9_r6_t21_forget_is_not_absence_proof_for_an_unknown_writer() {
+        use HostObjectWant::{Forget, Run};
+        let mut kernel = unknown_sandbox();
+        let actions = kernel.decide(
+            desired_event(
+                2,
+                vec![
+                    sandbox_obj("old", "volume", Forget),
+                    sandbox_obj("new", "volume", Run),
+                ],
+            ),
+            3,
+        );
+        let retired = actions.iter().any(|a| {
+            matches!(a,
+            KernelAction::RetireSandboxReceipts { id, .. } if id == "old")
+        });
+        assert!(
+            !retired && starts(&actions).is_empty(),
+            "B9: no Stop proof; retired={retired}, started={:?}",
+            starts(&actions)
+        );
+    }
+
+    #[test]
+    fn b10_r7_inspections_obey_the_aggregate_slots_plus_two_bound() {
+        let mut kernel = connected_kernel(0); // Two configured Sandbox slots.
+        let work = ["a", "b", "c", "d", "e"].map(|id| image_inspect_obj(id, HostObjectWant::Run));
+        let admitted = kernel.decide(desired_event(1, work.to_vec()), 1);
+        assert_eq!(starts(&admitted), ["a", "b", "c", "d"]);
+        let released = kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "b".into(),
+                attempt: 1,
+                outcome: ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({"present":true}),
+                },
+            },
+            2,
+        );
+        assert_eq!(starts(&released), ["e"]);
     }
 
     #[test]
@@ -1171,32 +1301,69 @@ mod tests {
         let second = sandbox_obj("a-second", "busy", Run);
         let other = sandbox_obj("other", "independent", Run);
         let pull = image_acquire_obj("pull", Run);
-        let admitted = kernel.decide(desired_event(1, vec![
-            pull.clone(), running.clone(), first.clone(), second.clone(), other.clone(),
-        ]), 1);
+        let admitted = kernel.decide(
+            desired_event(
+                1,
+                vec![
+                    pull.clone(),
+                    running.clone(),
+                    first.clone(),
+                    second.clone(),
+                    other.clone(),
+                ],
+            ),
+            1,
+        );
         // Both blocked Creates need the free second slot. Neither may reserve
         // it while waiting on busy, and exec:image cannot block either Create.
         assert_eq!(starts(&admitted), ["pull", "incumbent", "other"]);
-        kernel.decide(KernelEvent::ExecutorRunning {
-            id: running.id.clone(), attempt: 1, facts: serde_json::json!({"bridgeOpen":true}),
-        }, 2);
+        kernel.decide(
+            KernelEvent::ExecutorRunning {
+                id: running.id.clone(),
+                attempt: 1,
+                facts: serde_json::json!({"bridgeOpen":true}),
+            },
+            2,
+        );
 
-        let stopping = kernel.decide(desired_event(2, vec![
-            image_inspect_obj("inspect", Run), second, first, other, pull,
-            sandbox_obj("incumbent", "busy", Absent),
-        ]), 3);
-        let operations: Vec<_> = stopping.iter().filter(|a| !matches!(a, KernelAction::SendExchange)).collect();
-        assert!(matches!(operations.as_slice(), [
+        let stopping = kernel.decide(
+            desired_event(
+                2,
+                vec![
+                    image_inspect_obj("inspect", Run),
+                    second,
+                    first,
+                    other,
+                    pull,
+                    sandbox_obj("incumbent", "busy", Absent),
+                ],
+            ),
+            3,
+        );
+        let operations: Vec<_> = stopping
+            .iter()
+            .filter(|a| !matches!(a, KernelAction::SendExchange))
+            .collect();
+        assert!(
+            matches!(operations.as_slice(), [
             KernelAction::StopObject {id, ..}, KernelAction::StartObject {id: next, ..}
-        ] if id == "incumbent" && next == "inspect"), "{operations:?}");
+        ] if id == "incumbent" && next == "inspect"),
+            "{operations:?}"
+        );
 
         let proof = |attempt| KernelEvent::ExecutorFinished {
-            id: running.id.clone(), attempt,
-            outcome: ExecutorOutcome::Absent { proof: HostObjectAbsenceProof::ExactStop {
-                incarnation_id: running.id.clone(), sandbox_id: running.id.clone(),
-                origin_physical_epoch: TEST_EPOCH.into(), observing_physical_epoch: TEST_EPOCH.into(),
-                writer_observation: serde_json::json!({"state":"detached"}), resource_summary: None,
-            }},
+            id: running.id.clone(),
+            attempt,
+            outcome: ExecutorOutcome::Absent {
+                proof: HostObjectAbsenceProof::ExactStop {
+                    incarnation_id: running.id.clone(),
+                    sandbox_id: running.id.clone(),
+                    origin_physical_epoch: TEST_EPOCH.into(),
+                    observing_physical_epoch: TEST_EPOCH.into(),
+                    writer_observation: serde_json::json!({"state":"detached"}),
+                    resource_summary: None,
+                },
+            },
         };
         // Neither the stale run nor another attempt's completion releases the writer.
         assert!(starts(&kernel.decide(desired_event(1, vec![running.clone()]), 4)).is_empty());
@@ -1210,79 +1377,255 @@ mod tests {
         use HostObjectWant::{Absent, Run};
         let mut kernel = connected_kernel(0);
         let next = sandbox_obj("next", "held", Run);
-        let first = kernel.decide(desired_event(1, vec![
-            sandbox_obj("live", "held", Run), next.clone(),
-            image_acquire_obj("one", Run), image_acquire_obj("omitted", Run),
-        ]), 0);
+        let first = kernel.decide(
+            desired_event(
+                1,
+                vec![
+                    sandbox_obj("live", "held", Run),
+                    next.clone(),
+                    image_acquire_obj("one", Run),
+                    image_acquire_obj("omitted", Run),
+                ],
+            ),
+            0,
+        );
         assert_eq!(starts(&first), ["live", "one"]);
-        kernel.decide(KernelEvent::ExecutorRunning {
-            id: "live".into(), attempt: 1, facts: serde_json::json!({"bridgeOpen":true}),
-        }, 1);
+        kernel.decide(
+            KernelEvent::ExecutorRunning {
+                id: "live".into(),
+                attempt: 1,
+                facts: serde_json::json!({"bridgeOpen":true}),
+            },
+            1,
+        );
         let omitted = kernel.decide(desired_event(2, vec![next.clone()]), 2);
-        assert!(omitted.iter().all(|a| matches!(a, KernelAction::SendExchange)));
-        let done = kernel.decide(KernelEvent::ExecutorFinished {
-            id: "one".into(), attempt: 1, outcome: ExecutorOutcome::Succeeded {
-                result: serde_json::json!({"digest": format!("sha256:{TEST_STORE}")}),
+        assert!(
+            omitted
+                .iter()
+                .all(|a| matches!(a, KernelAction::SendExchange))
+        );
+        let done = kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "one".into(),
+                attempt: 1,
+                outcome: ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({"digest": format!("sha256:{TEST_STORE}")}),
+                },
             },
-        }, 3);
+            3,
+        );
         assert!(starts(&done).is_empty());
-        let stop = kernel.decide(desired_event(3, vec![sandbox_obj("live","held",Absent), next]), 4);
-        assert!(stop.iter().any(|a| matches!(a, KernelAction::StopObject { id, .. } if id == "live")));
-        let uncertain = kernel.decide(KernelEvent::ExecutorFinished {
-            id: "live".into(), attempt: 1, outcome: ExecutorOutcome::Unknown {
-                what: "stop".into(), inspection: "required".into(), detail: None,
+        let stop = kernel.decide(
+            desired_event(3, vec![sandbox_obj("live", "held", Absent), next]),
+            4,
+        );
+        assert!(
+            stop.iter()
+                .any(|a| matches!(a, KernelAction::StopObject { id, .. } if id == "live"))
+        );
+        let uncertain = kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "live".into(),
+                attempt: 1,
+                outcome: ExecutorOutcome::Unknown {
+                    what: "stop".into(),
+                    inspection: "required".into(),
+                    detail: None,
+                },
             },
-        }, 5);
+            5,
+        );
         assert!(starts(&uncertain).is_empty());
         let inventory = kernel.snapshot_inventory(5).unwrap();
-        assert!(inventory.objects.iter().any(|s| matches!(s, HostObjectStatus::Unknown { id, .. } if id == "live")));
+        assert!(
+            inventory
+                .objects
+                .iter()
+                .any(|s| matches!(s, HostObjectStatus::Unknown { id, .. } if id == "live"))
+        );
         assert!(inventory.objects.iter().any(|s| matches!(s, HostObjectStatus::Queued { id, waits_for, .. } if id == "next" && waits_for.iter().any(|key| key == "vol:held"))));
     }
 
-    #[test]
-    fn r2_r4_r6_lost_inventory_ack_and_core_restart_keep_one_build_attempt() {
-        let mut kernel = connected_kernel(0);
+    fn build_object() -> HostDesiredObject {
         let digest = format!("sha256:{TEST_STORE}");
-        let build = HostDesiredObject {
-            id: "build".into(), kind: HostObjectKind::Image, want: HostObjectWant::Run,
+        HostDesiredObject {
+            id: "build".into(),
+            kind: HostObjectKind::Image,
+            want: HostObjectWant::Run,
             spec: serde_json::json!({
                 "operation":"build", "contextRef":"empty", "contextDigest":digest,
                 "dockerfileDigest":digest, "dockerfileByteLength":13, "arguments":{},
                 "argumentsDigest":digest, "egress":[], "layerLimit":8,
                 "outputLimitBytes":1000000, "timeLimitSeconds":120
             }),
+        }
+    }
+
+    fn successor_snapshot(
+        epoch: &str,
+        revision: u64,
+        objects: Vec<HostDesiredObject>,
+    ) -> KernelEvent {
+        let desired = HostDesiredSet {
+            schema_version: OBJECT_SCHEMA_VERSION,
+            session: HostSessionRef {
+                physical_epoch: epoch.into(),
+                connection_generation: 2,
+            },
+            revision,
+            objects,
         };
+        KernelEvent::DesiredReceived {
+            canonical_bytes: canonical_json_string(&serde_json::to_value(&desired).unwrap()),
+            desired,
+        }
+    }
+
+    fn successor_connected(epoch: &str) -> KernelEvent {
+        KernelEvent::SessionConnected {
+            physical_epoch: epoch.into(),
+            connection_generation: 2,
+            receipt_store_id: TEST_STORE.into(),
+        }
+    }
+
+    /// B8 R6: replay the unchanged durable run that Core currently sends to a
+    /// replacement Epoch. This is a two-owner trace: the new Host, in isolation,
+    /// cannot distinguish that snapshot from a never-started build.
+    #[test]
+    fn b8_r6_host_loss_after_build_start_must_not_dispatch_the_same_build_twice() {
+        let build = build_object();
+        {
+            let mut original = connected_kernel(0);
+            let first = original.decide(desired_event(1, vec![build.clone()]), 1);
+            assert_eq!(starts(&first), ["build"]);
+            assert!(
+                matches!(original.snapshot_inventory(2).unwrap().objects.as_slice(),
+                [HostObjectStatus::Attempting { id, attempt: 1, .. }] if id == "build")
+            );
+            // Stop before any terminal inventory. No live table crosses the barrier.
+        }
+        let epoch = "hepoch_01950000-0000-7000-8000-000000000002";
+        let mut replacement = HostKernel::new(2, 3);
+        replacement.decide(successor_connected(epoch), 3);
+        let replay = replacement.decide(successor_snapshot(epoch, 1, vec![build]), 4);
+        assert!(
+            starts(&replay).is_empty(),
+            "B8: original outcome unproved, second dispatch {:?}",
+            starts(&replay)
+        );
+    }
+
+    /// B2 R8: the Host can attest local delivery, not Core settlement. Retain
+    /// that evidence (including unknown) across Core loss; never import again.
+    #[test]
+    fn b2_r8_reconnect_retains_delivered_and_unknown_imports_without_retry() {
+        for outcome in [
+            ExecutorOutcome::Succeeded {
+                result: serde_json::json!({"state":"imported"}),
+            },
+            ExecutorOutcome::Unknown {
+                what: "transfer.import".into(),
+                inspection: "required".into(),
+                detail: None,
+            },
+        ] {
+            let mut kernel = connected_kernel(0);
+            let import = HostDesiredObject {
+                id: "import".into(),
+                kind: HostObjectKind::Transfer,
+                want: HostObjectWant::Run,
+                spec: serde_json::json!({
+                    "operation":"import", "incarnationId":"sandbox", "sandboxId":"sandbox",
+                    "slot":"workspace", "relativePath":"input", "entryKind":"file",
+                    "attachmentGeneration":1, "byteLength":6, "sha256":format!("sha256:{TEST_STORE}")
+                }),
+            };
+            let dispatched = kernel.decide(desired_event(1, vec![import.clone()]), 1);
+            assert_eq!(starts(&dispatched), ["import"]);
+            kernel.decide(KernelEvent::SessionDisconnected, 2);
+            let unknown = matches!(outcome, ExecutorOutcome::Unknown { .. });
+            kernel.decide(
+                KernelEvent::ExecutorFinished {
+                    id: "import".into(),
+                    attempt: 1,
+                    outcome,
+                },
+                3,
+            );
+            kernel.decide(successor_connected(TEST_EPOCH), 4);
+            let retained = kernel.snapshot_inventory(4).unwrap().objects;
+            match retained.as_slice() {
+                [HostObjectStatus::Succeeded { id, attempt: 1, .. }] if !unknown => {
+                    assert_eq!(id, "import")
+                }
+                [HostObjectStatus::Unknown { id, attempt: 1, .. }] if unknown => {
+                    assert_eq!(id, "import")
+                }
+                _ => panic!("B2: local transfer evidence changed: {retained:?}"),
+            }
+            let actions = kernel.decide(successor_snapshot(TEST_EPOCH, 2, vec![import]), 5);
+            assert!(starts(&actions).is_empty());
+            assert_eq!(kernel.snapshot_inventory(5).unwrap().objects, retained);
+        }
+    }
+
+    #[test]
+    fn b3_r2_same_revision_after_reconnect_is_healthy_for_unchanged_objects() {
+        let mut kernel = connected_kernel(0);
+        let work = image_acquire_obj("pull", HostObjectWant::Run);
+        kernel.decide(desired_event(1, vec![work.clone()]), 1);
+        kernel.decide(KernelEvent::SessionDisconnected, 2);
+        kernel.decide(successor_connected(TEST_EPOCH), 3);
+        let actions = kernel.decide(successor_snapshot(TEST_EPOCH, 1, vec![work]), 4);
+        assert!(starts(&actions).is_empty());
+        let inventory = kernel.snapshot_inventory(4).unwrap();
+        assert_eq!(inventory.health.status, HostHealthStatus::Healthy);
+        assert!(!kernel.awaiting_first_desired());
+    }
+
+    #[test]
+    fn r2_r4_r6_lost_inventory_ack_and_core_restart_keep_one_build_attempt() {
+        let mut kernel = connected_kernel(0);
+        let build = build_object();
         let original = desired_event(1, vec![build.clone()]);
         assert_eq!(starts(&kernel.decide(original.clone(), 0)), ["build"]);
         let before = kernel.snapshot_inventory(1).unwrap();
-        assert!(matches!(before.objects.as_slice(), [HostObjectStatus::Attempting {id,attempt:1,..}] if id=="build"));
+        assert!(
+            matches!(before.objects.as_slice(), [HostObjectStatus::Attempting {id,attempt:1,..}] if id=="build")
+        );
         kernel.note_exchange_sent(1);
         kernel.decide(KernelEvent::ExchangeFailed, 2);
         assert!(starts(&kernel.decide(original, 3)).is_empty());
-        assert_eq!(kernel.snapshot_inventory(3).unwrap().objects, before.objects);
+        assert_eq!(
+            kernel.snapshot_inventory(3).unwrap().objects,
+            before.objects
+        );
         kernel.decide(KernelEvent::SessionDisconnected, 4);
-        kernel.decide(KernelEvent::SessionConnected {
-            physical_epoch: TEST_EPOCH.into(), connection_generation: 2,
-            receipt_store_id: TEST_STORE.into(),
-        }, 5);
-        let desired = HostDesiredSet {
-            schema_version: OBJECT_SCHEMA_VERSION,
-            session: HostSessionRef {physical_epoch:TEST_EPOCH.into(),connection_generation:2},
-            revision: 2, objects: vec![build],
-        };
-        let recovered = KernelEvent::DesiredReceived {
-            canonical_bytes:canonical_json_string(&serde_json::to_value(&desired).unwrap()), desired,
-        };
+        kernel.decide(successor_connected(TEST_EPOCH), 5);
+        let recovered = successor_snapshot(TEST_EPOCH, 2, vec![build]);
         assert!(starts(&kernel.decide(recovered.clone(), 6)).is_empty());
-        assert_eq!(kernel.snapshot_inventory(6).unwrap().objects, before.objects);
-        kernel.decide(KernelEvent::ExecutorFinished {
-            id:"build".into(), attempt:1, outcome:ExecutorOutcome::Unknown {
-                what:"build".into(), inspection:"required".into(), detail:None,
+        assert_eq!(
+            kernel.snapshot_inventory(6).unwrap().objects,
+            before.objects
+        );
+        kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "build".into(),
+                attempt: 1,
+                outcome: ExecutorOutcome::Unknown {
+                    what: "build".into(),
+                    inspection: "required".into(),
+                    detail: None,
+                },
             },
-        }, 7);
+            7,
+        );
         assert!(starts(&kernel.decide(recovered, 8)).is_empty());
-        assert!(matches!(kernel.snapshot_inventory(8).unwrap().objects.as_slice(),
-            [HostObjectStatus::Unknown { id,attempt:1,.. }] if id=="build"));
+        assert!(
+            matches!(kernel.snapshot_inventory(8).unwrap().objects.as_slice(),
+            [HostObjectStatus::Unknown { id,attempt:1,.. }] if id=="build")
+        );
     }
 
     #[test]
@@ -1293,23 +1636,40 @@ mod tests {
         // Logical time only: 13 full accepted Syncs while the executor stays busy.
         for n in 1..=13 {
             let now = n * 5000;
-            assert!(kernel.decide(KernelEvent::Tick, now).contains(&KernelAction::SendExchange));
+            assert!(
+                kernel
+                    .decide(KernelEvent::Tick, now)
+                    .contains(&KernelAction::SendExchange)
+            );
             let inventory = kernel.snapshot_inventory(now).unwrap();
             assert_eq!(inventory.health.status, HostHealthStatus::Healthy);
-            assert!(matches!(inventory.objects.as_slice(),[HostObjectStatus::Attempting { id, attempt:1,.. }] if id=="slow"));
+            assert!(
+                matches!(inventory.objects.as_slice(),[HostObjectStatus::Attempting { id, attempt:1,.. }] if id=="slow")
+            );
             kernel.note_exchange_sent(now);
             assert!(starts(&kernel.decide(desired.clone(), now)).is_empty());
         }
-        assert!(matches!(kernel.decide(KernelEvent::Tick, 70_001).as_slice(),
-            [KernelAction::EndGeneration { .. }]));
-        assert_eq!(kernel.snapshot_inventory(70_001).unwrap().health.status,HostHealthStatus::Ending);
+        assert!(matches!(
+            kernel.decide(KernelEvent::Tick, 70_001).as_slice(),
+            [KernelAction::EndGeneration { .. }]
+        ));
+        assert_eq!(
+            kernel.snapshot_inventory(70_001).unwrap().health.status,
+            HostHealthStatus::Ending
+        );
     }
 
     #[test]
     fn embedded_contract_json_matches_kernel_constants() {
         let contract: Value = serde_json::from_str(NANOHOST_OBJECT_CONTRACT_JSON).unwrap();
-        assert_eq!(contract["schemaVersion"].as_u64(), Some(OBJECT_SCHEMA_VERSION as u64));
-        assert_eq!(contract["bounds"]["maxObjects"].as_u64(), Some(MAX_OBJECTS as u64));
+        assert_eq!(
+            contract["schemaVersion"].as_u64(),
+            Some(OBJECT_SCHEMA_VERSION as u64)
+        );
+        assert_eq!(
+            contract["bounds"]["maxObjects"].as_u64(),
+            Some(MAX_OBJECTS as u64)
+        );
         assert_eq!(
             contract["bounds"]["exchangeIntervalMs"].as_u64(),
             Some(EXCHANGE_INTERVAL_MS)
@@ -1344,9 +1704,11 @@ mod tests {
             desired_event(2, vec![image_acquire_obj("img-1", HostObjectWant::Run)]),
             100,
         );
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "img-1")));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "img-1"))
+        );
         kernel.note_exchange_sent(100);
 
         // Stale revision 1 is ignored.
