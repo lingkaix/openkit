@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -318,9 +319,17 @@ impl LocalHost {
         .unwrap();
         std::fs::write(root.join("unit"), b"[Unit]\nDescription=fixture\n").unwrap();
         let image = root.join("gateway");
-        std::fs::copy("/bin/sleep", &image).unwrap();
+        // Copy `/bin/sh` rather than `/bin/sleep` because multicall coreutils (uutils) rejects
+        // an unknown binary basename ("gateway") via /proc/self/exe; `read line` keeps the
+        // copied shell process alive on its own PID until killed or dropped.
+        std::fs::copy("/bin/sh", &image).unwrap();
         let live_gateway_digest = digest(&std::fs::read(&image).unwrap());
-        let gateway = Command::new(&image).arg("60").spawn().unwrap();
+        let gateway = Command::new(&image)
+            .arg0("sh")
+            .args(["-c", "read line"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
         Self {
             root,
             gateway,
@@ -620,6 +629,7 @@ async fn live_inspection_invalidates_in_measurement_unit_process_and_connection_
                 }
             }
             "gateway-exec" => {
+                let expected_exec = std::fs::canonicalize("/bin/sleep").unwrap();
                 exec_input
                     .lock()
                     .unwrap()
@@ -630,17 +640,14 @@ async fn live_inspection_invalidates_in_measurement_unit_process_and_connection_
                 let deadline = Instant::now() + Duration::from_secs(1);
                 while Instant::now() < deadline {
                     let path = std::fs::read_link(format!("/proc/{gateway_pid}/exe")).unwrap();
-                    if path.file_name().unwrap() == "sleep" {
+                    if path == expected_exec {
                         break;
                     }
                     std::thread::yield_now();
                 }
                 assert_eq!(
-                    std::fs::read_link(format!("/proc/{gateway_pid}/exe"))
-                        .unwrap()
-                        .file_name()
-                        .unwrap(),
-                    "sleep"
+                    std::fs::read_link(format!("/proc/{gateway_pid}/exe")).unwrap(),
+                    expected_exec
                 );
             }
             "unit-file" => std::fs::write(&unit_path, b"changed unit\n").unwrap(),
