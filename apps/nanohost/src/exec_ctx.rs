@@ -1,0 +1,792 @@
+//! Single end-to-end execution context (`ExecCtx`) for the Host execution re-cut (D5 / EP3).
+//!
+//! All cancellation, absolute deadline, and Epoch-invalidation signals converge here.
+//! Every inner client and subprocess takes `&ExecCtx` and derives remaining timeouts
+//! exclusively from `ExecCtx::remaining()`, with no independent timers outside this module.
+
+use std::fmt;
+use std::future::Future;
+use std::process::{Child, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::Notify;
+
+use crate::host_control::AttemptId;
+
+/// Monotonic clock source bound into `HostControl`, `ExecCtx`, and the witness harness.
+pub(crate) trait Clock: Send + Sync {
+    /// Returns the current monotonic `Instant`.
+    fn now(&self) -> Instant;
+
+    /// Returns elapsed monotonic milliseconds since the clock's epoch origin.
+    fn now_ms(&self) -> u64;
+
+    /// Returns a notification handle that fires when a manual clock advances (None for real time).
+    fn tick_notify(&self) -> Option<Arc<Notify>> {
+        None
+    }
+}
+
+/// Production monotonic clock backed by `std::time::Instant::now()`.
+pub(crate) struct SystemClock {
+    origin: Instant,
+}
+
+impl SystemClock {
+    /// Creates a new `SystemClock` anchored at the current instant.
+    pub(crate) fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis() as u64
+    }
+}
+
+/// Deterministic controllable monotonic clock for unit tests and W1..W8 witnesses.
+pub(crate) struct ManualClock {
+    origin: Instant,
+    elapsed_ms: Mutex<u64>,
+    notify: Arc<Notify>,
+}
+
+impl ManualClock {
+    /// Creates a `ManualClock` starting at `initial_ms` elapsed from an internal origin.
+    pub(crate) fn new(initial_ms: u64) -> Self {
+        Self {
+            origin: Instant::now(),
+            elapsed_ms: Mutex::new(initial_ms),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Advances the manual clock by `delta` and wakes all sleepers bound to it.
+    pub(crate) fn advance(&self, delta: Duration) {
+        let add_ms = delta.as_millis() as u64;
+        let mut guard = self
+            .elapsed_ms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = guard.saturating_add(add_ms);
+        drop(guard);
+        self.notify.notify_waiters();
+    }
+
+    /// Advances the manual clock by `delta_ms` milliseconds.
+    pub(crate) fn advance_ms(&self, delta_ms: u64) {
+        self.advance(Duration::from_millis(delta_ms));
+    }
+
+    /// Returns the clock's origin `Instant`.
+    pub(crate) fn origin(&self) -> Instant {
+        self.origin
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> Instant {
+        let ms = *self
+            .elapsed_ms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.origin + Duration::from_millis(ms)
+    }
+
+    fn now_ms(&self) -> u64 {
+        *self
+            .elapsed_ms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn tick_notify(&self) -> Option<Arc<Notify>> {
+        Some(Arc::clone(&self.notify))
+    }
+}
+
+/// Admission-time execution budget combining contract class cap, spec user limit,
+/// and optional Core owner expiry with transit deducted (Delta 1 D5).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OwnerBudget {
+    /// Static class ceiling from `docs/core/nanohost-object-contract.json` `deadlinesMs`.
+    pub class_cap_ms: u64,
+    /// Optional per-spec user limit (for example `image.build` `timeLimitSeconds * 1000`).
+    pub spec_user_limit_ms: Option<u64>,
+    /// Optional Core owner remaining budget with transit deducted (frozen for format batch).
+    pub core_owner_remaining_ms: Option<u64>,
+}
+
+impl OwnerBudget {
+    /// Creates an `OwnerBudget` from class cap, optional spec limit, and optional Core remaining budget.
+    pub(crate) const fn new(
+        class_cap_ms: u64,
+        spec_user_limit_ms: Option<u64>,
+        core_owner_remaining_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            class_cap_ms,
+            spec_user_limit_ms,
+            core_owner_remaining_ms,
+        }
+    }
+
+    /// Returns `min(class_cap_ms, spec_user_limit_ms, core_owner_remaining_ms)` in milliseconds.
+    pub(crate) fn effective_budget_ms(&self) -> u64 {
+        let mut bound = self.class_cap_ms;
+        if let Some(user_ms) = self.spec_user_limit_ms {
+            bound = bound.min(user_ms);
+        }
+        if let Some(core_ms) = self.core_owner_remaining_ms {
+            bound = bound.min(core_ms);
+        }
+        bound
+    }
+
+    /// Anchors an absolute monotonic deadline at admission (`admitted_at + effective_budget_ms`).
+    pub(crate) fn deadline_from(&self, admitted_at: Instant) -> Instant {
+        admitted_at + Duration::from_millis(self.effective_budget_ms())
+    }
+
+    /// Tightens (never extends) an existing deadline using an updated remaining budget.
+    pub(crate) fn tighten(current_deadline: Instant, now: Instant, updated: &Self) -> Instant {
+        current_deadline.min(updated.deadline_from(now))
+    }
+}
+
+/// Why an `ExecCtx` stopped authorizing further work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExecAbortReason {
+    /// The owning attempt was cancelled (for example `desired_absent` / `T13` / `T12` / `T22`).
+    Cancelled,
+    /// The attempt's single end-to-end monotonic deadline elapsed.
+    DeadlineExceeded,
+    /// The Host physical Epoch was invalidated; all child attempts abort immediately.
+    EpochFailed,
+}
+
+impl fmt::Display for ExecAbortReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("attempt cancelled"),
+            Self::DeadlineExceeded => f.write_str("execution deadline exceeded"),
+            Self::EpochFailed => f.write_str("host epoch invalidated"),
+        }
+    }
+}
+
+impl std::error::Error for ExecAbortReason {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RegisteredPid {
+    pid: libc::pid_t,
+    pgid: Option<libc::pid_t>,
+}
+
+impl RegisteredPid {
+    fn kill(self) {
+        // Prefer process-group SIGKILL when the child owns a process group; otherwise signal PID.
+        if let Some(pgid) = self.pgid {
+            if pgid > 1 {
+                // SAFETY: sending SIGKILL to a recorded child process group owned by this attempt.
+                let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            }
+        }
+        if self.pid > 1 {
+            // SAFETY: sending SIGKILL to a recorded child PID owned by this attempt.
+            let _ = unsafe { libc::kill(self.pid, libc::SIGKILL) };
+        }
+    }
+}
+
+#[derive(Default)]
+struct EpochCancelInner {
+    invalidated: AtomicBool,
+    reason: Mutex<Option<String>>,
+    /// Weak/strong child attempt cancel handles notified immediately on Epoch invalidation.
+    children: Mutex<Vec<AttemptCancelHandle>>,
+}
+
+/// Root Epoch cancellation latch owned by `HostControl`; invalidation cascades to all attempts.
+#[derive(Clone, Default)]
+pub(crate) struct EpochCancelToken {
+    inner: Arc<EpochCancelInner>,
+}
+
+impl EpochCancelToken {
+    /// Creates a healthy root Epoch cancellation token.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Latches Epoch invalidation monotonically, waking every active attempt and killing registered children.
+    pub(crate) fn invalidate(&self, reason: impl Into<String>) {
+        let mut r = self
+            .inner
+            .reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if r.is_none() {
+            *r = Some(reason.into());
+        }
+        drop(r);
+        self.inner.invalidated.store(true, Ordering::SeqCst);
+        let handles = {
+            let mut guard = self
+                .inner
+                .children
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for handle in handles {
+            handle.signal_epoch_failed();
+        }
+    }
+
+    /// Returns true once the Epoch has been invalidated.
+    pub(crate) fn is_invalidated(&self) -> bool {
+        self.inner.invalidated.load(Ordering::SeqCst)
+    }
+
+    /// Returns the latched invalidation reason, if any.
+    pub(crate) fn reason(&self) -> Option<String> {
+        self.inner
+            .reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn register_attempt(&self, handle: AttemptCancelHandle) {
+        if self.is_invalidated() {
+            handle.signal_epoch_failed();
+            return;
+        }
+        let mut guard = self
+            .inner
+            .children
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|existing| !existing.is_closed());
+        guard.push(handle);
+    }
+}
+
+impl fmt::Debug for EpochCancelToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EpochCancelToken")
+            .field("invalidated", &self.is_invalidated())
+            .finish()
+    }
+}
+
+struct AttemptCancelState {
+    cancelled: AtomicBool,
+    epoch_failed: AtomicBool,
+    closed: AtomicBool,
+    notify: Notify,
+    pids: Mutex<Vec<RegisteredPid>>,
+}
+
+/// Level-triggered per-attempt cancel handle owned by `HostControl` (never blocks).
+#[derive(Clone)]
+pub(crate) struct AttemptCancelHandle {
+    state: Arc<AttemptCancelState>,
+}
+
+impl AttemptCancelHandle {
+    /// Creates an unarmed level-triggered cancel handle.
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Arc::new(AttemptCancelState {
+                cancelled: AtomicBool::new(false),
+                epoch_failed: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+                notify: Notify::new(),
+                pids: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// Latches cancellation, wakes all waiters on the bound `ExecCtx`, and SIGKILLs registered children.
+    pub(crate) fn cancel(&self) {
+        self.state.cancelled.store(true, Ordering::SeqCst);
+        self.kill_all_registered();
+        self.state.notify.notify_waiters();
+    }
+
+    /// Marks this cancel handle closed after attempt exit so the Epoch root can prune it.
+    pub(crate) fn close(&self) {
+        self.state.closed.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns true if cancellation has been latched.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.state.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state.closed.load(Ordering::SeqCst)
+    }
+
+    fn signal_epoch_failed(&self) {
+        self.state.epoch_failed.store(true, Ordering::SeqCst);
+        self.kill_all_registered();
+        self.state.notify.notify_waiters();
+    }
+
+    fn kill_all_registered(&self) {
+        let snapshot: Vec<RegisteredPid> = {
+            let guard = self
+                .state
+                .pids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.clone()
+        };
+        for entry in snapshot {
+            entry.kill();
+        }
+    }
+}
+
+impl Default for AttemptCancelHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for AttemptCancelHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttemptCancelHandle")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+/// Single execution context passed to every inner client and subprocess (D5 / EP3).
+#[derive(Clone)]
+pub(crate) struct ExecCtx {
+    attempt_id: AttemptId,
+    deadline_at: Instant,
+    clock: Arc<dyn Clock>,
+    cancel: AttemptCancelHandle,
+    epoch: EpochCancelToken,
+}
+
+impl ExecCtx {
+    /// Binds one `ExecCtx` from `(OwnerBudget, Clock, Cancel, Epoch)` anchored at `admitted_at`
+    /// (Delta 1: `bind(OwnerBudget, Clock, Cancel, Epoch) -> ExecCtx`).
+    pub(crate) fn bind(
+        attempt_id: AttemptId,
+        budget: OwnerBudget,
+        admitted_at: Instant,
+        clock: Arc<dyn Clock>,
+        cancel: AttemptCancelHandle,
+        epoch: EpochCancelToken,
+    ) -> Self {
+        let deadline_at = budget.deadline_from(admitted_at);
+        Self::bind_deadline(attempt_id, deadline_at, clock, cancel, epoch)
+    }
+
+    /// Binds an `ExecCtx` directly to an already-anchored absolute `deadline_at`.
+    pub(crate) fn bind_deadline(
+        attempt_id: AttemptId,
+        deadline_at: Instant,
+        clock: Arc<dyn Clock>,
+        cancel: AttemptCancelHandle,
+        epoch: EpochCancelToken,
+    ) -> Self {
+        epoch.register_attempt(cancel.clone());
+        Self {
+            attempt_id,
+            deadline_at,
+            clock,
+            cancel,
+            epoch,
+        }
+    }
+
+    /// Returns the attempt identity bound to this context.
+    pub(crate) const fn attempt_id(&self) -> AttemptId {
+        self.attempt_id
+    }
+
+    /// Returns the single absolute monotonic deadline for this attempt.
+    pub(crate) const fn deadline_at(&self) -> Instant {
+        self.deadline_at
+    }
+
+    /// Returns the remaining monotonic budget (`Duration::ZERO` once expired).
+    pub(crate) fn remaining(&self) -> Duration {
+        self.deadline_at.saturating_duration_since(self.clock.now())
+    }
+
+    /// Checks Epoch health, level-triggered cancellation, and absolute deadline in priority order.
+    pub(crate) fn check(&self) -> Result<(), ExecAbortReason> {
+        if self.epoch.is_invalidated() || self.cancel.state.epoch_failed.load(Ordering::SeqCst) {
+            return Err(ExecAbortReason::EpochFailed);
+        }
+        if self.cancel.is_cancelled() {
+            return Err(ExecAbortReason::Cancelled);
+        }
+        if self.clock.now() >= self.deadline_at {
+            return Err(ExecAbortReason::DeadlineExceeded);
+        }
+        Ok(())
+    }
+
+    /// Returns true iff Epoch is healthy, attempt is not cancelled, and deadline has not elapsed.
+    pub(crate) fn is_live(&self) -> bool {
+        self.check().is_ok()
+    }
+
+    /// Awaits until this context aborts (by Epoch failure, cancel, or deadline expiry).
+    pub(crate) async fn wait_until_aborted(&self) -> ExecAbortReason {
+        loop {
+            let notified = self.cancel.state.notify.notified();
+            if let Err(reason) = self.check() {
+                return reason;
+            }
+            let remaining = self.remaining();
+            if let Some(clock_notify) = self.clock.tick_notify() {
+                let tick = clock_notify.notified();
+                tokio::select! {
+                    biased;
+                    () = notified => {}
+                    () = tick => {}
+                }
+            } else {
+                let sleep_target = tokio::time::Instant::now() + remaining;
+                tokio::select! {
+                    biased;
+                    () = notified => {}
+                    () = tokio::time::sleep_until(sleep_target) => {}
+                }
+            }
+        }
+    }
+
+    /// Runs an async future bounded by this context's cancel token, Epoch latch, and deadline.
+    pub(crate) async fn run_cancellable<F, T>(&self, fut: F) -> Result<T, ExecAbortReason>
+    where
+        F: Future<Output = T>,
+    {
+        self.check()?;
+        tokio::pin!(fut);
+        let abort = self.wait_until_aborted();
+        tokio::pin!(abort);
+        tokio::select! {
+            biased;
+            reason = &mut abort => Err(reason),
+            output = &mut fut => Ok(output),
+        }
+    }
+
+    /// Sleeps for at most `max_wait`, bounded by `self.remaining()` and immediately waking on abort.
+    pub(crate) async fn sleep_bounded(&self, max_wait: Duration) -> Result<(), ExecAbortReason> {
+        self.check()?;
+        let bound = max_wait.min(self.remaining());
+        if bound.is_zero() {
+            return self.check();
+        }
+        let target_instant = self.clock.now() + bound;
+        loop {
+            let notified = self.cancel.state.notify.notified();
+            self.check()?;
+            let now = self.clock.now();
+            if now >= target_instant {
+                return Ok(());
+            }
+            if let Some(clock_notify) = self.clock.tick_notify() {
+                let tick = clock_notify.notified();
+                tokio::select! {
+                    biased;
+                    () = notified => {}
+                    () = tick => {}
+                }
+            } else {
+                let sleep_target =
+                    tokio::time::Instant::now() + target_instant.saturating_duration_since(now);
+                tokio::select! {
+                    biased;
+                    () = notified => {}
+                    () = tokio::time::sleep_until(sleep_target) => {}
+                }
+            }
+        }
+    }
+
+    /// Registers a spawned child process with this context so cancellation or Epoch invalidation
+    /// kills it immediately; if already aborted, kills and reaps the child before returning `Err`.
+    pub(crate) fn register_child(
+        &self,
+        mut child: Child,
+        own_process_group: bool,
+    ) -> Result<RegisteredChild, ExecAbortReason> {
+        let pid = child.id() as libc::pid_t;
+        let entry = RegisteredPid {
+            pid,
+            pgid: own_process_group.then_some(pid),
+        };
+        if let Err(reason) = self.check() {
+            entry.kill();
+            let _ = child.wait();
+            return Err(reason);
+        }
+        {
+            let mut guard = self
+                .cancel
+                .state
+                .pids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.push(entry);
+        }
+        // Re-check after registration to close any cancel race between check and push.
+        if let Err(reason) = self.check() {
+            self.unregister_pid(entry);
+            entry.kill();
+            let _ = child.wait();
+            return Err(reason);
+        }
+        Ok(RegisteredChild {
+            child: Some(child),
+            entry,
+            ctx: self.clone(),
+        })
+    }
+
+    fn unregister_pid(&self, entry: RegisteredPid) {
+        let mut guard = self
+            .cancel
+            .state
+            .pids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pos) = guard.iter().position(|existing| *existing == entry) {
+            guard.swap_remove(pos);
+        }
+    }
+}
+
+impl fmt::Debug for ExecCtx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExecCtx")
+            .field("attempt_id", &self.attempt_id)
+            .field("remaining_ms", &(self.remaining().as_millis() as u64))
+            .field("live", &self.is_live())
+            .finish()
+    }
+}
+
+/// Registered OS child process tied to an `ExecCtx`; guarantees kill and reap on abort or drop.
+pub(crate) struct RegisteredChild {
+    child: Option<Child>,
+    entry: RegisteredPid,
+    ctx: ExecCtx,
+}
+
+impl RegisteredChild {
+    /// Returns the child's OS PID.
+    pub(crate) const fn pid(&self) -> libc::pid_t {
+        self.entry.pid
+    }
+
+    /// Waits for the child process to exit while polling `ctx.check()`; kills and reaps on abort.
+    pub(crate) fn wait_blocking(mut self) -> Result<ExitStatus, ExecAbortReason> {
+        let poll_interval = Duration::from_millis(10);
+        loop {
+            if let Some(child) = self.child.as_mut() {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        self.child = None;
+                        self.ctx.unregister_pid(self.entry);
+                        if !status.success()
+                            && let Err(reason) = self.ctx.check()
+                        {
+                            return Err(reason);
+                        }
+                        return Ok(status);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        let _ = self.kill_and_reap();
+                        return Err(self
+                            .ctx
+                            .check()
+                            .err()
+                            .unwrap_or(ExecAbortReason::Cancelled));
+                    }
+                }
+            } else {
+                return Err(ExecAbortReason::Cancelled);
+            }
+            if let Err(reason) = self.ctx.check() {
+                let _ = self.kill_and_reap();
+                return Err(reason);
+            }
+            let sleep_for = poll_interval.min(self.ctx.remaining());
+            if !sleep_for.is_zero() {
+                std::thread::sleep(sleep_for);
+            }
+        }
+    }
+
+    /// Sends SIGKILL (to process group if owned, else PID) and synchronously reaps via `wait()`.
+    pub(crate) fn kill_and_reap(&mut self) -> Option<ExitStatus> {
+        self.ctx.unregister_pid(self.entry);
+        let mut child = self.child.take()?;
+        self.entry.kill();
+        child.wait().ok()
+    }
+}
+
+impl Drop for RegisteredChild {
+    fn drop(&mut self) {
+        if self.child.is_some() {
+            let _ = self.kill_and_reap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn owner_budget_picks_minimum_of_class_spec_and_core_expiry() {
+        let b1 = OwnerBudget::new(1_800_000, None, None);
+        assert_eq!(b1.effective_budget_ms(), 1_800_000);
+
+        let b2 = OwnerBudget::new(1_800_000, Some(1_000), None);
+        assert_eq!(b2.effective_budget_ms(), 1_000);
+
+        let b3 = OwnerBudget::new(1_800_000, Some(5_000), Some(2_500));
+        assert_eq!(b3.effective_budget_ms(), 2_500);
+
+        let b4 = OwnerBudget::new(60_000, Some(120_000), Some(90_000));
+        assert_eq!(b4.effective_budget_ms(), 60_000);
+
+        // Tightening never extends an existing deadline.
+        let origin = Instant::now();
+        let d0 = b2.deadline_from(origin);
+        let d_wider = OwnerBudget::tighten(d0, origin + Duration::from_millis(200), &b1);
+        assert_eq!(d_wider, d0);
+        let d_tighter = OwnerBudget::tighten(
+            d0,
+            origin + Duration::from_millis(200),
+            &OwnerBudget::new(1_800_000, Some(300), None),
+        );
+        assert_eq!(d_tighter, origin + Duration::from_millis(500));
+    }
+
+    #[test]
+    fn exec_ctx_check_priority_and_queue_time_accounting() {
+        let clock = Arc::new(ManualClock::new(1_000));
+        let admitted_at = clock.now();
+        // Simulate 400ms spent in queue before binding a 1_000ms budget.
+        clock.advance_ms(400);
+        let cancel = AttemptCancelHandle::new();
+        let epoch = EpochCancelToken::new();
+        let ctx = ExecCtx::bind(
+            AttemptId::for_test(7),
+            OwnerBudget::new(10_000, Some(1_000), None),
+            admitted_at,
+            clock.clone(),
+            cancel.clone(),
+            epoch.clone(),
+        );
+        assert_eq!(ctx.remaining(), Duration::from_millis(600));
+        assert_eq!(ctx.check(), Ok(()));
+
+        // Advance past deadline (queue time included).
+        clock.advance_ms(600);
+        assert_eq!(ctx.remaining(), Duration::ZERO);
+        assert_eq!(ctx.check(), Err(ExecAbortReason::DeadlineExceeded));
+
+        // Cancel takes precedence over deadline; EpochFailed takes precedence over both.
+        cancel.cancel();
+        assert_eq!(ctx.check(), Err(ExecAbortReason::Cancelled));
+        epoch.invalidate("seed helper uncertain");
+        assert_eq!(ctx.check(), Err(ExecAbortReason::EpochFailed));
+    }
+
+    #[tokio::test]
+    async fn exec_ctx_run_cancellable_wakes_on_cancel_and_manual_deadline() {
+        let clock = Arc::new(ManualClock::new(0));
+        let cancel = AttemptCancelHandle::new();
+        let epoch = EpochCancelToken::new();
+        let ctx = ExecCtx::bind(
+            AttemptId::for_test(11),
+            OwnerBudget::new(500, None, None),
+            clock.now(),
+            clock.clone(),
+            cancel.clone(),
+            epoch,
+        );
+
+        let clock_adv = clock.clone();
+        let handle = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            clock_adv.advance_ms(500);
+        });
+        let res = ctx
+            .run_cancellable(std::future::pending::<()>())
+            .await;
+        handle.await.unwrap();
+        assert_eq!(res, Err(ExecAbortReason::DeadlineExceeded));
+    }
+
+    #[test]
+    fn exec_ctx_register_child_kills_and_reaps_on_cancel() {
+        let clock = Arc::new(SystemClock::new());
+        let cancel = AttemptCancelHandle::new();
+        let epoch = EpochCancelToken::new();
+        let ctx = ExecCtx::bind(
+            AttemptId::for_test(12),
+            OwnerBudget::new(30_000, None, None),
+            clock.now(),
+            clock,
+            cancel.clone(),
+            epoch,
+        );
+        let child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let registered = ctx
+            .register_child(child, false)
+            .expect("register child while live");
+        let pid = registered.pid();
+
+        let cancel_bg = cancel.clone();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            cancel_bg.cancel();
+        });
+        let result = registered.wait_blocking();
+        trigger.join().unwrap();
+        assert_eq!(result, Err(ExecAbortReason::Cancelled));
+        // Confirm the child was reaped (ESRCH on kill(pid, 0)).
+        let alive = unsafe { libc::kill(pid, 0) };
+        assert_eq!(alive, -1);
+    }
+}

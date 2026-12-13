@@ -4,6 +4,8 @@
 //! mark responsibility boundaries inside one binary; they are not separate
 //! crates or public interfaces.
 
+#[allow(dead_code)] // L0 interface cut (SUP-HOST-RECUT-1213); production callers migrate in L1..L4.
+mod attempt_runtime;
 mod credential_carrier;
 mod credential_slots;
 mod docker_ingress;
@@ -11,8 +13,14 @@ mod environment_provider;
 mod epoch_coordinator;
 #[cfg(not(test))]
 mod epoch_evidence;
+#[allow(dead_code)] // L0 interface cut (SUP-HOST-RECUT-1213); production callers migrate in L1..L4.
+mod exec_ctx;
 mod file_transfer;
 mod filesystem_capacity;
+#[allow(dead_code)] // L0 interface cut (SUP-HOST-RECUT-1213); production callers migrate in L1..L4.
+mod guarded_mutation;
+#[allow(dead_code)] // L0 interface cut (SUP-HOST-RECUT-1213); production callers migrate in L1..L4.
+mod host_control;
 mod host_kernel;
 mod image_acquisition;
 mod image_store;
@@ -45,8 +53,12 @@ mod receipt_store;
 mod resource_summary;
 mod runtime_identity;
 mod sandbox_bridge;
+#[allow(dead_code)] // L0 interface cut (SUP-HOST-RECUT-1213); production callers migrate in L1..L4.
+mod staging;
 mod start_barrier;
 mod telemetry;
+#[allow(dead_code)] // L0 interface cut (SUP-HOST-RECUT-1213); witness harness for W1..W8.
+mod witness_harness;
 mod workspace_collect;
 
 use std::collections::BTreeMap;

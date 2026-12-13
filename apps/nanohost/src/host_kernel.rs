@@ -2628,11 +2628,25 @@ mod tests {
             Some(EXCHANGE_INTERVAL_MS)
         );
         assert!(contract["bounds"].get("ownerReviewMaxIntervalMs").is_none());
-        assert!(!contract["transitions"]
-            .as_array()
-            .unwrap()
+        let transitions = contract["transitions"].as_array().unwrap();
+        assert!(!transitions
             .iter()
-            .any(|row| row["id"] == "T24" || row["event"] == "tick_owner_review_missed"));
+            .any(|row| row["event"] == "tick_owner_review_missed"));
+        let t24 = transitions
+            .iter()
+            .find(|row| row["id"] == "T24")
+            .expect("T24 queued->failed deadline transition");
+        assert_eq!(t24["from"].as_str(), Some("queued"));
+        assert_eq!(t24["event"].as_str(), Some("tick_deadline_exceeded"));
+        assert_eq!(t24["to"].as_str(), Some("failed"));
+        let t04 = transitions
+            .iter()
+            .find(|row| row["id"] == "T04")
+            .expect("T04 schedule transition");
+        assert_eq!(
+            t04["guard"].as_str(),
+            Some("synced_and_want_run_and_not_deadline_exceeded_and_all_resources_available")
+        );
         assert_eq!(
             contract["bounds"]["cancelJoinGraceMs"].as_u64(),
             Some(CANCEL_JOIN_GRACE_MS)

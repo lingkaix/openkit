@@ -89,7 +89,7 @@
       "id": "T04",
       "from": "queued",
       "event": "schedule",
-      "guard": "synced_and_want_run_and_all_resources_available",
+      "guard": "synced_and_want_run_and_not_deadline_exceeded_and_all_resources_available",
       "to": "attempting",
       "actions": ["acquire_resources", "start_attempt", "send_sync"]
     },
@@ -284,6 +284,14 @@
       "guard": "cancelling_not_joined",
       "to": "releasing",
       "actions": ["retain_all_claims_until_join", "record_cancel_unjoined", "send_sync"]
+    },
+    {
+      "id": "T24",
+      "from": "queued",
+      "event": "tick_deadline_exceeded",
+      "guard": "want_run_and_never_started",
+      "to": "failed",
+      "actions": ["record_deadline_failed_before_start", "send_sync"]
     },
     {
       "id": "T25",

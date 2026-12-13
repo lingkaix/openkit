@@ -1,0 +1,619 @@
+//! Secret custody (`SecretBuf`, `RevocableView`, `SecretRegistry`) and non-secret
+//! filesystem staging (`StagedTempDir`) for the Host execution re-cut (D8 / EP5).
+//!
+//! Secret bytes live exclusively in `SecretBuf`: they are zeroed synchronously in RAM
+//! on withdrawal, settlement, or `Drop` without waiting for any worker pool, and sealed
+//! only at the final delivery gate. Non-secret staged files live in `StagedTempDir` and
+//! are removed on the isolated cleanup lane before `AttemptExited`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, compiler_fence};
+use std::sync::{Arc, Mutex};
+
+use crate::host_control::AttemptKey;
+
+static STAGED_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Errors returned when accessing a `SecretBuf` or `RevocableView` after zeroing or sealing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SecretBufError {
+    /// The secret was already zeroed (for example by withdrawal, settlement, or drop).
+    Zeroed,
+    /// The secret was already sealed for final delivery and cannot be read again.
+    AlreadySealed,
+}
+
+impl fmt::Display for SecretBufError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Zeroed => f.write_str("secret buffer has been zeroed"),
+            Self::AlreadySealed => f.write_str("secret buffer has already been sealed"),
+        }
+    }
+}
+
+impl std::error::Error for SecretBufError {}
+
+struct SecretSlot {
+    bytes: Mutex<Vec<u8>>,
+    zeroed: AtomicBool,
+    sealed: AtomicBool,
+}
+
+impl SecretSlot {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes: Mutex::new(bytes),
+            zeroed: AtomicBool::new(false),
+            sealed: AtomicBool::new(false),
+        }
+    }
+
+    /// Overwrites every byte in the backing allocation using volatile writes and clears the buffer.
+    fn zero_now(&self) {
+        self.zeroed.store(true, Ordering::SeqCst);
+        let mut guard = self
+            .bytes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        scrub_vec(&mut guard);
+    }
+
+    fn is_zeroed(&self) -> bool {
+        self.zeroed.load(Ordering::SeqCst)
+    }
+
+    fn is_sealed(&self) -> bool {
+        self.sealed.load(Ordering::SeqCst)
+    }
+
+    fn len(&self) -> usize {
+        if self.is_zeroed() {
+            return 0;
+        }
+        self.bytes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    fn has_any_nonzero_byte(&self) -> bool {
+        let guard = self
+            .bytes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.iter().any(|&b| b != 0)
+    }
+
+    fn with_unsealed_bytes<R>(
+        &self,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, SecretBufError> {
+        let guard = self
+            .bytes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.zeroed.load(Ordering::SeqCst) {
+            return Err(SecretBufError::Zeroed);
+        }
+        if self.sealed.load(Ordering::SeqCst) {
+            return Err(SecretBufError::AlreadySealed);
+        }
+        Ok(f(&guard))
+    }
+
+    fn seal_for_delivery(&self) -> Result<SealedSecret, SecretBufError> {
+        let mut guard = self
+            .bytes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.zeroed.load(Ordering::SeqCst) {
+            return Err(SecretBufError::Zeroed);
+        }
+        if self.sealed.swap(true, Ordering::SeqCst) {
+            return Err(SecretBufError::AlreadySealed);
+        }
+        let delivered = std::mem::take(&mut *guard);
+        self.zeroed.store(true, Ordering::SeqCst);
+        Ok(SealedSecret { bytes: delivered })
+    }
+}
+
+impl Drop for SecretSlot {
+    fn drop(&mut self) {
+        self.zero_now();
+    }
+}
+
+fn scrub_vec(buf: &mut Vec<u8>) {
+    // Scrub both initialized length and spare capacity up to initialized bytes.
+    for slot in buf.iter_mut() {
+        // SAFETY: `slot` is a valid, aligned, exclusively borrowed mutable reference to a `u8`.
+        unsafe {
+            std::ptr::write_volatile(slot, 0u8);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+    buf.clear();
+}
+
+/// Owned secret byte buffer that zeroes synchronously on withdrawal, settlement, or drop (D8).
+pub(crate) struct SecretBuf {
+    slot: Arc<SecretSlot>,
+}
+
+impl SecretBuf {
+    /// Creates a new unsealed `SecretBuf` taking ownership of secret bytes.
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            slot: Arc::new(SecretSlot::new(bytes)),
+        }
+    }
+
+    /// Creates a new unsealed `SecretBuf` taking ownership of a secret `String`.
+    pub(crate) fn from_string(secret: String) -> Self {
+        Self::new(secret.into_bytes())
+    }
+
+    /// Synchronously zeroes the underlying bytes without waiting for any worker pool.
+    pub(crate) fn zero_now(&self) {
+        self.slot.zero_now();
+    }
+
+    /// Returns whether the buffer has been zeroed.
+    pub(crate) fn is_zeroed(&self) -> bool {
+        self.slot.is_zeroed()
+    }
+
+    /// Returns whether the buffer has been sealed for final delivery.
+    pub(crate) fn is_sealed(&self) -> bool {
+        self.slot.is_sealed()
+    }
+
+    /// Returns the current unzeroed byte length (0 once zeroed or sealed).
+    pub(crate) fn len(&self) -> usize {
+        self.slot.len()
+    }
+
+    /// Returns true if the buffer currently holds zero bytes.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Borrows the unsealed bytes for validation before the final delivery gate.
+    pub(crate) fn with_unsealed_bytes<R>(
+        &self,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, SecretBufError> {
+        self.slot.with_unsealed_bytes(f)
+    }
+
+    /// Seals and transfers the secret bytes once at the final delivery gate.
+    ///
+    /// The returned `SealedSecret` scrubs its bytes on drop; the source `SecretBuf`
+    /// is simultaneously marked sealed and zeroed.
+    pub(crate) fn seal_for_delivery(&self) -> Result<SealedSecret, SecretBufError> {
+        self.slot.seal_for_delivery()
+    }
+
+    /// Returns a synchronous revocation handle for `HostControl` / `SecretRegistry`.
+    pub(crate) fn zero_handle(&self) -> SecretZeroHandle {
+        SecretZeroHandle {
+            slot: Arc::clone(&self.slot),
+        }
+    }
+
+    /// Returns a worker-facing `RevocableView` sharing the same zeroable slot.
+    pub(crate) fn revocable_view(&self) -> RevocableView {
+        RevocableView {
+            slot: Arc::clone(&self.slot),
+        }
+    }
+
+    /// Returns an independent observer for witnesses to check wipe status without exposing bytes.
+    pub(crate) fn wipe_observer(&self) -> SecretWipeObserver {
+        SecretWipeObserver {
+            slot: Arc::clone(&self.slot),
+        }
+    }
+}
+
+impl Drop for SecretBuf {
+    fn drop(&mut self) {
+        self.slot.zero_now();
+    }
+}
+
+impl fmt::Debug for SecretBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretBuf")
+            .field("len", &self.len())
+            .field("zeroed", &self.is_zeroed())
+            .field("sealed", &self.is_sealed())
+            .finish()
+    }
+}
+
+/// Final-delivery secret payload sealed out of a `SecretBuf`; zeroes on drop.
+pub(crate) struct SealedSecret {
+    bytes: Vec<u8>,
+}
+
+impl SealedSecret {
+    /// Returns the sealed bytes strictly for final delivery.
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Returns the sealed byte length.
+    pub(crate) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Returns true if the sealed payload is empty.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+}
+
+impl Drop for SealedSecret {
+    fn drop(&mut self) {
+        scrub_vec(&mut self.bytes);
+    }
+}
+
+impl fmt::Debug for SealedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedSecret")
+            .field("len", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// Control-side handle that zeroes a registered `SecretBuf` synchronously on withdrawal or settlement.
+#[derive(Clone)]
+pub(crate) struct SecretZeroHandle {
+    slot: Arc<SecretSlot>,
+}
+
+impl SecretZeroHandle {
+    /// Immediately scrubs the secret bytes in RAM without waiting for any worker pool.
+    pub(crate) fn zero_now(&self) {
+        self.slot.zero_now();
+    }
+
+    /// Returns true once the underlying secret buffer has been wiped.
+    pub(crate) fn is_zeroed(&self) -> bool {
+        self.slot.is_zeroed()
+    }
+}
+
+impl fmt::Debug for SecretZeroHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretZeroHandle")
+            .field("zeroed", &self.is_zeroed())
+            .finish()
+    }
+}
+
+/// Worker-side view of a registered `SecretBuf` returned by `register_secret(Key, Buf)`.
+#[derive(Clone)]
+pub(crate) struct RevocableView {
+    slot: Arc<SecretSlot>,
+}
+
+impl RevocableView {
+    /// Borrows unsealed bytes if the secret has not been zeroed or sealed.
+    pub(crate) fn with_unsealed_bytes<R>(
+        &self,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, SecretBufError> {
+        self.slot.with_unsealed_bytes(f)
+    }
+
+    /// Seals the secret once at the final delivery gate.
+    pub(crate) fn seal_for_delivery(&self) -> Result<SealedSecret, SecretBufError> {
+        self.slot.seal_for_delivery()
+    }
+
+    /// Synchronously zeroes the underlying secret buffer.
+    pub(crate) fn zero_now(&self) {
+        self.slot.zero_now();
+    }
+
+    /// Returns true if the secret has been zeroed.
+    pub(crate) fn is_zeroed(&self) -> bool {
+        self.slot.is_zeroed()
+    }
+
+    /// Returns true if the secret has been sealed.
+    pub(crate) fn is_sealed(&self) -> bool {
+        self.slot.is_sealed()
+    }
+
+    /// Returns an independent wipe observer for witness verification.
+    pub(crate) fn wipe_observer(&self) -> SecretWipeObserver {
+        SecretWipeObserver {
+            slot: Arc::clone(&self.slot),
+        }
+    }
+}
+
+impl fmt::Debug for RevocableView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RevocableView")
+            .field("zeroed", &self.is_zeroed())
+            .field("sealed", &self.is_sealed())
+            .finish()
+    }
+}
+
+/// Independent observer for checking whether a `SecretBuf` is fully wiped (zeroed and no non-zero bytes).
+#[derive(Clone)]
+pub(crate) struct SecretWipeObserver {
+    slot: Arc<SecretSlot>,
+}
+
+impl SecretWipeObserver {
+    /// Returns true iff the buffer is marked zeroed and contains zero non-zero bytes.
+    pub(crate) fn is_wiped(&self) -> bool {
+        self.slot.is_zeroed() && !self.slot.has_any_nonzero_byte()
+    }
+}
+
+impl fmt::Debug for SecretWipeObserver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretWipeObserver")
+            .field("wiped", &self.is_wiped())
+            .finish()
+    }
+}
+
+/// Owner-side registry of live secrets indexed by `AttemptKey` for synchronous revocation on withdrawal.
+#[derive(Default)]
+pub(crate) struct SecretRegistry {
+    by_key: BTreeMap<AttemptKey, Vec<SecretZeroHandle>>,
+}
+
+impl SecretRegistry {
+    /// Creates an empty `SecretRegistry`.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a `SecretBuf` under `key`, retaining the synchronous revocation handle
+    /// and returning the worker-facing `RevocableView` (Delta 1: `register_secret(Key, Buf) -> RevocableView`).
+    pub(crate) fn register_secret(&mut self, key: AttemptKey, buf: SecretBuf) -> RevocableView {
+        let handle = buf.zero_handle();
+        let view = buf.revocable_view();
+        // Transfer ownership of the underlying `Arc<SecretSlot>` into the handle/view pair
+        // without triggering `SecretBuf::drop`'s zeroing.
+        std::mem::forget(buf);
+        self.by_key.entry(key).or_default().push(handle);
+        view
+    }
+
+    /// Synchronously zeroes and removes all secrets registered under an exact `AttemptKey`.
+    pub(crate) fn revoke_key(&mut self, key: &AttemptKey) -> usize {
+        let Some(handles) = self.by_key.remove(key) else {
+            return 0;
+        };
+        let count = handles.len();
+        for handle in handles {
+            handle.zero_now();
+        }
+        count
+    }
+
+    /// Synchronously zeroes and removes all secrets registered for any attempt of `object_id`.
+    pub(crate) fn revoke_object(&mut self, object_id: &str) -> usize {
+        let keys: Vec<AttemptKey> = self
+            .by_key
+            .keys()
+            .filter(|k| k.object_id == object_id)
+            .cloned()
+            .collect();
+        let mut total = 0;
+        for key in keys {
+            total += self.revoke_key(&key);
+        }
+        total
+    }
+
+    /// Synchronously zeroes and removes every registered secret (for example on Epoch invalidation).
+    pub(crate) fn revoke_all(&mut self) -> usize {
+        let drained = std::mem::take(&mut self.by_key);
+        let mut total = 0;
+        for (_, handles) in drained {
+            total += handles.len();
+            for handle in handles {
+                handle.zero_now();
+            }
+        }
+        total
+    }
+
+    /// Returns the count of currently registered secret handles across all attempts.
+    pub(crate) fn active_count(&self) -> usize {
+        self.by_key.values().map(Vec::len).sum()
+    }
+}
+
+/// Non-secret disk staging directory removed on the isolated cleanup lane before `AttemptExited` (D8).
+#[derive(Debug)]
+pub(crate) struct StagedTempDir {
+    path: PathBuf,
+    cleaned: AtomicBool,
+}
+
+impl StagedTempDir {
+    /// Creates a new owner-private (`0o700`) staging directory under `parent`.
+    pub(crate) fn create(parent: &Path, prefix: &str) -> io::Result<Self> {
+        fs::create_dir_all(parent)?;
+        let seq = STAGED_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let sanitized: String = prefix
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let dir_name = format!("{sanitized}-{pid}-{seq}");
+        let path = parent.join(dir_name);
+        DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self {
+            path,
+            cleaned: AtomicBool::new(false),
+        })
+    }
+
+    /// Wraps an already-created staging directory path for tracked cleanup.
+    pub(crate) fn from_existing(path: PathBuf) -> Self {
+        Self {
+            path,
+            cleaned: AtomicBool::new(false),
+        }
+    }
+
+    /// Returns the root path of the staging directory.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Writes a non-secret file inside the staging directory with `0o600` permissions.
+    pub(crate) fn stage_file(&self, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+        if self.is_cleaned() {
+            return Err(io::Error::other("staged temp dir has already been cleaned"));
+        }
+        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staged file name must be a single path segment",
+            ));
+        }
+        let file_path = self.path.join(name);
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&file_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(file_path)
+    }
+
+    /// Removes the staging directory recursively; idempotent if already removed.
+    pub(crate) fn remove_now(&self) -> io::Result<()> {
+        if self.cleaned.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        match fs::remove_dir_all(&self.path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => {
+                self.cleaned.store(false, Ordering::SeqCst);
+                Err(err)
+            }
+        }
+    }
+
+    /// Returns true once `remove_now()` has succeeded.
+    pub(crate) fn is_cleaned(&self) -> bool {
+        self.cleaned.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for StagedTempDir {
+    fn drop(&mut self) {
+        let _ = self.remove_now();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host_control::AttemptId;
+
+    #[test]
+    fn secret_buf_zeroes_on_withdrawal_seal_and_drop() {
+        // 1. Synchronous zeroing through withdrawal handle.
+        let buf = SecretBuf::from_string("super-secret-token".to_owned());
+        let handle = buf.zero_handle();
+        let observer = buf.wipe_observer();
+        assert!(!observer.is_wiped());
+        assert_eq!(buf.len(), "super-secret-token".len());
+        buf.with_unsealed_bytes(|bytes| assert_eq!(bytes, b"super-secret-token"))
+            .expect("unsealed bytes readable before zero");
+
+        handle.zero_now();
+        assert!(observer.is_wiped());
+        assert!(buf.is_zeroed());
+        assert_eq!(buf.len(), 0);
+        assert_eq!(
+            buf.with_unsealed_bytes(|_| ()),
+            Err(SecretBufError::Zeroed)
+        );
+        assert!(matches!(
+            buf.seal_for_delivery(),
+            Err(SecretBufError::Zeroed)
+        ));
+
+        // 2. Seal only at final delivery gate; source zeroed and cannot be re-sealed.
+        let buf2 = SecretBuf::new(b"api-key-123".to_vec());
+        let observer2 = buf2.wipe_observer();
+        let sealed = buf2.seal_for_delivery().expect("first seal succeeds");
+        assert_eq!(sealed.as_bytes(), b"api-key-123");
+        assert!(buf2.is_sealed());
+        assert!(observer2.is_wiped());
+        assert!(matches!(
+            buf2.seal_for_delivery(),
+            Err(SecretBufError::Zeroed)
+        ));
+        drop(sealed);
+
+        // 3. Automatic zeroing on drop.
+        let buf3 = SecretBuf::from_string("drop-secret".to_owned());
+        let observer3 = buf3.wipe_observer();
+        assert!(!observer3.is_wiped());
+        drop(buf3);
+        assert!(observer3.is_wiped());
+    }
+
+    #[test]
+    fn secret_registry_revokes_registered_view_synchronously() {
+        let mut registry = SecretRegistry::new();
+        let key = AttemptKey {
+            object_id: "transfer-1".to_owned(),
+            attempt_id: AttemptId::for_test(1),
+        };
+        let view = registry.register_secret(key.clone(), SecretBuf::from_string("cred".to_owned()));
+        let observer = view.wipe_observer();
+        assert!(!observer.is_wiped());
+        assert_eq!(registry.active_count(), 1);
+        view.with_unsealed_bytes(|b| assert_eq!(b, b"cred"))
+            .expect("registered view readable before revoke");
+
+        assert_eq!(registry.revoke_object("transfer-1"), 1);
+        assert_eq!(registry.active_count(), 0);
+        assert!(observer.is_wiped());
+        assert_eq!(view.with_unsealed_bytes(|_| ()), Err(SecretBufError::Zeroed));
+    }
+
+    #[test]
+    fn staged_temp_dir_stages_and_removes_idempotently() {
+        let root = std::env::temp_dir().join(format!("nanohost-staging-test-{}", std::process::id()));
+        let stage = StagedTempDir::create(&root, "export").expect("create staged dir");
+        let file = stage
+            .stage_file("payload.bin", b"hello-world")
+            .expect("stage file");
+        assert!(file.exists());
+        stage.remove_now().expect("remove staged dir");
+        assert!(stage.is_cleaned());
+        assert!(!stage.path().exists());
+        stage.remove_now().expect("second remove is idempotent");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
