@@ -2409,6 +2409,7 @@ function provesSelectedVolumeRelease(
 
   const owner = { kind: 'workspace' as const, workspaceId: attempt.workspaceId };
   const turn = readProduct(workspace.sqlite, owner, 'turn', grant.turnId)?.record;
+  if (!turn || turn.threadId !== attempt.threadId) return false;
   const run = readTurnSandboxRun(workspace.sqlite, attempt);
   const pkg = findNamedAgentEnvironmentPackageSnapshot(
     workspace,
