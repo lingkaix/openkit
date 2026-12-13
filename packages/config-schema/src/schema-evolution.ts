@@ -132,7 +132,7 @@ export const REQUIRED_FEATURE_REGISTRY = {
     id: 'session.concurrent-turns',
     status: 'active',
     description:
-      'A Harness may process active Turns concurrently only across distinct single-flight AgentSessions and Threads.',
+      'A Harness may process active Turns concurrently only across distinct single-flight Sandbox participants and Threads.',
   },
   'vault.injection.query-param': {
     id: 'vault.injection.query-param',
