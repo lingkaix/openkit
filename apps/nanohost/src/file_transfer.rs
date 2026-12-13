@@ -19,13 +19,15 @@ pub const EVIDENCE_BYTES: u64 = 256 * 1024 * 1024;
 const RESERVE_BYTES: u64 = 1_000_000_000;
 static RESERVED_BYTES: Mutex<u64> = Mutex::new(0);
 
-/// A private partial file. Drop removes its complete request directory on every exit.
+/// A private partial file. Drop removes its complete request directory on every exit,
+/// and scrubs/truncates any unsealed anonymous memory stage before closing its descriptor.
 pub struct FileStage {
     file: File,
     directory: Option<PathBuf>,
     length: u64,
     maximum: u64,
     remaining: u64,
+    sealed: bool,
     digest: Sha256,
 }
 
@@ -89,6 +91,7 @@ impl FileStage {
             length: 0,
             maximum,
             remaining: wanted,
+            sealed: false,
             digest: Sha256::new(),
         })
     }
@@ -114,6 +117,7 @@ impl FileStage {
             length: 0,
             maximum,
             remaining: 0,
+            sealed: false,
             digest: Sha256::new(),
         })
     }
@@ -135,15 +139,21 @@ impl FileStage {
         if let Some(directory) = &self.directory {
             fs::rename(directory.join("partial"), directory.join("payload"))?;
             File::open(directory)?.sync_all()?;
-        } else if unsafe {
-            libc::fcntl(
-                self.file.as_raw_fd(),
-                libc::F_ADD_SEALS,
-                libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL,
-            )
-        } != 0
-        {
-            return Err(invalid());
+        } else {
+            if unsafe {
+                libc::fcntl(
+                    self.file.as_raw_fd(),
+                    libc::F_ADD_SEALS,
+                    libc::F_SEAL_WRITE
+                        | libc::F_SEAL_GROW
+                        | libc::F_SEAL_SHRINK
+                        | libc::F_SEAL_SEAL,
+                )
+            } != 0
+            {
+                return Err(invalid());
+            }
+            self.sealed = true;
         }
         Ok(VerifiedFile {
             stage: self,
@@ -179,11 +189,26 @@ impl Write for FileStage {
 impl Drop for FileStage {
     fn drop(&mut self) {
         // Unproved cleanup keeps the remaining reservation. Restart observes occupied disk.
-        if let Some(directory) = &self.directory
-            && fs::remove_dir_all(directory).is_ok()
-            && let Ok(mut reserved) = RESERVED_BYTES.lock()
-        {
-            *reserved -= self.remaining;
+        if let Some(directory) = &self.directory {
+            if fs::remove_dir_all(directory).is_ok()
+                && let Ok(mut reserved) = RESERVED_BYTES.lock()
+            {
+                *reserved -= self.remaining;
+            }
+        } else if !self.sealed && self.length > 0 {
+            // Scrub and truncate unsealed anonymous memory staging immediately on cancellation/drop (A7).
+            if self.file.seek(SeekFrom::Start(0)).is_ok() {
+                let zeros = [0_u8; CHUNK_BYTES];
+                let mut left = self.length;
+                while left > 0 {
+                    let chunk = left.min(zeros.len() as u64) as usize;
+                    if self.file.write_all(&zeros[..chunk]).is_err() {
+                        break;
+                    }
+                    left -= chunk as u64;
+                }
+            }
+            let _ = self.file.set_len(0);
         }
     }
 }

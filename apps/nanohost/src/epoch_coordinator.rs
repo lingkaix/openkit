@@ -1294,6 +1294,68 @@ pub fn import_attempt_image<B: ImageBackend>(
     Ok(AttemptImportOutcome::Imported)
 }
 
+/// Classifies `image.acquire` errors by whether mutating backend contact (`import_verified`)
+/// was ruled out (pre-contact `Failed`) or may have occurred (post-contact `Unknown`, OQ-4).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ImageAcquireError {
+    Failed(&'static str),
+    Unknown(&'static str),
+}
+
+impl ImageAcquireError {
+    #[cfg(test)]
+    pub(crate) const fn message(self) -> &'static str {
+        match self {
+            Self::Failed(reason) | Self::Unknown(reason) => reason,
+        }
+    }
+}
+
+enum TrackedImportError {
+    CancelledBeforeContact,
+    Import,
+}
+
+fn import_attempt_image_tracked<B: ImageBackend>(
+    store: &ImageStore,
+    digest: &str,
+    backend: &mut B,
+    cancelled: &AtomicBool,
+    backend_contacted: &AtomicBool,
+) -> Result<AttemptImportOutcome, TrackedImportError> {
+    let content = store
+        .read_verified(digest)
+        .map_err(|_| TrackedImportError::Import)?;
+    if backend
+        .contains_digest(digest)
+        .map_err(|_| TrackedImportError::Import)?
+    {
+        if backend
+            .inspect_digest(digest)
+            .map_err(|_| TrackedImportError::Import)?
+            != digest
+        {
+            return Err(TrackedImportError::Import);
+        }
+        return Ok(AttemptImportOutcome::AlreadyPresent);
+    }
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(TrackedImportError::CancelledBeforeContact);
+    }
+    backend_contacted.store(true, Ordering::SeqCst);
+    backend
+        .import_verified(digest, content, MID_EPOCH_IMPORT_TIMEOUT)
+        .map_err(|_| TrackedImportError::Import)?;
+    if backend
+        .inspect_digest(digest)
+        .map_err(|_| TrackedImportError::Import)?
+        != digest
+    {
+        return Err(TrackedImportError::Import);
+    }
+    Ok(AttemptImportOutcome::Imported)
+}
+
 /// Cloneable, lock-free handle allowing off-loop object executors to run image acquire/build/inspect
 /// without blocking `EpochCoordinator` or the session owner loop.
 #[derive(Clone)]
@@ -1315,29 +1377,32 @@ impl ImageExecutorHandle {
         request_id: &str,
         reference: &str,
     ) -> Result<String, &'static str> {
-        let never_cancelled = AtomicBool::new(false);
+        let never_cancelled = Arc::new(AtomicBool::new(false));
         let notify = tokio::sync::Notify::new();
         self.acquire_image_cancellable(request_id, reference, &never_cancelled, &notify)
             .await
+            .map_err(ImageAcquireError::message)
     }
 
     /// Runs `image.acquire` with cooperative cancellation during async registry fetch,
-    /// while joining any started blocking Docker import before returning (R7, T12/T22/T23).
+    /// while joining any started blocking Docker import before returning (R7, T12/T22/T23, OQ-4).
     pub(crate) async fn acquire_image_cancellable(
         &self,
         request_id: &str,
         reference: &str,
-        cancelled: &AtomicBool,
+        cancelled: &Arc<AtomicBool>,
         notify: &tokio::sync::Notify,
-    ) -> Result<String, &'static str> {
+    ) -> Result<String, ImageAcquireError> {
         if cancelled.load(Ordering::SeqCst) {
-            return Err("image.acquire cancelled");
+            return Err(ImageAcquireError::Failed("image.acquire cancelled"));
         }
         let request = ImageEffectRequest::reference(request_id, reference);
-        request.validate().map_err(|_| "image.acquire rejected")?;
+        request
+            .validate()
+            .map_err(|_| ImageAcquireError::Failed("image.acquire rejected"))?;
         let acquired_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|_| "image.acquire clock unavailable")?
+            .map_err(|_| ImageAcquireError::Failed("image.acquire clock unavailable"))?
             .as_secs();
         let digest = if is_canonical_local_digest(reference) {
             reference.to_string()
@@ -1348,7 +1413,7 @@ impl ImageExecutorHandle {
                 reference,
                 &registries,
             )
-            .map_err(|_| "image.acquire rejected")?;
+            .map_err(|_| ImageAcquireError::Failed("image.acquire rejected"))?;
             let staging = self
                 .epoch_root
                 .join("acquisitions")
@@ -1357,41 +1422,77 @@ impl ImageExecutorHandle {
             tokio::pin!(cancel_fut);
             cancel_fut.as_mut().enable();
             if cancelled.load(Ordering::SeqCst) {
-                return Err("image.acquire cancelled");
+                return Err(ImageAcquireError::Failed("image.acquire cancelled"));
             }
             let acquired = tokio::select! {
                 biased;
                 () = &mut cancel_fut => {
                     let cleanup = staging.clone();
                     let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(cleanup)).await;
-                    return Err("image.acquire cancelled");
+                    return Err(ImageAcquireError::Failed("image.acquire cancelled"));
                 }
                 res = acquisition.acquire(&staging, &self.image_store, acquired_at) => res,
             };
-            acquired.map_err(|error| error.report_effect_failure(&mut io::stderr().lock()))?
+            acquired.map_err(|error| {
+                ImageAcquireError::Failed(error.report_effect_failure(&mut io::stderr().lock()))
+            })?
         };
         if cancelled.load(Ordering::SeqCst) {
-            return Err("image.acquire cancelled");
+            return Err(ImageAcquireError::Failed("image.acquire cancelled"));
         }
         // R7/T12/T22/T23: Once Docker image load starts on a blocking worker, join it before
         // returning completion so exec:image is never released while the backend import is live.
+        // OQ-4: After mutating backend contact (`import_verified`), cancellation or failure
+        // cannot prove no residue and must report Unknown rather than Failed(None).
         let store = self.image_store.clone();
         let mut backend = self.image_backend.clone();
         let digest_for_import = digest.clone();
+        let cancelled_for_import = Arc::clone(cancelled);
+        let backend_contacted = Arc::new(AtomicBool::new(false));
+        let contacted_for_import = Arc::clone(&backend_contacted);
         let import_result = tokio::task::spawn_blocking(move || {
-            import_attempt_image(&store, &digest_for_import, &mut backend)
+            import_attempt_image_tracked(
+                &store,
+                &digest_for_import,
+                &mut backend,
+                &cancelled_for_import,
+                &contacted_for_import,
+            )
         })
         .await;
+        let contacted = backend_contacted.load(Ordering::SeqCst);
+        let import_outcome = match import_result {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                return Err(ImageAcquireError::Unknown(
+                    "image.acquire import task panicked",
+                ));
+            }
+        };
         if cancelled.load(Ordering::SeqCst) {
-            return Err("image.acquire cancelled");
+            return Err(if contacted {
+                ImageAcquireError::Unknown("image.acquire cancelled after backend contact")
+            } else {
+                ImageAcquireError::Failed("image.acquire cancelled")
+            });
         }
-        import_result
-            .map_err(|_| "image.acquire import task failed")?
-            .map_err(|_| "image.acquire import failed")?;
+        match import_outcome {
+            Ok(_) => {}
+            Err(TrackedImportError::CancelledBeforeContact) => {
+                return Err(ImageAcquireError::Failed("image.acquire cancelled"));
+            }
+            Err(TrackedImportError::Import) => {
+                return Err(if contacted {
+                    ImageAcquireError::Unknown("image.acquire import failed after backend contact")
+                } else {
+                    ImageAcquireError::Failed("image.acquire import failed")
+                });
+            }
+        }
         let evidence = ImageEffectEvidence::new(request.request_id(), &digest);
         evidence
             .validate_result_identity(request_id)
-            .map_err(|_| "image.acquire result rejected")?;
+            .map_err(|_| ImageAcquireError::Failed("image.acquire result rejected"))?;
         Ok(evidence.resulting_digest().to_string())
     }
 

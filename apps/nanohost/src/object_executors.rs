@@ -6,7 +6,7 @@
 
 use crate::credential_carrier;
 use crate::epoch_coordinator::{
-    EpochCoordinator, ImageExecutorHandle, ReservedCreate, StopIncarnationError,
+    EpochCoordinator, ImageAcquireError, ImageExecutorHandle, ReservedCreate, StopIncarnationError,
 };
 use crate::file_transfer;
 use crate::host_kernel::{ExecPhase, ExecutorOutcome, KernelAction, KernelEvent};
@@ -177,6 +177,7 @@ impl ObjectExecutorRuntime {
                             spec,
                             attempt,
                             cancelled,
+                            notify,
                             authority.map(str::to_string),
                             sender.cloned(),
                         );
@@ -375,12 +376,14 @@ impl ObjectExecutorRuntime {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_transfer_object(
         &self,
         id: String,
         raw_spec: Value,
         attempt: u64,
         cancelled: Arc<AtomicBool>,
+        notify: Arc<Notify>,
         authority: Option<String>,
         sender: Option<h2::client::SendRequest<Bytes>>,
     ) {
@@ -411,6 +414,7 @@ impl ObjectExecutorRuntime {
                         authority,
                         sender,
                         cancelled,
+                        notify,
                     )
                     .await
                 }
@@ -1610,9 +1614,14 @@ async fn run_image_acquire(
         Ok(digest) => ExecutorOutcome::Succeeded {
             result: serde_json::json!({ "digest": digest }),
         },
-        Err(reason) => ExecutorOutcome::Failed {
+        Err(ImageAcquireError::Failed(reason)) => ExecutorOutcome::Failed {
             cause: reason.to_string(),
             residue: FailureResidue::None,
+            detail: None,
+        },
+        Err(ImageAcquireError::Unknown(reason)) => ExecutorOutcome::Unknown {
+            what: reason.to_string(),
+            inspection: "inspect_local_image_store".to_string(),
             detail: None,
         },
     }
@@ -1651,22 +1660,34 @@ async fn run_image_build(
             detail: None,
         };
     };
-    let dockerfile = tokio::select! {
-        biased;
-        () = notify.notified() => {
+    let dockerfile = {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if cancelled.load(Ordering::SeqCst) {
             return ExecutorOutcome::Failed {
                 cause: "image.build cancelled".to_string(),
                 residue: FailureResidue::None,
                 detail: None,
             };
         }
-        fetched = nanocore_session::fetch_object_build_input(
-            &authority,
-            &mut sender,
-            object_id,
-            &dockerfile_digest,
-            dockerfile_byte_length,
-        ) => fetched,
+        tokio::select! {
+            biased;
+            () = &mut notified => {
+                return ExecutorOutcome::Failed {
+                    cause: "image.build cancelled".to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                };
+            }
+            fetched = nanocore_session::fetch_object_build_input(
+                &authority,
+                &mut sender,
+                object_id,
+                &dockerfile_digest,
+                dockerfile_byte_length,
+            ) => fetched,
+        }
     };
     let dockerfile = match dockerfile {
         Ok(content) => content,
@@ -1770,6 +1791,7 @@ async fn run_transfer_object(
     authority: Option<String>,
     sender: Option<h2::client::SendRequest<Bytes>>,
     cancelled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
 ) -> ExecutorOutcome {
     match spec {
         HostTransferObjectSpec::Import {
@@ -1786,14 +1808,37 @@ async fn run_transfer_object(
                     detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
                 };
             };
-            let (file_data, provider_binding) = match nanocore_session::fetch_transfer_import_bytes(
-                &authority,
-                &mut sender,
-                object_id,
-                &staging_root,
-            )
-            .await
-            {
+            // I8/I10 (A7): Cancel interrupts the H2 receive phase directly, dropping the
+            // H2 stream (RST_STREAM) and staged anonymous/disk FileStage immediately.
+            let fetched = {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if cancelled.load(Ordering::SeqCst) {
+                    return ExecutorOutcome::Failed {
+                        cause: "cancelled".to_string(),
+                        residue: FailureResidue::None,
+                        detail: None,
+                    };
+                }
+                tokio::select! {
+                    biased;
+                    () = &mut notified => {
+                        return ExecutorOutcome::Failed {
+                            cause: "cancelled".to_string(),
+                            residue: FailureResidue::None,
+                            detail: None,
+                        };
+                    }
+                    fetched = nanocore_session::fetch_transfer_import_bytes(
+                        &authority,
+                        &mut sender,
+                        object_id,
+                        &staging_root,
+                    ) => fetched,
+                }
+            };
+            let (file_data, provider_binding) = match fetched {
                 Ok(fetched) => fetched,
                 Err(reason) => {
                     return ExecutorOutcome::Failed {
@@ -2013,15 +2058,36 @@ async fn run_transfer_object(
                             detail: None,
                         };
                     };
-                    match nanocore_session::upload_transfer_export_bytes(
-                        &authority,
-                        &mut sender,
-                        object_id,
-                        max_byte_length,
-                        &retained,
-                    )
-                    .await
-                    {
+                    let uploaded = {
+                        let notified = notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if cancelled.load(Ordering::SeqCst) {
+                            return ExecutorOutcome::Failed {
+                                cause: "cancelled".to_string(),
+                                residue: FailureResidue::None,
+                                detail: None,
+                            };
+                        }
+                        tokio::select! {
+                            biased;
+                            () = &mut notified => {
+                                return ExecutorOutcome::Failed {
+                                    cause: "cancelled".to_string(),
+                                    residue: FailureResidue::None,
+                                    detail: None,
+                                };
+                            }
+                            uploaded = nanocore_session::upload_transfer_export_bytes(
+                                &authority,
+                                &mut sender,
+                                object_id,
+                                max_byte_length,
+                                &retained,
+                            ) => uploaded,
+                        }
+                    };
+                    match uploaded {
                         Ok(()) => ExecutorOutcome::Succeeded {
                             result: serde_json::json!({
                                 "state": "exported",
@@ -2074,9 +2140,34 @@ async fn run_transfer_object(
                     };
                 };
                 let mut snd_clone = snd.clone();
-                match nanocore_session::fetch_transfer_collect_checks(auth, &mut snd_clone, object_id)
-                    .await
-                {
+                let fetched_checks = {
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if cancelled.load(Ordering::SeqCst) {
+                        return ExecutorOutcome::Failed {
+                            cause: "cancelled".to_string(),
+                            residue: FailureResidue::None,
+                            detail: None,
+                        };
+                    }
+                    tokio::select! {
+                        biased;
+                        () = &mut notified => {
+                            return ExecutorOutcome::Failed {
+                                cause: "cancelled".to_string(),
+                                residue: FailureResidue::None,
+                                detail: None,
+                            };
+                        }
+                        fetched = nanocore_session::fetch_transfer_collect_checks(
+                            auth,
+                            &mut snd_clone,
+                            object_id,
+                        ) => fetched,
+                    }
+                };
+                match fetched_checks {
                     Ok(values) => values,
                     Err(reason) => {
                         return ExecutorOutcome::Failed {
@@ -2159,14 +2250,35 @@ async fn run_transfer_object(
                             detail: None,
                         };
                     };
-                    match nanocore_session::upload_transfer_collect_candidate(
-                        &authority,
-                        &mut sender,
-                        object_id,
-                        &delivery,
-                    )
-                    .await
-                    {
+                    let uploaded = {
+                        let notified = notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if cancelled.load(Ordering::SeqCst) {
+                            return ExecutorOutcome::Failed {
+                                cause: "cancelled".to_string(),
+                                residue: FailureResidue::None,
+                                detail: None,
+                            };
+                        }
+                        tokio::select! {
+                            biased;
+                            () = &mut notified => {
+                                return ExecutorOutcome::Failed {
+                                    cause: "cancelled".to_string(),
+                                    residue: FailureResidue::None,
+                                    detail: None,
+                                };
+                            }
+                            uploaded = nanocore_session::upload_transfer_collect_candidate(
+                                &authority,
+                                &mut sender,
+                                object_id,
+                                &delivery,
+                            ) => uploaded,
+                        }
+                    };
+                    match uploaded {
                         Ok(()) => {
                             let WorkspaceCollectDelivery::Candidate(candidate) = delivery else {
                                 unreachable!();

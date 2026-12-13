@@ -2707,7 +2707,14 @@ pub async fn fetch_transfer_import_bytes(
             {
                 return Err("transfer.import length mismatch");
             }
-            let mut provider_metadata = Vec::with_capacity(provider_metadata_length);
+            struct ZeroizingBytes(Vec<u8>);
+            impl Drop for ZeroizingBytes {
+                fn drop(&mut self) {
+                    self.0.fill(0);
+                }
+            }
+            let mut provider_metadata =
+                ZeroizingBytes(Vec::with_capacity(provider_metadata_length));
             let mut response_body = response.into_body();
             let mut stage = if matches!(
                 slot.as_str(),
@@ -2722,9 +2729,11 @@ pub async fn fetch_transfer_import_bytes(
             while let Some(chunk) = response_body.data().await {
                 let chunk = chunk.map_err(|_| "transfer.import response failed")?;
                 let metadata_bytes =
-                    (provider_metadata_length - provider_metadata.len()).min(chunk.len());
+                    (provider_metadata_length - provider_metadata.0.len()).min(chunk.len());
                 if metadata_bytes > 0 {
-                    provider_metadata.extend_from_slice(&chunk[..metadata_bytes]);
+                    provider_metadata
+                        .0
+                        .extend_from_slice(&chunk[..metadata_bytes]);
                     response_body
                         .flow_control()
                         .release_capacity(metadata_bytes)
@@ -2744,11 +2753,11 @@ pub async fn fetch_transfer_import_bytes(
                         .map_err(|_| "transfer.import flow control failed")?;
                 }
             }
-            if provider_metadata.len() != provider_metadata_length {
+            if provider_metadata.0.len() != provider_metadata_length {
                 return Err("transfer.import provider metadata truncated");
             }
             if provider_metadata_length > 0 {
-                let metadata: serde_json::Value = serde_json::from_slice(&provider_metadata)
+                let metadata: serde_json::Value = serde_json::from_slice(&provider_metadata.0)
                     .map_err(|_| "transfer.import provider metadata invalid")?;
                 crate::openshell_provider_delivery::prepare_static_binding(&metadata)
                     .map_err(|_| "transfer.import provider intent invalid")?;
