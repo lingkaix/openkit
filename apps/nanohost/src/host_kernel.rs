@@ -1272,6 +1272,131 @@ mod tests {
         assert_eq!(starts(&resumed), ["next"]);
     }
 
+    // Keep the public work and termination decisions, ignoring only Sync notifications.
+    fn work_actions(mut actions: Vec<KernelAction>) -> Vec<KernelAction> {
+        actions.retain(|action| !matches!(action, KernelAction::SendExchange));
+        actions
+    }
+
+    fn cancelled_after_create() -> ExecutorOutcome {
+        ExecutorOutcome::Failed {
+            cause: "cancelled_after_create".into(),
+            residue: FailureResidue::Present,
+            detail: None,
+        }
+    }
+
+    fn uncertain_effect(what: &str) -> ExecutorOutcome {
+        ExecutorOutcome::Unknown {
+            what: what.into(),
+            inspection: "required".into(),
+            detail: None,
+        }
+    }
+
+    // T12, T17, T21; fault-tolerance.md, Release By Proof. Cancelling a
+    // Create is not a Stop. Only the dispatched actions can distinguish them.
+    fn deadline_cancel_then_release(outcome: ExecutorOutcome, absent_first: bool) {
+        use HostObjectWant::{Absent, Run};
+        let mut kernel = connected_kernel(0);
+        let original = sandbox_obj("old", "volume", Run);
+        let start = kernel.decide(desired_event(1, vec![original.clone()]), 1);
+        assert_eq!(starts(&start), ["old"]);
+        // Keep the owner review current up to the 300 s Sandbox start deadline.
+        for t in (5_001..300_001).step_by(5_000) {
+            assert!(work_actions(kernel.decide(KernelEvent::Tick, t)).is_empty());
+        }
+        let cancel = work_actions(kernel.decide(KernelEvent::Tick, 300_001));
+        assert_eq!(
+            cancel,
+            [KernelAction::CancelAttempt {
+                id: original.id.clone(),
+                kind: HostObjectKind::Sandbox,
+            }]
+        );
+
+        let withdraw = || {
+            vec![
+                sandbox_obj("old", "volume", Absent),
+                sandbox_obj("successor", "volume", Run),
+            ]
+        };
+        let absent = desired_event(2, withdraw());
+        let finish = KernelEvent::ExecutorFinished {
+            id: original.id.clone(),
+            attempt: 1,
+            outcome,
+        };
+        let (first, second) = if absent_first {
+            (absent, finish)
+        } else {
+            (finish, absent)
+        };
+        let ended = |work: &[KernelAction]| matches!(work, [KernelAction::EndGeneration { .. }]);
+        let mut actions = work_actions(kernel.decide(first, 300_002));
+        if ended(&actions) {
+            return;
+        }
+        if absent_first {
+            assert!(actions.is_empty(), "Create has not joined: {actions:?}");
+        }
+        actions.extend(work_actions(kernel.decide(second, 300_003)));
+        if ended(&actions) {
+            return;
+        }
+        assert!(
+            matches!(actions.as_slice(), [KernelAction::StopObject {
+                id, kind: HostObjectKind::Sandbox, spec, attempt: 1, ..
+            }] if id == &original.id && spec == &original.spec),
+            "A1: expected one exact Stop or Epoch end after Create cancellation, got {actions:?}"
+        );
+
+        // A real Stop with an unknown result still owns its slot and volume.
+        // The successor must wait even with a free slot; of two independent
+        // writers only one can start. Repeating Absent must not send Stop twice.
+        let stopped = kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: original.id,
+                attempt: 1,
+                outcome: uncertain_effect("sandbox.delete"),
+            },
+            300_004,
+        );
+        let stopped = work_actions(stopped);
+        if ended(&stopped) {
+            return;
+        }
+        assert!(stopped.is_empty(), "T21: no proof of release: {stopped:?}");
+        let mut pending = withdraw();
+        pending.push(sandbox_obj("free-a", "other-a", Run));
+        pending.push(sandbox_obj("free-b", "other-b", Run));
+        let next = work_actions(kernel.decide(desired_event(3, pending), 300_005));
+        assert!(
+            matches!(next.as_slice(), [KernelAction::StartObject { id, .. }] if id == "free-a"),
+            "T21: unproved writer must still occupy its slot and volume: {next:?}"
+        );
+    }
+
+    #[test]
+    fn stage3_a1_present_before_absent_after_deadline_cancel() {
+        deadline_cancel_then_release(cancelled_after_create(), false);
+    }
+
+    #[test]
+    fn stage3_a1_present_after_absent_after_deadline_cancel() {
+        deadline_cancel_then_release(cancelled_after_create(), true);
+    }
+
+    #[test]
+    fn stage3_a1_unknown_before_absent_after_deadline_cancel() {
+        deadline_cancel_then_release(uncertain_effect("sandbox.create"), false);
+    }
+
+    #[test]
+    fn stage3_a1_unknown_after_absent_after_deadline_cancel() {
+        deadline_cancel_then_release(uncertain_effect("sandbox.create"), true);
+    }
+
     #[test]
     fn b9_r6_t17_unknown_sandbox_requires_release_on_absent() {
         use HostObjectWant::{Absent, Run};
