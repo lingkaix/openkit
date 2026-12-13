@@ -111,7 +111,7 @@ pub enum KernelAction {
     },
 }
 
-/// Distinguishes primary object execution from Sandbox Stop execution (I8, I9).
+/// Distinguishes primary object execution from Sandbox Stop execution inside the reducer (I8, I9).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ExecPhase {
     Attempt,
@@ -459,6 +459,10 @@ impl HostKernel {
         if self.generation_ended {
             return Vec::new();
         }
+        // G5: stale executor/standing-health events exit before any state, schedule, deadline, or sync effect.
+        if !self.is_current_exec_event(&event) {
+            return Vec::new();
+        }
         let mut actions = Vec::new();
         match event {
             KernelEvent::SessionConnected {
@@ -503,7 +507,7 @@ impl HostKernel {
                 self.exchange_in_flight = false;
                 self.last_review_at_ms = now_ms;
                 self.handle_desired(desired, now_ms, &mut actions);
-                self.advance_schedule(now_ms, &mut actions);
+                self.schedule(now_ms, &mut actions);
                 if self.generation_ended {
                     return actions;
                 }
@@ -518,10 +522,12 @@ impl HostKernel {
                     return actions;
                 }
                 self.last_review_at_ms = now_ms;
-                self.advance_schedule(now_ms, &mut actions);
+                // G6: T12/T14/T22/T23 deadline sweeps run exclusively on Tick.
+                self.check_deadlines(now_ms, &mut actions);
                 if self.generation_ended {
                     return actions;
                 }
+                self.schedule(now_ms, &mut actions);
                 if self.connected
                     && !self.exchange_in_flight
                     && (self.dirty
@@ -578,11 +584,8 @@ impl HostKernel {
             }
             KernelEvent::ExecutorRunning { id, attempt, facts } => {
                 self.handle_executor_running(&id, attempt, facts, now_ms);
-                // T08/T19: release transient executor concurrency, process expiry, and schedule queued work.
-                self.advance_schedule(now_ms, &mut actions);
-                if self.generation_ended {
-                    return actions;
-                }
+                // T08/T19 + G6: release transient executor concurrency and schedule queued work without deadline sweeps.
+                self.schedule(now_ms, &mut actions);
                 if self.dirty && self.connected && !self.exchange_in_flight {
                     actions.push(KernelAction::SendExchange);
                 }
@@ -593,10 +596,8 @@ impl HostKernel {
                 outcome,
             } => {
                 self.handle_executor_finished(&id, attempt, outcome, now_ms, &mut actions);
-                self.advance_schedule(now_ms, &mut actions);
-                if self.generation_ended {
-                    return actions;
-                }
+                // G6: schedule queued work on matched completion without running Tick-only deadline sweeps.
+                self.schedule(now_ms, &mut actions);
                 if self.dirty && self.connected && !self.exchange_in_flight {
                     actions.push(KernelAction::SendExchange);
                 }
@@ -615,6 +616,39 @@ impl HostKernel {
             }
         }
         actions
+    }
+
+    /// Single enforcement point for G5: verifies that an executor or standing-health event's
+    /// `(id, exec_id)` matches the object's active execution before any reducer effect runs.
+    fn is_current_exec_event(&self, event: &KernelEvent) -> bool {
+        match event {
+            KernelEvent::ExecutorProgress { id, attempt, .. }
+            | KernelEvent::ExecutorFinished { id, attempt, .. } => self.objects.get(id).is_some_and(
+                |obj| {
+                    matches!(
+                        Self::verify_matching_exec(obj, *attempt),
+                        Some(MatchedExec::Attempt | MatchedExec::Release)
+                    )
+                },
+            ),
+            KernelEvent::ExecutorRunning { id, attempt, .. } => {
+                self.objects.get(id).is_some_and(|obj| {
+                    obj.kind == HostObjectKind::Sandbox
+                        && Self::verify_matching_exec(obj, *attempt) == Some(MatchedExec::Attempt)
+                })
+            }
+            KernelEvent::StandingHealthLost { id, attempt, .. } => {
+                self.objects.get(id).is_some_and(|obj| {
+                    obj.kind == HostObjectKind::Sandbox
+                        && Self::verify_matching_exec(obj, *attempt) == Some(MatchedExec::Running)
+                })
+            }
+            KernelEvent::SessionConnected { .. }
+            | KernelEvent::SessionDisconnected
+            | KernelEvent::DesiredReceived { .. }
+            | KernelEvent::ExchangeFailed
+            | KernelEvent::Tick => true,
+        }
     }
 
     /// Single enforcement point for I9: verifies that an executor or standing-health event's
@@ -977,14 +1011,19 @@ impl HostKernel {
                     | ObjectPhaseState::Absent { .. }
                     | ObjectPhaseState::Succeeded { .. },
                 ) => WithdrawalPlan::None,
-                // OQ-6: run-to-completion Succeeded|Failed -> Absent; Unknown stays Unknown.
+                // OQ-6 / G3: run-to-completion Succeeded|Failed(None) -> Absent; uncertain residue / Unknown stays non-absent.
                 (
                     HostObjectKind::Image | HostObjectKind::Storage | HostObjectKind::Transfer,
-                    ObjectPhaseState::Succeeded { .. } | ObjectPhaseState::Failed { .. },
+                    ObjectPhaseState::Succeeded { .. }
+                    | ObjectPhaseState::Failed {
+                        residue: FailureResidue::None,
+                        ..
+                    },
                 ) => WithdrawalPlan::RtcTerminalToAbsent,
                 (
                     HostObjectKind::Image | HostObjectKind::Storage | HostObjectKind::Transfer,
-                    ObjectPhaseState::UnknownPreRelease { .. }
+                    ObjectPhaseState::Failed { .. }
+                    | ObjectPhaseState::UnknownPreRelease { .. }
                     | ObjectPhaseState::UnknownReleaseFailed { .. }
                     | ObjectPhaseState::Releasing { .. }
                     | ObjectPhaseState::Absent { .. }
@@ -1197,8 +1236,24 @@ impl HostKernel {
                                     detail,
                                 };
                             }
+                            ExecutorOutcome::Failed {
+                                cause,
+                                residue: FailureResidue::Unknown | FailureResidue::Present,
+                                detail,
+                            } => {
+                                obj.phase = ObjectPhaseState::UnknownPreRelease {
+                                    attempt: wire_attempt,
+                                    what: cause,
+                                    inspection: "inspect_host_state".to_string(),
+                                    detail,
+                                };
+                            }
+                            // OQ-2: T19b effect_done_succeeded and pre-contact Failed(None)/Absent map to absent.
                             ExecutorOutcome::Succeeded { .. }
-                            | ExecutorOutcome::Failed { .. }
+                            | ExecutorOutcome::Failed {
+                                residue: FailureResidue::None,
+                                ..
+                            }
                             | ExecutorOutcome::Absent { .. } => {
                                 let _ = Self::transition_to_absent(
                                     obj,
@@ -1233,6 +1288,18 @@ impl HostKernel {
                             inspection: "required".to_string(),
                             detail: None,
                         },
+                        ExecutorOutcome::Failed {
+                            cause,
+                            residue: FailureResidue::Unknown | FailureResidue::Present,
+                            detail,
+                        } if kind != HostObjectKind::Sandbox => {
+                            ObjectPhaseState::UnknownPreRelease {
+                                attempt: wire_attempt,
+                                what: cause,
+                                inspection: "inspect_host_state".to_string(),
+                                detail,
+                            }
+                        }
                         ExecutorOutcome::Failed {
                             cause,
                             residue,
@@ -1462,15 +1529,6 @@ impl HostKernel {
             }
             self.end_generation("stop_join_timed_out", actions);
         }
-    }
-
-    /// Single dispatch gate: escalates any expired deadlines before reserving capacity (I6, I7).
-    fn advance_schedule(&mut self, now_ms: u64, actions: &mut Vec<KernelAction>) {
-        self.check_deadlines(now_ms, actions);
-        if self.generation_ended {
-            return;
-        }
-        self.schedule(now_ms, actions);
     }
 
     /// Stop-first, then FIFO scheduling with atomic all-or-nothing pool acquisition (I4, I5, I7).
