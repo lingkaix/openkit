@@ -1950,8 +1950,9 @@ else:
                 .await
                 .unwrap()
                 .unwrap();
+            // OQ-4: cancellation after backend contact cannot prove the import had no effect.
             assert!(matches!(event, KernelEvent::ExecutorFinished {
-            id: returned, attempt: 1, outcome: ExecutorOutcome::Failed { .. },
+            id: returned, attempt: 1, outcome: ExecutorOutcome::Unknown { .. },
         } if returned == id));
         })
     });
