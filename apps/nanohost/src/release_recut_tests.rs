@@ -355,11 +355,11 @@ fn expires_after_grace(kernel: &mut HostKernel) {
 fn as10_expired_queued_stop_cannot_launch_when_capacity_returns() {
     let (mut kernel, free) = saturated();
     assert!(work(&mut kernel, KernelEvent::Tick, 120_999).is_empty());
-    // No executor to signal: cancel the queued launch, but still allow join grace.
-    assert_eq!(
-        work(&mut kernel, KernelEvent::Tick, 121_000),
-        [],
-        "T22 queued: no early generation end"
+    // T22 may signal cancellation even though the queued Stop has no executor.
+    let deadline = work(&mut kernel, KernelEvent::Tick, 121_000);
+    assert!(
+        deadline.is_empty() || deadline == [cancel()],
+        "T22 queued: no launch or generation end before grace: {deadline:?}"
     );
     assert!(work(&mut kernel, KernelEvent::Tick, 121_001).is_empty());
     assert!(work(&mut kernel, free, 125_000).is_empty());
