@@ -155,19 +155,24 @@ describe('nanoHostObjectExchangeFromEffects callback fidelity', () => {
     expect(consumed).toHaveLength(1);
   });
   it('sandbox.delete recovery returns the raw outcome once-wrapped at the boundary, with the consumer fed and zero replay', async () => {
+    const epoch = 'hepoch_01950000-0000-7000-8000-0000000000b1';
+    const incarnationId = 'sbxi_01950000-0000-7000-8000-0000000000b1';
     const proof = {
       state: 'deleted',
       proofKind: 'exact',
-      incarnationId: 'sbxi_01950000-0000-7000-8000-0000000000b1',
+      incarnationId,
+      sandboxId: incarnationId,
+      originPhysicalEpoch: epoch,
+      observingPhysicalEpoch: epoch,
     };
     const handler = vi.fn(async () => proof);
     const exchange = nanoHostObjectExchangeFromEffects(handler);
     const deleteRequestId = '2b'.repeat(32);
-    const incarnationId = 'sbxi_01950000-0000-7000-8000-0000000000b1';
     await exchange.stopSandboxObject({
       incarnationId,
       sandboxId: incarnationId,
       deleteRequestId,
+      originPhysicalEpoch: epoch,
       operationLabel: 'sandbox.delete',
       authorize: () => {},
     } as never);
@@ -217,20 +222,25 @@ describe('nanoHostObjectExchangeFromEffects callback fidelity', () => {
   it('recovery keyed to another object refuses even when the request id matches a settled delete', async () => {
     // R3 probe matrix: S1's settled Delete is never evidence for S2, even when recovery
     // presents S1's deleteRequestId (fault-tolerance.md 32/164).
+    const epoch = 'hepoch_01950000-0000-7000-8000-0000000000e1';
+    const s1 = 'sbxi_01950000-0000-7000-8000-0000000000e1';
+    const s2 = 'sbxi_01950000-0000-7000-8000-0000000000e2';
     const proof = {
       state: 'deleted',
       proofKind: 'exact',
-      incarnationId: 'sbxi_01950000-0000-7000-8000-0000000000e1',
+      incarnationId: s1,
+      sandboxId: s1,
+      originPhysicalEpoch: epoch,
+      observingPhysicalEpoch: epoch,
     };
     const handler = vi.fn(async () => proof);
     const exchange = nanoHostObjectExchangeFromEffects(handler);
-    const s1 = 'sbxi_01950000-0000-7000-8000-0000000000e1';
-    const s2 = 'sbxi_01950000-0000-7000-8000-0000000000e2';
     const deleteRequestId = '3c'.repeat(32);
     await exchange.stopSandboxObject({
       incarnationId: s1,
       sandboxId: s1,
       deleteRequestId,
+      originPhysicalEpoch: epoch,
       operationLabel: 'sandbox.delete',
       authorize: () => {},
     } as never);
@@ -253,11 +263,19 @@ describe('nanoHostObjectExchangeFromEffects callback fidelity', () => {
   it('close recovery projects the close outcome even when the delete request id is presented', async () => {
     // R3 probe matrix: with both operations settled on S1, recovering S1's Close while
     // presenting S1's deleteRequestId must answer `closed`, never the delete's `deleted`.
+    const epoch = 'hepoch_01950000-0000-7000-8000-0000000000f1';
     const s1 = 'sbxi_01950000-0000-7000-8000-0000000000f1';
     const handler = vi.fn(async (request: { kind: string }) =>
       request.kind === 'bridge.close'
         ? { sandboxId: s1, state: 'closed' }
-        : { state: 'deleted', proofKind: 'exact', incarnationId: s1 }
+        : {
+            state: 'deleted',
+            proofKind: 'exact',
+            incarnationId: s1,
+            sandboxId: s1,
+            originPhysicalEpoch: epoch,
+            observingPhysicalEpoch: epoch,
+          }
     );
     const exchange = nanoHostObjectExchangeFromEffects(handler);
     const deleteRequestId = '4d'.repeat(32);
@@ -265,6 +283,7 @@ describe('nanoHostObjectExchangeFromEffects callback fidelity', () => {
       incarnationId: s1,
       sandboxId: s1,
       deleteRequestId,
+      originPhysicalEpoch: epoch,
       operationLabel: 'sandbox.delete',
       authorize: () => {},
     } as never);
