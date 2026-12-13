@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { compareCodeUnits } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 import {
   listPortableWorkspaceAuditEvents,
@@ -14,6 +15,9 @@ import { shutdownControlStoreWorkerClient } from './storage/control-store-worker
 import { openCoreDb, openWorkspaceDb } from './storage/db.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { testEntityId } from './test-support/entity-ids.js';
+import { ensureLocalUser } from './test-support/local-user.js';
+import { createTestCoreDb, createTestStore, createTestWorkspaceDb } from './test-support/store.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 /**
  * Creates an isolated data root for audit event tests.
@@ -147,24 +151,42 @@ describe('workspace audit events', () => {
     }
   });
 
-  it('exports only exact recurring actions with retained subjects before decoding Core content', async () => {
+  it('exports only Workspace-owned recurring and local audit without decoding Core content', async () => {
     const dataRoot = createDataRoot();
-    const workspaceId = testEntityId('ws', 'audit-selected-workspace');
-    const coreDb = openCoreDb(dataRoot);
-    applyMigrations(coreDb);
-    const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
+    const store = createTestStore({ dataRoot });
+    const coreDb = createTestCoreDb(dataRoot);
+    const ownerUserId = ensureLocalUser(coreDb);
+    const workspace = await store.createWorkspace('Portable recurring audit');
+    recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId: workspace.id });
+    const thread = await store.createThread(
+      workspace.id,
+      'Portable recurring thread',
+      undefined,
+      'conversation',
+      { visibility: 'workspace' }
+    );
+    const workspaceId = workspace.id;
+    const workspaceDb = createTestWorkspaceDb(dataRoot, workspaceId);
     try {
       applyScopedMigrations(workspaceDb);
+      const before = listWorkspaceAuditEvents(workspaceDb, workspaceId);
       const schedules = new AutomationStore(coreDb, () => '2026-10-16T00:00:00.000Z');
-      const schedule = await schedules.createAutomation(testEntityId('usr', 'audit-user'), {
+      const schedule = await schedules.createAutomation(ownerUserId, {
         workspaceId,
-        threadId: testEntityId('th', 'audit-thread'),
+        threadId: thread.id,
         name: 'Portable',
         prompt: 'Inspect',
         intervalSeconds: 5,
       });
-      const created = listServerAuditEvents(coreDb)[0]!;
-      expect(created).toMatchObject({ action: 'recurring.schedule.create', resource: schedule.id });
+      const created = listWorkspaceAuditEvents(workspaceDb, workspaceId).find(
+        (event) => event.action === 'recurring.schedule.create' && event.resource === schedule.id
+      );
+      expect(created).toBeDefined();
+      expect(
+        listServerAuditEvents(coreDb).filter(
+          (event) => event.action === 'recurring.schedule.create' && event.resource === schedule.id
+        )
+      ).toEqual([]);
       const local = recordWorkspaceAuditEvent({
         workspaceDb,
         workspaceId,
@@ -192,11 +214,13 @@ describe('workspace audit events', () => {
             .run('{"kind":"unsupported"}', excluded.id).changes
         ).toBe(1);
       }
-      expect(listPortableWorkspaceAuditEvents(workspaceDb, workspaceId, coreDb)).toEqual([
-        created,
-        local,
-      ]);
-      expect(listPortableWorkspaceAuditEvents(workspaceDb, workspaceId)).toEqual([local]);
+      expect(listPortableWorkspaceAuditEvents(workspaceDb, workspaceId)).toEqual(
+        [...before, created!, local].sort(
+          (left, right) =>
+            compareCodeUnits(left.createdAt ?? '', right.createdAt ?? '') ||
+            compareCodeUnits(left.id, right.id)
+        )
+      );
     } finally {
       await shutdownControlStoreWorkerClient();
       workspaceDb.sqlite.close();

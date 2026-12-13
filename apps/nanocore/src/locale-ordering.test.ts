@@ -98,12 +98,12 @@ describe.each(['en', 'de', 'sv'])(
         stableNanoHostEffectJson({ ...unorderedJson(), z: [...unorderedJson().z].reverse() })
       ).not.toBe(goldenJson);
       const identity = {
-        backendSessionId: 'nh-1111111111111111-2222222222222222',
+        backendSessionId: 'sbxi_019af584-0000-7000-8000-111111111111',
         packageSnapshotId: 'aep_sha256_' + '3'.repeat(64),
       };
       const input = { ref: 'registry.example.test/worker:fixture' };
       const expectedBytes =
-        '{"backendSessionId":"nh-1111111111111111-2222222222222222",' +
+        '{"backendSessionId":"sbxi_019af584-0000-7000-8000-111111111111",' +
         '"input":{"ref":"registry.example.test/worker:fixture"},"leaseId":"attempt-fixture",' +
         '"operation":"image.inspect","packageSnapshotId":"aep_sha256_' +
         '3'.repeat(64) +
@@ -137,7 +137,7 @@ describe.each(['en', 'de', 'sv'])(
       ).not.toBe(request.requestId);
       expect(
         createNanoHostEffectRequest(
-          { ...identity, backendSessionId: 'nh-5555555555555555-6666666666666666' },
+          { ...identity, backendSessionId: 'sbxi_019af584-0000-7000-8000-222222222222' },
           'attempt-fixture',
           'image.inspect',
           input
@@ -158,13 +158,16 @@ describe.each(['en', 'de', 'sv'])(
       };
       const buildRequest = (argumentsValue: Record<string, string>) =>
         createNanoHostEffectRequest(
-          { backendSessionId: 'backend-fixture', packageSnapshotId: 'package-fixture' },
+          {
+            backendSessionId: 'sbxi_019af584-0000-7000-8000-333333333333',
+            packageSnapshotId: 'package-fixture',
+          },
           'attempt-fixture',
           'image.build',
           { ...build, arguments: argumentsValue }
         );
       const expectedBuildRequestId =
-        'c7c6eed06762e6d3c1d0861874784ef2472b2c418e1401b7ec89652b7b5b5e42';
+        '3886b5cfb626b5cca0dc72f5d58e328ee409c71cc2346532323e8f224c8a6a44';
       expect(buildRequest({ A: 'upper', a: 'lower' }).requestId).toBe(expectedBuildRequestId);
       expect(buildRequest({ a: 'lower', A: 'upper' }).requestId).toBe(expectedBuildRequestId);
       expect(buildRequest({ A: 'changed', a: 'lower' }).requestId).not.toBe(expectedBuildRequestId);

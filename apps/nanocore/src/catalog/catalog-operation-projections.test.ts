@@ -14,6 +14,7 @@ import { FsStore, StoreRecordNotFoundError } from '../lib/store.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createAppWithLocalIdentity as createApp } from '../test-support/app.js';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -31,6 +32,7 @@ async function fixture(
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-b5-projections-'));
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
+  await openAdmittedTestNanoHost(coreDb);
   const userId = ensureLocalUser(coreDb);
   const store = new FsStore({ dataRoot });
   const workspace = await store.createWorkspace('B5 projection');
@@ -617,6 +619,12 @@ function mutations(workspaceId: string) {
   const requestId = crypto.randomUUID();
   const digest = `sha256:${'a'.repeat(64)}`;
   return {
+    'agent.start': {
+      workspaceId,
+      scopeKey: `chat:${testEntityId('th', 'b5_agent_start')}`,
+      expectedRevision: 1,
+      requestId,
+    },
     'agent.health-refresh': { workspaceId },
     'catalog.skill-import': {
       workspaceId,

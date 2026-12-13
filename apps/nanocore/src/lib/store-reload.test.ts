@@ -1314,8 +1314,12 @@ describe('FsStore canonical reload', () => {
     );
     expect(recoveredTurn.status).toBe('running');
     expect(recoveredTurn.items.map((item) => item.id)).toContain(requestItem.id);
-    expect(metadata(dataRoot, workspace.id, 'control_turns', turn.id)).toMatchObject({
-      status: 'running',
+    expect(
+      workspaceSql(dataRoot, workspace.id, (db) =>
+        db.prepare('SELECT status FROM control_turns WHERE id=?').get(turn.id)
+      )
+    ).toEqual({
+      status: 'Running',
     });
   });
 

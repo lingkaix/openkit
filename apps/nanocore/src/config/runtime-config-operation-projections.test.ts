@@ -257,6 +257,16 @@ it('gates every B4 mutation before exact effects and preserves owner failures an
       redeemRequestId: '9ebc0870-9621-40a8-84af-dc09b48fbc31',
     },
     'provider-subscription.account-delete': pair,
+    'provider-subscription.login-import': {
+      subscriptionProviderId: 'xai',
+      accountSlotId: 'new',
+      credential: {
+        type: 'oauth',
+        access: 'test-access-marker',
+        refresh: 'test-refresh-marker',
+        expires: Date.parse('2027-08-23T00:00:00.000Z'),
+      },
+    },
     'provider-subscription.login-start': { ...pair, mode: 'device_code' },
     'provider-subscription.login-cancel': { ...pair, interactionId: 'pending' },
     'provider-subscription.account-logout': pair,
@@ -297,7 +307,10 @@ it('gates every B4 mutation before exact effects and preserves owner failures an
       const result = (await mcp.json()).result;
       expect(result.isError, id).toBe(true);
       expect(JSON.parse(result.content[0].text)).toMatchObject({
-        code: 'product_work_unavailable',
+        code:
+          id === 'provider-subscription.login-import'
+            ? 'mcp_person_only_operation'
+            : 'product_work_unavailable',
       });
       expect(readFileSync(accountPath)).toEqual(accountBytes);
       expect(readFileSync(codexAccountPath)).toEqual(codexAccountBytes);

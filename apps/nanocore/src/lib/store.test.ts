@@ -1474,7 +1474,7 @@ describe('FsStore persistence', () => {
           conversationMetadata: { state: 'queued' },
         },
       })
-    ).toThrow('Only conversation.submit may store extra command receipt metadata.');
+    ).toThrow('Unsupported command response metadata.');
     expect(() =>
       store.recordCommandRequest({
         command: 'thread.create',
@@ -1487,7 +1487,7 @@ describe('FsStore persistence', () => {
           snapshot: { state: 'queued' },
         },
       } as Parameters<FsStore['recordCommandRequest']>[0])
-    ).toThrow('Command receipt response contains unsupported fields.');
+    ).toThrow('Unsupported command response metadata.');
     expect(() =>
       store.recordCommandRequest({
         command: 'conversation.submit',
