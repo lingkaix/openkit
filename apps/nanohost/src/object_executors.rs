@@ -1366,6 +1366,7 @@ async fn run_sandbox_stop(
         let epoch_clone = physical_epoch.clone();
         let loc = locator.clone();
         let store = Arc::clone(&receipt_store);
+        let ctx_for_stop = ctx.clone();
         let settle_needed = matches!(
             stop_admission,
             Some(StopAdmission::First | StopAdmission::InFlight)
@@ -1389,6 +1390,7 @@ async fn run_sandbox_stop(
                     &spec_clone.origin_physical_epoch,
                     &loc,
                     permit.deadline_at,
+                    Some((&ctx_for_stop.cancelled, &ctx_for_stop.notify)),
                 );
                 let out = match res {
                     Ok(proof) if proof.state == "deleted" => {
@@ -2155,14 +2157,19 @@ async fn run_transfer_object(
                         &file_data.entry,
                         metadata.as_value(),
                         permit.deadline_at,
+                        &ctx_for_import.cancelled,
+                        &ctx_for_import.notify,
                     )
                 } else {
-                    match coord_guard.import_reference(
+                    match coord_guard.import_reference_cancellable_before(
                         &sandbox,
                         &obj_id,
                         &file_data.slot,
                         &file_data.relative_path,
                         &file_data.entry,
+                        permit.deadline_at,
+                        &ctx_for_import.cancelled,
+                        &ctx_for_import.notify,
                     ) {
                         Ok(carriage) => match carriage.complete() {
                             Ok(reference) => {

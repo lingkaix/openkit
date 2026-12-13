@@ -1206,6 +1206,44 @@ impl DockerImageBackend {
     }
 }
 
+/// Races one bounded async backend call against both an absolute `deadline` and optional `cancel` (G4, G8).
+async fn race_cancel_deadline<F, T>(
+    fut: F,
+    deadline: Instant,
+    cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
+) -> Result<T, &'static str>
+where
+    F: std::future::Future<Output = T>,
+{
+    if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst)) {
+        return Err("cancelled");
+    }
+    if Instant::now() >= deadline {
+        return Err("deadline exceeded");
+    }
+    let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+    if let Some((flag, notify)) = cancel {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if flag.load(Ordering::SeqCst) {
+            return Err("cancelled");
+        }
+        tokio::select! {
+            biased;
+            () = &mut notified => Err("cancelled"),
+            () = sleep => Err("deadline exceeded"),
+            value = fut => Ok(value),
+        }
+    } else {
+        tokio::select! {
+            biased;
+            () = sleep => Err("deadline exceeded"),
+            value = fut => Ok(value),
+        }
+    }
+}
+
 /// Aborts local archive validation promptly when cancellation is signalled before backend contact (G8).
 struct CancellableReadSeek<'a, R> {
     inner: &'a mut R,
@@ -3195,7 +3233,14 @@ impl EpochCoordinator {
                 let id = original.id.clone();
                 let epoch = self.physical_epoch.clone();
                 let stopped = self
-                    .stop_selected_incarnation(&id, &epoch, request.sandbox_id(), absent, deadline)
+                    .stop_selected_incarnation(
+                        &id,
+                        &epoch,
+                        request.sandbox_id(),
+                        absent,
+                        deadline,
+                        None,
+                    )
                     .map_err(|_| "sandbox Create rejected cleanup identity conflicts")?;
                 if stopped.state != "deleted" {
                     return Err("sandbox Create rejected cleanup unproved");
@@ -3324,18 +3369,25 @@ impl EpochCoordinator {
         origin: &str,
         name: &str,
     ) -> Result<LifecycleEffectOutput, StopIncarnationError> {
-        self.stop_incarnation_before(id, origin, name, Instant::now() + INCARNATION_STOP_ALLOWANCE)
+        self.stop_incarnation_before(
+            id,
+            origin,
+            name,
+            Instant::now() + INCARNATION_STOP_ALLOWANCE,
+            None,
+        )
     }
 
-    /// Selects the original once and runs Stop/re-proof strictly within `stop_deadline` (G4).
+    /// Selects the original once and runs Stop/re-proof strictly within `stop_deadline` and `cancel` (G4, G8).
     pub(crate) fn stop_incarnation_before(
         &mut self,
         id: &str,
         origin: &str,
         name: &str,
         stop_deadline: Instant,
+        cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
     ) -> Result<LifecycleEffectOutput, StopIncarnationError> {
-        self.stop_selected_incarnation(id, origin, name, false, stop_deadline)
+        self.stop_selected_incarnation(id, origin, name, false, stop_deadline, cancel)
     }
 
     /// Projects the original storage tuple for an admitted incarnation before stop (r07, G5).
@@ -3376,6 +3428,7 @@ impl EpochCoordinator {
         name: &str,
         rejected_create_absent: bool,
         stop_deadline: Instant,
+        cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
     ) -> Result<LifecycleEffectOutput, StopIncarnationError> {
         use crate::openshell_address::sandbox_name;
 
@@ -3399,7 +3452,7 @@ impl EpochCoordinator {
             .ok_or(StopIncarnationError::Refused)?;
         if let Some(stopped) = bindings.stopped.get(id) {
             // A historical retry is inspection only, even if a successor now occupies the slot.
-            return match self.prove_stopped_incarnation(stopped, name, stop_deadline) {
+            return match self.prove_stopped_incarnation(stopped, name, stop_deadline, cancel) {
                 Ok(()) => Ok(LifecycleEffectOutput {
                     state: "deleted".to_owned(),
                     resource_summary: None,
@@ -3435,7 +3488,8 @@ impl EpochCoordinator {
             .map_or(stop_deadline, |existing| existing.min(stop_deadline));
         original.stop_deadline = Some(effective_deadline);
         let original = original.clone();
-        let resource_summary = match self.stop_original(&original, name, rejected_create_absent) {
+        let resource_summary =
+            match self.stop_original(&original, name, rejected_create_absent, cancel) {
             Ok(summary) => summary,
             Err(stage) => {
                 eprintln!("nanohost Sandbox stop pending: {stage}");
@@ -3486,11 +3540,14 @@ impl EpochCoordinator {
         original: &SandboxIncarnation,
         name: &str,
         rejected_create_absent: bool,
+        cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
     ) -> Result<Option<serde_json::Value>, std::borrow::Cow<'static, str>> {
         let deadline = original
             .stop_deadline
             .ok_or("original Sandbox stop allowance unavailable")?;
-        if Instant::now() >= deadline {
+        if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst))
+            || Instant::now() >= deadline
+        {
             return Err("original Sandbox stop allowance ended".into());
         }
         let ingress = self
@@ -3509,8 +3566,12 @@ impl EpochCoordinator {
         // Closing is the first native cut and is monotonic across retries.
         let admitted = tokio::task::block_in_place(|| {
             let mut joined = ingress.close(name)?;
-            while joined.is_none() && Instant::now() < deadline {
-                let wait = Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now()));
+            while joined.is_none()
+                && Instant::now() < deadline
+                && !cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst))
+            {
+                let wait = Duration::from_millis(20)
+                    .min(deadline.saturating_duration_since(Instant::now()));
                 if wait.is_zero() {
                     break;
                 }
@@ -3530,8 +3591,7 @@ impl EpochCoordinator {
         }
         let containers = tokio::task::block_in_place(|| {
             self.runtime.block_on(async {
-                tokio::time::timeout_at(
-                    deadline.into(),
+                race_cancel_deadline(
                     crate::sandbox_stop::StopContainers::observe(
                         self.image_backend.docker_socket(),
                         name,
@@ -3540,6 +3600,8 @@ impl EpochCoordinator {
                         #[cfg(test)]
                         self.fixture_stop_cgroup_root.as_deref(),
                     ),
+                    deadline,
+                    cancel,
                 )
                 .await
                 .map_err(|_| "original Sandbox stop allowance ended")?
@@ -3580,7 +3642,11 @@ impl EpochCoordinator {
             sources.require_carrier_absent(&self.run_root, name)?;
         }
         tokio::task::block_in_place(|| {
-            self.runtime.block_on(containers.remove_and_prove(deadline))
+            self.runtime.block_on(async {
+                race_cancel_deadline(containers.remove_and_prove(deadline), deadline, cancel)
+                    .await
+                    .map_err(|_| "original Sandbox stop allowance ended")?
+            })
         })?;
         if Instant::now() >= deadline {
             return Err("original Sandbox stop allowance ended".into());
@@ -3589,10 +3655,14 @@ impl EpochCoordinator {
         // Provider names are bound to the original incarnation as well.
         if let Some(row) = self.live_sandboxes.get_mut(&original.id) && !row.providers.is_empty() {
             tokio::task::block_in_place(|| self.runtime.block_on(async {
-                tokio::time::timeout_at(
-                    deadline.into(), self.client.remove_static_providers(&row.providers),
-                ).await.map_err(|_| "Sandbox Provider cleanup unproved")?
-                    .map_err(|_| "Sandbox Provider cleanup unproved")
+                race_cancel_deadline(
+                    self.client.remove_static_providers(&row.providers),
+                    deadline,
+                    cancel,
+                )
+                .await
+                .map_err(|_| "Sandbox Provider cleanup unproved")?
+                .map_err(|_| "Sandbox Provider cleanup unproved")
             }))?;
             row.providers.clear();
         }
@@ -3607,10 +3677,13 @@ impl EpochCoordinator {
         original: &SandboxIncarnation,
         name: &str,
         stop_deadline: Instant,
+        cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
     ) -> Result<(), &'static str> {
         use crate::openshell_address::BoundAddress;
 
-        if Instant::now() >= stop_deadline {
+        if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst))
+            || Instant::now() >= stop_deadline
+        {
             return Err("original Sandbox stop re-proof allowance ended");
         }
         let admitted = self
@@ -3635,37 +3708,41 @@ impl EpochCoordinator {
         let native = original.native_id.as_deref();
         tokio::task::block_in_place(|| {
             self.runtime.block_on(async {
-                tokio::time::timeout_at(tokio::time::Instant::from_std(stop_deadline), async {
-                    if native.is_none() {
-                        // The stopped owner can lack a native ID only after a proved Create rejection.
-                        if !admitted.is_empty() {
-                            return Err("rejected Create has retained Docker mutations");
+                race_cancel_deadline(
+                    async {
+                        if native.is_none() {
+                            // The stopped owner can lack a native ID only after a proved Create rejection.
+                            if !admitted.is_empty() {
+                                return Err("rejected Create has retained Docker mutations");
+                            }
+                            let scope = self.incarnation_scope();
+                            let mut rows = [self.incarnation_row(original)];
+                            let address = BoundAddress::from_rows(scope, &mut rows, &original.id)
+                                .map_err(|_| "rejected Create stop address conflicts")?;
+                            if self
+                                .client
+                                .observe_create_rejection_scope(&address)
+                                .await?
+                                .is_some()
+                            {
+                                return Err("rejected Create is present in Gateway inventory");
+                            }
                         }
-                        let scope = self.incarnation_scope();
-                        let mut rows = [self.incarnation_row(original)];
-                        let address = BoundAddress::from_rows(scope, &mut rows, &original.id)
-                            .map_err(|_| "rejected Create stop address conflicts")?;
-                        if self
-                            .client
-                            .observe_create_rejection_scope(&address)
-                            .await?
-                            .is_some()
-                        {
-                            return Err("rejected Create is present in Gateway inventory");
-                        }
-                    }
-                    crate::sandbox_stop::StopContainers::observe(
-                        self.image_backend.docker_socket(),
-                        name,
-                        native,
-                        admitted,
-                        #[cfg(test)]
-                        self.fixture_stop_cgroup_root.as_deref(),
-                    )
-                    .await?
-                    .prove_absent()
-                    .await
-                })
+                        crate::sandbox_stop::StopContainers::observe(
+                            self.image_backend.docker_socket(),
+                            name,
+                            native,
+                            admitted,
+                            #[cfg(test)]
+                            self.fixture_stop_cgroup_root.as_deref(),
+                        )
+                        .await?
+                        .prove_absent()
+                        .await
+                    },
+                    stop_deadline,
+                    cancel,
+                )
                 .await
                 .map_err(|_| "original Sandbox stop re-proof allowance ended")?
             })
@@ -4681,6 +4758,7 @@ impl EpochCoordinator {
     }
 
     /// Consumes sealed private material without creating any Worker-readable file.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn import_static_provider_before(
         &mut self,
         sandbox: &SandboxRef,
@@ -4689,6 +4767,8 @@ impl EpochCoordinator {
         entry: &crate::sandbox_bridge::ImportEntry,
         metadata: &serde_json::Value,
         deadline: Instant,
+        cancelled: &AtomicBool,
+        notify: &tokio::sync::Notify,
     ) -> Result<serde_json::Value, &'static str> {
         use crate::openshell_provider::ProviderRefusal;
         let mut binding = crate::openshell_provider_delivery::prepare_static_binding(metadata)
@@ -4757,16 +4837,17 @@ impl EpochCoordinator {
         } else {
             providers.push(binding.clone());
         }
-        if Instant::now() >= deadline {
+        if cancelled.load(Ordering::SeqCst) || Instant::now() >= deadline {
             return Err("reference.import failed or unknown");
         }
         let effective = deadline.min(Instant::now() + Duration::from_secs(90));
         let result = tokio::task::block_in_place(|| {
             self.runtime.block_on(async {
-                tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(effective),
+                race_cancel_deadline(
                     self.client
                         .activate_static_provider(sandbox, &prior, &binding, material),
+                    effective,
+                    Some((cancelled, notify)),
                 )
                 .await
                 .unwrap_or(Err(ProviderRefusal::NativeUnproved))
@@ -4782,12 +4863,129 @@ impl EpochCoordinator {
         }
     }
 
+    /// Imports one verified file or directory bounded by `deadline` and cancellable mid-stream (G4, G8).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn import_reference_cancellable_before(
+        &mut self,
+        sandbox: &SandboxRef,
+        request_id: &str,
+        slot: &str,
+        relative_path: &Path,
+        entry: &crate::sandbox_bridge::ImportEntry,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+        notify: &tokio::sync::Notify,
+    ) -> Result<EffectCarriage, &'static str> {
+        if matches!(slot, "runtime-credential" | "runtime-credential-replace") {
+            if cancelled.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                return Err("reference.import failed or unknown");
+            }
+            return self
+                .import_credential(sandbox, request_id, slot, relative_path, entry)
+                .map_err(|_| self.cleanup_failed_reference_import(sandbox));
+        }
+        let (sha256, byte_length, kind) = match entry {
+            crate::sandbox_bridge::ImportEntry::File { executable, file } => (
+                file.digest(),
+                file.length(),
+                FileEffectKind::ImportReference {
+                    executable: *executable,
+                },
+            ),
+            crate::sandbox_bridge::ImportEntry::Directory => {
+                ("", 0, FileEffectKind::ImportDirectory)
+            }
+        };
+        let request = FileEffectRequest {
+            artifact_submission: false,
+            request_id: request_id.to_string(),
+            sandbox_id: sandbox.name.clone(),
+            slot: slot.to_string(),
+            relative_path: relative_path.to_path_buf(),
+            sha256: sha256.to_string(),
+            byte_length,
+            kind,
+            presence: FileEffectPresence::Required,
+        };
+        request
+            .validate()
+            .map_err(|_| "reference.import request rejected")?;
+        let mut source = match entry {
+            crate::sandbox_bridge::ImportEntry::File { file, .. } => {
+                match read_import_staging(file, &request) {
+                    Ok(source) => Some(source),
+                    Err(_) => {
+                        return Err(self.cleanup_failed_reference_import(sandbox));
+                    }
+                }
+            }
+            crate::sandbox_bridge::ImportEntry::Directory => None,
+        };
+        let mut empty_source = std::io::empty();
+        let source: &mut dyn std::io::Read = match source.as_mut() {
+            Some(source) => source,
+            None => &mut empty_source,
+        };
+        let command = match request.helper_command() {
+            Ok(command) => command,
+            Err(_) => {
+                return Err(self.cleanup_failed_reference_import(sandbox));
+            }
+        };
+        let expected = if kind == FileEffectKind::ImportDirectory {
+            String::new()
+        } else {
+            format!("{} {}\n", request.sha256, request.byte_length)
+        };
+        let mut acknowledgement = Vec::new();
+        let result = tokio::task::block_in_place(|| {
+            self.runtime.block_on(race_cancel_deadline(
+                self.client.exec_sandbox_interactive(
+                    &sandbox.name,
+                    &command,
+                    source,
+                    byte_length as usize,
+                    &mut acknowledgement,
+                    expected.len(),
+                ),
+                deadline,
+                Some((cancelled, notify)),
+            ))
+        });
+        match result {
+            Ok(Ok(result))
+                if result.exit_status == 0 && acknowledgement == expected.as_bytes() =>
+            {
+                let carriage = EffectCarriage::reference(
+                    &request.request_id,
+                    &format!(
+                        "sandbox://{}/{}/{}",
+                        self.incarnation_id_for_name(&sandbox.name)
+                            .ok_or("import subject unproved")?,
+                        request.slot,
+                        request.relative_path.display()
+                    ),
+                    request.byte_length,
+                );
+                carriage.map_err(|_| self.cleanup_failed_reference_import(sandbox))
+            }
+            Ok(Ok(_)) => {
+                eprintln!("stage=reference-import outcome=stdout-acknowledgement");
+                Err(self.cleanup_failed_reference_import(sandbox))
+            }
+            Ok(Err(_)) => Err(self.cleanup_failed_reference_import(sandbox)),
+            // Cancelled or deadline-aborted after contact: stream dropped immediately, outcome Unknown (G8, GS-8).
+            Err(_) => Err("reference.import failed or unknown"),
+        }
+    }
+
     /// Imports one verified file or declared directory into the current ready sandbox.
     ///
     /// # Errors
     ///
     /// Returns a bounded failure after exact sandbox cleanup; an unproved delete
     /// fences the epoch through the existing lifecycle owner.
+    #[allow(dead_code)]
     pub fn import_reference(
         &mut self,
         sandbox: &SandboxRef,
