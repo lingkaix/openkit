@@ -12,6 +12,7 @@ import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
 import type { FsStore, TerminalTurnPublication } from '../lib/store.js';
 import type { SchedulerWorkerStorageChoice } from '../scheduler-records.js';
 import type { PreparedHarnessLoginSelection } from './harness-login-selection.js';
+import type { ExecutableThreadSessionPlan } from './native-resume-selection.js';
 
 type Agent = z.infer<typeof AgentSchema>;
 
@@ -301,6 +302,8 @@ export interface PreparedLaunchForTurn {
   readonly replacementRequired: boolean;
   /** Exact SessionCompatibilityKey that the lease and final AEP must retain. */
   readonly sessionCompatibilityKey: string;
+  /** Single Thread session plan frozen from one Workspace read snapshot. */
+  readonly sessionPlan?: ExecutableThreadSessionPlan;
 }
 
 /** Post-dispatch input for exact AgentSession revalidation and replacement commit. */
@@ -348,6 +351,8 @@ export interface TurnStartRuntimeContext {
   sandboxBindingRef?: string;
   /** Exact preparation SessionCompatibilityKey committed to the execution attempt. */
   sessionCompatibilityKey?: string;
+  /** Single Thread session plan carried by value from preparation to materialization. */
+  sessionPlan?: ExecutableThreadSessionPlan;
   /** Host-local worker working directory selected for this turn. */
   workspaceCwd?: string | null;
   /** Exact retained-storage choice captured with scheduler admission. */

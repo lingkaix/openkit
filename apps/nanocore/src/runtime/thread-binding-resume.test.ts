@@ -15,7 +15,7 @@ import {
 import { admitTestThreadRun } from '../test-support/thread-session-report.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import { resolveAgentEnvironmentPackage } from './agent-environment.js';
-import { selectThreadNativeResumeSource } from './native-resume-selection.js';
+import { selectThreadSessionPlan } from './native-resume-selection.js';
 
 vi.mock('./agent-environment.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./agent-environment.js')>();
@@ -36,8 +36,10 @@ it('D20 follows the reporting run across tied and reversed clocks and ignores a 
   const agentId = 'agent_opencode_server';
   const agentSetup = createTestAgentSetup({ agentId, adapter: 'opencode' });
   const selected = { agentId, runtimeKind: agentSetup.manifest.runtime.kind, adapter: 'opencode' };
-  const resume = () =>
-    selectThreadNativeResumeSource(threadId, testEntityId('launch', 'successor'), selected, db);
+  const resume = () => {
+    const plan = selectThreadSessionPlan(threadId, selected, db);
+    return plan.mode === 'resume' ? plan.resumeSource : null;
+  };
   const digest = 'a'.repeat(64);
   const launch = async (key: string, createdAt: string) => {
     const id = testEntityId('launch', key);
@@ -66,6 +68,7 @@ it('D20 follows the reporting run across tied and reversed clocks and ignores a 
     await recordAgentEnvironmentPackageSnapshot(db, { environmentPackage, createdAt });
     return {
       id,
+      turnId: turn.id,
       storage,
       ...admitTestThreadRun(db, threadId, turn.id, id, {
         environmentPackageSnapshotId: environmentPackage.snapshotId,
@@ -87,14 +90,12 @@ it('D20 follows the reporting run across tied and reversed clocks and ignores a 
     latest.report(digest);
     latest.finish();
     expect(resume()).toMatchObject({ id: latest.id, retainedStorage: latest.storage });
-    expect(
-      selectThreadNativeResumeSource(
-        threadId,
-        testEntityId('launch', 'successor'),
-        { ...selected, adapter: 'codex' },
-        db
-      )
-    ).toBeNull();
+    expect(selectThreadSessionPlan(threadId, { ...selected, adapter: 'codex' }, db)).toMatchObject({
+      mode: 'fresh',
+      reason: 'agent_or_adapter_switch',
+      resumeSource: null,
+      sourceReportRunId: `run-${latest.turnId}`,
+    });
   } finally {
     await disposeTestStore(dataRoot, db, coreDb);
   }

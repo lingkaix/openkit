@@ -724,6 +724,7 @@ async function dispatchSchedulerAdmission(
       subscriptionAccounts: input.subscriptionAccounts,
       requestId: entry.requestId,
       sessionCompatibilityKey: prepared.sessionCompatibilityKey,
+      ...(prepared.sessionPlan ? { sessionPlan: prepared.sessionPlan } : {}),
       ...(loginSelection ? { harnessLoginSelection: loginSelection } : {}),
       store: input.store,
       threadId: entry.threadId,

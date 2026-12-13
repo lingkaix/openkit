@@ -91,6 +91,8 @@ export interface StartTurnInput
   sandboxBindingRef?: string;
   /** Exact preparation SessionCompatibilityKey committed to the execution attempt. */
   sessionCompatibilityKey?: string;
+  /** Single Thread session plan carried by value from preparation to materialization. */
+  sessionPlan?: import('./native-resume-selection.js').ExecutableThreadSessionPlan;
   /** File-backed store for workspace and turn records. */
   store: FsStore;
   /** Thread id that owns the turn. */
@@ -440,6 +442,7 @@ export async function startTurn(input: StartTurnInput): Promise<TurnHandle> {
     ...(input.sessionCompatibilityKey
       ? { sessionCompatibilityKey: input.sessionCompatibilityKey }
       : {}),
+    ...(input.sessionPlan ? { sessionPlan: input.sessionPlan } : {}),
     triggerActor: input.triggerActor,
     ...(input.sandboxBindingRef ? { sandboxBindingRef: input.sandboxBindingRef } : {}),
     ...(input.workspaceDataSourceCatalog

@@ -85,26 +85,15 @@ export function readPublishedTurnRun(
   return readTurnSandboxRun(handle.sqlite, address);
 }
 
-/** Read the immutable report even when a later T1 is still waiting for its first digest. */
-export function readThreadResumeProof(
+/** Reads one exact immutable session report by run ID without reading the mutable Thread binding. */
+export function readThreadResumeProofByRunId(
   source: Database.Database | WorkspaceDb,
   workspaceId: string,
-  threadId: string
+  threadId: string,
+  runId: string
 ) {
   const sqlite = resumeProofSqlite(source, workspaceId);
-  const thread = drizzle(sqlite)
-    .select({ recordJson: controlThreads.recordJson })
-    .from(controlThreads)
-    .where(and(eq(controlThreads.id, threadId), eq(controlThreads.workspaceId, workspaceId)))
-    .get();
-  if (!thread) throw new Error('Resume requires the admitted Thread.');
-  const binding = parseRecordObject(thread.recordJson).threadBinding as
-    | ThreadBindingFact
-    | undefined;
-  if (!binding || binding.sessionRef === null) return null;
-  const runId = binding.priorRunReport?.runId;
-  if (!binding.currentRun || !runId || !/^sha256:[0-9a-f]{64}$/.test(binding.sessionRef))
-    throw new Error('The Thread has no matching session report.');
+  if (!runId) throw new Error('The Thread has no matching session report.');
   const original = readDurableOriginalCommitByKey(sqlite, `turn-session-report:${runId}`);
   if (
     original?.ownerModule !== 'History' ||
@@ -125,9 +114,9 @@ export function readThreadResumeProof(
   if (
     report.turnId !== turnId ||
     report.runId !== runId ||
-    report.harnessKind !== binding.harnessKind ||
-    reservation.harnessKind !== binding.harnessKind ||
-    report.sessionRef !== binding.sessionRef ||
+    typeof report.sessionRef !== 'string' ||
+    !/^sha256:[0-9a-f]{64}$/.test(report.sessionRef) ||
+    report.harnessKind !== reservation.harnessKind ||
     report.participantId !== participantId ||
     report.dbGeneration !== reservation.dbGeneration ||
     report.incarnationId !== reservation.incarnationId ||
@@ -138,12 +127,79 @@ export function readThreadResumeProof(
   )
     throw new Error('The Thread session disagrees with the reporting launch.');
   return {
-    harnessKind: binding.harnessKind,
+    harnessKind: reservation.harnessKind,
     turnId,
     ...launch,
     runId,
-    nativeHandleDigest: binding.sessionRef.slice(7),
+    sessionRef: report.sessionRef,
+    nativeHandleDigest: report.sessionRef.slice(7),
+    participantId,
+    incarnationId: reservation.incarnationId,
+    harnessInstanceId: reservation.harnessInstanceId,
+    bindingId: reservation.bindingId,
   };
+}
+
+/** Read the immutable report even when a later T1 is still waiting for its first digest. */
+export function readThreadResumeProof(
+  source: Database.Database | WorkspaceDb,
+  workspaceId: string,
+  threadId: string
+) {
+  const sqlite = resumeProofSqlite(source, workspaceId);
+  const thread = drizzle(sqlite)
+    .select({ recordJson: controlThreads.recordJson })
+    .from(controlThreads)
+    .where(and(eq(controlThreads.id, threadId), eq(controlThreads.workspaceId, workspaceId)))
+    .get();
+  if (!thread) throw new Error('Resume requires the admitted Thread.');
+  const binding = parseRecordObject(thread.recordJson).threadBinding as
+    | ThreadBindingFact
+    | undefined;
+  if (!binding) return null;
+  if (typeof binding.harnessKind !== 'string' || !binding.harnessKind) {
+    throw new Error('The Thread binding has an invalid harnessKind.');
+  }
+  if (binding.sessionRef === null) {
+    if (binding.priorRunReport != null) {
+      throw new Error('The Thread binding has a priorRunReport without a sessionRef.');
+    }
+    return null;
+  }
+  const runId = binding.priorRunReport?.runId;
+  if (!binding.currentRun || !runId || !/^sha256:[0-9a-f]{64}$/.test(binding.sessionRef))
+    throw new Error('The Thread has no matching session report.');
+  const proof = readThreadResumeProofByRunId(sqlite, workspaceId, threadId, runId);
+  if (proof.harnessKind !== binding.harnessKind || proof.sessionRef !== binding.sessionRef) {
+    throw new Error('The Thread session disagrees with the reporting launch.');
+  }
+  return proof;
+}
+
+/** Reads the current Thread binding and verified resume proof in one SQLite snapshot. */
+export function readThreadContinuitySnapshot(
+  source: Database.Database | WorkspaceDb,
+  workspaceId: string,
+  threadId: string
+) {
+  const sqlite = resumeProofSqlite(source, workspaceId);
+  return readSingleFileSnapshot(sqlite, () => {
+    const thread = drizzle(sqlite)
+      .select({ revision: controlThreads.revision, recordJson: controlThreads.recordJson })
+      .from(controlThreads)
+      .where(and(eq(controlThreads.id, threadId), eq(controlThreads.workspaceId, workspaceId)))
+      .get();
+    if (!thread) throw new Error('Resume requires the admitted Thread.');
+    const binding = parseRecordObject(thread.recordJson).threadBinding as
+      | ThreadBindingFact
+      | undefined;
+    const proof = readThreadResumeProof(sqlite, workspaceId, threadId);
+    return {
+      threadRevision: thread.revision,
+      binding: binding ?? null,
+      proof,
+    };
+  });
 }
 
 /** The deciding Native cleanup reads absence of this exact T1 on the admitted Workspace. */

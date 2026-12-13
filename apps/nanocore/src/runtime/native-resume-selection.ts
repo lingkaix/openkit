@@ -1,36 +1,256 @@
+import { isDeepStrictEqual } from 'node:util';
 import { TurnStartValidationError } from '../operation-error.js';
 import type { WorkspaceDb } from '../storage/db.js';
-import { readThreadResumeProof } from '../storage/work-turn-admission-read.js';
+import { readSingleFileSnapshot } from '../storage/lifecycle-commit-p03.js';
+import { readThreadContinuitySnapshot } from '../storage/work-turn-admission-read.js';
 import { findNamedAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 
-/** D20 selects exactly one reported launch. A preparation or a clock change cannot move the binding. */
-export function selectThreadNativeResumeSource(
+export interface ThreadSessionSelectionTarget {
+  readonly agentId: string;
+  readonly runtimeKind: string;
+  readonly adapter: string;
+}
+
+export interface ThreadRetainedStorageFact {
+  readonly storageRef: string;
+  readonly workSlotRef: string;
+  readonly attachmentGeneration: number;
+}
+
+export interface ThreadContinuityBasis {
+  readonly harnessKind: string | null;
+  readonly currentRun: string | null;
+  readonly reportingRunId: string | null;
+  readonly sourceLaunchId: string | null;
+  readonly packageSnapshotId: string | null;
+  readonly sessionRef: string | null;
+  readonly nativeHandleDigest: string | null;
+  readonly retainedStorage: ThreadRetainedStorageFact | null;
+  readonly priorAgentId: string | null;
+  readonly priorRuntimeKind: string | null;
+}
+
+export interface ThreadNativeResumeSource {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly runId: string;
+  readonly environmentPackageSnapshotId: string;
+  readonly retainedStorage: ThreadRetainedStorageFact;
+  readonly nativeHandleDigest: string;
+  readonly participantId: string;
+  readonly incarnationId: string;
+  readonly harnessInstanceId: string;
+  readonly bindingId: string;
+}
+
+export interface ThreadBindResident {
+  readonly launchId: string;
+  readonly runId: string;
+  readonly agentId: string;
+  readonly nativeHandleDigest: string | null;
+  readonly retainedStorage: ThreadRetainedStorageFact | null;
+}
+
+export type ThreadSessionPlan =
+  | {
+      readonly mode: 'fresh';
+      readonly reason: 'no_prior_report' | 'agent_or_adapter_switch';
+      readonly observedBasis: ThreadContinuityBasis;
+      readonly requestedSession: null;
+      readonly sourceReportRunId: string | null;
+      readonly resumeSource: null;
+    }
+  | {
+      readonly mode: 'resume';
+      readonly observedBasis: ThreadContinuityBasis;
+      readonly requestedSession: string;
+      readonly sourceReportRunId: string;
+      readonly resumeSource: ThreadNativeResumeSource;
+    }
+  | {
+      readonly mode: 'bind';
+      readonly observedBasis: ThreadContinuityBasis;
+      readonly requestedSession: string;
+      readonly sourceReportRunId: string;
+      readonly residentLaunchId: string;
+      readonly resumeSource: ThreadNativeResumeSource;
+    }
+  | {
+      readonly mode: 'refuse';
+      readonly reason:
+        | 'workspace_unavailable'
+        | 'missing_thread'
+        | 'incomplete_binding_evidence'
+        | 'missing_or_corrupt_report'
+        | 'incomplete_package_evidence'
+        | 'bind_resident_mismatch';
+      readonly message: string;
+    };
+
+export type ExecutableThreadSessionPlan = Exclude<ThreadSessionPlan, { readonly mode: 'refuse' }>;
+
+/** Resolves a live resident BIND against an already-verified snapshot plan without re-reading SQLite. */
+export function bindLiveResidentToSessionPlan(
+  plan: ThreadSessionPlan,
+  selected: ThreadSessionSelectionTarget,
+  liveResident: ThreadBindResident
+): ThreadSessionPlan {
+  if (plan.mode === 'refuse') return plan;
+  if (plan.mode !== 'resume') {
+    return {
+      mode: 'refuse',
+      reason: 'bind_resident_mismatch',
+      message: 'The Thread session report, native handle or storage attachment is unproved.',
+    };
+  }
+  if (
+    liveResident.launchId !== plan.resumeSource.id ||
+    liveResident.agentId !== selected.agentId ||
+    liveResident.nativeHandleDigest === null ||
+    liveResident.nativeHandleDigest !== plan.resumeSource.nativeHandleDigest ||
+    !liveResident.retainedStorage ||
+    !isDeepStrictEqual(liveResident.retainedStorage, plan.resumeSource.retainedStorage)
+  ) {
+    return {
+      mode: 'refuse',
+      reason: 'bind_resident_mismatch',
+      message: 'The Thread session report, native handle or storage attachment is unproved.',
+    };
+  }
+  return {
+    mode: 'bind',
+    observedBasis: plan.observedBasis,
+    requestedSession: plan.requestedSession,
+    sourceReportRunId: plan.sourceReportRunId,
+    residentLaunchId: liveResident.launchId,
+    resumeSource: plan.resumeSource,
+  };
+}
+
+/**
+ * Computes one closed Thread session plan from a single Workspace read snapshot.
+ * Broken, partial or contradicting evidence always returns `refuse`, never `fresh`.
+ */
+export function selectThreadSessionPlan(
   threadId: string,
-  successorId: string | null,
-  selected: { readonly agentId: string; readonly runtimeKind: string; readonly adapter: string },
-  workspaceDb: WorkspaceDb | null
-) {
-  if (!workspaceDb) return null;
-  try {
-    const proof = readThreadResumeProof(workspaceDb.sqlite, workspaceDb.workspaceId, threadId);
-    if (!proof || proof.harnessKind !== selected.adapter) return null;
-    if (proof.launchId === successorId) return null;
-    const snapshot = findNamedAgentEnvironmentPackageSnapshot(
-      workspaceDb,
-      workspaceDb.workspaceId,
-      proof.launchId,
-      proof.packageSnapshotId
-    );
+  selected: ThreadSessionSelectionTarget,
+  workspaceDb: WorkspaceDb | null,
+  liveResident?: ThreadBindResident | null
+): ThreadSessionPlan {
+  if (!workspaceDb) {
+    return {
+      mode: 'refuse',
+      reason: 'workspace_unavailable',
+      message: 'The Thread session report, native handle or storage attachment is unproved.',
+    };
+  }
+  return readSingleFileSnapshot(workspaceDb.sqlite, () => {
+    let continuity: ReturnType<typeof readThreadContinuitySnapshot>;
+    try {
+      continuity = readThreadContinuitySnapshot(workspaceDb, workspaceDb.workspaceId, threadId);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : '';
+      const reason = msg.includes('admitted Thread')
+        ? 'missing_thread'
+        : msg.includes('binding')
+          ? 'incomplete_binding_evidence'
+          : 'missing_or_corrupt_report';
+      return {
+        mode: 'refuse',
+        reason,
+        message: 'The Thread session report, native handle or storage attachment is unproved.',
+      };
+    }
+
+    const { binding, proof } = continuity;
+    if (!proof) {
+      const observedBasis: ThreadContinuityBasis = {
+        harnessKind: binding?.harnessKind ?? null,
+        currentRun: binding?.currentRun ?? null,
+        reportingRunId: null,
+        sourceLaunchId: null,
+        packageSnapshotId: null,
+        sessionRef: null,
+        nativeHandleDigest: null,
+        retainedStorage: null,
+        priorAgentId: null,
+        priorRuntimeKind: null,
+      };
+      const freshPlan: ThreadSessionPlan = {
+        mode: 'fresh',
+        reason: 'no_prior_report',
+        observedBasis,
+        requestedSession: null,
+        sourceReportRunId: null,
+        resumeSource: null,
+      };
+      return liveResident
+        ? bindLiveResidentToSessionPlan(freshPlan, selected, liveResident)
+        : freshPlan;
+    }
+
+    let snapshot: ReturnType<typeof findNamedAgentEnvironmentPackageSnapshot>;
+    try {
+      snapshot = findNamedAgentEnvironmentPackageSnapshot(
+        workspaceDb,
+        workspaceDb.workspaceId,
+        proof.launchId,
+        proof.packageSnapshotId
+      );
+    } catch {
+      return {
+        mode: 'refuse',
+        reason: 'incomplete_package_evidence',
+        message: 'The Thread session report, native handle or storage attachment is unproved.',
+      };
+    }
     if (
       !snapshot ||
       snapshot.turnId !== proof.turnId ||
       snapshot.threadId !== threadId ||
       snapshot.snapshot.control.adapter.targetRuntime !== proof.harnessKind
-    )
-      throw new Error('Incomplete native resume evidence.');
-    if (snapshot.agentId !== selected.agentId || snapshot.runtimeKind !== selected.runtimeKind)
-      return null;
-    return {
+    ) {
+      return {
+        mode: 'refuse',
+        reason: 'incomplete_package_evidence',
+        message: 'The Thread session report, native handle or storage attachment is unproved.',
+      };
+    }
+
+    const observedBasis: ThreadContinuityBasis = {
+      harnessKind: proof.harnessKind,
+      currentRun: binding?.currentRun ?? null,
+      reportingRunId: proof.runId,
+      sourceLaunchId: proof.launchId,
+      packageSnapshotId: proof.packageSnapshotId,
+      sessionRef: proof.sessionRef,
+      nativeHandleDigest: proof.nativeHandleDigest,
+      retainedStorage: proof.retainedStorage,
+      priorAgentId: snapshot.agentId,
+      priorRuntimeKind: snapshot.runtimeKind,
+    };
+
+    if (
+      proof.harnessKind !== selected.adapter ||
+      snapshot.agentId !== selected.agentId ||
+      snapshot.runtimeKind !== selected.runtimeKind
+    ) {
+      const switchPlan: ThreadSessionPlan = {
+        mode: 'fresh',
+        reason: 'agent_or_adapter_switch',
+        observedBasis,
+        requestedSession: null,
+        sourceReportRunId: proof.runId,
+        resumeSource: null,
+      };
+      return liveResident
+        ? bindLiveResidentToSessionPlan(switchPlan, selected, liveResident)
+        : switchPlan;
+    }
+
+    const resumeSource: ThreadNativeResumeSource = {
       id: proof.launchId,
       workspaceId: workspaceDb.workspaceId,
       threadId,
@@ -39,12 +259,32 @@ export function selectThreadNativeResumeSource(
       environmentPackageSnapshotId: proof.packageSnapshotId,
       retainedStorage: proof.retainedStorage,
       nativeHandleDigest: proof.nativeHandleDigest,
+      participantId: proof.participantId,
+      incarnationId: proof.incarnationId,
+      harnessInstanceId: proof.harnessInstanceId,
+      bindingId: proof.bindingId,
     };
-  } catch {
-    throw new TurnStartValidationError(
-      'recovery_required',
-      'The Thread session report, native handle or storage attachment is unproved.',
-      409
-    );
+
+    const resumePlan: ThreadSessionPlan = {
+      mode: 'resume',
+      observedBasis,
+      requestedSession: proof.sessionRef,
+      sourceReportRunId: proof.runId,
+      resumeSource,
+    };
+
+    return liveResident
+      ? bindLiveResidentToSessionPlan(resumePlan, selected, liveResident)
+      : resumePlan;
+  });
+}
+
+/** Converts a refused Thread session plan into the canonical recovery_required validation error. */
+export function requireExecutableThreadSessionPlan(
+  plan: ThreadSessionPlan
+): ExecutableThreadSessionPlan {
+  if (plan.mode === 'refuse') {
+    throw new TurnStartValidationError('recovery_required', plan.message, 409);
   }
+  return plan;
 }

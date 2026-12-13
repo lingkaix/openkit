@@ -165,6 +165,7 @@ import {
 } from '../storage/db.js';
 import { workspaceDbPath } from '../storage/fs-layout.js';
 import { retrieveWorkspaceKnowledge } from '../storage/index-rebuild.js';
+import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
 import {
   applyMigrations as applyCoreMigrations,
   applyScopedMigrations,
@@ -177,6 +178,7 @@ import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-le
 import { nanoHostWorkerLineage } from '../storage/nanohost-worker-binding.js';
 import { readRetrievalTrace, retrievalTraceRelativePath } from '../storage/retrieval-traces.js';
 import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
+import { recordSandboxTurnSessionReport } from '../storage/work-lifecycle-native.js';
 import { readWorkObservations } from '../storage/work-observations.js';
 import { readThreadResumeProof } from '../storage/work-turn-admission-read.js';
 import { launchesRoot, nativeProductScope } from '../storage/workspace-file-records.js';
@@ -996,7 +998,7 @@ async function recordEarlierWorkerRun(
   store: FsStore,
   launchId: string,
   options: {
-    digest?: string | null;
+    digest?: string | null | false;
     createdAt?: string;
     threadId?: string;
     storage?: { storageRef: string; workSlotRef: string; attachmentGeneration?: number };
@@ -1037,14 +1039,16 @@ async function recordEarlierWorkerRun(
       attachmentGeneration: 1,
       ...options.storage,
     };
-    const run = admitTestThreadRun(db, threadId, turn.id, launchId, {
-      harnessKind: 'codex',
-      attemptId: testEntityId('attempt', turn.id),
-      environmentPackageSnapshotId: environmentPackage.snapshotId,
-      retainedStorage,
-    });
-    if (options.digest) run.report(options.digest);
-    run.finish();
+    if (options.digest !== false) {
+      const run = admitTestThreadRun(db, threadId, turn.id, launchId, {
+        harnessKind: 'codex',
+        attemptId: testEntityId('attempt', turn.id),
+        environmentPackageSnapshotId: environmentPackage.snapshotId,
+        retainedStorage,
+      });
+      if (options.digest) run.report(options.digest);
+      run.finish();
+    }
     return {
       workspaceId,
       threadId,
@@ -2727,7 +2731,12 @@ describe('WorkerGovernanceTurnExecutor', () => {
       const threadId = 'th_00000000-0000-7000-8000-000000000001';
       recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: LOCAL_USER_ID });
       const launchId = testEntityId('launch', 'predecessor');
-      const prior = await recordEarlierWorkerRun(coreDb, store, launchId);
+      const prior = await recordEarlierWorkerRun(
+        coreDb,
+        store,
+        launchId,
+        scenario === 'reuse' ? { digest: false } : {}
+      );
       const currentKey = sessionCompatibilityKeyFromPackage(prior.environmentPackage);
       const freshId = testEntityId('launch', 'successor');
       const current = () =>
@@ -2747,6 +2756,22 @@ describe('WorkerGovernanceTurnExecutor', () => {
       }
       if (scenario !== 'absent' && scenario !== 'occupied')
         await closeModeledParticipantAttempt(coreDb, prior.turnId);
+      const reuseDigest = 'a'.repeat(64);
+      if (scenario === 'reuse') {
+        const stagedStorage = current()!.retainedStorage!;
+        const wsDb = openTestWorkspaceDb(coreDb);
+        try {
+          const reuseRun = admitTestThreadRun(wsDb, threadId, prior.turnId, launchId, {
+            harnessKind: 'codex',
+            attemptId: testEntityId('attempt', prior.turnId),
+            environmentPackageSnapshotId: prior.environmentPackage.snapshotId,
+            retainedStorage: stagedStorage,
+          });
+          reuseRun.finish();
+        } finally {
+          wsDb.sqlite.close();
+        }
+      }
       const activeThread =
         scenario === 'foreign Thread'
           ? (await store.createThread(workspaceId, 'Independent work')).id
@@ -2782,6 +2807,35 @@ describe('WorkerGovernanceTurnExecutor', () => {
           expect(input.launchId).toBe(launchId);
           if (input.reuseAllowed) {
             actions.push(input.environmentPackage ? 'inspect' : 'proof');
+            if (scenario === 'reuse' && !input.environmentPackage) {
+              mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+                sqlite
+                  .prepare(
+                    `UPDATE harness_handles
+                     SET native_handle_state = 'ready', native_handle_digest = ?
+                     WHERE launch_id = ?`
+                  )
+                  .run(reuseDigest, launchId)
+              );
+              const wsDb = openTestWorkspaceDb(coreDb);
+              try {
+                // Record the matching session report during surviving-proof handoff so BIND has a proved session.
+                const original = readDurableOriginalCommitByKey(
+                  wsDb.sqlite,
+                  `turn-admit:${prior.turnId}:1`
+                );
+                const intent = JSON.parse(original!.intentJson);
+                recordSandboxTurnSessionReport(wsDb.sqlite, {
+                  reservation: intent.sandboxAdmission,
+                  participantId: intent.sandboxParticipantId,
+                  sessionRef: `sha256:${reuseDigest}`,
+                  nativeReceipt: 'receipt',
+                  timestamp: new Date().toISOString(),
+                });
+              } finally {
+                wsDb.sqlite.close();
+              }
+            }
             if (scenario === 'reuse' || scenario === 'missing attachment')
               return 'reusable' as const;
             return scenario === 'sandbox-replacement-required'
