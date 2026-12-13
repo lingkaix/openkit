@@ -56,10 +56,8 @@ export function repairVaultSupply(db: CoreDb, cascade: (core: CoreDb, grantId: s
     FROM vault_injection_receipts WHERE revocation_status='active'
     UNION SELECT p.grant_id,p.grant_scope,p.grant_owner_id,p.grant_generation ${liveTokens}`)
     .all() as Derived[];
-  for (const row of vaultRows(
-    db,
-    'SELECT credential_writer_json AS writer FROM vault_references WHERE credential_writer_json IS NOT NULL'
-  )) {
+  const unavailableWorkspaceIds: string[] = [];
+  for (const row of vaultRows(db, { kind: 'repair-writers', unavailableWorkspaceIds })) {
     const writer = decodeVaultCredentialWriterJson(row.writer as string);
     if (writer.mode !== 'gateway' || writer.state === 'fenced') continue;
     const origin = receiptOrigin(db, writer.holder);
@@ -90,6 +88,7 @@ export function repairVaultSupply(db: CoreDb, cascade: (core: CoreDb, grantId: s
       repaired.add(row.grantId);
     }
   }
+  return unavailableWorkspaceIds;
 }
 
 /** Deletion seals evidence for every retired generation. It cannot attest that guest bytes were removed. */

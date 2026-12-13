@@ -185,11 +185,17 @@ function probe<T>(
 
 export function vaultRows(
   core: CoreDb,
-  sql: string,
+  query: string | { kind: 'repair-writers'; unavailableWorkspaceIds: string[] },
   params: readonly string[] = [],
   only?: VaultOwner,
   visit?: Visit
 ): QueryRow[] {
+  // Only Boot's writer discovery may report gaps. This query identifies work,
+  // never authority: repair still requires unique grant and reference reads.
+  const sql =
+    typeof query === 'string'
+      ? query
+      : 'SELECT credential_writer_json AS writer FROM vault_references WHERE credential_writer_json IS NOT NULL';
   const rows: QueryRow[] = [];
   for (const origin of only ? [vaultOrigin(core, only)] : vaultHomes(core)) {
     const found = probe(core, origin, (sqlite) => {
@@ -200,7 +206,11 @@ export function vaultRows(
       });
       return statement(sqlite, sql).all(...params) as Record<string, unknown>[];
     });
-    if (found === undefined) throw unavailable(core);
+    if (found === undefined) {
+      if (typeof query === 'string' || origin.scope !== 'workspace') throw unavailable(core);
+      query.unavailableWorkspaceIds.push(origin.id);
+      continue;
+    }
     if (found) for (const row of found) rows.push(located(origin, row));
   }
   return rows;

@@ -411,7 +411,9 @@ const bootResult = await runBootPhases({
           // File validation cannot query projections that still need their scoped migrations.
           FsStore.validateFileAuthority(dataRoot, serverWorkReader);
         });
-        await writer.vault(coreDb, 'supply-repair', {});
+        for (const workspaceId of await writer.vault(coreDb, 'supply-repair', {})) {
+          refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'database' });
+        }
         await resumeDeletedWorkspaceReaping(coreDb);
         vaultHomes = await prepareVaultHomes(coreDb, {
           closed: (id) => writer.isWorkspaceLifecycleClosed(dataRoot, id),

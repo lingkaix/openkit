@@ -2415,7 +2415,10 @@ export const ControlVaultResultSchema = z.discriminatedUnion('kind', [
     .strict(),
   z.object({ kind: z.literal('reference-rebind'), value: VaultReferenceRecordSchema }).strict(),
   z.object({ kind: z.literal('grant-create'), value: VaultGrantRecordSchema }).strict(),
-  z.strictObject({ kind: z.literal('supply-repair'), value: z.null() }),
+  z.strictObject({
+    kind: z.literal('supply-repair'),
+    value: z.array(z.string().refine((id): boolean => isEntityId('ws', id))),
+  }),
   z.object({ kind: z.literal('grant-revoke'), value: VaultGrantRecordSchema }).strict(),
   z
     .object({
@@ -2455,7 +2458,7 @@ export interface ControlVaultResultMap {
   'reference-login-state': VaultReferenceRecord;
   'reference-rebind': VaultReferenceRecord;
   'grant-create': VaultGrantRecord;
-  'supply-repair': null;
+  'supply-repair': string[];
   'grant-revoke': VaultGrantRecord;
   'grant-narrow': { revokedGrant: VaultGrantRecord; grant: VaultGrantRecord };
   'use-create': VaultUseRecord;
