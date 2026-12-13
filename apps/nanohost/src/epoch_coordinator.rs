@@ -1309,11 +1309,30 @@ pub(crate) struct ImageExecutorHandle {
 
 impl ImageExecutorHandle {
     /// Runs `image.acquire` natively async for registry pulls and on `spawn_blocking` for Docker import.
+    #[cfg(test)]
     pub(crate) async fn acquire_image_async(
         &self,
         request_id: &str,
         reference: &str,
     ) -> Result<String, &'static str> {
+        let never_cancelled = AtomicBool::new(false);
+        let notify = tokio::sync::Notify::new();
+        self.acquire_image_cancellable(request_id, reference, &never_cancelled, &notify)
+            .await
+    }
+
+    /// Runs `image.acquire` with cooperative cancellation during async registry fetch,
+    /// while joining any started blocking Docker import before returning (R7, T12/T22/T23).
+    pub(crate) async fn acquire_image_cancellable(
+        &self,
+        request_id: &str,
+        reference: &str,
+        cancelled: &AtomicBool,
+        notify: &tokio::sync::Notify,
+    ) -> Result<String, &'static str> {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("image.acquire cancelled");
+        }
         let request = ImageEffectRequest::reference(request_id, reference);
         request.validate().map_err(|_| "image.acquire rejected")?;
         let acquired_at = SystemTime::now()
@@ -1334,20 +1353,41 @@ impl ImageExecutorHandle {
                 .epoch_root
                 .join("acquisitions")
                 .join(format!("{:x}", Sha256::digest(request_id.as_bytes())));
-            acquisition
-                .acquire(&staging, &self.image_store, acquired_at)
-                .await
-                .map_err(|error| error.report_effect_failure(&mut io::stderr().lock()))?
+            let cancel_fut = notify.notified();
+            tokio::pin!(cancel_fut);
+            cancel_fut.as_mut().enable();
+            if cancelled.load(Ordering::SeqCst) {
+                return Err("image.acquire cancelled");
+            }
+            let acquired = tokio::select! {
+                biased;
+                () = &mut cancel_fut => {
+                    let cleanup = staging.clone();
+                    let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(cleanup)).await;
+                    return Err("image.acquire cancelled");
+                }
+                res = acquisition.acquire(&staging, &self.image_store, acquired_at) => res,
+            };
+            acquired.map_err(|error| error.report_effect_failure(&mut io::stderr().lock()))?
         };
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("image.acquire cancelled");
+        }
+        // R7/T12/T22/T23: Once Docker image load starts on a blocking worker, join it before
+        // returning completion so exec:image is never released while the backend import is live.
         let store = self.image_store.clone();
         let mut backend = self.image_backend.clone();
         let digest_for_import = digest.clone();
-        tokio::task::spawn_blocking(move || {
+        let import_result = tokio::task::spawn_blocking(move || {
             import_attempt_image(&store, &digest_for_import, &mut backend)
         })
-        .await
-        .map_err(|_| "image.acquire import task failed")?
-        .map_err(|_| "image.acquire import failed")?;
+        .await;
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("image.acquire cancelled");
+        }
+        import_result
+            .map_err(|_| "image.acquire import task failed")?
+            .map_err(|_| "image.acquire import failed")?;
         let evidence = ImageEffectEvidence::new(request.request_id(), &digest);
         evidence
             .validate_result_identity(request_id)

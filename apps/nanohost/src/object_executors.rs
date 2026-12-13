@@ -1331,32 +1331,10 @@ async fn run_image_acquire(
     cancelled: Arc<AtomicBool>,
     notify: Arc<Notify>,
 ) -> ExecutorOutcome {
-    if cancelled.load(Ordering::SeqCst) {
-        return ExecutorOutcome::Failed {
-            cause: "image.acquire cancelled".to_string(),
-            residue: FailureResidue::None,
-            detail: None,
-        };
-    }
-    let result = tokio::select! {
-        biased;
-        () = notify.notified() => {
-            return ExecutorOutcome::Failed {
-                cause: "image.acquire cancelled".to_string(),
-                residue: FailureResidue::None,
-                detail: None,
-            };
-        }
-        res = handle.acquire_image_async(object_id, image_reference) => res,
-    };
-    if cancelled.load(Ordering::SeqCst) {
-        return ExecutorOutcome::Failed {
-            cause: "image.acquire cancelled".to_string(),
-            residue: FailureResidue::None,
-            detail: None,
-        };
-    }
-    match result {
+    match handle
+        .acquire_image_cancellable(object_id, image_reference, &cancelled, &notify)
+        .await
+    {
         Ok(digest) => ExecutorOutcome::Succeeded {
             result: serde_json::json!({ "digest": digest }),
         },
