@@ -15,6 +15,8 @@ One harness-neutral contract per role. Roles are capabilities, not a pipeline. A
 
 The primary is a position, not a role file. A primary can do any function above itself, except that it never accepts its own consequential work (P-18).
 
+For one reviewed, current-model repository example per common work type, read [exemplars.md](exemplars.md) (AGENTS.md W-12).
+
 ## Using a role
 
 | ID | Rule | Enforced-by | Traces to |

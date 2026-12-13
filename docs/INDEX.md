@@ -12,6 +12,7 @@ listed here.
 - `docs/roles/builder.md` — Question: what is the smallest coherent change inside the owned paths?
 - `docs/roles/consultant.md` — Question: is the work worth doing, and is the route reasonable and feasible?
 - `docs/roles/coordinator.md` — The coordinator is the primary of the whole project work state.
+- `docs/roles/exemplars.md` — One reviewed, current-model repository example per common work type so workers copy good patterns rather than weak local ones.
 - `docs/roles/researcher.md` — Question: what does independent external evidence say?
 - `docs/roles/reviewer.md` — Question: is the actual result correct, complete, simple, and aligned with its owners?
 - `docs/roles/test-author.md` — Question: what failing check derives from the accepted behavior?
