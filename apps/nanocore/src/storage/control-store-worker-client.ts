@@ -11199,27 +11199,45 @@ class ControlStoreWorkerClient {
         for (const opening of this.openings.values()) {
           if (opening.communicationReader?.open) opening.communicationReader.close();
         }
-        await Promise.all(
+        const readerFailures: unknown[] = [];
+        const localReaders = await Promise.allSettled(
           [...this.openings.values()].map((opening) => this.closeNanoHostReader(opening))
         );
+        for (const result of localReaders)
+          if (result.status === 'rejected') readerFailures.push(result.reason);
         await drainMainScopeReadHandles([...this.openings.values()].map((opening) => opening.path));
         closeWorkspaceProductReadHandles();
         // A Worker can hold a Vault reader for a database owned by another Worker.
         // No writer may close until every live Worker has released its readers.
         const hosts = this.hosts.filter((host) => host.worker && !host.failed);
-        const releases = await Promise.all(
+        const releases = await Promise.allSettled(
           hosts.map((host) => this.request({ operation: 'shutdown-readers' }, undefined, host))
         );
-        const coldUsers = new Map(takeVaultUserHomes());
+        const drained = [];
         for (const release of releases) {
-          if (release.operation !== 'shutdown-readers') throw new Error('Reader drain failed.');
-          for (const [identity, path] of release.vaultUsers) coldUsers.set(identity, path);
+          if (release.status === 'rejected') readerFailures.push(release.reason);
+          else if (release.value.operation !== 'shutdown-readers')
+            readerFailures.push(new Error('Reader drain failed.'));
+          else drained.push(release.value.vaultUsers);
         }
+        if (readerFailures.length)
+          throw new AggregateError(
+            [...failures, ...readerFailures],
+            'Control-store reader drain failed.'
+          );
+        const coldUsers = new Map(takeVaultUserHomes());
+        for (const homes of drained)
+          for (const [identity, path] of homes) coldUsers.set(identity, path);
         // Existing owners supply their own final close. One Worker closes cold Users
         // sequentially so the number of open handles never scales with the inventory.
+        const openingPaths = new Set<string>();
         for (const opening of this.openings.values()) {
+          openingPaths.add(opening.path);
           if (opening.identity) coldUsers.delete(opening.identity);
         }
+        // A retained reader can refer to a previous inode at the same enrolled path.
+        for (const [identity, path] of coldUsers)
+          if (openingPaths.has(path)) coldUsers.delete(identity);
         if (coldUsers.size) await drainMainScopeReadHandles([...coldUsers.values()]);
         const shutdowns = await Promise.allSettled(
           hosts.map((host) =>

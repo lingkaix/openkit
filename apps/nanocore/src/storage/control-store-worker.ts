@@ -5875,11 +5875,28 @@ function shutdownWorker(
         });
         return;
       }
-      for (const [identity, path] of request.coldUsers ?? [])
-        closeColdVaultUser(path, identity, paths);
-      for (const owner of databases.values()) {
-        if (owner.sqlite.open) owner.sqlite.close();
+      const closeFailures: unknown[] = [];
+      try {
+        for (const owner of databases.values()) {
+          try {
+            if (owner.sqlite.open) owner.sqlite.close();
+          } catch (error) {
+            closeFailures.push(error);
+          }
+        }
+      } finally {
+        // Keep the Core path proof until every cold User has had its own last close,
+        // including when an earlier writer close failed.
+        for (const [identity, path] of request.coldUsers ?? []) {
+          try {
+            closeColdVaultUser(path, identity, paths);
+          } catch (error) {
+            closeFailures.push(error);
+          }
+        }
       }
+      if (closeFailures.length === 1) throw closeFailures[0];
+      if (closeFailures.length) throw new AggregateError(closeFailures, 'Database close failed.');
       databases.clear();
       paths.clear();
       identities.clear();

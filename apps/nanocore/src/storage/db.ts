@@ -314,7 +314,7 @@ export function closeColdVaultUser(
   if (isMainThread) throw new Error('Cold Vault User close requires the database Worker.');
   const home = dirname(dirname(path));
   const root = dirname(dirname(home));
-  if (!ownedPaths.has(coreDbPath(root))) return;
+  if (!ownedPaths.has(coreDbPath(root)) || ownedPaths.has(path)) return;
   const current = lstatSync(path, { throwIfNoEntry: false });
   if (!current || `${current.dev}:${current.ino}` !== identity) return;
   const id = basename(home);
