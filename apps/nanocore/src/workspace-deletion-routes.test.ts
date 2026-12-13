@@ -3077,8 +3077,9 @@ it('rechecks Worker storage absence at the W8 commit after sealing the deletion 
 });
 
 // V1/SC-36: Attached covers the live writer; there is no separate Reserved shape.
+// W8/V5/V6 (lifecycle-contract.json): detached idle Volumes proceed through W8 -> V5/V6;
+// unproved, attached, corrupt, or unreadable storage states refuse W8 before destruction.
 it.each([
-  'idle',
   'attached',
   'unknown',
   'purge-pending',
@@ -3094,7 +3095,7 @@ it.each([
   const { db, binding } = deletionStorageFixture(f);
   let restoreRead: (() => void) | undefined;
   try {
-    if (['idle', 'attached', 'unknown', 'purge-pending'].includes(shape)) {
+    if (['attached', 'unknown', 'purge-pending'].includes(shape)) {
       db.sqlite
         .prepare(`UPDATE worker_storage_bindings SET state = ?,
         current_work_slot_ref = CASE WHEN ? = 'attached' THEN (
@@ -3323,8 +3324,20 @@ it.each(['before-capture', 'after-seal'] as const)(
       const archived = await archiveDeletionFixture(f);
       const selected = workspaceDbPath(f.dataRoot, f.workspace.id);
       const source = stagedDeletionBytes(join(f.dataRoot, 'workspaces', f.workspace.id));
-      if (cut === 'before-capture') storage = deletionStorageFixture(f);
-      else
+      if (cut === 'before-capture') {
+        storage = deletionStorageFixture(f);
+        // W8 admits clean detached idle Volumes for post-commit V5/V6 reaping; an attached Volume
+        // present before capture is unproved and must refuse before sealing closure evidence.
+        storage.db.sqlite
+          .prepare(`UPDATE worker_storage_bindings SET state = 'attached',
+            current_work_slot_ref = (
+              SELECT work_slot_ref FROM worker_storage_contributors
+              WHERE storage_ref = worker_storage_bindings.storage_ref
+                AND attachment_generation = worker_storage_bindings.attachment_generation
+                AND reservation_launch_id IS NOT NULL
+            ), current_sandbox_binding_ref = 'delete-fixture-sandbox'`)
+          .run();
+      } else
         copy.mockImplementation(async (input) => {
           const result = await original(input);
           if (input.sourcePath === selected && !input.destinationPath && !storage)
@@ -3340,7 +3353,7 @@ it.each(['before-capture', 'after-seal'] as const)(
       expect(storage).toBeDefined();
       const { db, binding } = storage!;
       expect(getWorkerStorageBinding(db, { storageRef: binding.storageRef })).toMatchObject({
-        state: 'idle',
+        state: cut === 'before-capture' ? 'attached' : 'idle',
         attachmentGeneration: 1,
       });
       expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id)).toEqual(archived);
@@ -3366,15 +3379,17 @@ it.each([
   ['fenced', false],
   ['fenced', true],
 ] as const)(
-  'refuses unproved Worker storage on an active %s retry (cut=%s) without holding ordinary work',
+  'refuses direct deletion on an active %s legacy retry (cut=%s) without holding ordinary work',
   async (phase, cut) => {
     const f = await nativeDeletionRouteFixture();
     const { db } = deletionStorageFixture(f);
     try {
+      const beforeLifecycle = readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id)!;
+      expect(beforeLifecycle).toMatchObject({ state: 'active' });
       const request = createWorkspaceDeletionRequest(f.dataRoot, {
-        confirmation: `permanently-delete-workspace:${f.workspace.id}:1`,
+        confirmation: `permanently-delete-workspace:${f.workspace.id}:${beforeLifecycle.revision}`,
         createdAt: new Date().toISOString(),
-        expectedRegistryRevision: 1,
+        expectedRegistryRevision: beforeLifecycle.revision,
         originalOwnerUserId: f.actorId,
         initiatingUserId: f.actorId,
         requestId: f.requestId,
@@ -3392,20 +3407,9 @@ it.each([
         code: 'workspace_lifecycle_conflict',
         message: expect.stringContaining('workspace.archive'),
       });
-      const chained = await f.app.request(
-        ...operationRequest('workspace.archive', { workspaceId: f.workspace.id, deleteAfter: true })
-      );
-      expect(chained.status, await chained.clone().text()).toBe(409);
-      expect(await chained.json()).toMatchObject({
-        code: 'recovery_required',
-        message: expect.stringContaining('administration.cleanup-read'),
-      });
       expect(readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId)).toEqual(before);
       expect(deletionReceipts(f)).toEqual([]);
-      expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id)).toMatchObject({
-        state: 'active',
-        revision: 1,
-      });
+      expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id)).toEqual(beforeLifecycle);
       expect(
         getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, f.workspace.id)
       ).toBe(false);
@@ -3442,16 +3446,6 @@ it.each([false, true])(
         code: 'workspace_lifecycle_conflict',
         message: expect.stringContaining('workspace.archive'),
       });
-      const chained = () =>
-        f.app.request(
-          ...operationRequest('workspace.archive', {
-            workspaceId: f.workspace.id,
-            deleteAfter: true,
-          })
-        );
-      const refused = await chained();
-      expect(refused.status).toBe(409);
-      expect((await refused.json()).message).toMatch(/purge.*only.*active.*contributor/i);
       expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id)).toMatchObject({
         state: 'active',
       });
@@ -3472,7 +3466,7 @@ it.each([false, true])(
       } else {
         expect(purge.purgeStorage).not.toHaveBeenCalled();
         expect(getWorkerStorageBinding(db, { storageRef: current.storageRef })?.state).toBe('idle');
-        expect(await chained()).toMatchObject({ status: 409 });
+        expect((await f.invoke()).status).toBe(409);
       }
     } finally {
       db.sqlite.close();
