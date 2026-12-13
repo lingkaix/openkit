@@ -815,4 +815,100 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       coreDb.sqlite.close();
     }
   });
+
+  it('M1: byte delivery is withheld when admission is revoked inside the commit barrier (migration of the carriage grant-expiry fencing family, R6/R10)', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const physicalConnection = {};
+      const readiness = makeReadiness(storage, deploymentId);
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: (conn) => {
+          if (conn !== physicalConnection) throw new Error('wrong connection');
+          return readiness;
+        },
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => readiness.targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+
+      const incarnationId = 'sbxi_01950000-0000-7000-8000-0000000000f1';
+      const objectId = '9'.repeat(64);
+      const secretBody = Buffer.from('fixture-credential-mid-commit-fencing', 'utf8');
+      const secretDigest = `sha256:${createHash('sha256').update(secretBody).digest('hex')}`;
+      await exchange.admitTransferObject({
+        operation: 'reference.import',
+        objectId,
+        spec: {
+          operation: 'import',
+          incarnationId,
+          sandboxId: incarnationId,
+          attachmentGeneration: 1,
+          slot: 'runtime-credential',
+          relativePath: 'openai.json',
+          entryKind: 'file',
+          executable: false,
+          byteLength: secretBody.byteLength,
+          credentialSlot: true,
+          hasProviderBinding: false,
+        },
+        importPayload: {
+          entryKind: 'file',
+          executable: false,
+          byteLength: secretBody.byteLength,
+          sha256: secretDigest,
+          body: secretBody,
+        },
+      });
+
+      const bytesRequest = () =>
+        new Request('http://local/api/nanohost/transport/objects/bytes/import', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ objectId }),
+        });
+
+      // Admission holds at the door but is revoked inside the commit barrier: no byte is written.
+      let admissionLive = true;
+      let writes = 0;
+      await expect(
+        exchange.fetchTransferImportBytes(
+          physicalConnection,
+          bytesRequest(),
+          () => {
+            if (!admissionLive) throw new Error('admission revoked');
+          },
+          async (_stream, commit) => {
+            admissionLive = false;
+            try {
+              return await commit(() => {
+                writes += 1;
+              });
+            } finally {
+              admissionLive = true;
+            }
+          }
+        )
+      ).rejects.toThrow();
+      expect(writes).toBe(0);
+
+      // While admission holds through the commit, exactly one exact copy is delivered.
+      let delivered: Buffer | undefined;
+      await exchange.fetchTransferImportBytes(
+        physicalConnection,
+        bytesRequest(),
+        () => {},
+        async (stream, commit) =>
+          commit(() => {
+            delivered = stream.payload.body ? Buffer.from(stream.payload.body) : undefined;
+          })
+      );
+      expect(delivered?.equals(secretBody)).toBe(true);
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
 });
