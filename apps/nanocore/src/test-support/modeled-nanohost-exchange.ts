@@ -16,8 +16,6 @@ import {
   type HostTransferRunRequest,
   type NanoHostExchangeReadiness,
   type NanoHostObjectExchange,
-  NanoHostObjectExchangeError,
-  projectSandboxCleanupRecovery,
 } from '../runtime/nanohost-object-exchange.js';
 import type { NanoHostSessionEffectRequest } from '../runtime/nanohost-session-dispatch.js';
 import { openCoreDb } from '../storage/db.js';
@@ -212,7 +210,6 @@ export function createRealBackedModeledNanoHostExchange(
   config: RealBackedModeledExchangeConfig
 ): NanoHostObjectExchange {
   const physicalConnection = {};
-  const sandboxSpecs = new Map<string, HostSandboxObjectSpec>();
   const allocatedTargets = new Set<string>();
 
   let storage: AdmittedNanoHostTransportStorage | undefined;
@@ -287,6 +284,14 @@ export function createRealBackedModeledNanoHostExchange(
     settlePreparedImage: async () => {},
     createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
   });
+
+  const readAdmittedSandboxSpec = (incarnationId: string): HostSandboxObjectSpec | undefined => {
+    if (!storage) return undefined;
+    const record = realExchange.readDesiredObject(activeTargetId, incarnationId);
+    if (!record || record.kind !== 'sandbox') return undefined;
+    const parsed = HostSandboxObjectSpecSchema.safeParse(record.spec);
+    return parsed.success ? parsed.data : undefined;
+  };
 
   /** Simulated Host posting one full-snapshot inventory into the real Core exchange. */
   const reportHostStatus = async (targetId: string, status: HostObjectStatus): Promise<void> => {
@@ -447,15 +452,7 @@ export function createRealBackedModeledNanoHostExchange(
     },
     async recoverImageObject(request) {
       await ensureStorage();
-      const durable = realExchange.readDesiredObject(activeTargetId, request.objectId);
-      if (durable?.kind === 'image' && durable.lastStatus?.phase === 'succeeded') {
-        return { ...durable.lastStatus.result };
-      }
-      throw new NanoHostObjectExchangeError(
-        409,
-        'recovery_required',
-        `NanoHost image recovery has no settled outcome for ${request.objectId}.`
-      );
+      return realExchange.recoverImageObject(request);
     },
 
     async admitSandboxObject(request) {
@@ -463,9 +460,7 @@ export function createRealBackedModeledNanoHostExchange(
       if (isNonEmptyString(request.spec.originPhysicalEpoch)) {
         setSessionEpoch(request.spec.originPhysicalEpoch, true);
       }
-      const result = await realExchange.admitSandboxObject(request);
-      sandboxSpecs.set(request.spec.incarnationId, request.spec);
-      return result;
+      return realExchange.admitSandboxObject(request);
     },
     readSandboxObjectStatus(incarnationId, targetId) {
       if (!storage) return null;
@@ -480,10 +475,21 @@ export function createRealBackedModeledNanoHostExchange(
         readonly beforeDelivery?: (() => unknown) | undefined;
       };
       const parsedSpec = HostSandboxObjectSpecSchema.safeParse(request.spec);
-      if (parsedSpec.success) {
-        sandboxSpecs.set(parsedSpec.data.incarnationId, parsedSpec.data);
+      if (config.startSandbox) {
+        const result = await config.startSandbox(request);
+        if (parsedSpec.success) {
+          await ensureStorage(request.targetId);
+          const targetId = request.targetId ?? activeTargetId;
+          if (!realExchange.readDesiredObject(targetId, parsedSpec.data.incarnationId)) {
+            setSessionEpoch(parsedSpec.data.originPhysicalEpoch, true);
+            await realExchange.admitSandboxObject({
+              spec: parsedSpec.data,
+              ...(request.targetId ? { targetId: request.targetId } : {}),
+            });
+          }
+        }
+        return result;
       }
-      if (config.startSandbox) return config.startSandbox(request);
       // Gate admission before spec parsing so partial mock specs still verify authorize refusal.
       await gateOptional({
         authorize: request.authorize,
@@ -525,7 +531,7 @@ export function createRealBackedModeledNanoHostExchange(
     },
     async awaitSandboxBridgeOpen(request) {
       if (request.authorize) await request.authorize();
-      const spec = sandboxSpecs.get(request.incarnationId);
+      const spec = readAdmittedSandboxSpec(request.incarnationId);
       return (await config.effect(config.buildBridgeOpenEffectRequest(request, spec))) as Record<
         string,
         unknown
@@ -553,7 +559,7 @@ export function createRealBackedModeledNanoHostExchange(
             : {}),
         });
       }
-      const spec = sandboxSpecs.get(request.incarnationId);
+      const spec = readAdmittedSandboxSpec(request.incarnationId);
       const result = (await config.effect(
         config.buildBridgeCloseEffectRequest(request, spec)
       )) as Record<string, unknown>;
@@ -575,12 +581,18 @@ export function createRealBackedModeledNanoHostExchange(
     },
     async stopSandboxObject(request) {
       await ensureStorage();
-      if (isNonEmptyString(request.originPhysicalEpoch)) {
-        setSessionEpoch(request.originPhysicalEpoch, true);
+      const explicitOriginEpoch = isNonEmptyString(request.originPhysicalEpoch)
+        ? request.originPhysicalEpoch
+        : undefined;
+      if (explicitOriginEpoch) {
+        setSessionEpoch(explicitOriginEpoch, true);
       }
       const existing = realExchange.readDesiredObject(activeTargetId, request.incarnationId);
       const effectiveSandboxId = request.sandboxId ?? request.incarnationId;
-      if (existing?.kind === 'sandbox' && existing.want === 'forget') {
+      const deferStandaloneWithdraw = !existing && !explicitOriginEpoch;
+      if (deferStandaloneWithdraw) {
+        if (!config.stopSandbox && request.authorize) await request.authorize();
+      } else if (existing?.kind === 'sandbox' && existing.want === 'forget') {
         if (!config.stopSandbox && request.authorize) await request.authorize();
       } else {
         await realExchange.withdrawSandboxObject({
@@ -595,9 +607,7 @@ export function createRealBackedModeledNanoHostExchange(
                 spec: buildStandaloneWithdrawSpec({
                   incarnationId: request.incarnationId,
                   sandboxId: effectiveSandboxId,
-                  originPhysicalEpoch: isNonEmptyString(request.originPhysicalEpoch)
-                    ? request.originPhysicalEpoch
-                    : activePhysicalEpoch,
+                  originPhysicalEpoch: explicitOriginEpoch ?? activePhysicalEpoch,
                   deleteRequestId: request.deleteRequestId,
                 }),
               }
@@ -611,35 +621,35 @@ export function createRealBackedModeledNanoHostExchange(
             unknown
           >);
       const hostStatus = exactStopOrFailureStatusFromOutcome(request.incarnationId, result);
+      if (
+        !epochPinned &&
+        hostStatus?.phase === 'absent' &&
+        hostStatus.proof.kind === 'exact_stop'
+      ) {
+        setSessionEpoch(hostStatus.proof.observingPhysicalEpoch, false);
+      }
+      if (deferStandaloneWithdraw) {
+        await realExchange.withdrawSandboxObject({
+          incarnationId: request.incarnationId,
+          stopMode: 'live',
+          ...(request.idleDeleteReceiptRequired ? { idleDeleteReceiptRequired: true } : {}),
+          ...(request.deleteRequestId ? { deleteRequestId: request.deleteRequestId } : {}),
+          ...(request.operationLabel ? { operationLabel: request.operationLabel } : {}),
+          spec: buildStandaloneWithdrawSpec({
+            incarnationId: request.incarnationId,
+            sandboxId: effectiveSandboxId,
+            originPhysicalEpoch: activePhysicalEpoch,
+            deleteRequestId: request.deleteRequestId,
+          }),
+        });
+      }
       if (hostStatus) {
-        if (
-          !epochPinned &&
-          hostStatus.phase === 'absent' &&
-          hostStatus.proof.kind === 'exact_stop'
-        ) {
-          setSessionEpoch(hostStatus.proof.observingPhysicalEpoch, false);
-        }
         await reportHostStatus(activeTargetId, hostStatus);
       }
       return result;
     },
     async recoverSandboxObject(request: HostSandboxRecoveryRequest) {
       await ensureStorage();
-      const durable = realExchange.readDesiredObject(activeTargetId, request.incarnationId);
-      if (durable?.kind === 'sandbox' && !request.signal?.aborted) {
-        const status = durable.lastStatus;
-        const ready =
-          status !== null &&
-          (request.operation === 'bridge.close'
-            ? status.phase === 'releasing' ||
-              status.phase === 'absent' ||
-              status.phase === 'failed' ||
-              status.phase === 'unknown'
-            : status.phase === 'absent' || status.phase === 'failed' || status.phase === 'unknown');
-        if (!ready) {
-          projectSandboxCleanupRecovery(durable, status, request);
-        }
-      }
       return realExchange.recoverSandboxObject(request);
     },
 
