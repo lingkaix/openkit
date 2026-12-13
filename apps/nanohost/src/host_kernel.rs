@@ -102,6 +102,15 @@ pub enum KernelAction {
     },
 }
 
+/// Distinguishes whether a `Releasing` object is joining a cancelled attempt or executing Stop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReleasingKind {
+    /// `CancelAttempt` was dispatched for an in-flight `StartObject` attempt (T12/T13); no Stop yet.
+    CancelInFlight,
+    /// `StopObject` was dispatched to an off-loop executor (T15/T17/T19).
+    StopInFlight,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum ObjectPhaseState {
     Queued {
@@ -125,7 +134,7 @@ enum ObjectPhaseState {
         step: String,
         started_at_ms: u64,
         deadline_ms: u64,
-        cancel_dispatched: bool,
+        kind: ReleasingKind,
     },
     Succeeded {
         attempt: u64,
@@ -482,9 +491,9 @@ impl HostKernel {
                         } => *current == attempt,
                         ObjectPhaseState::Releasing {
                             attempt: current,
-                            step,
+                            kind: ReleasingKind::CancelInFlight,
                             ..
-                        } if step == "cancel_attempt" => *current == attempt,
+                        } => *current == attempt,
                         _ => false,
                     };
                     if matches {
@@ -707,7 +716,7 @@ impl HostKernel {
                                     step: "cancel_attempt".to_string(),
                                     started_at_ms: now_ms,
                                     deadline_ms: now_ms.saturating_add(CANCEL_JOIN_GRACE_MS),
-                                    cancel_dispatched: true,
+                                    kind: ReleasingKind::CancelInFlight,
                                 };
                                 actions.push(KernelAction::CancelAttempt { id, kind });
                                 self.dirty = true;
@@ -778,7 +787,7 @@ impl HostKernel {
                                     step: "cancel_attempt".to_string(),
                                     started_at_ms: now_ms,
                                     deadline_ms: now_ms.saturating_add(CANCEL_JOIN_GRACE_MS),
-                                    cancel_dispatched: true,
+                                    kind: ReleasingKind::CancelInFlight,
                                 };
                                 actions.push(KernelAction::CancelAttempt { id, kind });
                                 self.dirty = true;
@@ -830,7 +839,7 @@ impl HostKernel {
             step: step.to_string(),
             started_at_ms: now_ms,
             deadline_ms,
-            cancel_dispatched: true,
+            kind: ReleasingKind::StopInFlight,
         };
         actions.push(KernelAction::StopObject {
             id: obj.id.clone(),
@@ -858,9 +867,14 @@ impl HostKernel {
                 ObjectPhaseState::Running { attempt, .. } => {
                     Some((*attempt, false, false, obj.kind, obj.want))
                 }
-                ObjectPhaseState::Releasing { attempt, step, .. } => {
-                    let is_cancel = step == "cancel_attempt";
-                    Some((*attempt, is_cancel, !is_cancel, obj.kind, obj.want))
+                ObjectPhaseState::Releasing {
+                    attempt,
+                    kind: rel_kind,
+                    ..
+                } => {
+                    let is_cancel = *rel_kind == ReleasingKind::CancelInFlight;
+                    let is_stop = *rel_kind == ReleasingKind::StopInFlight;
+                    Some((*attempt, is_cancel, is_stop, obj.kind, obj.want))
                 }
                 _ => None,
             })
@@ -960,9 +974,14 @@ impl HostKernel {
                 ObjectPhaseState::Releasing {
                     attempt,
                     deadline_ms,
+                    kind: rel_kind,
                     ..
                 } if now_ms >= *deadline_ms => {
-                    stuck_releases.push((id.clone(), *attempt));
+                    stuck_releases.push((
+                        id.clone(),
+                        *attempt,
+                        *rel_kind == ReleasingKind::StopInFlight,
+                    ));
                 }
                 _ => {}
             }
@@ -975,7 +994,7 @@ impl HostKernel {
                     step: "deadline_exceeded".to_string(),
                     started_at_ms: now_ms,
                     deadline_ms: now_ms.saturating_add(CANCEL_JOIN_GRACE_MS),
-                    cancel_dispatched: true,
+                    kind: ReleasingKind::CancelInFlight,
                 };
                 actions.push(KernelAction::CancelAttempt { id, kind });
                 self.dirty = true;
@@ -983,14 +1002,14 @@ impl HostKernel {
         }
         // Worker failed to join within cancel_join_grace_ms -> Unknown + EndGeneration (R7).
         if !stuck_releases.is_empty() {
-            for (id, attempt) in stuck_releases {
+            for (id, attempt, release_attempted) in stuck_releases {
                 if let Some(obj) = self.objects.get_mut(&id) {
                     obj.phase = ObjectPhaseState::Unknown {
                         attempt,
                         what: "stop_join_timed_out".to_string(),
                         inspection: "epoch_replacement_required".to_string(),
                         detail: None,
-                        release_attempted: true,
+                        release_attempted,
                     };
                 }
             }
@@ -1000,32 +1019,6 @@ impl HostKernel {
 
     /// Stop-first, then FIFO scheduling with atomic all-or-nothing pool acquisition (T04).
     fn schedule(&mut self, now_ms: u64, actions: &mut Vec<KernelAction>) {
-        // Phase 1: Stop-first — any Releasing object with an undispatched cancel goes first.
-        let releasing_ids: Vec<String> = self
-            .objects
-            .values()
-            .filter_map(|obj| match &obj.phase {
-                ObjectPhaseState::Releasing {
-                    cancel_dispatched: false,
-                    ..
-                } => Some(obj.id.clone()),
-                _ => None,
-            })
-            .collect();
-        for id in releasing_ids {
-            if let Some(obj) = self.objects.get_mut(&id)
-                && let ObjectPhaseState::Releasing {
-                    cancel_dispatched, ..
-                } = &mut obj.phase
-            {
-                *cancel_dispatched = true;
-                actions.push(KernelAction::CancelAttempt {
-                    id: obj.id.clone(),
-                    kind: obj.kind,
-                });
-            }
-        }
-
         // T04 (synced_and_want_run_and_all_resources_available) + R2/R6: do not start new queued
         // work while offline, before the first full Desired snapshot after connect, or while ending.
         if !self.connected || self.awaiting_first_desired || self.ending_cause.is_some() {
