@@ -2122,6 +2122,7 @@ describe('createConfiguredTurnExecutor', () => {
       const joined = Promise.withResolvers<harnessRecords.NanoHostHarnessCommand>();
       const release = Promise.withResolvers<void>();
       const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+        shareDesiredLifecycle: true,
         readRuntimeConfig: () => snapshot,
         afterHarnessQueue: async (command) => {
           if (scenario !== 'ordered' || command.operation !== 'session.open') return;
@@ -15060,6 +15061,7 @@ describe('createConfiguredTurnExecutor', () => {
       });
       const configRead = vi.spyOn(config, 'current').mockImplementation(() => configuration);
       const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+        shareDesiredLifecycle: true,
         readRuntimeConfig: () => config.current(),
       });
       const executor = native.executor;

@@ -1023,9 +1023,12 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       };
       expect('reconcileDurableDesiredObjects' in exchange).toBe(false);
       const afterExchange = await exchange.exchange(physicalConnection, makeSync(1, 0, []));
-      expect(afterExchange.revision).toBe(before?.revision ?? 1);
+      expect(afterExchange.revision).toBe(before?.desiredRevision);
       expect(afterExchange.objects.find((entry) => entry.id === incarnationId)?.want).toBe('run');
-      expect(exchange.readDesiredObject('host-1', incarnationId)?.want).toBe('run');
+      expect(exchange.readDesiredObject('host-1', incarnationId)).toMatchObject({
+        want: 'run',
+        desiredRevision: before?.desiredRevision,
+      });
     } finally {
       coreDb.sqlite.close();
     }

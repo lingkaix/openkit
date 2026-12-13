@@ -30,6 +30,36 @@ import { openAdmittedTestNanoHost } from './admitted-nanohost.js';
 const MODELED_RECEIPT_STORE_ID = 'b'.repeat(64);
 const DEFAULT_MODELED_PHYSICAL_EPOCH = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
 
+/** Continues the shared target's Sync sequence so a modeled status does not regress it. */
+function readNextSharedSyncSeq(
+  coreDb: CoreDb,
+  targetId: string,
+  physicalEpoch: string,
+  connectionGeneration: number
+): number {
+  const row = coreDb.sqlite
+    .prepare(
+      `SELECT last_sync_seq AS lastSyncSeq, last_sync_epoch AS lastSyncEpoch, last_sync_generation AS lastSyncGeneration
+       FROM host_desired_revisions
+       WHERE target_id = ?`
+    )
+    .get(targetId) as
+    | {
+        lastSyncSeq: number | null;
+        lastSyncEpoch: string | null;
+        lastSyncGeneration: number | null;
+      }
+    | undefined;
+  const lastSeq =
+    row &&
+    row.lastSyncEpoch === physicalEpoch &&
+    row.lastSyncGeneration === connectionGeneration &&
+    typeof row.lastSyncSeq === 'number'
+      ? row.lastSyncSeq
+      : 0;
+  return lastSeq + 1;
+}
+
 const tempRoots: string[] = [];
 const openCoreDbs: CoreDb[] = [];
 let exitCleanupRegistered = false;
@@ -206,6 +236,20 @@ export interface RealBackedModeledExchangeConfig {
   readonly stopSandbox?:
     | ((request: HostSandboxStopRequest) => Promise<Record<string, unknown>>)
     | undefined;
+  /**
+   * Create and Stop share this Core, target, and epoch. The modeled host does not exchange a
+   * discharge before the caller's stock Stop observes the same desired row.
+   */
+  readonly sharedLifecycle?: {
+    readonly coreDb: CoreDb;
+    readonly storage: AdmittedNanoHostTransportStorage;
+    readonly targetId: string;
+    readonly identityId: string;
+    readonly deploymentId: string;
+    readonly physicalEpoch: string;
+    readonly connectionGeneration: number;
+    readonly receiptStoreId: string;
+  };
 }
 
 /**
@@ -221,16 +265,22 @@ export function createRealBackedModeledNanoHostExchange(
   const physicalConnection = {};
   const allocatedTargets = new Set<string>();
 
-  let storage: AdmittedNanoHostTransportStorage | undefined;
-  let coreDb: CoreDb | undefined;
-  let deploymentId = 'modeled-deployment';
-  let storageInit: Promise<AdmittedNanoHostTransportStorage> | undefined;
+  const shared = config.sharedLifecycle;
+  let storage: AdmittedNanoHostTransportStorage | undefined = shared?.storage;
+  let coreDb: CoreDb | undefined = shared?.coreDb;
+  let deploymentId = shared?.deploymentId ?? 'modeled-deployment';
+  let storageInit: Promise<AdmittedNanoHostTransportStorage> | undefined = shared
+    ? Promise.resolve(shared.storage)
+    : undefined;
 
-  let activeTargetId = 'modeled-target';
-  let activePhysicalEpoch = DEFAULT_MODELED_PHYSICAL_EPOCH;
+  let activeTargetId = shared?.targetId ?? 'modeled-target';
+  const activeIdentityId = shared?.identityId ?? activeTargetId;
+  let activePhysicalEpoch = shared?.physicalEpoch ?? DEFAULT_MODELED_PHYSICAL_EPOCH;
   let epochPinned = false;
-  let connectionGeneration = 1;
+  let connectionGeneration = shared?.connectionGeneration ?? 1;
+  const sessionReceiptStoreId = shared?.receiptStoreId ?? MODELED_RECEIPT_STORE_ID;
   let syncSeq = 0;
+  if (shared) allocatedTargets.add(shared.targetId);
 
   const setSessionEpoch = (epoch: string, pin: boolean) => {
     if (epoch !== activePhysicalEpoch) {
@@ -243,11 +293,11 @@ export function createRealBackedModeledNanoHostExchange(
 
   const currentReadiness = (): NanoHostExchangeReadiness => ({
     targetId: activeTargetId,
-    identityId: activeTargetId,
+    identityId: activeIdentityId,
     deploymentId,
     connectionGeneration,
     physicalEpoch: activePhysicalEpoch,
-    receiptStoreId: MODELED_RECEIPT_STORE_ID,
+    receiptStoreId: sessionReceiptStoreId,
     ...(storage ? { nativeStorage: storage } : {}),
   });
 
@@ -323,15 +373,21 @@ export function createRealBackedModeledNanoHostExchange(
       }
     }
     byId.set(status.id, status);
-    syncSeq += 1;
+    let seq: number;
+    if (shared && coreDb) {
+      seq = readNextSharedSyncSeq(coreDb, targetId, activePhysicalEpoch, connectionGeneration);
+    } else {
+      syncSeq += 1;
+      seq = syncSeq;
+    }
     const inventory = {
       schemaVersion: 1 as const,
       session: {
         physicalEpoch: activePhysicalEpoch,
         connectionGeneration,
-        receiptStoreId: MODELED_RECEIPT_STORE_ID,
+        receiptStoreId: sessionReceiptStoreId,
       },
-      seq: syncSeq,
+      seq,
       appliedRevision: desired.revision,
       health: { status: 'healthy' as const, ownerReviewLagMs: 0 },
       objects: [...byId.values()],
@@ -549,7 +605,7 @@ export function createRealBackedModeledNanoHostExchange(
           stopMode: 'live',
           operationLabel: 'bridge.close',
           ...(request.authorize ? { authorize: request.authorize } : {}),
-          ...(!existing
+          ...(!existing && !shared
             ? {
                 spec: buildStandaloneWithdrawSpec({
                   incarnationId: request.incarnationId,
@@ -564,7 +620,7 @@ export function createRealBackedModeledNanoHostExchange(
       const result = (await config.effect(
         config.buildBridgeCloseEffectRequest(request, spec)
       )) as Record<string, unknown>;
-      if (isPlainRecord(result)) {
+      if (!shared && isPlainRecord(result)) {
         const current = realExchange.readDesiredObject(activeTargetId, request.incarnationId);
         if (current?.kind === 'sandbox' && current.lastStatus?.phase !== 'absent') {
           await reportHostStatus(activeTargetId, {
@@ -603,7 +659,7 @@ export function createRealBackedModeledNanoHostExchange(
           ...(request.deleteRequestId ? { deleteRequestId: request.deleteRequestId } : {}),
           ...(request.operationLabel ? { operationLabel: request.operationLabel } : {}),
           ...(!config.stopSandbox && request.authorize ? { authorize: request.authorize } : {}),
-          ...(!existing
+          ...(!existing && !shared
             ? {
                 spec: buildStandaloneWithdrawSpec({
                   incarnationId: request.incarnationId,
@@ -629,7 +685,7 @@ export function createRealBackedModeledNanoHostExchange(
       ) {
         setSessionEpoch(hostStatus.proof.observingPhysicalEpoch, false);
       }
-      if (deferStandaloneWithdraw) {
+      if (deferStandaloneWithdraw && !shared) {
         await realExchange.withdrawSandboxObject({
           incarnationId: request.incarnationId,
           stopMode: 'live',
@@ -644,7 +700,7 @@ export function createRealBackedModeledNanoHostExchange(
           }),
         });
       }
-      if (hostStatus) {
+      if (hostStatus && !shared) {
         await reportHostStatus(activeTargetId, hostStatus);
       }
       return result;

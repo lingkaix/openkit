@@ -2663,7 +2663,7 @@ describe('persisted execution journal contracts', () => {
     expect(readExecutionJournalInvocation(db, delayed.ref).state).toBe('intent');
   });
 
-  async function idleCleanupFixture() {
+  async function idleCleanupFixture(options?: { readonly desiredRow?: boolean }) {
     const f = journalFixture();
     const unadmitted = journalFixture();
     let admitted = await openAdmittedTestNanoHost(f.db);
@@ -2745,42 +2745,44 @@ describe('persisted execution journal contracts', () => {
         'adapter', 'version', 1, '[]', 2, 1, 0, 0, 'open', 'draining', 1, 'idle', ?, ?)`)
         .run(incarnationId, createdAt, createdAt);
     });
-    await publishCoreJournal(f.db, {
-      kind: 'host-desired-objects',
-      mutation: {
-        kind: 'upsert',
-        targetId: target.targetId,
-        originEpochId: originPhysicalEpoch,
-        object: {
-          id: incarnationId,
-          kind: 'sandbox',
-          want: 'run',
-          spec: {
-            incarnationId,
-            sandboxId: incarnationId,
-            attemptId,
-            leaseId: attemptId,
-            packageSnapshotId,
-            backendSessionId: incarnationId,
-            originPhysicalEpoch,
-            createRequestId: '1'.repeat(64),
-            deleteRequestId: '2'.repeat(64),
-            imageDigest: `sha256:${'a'.repeat(64)}`,
-            sandboxBindingRef,
-            sandboxIntegrationBindingRef: 'idle-integration',
-            policyIntent: {},
-            storage: {
-              attachmentGeneration: 1,
-              layoutDigest: `sha256:${'b'.repeat(64)}`,
-              scopeDigest: `sha256:${'c'.repeat(64)}`,
-              storageRef: 'wst_idle_cleanup_fixture',
-              targets: [{ target: '/openkit/threads', volumeRef: 'vol_idle_cleanup_fixture' }],
+    if (options?.desiredRow !== false) {
+      await publishCoreJournal(f.db, {
+        kind: 'host-desired-objects',
+        mutation: {
+          kind: 'upsert',
+          targetId: target.targetId,
+          originEpochId: originPhysicalEpoch,
+          object: {
+            id: incarnationId,
+            kind: 'sandbox',
+            want: 'run',
+            spec: {
+              incarnationId,
+              sandboxId: incarnationId,
+              attemptId,
+              leaseId: attemptId,
+              packageSnapshotId,
+              backendSessionId: incarnationId,
+              originPhysicalEpoch,
+              createRequestId: '1'.repeat(64),
+              deleteRequestId: '2'.repeat(64),
+              imageDigest: `sha256:${'a'.repeat(64)}`,
+              sandboxBindingRef,
+              sandboxIntegrationBindingRef: 'idle-integration',
+              policyIntent: {},
+              storage: {
+                attachmentGeneration: 1,
+                layoutDigest: `sha256:${'b'.repeat(64)}`,
+                scopeDigest: `sha256:${'c'.repeat(64)}`,
+                storageRef: 'wst_idle_cleanup_fixture',
+                targets: [{ target: '/openkit/threads', volumeRef: 'vol_idle_cleanup_fixture' }],
+              },
             },
           },
+          observedAt: createdAt,
         },
-        observedAt: createdAt,
-      },
-    });
+      });
+    }
     const closing = markSchedulerExecutionAttemptClosing(f.db, {
       attemptId,
       cause: 'turn-completed',
@@ -3034,6 +3036,29 @@ describe('persisted execution journal contracts', () => {
       state: 'intent',
       carriage: bridge.intent.carriage,
     });
+  });
+
+  it('idle cleanup with no desired row leaves zero intent steps', async () => {
+    const { f, effect, reserve } = await idleCleanupFixture({ desiredRow: false });
+    const bridge = effect('bridge.close');
+    const executionId = bridge.ref.execution.executionId;
+    const steps = () =>
+      f.db.sqlite
+        .prepare('SELECT state FROM control_execution_steps WHERE execution_id = ?')
+        .pluck()
+        .all(executionId);
+    expect(steps()).toEqual([]);
+    try {
+      await reserve(bridge.input);
+    } catch (error) {
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe(
+        'Core idle cleanup has no durable Host desired Sandbox object to withdraw.'
+      );
+      expect(steps()).toEqual([]);
+      return;
+    }
+    expect(steps()).toEqual([]);
   });
 
   it('recovers an idle ACK result-only and admits delete only after the exact consumed bridge result', async () => {

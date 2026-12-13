@@ -16,7 +16,6 @@ import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
-import { publishCoreJournal } from '../runtime/core-journal-owner.js';
 import { readCoreIdleDeleteReceipt } from '../runtime/core-journal-records.js';
 import { readExecutionJournalInvocation } from '../runtime/execution-journal.js';
 import type { NanoHostObjectExchange } from '../runtime/nanohost-object-exchange.js';
@@ -34,7 +33,6 @@ import {
 } from '../runtime/worker-storage-binding-records.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import type { CoreDb } from '../storage/db.js';
-import { readNanoHostDesiredObject } from '../storage/nanohost-desired-objects-native.js';
 import {
   currentAdmittedTestNanoHostStorage,
   readAdmittedTestNanoHost,
@@ -273,6 +271,9 @@ export function createModeledNanoHostObjectExchange(input: {
   readonly stopSandbox?: (
     request: Parameters<NanoHostObjectExchange['stopSandboxObject']>[0]
   ) => Promise<Record<string, unknown>>;
+  readonly sharedLifecycle?: Parameters<
+    typeof createRealBackedModeledNanoHostExchange
+  >[0]['sharedLifecycle'];
 }): NanoHostObjectExchange {
   const imageEffectInput = (
     spec: Parameters<NanoHostObjectExchange['admitImageObject']>[0]['spec'],
@@ -305,6 +306,7 @@ export function createModeledNanoHostObjectExchange(input: {
     startSandbox: input.startSandbox,
     inspectStorage: input.inspectStorage,
     stopSandbox: input.stopSandbox,
+    ...(input.sharedLifecycle ? { sharedLifecycle: input.sharedLifecycle } : {}),
     buildImageEffectInput: (request) => imageEffectInput(request.spec, request.dockerfileBody),
     buildSandboxCreateEffectInput: (spec) => sandboxCreateInput(spec as HostSandboxObjectSpec),
     buildBridgeOpenEffectRequest: (request, spec) => ({
@@ -632,63 +634,10 @@ export function withStockIdleDeleteReception(
     );
   }
 
-  const resolveRealTargetId = (originPhysicalEpoch: string, fallback?: string): string => {
-    try {
-      const targetId = readAdmittedTestNanoHost(coreDb, (sqlite) => {
-        const row = sqlite
-          .prepare(
-            `SELECT target_id AS targetId FROM nanohost_runtime_targets
-             WHERE physical_epoch = ? ORDER BY updated_at DESC LIMIT 1`
-          )
-          .get(originPhysicalEpoch) as { readonly targetId: string } | undefined;
-        return row?.targetId ?? null;
-      });
-      if (targetId) return targetId;
-    } catch {
-      // Fall back when the test fixture has not admitted NanoHost storage.
-    }
-    return fallback ?? 'target_local';
-  };
-
-  async function mirrorAdmittedSandboxToCore(
-    spec: HostSandboxObjectSpec,
-    requestedTargetId?: string
-  ): Promise<void> {
-    const targetId = resolveRealTargetId(spec.originPhysicalEpoch, requestedTargetId);
-    if (readNanoHostDesiredObject(coreDb.sqlite, targetId, spec.incarnationId)) return;
-    await publishCoreJournal(coreDb, {
-      kind: 'host-desired-objects',
-      mutation: {
-        kind: 'upsert',
-        targetId,
-        originEpochId: spec.originPhysicalEpoch,
-        object: {
-          id: spec.incarnationId,
-          kind: 'sandbox',
-          want: 'run',
-          spec,
-        },
-        observedAt: new Date().toISOString(),
-      },
-    });
-  }
-
   return {
     ...peer,
     objectExchange: {
       ...baseExchange,
-      async admitSandboxObject(request) {
-        const admitted = await baseExchange.admitSandboxObject(request);
-        await mirrorAdmittedSandboxToCore(request.spec, request.targetId);
-        return admitted;
-      },
-      async startSandboxObject(request) {
-        const outcome = await baseExchange.startSandboxObject(request);
-        if (outcome.state === 'created') {
-          await mirrorAdmittedSandboxToCore(request.spec, request.targetId);
-        }
-        return outcome;
-      },
       async stopSandboxObject(request) {
         const outcome = await baseExchange.stopSandboxObject(request);
         return (await settleIdleDeleteThroughObjectExchange(

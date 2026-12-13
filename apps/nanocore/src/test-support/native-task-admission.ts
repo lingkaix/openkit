@@ -103,6 +103,11 @@ export async function createNativeTaskAdmissionFixture(
     | 'goalTaskPolicy'
     | 'workerControlGateway'
   > & {
+    /**
+     * Create and the stock Stop share this fixture's Core database and admitted target.
+     * The modeled host does not discharge that row before the stock observer reads it.
+     */
+    shareDesiredLifecycle?: boolean;
     /** Routes Create through the supplied native dispatcher and the stock Host's real H2 posts. */
     stockCreateTransport?: {
       readonly dispatch: NanoHostSessionDispatch;
@@ -560,8 +565,30 @@ export async function createNativeTaskAdmissionFixture(
     }
     throw new Error(`Unexpected native Mode trial effect: ${request.kind}`);
   };
+  if (
+    options.shareDesiredLifecycle &&
+    (!runtimeTarget.physicalEpoch || !runtimeTarget.receiptStoreId)
+  ) {
+    throw new Error(
+      'Shared NanoHost lifecycle requires the admitted target epoch and receipt store.'
+    );
+  }
   const peerObjectExchange = createModeledNanoHostObjectExchange({
     effect: (request) => peerEffect(request),
+    ...(options.shareDesiredLifecycle && runtimeTarget.physicalEpoch && runtimeTarget.receiptStoreId
+      ? {
+          sharedLifecycle: {
+            coreDb,
+            storage: admitted.value,
+            targetId: runtimeTarget.targetId,
+            identityId: runtimeTarget.identityId,
+            deploymentId: runtimeTarget.deploymentId,
+            physicalEpoch: runtimeTarget.physicalEpoch,
+            connectionGeneration: runtimeTarget.connectionGeneration,
+            receiptStoreId: runtimeTarget.receiptStoreId,
+          },
+        }
+      : {}),
     ...(wireCreate && stockCreatePeer
       ? {
           startSandbox: async (request) => {
