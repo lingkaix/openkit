@@ -561,6 +561,14 @@ const bootResult = await runBootPhases({
           provisioned?.state === 'unavailable'
             ? provisioned
             : await prepareNanoHostOwner(recoveryCoreDb, { enabled: () => true });
+        let bootRestartTarget:
+          | {
+              readonly targetId: string;
+              readonly identityId: string;
+              readonly deploymentId: string;
+              readonly observedAt: string;
+            }
+          | undefined;
         if (nanoHostStorage.state === 'ready') {
           await nanoHostStorage.value.owner.releaseRefusal.reconcile();
           const restart = await transitionAdmittedNanoHostRuntimeTarget(nanoHostStorage.value, {
@@ -569,16 +577,12 @@ const bootResult = await runBootPhases({
           });
           if (restart.state === 'unavailable') nanoHostStorage = { ...restart, owner: 'nanohost' };
           else if (restart.value) {
-            nanoHostSessionDispatch.armBootLeaseTimer?.(
-              {
-                coreDb: recoveryCoreDb,
-                nativeStorage: nanoHostStorage.value,
-                targetId: restart.value.targetId,
-                identityId: restart.value.identityId,
-                deploymentId: restart.value.deploymentId,
-              },
-              restart.value.observedAt
-            );
+            bootRestartTarget = {
+              targetId: restart.value.targetId,
+              identityId: restart.value.identityId,
+              deploymentId: restart.value.deploymentId,
+              observedAt: restart.value.observedAt,
+            };
           }
         }
         // Startup owns abandoned private staging before dispatch and upload admission open.
@@ -731,6 +735,21 @@ const bootResult = await runBootPhases({
         } satisfies RunSchedulerRestartRecoveryInput;
         const schedulerRecovery = await runSchedulerRestartRecovery(recoveryCoreDb, recoveryInput);
         for (const [attemptId, state] of schedulerRecovery.held) restartHeld.set(attemptId, state);
+        // S7 (r13): arm the boot Host lease timer and desired-object reconciliation strictly after
+        // scheduler restart recovery finishes pinning busy surviving Sandboxes, avoiding concurrent
+        // NanoHost single-writer contention during boot and reconciling post-S7 Stopping state.
+        if (bootRestartTarget && nanoHostStorage.state === 'ready') {
+          nanoHostSessionDispatch.armBootLeaseTimer?.(
+            {
+              coreDb: recoveryCoreDb,
+              nativeStorage: nanoHostStorage.value,
+              targetId: bootRestartTarget.targetId,
+              identityId: bootRestartTarget.identityId,
+              deploymentId: bootRestartTarget.deploymentId,
+            },
+            bootRestartTarget.observedAt
+          );
+        }
         const pendingWorkspace = {
           withWorkspaceMembership: withWorkerWorkspaceMembership,
           coreDb: recoveryCoreDb,
