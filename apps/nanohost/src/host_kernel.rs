@@ -102,76 +102,105 @@ pub enum KernelAction {
     },
 }
 
-/// Distinguishes whether a `Releasing` object is joining a cancelled attempt, waiting for an
-/// executor slot to start Stop, or executing a dispatched Stop.
+/// Distinguishes primary object execution from Sandbox Stop execution (I8, I9).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ExecPhase {
+    Attempt,
+    Release,
+}
+
+/// Exact control sub-states of wire `phase = "releasing"` (S7, S8, S9, S10a, S10b; I3, I4, I6, I7).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ReleasingKind {
-    /// `CancelAttempt` was dispatched for an in-flight `StartObject` attempt (T12/T13); no Stop yet.
-    CancelInFlight,
-    /// Sandbox release requested (T15/T17/T19); waiting for an aggregate executor slot.
-    StopQueued { order: u64 },
-    /// `StopObject` was dispatched to an off-loop executor (T15/T17/T19).
-    StopInFlight,
+enum ReleasingState {
+    /// S7 (T13): primary attempt is being cancelled after want >= Absent; waiting for join grace.
+    CancellingAttempt { grace_deadline_ms: u64 },
+    /// S8 (T15/T17/T19): Sandbox Stop queued in Stop-first FIFO waiting for slots + 2 capacity.
+    StopQueued { order: u64, release_deadline_ms: u64 },
+    /// S9: Sandbox Stop dispatched to ObjectExecutorRuntime with a registered cancel handle.
+    StopRunning { release_deadline_ms: u64 },
+    /// S10a (T22 from S9): running Sandbox Stop passed release_deadline_ms; cancel sent, waiting grace.
+    CancellingStopRunning { grace_deadline_ms: u64 },
+    /// S10b (T22 from S8): queued Sandbox Stop passed release_deadline_ms; dequeued, waiting grace.
+    CancellingStopQueued { grace_deadline_ms: u64 },
+}
+
+impl ReleasingState {
+    const fn active_deadline_ms(self) -> u64 {
+        match self {
+            Self::CancellingAttempt { grace_deadline_ms }
+            | Self::CancellingStopRunning { grace_deadline_ms }
+            | Self::CancellingStopQueued { grace_deadline_ms } => grace_deadline_ms,
+            Self::StopQueued {
+                release_deadline_ms,
+                ..
+            }
+            | Self::StopRunning {
+                release_deadline_ms,
+            } => release_deadline_ms,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum ObjectPhaseState {
+    /// S1: never started (`start_allowed` latches false irreversibly on T06 omission, I10).
     Queued {
         waits_for: Vec<String>,
         start_allowed: bool,
     },
+    /// S2 (`cancelling_grace_ms = None`) and S3 (`T12`: `cancelling_grace_ms = Some(grace)`,
+    /// wire phase stays `"attempting"`, I6/I7).
     Attempting {
         attempt: u64,
         step: String,
         started_at_ms: u64,
         deadline_ms: u64,
+        cancelling_grace_ms: Option<u64>,
         progress: Option<Value>,
         facts: Option<Value>,
     },
+    /// S4: standing Sandbox live (0 active executors, standing_pools retained).
     Running {
         attempt: u64,
         facts: Value,
     },
+    /// S7..S10b: wire `phase = "releasing"`.
     Releasing {
         attempt: u64,
         step: String,
         started_at_ms: u64,
-        deadline_ms: u64,
-        kind: ReleasingKind,
+        state: ReleasingState,
     },
+    /// S4_rtc (T09): run-to-completion terminal success (0 pools held).
     Succeeded {
         attempt: u64,
         result: Value,
     },
+    /// S5 (T10): primary attempt failed (for Sandbox, standing_pools stay held and Stop has NOT run, I2/I3).
     Failed {
         attempt: u64,
         cause: String,
         residue: FailureResidue,
         detail: Option<Value>,
-        release_attempted: bool,
     },
-    Absent {
-        proof: HostObjectAbsenceProof,
-    },
-    Unknown {
+    /// S6a (T11/T16/T25): ambiguous primary/runtime state before any Stop has settled (Sandbox standing_pools held, I2/I3).
+    UnknownPreRelease {
         attempt: u64,
         what: String,
         inspection: String,
         detail: Option<Value>,
-        release_attempted: bool,
     },
-}
-
-impl ObjectPhaseState {
-    fn is_terminal(&self) -> bool {
-        matches!(
-            self,
-            Self::Succeeded { .. }
-                | Self::Failed { .. }
-                | Self::Absent { .. }
-                | Self::Unknown { .. }
-        )
-    }
+    /// S6b (T21): Sandbox Stop itself ended unknown/cancelled (standing_pools retained, blocks T18 Forget and repeat Stops, I2).
+    UnknownReleaseFailed {
+        attempt: u64,
+        what: String,
+        inspection: String,
+        detail: Option<Value>,
+    },
+    /// S11 (T02/T05/T17-RTC/T20): proved absent (0 pools held, mandatory HostObjectAbsenceProof, I1).
+    Absent {
+        proof: HostObjectAbsenceProof,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -183,7 +212,10 @@ struct ManagedObject {
     spec_canonical: String,
     admitted_order: u64,
     phase: ObjectPhaseState,
-    held_pools: Vec<String>,
+    /// Standing claims (`slot:sandbox`, Sandbox `vol:*`) released exclusively on T20 proof (I2).
+    standing_pools: Vec<String>,
+    /// Transient executor/operation claims released when the active executor task joins (I2, I4).
+    transient_pools: Vec<String>,
 }
 
 impl ManagedObject {
@@ -201,6 +233,7 @@ impl ManagedObject {
                 deadline_ms,
                 progress,
                 facts,
+                ..
             } => HostObjectStatus::Attempting {
                 id: self.id.clone(),
                 kind: self.kind,
@@ -221,15 +254,14 @@ impl ManagedObject {
                 attempt,
                 step,
                 started_at_ms,
-                deadline_ms,
-                ..
+                state,
             } => HostObjectStatus::Releasing {
                 id: self.id.clone(),
                 kind: self.kind,
                 attempt: *attempt,
                 step: step.clone(),
                 started_at_ms: *started_at_ms,
-                deadline_ms: *deadline_ms,
+                deadline_ms: state.active_deadline_ms(),
             },
             ObjectPhaseState::Succeeded { attempt, result } => HostObjectStatus::Succeeded {
                 id: self.id.clone(),
@@ -242,7 +274,6 @@ impl ManagedObject {
                 cause,
                 residue,
                 detail,
-                ..
             } => HostObjectStatus::Failed {
                 id: self.id.clone(),
                 kind: self.kind,
@@ -256,12 +287,17 @@ impl ManagedObject {
                 kind: self.kind,
                 proof: proof.clone(),
             },
-            ObjectPhaseState::Unknown {
+            ObjectPhaseState::UnknownPreRelease {
                 attempt,
                 what,
                 inspection,
                 detail,
-                ..
+            }
+            | ObjectPhaseState::UnknownReleaseFailed {
+                attempt,
+                what,
+                inspection,
+                detail,
             } => HostObjectStatus::Unknown {
                 id: self.id.clone(),
                 kind: self.kind,
@@ -465,54 +501,47 @@ impl HostKernel {
                 progress,
                 facts,
             } => {
-                if let Some(obj) = self.objects.get_mut(&id)
-                    && let ObjectPhaseState::Attempting {
-                        attempt: current,
-                        step: stored_step,
-                        progress: stored_progress,
-                        facts: stored_facts,
-                        ..
-                    } = &mut obj.phase
-                    && *current == attempt
-                {
-                    if let Some(next_step) = step {
-                        *stored_step = next_step;
+                if let Some(obj) = self.objects.get_mut(&id) {
+                    match Self::verify_matching_exec(obj, attempt) {
+                        Some(ExecPhase::Attempt) => {
+                            if let ObjectPhaseState::Attempting {
+                                step: stored_step,
+                                progress: stored_progress,
+                                facts: stored_facts,
+                                ..
+                            } = &mut obj.phase
+                            {
+                                if let Some(next_step) = step {
+                                    *stored_step = next_step;
+                                }
+                                if progress.is_some() {
+                                    *stored_progress = progress;
+                                }
+                                if facts.is_some() {
+                                    *stored_facts = facts;
+                                }
+                                self.dirty = true;
+                            }
+                        }
+                        Some(ExecPhase::Release) => {
+                            if let ObjectPhaseState::Releasing {
+                                step: stored_step,
+                                state: ReleasingState::StopRunning { .. },
+                                ..
+                            } = &mut obj.phase
+                                && let Some(next_step) = step
+                            {
+                                *stored_step = next_step;
+                                self.dirty = true;
+                            }
+                        }
+                        None => {}
                     }
-                    if progress.is_some() {
-                        *stored_progress = progress;
-                    }
-                    if facts.is_some() {
-                        *stored_facts = facts;
-                    }
-                    self.dirty = true;
                 }
             }
             KernelEvent::ExecutorRunning { id, attempt, facts } => {
-                let mut needs_stop = false;
-                if let Some(obj) = self.objects.get_mut(&id) {
-                    let matches = match &obj.phase {
-                        ObjectPhaseState::Attempting {
-                            attempt: current, ..
-                        } => *current == attempt,
-                        ObjectPhaseState::Releasing {
-                            attempt: current,
-                            kind: ReleasingKind::CancelInFlight,
-                            ..
-                        } => *current == attempt,
-                        _ => false,
-                    };
-                    if matches {
-                        obj.phase = ObjectPhaseState::Running { attempt, facts };
-                        self.dirty = true;
-                        if matches!(obj.want, HostObjectWant::Absent | HostObjectWant::Forget) {
-                            needs_stop = true;
-                        }
-                    }
-                }
-                if needs_stop {
-                    self.begin_release_for_sandbox(&id, now_ms, "want_absent");
-                }
-                // T08: transition to Running releases transient executor concurrency; schedule queued work.
+                self.handle_executor_running(&id, attempt, facts, now_ms);
+                // T08/T19: release transient executor concurrency and schedule queued work.
                 self.schedule(now_ms, &mut actions);
                 if self.dirty && self.connected && !self.exchange_in_flight {
                     actions.push(KernelAction::SendExchange);
@@ -531,6 +560,84 @@ impl HostKernel {
             }
         }
         actions
+    }
+
+    /// Single enforcement point for I9: verifies active execution phase and attempt match
+    /// before any executor event can mutate object state or pools.
+    fn verify_matching_exec(obj: &ManagedObject, attempt: u64) -> Option<ExecPhase> {
+        match &obj.phase {
+            ObjectPhaseState::Attempting {
+                attempt: current, ..
+            }
+            | ObjectPhaseState::Releasing {
+                attempt: current,
+                state: ReleasingState::CancellingAttempt { .. },
+                ..
+            } if *current == attempt => Some(ExecPhase::Attempt),
+            ObjectPhaseState::Releasing {
+                attempt: current,
+                state:
+                    ReleasingState::StopRunning { .. } | ReleasingState::CancellingStopRunning { .. },
+                ..
+            } if *current == attempt => Some(ExecPhase::Release),
+            _ => None,
+        }
+    }
+
+    /// Single enforcement point for I1: constructs `ObjectPhaseState::Absent` only with a
+    /// `HostObjectAbsenceProof` whose kind matches the transition's provenance.
+    fn transition_to_absent(
+        obj: &mut ManagedObject,
+        proof: HostObjectAbsenceProof,
+    ) -> Result<(), &'static str> {
+        let valid = match (&obj.phase, &proof) {
+            (ObjectPhaseState::Queued { .. }, HostObjectAbsenceProof::NeverStarted) => true,
+            (
+                ObjectPhaseState::Succeeded { .. }
+                | ObjectPhaseState::Failed { .. }
+                | ObjectPhaseState::Releasing {
+                    state: ReleasingState::CancellingAttempt { .. },
+                    ..
+                },
+                HostObjectAbsenceProof::NeverStarted,
+            ) if obj.kind != HostObjectKind::Sandbox => true,
+            (
+                ObjectPhaseState::Releasing {
+                    state:
+                        ReleasingState::StopRunning { .. }
+                        | ReleasingState::CancellingStopRunning { .. },
+                    ..
+                },
+                HostObjectAbsenceProof::ExactStop { .. }
+                | HostObjectAbsenceProof::EpochReplacement { .. }
+                | HostObjectAbsenceProof::OperatorFence { .. },
+            ) if obj.kind == HostObjectKind::Sandbox => true,
+            _ => false,
+        };
+        if !valid {
+            return Err("invalid absence proof for object phase");
+        }
+        obj.phase = ObjectPhaseState::Absent { proof };
+        Ok(())
+    }
+
+    /// Single predicate gating T18 forget deletion (I2): requires zero held standing pools
+    /// and a terminal phase (`Absent` for Sandbox; `Succeeded|Failed|UnknownPreRelease|Absent`
+    /// for run-to-completion kinds).
+    fn can_forget(obj: &ManagedObject) -> bool {
+        if !obj.standing_pools.is_empty() {
+            return false;
+        }
+        match obj.kind {
+            HostObjectKind::Sandbox => matches!(obj.phase, ObjectPhaseState::Absent { .. }),
+            HostObjectKind::Image | HostObjectKind::Storage | HostObjectKind::Transfer => matches!(
+                obj.phase,
+                ObjectPhaseState::Succeeded { .. }
+                    | ObjectPhaseState::Failed { .. }
+                    | ObjectPhaseState::UnknownPreRelease { .. }
+                    | ObjectPhaseState::Absent { .. }
+            ),
+        }
     }
 
     fn canonical_desired_content(desired: &HostDesiredSet) -> String {
@@ -582,7 +689,7 @@ impl HostKernel {
             return;
         }
 
-        // Pre-validate duplicate IDs, spec immutability, and monotonic wants before mutating (R2).
+        // Pre-validate duplicate IDs, spec immutability, and monotonic wants before mutating (I10, R2).
         let mut seen_ids = BTreeSet::new();
         let mut validated = Vec::with_capacity(desired.objects.len());
         for entry in desired.objects {
@@ -611,18 +718,20 @@ impl HostKernel {
         self.last_desired_canonical = Some(content_canonical);
         self.awaiting_first_desired = false;
 
-        // T06 + R6: Omission NEVER cancels or releases started objects, and revokes future starts
-        // of unstarted queued objects until Core explicitly re-declares them.
+        // T06 + I10: Omission NEVER cancels or releases started objects, and permanently revokes
+        // future starts of unstarted queued objects for this ID.
         for (id, existing) in &mut self.objects {
             if !seen_ids.contains(id)
                 && let ObjectPhaseState::Queued { start_allowed, .. } = &mut existing.phase
+                && *start_allowed
             {
                 *start_allowed = false;
+                self.dirty = true;
             }
         }
 
+        let mut to_withdraw = Vec::new();
         let mut to_forget = Vec::new();
-        let mut to_release_running = Vec::new();
 
         for (entry, spec_canonical) in validated {
             match self.objects.get_mut(&entry.id) {
@@ -644,7 +753,8 @@ impl HostKernel {
                                     waits_for: Vec::new(),
                                     start_allowed: true,
                                 },
-                                held_pools: Vec::new(),
+                                standing_pools: Vec::new(),
+                                transient_pools: Vec::new(),
                             },
                         );
                         self.dirty = true;
@@ -676,7 +786,8 @@ impl HostKernel {
                                 spec_canonical,
                                 admitted_order: order,
                                 phase: ObjectPhaseState::Absent { proof },
-                                held_pools: Vec::new(),
+                                standing_pools: Vec::new(),
+                                transient_pools: Vec::new(),
                             },
                         );
                         self.dirty = true;
@@ -695,154 +806,223 @@ impl HostKernel {
                     }
                 },
                 Some(existing) => {
+                    let prev_want = existing.want;
                     existing.want = entry.want;
                     match entry.want {
                         HostObjectWant::Run => {
-                            if let ObjectPhaseState::Queued { start_allowed, .. } =
-                                &mut existing.phase
-                            {
-                                *start_allowed = true;
+                            // I10: T06 revocation (`start_allowed = false`) is permanent for this ID.
+                        }
+                        HostObjectWant::Absent => {
+                            // OQ-1: edge-triggered on want advance; repeated desired_absent is a no-op.
+                            if prev_want != HostObjectWant::Absent {
+                                to_withdraw.push(entry.id.clone());
                             }
                         }
-                        HostObjectWant::Absent => match &existing.phase {
-                            ObjectPhaseState::Queued { .. } => {
-                                // T05: queued -> Absent(NeverStarted) immediately.
-                                existing.phase = ObjectPhaseState::Absent {
-                                    proof: HostObjectAbsenceProof::NeverStarted,
-                                };
-                                self.dirty = true;
-                            }
-                            ObjectPhaseState::Attempting { attempt, .. } => {
-                                let attempt = *attempt;
-                                let kind = existing.kind;
-                                let id = existing.id.clone();
-                                existing.phase = ObjectPhaseState::Releasing {
-                                    attempt,
-                                    step: "cancel_attempt".to_string(),
-                                    started_at_ms: now_ms,
-                                    deadline_ms: now_ms.saturating_add(CANCEL_JOIN_GRACE_MS),
-                                    kind: ReleasingKind::CancelInFlight,
-                                };
-                                actions.push(KernelAction::CancelAttempt { id, kind });
-                                self.dirty = true;
-                            }
-                            ObjectPhaseState::Running { .. } => {
-                                to_release_running.push(entry.id.clone());
-                            }
-                            ObjectPhaseState::Failed {
-                                residue,
-                                release_attempted,
-                                ..
-                            } if existing.kind == HostObjectKind::Sandbox
-                                && *residue != FailureResidue::None
-                                && !*release_attempted =>
-                            {
-                                to_release_running.push(entry.id.clone());
-                            }
-                            // T17 + R6: an unknown Sandbox still holds standing claims and requires
-                            // exact release before capacity or writer ownership can return.
-                            ObjectPhaseState::Unknown {
-                                release_attempted, ..
-                            } if existing.kind == HostObjectKind::Sandbox
-                                && !*release_attempted =>
-                            {
-                                to_release_running.push(entry.id.clone());
-                            }
-                            ObjectPhaseState::Releasing { .. }
-                            | ObjectPhaseState::Succeeded { .. }
-                            | ObjectPhaseState::Failed { .. }
-                            | ObjectPhaseState::Absent { .. }
-                            | ObjectPhaseState::Unknown { .. } => {}
-                        },
                         HostObjectWant::Forget => {
-                            let sandbox_needs_release = existing.kind == HostObjectKind::Sandbox
-                                && matches!(
-                                    existing.phase,
-                                    ObjectPhaseState::Running { .. }
-                                        | ObjectPhaseState::Failed {
-                                            residue: FailureResidue::Present
-                                                | FailureResidue::Unknown,
-                                            release_attempted: false,
-                                            ..
-                                        }
-                                        | ObjectPhaseState::Unknown {
-                                            release_attempted: false,
-                                            ..
-                                        }
-                                );
-                            // T18 + T21 + R6: forget never releases held standing Sandbox claims
-                            // without exact absence proof.
-                            let no_held_standing_claims = existing.kind != HostObjectKind::Sandbox
-                                || existing.held_pools.is_empty();
-                            if sandbox_needs_release {
-                                to_release_running.push(entry.id.clone());
-                            } else if no_held_standing_claims
-                                && (existing.phase.is_terminal()
-                                    || matches!(existing.phase, ObjectPhaseState::Queued { .. }))
-                            {
-                                to_forget.push(entry.id.clone());
-                            } else if let ObjectPhaseState::Attempting { attempt, .. } =
-                                &existing.phase
-                            {
-                                let attempt = *attempt;
-                                let kind = existing.kind;
-                                let id = existing.id.clone();
-                                existing.phase = ObjectPhaseState::Releasing {
-                                    attempt,
-                                    step: "cancel_attempt".to_string(),
-                                    started_at_ms: now_ms,
-                                    deadline_ms: now_ms.saturating_add(CANCEL_JOIN_GRACE_MS),
-                                    kind: ReleasingKind::CancelInFlight,
-                                };
-                                actions.push(KernelAction::CancelAttempt { id, kind });
-                                self.dirty = true;
-                            }
+                            to_forget.push(entry.id.clone());
                         }
                     }
                 }
             }
         }
 
-        for id in to_release_running {
-            self.begin_release_for_sandbox(&id, now_ms, "want_absent");
+        for id in to_withdraw {
+            self.advance_toward_absent(&id, now_ms, actions);
         }
         for id in to_forget {
-            self.release_object_pools(&id);
-            if let Some(removed) = self.objects.remove(&id)
-                && removed.kind == HostObjectKind::Sandbox
-                && let Ok(spec) = parse_sandbox_spec(&removed.spec)
-            {
-                actions.push(KernelAction::RetireSandboxReceipts {
-                    id: removed.id,
-                    create_request_id: spec.create_request_id,
-                    delete_request_id: spec.delete_request_id,
-                });
+            if self.objects.get(&id).is_some_and(Self::can_forget) {
+                self.forget_object(&id, actions);
+            } else {
+                // OQ-7: desired_forget while standing claims or in-flight work remain acts as
+                // desired_absent until T20/join completes, then deletes.
+                self.advance_toward_absent(&id, now_ms, actions);
+                if self.objects.get(&id).is_some_and(Self::can_forget) {
+                    self.forget_object(&id, actions);
+                }
             }
+        }
+    }
+
+    /// Single withdrawal choke point (I1, I2, I3, I7) driving every object with `want >= Absent`.
+    fn advance_toward_absent(&mut self, id: &str, now_ms: u64, actions: &mut Vec<KernelAction>) {
+        enum WithdrawalPlan {
+            None,
+            QueuedToAbsent,
+            CancelAttempt {
+                kind: HostObjectKind,
+                attempt: u64,
+                grace_deadline_ms: u64,
+                emit_cancel: bool,
+            },
+            EnqueueSandboxStop {
+                attempt: u64,
+            },
+            RtcTerminalToAbsent,
+        }
+
+        let plan = match self.objects.get(id) {
+            None => WithdrawalPlan::None,
+            Some(obj) => match (obj.kind, &obj.phase) {
+                (_, ObjectPhaseState::Queued { .. }) => WithdrawalPlan::QueuedToAbsent,
+                (
+                    kind,
+                    ObjectPhaseState::Attempting {
+                        attempt,
+                        cancelling_grace_ms,
+                        ..
+                    },
+                ) => {
+                    // I7 / OQ-5: preserve an already-armed T12 cancel grace deadline.
+                    let emit_cancel = cancelling_grace_ms.is_none();
+                    let grace_deadline_ms = cancelling_grace_ms
+                        .unwrap_or_else(|| now_ms.saturating_add(CANCEL_JOIN_GRACE_MS));
+                    WithdrawalPlan::CancelAttempt {
+                        kind,
+                        attempt: *attempt,
+                        grace_deadline_ms,
+                        emit_cancel,
+                    }
+                }
+                // I3: Every Sandbox that left Queued (Running, Failed with ANY residue including
+                // FailureResidue::None, or UnknownPreRelease) unconditionally enqueues Stop.
+                (
+                    HostObjectKind::Sandbox,
+                    ObjectPhaseState::Running { attempt, .. }
+                    | ObjectPhaseState::Failed { attempt, .. }
+                    | ObjectPhaseState::UnknownPreRelease { attempt, .. },
+                ) => WithdrawalPlan::EnqueueSandboxStop { attempt: *attempt },
+                // OQ-1: UnknownReleaseFailed, active Releasing, and Absent are no-ops.
+                (
+                    HostObjectKind::Sandbox,
+                    ObjectPhaseState::UnknownReleaseFailed { .. }
+                    | ObjectPhaseState::Releasing { .. }
+                    | ObjectPhaseState::Absent { .. }
+                    | ObjectPhaseState::Succeeded { .. },
+                ) => WithdrawalPlan::None,
+                // OQ-6: run-to-completion Succeeded|Failed -> Absent; Unknown stays Unknown.
+                (
+                    HostObjectKind::Image | HostObjectKind::Storage | HostObjectKind::Transfer,
+                    ObjectPhaseState::Succeeded { .. } | ObjectPhaseState::Failed { .. },
+                ) => WithdrawalPlan::RtcTerminalToAbsent,
+                (
+                    HostObjectKind::Image | HostObjectKind::Storage | HostObjectKind::Transfer,
+                    ObjectPhaseState::UnknownPreRelease { .. }
+                    | ObjectPhaseState::UnknownReleaseFailed { .. }
+                    | ObjectPhaseState::Releasing { .. }
+                    | ObjectPhaseState::Absent { .. }
+                    | ObjectPhaseState::Running { .. },
+                ) => WithdrawalPlan::None,
+            },
+        };
+
+        match plan {
+            WithdrawalPlan::None => {}
+            WithdrawalPlan::QueuedToAbsent => {
+                if let Some(obj) = self.objects.get_mut(id)
+                    && Self::transition_to_absent(obj, HostObjectAbsenceProof::NeverStarted).is_ok()
+                {
+                    self.dirty = true;
+                }
+            }
+            WithdrawalPlan::CancelAttempt {
+                kind,
+                attempt,
+                grace_deadline_ms,
+                emit_cancel,
+            } => {
+                if let Some(obj) = self.objects.get_mut(id) {
+                    obj.phase = ObjectPhaseState::Releasing {
+                        attempt,
+                        step: "cancel_attempt".to_string(),
+                        started_at_ms: now_ms,
+                        state: ReleasingState::CancellingAttempt { grace_deadline_ms },
+                    };
+                    if emit_cancel {
+                        actions.push(KernelAction::CancelAttempt {
+                            id: id.to_string(),
+                            kind,
+                        });
+                    }
+                    self.dirty = true;
+                }
+            }
+            WithdrawalPlan::EnqueueSandboxStop { attempt } => {
+                self.enqueue_sandbox_stop(id, attempt, now_ms, "want_absent");
+            }
+            WithdrawalPlan::RtcTerminalToAbsent => {
+                if let Some(obj) = self.objects.get_mut(id)
+                    && Self::transition_to_absent(obj, HostObjectAbsenceProof::NeverStarted).is_ok()
+                {
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    fn enqueue_sandbox_stop(&mut self, id: &str, attempt: u64, now_ms: u64, step: &str) {
+        let order = self.next_release_order;
+        self.next_release_order += 1;
+        let release_deadline_ms = now_ms.saturating_add(DEADLINE_SANDBOX_RELEASE_MS);
+        if let Some(obj) = self.objects.get_mut(id) {
+            obj.phase = ObjectPhaseState::Releasing {
+                attempt,
+                step: step.to_string(),
+                started_at_ms: now_ms,
+                state: ReleasingState::StopQueued {
+                    order,
+                    release_deadline_ms,
+                },
+            };
             self.dirty = true;
         }
     }
 
-    fn begin_release_for_sandbox(&mut self, id: &str, now_ms: u64, step: &str) {
-        let Some(obj) = self.objects.get_mut(id) else {
+    fn forget_object(&mut self, id: &str, actions: &mut Vec<KernelAction>) {
+        if !self.objects.get(id).is_some_and(Self::can_forget) {
+            return;
+        }
+        self.release_transient_pools(id);
+        if let Some(removed) = self.objects.remove(id)
+            && removed.kind == HostObjectKind::Sandbox
+            && let Ok(spec) = parse_sandbox_spec(&removed.spec)
+        {
+            actions.push(KernelAction::RetireSandboxReceipts {
+                id: removed.id,
+                create_request_id: spec.create_request_id,
+                delete_request_id: spec.delete_request_id,
+            });
+        }
+        self.dirty = true;
+    }
+
+    fn handle_executor_running(&mut self, id: &str, attempt: u64, facts: Value, now_ms: u64) {
+        let matched = self.objects.get(id).and_then(|obj| {
+            if obj.kind != HostObjectKind::Sandbox
+                || Self::verify_matching_exec(obj, attempt) != Some(ExecPhase::Attempt)
+            {
+                return None;
+            }
+            let was_cancelling = matches!(
+                obj.phase,
+                ObjectPhaseState::Releasing {
+                    state: ReleasingState::CancellingAttempt { .. },
+                    ..
+                }
+            );
+            Some((was_cancelling, obj.want))
+        });
+        let Some((was_cancelling, want)) = matched else {
             return;
         };
-        let attempt = match obj.phase {
-            ObjectPhaseState::Running { attempt, .. }
-            | ObjectPhaseState::Failed { attempt, .. }
-            | ObjectPhaseState::Unknown { attempt, .. } => attempt,
-            _ => return,
-        };
-        let order = self.next_release_order;
-        self.next_release_order += 1;
-        let deadline_ms = now_ms.saturating_add(DEADLINE_SANDBOX_RELEASE_MS);
-        obj.phase = ObjectPhaseState::Releasing {
-            attempt,
-            step: step.to_string(),
-            started_at_ms: now_ms,
-            deadline_ms,
-            kind: ReleasingKind::StopQueued { order },
-        };
-        self.dirty = true;
+        // T08 / T19: release transient executor pools while retaining Sandbox standing_pools (I2).
+        self.release_transient_pools(id);
+        if was_cancelling || matches!(want, HostObjectWant::Absent | HostObjectWant::Forget) {
+            // T19 / OQ-3 (AS-07): Create reached Running while withdrawn; enqueue Stop immediately.
+            self.enqueue_sandbox_stop(id, attempt, now_ms, "stop_sandbox");
+        } else if let Some(obj) = self.objects.get_mut(id) {
+            obj.phase = ObjectPhaseState::Running { attempt, facts };
+            self.dirty = true;
+        }
     }
 
     fn handle_executor_finished(
@@ -853,161 +1033,321 @@ impl HostKernel {
         now_ms: u64,
         actions: &mut Vec<KernelAction>,
     ) {
-        let Some((existing_attempt, was_cancel_attempt, was_stop_attempt, kind, want)) =
-            self.objects.get(id).and_then(|obj| match &obj.phase {
-                ObjectPhaseState::Attempting { attempt, .. } => {
-                    Some((*attempt, false, false, obj.kind, obj.want))
-                }
-                ObjectPhaseState::Running { attempt, .. } => {
-                    Some((*attempt, false, false, obj.kind, obj.want))
-                }
-                ObjectPhaseState::Releasing {
+        // T16: standing Sandbox health loss while Running (only Unknown is valid; other outcomes are stale).
+        if let Some(obj) = self.objects.get_mut(id)
+            && obj.kind == HostObjectKind::Sandbox
+            && matches!(obj.phase, ObjectPhaseState::Running { attempt: current, .. } if current == attempt)
+        {
+            if let ExecutorOutcome::Unknown {
+                what,
+                inspection,
+                detail,
+            } = outcome
+            {
+                obj.phase = ObjectPhaseState::UnknownPreRelease {
                     attempt,
-                    kind: rel_kind,
-                    ..
-                } => match rel_kind {
-                    ReleasingKind::CancelInFlight => {
-                        Some((*attempt, true, false, obj.kind, obj.want))
+                    what,
+                    inspection,
+                    detail,
+                };
+                self.dirty = true;
+            }
+            return;
+        }
+
+        let Some((exec_phase, was_cancelling_attempt, kind, want)) =
+            self.objects.get(id).and_then(|obj| {
+                let phase = Self::verify_matching_exec(obj, attempt)?;
+                let cancelling = matches!(
+                    obj.phase,
+                    ObjectPhaseState::Releasing {
+                        state: ReleasingState::CancellingAttempt { .. },
+                        ..
                     }
-                    ReleasingKind::StopInFlight => {
-                        Some((*attempt, false, true, obj.kind, obj.want))
-                    }
-                    ReleasingKind::StopQueued { .. } => None,
-                },
-                _ => None,
+                );
+                Some((phase, cancelling, obj.kind, obj.want))
             })
         else {
             return;
         };
-        if existing_attempt != attempt {
-            return;
-        }
-        // If want=Absent/Forget cancelled an in-flight Sandbox start that left live residue,
-        // immediately transition into StopObject so the Sandbox is physically stopped (R6).
-        let needs_followup_stop = kind == HostObjectKind::Sandbox
-            && matches!(want, HostObjectWant::Absent | HostObjectWant::Forget)
-            && was_cancel_attempt
-            && match &outcome {
-                ExecutorOutcome::Failed { residue, .. } => *residue != FailureResidue::None,
-                ExecutorOutcome::Unknown { .. } => true,
-                _ => false,
-            };
-        if needs_followup_stop {
-            if let Some(obj) = self.objects.get_mut(id) {
-                obj.phase = ObjectPhaseState::Failed {
-                    attempt,
-                    cause: "cancelled_with_residue".to_string(),
-                    residue: FailureResidue::Present,
-                    detail: None,
-                    release_attempted: false,
-                };
+
+        match exec_phase {
+            ExecPhase::Attempt => {
+                // Always free transient executor/operation pools; Sandbox standing_pools stay held (I2).
+                self.release_transient_pools(id);
+                if was_cancelling_attempt {
+                    // T19 (OQ-3): primary attempt joined under want >= Absent.
+                    if kind == HostObjectKind::Sandbox {
+                        // I3: ANY Sandbox primary completion (including Failed { residue: None })
+                        // unconditionally enqueues Stop.
+                        self.enqueue_sandbox_stop(id, attempt, now_ms, "stop_sandbox");
+                        return;
+                    }
+                    // Run-to-completion kinds have no .release executor (OQ-3, OQ-6).
+                    if let Some(obj) = self.objects.get_mut(id) {
+                        match outcome {
+                            ExecutorOutcome::Unknown {
+                                what,
+                                inspection,
+                                detail,
+                            } => {
+                                obj.phase = ObjectPhaseState::UnknownPreRelease {
+                                    attempt,
+                                    what,
+                                    inspection,
+                                    detail,
+                                };
+                            }
+                            ExecutorOutcome::Succeeded { .. }
+                            | ExecutorOutcome::Failed { .. }
+                            | ExecutorOutcome::Absent { .. } => {
+                                let _ = Self::transition_to_absent(
+                                    obj,
+                                    HostObjectAbsenceProof::NeverStarted,
+                                );
+                            }
+                        }
+                        self.dirty = true;
+                    }
+                    if want == HostObjectWant::Forget
+                        && self.objects.get(id).is_some_and(Self::can_forget)
+                    {
+                        self.forget_object(id, actions);
+                    }
+                    return;
+                }
+
+                // Attempting with want == Run (T09, T10, T11, OQ-4).
+                if let Some(obj) = self.objects.get_mut(id) {
+                    obj.phase = match outcome {
+                        ExecutorOutcome::Succeeded { result }
+                            if kind != HostObjectKind::Sandbox =>
+                        {
+                            ObjectPhaseState::Succeeded { attempt, result }
+                        }
+                        ExecutorOutcome::Succeeded { .. } => ObjectPhaseState::UnknownPreRelease {
+                            attempt,
+                            what: "sandbox_attempt_unexpected_succeeded".to_string(),
+                            inspection: "required".to_string(),
+                            detail: None,
+                        },
+                        ExecutorOutcome::Failed {
+                            cause,
+                            residue,
+                            detail,
+                        } => ObjectPhaseState::Failed {
+                            attempt,
+                            cause,
+                            residue,
+                            detail,
+                        },
+                        ExecutorOutcome::Unknown {
+                            what,
+                            inspection,
+                            detail,
+                        } => ObjectPhaseState::UnknownPreRelease {
+                            attempt,
+                            what,
+                            inspection,
+                            detail,
+                        },
+                        // OQ-4 / I9: a T12-cancelled attempt with want == Run never reports Absent.
+                        ExecutorOutcome::Absent { .. } => ObjectPhaseState::Failed {
+                            attempt,
+                            cause: "cancelled".to_string(),
+                            residue: FailureResidue::None,
+                            detail: None,
+                        },
+                    };
+                    self.dirty = true;
+                }
             }
-            self.begin_release_for_sandbox(id, now_ms, "stop_sandbox");
-            return;
-        }
-        let release_all = match &outcome {
-            ExecutorOutcome::Succeeded { .. } | ExecutorOutcome::Absent { .. } => true,
-            ExecutorOutcome::Failed { residue, .. } => *residue == FailureResidue::None,
-            ExecutorOutcome::Unknown { .. } => kind != HostObjectKind::Sandbox,
-        };
-        if release_all {
-            self.release_object_pools(id);
-        }
-        let Some(obj) = self.objects.get_mut(id) else {
-            return;
-        };
-        obj.phase = match outcome {
-            ExecutorOutcome::Succeeded { result } => ObjectPhaseState::Succeeded { attempt, result },
-            ExecutorOutcome::Failed {
-                cause,
-                residue,
-                detail,
-            } => ObjectPhaseState::Failed {
-                attempt,
-                cause,
-                residue,
-                detail,
-                release_attempted: was_stop_attempt,
-            },
-            ExecutorOutcome::Absent { proof } => ObjectPhaseState::Absent { proof },
-            ExecutorOutcome::Unknown {
-                what,
-                inspection,
-                detail,
-            } => ObjectPhaseState::Unknown {
-                attempt,
-                what,
-                inspection,
-                detail,
-                release_attempted: was_stop_attempt,
-            },
-        };
-        if obj.want == HostObjectWant::Forget && release_all {
-            if let Some(removed) = self.objects.remove(id)
-                && removed.kind == HostObjectKind::Sandbox
-                && let Ok(spec) = parse_sandbox_spec(&removed.spec)
-            {
-                actions.push(KernelAction::RetireSandboxReceipts {
-                    id: removed.id,
-                    create_request_id: spec.create_request_id,
-                    delete_request_id: spec.delete_request_id,
-                });
+            ExecPhase::Release => {
+                // OQ-1: release transient Stop executor slot on BOTH T20 and T21.
+                self.release_transient_pools(id);
+                match outcome {
+                    ExecutorOutcome::Absent { proof }
+                        if !matches!(proof, HostObjectAbsenceProof::NeverStarted) =>
+                    {
+                        // T20 (I1, I2): sole path releasing Sandbox standing_pools.
+                        self.release_standing_pools(id, &proof);
+                        if let Some(obj) = self.objects.get_mut(id)
+                            && Self::transition_to_absent(obj, proof).is_ok()
+                        {
+                            self.dirty = true;
+                        }
+                        if want == HostObjectWant::Forget
+                            && self.objects.get(id).is_some_and(Self::can_forget)
+                        {
+                            self.forget_object(id, actions);
+                        }
+                    }
+                    ExecutorOutcome::Unknown {
+                        what,
+                        inspection,
+                        detail,
+                    } => {
+                        // T21 (I2, OQ-1): retain standing_pools; block T18 forget and repeat Stops.
+                        if let Some(obj) = self.objects.get_mut(id) {
+                            obj.phase = ObjectPhaseState::UnknownReleaseFailed {
+                                attempt,
+                                what,
+                                inspection,
+                                detail,
+                            };
+                            self.dirty = true;
+                        }
+                    }
+                    ExecutorOutcome::Failed { cause, detail, .. } => {
+                        // T21 (I2, I3, I9): Stop failure never moves backwards into Failed.
+                        if let Some(obj) = self.objects.get_mut(id) {
+                            obj.phase = ObjectPhaseState::UnknownReleaseFailed {
+                                attempt,
+                                what: "sandbox_release_failed".to_string(),
+                                inspection: "epoch_replacement_required".to_string(),
+                                detail: detail
+                                    .or_else(|| Some(serde_json::json!({ "cause": cause }))),
+                            };
+                            self.dirty = true;
+                        }
+                    }
+                    ExecutorOutcome::Absent { .. } | ExecutorOutcome::Succeeded { .. } => {
+                        // I1 / I9: invalid proof or unexpected Succeeded on Release fails closed to T21.
+                        if let Some(obj) = self.objects.get_mut(id) {
+                            obj.phase = ObjectPhaseState::UnknownReleaseFailed {
+                                attempt,
+                                what: "sandbox_release_invalid_outcome".to_string(),
+                                inspection: "epoch_replacement_required".to_string(),
+                                detail: None,
+                            };
+                            self.dirty = true;
+                        }
+                    }
+                }
             }
         }
-        self.dirty = true;
     }
 
+    /// Single enforcement point for I6 (two-phase deadline escalation) and I7 (non-extensible bounds).
     fn check_deadlines(&mut self, now_ms: u64, actions: &mut Vec<KernelAction>) {
-        let mut timed_out_attempts = Vec::new();
-        let mut stuck_releases = Vec::new();
+        let mut attempt_deadlines = Vec::new();
+        let mut release_deadlines = Vec::new();
+        let mut grace_exceeded = Vec::new();
+
         for (id, obj) in &self.objects {
             match &obj.phase {
                 ObjectPhaseState::Attempting {
-                    attempt,
                     deadline_ms,
+                    cancelling_grace_ms: None,
                     ..
                 } if now_ms >= *deadline_ms => {
-                    timed_out_attempts.push((id.clone(), obj.kind, *attempt));
+                    // T12 (S2 -> S3): attempt deadline hit; cancel and arm grace, stay Attempting.
+                    attempt_deadlines.push((id.clone(), obj.kind));
+                }
+                ObjectPhaseState::Attempting {
+                    attempt,
+                    cancelling_grace_ms: Some(grace_deadline_ms),
+                    ..
+                } if now_ms >= *grace_deadline_ms => {
+                    // T14 (S3 -> S13): cancelled attempt did not join within cancelJoinGraceMs.
+                    grace_exceeded.push((id.clone(), *attempt, false));
+                }
+                ObjectPhaseState::Releasing {
+                    state:
+                        ReleasingState::StopRunning {
+                            release_deadline_ms,
+                        },
+                    ..
+                } if now_ms >= *release_deadline_ms => {
+                    // T22 (S9 -> S10a): running Stop passed release_deadline_ms -> cancel + grace.
+                    release_deadlines.push((id.clone(), obj.kind, true));
+                }
+                ObjectPhaseState::Releasing {
+                    state:
+                        ReleasingState::StopQueued {
+                            release_deadline_ms,
+                            ..
+                        },
+                    ..
+                } if now_ms >= *release_deadline_ms => {
+                    // T22 (S8 -> S10b): queued Stop passed release_deadline_ms -> dequeue + grace.
+                    release_deadlines.push((id.clone(), obj.kind, false));
                 }
                 ObjectPhaseState::Releasing {
                     attempt,
-                    deadline_ms,
-                    kind: rel_kind,
+                    state:
+                        ReleasingState::CancellingAttempt { grace_deadline_ms }
+                        | ReleasingState::CancellingStopRunning { grace_deadline_ms }
+                        | ReleasingState::CancellingStopQueued { grace_deadline_ms },
                     ..
-                } if now_ms >= *deadline_ms => {
-                    stuck_releases.push((
-                        id.clone(),
-                        *attempt,
-                        *rel_kind == ReleasingKind::StopInFlight,
-                    ));
+                } if now_ms >= *grace_deadline_ms => {
+                    // T23 (S7/S10a/S10b -> S13): cancel join grace exceeded -> EndGeneration.
+                    let is_release_stage = matches!(
+                        obj.phase,
+                        ObjectPhaseState::Releasing {
+                            state: ReleasingState::CancellingStopRunning { .. }
+                                | ReleasingState::CancellingStopQueued { .. },
+                            ..
+                        }
+                    );
+                    grace_exceeded.push((id.clone(), *attempt, is_release_stage));
                 }
                 _ => {}
             }
         }
-        // T12: attempt deadline -> Releasing + CancelAttempt with join grace period.
-        for (id, kind, attempt) in timed_out_attempts {
-            if let Some(obj) = self.objects.get_mut(&id) {
-                obj.phase = ObjectPhaseState::Releasing {
-                    attempt,
-                    step: "deadline_exceeded".to_string(),
-                    started_at_ms: now_ms,
-                    deadline_ms: now_ms.saturating_add(CANCEL_JOIN_GRACE_MS),
-                    kind: ReleasingKind::CancelInFlight,
+
+        // T12: arm cancel grace on Attempting without changing wire phase to Releasing.
+        for (id, kind) in attempt_deadlines {
+            if let Some(obj) = self.objects.get_mut(&id)
+                && let ObjectPhaseState::Attempting {
+                    step,
+                    cancelling_grace_ms,
+                    ..
+                } = &mut obj.phase
+                && cancelling_grace_ms.is_none()
+            {
+                *cancelling_grace_ms = Some(now_ms.saturating_add(CANCEL_JOIN_GRACE_MS));
+                *step = "deadline_exceeded".to_string();
+                actions.push(KernelAction::CancelAttempt { id, kind });
+                self.dirty = true;
+            }
+        }
+
+        // T22: cancel running or queued Stop and arm cancelJoinGraceMs; never EndGeneration on this tick.
+        for (id, kind, was_running) in release_deadlines {
+            if let Some(obj) = self.objects.get_mut(&id)
+                && let ObjectPhaseState::Releasing { step, state, .. } = &mut obj.phase
+            {
+                let grace_deadline_ms = now_ms.saturating_add(CANCEL_JOIN_GRACE_MS);
+                *step = "release_deadline_exceeded".to_string();
+                *state = if was_running {
+                    ReleasingState::CancellingStopRunning { grace_deadline_ms }
+                } else {
+                    ReleasingState::CancellingStopQueued { grace_deadline_ms }
                 };
                 actions.push(KernelAction::CancelAttempt { id, kind });
                 self.dirty = true;
             }
         }
-        // Worker failed to join within cancel_join_grace_ms -> Unknown + EndGeneration (R7).
-        if !stuck_releases.is_empty() {
-            for (id, attempt, release_attempted) in stuck_releases {
+
+        // T14 / T23: worker failed to join within cancelJoinGraceMs -> Unknown + EndGeneration.
+        if !grace_exceeded.is_empty() {
+            for (id, attempt, is_release_stage) in grace_exceeded {
                 if let Some(obj) = self.objects.get_mut(&id) {
-                    obj.phase = ObjectPhaseState::Unknown {
-                        attempt,
-                        what: "stop_join_timed_out".to_string(),
-                        inspection: "epoch_replacement_required".to_string(),
-                        detail: None,
-                        release_attempted,
+                    obj.phase = if is_release_stage {
+                        ObjectPhaseState::UnknownReleaseFailed {
+                            attempt,
+                            what: "stop_join_timed_out".to_string(),
+                            inspection: "epoch_replacement_required".to_string(),
+                            detail: None,
+                        }
+                    } else {
+                        ObjectPhaseState::UnknownPreRelease {
+                            attempt,
+                            what: "stop_join_timed_out".to_string(),
+                            inspection: "epoch_replacement_required".to_string(),
+                            detail: None,
+                        }
                     };
                 }
             }
@@ -1015,19 +1355,19 @@ impl HostKernel {
         }
     }
 
-    /// Stop-first, then FIFO scheduling with atomic all-or-nothing pool acquisition (T04).
+    /// Stop-first, then FIFO scheduling with atomic all-or-nothing pool acquisition (I4, I5, I7).
     fn schedule(&mut self, now_ms: u64, actions: &mut Vec<KernelAction>) {
         let aggregate_limit = self.max_concurrent_executors();
         let mut active_executors = self.active_executor_count();
 
         // Phase 1: Stop-first — dispatch queued Sandbox StopObject releases before any StartObject,
-        // sharing the slots + 2 aggregate executor cap and preserving each original deadline (T15).
+        // sharing the slots + 2 aggregate executor cap and preserving each original release_deadline_ms.
         let mut queued_stops: Vec<(u64, String)> = self
             .objects
             .values()
             .filter_map(|obj| match &obj.phase {
                 ObjectPhaseState::Releasing {
-                    kind: ReleasingKind::StopQueued { order },
+                    state: ReleasingState::StopQueued { order, .. },
                     ..
                 } => Some((*order, obj.id.clone())),
                 _ => None,
@@ -1038,18 +1378,23 @@ impl HostKernel {
             if active_executors >= aggregate_limit {
                 break;
             }
+            let obj_pool = format!("obj:{id}");
+            if self.pool_used(&obj_pool) >= self.pool_capacity(&obj_pool) {
+                continue;
+            }
             if let Some(obj) = self.objects.get_mut(&id)
-                && let ObjectPhaseState::Releasing {
-                    attempt,
-                    deadline_ms,
-                    kind: rel_kind,
+                && let ObjectPhaseState::Releasing { attempt, state, .. } = &mut obj.phase
+                && let ReleasingState::StopQueued {
+                    release_deadline_ms,
                     ..
-                } = &mut obj.phase
-                && matches!(rel_kind, ReleasingKind::StopQueued { .. })
+                } = *state
             {
-                *rel_kind = ReleasingKind::StopInFlight;
+                *self.pool_usage.entry(obj_pool.clone()).or_insert(0) += 1;
+                obj.transient_pools.push(obj_pool);
+                *state = ReleasingState::StopRunning {
+                    release_deadline_ms,
+                };
                 let attempt = *attempt;
-                let deadline_ms = *deadline_ms;
                 active_executors += 1;
                 self.dirty = true;
                 actions.push(KernelAction::StopObject {
@@ -1057,7 +1402,7 @@ impl HostKernel {
                     kind: obj.kind,
                     spec: obj.spec.clone(),
                     attempt,
-                    deadline_ms,
+                    deadline_ms: release_deadline_ms,
                 });
             }
         }
@@ -1115,15 +1460,24 @@ impl HostKernel {
             for pool in &pools {
                 *self.pool_usage.entry(pool.clone()).or_insert(0) += 1;
             }
+            let (standing_pools, transient_pools) = if kind == HostObjectKind::Sandbox {
+                pools
+                    .into_iter()
+                    .partition(|pool| pool == "slot:sandbox" || pool.starts_with("vol:"))
+            } else {
+                (Vec::new(), pools)
+            };
             let deadline_ms = now_ms.saturating_add(class_deadline_ms(kind, &spec));
             let step = spec_operation_tag(kind, &spec).to_string();
             if let Some(obj) = self.objects.get_mut(&id) {
-                obj.held_pools = pools;
+                obj.standing_pools = standing_pools;
+                obj.transient_pools = transient_pools;
                 obj.phase = ObjectPhaseState::Attempting {
                     attempt: 1,
                     step,
                     started_at_ms: now_ms,
                     deadline_ms,
+                    cancelling_grace_ms: None,
                     progress: None,
                     facts: None,
                 };
@@ -1152,7 +1506,9 @@ impl HostKernel {
                     obj.phase,
                     ObjectPhaseState::Attempting { .. }
                         | ObjectPhaseState::Releasing {
-                            kind: ReleasingKind::CancelInFlight | ReleasingKind::StopInFlight,
+                            state: ReleasingState::CancellingAttempt { .. }
+                                | ReleasingState::StopRunning { .. }
+                                | ReleasingState::CancellingStopRunning { .. },
                             ..
                         }
                 )
@@ -1174,12 +1530,7 @@ impl HostKernel {
         self.pool_usage.get(pool).copied().unwrap_or(0)
     }
 
-    fn release_object_pools(&mut self, id: &str) {
-        let pools = self
-            .objects
-            .get_mut(id)
-            .map(|obj| std::mem::take(&mut obj.held_pools))
-            .unwrap_or_default();
+    fn decrement_pools(&mut self, pools: Vec<String>) {
         for pool in pools {
             if let Some(count) = self.pool_usage.get_mut(&pool) {
                 *count = count.saturating_sub(1);
@@ -1188,6 +1539,30 @@ impl HostKernel {
                 }
             }
         }
+    }
+
+    /// Releases transient executor/operation pools when an executor task joins (I2, I4).
+    fn release_transient_pools(&mut self, id: &str) {
+        let pools = self
+            .objects
+            .get_mut(id)
+            .map(|obj| std::mem::take(&mut obj.transient_pools))
+            .unwrap_or_default();
+        self.decrement_pools(pools);
+    }
+
+    /// Single enforcement point for I2: releases Sandbox standing pools (`slot:sandbox`, `vol:*`)
+    /// exclusively when T20 proves physical absence (`ExactStop`/`EpochReplacement`/`OperatorFence`).
+    fn release_standing_pools(&mut self, id: &str, proof: &HostObjectAbsenceProof) {
+        if matches!(proof, HostObjectAbsenceProof::NeverStarted) {
+            return;
+        }
+        let pools = self
+            .objects
+            .get_mut(id)
+            .map(|obj| std::mem::take(&mut obj.standing_pools))
+            .unwrap_or_default();
+        self.decrement_pools(pools);
     }
 
     fn end_generation(&mut self, reason: &'static str, actions: &mut Vec<KernelAction>) {
