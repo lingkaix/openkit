@@ -13,20 +13,19 @@ import {
   stageWorkspaceBackup,
   WORKSPACE_BACKUP_POLICY,
 } from './workspace-backup.js';
-import { readWorkspaceLifecycleReceipt } from './workspace-lifecycle.js';
 import { inspectWorkspaceRecovery } from './workspace-move.js';
 import type { WorkspaceMoveMemberMapping } from './workspace-move-mapping.js';
 import { type MoveTarget, type MoveW1Receipt, movePublicKeyPin } from './workspace-move-receipt.js';
 import { WorkspaceRecoveryError } from './workspace-recovery-error.js';
-import { recoveryReport, refuseRecovery, withRecoveryRoot } from './workspace-recovery-journal.js';
+import { recoveryReport, withRecoveryRoot } from './workspace-recovery-journal.js';
 import {
   abandonWorkspaceRecoveryAtCore,
   finishWorkspaceRecoveryAtCore,
+  moveInRequestHash,
   moveInWorkspaceBackup,
-  parseRestoreReceipt,
   readSignedMoveW1Receipt,
+  readVerifiedRestoreReceipt,
   restoreArchivedWorkspace,
-  restoreRequestHash,
 } from './workspace-restore.js';
 
 /** Selects existing capture or admission ownership; this is not a new command journal. */
@@ -383,42 +382,15 @@ export async function runWorkspaceRecoveryCli(
           // WM 389: replay an already committed restore after post-commit manifest damage only
           // under current authority and after verifying restore identity and the stored input hash.
           root.assertCurrent();
-          const existingReceipt = readWorkspaceLifecycleReceipt(
+          const committed = readVerifiedRestoreReceipt(
             { coreDb, workspaceId: args.workspaceId },
-            'workspace.backup-restore',
-            args.requestId
+            {
+              requestId: args.requestId,
+              acknowledgeLostSafety: args.acknowledgeLostSafety,
+            }
           );
-          if (!existingReceipt) throw error;
-          const original = parseRestoreReceipt(existingReceipt);
-          if (
-            original.command !== 'restore' ||
-            original.disposition !== 'restored' ||
-            original.workspaceId !== args.workspaceId ||
-            !original.capture?.backupId
-          )
-            refuseRecovery('request-conflict');
-          const expectedHash = restoreRequestHash({
-            workspaceId: args.workspaceId,
-            backupId: original.capture.backupId,
-            acknowledgeLostSafety: args.acknowledgeLostSafety,
-          });
-          try {
-            readWorkspaceLifecycleReceipt(
-              { coreDb, workspaceId: args.workspaceId },
-              'workspace.backup-restore',
-              args.requestId,
-              expectedHash
-            );
-          } catch (receiptError) {
-            if (
-              receiptError instanceof Error &&
-              'code' in receiptError &&
-              receiptError.code === 'request-conflict'
-            )
-              refuseRecovery('request-conflict');
-            throw receiptError;
-          }
-          return original;
+          if (!committed) throw error;
+          return committed;
         }
         return restoreArchivedWorkspace(
           {
@@ -464,7 +436,16 @@ export async function runWorkspaceRecoveryCli(
             args.dataRoot,
             result.workspaceId,
             args.requestId,
-            await readFile(args.receiptSigningKey)
+            await readFile(args.receiptSigningKey),
+            result.capture
+              ? moveInRequestHash({
+                  workspaceId: result.workspaceId,
+                  backupId: result.capture.backupId,
+                  manifestDigest: result.capture.manifestDigest,
+                  targetOwnerId: args.targetOwnerId,
+                  memberMappings: args.memberMappings,
+                })
+              : undefined
           ),
         }
       : result;
