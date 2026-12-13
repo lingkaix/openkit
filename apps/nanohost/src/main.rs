@@ -866,23 +866,28 @@ async fn run_sessions(
         let session_result = nanocore_session::scope_member_failure(
             member_failure.clone(),
             Box::pin(async {
+            if let Err(reason) =
+                EpochCoordinator::capture_readiness_inventory(&coordinator, &receipt_store).await
             {
-                let mut coord_guard = coordinator.lock().await;
-                let store_guard = receipt_store.lock().await;
-                if let Err(reason) = coord_guard.capture_readiness_inventory(&store_guard).await {
-                    // Do not advertise placement for an unreadable or unassigned footprint.
-                    // On a live Epoch the existing reconnect wait preserves its original claims.
-                    return Err(if initial_startup_deadline.is_some() {
-                        OuterSessionFailure::terminal(
-                            OuterSessionStage::Readiness, OuterSessionOperation::None, None, reason,
-                        ).with_reconnect_after(reconnect_after)
-                    } else {
-                        OuterSessionFailure::reconnect(
-                            OuterSessionStage::Readiness, OuterSessionOperation::None, None,
-                            reason, reconnect_after,
-                        )
-                    });
-                }
+                // Do not advertise placement for an unreadable or unassigned footprint.
+                // On a live Epoch the existing reconnect wait preserves its original claims.
+                return Err(if initial_startup_deadline.is_some() {
+                    OuterSessionFailure::terminal(
+                        OuterSessionStage::Readiness,
+                        OuterSessionOperation::None,
+                        None,
+                        reason,
+                    )
+                    .with_reconnect_after(reconnect_after)
+                } else {
+                    OuterSessionFailure::reconnect(
+                        OuterSessionStage::Readiness,
+                        OuterSessionOperation::None,
+                        None,
+                        reason,
+                        reconnect_after,
+                    )
+                });
             }
             nanocore_session::run_outer_session(
             io,

@@ -2396,130 +2396,228 @@ impl EpochCoordinator {
     }
 
     /// Reads ledger, daemon and kernel facts before allowing an H2 readiness publication.
+    /// Never holds `coordinator` and `receipt_store` locks simultaneously, and re-checks
+    /// live admission conditions when retaking coordinator ownership (A6).
     pub(crate) async fn capture_readiness_inventory(
-        &mut self,
-        receipts: &crate::receipt_store::ReceiptStore,
+        coordinator: &tokio::sync::Mutex<Self>,
+        receipt_store: &tokio::sync::Mutex<crate::receipt_store::ReceiptStore>,
     ) -> Result<(), &'static str> {
-        #[cfg(test)]
-        if self.docker_ingress.is_none() || self.fixture_stop_daemon.is_some() {
-            // These fixtures test transport and Stop; they have no real mount owner.
-            return Ok(());
-        }
-        receipts.check_identity().map_err(|_| "Sandbox readiness receipt store unavailable")?;
-        let bindings = self.incarnation_bindings().ok_or("Sandbox readiness ledger unavailable")?;
-        let slot_count = bindings.max_slots.max(1);
-        let known: BTreeMap<String, &SandboxIncarnation> = bindings.admitted_slots.values()
-            .map(|entry| {
-                crate::openshell_address::sandbox_name(&entry.id)
-                    .map(|name| (name, entry))
-                    .map_err(|_| "Sandbox readiness ledger identity invalid")
-            })
-            .collect::<Result<_, _>>()?;
-        let projection = self.source_projection.as_ref()
-            .ok_or("Sandbox readiness mount owner unavailable")?;
-        let (root, mounted) = projection.readiness_mounts()?;
-        let containers = crate::sandbox_stop::observe_readiness_containers(
-            self.image_backend.docker_socket(),
-        ).await?;
-        if mounted.iter().any(|path| {
-            path.strip_prefix(&root).ok()
-                .and_then(|relative| relative.components().next())
-                .and_then(|name| name.as_os_str().to_str())
-                .is_none_or(|name| !known.contains_key(name))
-        }) {
-            return Err("Sandbox readiness cannot attribute a mounted source");
-        }
-        let mut workloads = BTreeMap::new();
-        let mut suspect = BTreeSet::new();
-        for item in &containers {
-            let entry = known.get(&item.name)
-                .ok_or("Sandbox readiness cannot attribute a container")?;
-            if entry.native_id.as_deref() != Some(item.native_id.as_str()) {
-                suspect.insert(&entry.id);
-                continue;
+        let docker_socket = {
+            let coord_guard = coordinator.lock().await;
+            #[cfg(test)]
+            if coord_guard.docker_ingress.is_none() || coord_guard.fixture_stop_daemon.is_some() {
+                // These fixtures test transport and Stop; they have no real mount owner.
+                return Ok(());
             }
-            let home = root.join(&item.name);
-            let mounts = item.mounts.as_array().ok_or("Sandbox readiness mount inventory invalid")?;
-            if mounts.iter().any(|row| {
-                row["Source"].as_str().is_none_or(|source| {
-                    let path = Path::new(source);
-                    path.starts_with(&root) && !path.starts_with(&home)
+            coord_guard.image_backend.docker_socket().to_path_buf()
+        };
+        {
+            let store_guard = receipt_store.lock().await;
+            store_guard
+                .check_identity()
+                .map_err(|_| "Sandbox readiness receipt store unavailable")?;
+        }
+        let containers = crate::sandbox_stop::observe_readiness_containers(&docker_socket).await?;
+        struct LiveCandidate {
+            id: String,
+            original_request: String,
+            attempt: String,
+            storage: StorageAttachmentRequest,
+        }
+        let (slot_count, live_mounts, candidates, has_containers_or_mounts) = {
+            let coord_guard = coordinator.lock().await;
+            let bindings = coord_guard
+                .incarnation_bindings()
+                .ok_or("Sandbox readiness ledger unavailable")?;
+            let slot_count = bindings.max_slots.max(1);
+            let known: BTreeMap<String, &SandboxIncarnation> = bindings
+                .admitted_slots
+                .values()
+                .map(|entry| {
+                    crate::openshell_address::sandbox_name(&entry.id)
+                        .map(|name| (name, entry))
+                        .map_err(|_| "Sandbox readiness ledger identity invalid")
                 })
+                .collect::<Result<_, _>>()?;
+            let projection = coord_guard
+                .source_projection
+                .as_ref()
+                .ok_or("Sandbox readiness mount owner unavailable")?;
+            let (root, mounted) = projection.readiness_mounts()?;
+            if mounted.iter().any(|path| {
+                path.strip_prefix(&root)
+                    .ok()
+                    .and_then(|relative| relative.components().next())
+                    .and_then(|name| name.as_os_str().to_str())
+                    .is_none_or(|name| !known.contains_key(name))
             }) {
-                return Err("Sandbox readiness mount source has no original owner");
+                return Err("Sandbox readiness cannot attribute a mounted source");
             }
-            if item.workload && workloads.insert(&entry.id, item).is_some() {
-                suspect.insert(&entry.id);
-            }
-        }
-        let mut live_sandboxes = Vec::new();
-        let mut live_mounts = BTreeSet::new();
-        for (name, entry) in &known {
-            if suspect.contains(&entry.id) { continue; }
-            let Some(item) = workloads.get(&entry.id) else { continue };
-            let home = root.join(name);
-            let rows = item.mounts.as_array().ok_or("Sandbox readiness mount inventory invalid")?;
-            let volume = self.persistent_volumes.inspect(
-                &entry.storage.storage_ref, entry.storage.attachment_generation,
-            );
-            let ledger_matches = volume["state"] == "attached"
-                && volume["attachment"]["sandboxId"].as_str() == Some(name.as_str())
-                && volume["scopeDigest"].as_str() == Some(entry.storage.scope_digest.as_str())
-                && volume["layoutDigest"].as_str() == Some(entry.storage.layout_digest.as_str());
-            let mut volumes = 0;
-            for (index, target) in entry.storage.targets.iter().enumerate() {
-                let source = home.join(index.to_string());
-                let retained = volume["targets"].as_array().is_some_and(|targets| {
-                    targets.iter().any(|row| {
-                        row["target"].as_str() == Some(target.target.as_str())
-                            && row["volumeRef"].as_str() == Some(target.volume_ref.as_str())
-                            && row["initialized"] == true
+            let mut workloads = BTreeMap::new();
+            let mut suspect = BTreeSet::new();
+            for item in &containers {
+                let entry = known
+                    .get(&item.name)
+                    .ok_or("Sandbox readiness cannot attribute a container")?;
+                if entry.native_id.as_deref() != Some(item.native_id.as_str()) {
+                    suspect.insert(&entry.id);
+                    continue;
+                }
+                let home = root.join(&item.name);
+                let mounts = item
+                    .mounts
+                    .as_array()
+                    .ok_or("Sandbox readiness mount inventory invalid")?;
+                if mounts.iter().any(|row| {
+                    row["Source"].as_str().is_none_or(|source| {
+                        let path = Path::new(source);
+                        path.starts_with(&root) && !path.starts_with(&home)
                     })
-                });
-                if retained && mounted.contains(&source) && rows.iter().filter(|row| {
-                    row["Destination"].as_str() == Some(target.target.as_str())
-                        && row["Type"] == "bind"
-                        && row["RW"] == true
-                        && row["Source"].as_str().map(Path::new) == Some(source.as_path())
-                }).count() == 1 {
-                    volumes += 1;
+                }) {
+                    return Err("Sandbox readiness mount source has no original owner");
+                }
+                if item.workload && workloads.insert(&entry.id, item).is_some() {
+                    suspect.insert(&entry.id);
                 }
             }
-            if ledger_matches && volumes > 0 {
-                live_mounts.insert(entry.storage.storage_ref.clone());
+            let mut candidates = Vec::new();
+            let mut live_mounts = BTreeSet::new();
+            for (name, entry) in &known {
+                if suspect.contains(&entry.id) {
+                    continue;
+                }
+                let Some(item) = workloads.get(&entry.id) else {
+                    continue;
+                };
+                let home = root.join(name);
+                let rows = item
+                    .mounts
+                    .as_array()
+                    .ok_or("Sandbox readiness mount inventory invalid")?;
+                let volume = coord_guard.persistent_volumes.inspect(
+                    &entry.storage.storage_ref,
+                    entry.storage.attachment_generation,
+                );
+                let ledger_matches = volume["state"] == "attached"
+                    && volume["attachment"]["sandboxId"].as_str() == Some(name.as_str())
+                    && volume["scopeDigest"].as_str() == Some(entry.storage.scope_digest.as_str())
+                    && volume["layoutDigest"].as_str()
+                        == Some(entry.storage.layout_digest.as_str());
+                let mut volumes = 0;
+                for (index, target) in entry.storage.targets.iter().enumerate() {
+                    let source = home.join(index.to_string());
+                    let retained = volume["targets"].as_array().is_some_and(|targets| {
+                        targets.iter().any(|row| {
+                            row["target"].as_str() == Some(target.target.as_str())
+                                && row["volumeRef"].as_str() == Some(target.volume_ref.as_str())
+                                && row["initialized"] == true
+                        })
+                    });
+                    if retained
+                        && mounted.contains(&source)
+                        && rows
+                            .iter()
+                            .filter(|row| {
+                                row["Destination"].as_str() == Some(target.target.as_str())
+                                    && row["Type"] == "bind"
+                                    && row["RW"] == true
+                                    && row["Source"].as_str().map(Path::new)
+                                        == Some(source.as_path())
+                            })
+                            .count()
+                            == 1
+                    {
+                        volumes += 1;
+                    }
+                }
+                if ledger_matches && volumes > 0 {
+                    live_mounts.insert(entry.storage.storage_ref.clone());
+                }
+                let carrier = coord_guard
+                    .live_sandboxes
+                    .get(&entry.id)
+                    .and_then(|resources| resources.credentials.as_ref());
+                let expected_mounts = entry.storage.targets.len()
+                    + carrier.map_or(0, |carrier| carrier.mounts().len());
+                let reported_mounts = rows
+                    .iter()
+                    .filter_map(|row| row["Source"].as_str())
+                    .map(Path::new)
+                    .filter(|source| source.starts_with(&home))
+                    .collect::<BTreeSet<_>>();
+                let actual_mounts = mounted
+                    .iter()
+                    .filter(|source| source.starts_with(&home))
+                    .map(PathBuf::as_path)
+                    .collect::<BTreeSet<_>>();
+                // Omit an unverified survivor, not its reservation. Core quarantines the original.
+                if item.ready
+                    && ledger_matches
+                    && entry.stop_deadline.is_none()
+                    && volumes == entry.storage.targets.len()
+                    && actual_mounts.len() == expected_mounts
+                    && actual_mounts == reported_mounts
+                    && carrier.is_none_or(|carrier| carrier.verify_mounts(&item.mounts).is_ok())
+                {
+                    candidates.push(LiveCandidate {
+                        id: entry.id.clone(),
+                        original_request: entry.original_request.clone(),
+                        attempt: entry.attempt.clone(),
+                        storage: entry.storage.clone(),
+                    });
+                }
             }
-            let carrier = self.live_sandboxes.get(&entry.id)
-                .and_then(|resources| resources.credentials.as_ref());
-            let expected_mounts = entry.storage.targets.len()
-                + carrier.map_or(0, |carrier| carrier.mounts().len());
-            let reported_mounts = rows.iter().filter_map(|row| row["Source"].as_str())
-                .map(Path::new).filter(|source| source.starts_with(&home))
-                .collect::<BTreeSet<_>>();
-            let actual_mounts = mounted.iter().filter(|source| source.starts_with(&home))
-                .map(PathBuf::as_path).collect::<BTreeSet<_>>();
-            // Omit an unverified survivor, not its reservation. Core quarantines the original.
-            if item.ready && ledger_matches && entry.stop_deadline.is_none()
-                && receipts.confirms_live_create(
-                    &entry.original_request, &entry.attempt, &entry.id, &entry.storage,
-                )
-                && volumes == entry.storage.targets.len()
-                && actual_mounts.len() == expected_mounts && actual_mounts == reported_mounts
-                && carrier.is_none_or(|carrier| carrier.verify_mounts(&item.mounts).is_ok())
-            {
-                live_sandboxes.push(entry.id.clone());
-            }
-        }
-        if live_sandboxes.is_empty() && live_mounts.is_empty()
-            && (!containers.is_empty() || !mounted.is_empty())
-        {
+            (
+                slot_count,
+                live_mounts,
+                candidates,
+                !containers.is_empty() || !mounted.is_empty(),
+            )
+        };
+        let confirmed_ids: Vec<String> = if candidates.is_empty() {
+            Vec::new()
+        } else {
+            let store_guard = receipt_store.lock().await;
+            candidates
+                .into_iter()
+                .filter(|candidate| {
+                    store_guard.confirms_live_create(
+                        &candidate.original_request,
+                        &candidate.attempt,
+                        &candidate.id,
+                        &candidate.storage,
+                    )
+                })
+                .map(|candidate| candidate.id)
+                .collect()
+        };
+        let mut coord_guard = coordinator.lock().await;
+        let bindings = coord_guard
+            .incarnation_bindings()
+            .ok_or("Sandbox readiness ledger unavailable")?;
+        let live_sandboxes: Vec<String> = confirmed_ids
+            .into_iter()
+            .filter(|id| {
+                bindings
+                    .admitted_slots
+                    .values()
+                    .any(|entry| entry.id == *id && entry.stop_deadline.is_none())
+            })
+            .collect();
+        if live_sandboxes.is_empty() && live_mounts.is_empty() && has_containers_or_mounts {
             return Err("Sandbox readiness cannot prove an empty Epoch");
         }
-        self.host_sequence = self.host_sequence.checked_add(1)
+        coord_guard.host_sequence = coord_guard
+            .host_sequence
+            .checked_add(1)
             .filter(|sequence| *sequence <= 9_007_199_254_740_991)
             .ok_or("Sandbox readiness sequence exhausted")?;
-        self.inspection_state().ok_or("Sandbox readiness observation unavailable")?
+        let host_sequence = coord_guard.host_sequence;
+        coord_guard
+            .inspection_state()
+            .ok_or("Sandbox readiness observation unavailable")?
             .record_readiness_inventory(crate::live_inspection::ReadinessInventory {
-                host_sequence: self.host_sequence,
+                host_sequence,
                 slot_count,
                 live_sandboxes,
                 live_mounts: live_mounts.into_iter().collect(),

@@ -958,12 +958,36 @@ async fn run_sandbox_stop(
     }
 
     // Step 2: Check durable Stop replay or admit Stop in ReceiptStore (R5 unchanged format).
+    // Never hold `receipt_store` and `coordinator` simultaneously; re-check replay after retaking `receipt_store` (A6).
     let replay_or_admit = {
         let spec_clone = spec.clone();
         let epoch_clone = physical_epoch.clone();
         let coord = Arc::clone(&coordinator);
         let store = Arc::clone(&receipt_store);
         tokio::task::spawn_blocking(move || -> Result<Option<StopAdmission>, &'static str> {
+            {
+                let store_guard = store.blocking_lock();
+                if let Some(existing) = store_guard
+                    .lookup_stop_replay(
+                        &spec_clone.delete_request_id,
+                        &epoch_clone,
+                        &spec_clone.sandbox_id,
+                        &spec_clone.incarnation_id,
+                    )
+                    .map_err(|_| "sandbox Stop receipt lookup refused")?
+                {
+                    return Ok(Some(existing));
+                }
+            }
+            let storage = {
+                let coord_guard = coord.blocking_lock();
+                coord_guard
+                    .stopped_storage(&spec_clone.incarnation_id, &epoch_clone)
+                    .or_else(|| {
+                        coord_guard.admitted_storage(&spec_clone.incarnation_id, &epoch_clone)
+                    })
+                    .cloned()
+            };
             let mut store_guard = store.blocking_lock();
             if let Some(existing) = store_guard
                 .lookup_stop_replay(
@@ -976,15 +1000,6 @@ async fn run_sandbox_stop(
             {
                 return Ok(Some(existing));
             }
-            let storage = {
-                let coord_guard = coord.blocking_lock();
-                coord_guard
-                    .stopped_storage(&spec_clone.incarnation_id, &epoch_clone)
-                    .or_else(|| {
-                        coord_guard.admitted_storage(&spec_clone.incarnation_id, &epoch_clone)
-                    })
-                    .cloned()
-            };
             if let Some(storage) = storage {
                 let admitted = store_guard
                     .admit_stop(
