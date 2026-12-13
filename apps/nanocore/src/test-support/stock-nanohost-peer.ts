@@ -41,6 +41,7 @@ import {
 } from '../runtime/worker-storage-binding-records.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import type { CoreDb } from '../storage/db.js';
+import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
 import {
   currentAdmittedTestNanoHostStorage,
   readAdmittedTestNanoHost,
@@ -223,15 +224,19 @@ export async function withStockNanoHostStopPeer<T>(
     if (predecessor) {
       sessionAuthority.fencePredecessor(predecessor.identityId, predecessor.connectionGeneration);
     }
-    const sequence = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-      sqlite
+    const sequence = readAdmittedTestNanoHost(coreDb, (sqlite) => {
+      const h2Max = sqlite
         .prepare(`SELECT MAX(json_extract(intent_json, '$.hostSequence')) FROM lifecycle_original_commits
           WHERE object_name='Host' AND edge_id='H2'
             AND json_extract(intent_json, '$.targetId')=?
             AND json_extract(intent_json, '$.physicalEpoch')=?`)
         .pluck()
-        .get(next.targetId, next.physicalEpoch)
-    ) as number | null;
+        .get(next.targetId, next.physicalEpoch) as number | null;
+      const sequenceKey = `host-seq:${next.targetId}:${next.physicalEpoch}:`;
+      const lastSeq = readDurableOriginalCommitByKey(sqlite, `${sequenceKey}1`, `${sequenceKey}:`);
+      const watermark = lastSeq ? Number(lastSeq.originalKey.slice(sequenceKey.length)) : 0;
+      return Math.max(h2Max ?? 0, Number.isSafeInteger(watermark) ? watermark : 0);
+    });
     await dispatch.readiness!(
       connection,
       Buffer.from(
@@ -242,7 +247,7 @@ export async function withStockNanoHostStopPeer<T>(
           predecessorFenced: true,
           ready: true,
           deleteRepeat: true,
-          hostSequence: Math.max(next.connectionGeneration, (sequence ?? 0) + 1),
+          hostSequence: Math.max(next.connectionGeneration, sequence + 1),
           liveSandboxes: harness?.sandboxId ? [harness.sandboxId] : [],
           liveMounts: harness?.liveMounts ?? [],
           ...(harness ? { slotCount: harness.slotCount } : {}),
@@ -821,7 +826,7 @@ export function createModeledNanoHostObjectExchange(input: {
 }
 
 /** Builds one schema-valid upward `HostObjectInventory` snapshot for stock test peers. */
-function buildStockInventory(input: {
+export function buildStockInventory(input: {
   readonly physicalEpoch: string;
   readonly connectionGeneration: number;
   readonly receiptStoreId?: string;
@@ -844,7 +849,7 @@ function buildStockInventory(input: {
 }
 
 /** Completes an upward inventory for `desired.revision` so every non-forget object is reported. */
-function completeStockInventoryObjects(
+export function completeStockInventoryObjects(
   desired: HostDesiredSet,
   reported: readonly HostObjectStatus[]
 ): HostObjectStatus[] {
