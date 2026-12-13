@@ -1862,6 +1862,18 @@ describe('workspace export verifier', () => {
             'non-portable execution control state; operational backup and MOVE retain Workspace database bytes',
         },
         {
+          table: 'lifecycle_original_commits',
+          reason: 'original lifecycle decisions and replay receipts belong to the source Workspace',
+        },
+        {
+          table: 'workspace_invitations',
+          reason: 'invitations address existing accounts on the source deployment',
+        },
+        {
+          table: 'workspace_members',
+          reason: 'membership records bind access to accounts on the source deployment',
+        },
+        {
           table: 'workspace_work_inputs',
           reason:
             'original scheduler input bytes are retained in operational backup and MOVE as Workspace database state',
