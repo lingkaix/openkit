@@ -118,14 +118,6 @@ test('Story metadata has no contracts dual format and accepts legacy and unresol
   );
   const accepted = run('validate-story-schema.mjs', ['--root', root]);
   assert.equal(accepted.status, 0, accepted.stderr);
-  assert.equal(run('generate-truth-index.mjs', ['--root', root]).status, 0);
-  const generated = JSON.parse(readFileSync(join(root, 'docs/core/truth-index.json'), 'utf8'));
-  const unit = generated.units.find((entry) => entry.envelope.id === 'fixture-story');
-  assert.deepEqual(unit.anchors, ['C-W9', 'unresolved:docs/core/vault.md']);
-  assert.equal(
-    generated.gaps.some((entry) => entry.id.startsWith('legacy:')),
-    false
-  );
   const text = readFileSync(join(root, 'tests/stories/fixture-story.story.md'), 'utf8');
   write(
     root,

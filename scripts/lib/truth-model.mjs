@@ -245,8 +245,7 @@ export function collectTruthModel(repoRoot) {
       const story = parseStoryDocument(text, file);
       validateStoryDocument(story, repoRoot, file, contractIds, acceptance);
       const envelope = deriveStoryEnvelope(story.metadata);
-      const authoredAnchors = parseStoryAnchors(story.metadata, file);
-      const anchors = authoredAnchors.filter((entry) => !entry.startsWith('legacy:'));
+      const anchors = parseStoryAnchors(story.metadata, file);
       if (targets.has(envelope.id)) {
         diagnostics.push({
           class: 'duplicate',
@@ -266,7 +265,7 @@ export function collectTruthModel(repoRoot) {
       for (const entry of anchors) {
         if (!isAnchorId(entry))
           gaps.push({
-            kind: 'unresolved-citation',
+            kind: entry.startsWith('legacy:') ? 'legacy-citation' : 'unresolved-citation',
             id: entry,
             story: envelope.id,
             source: file,
