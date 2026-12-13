@@ -2527,7 +2527,6 @@ impl EpochCoordinator {
     }
 
     /// Returns only the ended startup context for one optional later-effect link.
-    #[cfg(test)]
     pub(crate) fn startup_context(&self) -> &opentelemetry::trace::SpanContext {
         &self.startup_context
     }

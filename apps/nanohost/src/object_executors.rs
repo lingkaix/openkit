@@ -16,7 +16,7 @@ use crate::object_contract::{
     FailureResidue, HostImageObjectSpec, HostObjectAbsenceProof, HostObjectKind,
     HostSandboxObjectSpec, HostStorageOperation, HostTransferCollectMode, HostTransferExportPresence,
     HostTransferExportPurpose, HostTransferObjectSpec, parse_image_spec, parse_sandbox_spec,
-    parse_storage_spec, parse_transfer_spec,
+    parse_storage_spec, parse_transfer_spec, spec_operation_tag,
 };
 use crate::openshell_address;
 use crate::openshell_client::{LifecycleEffectKind, LifecycleEffectRequest, WorkerBootstrapRequest};
@@ -29,10 +29,13 @@ use crate::receipt_store::{
 use crate::sandbox_bridge::{
     FILE_EFFECT_MAX_BYTES, FileEffectKind, FileEffectPresence, FileEffectRequest,
 };
+use crate::telemetry::Observation;
 use crate::workspace_collect::{self, WorkspaceCollectDelivery};
 use bytes::Bytes;
 use openshell_sdk::SandboxSpec;
 use openshell_sdk::raw::proto::SandboxPolicy;
+use opentelemetry::trace::SpanContext;
+use opentelemetry::{Context as OtelContext, KeyValue};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -47,10 +50,27 @@ pub struct ObjectExecutorRuntime {
     coordinator: Arc<Mutex<EpochCoordinator>>,
     receipt_store: Arc<Mutex<ReceiptStore>>,
     physical_epoch: String,
+    startup_context: SpanContext,
     file_staging_root: PathBuf,
     event_tx: mpsc::UnboundedSender<KernelEvent>,
     event_rx: mpsc::UnboundedReceiver<KernelEvent>,
     cancels: HashMap<String, (Arc<AtomicBool>, Arc<Notify>)>,
+}
+
+/// Starts one content-free local execution span linked to the Epoch's startup span (TRACE-R7).
+fn start_effect_observation(operation: &'static str, startup_context: &SpanContext) -> Observation {
+    Observation::start(
+        "nanohost.effect",
+        &OtelContext::new(),
+        vec![KeyValue::new("openkit.operation", operation)],
+        Some(startup_context),
+    )
+}
+
+/// Finishes a local execution span before reporting status to the kernel (TRACE-R7).
+fn finish_effect_observation(observation: &mut Observation, outcome: &ExecutorOutcome) {
+    let returned = !matches!(outcome, ExecutorOutcome::Unknown { .. });
+    observation.finish(returned);
 }
 
 impl ObjectExecutorRuntime {
@@ -62,12 +82,17 @@ impl ObjectExecutorRuntime {
         physical_epoch: String,
         file_staging_root: PathBuf,
     ) -> Self {
+        let startup_context = coordinator
+            .try_lock()
+            .map(|guard| guard.startup_context().clone())
+            .unwrap_or_else(|_| SpanContext::empty_context());
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         Self {
             image_handle,
             coordinator,
             receipt_store,
             physical_epoch,
+            startup_context,
             file_staging_root,
             event_tx,
             event_rx,
@@ -196,7 +221,10 @@ impl ObjectExecutorRuntime {
     ) {
         let handle = self.image_handle.clone();
         let tx = self.event_tx.clone();
+        let startup_context = self.startup_context.clone();
+        let operation = spec_operation_tag(HostObjectKind::Image, &raw_spec);
         tokio::spawn(async move {
+            let mut observation = start_effect_observation(operation, &startup_context);
             let outcome = match parse_image_spec(&raw_spec) {
                 Err(reason) => ExecutorOutcome::Failed {
                     cause: reason.to_string(),
@@ -245,6 +273,7 @@ impl ObjectExecutorRuntime {
                     run_image_inspect(handle, &image_digest, cancelled).await
                 }
             };
+            finish_effect_observation(&mut observation, &outcome);
             let _ = tx.send(KernelEvent::ExecutorFinished {
                 id,
                 attempt,
@@ -262,7 +291,10 @@ impl ObjectExecutorRuntime {
     ) {
         let tx = self.event_tx.clone();
         let coordinator = Arc::clone(&self.coordinator);
+        let startup_context = self.startup_context.clone();
+        let operation = spec_operation_tag(HostObjectKind::Storage, &raw_spec);
         tokio::task::spawn_blocking(move || {
+            let mut observation = start_effect_observation(operation, &startup_context);
             let outcome = match parse_storage_spec(&raw_spec) {
                 Err(reason) => ExecutorOutcome::Failed {
                     cause: reason.to_string(),
@@ -305,6 +337,7 @@ impl ObjectExecutorRuntime {
                     }
                 }
             };
+            finish_effect_observation(&mut observation, &outcome);
             let _ = tx.send(KernelEvent::ExecutorFinished {
                 id,
                 attempt,
@@ -325,7 +358,10 @@ impl ObjectExecutorRuntime {
         let tx = self.event_tx.clone();
         let coordinator = Arc::clone(&self.coordinator);
         let staging_root = self.file_staging_root.clone();
+        let startup_context = self.startup_context.clone();
+        let operation = spec_operation_tag(HostObjectKind::Transfer, &raw_spec);
         tokio::spawn(async move {
+            let mut observation = start_effect_observation(operation, &startup_context);
             let outcome = match parse_transfer_spec(&raw_spec) {
                 Err(reason) => ExecutorOutcome::Failed {
                     cause: reason.to_string(),
@@ -348,6 +384,7 @@ impl ObjectExecutorRuntime {
                     .await
                 }
             };
+            finish_effect_observation(&mut observation, &outcome);
             let _ = tx.send(KernelEvent::ExecutorFinished {
                 id,
                 attempt,
@@ -366,34 +403,43 @@ impl ObjectExecutorRuntime {
         let coordinator = Arc::clone(&self.coordinator);
         let receipt_store = Arc::clone(&self.receipt_store);
         let physical_epoch = self.physical_epoch.clone();
+        let startup_context = self.startup_context.clone();
         let tx = self.event_tx.clone();
         tokio::spawn(async move {
-            let spec = match parse_sandbox_spec(&raw_spec) {
-                Ok(spec) => spec,
-                Err(reason) => {
-                    let _ = tx.send(KernelEvent::ExecutorFinished {
+            let mut observation = start_effect_observation("sandbox.run", &startup_context);
+            let event = match parse_sandbox_spec(&raw_spec) {
+                Err(reason) => KernelEvent::ExecutorFinished {
+                    id,
+                    attempt,
+                    outcome: ExecutorOutcome::Failed {
+                        cause: reason.to_string(),
+                        residue: FailureResidue::None,
+                        detail: None,
+                    },
+                },
+                Ok(spec) => {
+                    run_sandbox_start(
                         id,
+                        spec,
                         attempt,
-                        outcome: ExecutorOutcome::Failed {
-                            cause: reason.to_string(),
-                            residue: FailureResidue::None,
-                            detail: None,
-                        },
-                    });
-                    return;
+                        physical_epoch,
+                        coordinator,
+                        receipt_store,
+                        cancelled,
+                        &tx,
+                    )
+                    .await
                 }
             };
-            run_sandbox_start(
-                id,
-                spec,
-                attempt,
-                physical_epoch,
-                coordinator,
-                receipt_store,
-                cancelled,
-                tx,
-            )
-            .await;
+            let returned = !matches!(
+                event,
+                KernelEvent::ExecutorFinished {
+                    outcome: ExecutorOutcome::Unknown { .. },
+                    ..
+                }
+            );
+            observation.finish(returned);
+            let _ = tx.send(event);
         });
     }
 
@@ -401,8 +447,10 @@ impl ObjectExecutorRuntime {
         let coordinator = Arc::clone(&self.coordinator);
         let receipt_store = Arc::clone(&self.receipt_store);
         let physical_epoch = self.physical_epoch.clone();
+        let startup_context = self.startup_context.clone();
         let tx = self.event_tx.clone();
         tokio::spawn(async move {
+            let mut observation = start_effect_observation("sandbox.release", &startup_context);
             let outcome = match parse_sandbox_spec(&raw_spec) {
                 Err(reason) => ExecutorOutcome::Failed {
                     cause: reason.to_string(),
@@ -413,6 +461,7 @@ impl ObjectExecutorRuntime {
                     run_sandbox_stop(spec, physical_epoch, coordinator, receipt_store).await
                 }
             };
+            finish_effect_observation(&mut observation, &outcome);
             let _ = tx.send(KernelEvent::ExecutorFinished {
                 id,
                 attempt,
@@ -459,8 +508,8 @@ async fn run_sandbox_start(
     coordinator: Arc<Mutex<EpochCoordinator>>,
     receipt_store: Arc<Mutex<ReceiptStore>>,
     cancelled: Arc<AtomicBool>,
-    tx: mpsc::UnboundedSender<KernelEvent>,
-) {
+    tx: &mpsc::UnboundedSender<KernelEvent>,
+) -> KernelEvent {
     // R5: A new Epoch adopts no live Sandbox; inspect ReceiptStore for prior-Epoch Create recovery.
     if spec.origin_physical_epoch != physical_epoch {
         let create_req_id = spec.create_request_id.clone();
@@ -475,7 +524,7 @@ async fn run_sandbox_start(
             Ok(pair) => pair,
             Err(_) => ("unknown", None),
         };
-        let _ = tx.send(KernelEvent::ExecutorFinished {
+        return KernelEvent::ExecutorFinished {
             id,
             attempt,
             outcome: ExecutorOutcome::Failed {
@@ -491,8 +540,7 @@ async fn run_sandbox_start(
                     "sandboxId": spec.sandbox_id,
                 })),
             },
-        });
-        return;
+        };
     }
 
     let create_input = canonical_create_input(&spec);
@@ -541,7 +589,7 @@ async fn run_sandbox_start(
     let outcome = match create_step {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(reason)) => {
-            let _ = tx.send(KernelEvent::ExecutorFinished {
+            return KernelEvent::ExecutorFinished {
                 id,
                 attempt,
                 outcome: ExecutorOutcome::Unknown {
@@ -549,11 +597,10 @@ async fn run_sandbox_start(
                     inspection: "required".to_string(),
                     detail: None,
                 },
-            });
-            return;
+            };
         }
         Err(_) => {
-            let _ = tx.send(KernelEvent::ExecutorFinished {
+            return KernelEvent::ExecutorFinished {
                 id,
                 attempt,
                 outcome: ExecutorOutcome::Unknown {
@@ -561,8 +608,7 @@ async fn run_sandbox_start(
                     inspection: "required".to_string(),
                     detail: None,
                 },
-            });
-            return;
+            };
         }
     };
 
@@ -577,7 +623,7 @@ async fn run_sandbox_start(
                 | StorageEvidence::PriorAvailable
                 | StorageEvidence::DetachedAvailable => FailureResidue::None,
             };
-            let _ = tx.send(KernelEvent::ExecutorFinished {
+            return KernelEvent::ExecutorFinished {
                 id,
                 attempt,
                 outcome: ExecutorOutcome::Failed {
@@ -593,8 +639,7 @@ async fn run_sandbox_start(
                         "sandboxId": spec.sandbox_id,
                     })),
                 },
-            });
-            return;
+            };
         }
         CreateOutcome::Created { outcome_digest } => outcome_digest,
     };
@@ -617,7 +662,7 @@ async fn run_sandbox_start(
     });
 
     if cancelled.load(Ordering::SeqCst) {
-        let _ = tx.send(KernelEvent::ExecutorFinished {
+        return KernelEvent::ExecutorFinished {
             id,
             attempt,
             outcome: ExecutorOutcome::Failed {
@@ -633,8 +678,7 @@ async fn run_sandbox_start(
                     "bridgeOpen": false,
                 })),
             },
-        });
-        return;
+        };
     }
 
     // Fold Worker Shim bridge open into the standing Sandbox object (compare.md Corrections 1 & 4, R10).
@@ -688,27 +732,25 @@ async fn run_sandbox_start(
     .await;
 
     match bridge_res {
-        Ok(Ok(true)) => {
-            let _ = tx.send(KernelEvent::ExecutorRunning {
-                id,
-                attempt,
-                facts: serde_json::json!({
-                    "state": "open",
-                    "createState": "created",
-                    "outcomeDigest": outcome_digest,
-                    "receiptPhysicalEpoch": physical_epoch,
-                    "createRequestId": spec.create_request_id,
-                    "incarnationId": spec.incarnation_id,
-                    "sandboxId": spec.sandbox_id,
-                    "bridgeOpen": true,
-                    "accepted": true,
-                    "integrationReady": true,
-                }),
-            });
-        }
+        Ok(Ok(true)) => KernelEvent::ExecutorRunning {
+            id,
+            attempt,
+            facts: serde_json::json!({
+                "state": "open",
+                "createState": "created",
+                "outcomeDigest": outcome_digest,
+                "receiptPhysicalEpoch": physical_epoch,
+                "createRequestId": spec.create_request_id,
+                "incarnationId": spec.incarnation_id,
+                "sandboxId": spec.sandbox_id,
+                "bridgeOpen": true,
+                "accepted": true,
+                "integrationReady": true,
+            }),
+        },
         _ => {
             // Sandbox was created even though bridge open failed: report residue=Present so Core sends want=Absent.
-            let _ = tx.send(KernelEvent::ExecutorFinished {
+            KernelEvent::ExecutorFinished {
                 id,
                 attempt,
                 outcome: ExecutorOutcome::Failed {
@@ -727,7 +769,7 @@ async fn run_sandbox_start(
                         "bridgeState": "binding-conflict",
                     })),
                 },
-            });
+            }
         }
     }
 }
