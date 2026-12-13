@@ -14,7 +14,7 @@ import {
 import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread, MessagePort, parentPort, workerData } from 'node:worker_threads';
-import { isEntityId, PROTOCOL_VERSION, RequestIdSchema, writeRetainedV1 } from '@openkit/protocol';
+import { PROTOCOL_VERSION, RequestIdSchema, writeRetainedV1 } from '@openkit/protocol';
 import {
   changeVerifiedFileMode,
   copyFileForCut,
@@ -376,7 +376,6 @@ import {
   bindCoreSqlite,
   bindWorkspaceSqlite,
   type CoreDb,
-  closeAdmittedUserSqliteForWorker,
   inspectServerOwnerFile,
   openAdmittedWorkspaceReadDb,
   openCoreReadDb,
@@ -398,7 +397,6 @@ import {
 import {
   coreDbPath,
   readDataRootLayoutMarker,
-  userDbPath,
   workspaceDbPath,
   workspaceFileDbPath,
   workspaceGenerationPath,
@@ -482,7 +480,7 @@ import {
 } from './thread-read-membership-codecs.js';
 import { applyControlThreadReadReceipt } from './thread-read-membership-native.js';
 import { takeVaultUserHomes } from './vault-home-readers.js';
-import { lastVaultHomeCommit } from './vault-home-transaction.js';
+import { closeColdVaultUser, lastVaultHomeCommit } from './vault-home-transaction.js';
 import {
   applyControlVault,
   fenceNanoHostEpochInDb,
@@ -5851,28 +5849,6 @@ function maintainDatabase(
     }
   };
   void finish();
-}
-
-/** Supplies SQLite's writable last close for a User read only through Vault. */
-function closeColdVaultUser(path: string, identity: string, ownedPaths: ReadonlySet<string>): void {
-  if (isMainThread) throw new Error('Cold Vault User close requires the database Worker.');
-  const home = dirname(dirname(path));
-  const root = dirname(dirname(home));
-  if (!ownedPaths.has(coreDbPath(root)) || ownedPaths.has(path)) return;
-  const current = lstatSync(path, { throwIfNoEntry: false });
-  if (!current || `${current.dev}:${current.ino}` !== identity) return;
-  const id = basename(home);
-  if (
-    !isEntityId('usr', id) ||
-    path !== userDbPath(root, id) ||
-    !current.isFile() ||
-    current.nlink !== 1 ||
-    realpathSync(path) !== path
-  )
-    throw new Error('Cold Vault User database path is not canonical.');
-  // Another admitted close may have discharged this reader since it was evicted.
-  if (!existsSync(`${path}-wal`) && !existsSync(`${path}-shm`)) return;
-  closeAdmittedUserSqliteForWorker(root, id, path);
 }
 
 /** Stops new admission and drains every accepted preparation and SQL body before closing the actual worker. */
