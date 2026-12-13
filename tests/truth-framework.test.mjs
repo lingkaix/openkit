@@ -118,6 +118,15 @@ test('Story metadata has no contracts dual format and accepts legacy and unresol
   );
   const accepted = run('validate-story-schema.mjs', ['--root', root]);
   assert.equal(accepted.status, 0, accepted.stderr);
+  assert.equal(run('generate-truth-index.mjs', ['--root', root]).status, 0);
+  const generated = JSON.parse(readFileSync(join(root, 'docs/core/truth-index.json'), 'utf8'));
+  assert.ok(
+    generated.gaps.some(
+      (entry) =>
+        entry.kind === 'legacy-citation' &&
+        entry.id === 'legacy:docs/specs/20260529-l6_story_acceptance.md'
+    )
+  );
   const text = readFileSync(join(root, 'tests/stories/fixture-story.story.md'), 'utf8');
   write(
     root,
