@@ -1,0 +1,1360 @@
+//! Pure deterministic NanoHost reconciliation and scheduling kernel.
+//!
+//! All control decisions live in `HostKernel::decide`: zero I/O, zero async, zero ambient clocks,
+//! and zero locks. Every transition corresponds to a numbered row (`T01`..`T25`) in
+//! `docs/core/nanohost-object-contract.json`.
+
+use crate::object_contract::{
+    CANCEL_JOIN_GRACE_MS, DEADLINE_SANDBOX_RELEASE_MS, EXCHANGE_INTERVAL_MS, FailureResidue,
+    HostDesiredSet, HostHealth, HostHealthStatus, HostInventorySession, HostObjectAbsenceProof,
+    HostObjectInventory, HostObjectKind, HostObjectStatus, HostObjectWant, MAX_OBJECTS,
+    OBJECT_SCHEMA_VERSION, OWNER_REVIEW_MAX_INTERVAL_MS, canonical_json_string, class_deadline_ms,
+    parse_image_spec, required_pools_for_object, spec_operation_tag,
+};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Outcome reported by an off-loop executor when an object finishes or releases.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExecutorOutcome {
+    Succeeded {
+        result: Value,
+    },
+    Failed {
+        cause: String,
+        residue: FailureResidue,
+        detail: Option<Value>,
+    },
+    Absent {
+        proof: HostObjectAbsenceProof,
+    },
+    Unknown {
+        what: String,
+        inspection: String,
+        detail: Option<Value>,
+    },
+}
+
+/// Every input event fed into the pure kernel reducer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KernelEvent {
+    SessionConnected {
+        physical_epoch: String,
+        connection_generation: u64,
+        receipt_store_id: String,
+    },
+    SessionDisconnected,
+    DesiredReceived {
+        desired: HostDesiredSet,
+        canonical_bytes: String,
+    },
+    ExchangeFailed,
+    Tick,
+    #[allow(dead_code)] // Constructed in Push 2+ (Sandbox/Storage/Transfer executors).
+    ExecutorProgress {
+        id: String,
+        attempt: u64,
+        step: Option<String>,
+        progress: Option<Value>,
+        facts: Option<Value>,
+    },
+    #[allow(dead_code)] // Constructed in Push 2 (Sandbox standing lifecycle).
+    ExecutorRunning {
+        id: String,
+        attempt: u64,
+        facts: Value,
+    },
+    ExecutorFinished {
+        id: String,
+        attempt: u64,
+        outcome: ExecutorOutcome,
+    },
+}
+
+/// Side-effect commands returned by `HostKernel::decide` for the imperative shell to perform.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KernelAction {
+    SendExchange,
+    StartObject {
+        id: String,
+        kind: HostObjectKind,
+        spec: Value,
+        attempt: u64,
+        deadline_ms: u64,
+    },
+    CancelAttempt {
+        id: String,
+        kind: HostObjectKind,
+    },
+    StopObject {
+        id: String,
+        kind: HostObjectKind,
+        spec: Value,
+        deadline_ms: u64,
+    },
+    EndGeneration {
+        reason: &'static str,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ObjectPhaseState {
+    Queued {
+        waits_for: Vec<String>,
+        start_allowed: bool,
+    },
+    Attempting {
+        attempt: u64,
+        step: String,
+        started_at_ms: u64,
+        deadline_ms: u64,
+        progress: Option<Value>,
+        facts: Option<Value>,
+    },
+    Running {
+        attempt: u64,
+        facts: Value,
+    },
+    Releasing {
+        attempt: u64,
+        step: String,
+        started_at_ms: u64,
+        deadline_ms: u64,
+        cancel_dispatched: bool,
+    },
+    Succeeded {
+        attempt: u64,
+        result: Value,
+    },
+    Failed {
+        attempt: u64,
+        cause: String,
+        residue: FailureResidue,
+        detail: Option<Value>,
+    },
+    Absent {
+        proof: HostObjectAbsenceProof,
+    },
+    Unknown {
+        attempt: u64,
+        what: String,
+        inspection: String,
+        detail: Option<Value>,
+    },
+}
+
+impl ObjectPhaseState {
+    fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded { .. }
+                | Self::Failed { .. }
+                | Self::Absent { .. }
+                | Self::Unknown { .. }
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ManagedObject {
+    id: String,
+    kind: HostObjectKind,
+    want: HostObjectWant,
+    spec: Value,
+    spec_canonical: String,
+    admitted_order: u64,
+    phase: ObjectPhaseState,
+    held_pools: Vec<String>,
+}
+
+impl ManagedObject {
+    fn to_status(&self) -> HostObjectStatus {
+        match &self.phase {
+            ObjectPhaseState::Queued { waits_for, .. } => HostObjectStatus::Queued {
+                id: self.id.clone(),
+                kind: self.kind,
+                waits_for: waits_for.clone(),
+            },
+            ObjectPhaseState::Attempting {
+                attempt,
+                step,
+                started_at_ms,
+                deadline_ms,
+                progress,
+                facts,
+            } => HostObjectStatus::Attempting {
+                id: self.id.clone(),
+                kind: self.kind,
+                attempt: *attempt,
+                step: step.clone(),
+                started_at_ms: *started_at_ms,
+                deadline_ms: *deadline_ms,
+                progress: progress.clone(),
+                facts: facts.clone(),
+            },
+            ObjectPhaseState::Running { attempt, facts } => HostObjectStatus::Running {
+                id: self.id.clone(),
+                kind: self.kind,
+                attempt: *attempt,
+                facts: facts.clone(),
+            },
+            ObjectPhaseState::Releasing {
+                attempt,
+                step,
+                started_at_ms,
+                deadline_ms,
+                ..
+            } => HostObjectStatus::Releasing {
+                id: self.id.clone(),
+                kind: self.kind,
+                attempt: *attempt,
+                step: step.clone(),
+                started_at_ms: *started_at_ms,
+                deadline_ms: *deadline_ms,
+            },
+            ObjectPhaseState::Succeeded { attempt, result } => HostObjectStatus::Succeeded {
+                id: self.id.clone(),
+                kind: self.kind,
+                attempt: *attempt,
+                result: result.clone(),
+            },
+            ObjectPhaseState::Failed {
+                attempt,
+                cause,
+                residue,
+                detail,
+            } => HostObjectStatus::Failed {
+                id: self.id.clone(),
+                kind: self.kind,
+                attempt: *attempt,
+                cause: cause.clone(),
+                residue: *residue,
+                detail: detail.clone(),
+            },
+            ObjectPhaseState::Absent { proof } => HostObjectStatus::Absent {
+                id: self.id.clone(),
+                kind: self.kind,
+                proof: proof.clone(),
+            },
+            ObjectPhaseState::Unknown {
+                attempt,
+                what,
+                inspection,
+                detail,
+            } => HostObjectStatus::Unknown {
+                id: self.id.clone(),
+                kind: self.kind,
+                attempt: *attempt,
+                what: what.clone(),
+                inspection: inspection.clone(),
+                detail: detail.clone(),
+            },
+        }
+    }
+}
+
+/// Pure, in-memory NanoHost control kernel surviving across outer-session reconnects.
+#[derive(Clone, Debug)]
+pub struct HostKernel {
+    max_sandbox_slots: usize,
+    next_admitted_order: u64,
+    next_inventory_seq: u64,
+    connected: bool,
+    session: Option<HostInventorySession>,
+    awaiting_first_desired: bool,
+    applied_revision: u64,
+    last_desired_canonical: Option<String>,
+    objects: BTreeMap<String, ManagedObject>,
+    pool_usage: BTreeMap<String, usize>,
+    last_review_at_ms: u64,
+    last_exchange_sent_ms: u64,
+    exchange_in_flight: bool,
+    dirty: bool,
+    ending_cause: Option<&'static str>,
+    generation_ended: bool,
+}
+
+impl HostKernel {
+    /// Creates a fresh kernel for one physical Epoch.
+    pub fn new(max_sandbox_slots: usize, now_ms: u64) -> Self {
+        Self {
+            max_sandbox_slots: max_sandbox_slots.max(1),
+            next_admitted_order: 1,
+            next_inventory_seq: 1,
+            connected: false,
+            session: None,
+            awaiting_first_desired: false,
+            applied_revision: 0,
+            last_desired_canonical: None,
+            objects: BTreeMap::new(),
+            pool_usage: BTreeMap::new(),
+            last_review_at_ms: now_ms,
+            last_exchange_sent_ms: 0,
+            exchange_in_flight: false,
+            dirty: false,
+            ending_cause: None,
+            generation_ended: false,
+        }
+    }
+
+    /// Returns whether the kernel has at least one active or retained object.
+    pub fn has_objects(&self) -> bool {
+        !self.objects.is_empty()
+    }
+
+    /// Returns whether an exchange is pending because local state changed.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Returns whether the kernel is waiting for the first Desired snapshot after connect.
+    pub fn awaiting_first_desired(&self) -> bool {
+        self.awaiting_first_desired
+    }
+
+    /// Returns the last accepted Desired revision.
+    pub fn applied_revision(&self) -> u64 {
+        self.applied_revision
+    }
+
+    /// Builds a complete bounded `HostObjectInventory` snapshot for `POST /objects/exchange`.
+    pub fn snapshot_inventory(&mut self, now_ms: u64) -> Option<HostObjectInventory> {
+        let session = self.session.clone()?;
+        let lag_ms = now_ms.saturating_sub(self.last_review_at_ms);
+        let (status, cause) = if let Some(ending) = self.ending_cause {
+            (HostHealthStatus::Ending, Some(ending.to_string()))
+        } else if lag_ms > OWNER_REVIEW_MAX_INTERVAL_MS {
+            (
+                HostHealthStatus::Ending,
+                Some("owner_review_missed".to_string()),
+            )
+        } else {
+            (HostHealthStatus::Healthy, None)
+        };
+        let seq = self.next_inventory_seq;
+        self.next_inventory_seq += 1;
+        let mut entries: Vec<&ManagedObject> = self.objects.values().collect();
+        entries.sort_by(|left, right| left.id.encode_utf16().cmp(right.id.encode_utf16()));
+        let objects = entries.into_iter().map(ManagedObject::to_status).collect();
+        Some(HostObjectInventory {
+            schema_version: OBJECT_SCHEMA_VERSION,
+            session,
+            seq,
+            applied_revision: self.applied_revision,
+            health: HostHealth {
+                status,
+                cause,
+                owner_review_lag_ms: lag_ms,
+            },
+            objects,
+        })
+    }
+
+    /// Marks that an exchange request has been sent on the wire at `now_ms`.
+    pub fn note_exchange_sent(&mut self, now_ms: u64) {
+        self.exchange_in_flight = true;
+        self.last_exchange_sent_ms = now_ms;
+        self.dirty = false;
+    }
+
+    /// Pure deterministic transition step implementing rows `T01`..`T25`.
+    pub fn decide(&mut self, event: KernelEvent, now_ms: u64) -> Vec<KernelAction> {
+        if self.generation_ended {
+            return Vec::new();
+        }
+        let mut actions = Vec::new();
+        match event {
+            KernelEvent::SessionConnected {
+                physical_epoch,
+                connection_generation,
+                receipt_store_id,
+            } => {
+                // Reconnect preserves all in-flight work; hold new starts until first Desired (R2, R6).
+                let epoch_changed = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|prev| prev.physical_epoch != physical_epoch);
+                if epoch_changed {
+                    self.applied_revision = 0;
+                    self.last_desired_canonical = None;
+                }
+                self.session = Some(HostInventorySession {
+                    physical_epoch,
+                    connection_generation,
+                    receipt_store_id,
+                });
+                self.connected = true;
+                self.exchange_in_flight = false;
+                self.awaiting_first_desired = true;
+                self.dirty = true;
+                self.last_review_at_ms = now_ms;
+                actions.push(KernelAction::SendExchange);
+            }
+            KernelEvent::SessionDisconnected => {
+                // R7: Core disconnect/restart NEVER cancels running work or ends Host generation.
+                self.connected = false;
+                self.exchange_in_flight = false;
+                self.awaiting_first_desired = false;
+            }
+            KernelEvent::ExchangeFailed => {
+                self.exchange_in_flight = false;
+            }
+            KernelEvent::DesiredReceived {
+                desired,
+                canonical_bytes,
+            } => {
+                self.exchange_in_flight = false;
+                self.last_review_at_ms = now_ms;
+                self.handle_desired(desired, canonical_bytes, now_ms, &mut actions);
+                self.schedule(now_ms, &mut actions);
+                if self.dirty && self.connected && !self.exchange_in_flight {
+                    actions.push(KernelAction::SendExchange);
+                }
+            }
+            KernelEvent::Tick => {
+                // Missed owner review (> 5 s) ends the Host generation (R7).
+                if now_ms.saturating_sub(self.last_review_at_ms) > OWNER_REVIEW_MAX_INTERVAL_MS {
+                    self.end_generation("owner_review_missed", &mut actions);
+                    return actions;
+                }
+                self.last_review_at_ms = now_ms;
+                self.check_deadlines(now_ms, &mut actions);
+                if self.generation_ended {
+                    return actions;
+                }
+                self.schedule(now_ms, &mut actions);
+                if self.connected
+                    && !self.exchange_in_flight
+                    && (self.dirty
+                        || now_ms.saturating_sub(self.last_exchange_sent_ms)
+                            >= EXCHANGE_INTERVAL_MS)
+                {
+                    actions.push(KernelAction::SendExchange);
+                }
+            }
+            KernelEvent::ExecutorProgress {
+                id,
+                attempt,
+                step,
+                progress,
+                facts,
+            } => {
+                if let Some(obj) = self.objects.get_mut(&id)
+                    && let ObjectPhaseState::Attempting {
+                        attempt: current,
+                        step: stored_step,
+                        progress: stored_progress,
+                        facts: stored_facts,
+                        ..
+                    } = &mut obj.phase
+                    && *current == attempt
+                {
+                    if let Some(next_step) = step {
+                        *stored_step = next_step;
+                    }
+                    if progress.is_some() {
+                        *stored_progress = progress;
+                    }
+                    if facts.is_some() {
+                        *stored_facts = facts;
+                    }
+                    self.dirty = true;
+                }
+            }
+            KernelEvent::ExecutorRunning { id, attempt, facts } => {
+                if let Some(obj) = self.objects.get_mut(&id)
+                    && let ObjectPhaseState::Attempting {
+                        attempt: current, ..
+                    } = &obj.phase
+                    && *current == attempt
+                {
+                    obj.phase = ObjectPhaseState::Running { attempt, facts };
+                    self.dirty = true;
+                    if obj.want == HostObjectWant::Absent {
+                        self.begin_release_for_running(&id, now_ms, "want_absent", &mut actions);
+                    }
+                }
+                if self.dirty && self.connected && !self.exchange_in_flight {
+                    actions.push(KernelAction::SendExchange);
+                }
+            }
+            KernelEvent::ExecutorFinished {
+                id,
+                attempt,
+                outcome,
+            } => {
+                self.handle_executor_finished(&id, attempt, outcome);
+                self.schedule(now_ms, &mut actions);
+                if self.dirty && self.connected && !self.exchange_in_flight {
+                    actions.push(KernelAction::SendExchange);
+                }
+            }
+        }
+        actions
+    }
+
+    fn handle_desired(
+        &mut self,
+        desired: HostDesiredSet,
+        canonical_bytes: String,
+        now_ms: u64,
+        actions: &mut Vec<KernelAction>,
+    ) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        if desired.schema_version != OBJECT_SCHEMA_VERSION
+            || desired.session.physical_epoch != session.physical_epoch
+            || desired.session.connection_generation != session.connection_generation
+            || desired.objects.len() > MAX_OBJECTS
+        {
+            return;
+        }
+        // Stale revision is ignored (R2).
+        if desired.revision < self.applied_revision {
+            return;
+        }
+        // Equal revision must match canonical bytes byte-for-byte (R2).
+        if desired.revision == self.applied_revision {
+            if let Some(prev) = &self.last_desired_canonical {
+                if prev != &canonical_bytes {
+                    self.ending_cause = Some("desired_revision_conflict");
+                    self.dirty = true;
+                    return;
+                }
+            } else {
+                self.last_desired_canonical = Some(canonical_bytes);
+            }
+            self.awaiting_first_desired = false;
+            return;
+        }
+
+        // Pre-validate duplicate IDs, spec immutability, and monotonic wants before mutating (R2).
+        let mut seen_ids = BTreeSet::new();
+        let mut validated = Vec::with_capacity(desired.objects.len());
+        for entry in desired.objects {
+            if entry.id.is_empty() || entry.id.len() > 256 || !seen_ids.insert(entry.id.clone()) {
+                return;
+            }
+            let spec_canonical = canonical_json_string(&entry.spec);
+            if let Some(existing) = self.objects.get(&entry.id) {
+                if existing.kind != entry.kind
+                    || existing.spec_canonical != spec_canonical
+                    || !existing.want.allows_transition_to(entry.want)
+                {
+                    return;
+                }
+            } else if entry.kind == HostObjectKind::Image && parse_image_spec(&entry.spec).is_err()
+            {
+                return;
+            }
+            validated.push((entry, spec_canonical));
+        }
+
+        self.applied_revision = desired.revision;
+        self.last_desired_canonical = Some(canonical_bytes);
+        self.awaiting_first_desired = false;
+
+        // T06 + R6: Omission NEVER cancels or releases started objects, and revokes future starts
+        // of unstarted queued objects until Core explicitly re-declares them.
+        for (id, existing) in &mut self.objects {
+            if !seen_ids.contains(id)
+                && let ObjectPhaseState::Queued { start_allowed, .. } = &mut existing.phase
+            {
+                *start_allowed = false;
+            }
+        }
+
+        let mut to_forget = Vec::new();
+        let mut to_release_running = Vec::new();
+
+        for (entry, spec_canonical) in validated {
+            match self.objects.get_mut(&entry.id) {
+                None => match entry.want {
+                    HostObjectWant::Run => {
+                        // T01: admit new object into Queued.
+                        let order = self.next_admitted_order;
+                        self.next_admitted_order += 1;
+                        self.objects.insert(
+                            entry.id.clone(),
+                            ManagedObject {
+                                id: entry.id,
+                                kind: entry.kind,
+                                want: HostObjectWant::Run,
+                                spec: entry.spec,
+                                spec_canonical,
+                                admitted_order: order,
+                                phase: ObjectPhaseState::Queued {
+                                    waits_for: Vec::new(),
+                                    start_allowed: true,
+                                },
+                                held_pools: Vec::new(),
+                            },
+                        );
+                        self.dirty = true;
+                    }
+                    HostObjectWant::Absent => {
+                        // T02: never started -> Absent(NeverStarted).
+                        let order = self.next_admitted_order;
+                        self.next_admitted_order += 1;
+                        self.objects.insert(
+                            entry.id.clone(),
+                            ManagedObject {
+                                id: entry.id,
+                                kind: entry.kind,
+                                want: HostObjectWant::Absent,
+                                spec: entry.spec,
+                                spec_canonical,
+                                admitted_order: order,
+                                phase: ObjectPhaseState::Absent {
+                                    proof: HostObjectAbsenceProof::NeverStarted,
+                                },
+                                held_pools: Vec::new(),
+                            },
+                        );
+                        self.dirty = true;
+                    }
+                    HostObjectWant::Forget => {
+                        // T03: already absent from Host state.
+                    }
+                },
+                Some(existing) => {
+                    existing.want = entry.want;
+                    match entry.want {
+                        HostObjectWant::Run => {
+                            if let ObjectPhaseState::Queued { start_allowed, .. } =
+                                &mut existing.phase
+                            {
+                                *start_allowed = true;
+                            }
+                        }
+                        HostObjectWant::Absent => match &existing.phase {
+                            ObjectPhaseState::Queued { .. } => {
+                                // T05: queued -> Absent(NeverStarted) immediately.
+                                existing.phase = ObjectPhaseState::Absent {
+                                    proof: HostObjectAbsenceProof::NeverStarted,
+                                };
+                                self.dirty = true;
+                            }
+                            ObjectPhaseState::Attempting { attempt, .. } => {
+                                let attempt = *attempt;
+                                let kind = existing.kind;
+                                let id = existing.id.clone();
+                                existing.phase = ObjectPhaseState::Releasing {
+                                    attempt,
+                                    step: "cancel_attempt".to_string(),
+                                    started_at_ms: now_ms,
+                                    deadline_ms: now_ms.saturating_add(CANCEL_JOIN_GRACE_MS),
+                                    cancel_dispatched: true,
+                                };
+                                actions.push(KernelAction::CancelAttempt { id, kind });
+                                self.dirty = true;
+                            }
+                            ObjectPhaseState::Running { .. } => {
+                                to_release_running.push(entry.id.clone());
+                            }
+                            ObjectPhaseState::Releasing { .. }
+                            | ObjectPhaseState::Succeeded { .. }
+                            | ObjectPhaseState::Failed { .. }
+                            | ObjectPhaseState::Absent { .. }
+                            | ObjectPhaseState::Unknown { .. } => {}
+                        },
+                        HostObjectWant::Forget => {
+                            if existing.phase.is_terminal()
+                                || matches!(existing.phase, ObjectPhaseState::Queued { .. })
+                            {
+                                to_forget.push(entry.id.clone());
+                            } else if matches!(existing.phase, ObjectPhaseState::Running { .. }) {
+                                to_release_running.push(entry.id.clone());
+                            } else if let ObjectPhaseState::Attempting { attempt, .. } =
+                                &existing.phase
+                            {
+                                let attempt = *attempt;
+                                let kind = existing.kind;
+                                let id = existing.id.clone();
+                                existing.phase = ObjectPhaseState::Releasing {
+                                    attempt,
+                                    step: "cancel_attempt".to_string(),
+                                    started_at_ms: now_ms,
+                                    deadline_ms: now_ms.saturating_add(CANCEL_JOIN_GRACE_MS),
+                                    cancel_dispatched: true,
+                                };
+                                actions.push(KernelAction::CancelAttempt { id, kind });
+                                self.dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for id in to_release_running {
+            self.begin_release_for_running(&id, now_ms, "want_absent", actions);
+        }
+        for id in to_forget {
+            self.release_object_pools(&id);
+            self.objects.remove(&id);
+            self.dirty = true;
+        }
+    }
+
+    fn begin_release_for_running(
+        &mut self,
+        id: &str,
+        now_ms: u64,
+        step: &str,
+        actions: &mut Vec<KernelAction>,
+    ) {
+        let Some(obj) = self.objects.get_mut(id) else {
+            return;
+        };
+        let ObjectPhaseState::Running { attempt, .. } = obj.phase else {
+            return;
+        };
+        let deadline_ms = now_ms.saturating_add(DEADLINE_SANDBOX_RELEASE_MS);
+        obj.phase = ObjectPhaseState::Releasing {
+            attempt,
+            step: step.to_string(),
+            started_at_ms: now_ms,
+            deadline_ms,
+            cancel_dispatched: true,
+        };
+        actions.push(KernelAction::StopObject {
+            id: obj.id.clone(),
+            kind: obj.kind,
+            spec: obj.spec.clone(),
+            deadline_ms,
+        });
+        self.dirty = true;
+    }
+
+    fn handle_executor_finished(&mut self, id: &str, attempt: u64, outcome: ExecutorOutcome) {
+        let Some(existing_attempt) = self.objects.get(id).and_then(|obj| match &obj.phase {
+            ObjectPhaseState::Attempting { attempt, .. }
+            | ObjectPhaseState::Running { attempt, .. }
+            | ObjectPhaseState::Releasing { attempt, .. } => Some(*attempt),
+            _ => None,
+        }) else {
+            return;
+        };
+        if existing_attempt != attempt {
+            return;
+        }
+        let release_all = match &outcome {
+            ExecutorOutcome::Succeeded { .. } | ExecutorOutcome::Absent { .. } => true,
+            ExecutorOutcome::Failed { residue, .. } => *residue == FailureResidue::None,
+            ExecutorOutcome::Unknown { .. } => self
+                .objects
+                .get(id)
+                .is_some_and(|obj| obj.kind != HostObjectKind::Sandbox),
+        };
+        if release_all {
+            self.release_object_pools(id);
+        }
+        let Some(obj) = self.objects.get_mut(id) else {
+            return;
+        };
+        obj.phase = match outcome {
+            ExecutorOutcome::Succeeded { result } => ObjectPhaseState::Succeeded { attempt, result },
+            ExecutorOutcome::Failed {
+                cause,
+                residue,
+                detail,
+            } => ObjectPhaseState::Failed {
+                attempt,
+                cause,
+                residue,
+                detail,
+            },
+            ExecutorOutcome::Absent { proof } => ObjectPhaseState::Absent { proof },
+            ExecutorOutcome::Unknown {
+                what,
+                inspection,
+                detail,
+            } => ObjectPhaseState::Unknown {
+                attempt,
+                what,
+                inspection,
+                detail,
+            },
+        };
+        if obj.want == HostObjectWant::Forget && release_all {
+            self.objects.remove(id);
+        }
+        self.dirty = true;
+    }
+
+    fn check_deadlines(&mut self, now_ms: u64, actions: &mut Vec<KernelAction>) {
+        let mut timed_out_attempts = Vec::new();
+        let mut stuck_releases = Vec::new();
+        for (id, obj) in &self.objects {
+            match &obj.phase {
+                ObjectPhaseState::Attempting {
+                    attempt,
+                    deadline_ms,
+                    ..
+                } if now_ms >= *deadline_ms => {
+                    timed_out_attempts.push((id.clone(), obj.kind, *attempt));
+                }
+                ObjectPhaseState::Releasing {
+                    attempt,
+                    deadline_ms,
+                    ..
+                } if now_ms >= *deadline_ms => {
+                    stuck_releases.push((id.clone(), *attempt));
+                }
+                _ => {}
+            }
+        }
+        // T12: attempt deadline -> Releasing + CancelAttempt with join grace period.
+        for (id, kind, attempt) in timed_out_attempts {
+            if let Some(obj) = self.objects.get_mut(&id) {
+                obj.phase = ObjectPhaseState::Releasing {
+                    attempt,
+                    step: "deadline_exceeded".to_string(),
+                    started_at_ms: now_ms,
+                    deadline_ms: now_ms.saturating_add(CANCEL_JOIN_GRACE_MS),
+                    cancel_dispatched: true,
+                };
+                actions.push(KernelAction::CancelAttempt { id, kind });
+                self.dirty = true;
+            }
+        }
+        // Worker failed to join within cancel_join_grace_ms -> Unknown + EndGeneration (R7).
+        if !stuck_releases.is_empty() {
+            for (id, attempt) in stuck_releases {
+                if let Some(obj) = self.objects.get_mut(&id) {
+                    obj.phase = ObjectPhaseState::Unknown {
+                        attempt,
+                        what: "stop_join_timed_out".to_string(),
+                        inspection: "epoch_replacement_required".to_string(),
+                        detail: None,
+                    };
+                }
+            }
+            self.end_generation("stop_join_timed_out", actions);
+        }
+    }
+
+    /// Stop-first, then FIFO scheduling with atomic all-or-nothing pool acquisition (T04).
+    fn schedule(&mut self, now_ms: u64, actions: &mut Vec<KernelAction>) {
+        // Phase 1: Stop-first — any Releasing object with an undispatched cancel goes first.
+        let releasing_ids: Vec<String> = self
+            .objects
+            .values()
+            .filter_map(|obj| match &obj.phase {
+                ObjectPhaseState::Releasing {
+                    cancel_dispatched: false,
+                    ..
+                } => Some(obj.id.clone()),
+                _ => None,
+            })
+            .collect();
+        for id in releasing_ids {
+            if let Some(obj) = self.objects.get_mut(&id)
+                && let ObjectPhaseState::Releasing {
+                    cancel_dispatched, ..
+                } = &mut obj.phase
+            {
+                *cancel_dispatched = true;
+                actions.push(KernelAction::CancelAttempt {
+                    id: obj.id.clone(),
+                    kind: obj.kind,
+                });
+            }
+        }
+
+        // Do not start new queued work after reconnect until first full Desired snapshot arrives (R2, R6).
+        if self.awaiting_first_desired {
+            return;
+        }
+
+        // Phase 2: FIFO over Queued objects whose start_allowed is true.
+        let mut queued: Vec<(u64, String)> = self
+            .objects
+            .values()
+            .filter(|obj| {
+                obj.want == HostObjectWant::Run
+                    && matches!(
+                        obj.phase,
+                        ObjectPhaseState::Queued {
+                            start_allowed: true,
+                            ..
+                        }
+                    )
+            })
+            .map(|obj| (obj.admitted_order, obj.id.clone()))
+            .collect();
+        queued.sort_by_key(|(order, _)| *order);
+
+        for (_, id) in queued {
+            let (kind, spec) = {
+                let obj = &self.objects[&id];
+                (obj.kind, obj.spec.clone())
+            };
+            let pools = required_pools_for_object(&id, kind, &spec);
+            let busy: Vec<String> = pools
+                .iter()
+                .filter(|pool| self.pool_used(pool) >= self.pool_capacity(pool))
+                .cloned()
+                .collect();
+            if !busy.is_empty() {
+                if let Some(obj) = self.objects.get_mut(&id)
+                    && let ObjectPhaseState::Queued { waits_for, .. } = &mut obj.phase
+                    && *waits_for != busy
+                {
+                    *waits_for = busy;
+                    self.dirty = true;
+                }
+                continue;
+            }
+            for pool in &pools {
+                *self.pool_usage.entry(pool.clone()).or_insert(0) += 1;
+            }
+            let deadline_ms = now_ms.saturating_add(class_deadline_ms(kind, &spec));
+            let step = spec_operation_tag(kind, &spec).to_string();
+            if let Some(obj) = self.objects.get_mut(&id) {
+                obj.held_pools = pools;
+                obj.phase = ObjectPhaseState::Attempting {
+                    attempt: 1,
+                    step,
+                    started_at_ms: now_ms,
+                    deadline_ms,
+                    progress: None,
+                    facts: None,
+                };
+                self.dirty = true;
+                actions.push(KernelAction::StartObject {
+                    id: obj.id.clone(),
+                    kind: obj.kind,
+                    spec: obj.spec.clone(),
+                    attempt: 1,
+                    deadline_ms,
+                });
+            }
+        }
+    }
+
+    fn pool_capacity(&self, pool: &str) -> usize {
+        if pool == "slot:sandbox" {
+            self.max_sandbox_slots
+        } else if pool == "exec:transfer" {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn pool_used(&self, pool: &str) -> usize {
+        self.pool_usage.get(pool).copied().unwrap_or(0)
+    }
+
+    fn release_object_pools(&mut self, id: &str) {
+        let pools = self
+            .objects
+            .get_mut(id)
+            .map(|obj| std::mem::take(&mut obj.held_pools))
+            .unwrap_or_default();
+        for pool in pools {
+            if let Some(count) = self.pool_usage.get_mut(&pool) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.pool_usage.remove(&pool);
+                }
+            }
+        }
+    }
+
+    fn end_generation(&mut self, reason: &'static str, actions: &mut Vec<KernelAction>) {
+        self.ending_cause = Some(reason);
+        self.generation_ended = true;
+        self.dirty = true;
+        actions.push(KernelAction::EndGeneration { reason });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object_contract::{
+        DEADLINE_IMAGE_ACQUIRE_MS, DEADLINE_IMAGE_BUILD_MS, DEADLINE_IMAGE_INSPECT_MS,
+        HostDesiredObject, HostSessionRef, NANOHOST_OBJECT_CONTRACT_JSON,
+    };
+
+    const TEST_EPOCH: &str = "hepoch_01950000-0000-7000-8000-000000000001";
+    const TEST_STORE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn connected_kernel(now_ms: u64) -> HostKernel {
+        let mut kernel = HostKernel::new(2, now_ms);
+        let actions = kernel.decide(
+            KernelEvent::SessionConnected {
+                physical_epoch: TEST_EPOCH.to_string(),
+                connection_generation: 1,
+                receipt_store_id: TEST_STORE.to_string(),
+            },
+            now_ms,
+        );
+        assert_eq!(actions, vec![KernelAction::SendExchange]);
+        kernel.note_exchange_sent(now_ms);
+        kernel
+    }
+
+    fn desired_event(revision: u64, objects: Vec<HostDesiredObject>) -> KernelEvent {
+        let desired = HostDesiredSet {
+            schema_version: OBJECT_SCHEMA_VERSION,
+            session: HostSessionRef {
+                physical_epoch: TEST_EPOCH.to_string(),
+                connection_generation: 1,
+            },
+            revision,
+            objects,
+        };
+        let canonical = canonical_json_string(&serde_json::to_value(&desired).unwrap());
+        KernelEvent::DesiredReceived {
+            desired,
+            canonical_bytes: canonical,
+        }
+    }
+
+    fn image_acquire_obj(id: &str, want: HostObjectWant) -> HostDesiredObject {
+        HostDesiredObject {
+            id: id.to_string(),
+            kind: HostObjectKind::Image,
+            want,
+            spec: serde_json::json!({
+                "operation": "acquire",
+                "imageReference": "ghcr.io/openkit/worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }),
+        }
+    }
+
+    fn image_inspect_obj(id: &str, want: HostObjectWant) -> HostDesiredObject {
+        HostDesiredObject {
+            id: id.to_string(),
+            kind: HostObjectKind::Image,
+            want,
+            spec: serde_json::json!({
+                "operation": "inspect",
+                "imageDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }),
+        }
+    }
+
+    #[test]
+    fn embedded_contract_json_matches_kernel_constants() {
+        let contract: Value = serde_json::from_str(NANOHOST_OBJECT_CONTRACT_JSON).unwrap();
+        assert_eq!(contract["schemaVersion"].as_u64(), Some(OBJECT_SCHEMA_VERSION as u64));
+        assert_eq!(contract["bounds"]["maxObjects"].as_u64(), Some(MAX_OBJECTS as u64));
+        assert_eq!(
+            contract["bounds"]["exchangeIntervalMs"].as_u64(),
+            Some(EXCHANGE_INTERVAL_MS)
+        );
+        assert_eq!(
+            contract["bounds"]["ownerReviewMaxIntervalMs"].as_u64(),
+            Some(OWNER_REVIEW_MAX_INTERVAL_MS)
+        );
+        assert_eq!(
+            contract["bounds"]["cancelJoinGraceMs"].as_u64(),
+            Some(CANCEL_JOIN_GRACE_MS)
+        );
+        assert_eq!(
+            contract["deadlinesMs"]["image.acquire"].as_u64(),
+            Some(DEADLINE_IMAGE_ACQUIRE_MS)
+        );
+        assert_eq!(
+            contract["deadlinesMs"]["image.build"].as_u64(),
+            Some(DEADLINE_IMAGE_BUILD_MS)
+        );
+        assert_eq!(
+            contract["deadlinesMs"]["image.inspect"].as_u64(),
+            Some(DEADLINE_IMAGE_INSPECT_MS)
+        );
+        assert!(contract["transitions"].as_array().unwrap().len() >= 25);
+    }
+
+    #[test]
+    fn stale_and_conflicting_revisions_never_mutate_state() {
+        let mut kernel = connected_kernel(100);
+        let actions = kernel.decide(
+            desired_event(2, vec![image_acquire_obj("img-1", HostObjectWant::Run)]),
+            100,
+        );
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "img-1")));
+        kernel.note_exchange_sent(100);
+
+        // Stale revision 1 is ignored.
+        let stale = kernel.decide(
+            desired_event(1, vec![image_acquire_obj("img-2", HostObjectWant::Run)]),
+            110,
+        );
+        assert!(stale.is_empty());
+        assert_eq!(kernel.applied_revision(), 2);
+
+        // Equal revision 2 with different canonical bytes marks health ending and ignores mutation.
+        let conflict = kernel.decide(
+            desired_event(2, vec![image_acquire_obj("img-other", HostObjectWant::Run)]),
+            120,
+        );
+        assert!(!conflict
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { .. })));
+        let inv = kernel.snapshot_inventory(120).unwrap();
+        assert_eq!(inv.health.status, HostHealthStatus::Ending);
+        assert_eq!(inv.seq, 1);
+    }
+
+    #[test]
+    fn omission_never_cancels_in_flight_objects_and_revokes_future_queued_starts() {
+        let mut kernel = connected_kernel(100);
+        let actions = kernel.decide(
+            desired_event(
+                1,
+                vec![
+                    image_acquire_obj("img-1", HostObjectWant::Run),
+                    image_acquire_obj("img-2", HostObjectWant::Run),
+                ],
+            ),
+            100,
+        );
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "img-1")));
+
+        // Revision 2 omits both; img-1 stays Attempting (R6), img-2 stays Queued with start revoked (T06).
+        let actions = kernel.decide(desired_event(2, vec![]), 200);
+        assert!(!actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::CancelAttempt { .. })));
+
+        // Finishing img-1 does NOT start omitted img-2!
+        let after = kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "img-1".to_string(),
+                attempt: 1,
+                outcome: ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({"digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+                },
+            },
+            300,
+        );
+        assert!(!after
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "img-2")));
+    }
+
+    #[test]
+    fn exec_image_serializes_pulls_while_inspect_runs_concurrently() {
+        let mut kernel = connected_kernel(100);
+        let actions = kernel.decide(
+            desired_event(
+                1,
+                vec![
+                    image_acquire_obj("pull-1", HostObjectWant::Run),
+                    image_acquire_obj("pull-2", HostObjectWant::Run),
+                    image_inspect_obj("inspect-1", HostObjectWant::Run),
+                ],
+            ),
+            100,
+        );
+        let started: Vec<&str> = actions
+            .iter()
+            .filter_map(|a| match a {
+                KernelAction::StartObject { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, vec!["pull-1", "inspect-1"]);
+
+        let inv = kernel.snapshot_inventory(100).unwrap();
+        let pull2 = inv.objects.iter().find(|o| match o {
+            HostObjectStatus::Queued { id, .. } => id == "pull-2",
+            _ => false,
+        });
+        assert!(matches!(
+            pull2,
+            Some(HostObjectStatus::Queued { waits_for, .. }) if waits_for == &vec!["exec:image".to_string()]
+        ));
+
+        let after = kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "pull-1".to_string(),
+                attempt: 1,
+                outcome: ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({"digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+                },
+            },
+            200,
+        );
+        assert!(after
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "pull-2")));
+    }
+
+    #[test]
+    fn explicit_absent_and_forget_lifecycle() {
+        let mut kernel = connected_kernel(100);
+        kernel.decide(
+            desired_event(
+                1,
+                vec![
+                    image_acquire_obj("pull-1", HostObjectWant::Run),
+                    image_acquire_obj("pull-2", HostObjectWant::Run),
+                ],
+            ),
+            100,
+        );
+
+        let actions = kernel.decide(
+            desired_event(
+                2,
+                vec![
+                    image_acquire_obj("pull-1", HostObjectWant::Absent),
+                    image_acquire_obj("pull-2", HostObjectWant::Absent),
+                ],
+            ),
+            200,
+        );
+        assert!(actions.contains(&KernelAction::CancelAttempt {
+            id: "pull-1".to_string(),
+            kind: HostObjectKind::Image,
+        }));
+        let inv = kernel.snapshot_inventory(200).unwrap();
+        assert!(inv.objects.iter().any(|o| matches!(
+            o,
+            HostObjectStatus::Absent { id, proof: HostObjectAbsenceProof::NeverStarted, .. } if id == "pull-2"
+        )));
+
+        kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "pull-1".to_string(),
+                attempt: 1,
+                outcome: ExecutorOutcome::Failed {
+                    cause: "cancelled".to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+            },
+            300,
+        );
+        kernel.decide(
+            desired_event(
+                3,
+                vec![
+                    image_acquire_obj("pull-1", HostObjectWant::Forget),
+                    image_acquire_obj("pull-2", HostObjectWant::Forget),
+                ],
+            ),
+            400,
+        );
+        assert!(!kernel.has_objects());
+    }
+
+    #[test]
+    fn deadlines_and_owner_review_end_generation_only_on_local_fault() {
+        let mut kernel = connected_kernel(0);
+        kernel.decide(
+            desired_event(1, vec![image_inspect_obj("insp-1", HostObjectWant::Run)]),
+            0,
+        );
+        let dc = kernel.decide(KernelEvent::SessionDisconnected, 1_000);
+        assert!(dc.is_empty());
+
+        let mut t = 2_000;
+        while t < 60_000 {
+            let actions = kernel.decide(KernelEvent::Tick, t);
+            assert!(!actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::EndGeneration { .. })));
+            t += 2_000;
+        }
+        let actions = kernel.decide(KernelEvent::Tick, 60_000);
+        assert!(actions.contains(&KernelAction::CancelAttempt {
+            id: "insp-1".to_string(),
+            kind: HostObjectKind::Image,
+        }));
+        let mut t = 62_000;
+        while t < 75_000 {
+            assert!(kernel.decide(KernelEvent::Tick, t).is_empty());
+            t += 2_000;
+        }
+        let fatal = kernel.decide(KernelEvent::Tick, 75_000);
+        assert!(fatal.contains(&KernelAction::EndGeneration {
+            reason: "stop_join_timed_out",
+        }));
+
+        let mut kernel2 = connected_kernel(1_000);
+        let missed = kernel2.decide(KernelEvent::Tick, 6_500);
+        assert_eq!(
+            missed,
+            vec![KernelAction::EndGeneration {
+                reason: "owner_review_missed"
+            }]
+        );
+    }
+
+    #[test]
+    fn reconnect_holds_new_starts_until_first_desired_while_preserving_in_flight() {
+        let mut kernel = connected_kernel(0);
+        kernel.decide(
+            desired_event(
+                1,
+                vec![
+                    image_acquire_obj("pull-1", HostObjectWant::Run),
+                    image_acquire_obj("pull-2", HostObjectWant::Run),
+                ],
+            ),
+            0,
+        );
+        kernel.decide(KernelEvent::SessionDisconnected, 100);
+        let reconnect_actions = kernel.decide(
+            KernelEvent::SessionConnected {
+                physical_epoch: TEST_EPOCH.to_string(),
+                connection_generation: 2,
+                receipt_store_id: TEST_STORE.to_string(),
+            },
+            200,
+        );
+        assert_eq!(reconnect_actions, vec![KernelAction::SendExchange]);
+        assert!(kernel.awaiting_first_desired());
+
+        let finished = kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "pull-1".to_string(),
+                attempt: 1,
+                outcome: ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({"digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+                },
+            },
+            250,
+        );
+        assert!(!finished
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "pull-2")));
+
+        let desired = HostDesiredSet {
+            schema_version: OBJECT_SCHEMA_VERSION,
+            session: HostSessionRef {
+                physical_epoch: TEST_EPOCH.to_string(),
+                connection_generation: 2,
+            },
+            revision: 2,
+            objects: vec![
+                image_acquire_obj("pull-1", HostObjectWant::Run),
+                image_acquire_obj("pull-2", HostObjectWant::Run),
+            ],
+        };
+        let canonical = canonical_json_string(&serde_json::to_value(&desired).unwrap());
+        let after_desired = kernel.decide(
+            KernelEvent::DesiredReceived {
+                desired,
+                canonical_bytes: canonical,
+            },
+            300,
+        );
+        assert!(after_desired
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "pull-2")));
+    }
+}

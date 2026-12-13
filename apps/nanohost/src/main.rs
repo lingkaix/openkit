@@ -13,11 +13,14 @@ mod epoch_coordinator;
 mod epoch_evidence;
 mod file_transfer;
 mod filesystem_capacity;
+mod host_kernel;
 mod image_acquisition;
 mod image_store;
 mod image_store_cli;
 mod live_inspection;
 mod nanocore_session;
+mod object_contract;
+mod object_executors;
 #[allow(dead_code)] // Inventory and stop adapters await their qualified producer.
 mod openshell_address;
 mod openshell_client;
@@ -45,7 +48,7 @@ mod start_barrier;
 mod telemetry;
 mod workspace_collect;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::read_to_string;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -57,12 +60,13 @@ use epoch_coordinator::{
     STARTUP_READINESS_HARD_LIMIT, configured_backend, resolve_epoch_nameservers,
 };
 use epoch_evidence::{REBUILD_HARD_LIMIT, measure_fence_to_ready};
-use image_acquisition::BuildDefinition;
+use host_kernel::{HostKernel, KernelAction, KernelEvent};
 use image_store::ImageStore;
 use nanocore_session::{
     OuterSessionDisposition, OuterSessionFailure, OuterSessionOperation, OuterSessionStage,
     PolledEffectCommand, TlsTrustMaterial, VerifiedSessionTransport,
 };
+use object_executors::ObjectExecutorRuntime;
 use openshell_client::{
     LifecycleEffectKind, LifecycleEffectRequest, NanoHostOpenShellClient, WorkerBootstrapRequest,
 };
@@ -779,86 +783,10 @@ fn execute_effect_command(
                 "state": state.state,
             })))
         }
-        RuntimeEffectKind::AcquireImage => {
-            let evidence =
-                coordinator.acquire_image(&command.request_id, string("imageReference")?)?;
-            Ok(ExecutedEffectResult::Json(serde_json::json!({
-                "digest": evidence.resulting_digest(),
-            })))
-        }
-        RuntimeEffectKind::BuildImage => {
-            let context_ref = string("contextRef")?.to_string();
-            let arguments = command
-                .input
-                .get("arguments")
-                .and_then(serde_json::Value::as_object)
-                .ok_or("image.build arguments invalid")?
-                .iter()
-                .map(|(key, value)| {
-                    value
-                        .as_str()
-                        .map(|value| (key.clone(), value.to_string()))
-                        .ok_or("image.build argument invalid")
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let egress_grants = command
-                .input
-                .get("egress")
-                .and_then(serde_json::Value::as_array)
-                .ok_or("image.build egress invalid")?
-                .iter()
-                .map(|grant| {
-                    let host = grant
-                        .get("host")
-                        .and_then(serde_json::Value::as_str)
-                        .ok_or("image.build egress host invalid")?;
-                    let port = grant
-                        .get("port")
-                        .and_then(serde_json::Value::as_u64)
-                        .filter(|port| *port > 0 && *port <= u16::MAX as u64)
-                        .ok_or("image.build egress port invalid")?;
-                    Ok(format!("{host}:{port}"))
-                })
-                .collect::<Result<BTreeSet<_>, &'static str>>()?;
-            let definition = BuildDefinition {
-                context_ref,
-                context_digest: string("contextDigest")?.to_string(),
-                dockerfile: command
-                    .input
-                    .get("dockerfile")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or("image.build Dockerfile input invalid")?
-                    .to_string(),
-                arguments,
-                egress_grants,
-                time_limit: Duration::from_secs(
-                    command
-                        .input
-                        .get("timeLimitSeconds")
-                        .and_then(serde_json::Value::as_u64)
-                        .ok_or("image.build time bound invalid")?,
-                ),
-                output_limit_bytes: command
-                    .input
-                    .get("outputLimitBytes")
-                    .and_then(serde_json::Value::as_u64)
-                    .ok_or("image.build output bound invalid")?,
-                layer_limit: command
-                    .input
-                    .get("layerLimit")
-                    .and_then(serde_json::Value::as_u64)
-                    .and_then(|value| u32::try_from(value).ok())
-                    .ok_or("image.build layer bound invalid")?,
-            };
-            let evidence = coordinator.execute_image_build(
-                &command.request_id,
-                string("dockerfileDigest")?,
-                string("argumentsDigest")?,
-                definition,
-            )?;
-            Ok(ExecutedEffectResult::Json(serde_json::json!({
-                "digest": evidence.resulting_digest(),
-            })))
+        RuntimeEffectKind::AcquireImage
+        | RuntimeEffectKind::BuildImage
+        | RuntimeEffectKind::InspectImage => {
+            Err("image operations migrated to object exchange")
         }
         RuntimeEffectKind::ExportFile => {
             let max_byte_length = command
@@ -996,9 +924,6 @@ fn execute_effect_command(
                 })
             }
         }
-        RuntimeEffectKind::InspectImage => Ok(ExecutedEffectResult::Json(
-            coordinator.inspect_image(string("imageDigest")?)?,
-        )),
         RuntimeEffectKind::InspectStorage => {
             let generation = command
                 .input
@@ -1409,6 +1334,103 @@ fn commit_acknowledged_readiness(
     }
 }
 
+/// Applies pure kernel actions to the off-loop executor runtime and reports whether an exchange
+/// should be sent immediately (or returns a terminal failure on `EndGeneration`).
+fn apply_kernel_actions(
+    actions: Vec<KernelAction>,
+    object_runtime: &mut ObjectExecutorRuntime,
+    authority: Option<&str>,
+    sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
+) -> Result<bool, OuterSessionFailure> {
+    let mut should_exchange = false;
+    for action in actions {
+        match action {
+            KernelAction::SendExchange => should_exchange = true,
+            KernelAction::EndGeneration { reason } => {
+                return Err(OuterSessionFailure::terminal(
+                    OuterSessionStage::Execute,
+                    OuterSessionOperation::None,
+                    None,
+                    reason,
+                ));
+            }
+            other => object_runtime.dispatch_action(other, authority, sender),
+        }
+    }
+    Ok(should_exchange)
+}
+
+/// Non-blockingly drains completed/progress events from off-loop workers into `HostKernel`.
+fn drain_object_events(
+    kernel: &mut HostKernel,
+    object_runtime: &mut ObjectExecutorRuntime,
+    kernel_origin: tokio::time::Instant,
+    authority: Option<&str>,
+    sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
+) -> Result<bool, OuterSessionFailure> {
+    let mut should_exchange = false;
+    while let Some(event) = object_runtime.try_recv() {
+        let now_ms = kernel_origin.elapsed().as_millis() as u64;
+        let actions = kernel.decide(event, now_ms);
+        if apply_kernel_actions(actions, object_runtime, authority, sender)? {
+            should_exchange = true;
+        }
+    }
+    Ok(should_exchange)
+}
+
+/// Runs one `POST /api/nanohost/transport/objects/exchange` round-trip and feeds the resulting
+/// `HostDesiredSet` back into `HostKernel`.
+#[allow(clippy::too_many_arguments)]
+async fn run_object_exchange(
+    kernel: &mut HostKernel,
+    object_runtime: &mut ObjectExecutorRuntime,
+    kernel_origin: tokio::time::Instant,
+    coordinator: &mut EpochCoordinator,
+    authority: &str,
+    sender: &mut h2::client::SendRequest<bytes::Bytes>,
+    generation: u64,
+) -> Result<bool, OuterSessionFailure> {
+    let now_ms = kernel_origin.elapsed().as_millis() as u64;
+    let Some(inventory) = kernel.snapshot_inventory(now_ms) else {
+        return Ok(false);
+    };
+    kernel.note_exchange_sent(now_ms);
+    let exchanged = tokio::select! {
+        res = nanocore_session::exchange_objects(authority, sender, &inventory) => res,
+        fault = coordinator.wait() => {
+            return Err(attach_member_failure(
+                OuterSessionFailure::terminal(
+                    OuterSessionStage::Poll,
+                    OuterSessionOperation::None,
+                    None,
+                    "nanohost epoch member failed",
+                ),
+                fault,
+            ));
+        }
+    };
+    match exchanged {
+        Ok((desired, canonical_bytes)) => {
+            let recv_ms = kernel_origin.elapsed().as_millis() as u64;
+            let actions = kernel.decide(
+                KernelEvent::DesiredReceived {
+                    desired,
+                    canonical_bytes,
+                },
+                recv_ms,
+            );
+            apply_kernel_actions(actions, object_runtime, Some(authority), Some(sender))
+                .map_err(|failure| failure.with_reconnect_after(Some(generation)))
+        }
+        Err(failure) => {
+            let err_ms = kernel_origin.elapsed().as_millis() as u64;
+            let _ = kernel.decide(KernelEvent::ExchangeFailed, err_ms);
+            Err(failure.with_reconnect_after(Some(generation)))
+        }
+    }
+}
+
 /// Maintains the admitted epoch's authoritative session without recreating local resources.
 ///
 /// # Errors
@@ -1423,6 +1445,9 @@ async fn run_sessions(
 ) -> Result<(), NanoHostRunFailure> {
     // r15: advertise the same two slots that Create admits on this Epoch.
     coordinator.set_max_slots(2);
+    let kernel_origin = tokio::time::Instant::now();
+    let mut kernel = HostKernel::new(2, 0);
+    let mut object_runtime = ObjectExecutorRuntime::new(coordinator.image_executor_handle());
     let selection_context = session_inputs.selection_context.clone();
     let route_projection = coordinator.outer_route_projection();
     let mut reconnect_after = None;
@@ -1588,17 +1613,105 @@ async fn run_sessions(
                 let retained_cursor = &mut retained_cursor;
                 let coordinator = &mut coordinator;
                 let pending_result = &mut pending_result;
+                let kernel = &mut kernel;
+                let object_runtime = &mut object_runtime;
                 let authority = session_inputs.rendezvous_url.as_str();
                 let route_projection = route_projection.clone();
+                let connected_physical_epoch = physical_epoch.clone();
+                let connected_store_id = receipt_store_id.clone();
                 async move {
                     readiness_commit?;
                     route_projection.bind(authority, sender.clone()).await;
+                    let connect_ms = kernel_origin.elapsed().as_millis() as u64;
+                    let connect_actions = kernel.decide(
+                        KernelEvent::SessionConnected {
+                            physical_epoch: connected_physical_epoch,
+                            connection_generation: generation,
+                            receipt_store_id: connected_store_id,
+                        },
+                        connect_ms,
+                    );
+                    let mut exchange_due = apply_kernel_actions(
+                        connect_actions,
+                        object_runtime,
+                        Some(authority),
+                        Some(&sender),
+                    )
+                    .map_err(|failure| failure.with_reconnect_after(Some(generation)))?;
+                    let mut last_exchange_at = tokio::time::Instant::now();
+                    if exchange_due {
+                        exchange_due = run_object_exchange(
+                            kernel,
+                            object_runtime,
+                            kernel_origin,
+                            coordinator,
+                            authority,
+                            &mut sender,
+                            generation,
+                        )
+                        .await?;
+                        last_exchange_at = tokio::time::Instant::now();
+                    }
                     let mut cursor =
                         nanocore_session::effect_cursor_start(pending_result.is_some());
                     let mut empty_effect_polls = 0;
                     let mut poll_receipts = true;
                     let mut drain_receipts = true;
                     loop {
+                        if drain_object_events(
+                            kernel,
+                            object_runtime,
+                            kernel_origin,
+                            Some(authority),
+                            Some(&sender),
+                        )
+                        .map_err(|failure| failure.with_reconnect_after(Some(generation)))?
+                        {
+                            exchange_due = true;
+                        }
+                        let tick_ms = kernel_origin.elapsed().as_millis() as u64;
+                        let tick_actions = kernel.decide(KernelEvent::Tick, tick_ms);
+                        if apply_kernel_actions(
+                            tick_actions,
+                            object_runtime,
+                            Some(authority),
+                            Some(&sender),
+                        )
+                        .map_err(|failure| failure.with_reconnect_after(Some(generation)))?
+                        {
+                            exchange_due = true;
+                        }
+                        if exchange_due
+                            || kernel.is_dirty()
+                            || last_exchange_at.elapsed() >= EFFECT_POLL_IDLE_DELAY
+                        {
+                            exchange_due = run_object_exchange(
+                                kernel,
+                                object_runtime,
+                                kernel_origin,
+                                coordinator,
+                                authority,
+                                &mut sender,
+                                generation,
+                            )
+                            .await?;
+                            last_exchange_at = tokio::time::Instant::now();
+                            // If reconciling Desired transitioned an object (e.g. Queued -> Attempting),
+                            // report the transition immediately so Core observes it without delay.
+                            if exchange_due || kernel.is_dirty() {
+                                exchange_due = run_object_exchange(
+                                    kernel,
+                                    object_runtime,
+                                    kernel_origin,
+                                    coordinator,
+                                    authority,
+                                    &mut sender,
+                                    generation,
+                                )
+                                .await?;
+                                last_exchange_at = tokio::time::Instant::now();
+                            }
+                        }
                         if let Some((command, result)) = pending_result.as_ref() {
                             let operation = OuterSessionOperation::from(command.kind);
                             let submission = {
@@ -1724,7 +1837,37 @@ async fn run_sessions(
                         if command.is_none() {
                             empty_effect_polls += 1;
                             if empty_effect_polls == nanocore_session::EFFECT_OPERATION_COUNT {
-                                tokio::time::sleep(EFFECT_POLL_IDLE_DELAY).await;
+                                let sleep = tokio::time::sleep(EFFECT_POLL_IDLE_DELAY);
+                                tokio::pin!(sleep);
+                                tokio::select! {
+                                    biased;
+                                    Some(event) = object_runtime.recv() => {
+                                        let event_ms = kernel_origin.elapsed().as_millis() as u64;
+                                        let actions = kernel.decide(event, event_ms);
+                                        if apply_kernel_actions(
+                                            actions,
+                                            object_runtime,
+                                            Some(authority),
+                                            Some(&sender),
+                                        )
+                                        .map_err(|failure| failure.with_reconnect_after(Some(generation)))?
+                                        {
+                                            exchange_due = true;
+                                        }
+                                    }
+                                    fault = coordinator.wait() => {
+                                        return Err(attach_member_failure(
+                                            OuterSessionFailure::terminal(
+                                                OuterSessionStage::Poll,
+                                                OuterSessionOperation::None,
+                                                None,
+                                                "nanohost epoch member failed",
+                                            ),
+                                            fault,
+                                        ));
+                                    }
+                                    () = &mut sleep => {}
+                                }
                                 empty_effect_polls = 0;
                             }
                         } else {
@@ -1953,12 +2096,9 @@ async fn run_sessions(
                                 Err(_error)
                                     if is_definite_import_failure(&command, _error)
                                         || matches!(
-                                        command.kind,
-                                        RuntimeEffectKind::AcquireImage
-                                            | RuntimeEffectKind::BuildImage
-                                            | RuntimeEffectKind::InspectImage
-                                            | RuntimeEffectKind::InspectStorage
-                                    ) =>
+                                            command.kind,
+                                            RuntimeEffectKind::InspectStorage
+                                        ) =>
                                 {
                                     let operation = OuterSessionOperation::from(command.kind);
                                     let _ = writeln!(
@@ -1976,9 +2116,6 @@ async fn run_sessions(
                                     let failure_result = serde_json::json!({
                                         "failureCode": "effect_failed"
                                     });
-                                    if command.kind == RuntimeEffectKind::BuildImage {
-                                        command.input = serde_json::json!({});
-                                    }
                                     let submission = tokio::select! {
                                         submitted = nanocore_session::submit_effect_result(
                                             authority,
@@ -2009,8 +2146,7 @@ async fn run_sessions(
                                     if delivery_uncertain
                                         && !matches!(
                                             command.kind,
-                                            RuntimeEffectKind::InspectImage
-                                                | RuntimeEffectKind::InspectStorage
+                                            RuntimeEffectKind::InspectStorage
                                         )
                                     {
                                         *pending_result = Some((
@@ -2045,11 +2181,11 @@ async fn run_sessions(
                                             OuterSessionOperation::CloseBridge
                                         }
                                         RuntimeEffectKind::AcquireImage
-                                        | RuntimeEffectKind::BuildImage => {
-                                            unreachable!("definite image failure handled above")
+                                        | RuntimeEffectKind::BuildImage
+                                        | RuntimeEffectKind::InspectImage => {
+                                            unreachable!("image operations migrated to object exchange")
                                         }
-                                        RuntimeEffectKind::InspectImage
-                                        | RuntimeEffectKind::InspectStorage => {
+                                        RuntimeEffectKind::InspectStorage => {
                                             unreachable!("definite inspection failure handled above")
                                         }
                                         RuntimeEffectKind::PurgeStorage => {
@@ -2085,9 +2221,7 @@ async fn run_sessions(
                                     .with_reconnect_after(Some(generation)));
                                 }
                             };
-                            if command.kind == RuntimeEffectKind::BuildImage
-                                || command.kind == RuntimeEffectKind::CollectWorkspace
-                            {
+                            if command.kind == RuntimeEffectKind::CollectWorkspace {
                                 command.input = serde_json::json!({});
                             }
                             *pending_result = Some((command, result));
@@ -2100,9 +2234,22 @@ async fn run_sessions(
         )
         .await;
         match session_result {
-            Ok(generation) => reconnect_after = Some(generation),
+            Ok(generation) => {
+                let dc_ms = kernel_origin.elapsed().as_millis() as u64;
+                let _ = kernel.decide(KernelEvent::SessionDisconnected, dc_ms);
+                reconnect_after = Some(generation);
+            }
             Err(failure) => match failure.disposition() {
                 OuterSessionDisposition::Reconnect => {
+                    let dc_ms = kernel_origin.elapsed().as_millis() as u64;
+                    let _ = kernel.decide(KernelEvent::SessionDisconnected, dc_ms);
+                    let _ = drain_object_events(
+                        &mut kernel,
+                        &mut object_runtime,
+                        kernel_origin,
+                        None,
+                        None,
+                    );
                     // Observe the predecessor's retained result separately from the next poll; this projection never decides retry or effect ownership.
                     let retained = pending_result
                         .as_ref()

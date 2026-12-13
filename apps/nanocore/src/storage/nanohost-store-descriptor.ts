@@ -5,6 +5,8 @@ export const nanoHostStoreDescriptor = {
     'harness_handle_image_digests',
     'harness_handles',
     'harness_instance_records',
+    'nanohost_desired_objects',
+    'nanohost_desired_revisions',
     'nanohost_integration_identities',
     'nanohost_physical_epochs',
     'nanohost_runtime_targets',

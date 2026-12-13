@@ -201,6 +201,7 @@ import { readCreateReceiptSubject, settleCreateReceipt } from './nanohost-create
 import {
   createNanoHostEffectRequest,
   createNanoHostMemberEffectRequest,
+  type NanoHostEffectIdentityOperation,
   nanoHostIncarnationIdFromBackendSessionId,
   workerEnvironmentEffectRequestId,
 } from './nanohost-effect-identity.js';
@@ -245,6 +246,7 @@ import {
   settleNanoHostHarnessOperation,
   type WriteNanoHostIdleSandboxLifecycle,
 } from './nanohost-harness.js';
+import { executeTurnImageObject } from './nanohost-image-journal.js';
 import {
   type PriorEpochQualification,
   readPriorEpochQualification,
@@ -259,7 +261,6 @@ import {
 } from './nanohost-runtime-target.js';
 import {
   NanoHostEffectNotEnqueuedError,
-  type NanoHostEffectOperation,
   type NanoHostSessionDispatch,
   type NanoHostSessionEffectRequest,
 } from './nanohost-session-dispatch.js';
@@ -9629,7 +9630,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   private async beginIdleCleanupJournal(
     identity: WorkerGovernanceBackendSessionIdentity,
     attemptId: string,
-    operation: NanoHostEffectOperation,
+    operation: NanoHostEffectIdentityOperation,
     input: Readonly<Record<string, unknown>>,
     originPhysicalEpoch: string,
     deadlineUnixMs: number,
@@ -9873,7 +9874,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   private async effect(
     identity: WorkerGovernanceBackendSessionIdentity,
     attemptId: string,
-    operation: NanoHostEffectOperation,
+    operation: NanoHostEffectIdentityOperation,
     input: Readonly<Record<string, unknown>>,
     retiringSandboxOrigin?:
       | string
@@ -10397,20 +10398,39 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         // resident so late cleanup cannot address a successor through the storage ref.
         carriage = { ...carriage, attachmentGeneration: storage.attachmentGeneration };
       }
-      result = requireNanoHostResultObject(
-        await this.sessionDispatch.effect({
-          ...request,
-          input: carriage,
-          ...(cleanupCarriage ? { cleanupCarriage } : {}),
-          ...(!workspaceScope && operation === 'sandbox.delete'
-            ? { idleDeleteReceiptRequired: true }
-            : {}),
-          signal: effectSignal,
-          beforeDelivery,
-          consumeResult,
-          deliveryDeadlineUnixMs: Math.min(deadlineUnixMs, grantDeadlineUnixMs ?? Infinity),
-        })
-      );
+      result =
+        operation === 'image.acquire' ||
+        operation === 'image.build' ||
+        operation === 'image.inspect'
+          ? requireNanoHostResultObject(
+              await executeTurnImageObject(
+                this.sessionDispatch.objectExchange,
+                operation,
+                request.requestId!,
+                carriage,
+                {
+                  authorize: async () => {
+                    const check = await beforeDelivery();
+                    check();
+                  },
+                  signal: effectSignal,
+                }
+              )
+            )
+          : requireNanoHostResultObject(
+              await this.sessionDispatch.effect({
+                ...request,
+                input: carriage,
+                ...(cleanupCarriage ? { cleanupCarriage } : {}),
+                ...(!workspaceScope && operation === 'sandbox.delete'
+                  ? { idleDeleteReceiptRequired: true }
+                  : {}),
+                signal: effectSignal,
+                beforeDelivery,
+                consumeResult,
+                deliveryDeadlineUnixMs: Math.min(deadlineUnixMs, grantDeadlineUnixMs ?? Infinity),
+              })
+            );
       // Explicit physical peers can return directly; the production dispatcher awaits this same consumer before ACK.
       await consumeResult(result);
       checkDeleteResult(result);

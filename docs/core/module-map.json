@@ -179,6 +179,9 @@
         "apps/nanocore/src/storage/layout-report.ts",
         "apps/nanocore/src/storage/lifecycle-commit-p03.ts",
         "apps/nanocore/src/storage/migrate.ts",
+        "apps/nanocore/src/storage/nanohost-desired-objects-native.ts",
+        "apps/nanocore/src/storage/nanohost-desired-objects-owner.ts",
+        "apps/nanocore/src/storage/nanohost-desired-objects-schema.ts",
         "apps/nanocore/src/storage/schema/audit-events.ts",
         "apps/nanocore/src/storage/schema/index.ts",
         "apps/nanocore/src/storage/schema/server-settings.ts",
@@ -286,6 +289,21 @@
           "id": "P70",
           "path": "apps/nanocore/src/storage/vault-home-boot.ts",
           "exports": ["prepareVaultHomes"]
+        },
+        {
+          "id": "P71",
+          "path": "apps/nanocore/src/storage/nanohost-desired-objects-native.ts",
+          "exports": [
+            "readNanoHostDesiredSet",
+            "readNanoHostDesiredObject",
+            "NanoHostDesiredObjectsRefusal",
+            "StoredNanoHostDesiredObject"
+          ]
+        },
+        {
+          "id": "P72",
+          "path": "apps/nanocore/src/storage/nanohost-desired-objects-owner.ts",
+          "exports": ["NanoHostDesiredObjectsOwner", "bindNanoHostDesiredObjects"]
         }
       ]
     },
@@ -632,6 +650,7 @@
         "apps/nanocore/src/auth/nanohost-transport-token.ts",
         "apps/nanocore/src/nanohost-listener.ts",
         "apps/nanocore/src/runtime/nanohost-compatibility.ts",
+        "apps/nanocore/src/runtime/nanohost-object-exchange.ts",
         "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
         "apps/nanocore/src/runtime/nanohost-runtime-target.ts",
         "apps/nanocore/src/runtime/nanohost-session-dispatch.ts",
@@ -654,6 +673,22 @@
           "id": "P07",
           "path": "apps/nanocore/src/runtime/nanohost-runtime-target.ts",
           "exports": ["HostsPort"]
+        },
+        {
+          "id": "P73",
+          "path": "apps/nanocore/src/runtime/nanohost-object-exchange.ts",
+          "exports": [
+            "createNanoHostObjectExchange",
+            "NanoHostObjectExchange",
+            "NanoHostObjectExchangeError",
+            "HostImageExecutionContext",
+            "HostImageObjectRequest",
+            "HostImageRecoveryRequest",
+            "HostImageSettlementMeta",
+            "NanoHostExchangeReadiness",
+            "NanoHostObjectBuildInput",
+            "HostObjectStatusConsumer"
+          ]
         }
       ]
     },
@@ -693,6 +728,7 @@
         "apps/nanocore/src/runtime/nanohost-effect-identity.ts",
         "apps/nanocore/src/runtime/nanohost-harness-records.ts",
         "apps/nanocore/src/runtime/nanohost-harness.ts",
+        "apps/nanocore/src/runtime/nanohost-image-journal.ts",
         "apps/nanocore/src/runtime/nanohost-prior-epoch.ts",
         "apps/nanocore/src/runtime/native-resume-selection.ts",
         "apps/nanocore/src/runtime/orchestrator.ts",
@@ -1243,8 +1279,11 @@
         "apps/nanohost/Cargo.toml",
         "apps/nanohost/deploy/**",
         "apps/nanohost/package.json",
+        "apps/nanohost/src/host_kernel.rs",
         "apps/nanohost/src/main.rs",
         "apps/nanohost/src/nanocore_session.rs",
+        "apps/nanohost/src/object_contract.rs",
+        "apps/nanohost/src/object_executors.rs",
         "apps/nanohost/src/resource_summary.rs",
         "apps/nanohost/src/runtime_identity.rs",
         "apps/nanohost/src/sandbox_bridge.rs",

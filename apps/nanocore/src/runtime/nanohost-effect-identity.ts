@@ -8,10 +8,17 @@ import type {
 } from './nanohost-session-dispatch.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 
+/** All fixed NanoHost operation names used for deterministic object and effect identity derivation. */
+export type NanoHostEffectIdentityOperation =
+  | NanoHostEffectOperation
+  | 'image.acquire'
+  | 'image.build'
+  | 'image.inspect';
+
 /** Derives one fixed NanoHost effect request from its original environment command. */
 export function workerEnvironmentEffectRequestId(
   commandRequestId: string,
-  operation: NanoHostEffectOperation
+  operation: NanoHostEffectIdentityOperation
 ): string {
   if (
     typeof commandRequestId !== 'string' ||
@@ -53,7 +60,7 @@ export function createNanoHostEffectRequest(
 export function createNanoHostEffectRequest(
   identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'>,
   attemptId: string,
-  operation: Exclude<NanoHostEffectOperation, 'sandbox.delete'>,
+  operation: Exclude<NanoHostEffectIdentityOperation, 'sandbox.delete'>,
   input: Readonly<Record<string, unknown>>
 ): NanoHostSessionEffectRequest;
 export function createNanoHostEffectRequest(
@@ -61,7 +68,7 @@ export function createNanoHostEffectRequest(
     readonly attemptId?: string;
   },
   attemptId: string,
-  operation: NanoHostEffectOperation,
+  operation: NanoHostEffectIdentityOperation,
   input: Readonly<Record<string, unknown>>
 ): NanoHostSessionEffectRequest {
   // Both leaseId keys are retained bytes: Rust reconstructs the Create key and stores its attempt.
@@ -129,7 +136,7 @@ export function createNanoHostEffectRequest(
 export function createNanoHostMemberEffectRequest(
   identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'>,
   attemptId: string,
-  operation: NanoHostEffectOperation,
+  operation: NanoHostEffectIdentityOperation,
   input: Readonly<Record<string, unknown>>,
   readCreator: () => NanoHostCreatorSession | null
 ): NanoHostSessionEffectRequest {

@@ -200,6 +200,7 @@ pub fn valid_collection_identity(storage_ref: &str, scope_digest: &str, sandbox_
 }
 
 /// Host-local retained-volume owner bound to one private Docker epoch socket.
+#[derive(Clone)]
 pub struct PersistentVolumeStore {
     root: PathBuf,
     docker_socket: PathBuf,

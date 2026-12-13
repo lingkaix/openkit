@@ -230,6 +230,7 @@ impl From<crate::image_acquisition::AcquisitionError> for LocalArchiveError {
 }
 
 /// Durable, listener-free retained supply of verified inert image content.
+#[derive(Clone)]
 pub struct ImageStore {
     root: PathBuf,
     content_root: PathBuf,

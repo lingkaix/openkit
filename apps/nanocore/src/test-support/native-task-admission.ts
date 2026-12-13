@@ -514,7 +514,6 @@ export async function createNativeTaskAdmissionFixture(
     route: options.actualWorker?.route ?? unsupported,
     fileExportResult: unsupported,
     workspaceCollectResult: unsupported,
-    imageBuildInput: unsupported,
   };
   const sessionDispatch = wireCreate
     ? { ...wireCreate.dispatch, effect: peerDispatch.effect }

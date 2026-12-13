@@ -1049,6 +1049,7 @@ fn run_bounded_probe(mut command: Command, deadline: Instant) -> Result<bool, Im
 }
 
 /// Direct Docker CLI projection bound to the epoch-private socket.
+#[derive(Clone)]
 pub struct DockerImageBackend {
     docker_socket: PathBuf,
     #[cfg(test)]
@@ -1284,6 +1285,160 @@ pub fn import_attempt_image<B: ImageBackend>(
         return Err(ImageImportError::DigestMismatch);
     }
     Ok(AttemptImportOutcome::Imported)
+}
+
+/// Cloneable, lock-free handle allowing off-loop object executors to run image acquire/build/inspect
+/// without blocking `EpochCoordinator` or the session owner loop.
+#[derive(Clone)]
+pub(crate) struct ImageExecutorHandle {
+    pub(crate) epoch_root: PathBuf,
+    pub(crate) run_root: PathBuf,
+    pub(crate) image_store: ImageStore,
+    pub(crate) image_backend: DockerImageBackend,
+    pub(crate) persistent_volumes: PersistentVolumeStore,
+    #[cfg(test)]
+    pub(crate) fixture_storage_layout: Option<crate::persistent_volume::ImageStorageLayout>,
+}
+
+impl ImageExecutorHandle {
+    /// Runs `image.acquire` natively async for registry pulls and on `spawn_blocking` for Docker import.
+    pub(crate) async fn acquire_image_async(
+        &self,
+        request_id: &str,
+        reference: &str,
+    ) -> Result<String, &'static str> {
+        let request = ImageEffectRequest::reference(request_id, reference);
+        request.validate().map_err(|_| "image.acquire rejected")?;
+        let acquired_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "image.acquire clock unavailable")?
+            .as_secs();
+        let digest = if is_canonical_local_digest(reference) {
+            reference.to_string()
+        } else {
+            let registries = BTreeSet::from(["docker.io".to_string(), "ghcr.io".to_string()]);
+            let acquisition = RegistryAcquisition::validate(
+                AcquisitionTrigger::AuthorizedAttempt,
+                reference,
+                &registries,
+            )
+            .map_err(|_| "image.acquire rejected")?;
+            let staging = self
+                .epoch_root
+                .join("acquisitions")
+                .join(format!("{:x}", Sha256::digest(request_id.as_bytes())));
+            acquisition
+                .acquire(&staging, &self.image_store, acquired_at)
+                .await
+                .map_err(|error| error.report_effect_failure(&mut io::stderr().lock()))?
+        };
+        let store = self.image_store.clone();
+        let mut backend = self.image_backend.clone();
+        let digest_for_import = digest.clone();
+        tokio::task::spawn_blocking(move || {
+            import_attempt_image(&store, &digest_for_import, &mut backend)
+        })
+        .await
+        .map_err(|_| "image.acquire import task failed")?
+        .map_err(|_| "image.acquire import failed")?;
+        let evidence = ImageEffectEvidence::new(request.request_id(), &digest);
+        evidence
+            .validate_result_identity(request_id)
+            .map_err(|_| "image.acquire result rejected")?;
+        Ok(evidence.resulting_digest().to_string())
+    }
+
+    /// Executes `image.build` + Docker import on a blocking worker thread.
+    pub(crate) fn build_image_blocking(
+        &self,
+        request_id: &str,
+        dockerfile_digest: &str,
+        arguments_digest: &str,
+        definition: BuildDefinition,
+    ) -> Result<String, &'static str> {
+        if definition.context_ref != EMPTY_BUILD_CONTEXT_REF
+            || definition.context_digest != EMPTY_BUILD_CONTEXT_DIGEST
+        {
+            return Err("image.build context rejected");
+        }
+        let actual_dockerfile_digest = format!(
+            "sha256:{:x}",
+            Sha256::digest(definition.dockerfile.as_bytes())
+        );
+        let canonical_arguments = definition
+            .arguments
+            .iter()
+            .cloned()
+            .collect::<BTreeMap<_, _>>();
+        let actual_arguments_digest = format!(
+            "sha256:{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&canonical_arguments)
+                    .map_err(|_| "image.build arguments rejected")?
+            )
+        );
+        if dockerfile_digest != actual_dockerfile_digest
+            || arguments_digest != actual_arguments_digest
+        {
+            return Err("image.build lineage rejected");
+        }
+        let request = ImageEffectRequest::build(
+            request_id,
+            &definition.context_digest,
+            dockerfile_digest,
+            arguments_digest,
+        );
+        request.validate().map_err(|_| "image.build rejected")?;
+        let registries = BTreeSet::from(["docker.io".to_string(), "ghcr.io".to_string()]);
+        let build_root = self
+            .run_root
+            .join("acquisitions")
+            .join(format!("{:x}", Sha256::digest(request_id.as_bytes())));
+        let plan = BuildPlan::validate(
+            definition,
+            &registries,
+            self.image_backend.docker_socket(),
+            &build_root,
+        )
+        .map_err(|_| "image.build rejected")?;
+        let acquired_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "image.build clock unavailable")?
+            .as_secs();
+        let mut backend = self.image_backend.clone();
+        let digest = plan
+            .execute_and_admit(
+                &self.image_store,
+                acquired_at,
+                |digest, alias, content, deadline| {
+                    backend
+                        .bind_retained_parent(digest, alias, content, deadline)
+                        .map_err(|_| crate::image_acquisition::AcquisitionError::Backend)
+                },
+            )
+            .map_err(|_| "image.build failed")?;
+        import_attempt_image(&self.image_store, &digest, &mut backend)
+            .map_err(|_| "image.build import failed")?;
+        let evidence = ImageEffectEvidence::new(request_id, &digest);
+        evidence
+            .validate_result_identity(request_id)
+            .map_err(|_| "image.build result rejected")?;
+        Ok(evidence.resulting_digest().to_string())
+    }
+
+    /// Inspects one exact verified local image on a blocking worker thread.
+    pub(crate) fn inspect_image_blocking(&self, digest: &str) -> Result<serde_json::Value, &'static str> {
+        #[cfg(test)]
+        if let Some(layout) = &self.fixture_storage_layout {
+            if layout.digest != digest {
+                return Err("fixture image digest mismatch");
+            }
+            return Ok(layout.result_json());
+        }
+        self.persistent_volumes
+            .inspect_image(digest)
+            .map(|layout| layout.result_json())
+    }
 }
 
 /// Returns whether an acquire reference is an exact local-only content digest.
@@ -3434,6 +3589,19 @@ impl EpochCoordinator {
             values.extend(binding.comparison_values.iter().cloned());
         }
         Ok(values)
+    }
+
+    /// Returns a cloneable, lock-free handle for off-loop image object executors.
+    pub(crate) fn image_executor_handle(&self) -> ImageExecutorHandle {
+        ImageExecutorHandle {
+            epoch_root: self.epoch_root.clone(),
+            run_root: self.run_root.clone(),
+            image_store: self.image_store.clone(),
+            image_backend: self.image_backend.clone(),
+            persistent_volumes: self.persistent_volumes.clone(),
+            #[cfg(test)]
+            fixture_storage_layout: self.fixture_storage_layout.clone(),
+        }
     }
 
     /// Inspects one exact verified local image without acquisition.

@@ -1,0 +1,270 @@
+{
+  "kind": "openkit-nanohost-object-contract",
+  "schemaVersion": 1,
+  "transportRevision": 5,
+  "exchangePath": "/api/nanohost/transport/objects/exchange",
+  "byteTransferPaths": {
+    "buildInput": "/api/nanohost/transport/objects/bytes/build-input",
+    "importSource": "/api/nanohost/transport/objects/bytes/import",
+    "exportUpload": "/api/nanohost/transport/objects/bytes/export",
+    "collectChecks": "/api/nanohost/transport/objects/bytes/collect-checks",
+    "collectUpload": "/api/nanohost/transport/objects/bytes/collect"
+  },
+  "bounds": {
+    "maxSnapshotBytes": 524288,
+    "maxObjects": 64,
+    "exchangeIntervalMs": 5000,
+    "ownerReviewMaxIntervalMs": 5000,
+    "leaseTtlMs": 60000,
+    "cancelJoinGraceMs": 15000
+  },
+  "kinds": ["image", "sandbox", "storage", "transfer"],
+  "standingKinds": ["sandbox"],
+  "runToCompletionKinds": ["image", "storage", "transfer"],
+  "wants": ["run", "absent", "forget"],
+  "wantOrder": {
+    "run": 0,
+    "absent": 1,
+    "forget": 2
+  },
+  "phases": [
+    "queued",
+    "attempting",
+    "running",
+    "succeeded",
+    "failed",
+    "unknown",
+    "releasing",
+    "absent"
+  ],
+  "nonIdempotentOperations": ["image.build", "sandbox.create", "transfer.import.credential"],
+  "deadlinesMs": {
+    "image.acquire": 900000,
+    "image.build": 1800000,
+    "image.inspect": 60000,
+    "sandbox.run": 300000,
+    "sandbox.release": 120000,
+    "storage.inspect": 60000,
+    "storage.purge": 120000,
+    "transfer.import": 300000,
+    "transfer.export": 300000,
+    "transfer.collect": 300000
+  },
+  "resourcePools": {
+    "exec:image": { "capacity": 1 },
+    "exec:storage": { "capacity": 1 },
+    "exec:transfer": { "capacity": 2 },
+    "slot:sandbox": { "capacity": "configured_slots" },
+    "vol:*": { "capacity": 1 },
+    "sandbox-io:*": { "capacity": 1 },
+    "obj:*": { "capacity": 1 }
+  },
+  "ordering": "stop_first_then_fifo",
+  "transitions": [
+    {
+      "id": "T01",
+      "from": "none",
+      "event": "desired_run",
+      "guard": "object_absent_in_host_table",
+      "to": "queued",
+      "actions": ["record_object", "schedule_pending", "send_sync"]
+    },
+    {
+      "id": "T02",
+      "from": "none",
+      "event": "desired_absent",
+      "guard": "object_absent_in_host_table",
+      "to": "absent",
+      "actions": ["record_never_started_absence", "send_sync"]
+    },
+    {
+      "id": "T03",
+      "from": "none",
+      "event": "desired_forget",
+      "guard": "object_absent_in_host_table",
+      "to": "forgotten",
+      "actions": []
+    },
+    {
+      "id": "T04",
+      "from": "queued",
+      "event": "schedule",
+      "guard": "synced_and_want_run_and_all_resources_available",
+      "to": "attempting",
+      "actions": ["acquire_resources", "start_attempt", "send_sync"]
+    },
+    {
+      "id": "T05",
+      "from": "queued",
+      "event": "desired_absent",
+      "guard": "never_started",
+      "to": "absent",
+      "actions": ["record_never_started_absence", "send_sync"]
+    },
+    {
+      "id": "T06",
+      "from": "queued",
+      "event": "omitted_from_desired",
+      "guard": "never_started",
+      "to": "queued",
+      "actions": ["revoke_future_start"]
+    },
+    {
+      "id": "T07",
+      "from": "attempting",
+      "event": "effect_progress",
+      "guard": "matching_attempt",
+      "to": "attempting",
+      "actions": ["update_progress_facts", "send_sync"]
+    },
+    {
+      "id": "T08",
+      "from": "attempting",
+      "event": "effect_done_running",
+      "guard": "matching_attempt_and_standing_kind",
+      "to": "running",
+      "actions": [
+        "retain_standing_claims",
+        "release_transient_executors",
+        "schedule_pending",
+        "send_sync"
+      ]
+    },
+    {
+      "id": "T09",
+      "from": "attempting",
+      "event": "effect_done_succeeded",
+      "guard": "matching_attempt_and_run_to_completion",
+      "to": "succeeded",
+      "actions": ["release_all_claims", "schedule_pending", "send_sync"]
+    },
+    {
+      "id": "T10",
+      "from": "attempting",
+      "event": "effect_done_failed",
+      "guard": "matching_attempt",
+      "to": "failed",
+      "actions": ["release_non_residual_claims", "schedule_pending", "send_sync"]
+    },
+    {
+      "id": "T11",
+      "from": "attempting",
+      "event": "effect_done_unknown",
+      "guard": "matching_attempt",
+      "to": "unknown",
+      "actions": ["retain_standing_claims_release_executors", "schedule_pending", "send_sync"]
+    },
+    {
+      "id": "T12",
+      "from": "attempting",
+      "event": "tick_deadline_exceeded",
+      "guard": "not_yet_cancelling",
+      "to": "attempting",
+      "actions": ["cancel_attempt", "arm_cancel_grace", "send_sync"]
+    },
+    {
+      "id": "T13",
+      "from": "attempting",
+      "event": "desired_absent",
+      "guard": "attempt_in_flight",
+      "to": "releasing",
+      "actions": ["cancel_attempt", "arm_cancel_grace", "send_sync"]
+    },
+    {
+      "id": "T14",
+      "from": "attempting",
+      "event": "tick_grace_exceeded",
+      "guard": "cancelling_not_joined",
+      "to": "generation_end",
+      "actions": ["end_generation"]
+    },
+    {
+      "id": "T15",
+      "from": "running",
+      "event": "desired_absent",
+      "guard": "standing_object_present",
+      "to": "releasing",
+      "actions": ["start_release", "send_sync"]
+    },
+    {
+      "id": "T16",
+      "from": "running",
+      "event": "effect_done_unknown",
+      "guard": "standing_health_lost",
+      "to": "unknown",
+      "actions": ["retain_standing_claims", "send_sync"]
+    },
+    {
+      "id": "T17",
+      "from": "succeeded|failed|unknown",
+      "event": "desired_absent",
+      "guard": "terminal_or_ambiguous_object",
+      "to": "releasing|absent",
+      "actions": ["start_release_or_record_absent", "send_sync"]
+    },
+    {
+      "id": "T18",
+      "from": "succeeded|failed|unknown|absent",
+      "event": "desired_forget",
+      "guard": "no_held_standing_claims",
+      "to": "forgotten",
+      "actions": ["delete_host_record", "send_sync"]
+    },
+    {
+      "id": "T19",
+      "from": "releasing",
+      "event": "effect_done_cancelled_join",
+      "guard": "matching_attempt",
+      "to": "releasing",
+      "actions": ["release_transient_executors", "start_release", "send_sync"]
+    },
+    {
+      "id": "T20",
+      "from": "releasing",
+      "event": "effect_done_released_absent",
+      "guard": "matching_attempt",
+      "to": "absent",
+      "actions": ["release_all_claims", "schedule_pending", "send_sync"]
+    },
+    {
+      "id": "T21",
+      "from": "releasing",
+      "event": "effect_done_release_unknown",
+      "guard": "matching_attempt",
+      "to": "unknown",
+      "actions": ["retain_standing_claims", "send_sync"]
+    },
+    {
+      "id": "T22",
+      "from": "releasing",
+      "event": "tick_deadline_exceeded",
+      "guard": "not_yet_cancelling",
+      "to": "releasing",
+      "actions": ["cancel_attempt", "arm_cancel_grace", "send_sync"]
+    },
+    {
+      "id": "T23",
+      "from": "releasing",
+      "event": "tick_grace_exceeded",
+      "guard": "cancelling_not_joined",
+      "to": "generation_end",
+      "actions": ["end_generation"]
+    },
+    {
+      "id": "T24",
+      "from": "*",
+      "event": "tick_owner_review_missed",
+      "guard": "elapsed_exceeds_owner_review_bound",
+      "to": "generation_end",
+      "actions": ["end_generation"]
+    },
+    {
+      "id": "T25",
+      "from": "none",
+      "event": "census_untracked",
+      "guard": "physical_labeled_object_not_in_host_table",
+      "to": "unknown",
+      "actions": ["record_untracked_census", "send_sync"]
+    }
+  ]
+}

@@ -466,8 +466,9 @@ pub struct RawImportEntry {
     pub entry: crate::sandbox_bridge::ImportEntry,
 }
 
-/// The exact twelve command/result pairs carried on the authoritative connection.
-const EFFECT_PATHS: [(&str, &str, RuntimeEffectKind); 12] = [
+/// The remaining legacy command/result pairs carried on the authoritative connection
+/// (image operations migrated to `POST /api/nanohost/transport/objects/exchange`).
+const EFFECT_PATHS: [(&str, &str, RuntimeEffectKind); 9] = [
     (
         "/api/nanohost/transport/effects/sandbox.create",
         "/api/nanohost/transport/effects/sandbox.create/result",
@@ -489,16 +490,6 @@ const EFFECT_PATHS: [(&str, &str, RuntimeEffectKind); 12] = [
         RuntimeEffectKind::CloseBridge,
     ),
     (
-        "/api/nanohost/transport/effects/image.acquire",
-        "/api/nanohost/transport/effects/image.acquire/result",
-        RuntimeEffectKind::AcquireImage,
-    ),
-    (
-        "/api/nanohost/transport/effects/image.build",
-        "/api/nanohost/transport/effects/image.build/result",
-        RuntimeEffectKind::BuildImage,
-    ),
-    (
         "/api/nanohost/transport/effects/file.export",
         "/api/nanohost/transport/effects/file.export/result",
         RuntimeEffectKind::ExportFile,
@@ -507,11 +498,6 @@ const EFFECT_PATHS: [(&str, &str, RuntimeEffectKind); 12] = [
         "/api/nanohost/transport/effects/reference.import",
         "/api/nanohost/transport/effects/reference.import/result",
         RuntimeEffectKind::ImportReference,
-    ),
-    (
-        "/api/nanohost/transport/effects/image.inspect",
-        "/api/nanohost/transport/effects/image.inspect/result",
-        RuntimeEffectKind::InspectImage,
     ),
     (
         "/api/nanohost/transport/effects/storage.inspect",
@@ -2353,29 +2339,6 @@ async fn poll_effect_command_once(
                 "sandboxBindingRef",
                 "sandboxIntegrationBindingRef",
             ],
-            RuntimeEffectKind::AcquireImage => &[
-                "backendSessionId",
-                "imageReference",
-                "leaseId",
-                "packageSnapshotId",
-                "requestId",
-            ],
-            RuntimeEffectKind::BuildImage => &[
-                "arguments",
-                "argumentsDigest",
-                "backendSessionId",
-                "contextDigest",
-                "contextRef",
-                "dockerfileByteLength",
-                "dockerfileDigest",
-                "egress",
-                "layerLimit",
-                "leaseId",
-                "outputLimitBytes",
-                "packageSnapshotId",
-                "requestId",
-                "timeLimitSeconds",
-            ],
             RuntimeEffectKind::ExportFile => &[
                 "backendSessionId",
                 "finalStatusAccepted",
@@ -2393,9 +2356,13 @@ async fn poll_effect_command_once(
                 "turnId",
                 "launchId",
             ],
-            RuntimeEffectKind::InspectImage => &["imageDigest", "requestId"],
             RuntimeEffectKind::InspectStorage | RuntimeEffectKind::PurgeStorage => {
                 &["attachmentGeneration", "requestId", "storageRef"]
+            }
+            RuntimeEffectKind::AcquireImage
+            | RuntimeEffectKind::BuildImage
+            | RuntimeEffectKind::InspectImage => {
+                unreachable!("image operations migrated to /objects/exchange")
             }
             RuntimeEffectKind::ImportReference | RuntimeEffectKind::CollectWorkspace => {
                 unreachable!("separate raw import or additive collection parser")
@@ -2443,52 +2410,6 @@ async fn poll_effect_command_once(
             .expect("verified Create body")
             .remove("requestId");
     }
-    if kind == RuntimeEffectKind::BuildImage {
-        let object = input
-            .as_object()
-            .ok_or_else(|| terminal("image.build command body invalid"))?;
-        let expected_digest = object
-            .get("dockerfileDigest")
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| {
-                value
-                    .strip_prefix("sha256:")
-                    .is_some_and(|digest| is_lowercase_hex(digest, 64))
-            })
-            .ok_or_else(|| terminal("image.build digest invalid"))?
-            .to_string();
-        let expected_byte_length = object
-            .get("dockerfileByteLength")
-            .and_then(serde_json::Value::as_u64)
-            .filter(|length| (1..=FILE_DATA_BODY_MAX_BYTES).contains(length))
-            .ok_or_else(|| terminal("image.build byte length invalid"))?;
-        let dockerfile = fetch_image_build_input(
-            authority,
-            sender,
-            &request_id,
-            &expected_digest,
-            expected_byte_length,
-        )
-        .await;
-        let object = input
-            .as_object_mut()
-            .ok_or_else(|| terminal("image.build command body invalid"))?;
-        object.remove("dockerfileByteLength");
-        match dockerfile {
-            Ok(dockerfile) => {
-                object.insert(
-                    "dockerfile".to_string(),
-                    serde_json::Value::String(dockerfile),
-                );
-            }
-            Err(error) => {
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "nanohost effect failure: stage=input operation=BuildImage reason={error}"
-                );
-            }
-        }
-    }
     Ok(Some(PolledEffectCommand {
         kind,
         request_id,
@@ -2500,27 +2421,182 @@ async fn poll_effect_command_once(
     }))
 }
 
-/// Fetches and completely verifies one accepted `image.build` Dockerfile body.
+/// Exchanges one complete bounded `HostObjectInventory` snapshot for the full `HostDesiredSet`.
 ///
-/// # Errors
-///
-/// Rejects a failed fixed-path exchange, any invalid required response metadata,
-/// incomplete or oversized bytes, digest disagreement, and non-UTF-8 input.
-async fn fetch_image_build_input(
+/// This route is the sole H1 60 s lease renewal on transport revision 5.
+pub async fn exchange_objects(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
-    request_id: &str,
-    expected_digest: &str,
-    expected_byte_length: u64,
-) -> Result<String, &'static str> {
+    inventory: &crate::object_contract::HostObjectInventory,
+) -> Result<(crate::object_contract::HostDesiredSet, String), OuterSessionFailure> {
+    let body_value = serde_json::to_value(inventory).map_err(|_| {
+        OuterSessionFailure::terminal(
+            OuterSessionStage::Poll,
+            OuterSessionOperation::None,
+            None,
+            "object exchange inventory serialization invalid",
+        )
+    })?;
+    let body_text = crate::object_contract::canonical_json_string(&body_value);
+    if body_text.len() > crate::object_contract::MAX_SNAPSHOT_BYTES {
+        return Err(OuterSessionFailure::terminal(
+            OuterSessionStage::Poll,
+            OuterSessionOperation::None,
+            None,
+            "object exchange inventory exceeds snapshot bound",
+        ));
+    }
     let request = Request::builder()
         .method(Method::POST)
         .uri(format!(
-            "{}/api/nanohost/transport/effects/image.build/input",
+            "{}/api/nanohost/transport/objects/exchange",
             authority.trim_end_matches('/')
         ))
         .header("content-type", "application/json")
-        .header(REQUEST_ID_HEADER, request_id)
+        .body(())
+        .map_err(|_| {
+            OuterSessionFailure::terminal(
+                OuterSessionStage::Poll,
+                OuterSessionOperation::None,
+                None,
+                "object exchange request invalid",
+            )
+        })?;
+    let mut ready = sender.clone().ready().await.map_err(|_| {
+        OuterSessionFailure::reconnect(
+            OuterSessionStage::Poll,
+            OuterSessionOperation::None,
+            None,
+            "object exchange connection closed",
+            None,
+        )
+    })?;
+    let (response, mut request_body) = ready.send_request(request, false).map_err(|_| {
+        OuterSessionFailure::reconnect(
+            OuterSessionStage::Poll,
+            OuterSessionOperation::None,
+            None,
+            "object exchange send failed",
+            None,
+        )
+    })?;
+    send_h2_bytes(&mut request_body, Bytes::from(body_text), true)
+        .await
+        .map_err(|_| {
+            OuterSessionFailure::reconnect(
+                OuterSessionStage::Poll,
+                OuterSessionOperation::None,
+                None,
+                "object exchange body send failed",
+                None,
+            )
+        })?;
+    #[cfg(all(test, target_os = "linux"))]
+    crate::slow_pull_tests::note_poll_send();
+    let response = response.await.map_err(|_| {
+        OuterSessionFailure::reconnect(
+            OuterSessionStage::Poll,
+            OuterSessionOperation::None,
+            None,
+            "object exchange response failed",
+            None,
+        )
+    })?;
+    let status = response.status();
+    let mut response_body = response.into_body();
+    let mut bytes = BytesMut::new();
+    while let Some(chunk) = response_body.data().await {
+        let chunk = chunk.map_err(|_| {
+            OuterSessionFailure::reconnect(
+                OuterSessionStage::Poll,
+                OuterSessionOperation::None,
+                Some(status.as_u16()),
+                "object exchange response body failed",
+                None,
+            )
+        })?;
+        if bytes.len() + chunk.len() > crate::object_contract::MAX_SNAPSHOT_BYTES {
+            return Err(OuterSessionFailure::terminal(
+                OuterSessionStage::Poll,
+                OuterSessionOperation::None,
+                Some(status.as_u16()),
+                "object exchange desired snapshot exceeds bound",
+            ));
+        }
+        response_body
+            .flow_control()
+            .release_capacity(chunk.len())
+            .map_err(|_| {
+                OuterSessionFailure::reconnect(
+                    OuterSessionStage::Poll,
+                    OuterSessionOperation::None,
+                    Some(status.as_u16()),
+                    "object exchange flow control failed",
+                    None,
+                )
+            })?;
+        bytes.extend_from_slice(&chunk);
+    }
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        return Err(OuterSessionFailure::reconnect(
+            OuterSessionStage::Poll,
+            OuterSessionOperation::None,
+            Some(status.as_u16()),
+            "object exchange temporarily unavailable",
+            None,
+        ));
+    }
+    if status != StatusCode::OK {
+        return Err(OuterSessionFailure::terminal(
+            OuterSessionStage::Poll,
+            OuterSessionOperation::None,
+            Some(status.as_u16()),
+            "object exchange rejected",
+        ));
+    }
+    let raw_value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
+        OuterSessionFailure::terminal(
+            OuterSessionStage::Poll,
+            OuterSessionOperation::None,
+            Some(status.as_u16()),
+            "object exchange desired JSON invalid",
+        )
+    })?;
+    let canonical_bytes = crate::object_contract::canonical_json_string(&raw_value);
+    let desired: crate::object_contract::HostDesiredSet =
+        serde_json::from_value(raw_value).map_err(|_| {
+            OuterSessionFailure::terminal(
+                OuterSessionStage::Poll,
+                OuterSessionOperation::None,
+                Some(status.as_u16()),
+                "object exchange desired schema invalid",
+            )
+        })?;
+    Ok((desired, canonical_bytes))
+}
+
+/// Fetches and completely verifies one active `image.build` object's Dockerfile bytes under the
+/// object-addressed byte route `POST /api/nanohost/transport/objects/bytes/build-input`.
+pub async fn fetch_object_build_input(
+    authority: &str,
+    sender: &mut h2::client::SendRequest<Bytes>,
+    object_id: &str,
+    expected_digest: &str,
+    expected_byte_length: u64,
+) -> Result<String, &'static str> {
+    const OBJECT_ID_HEADER: &str = "x-openkit-object-id";
+    let body = serde_json::json!({
+        "objectId": object_id,
+        "dockerfileDigest": expected_digest,
+    })
+    .to_string();
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!(
+            "{}/api/nanohost/transport/objects/bytes/build-input",
+            authority.trim_end_matches('/')
+        ))
+        .header("content-type", "application/json")
         .body(())
         .map_err(|_| "image.build input request invalid")?;
     let mut ready = sender
@@ -2532,7 +2608,7 @@ async fn fetch_image_build_input(
         .send_request(request, false)
         .map_err(|_| "image.build input request send failed")?;
     request_body
-        .send_data(Bytes::from_static(b"{}"), true)
+        .send_data(Bytes::from(body), true)
         .map_err(|_| "image.build input request body send failed")?;
     let response = response
         .await
@@ -2547,7 +2623,7 @@ async fn fetch_image_build_input(
     }
     let headers = response.headers();
     if required_header(headers, "content-type")? != FILE_CONTENT_TYPE
-        || required_header(headers, REQUEST_ID_HEADER)? != request_id
+        || required_header(headers, OBJECT_ID_HEADER)? != object_id
         || required_header(headers, SHA256_HEADER)? != expected_digest
     {
         return Err("image.build input metadata invalid");
@@ -2592,6 +2668,18 @@ async fn fetch_image_build_input(
         return Err("image.build input body digest or length mismatch");
     }
     String::from_utf8(bytes.to_vec()).map_err(|_| "image.build input UTF-8 invalid")
+}
+
+/// Obsolete test-only compile stub for the deleted `/effects/image.build/input` route.
+#[cfg(test)]
+async fn fetch_image_build_input(
+    _authority: &str,
+    _sender: &mut h2::client::SendRequest<Bytes>,
+    _request_id: &str,
+    _expected_digest: &str,
+    _expected_byte_length: u64,
+) -> Result<String, &'static str> {
+    panic!("obsolete route /api/nanohost/transport/effects/image.build/input deleted; replaced by /api/nanohost/transport/objects/bytes/build-input")
 }
 
 /// Polls and completely verifies the one raw `reference.import` response.

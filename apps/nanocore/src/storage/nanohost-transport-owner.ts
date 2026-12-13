@@ -16,6 +16,7 @@ import type {
   SandboxReleaseRefusalAttachmentSchema,
 } from './core-journal-codecs.js';
 import type { ControlHarnessLifecycleInputSchema } from './harness-lifecycle-codecs.js';
+import type { NanoHostDesiredObjectsOwner } from './nanohost-desired-objects-owner.js';
 import type { NanoHostRuntimeTargetEpochKernel } from './nanohost-epoch-invalidation.js';
 import {
   type NanoHostRuntimeTargetTransition,
@@ -89,6 +90,7 @@ export interface AdmittedNanoHostTransportStorage {
       targetId: string
     ): StorageResult<'nanohost', NanoHostRuntimeTargetRecord | null>;
     readonly releaseRefusal?: NanoHostReleaseRefusal;
+    readonly desiredObjects?: NanoHostDesiredObjectsOwner;
     transport(input: ControlNanoHostTransportInput): Promise<ControlNanoHostTransportResult>;
     harnessLifecycle(
       input: z.output<typeof ControlHarnessLifecycleInputSchema.nanoHostLocal>

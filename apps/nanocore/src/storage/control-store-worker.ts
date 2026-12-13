@@ -415,6 +415,10 @@ import {
 } from './migrate.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 import {
+  applyNanoHostDesiredObjectsMutation,
+  NanoHostDesiredObjectsRefusal,
+} from './nanohost-desired-objects-native.js';
+import {
   applyNanoHostRuntimeTargetMutation,
   beginNanoHostEpochRetirement,
   settleNanoHostEpochInvalidation,
@@ -983,6 +987,17 @@ function domainRefusal(
   if (operation === 'worker-control-final-status' && error instanceof WorkerFinalStatusRefusal)
     return { operation, code: error.code, message: error.message, status: error.status };
   if (request?.operation === 'nanohost-owner') {
+    if (
+      request.mutation.kind === 'desired-objects' &&
+      error instanceof NanoHostDesiredObjectsRefusal
+    ) {
+      return {
+        operation: 'nanohost-owner',
+        code: error.code,
+        message: error.message,
+        status: error.status,
+      };
+    }
     const kind =
       request.mutation.kind === 'backend-session-materialize'
         ? 'backend-session'
@@ -2926,6 +2941,11 @@ function applyNanoHostOwnerMutation(
         kind: mutation.kind,
         value: applyControlWorkerStorageBinding({ sqlite }, mutation.input, { coreDb }),
       }));
+    case 'desired-objects':
+      return {
+        kind: mutation.kind,
+        value: applyNanoHostDesiredObjectsMutation(sqlite, mutation.input),
+      };
   }
 }
 
