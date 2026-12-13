@@ -133,7 +133,12 @@ import {
 } from './workspace-recovery-cli.js';
 import { WorkspaceRecoveryError } from './workspace-recovery-error.js';
 import { readRecoveryExecution } from './workspace-recovery-journal.js';
-import { moveInWorkspaceBackup, readSignedMoveW1Receipt } from './workspace-restore.js';
+import {
+  moveInRequestHash,
+  moveInWorkspaceBackup,
+  readSignedMoveW1Receipt,
+  restoreRequestHash,
+} from './workspace-restore.js';
 import { restoreStagePath } from './workspace-restore-inventory.js';
 
 const restoreCommitInterception = vi.hoisted(() => ({
@@ -2958,8 +2963,90 @@ describe('D0-2 same-deployment restore', () => {
     // Signing a W1 receipt for a W3 rollback must conflict rather than replay the W3 refusal.
     const { privateKey } = generateKeyPairSync('ed25519');
     const signingKey = Buffer.from(privateKey.export({ format: 'pem', type: 'pkcs8' }));
+    const expectedMoveHash = moveInRequestHash({
+      workspaceId,
+      backupId: f.manifest.backupId,
+      manifestDigest: f.manifestDigest,
+      targetOwnerId: input.targetOwnerId,
+      memberMappings: input.memberMappings,
+    });
     await expect(
-      readSignedMoveW1Receipt(targetRoot, workspaceId, input.requestId, signingKey)
+      readSignedMoveW1Receipt(
+        targetRoot,
+        workspaceId,
+        input.requestId,
+        signingKey,
+        expectedMoveHash
+      )
+    ).rejects.toMatchObject({ code: 'request-conflict' });
+  }, 120_000);
+
+  it('WM 389 / command identity: MOVE W1 signing requires a matching input hash with no optional bypass', async () => {
+    const { input, targetRoot } = await freshMove();
+    const imported = await moveInWorkspaceBackup(input);
+    expect(imported).toMatchObject({ command: 'move-in', disposition: 'imported', workspaceId });
+    const expectedMoveHash = moveInRequestHash({
+      workspaceId,
+      backupId: imported.capture!.backupId,
+      manifestDigest: imported.capture!.manifestDigest,
+      targetOwnerId: input.targetOwnerId,
+      memberMappings: input.memberMappings,
+    });
+    const { privateKey } = generateKeyPairSync('ed25519');
+    const signingKey = Buffer.from(privateKey.export({ format: 'pem', type: 'pkcs8' }));
+    await expect(
+      readSignedMoveW1Receipt(
+        targetRoot,
+        workspaceId,
+        input.requestId,
+        signingKey,
+        expectedMoveHash
+      )
+    ).resolves.toMatchObject({
+      requestId: input.requestId,
+      workspaceId,
+      manifestDigest: imported.capture!.manifestDigest,
+      generation: 1,
+    });
+    const restoreHash = restoreRequestHash({
+      workspaceId,
+      backupId: imported.capture!.backupId,
+      acknowledgeLostSafety: false,
+    });
+    const db = openCoreDb(targetRoot);
+    try {
+      expect(
+        db.sqlite
+          .prepare(
+            "UPDATE idempotency_requests SET input_hash = ? WHERE request_key = ? AND input_hash = ? AND response_kind = 'storage-receipt'"
+          )
+          .run(
+            restoreHash,
+            JSON.stringify(['workspace.backup-restore', workspaceId, input.requestId]),
+            expectedMoveHash
+          ).changes
+      ).toBe(1);
+    } finally {
+      db.sqlite.close();
+    }
+    await expect(moveInWorkspaceBackup(input)).rejects.toMatchObject({ code: 'request-conflict' });
+    await expect(
+      readSignedMoveW1Receipt(
+        targetRoot,
+        workspaceId,
+        input.requestId,
+        signingKey,
+        expectedMoveHash
+      )
+    ).rejects.toMatchObject({ code: 'request-conflict' });
+    await expect(
+      readSignedMoveW1Receipt(
+        targetRoot,
+        workspaceId,
+        input.requestId,
+        signingKey,
+        undefined as unknown as string
+      )
     ).rejects.toMatchObject({ code: 'request-conflict' });
   }, 120_000);
 
