@@ -122,6 +122,7 @@ import { nativeProductScope, readNativeTurnHistory } from './workspace-file-reco
 import {
   archiveWorkspace,
   deleteWorkspaceGeneration,
+  readWorkspaceLifecycleReceipt,
   readWorkspaceRestoreInventory,
   reconcileWorkspaceLifecycles,
   unarchiveWorkspace,
@@ -132,7 +133,7 @@ import {
 } from './workspace-recovery-cli.js';
 import { WorkspaceRecoveryError } from './workspace-recovery-error.js';
 import { readRecoveryExecution } from './workspace-recovery-journal.js';
-import { moveInWorkspaceBackup } from './workspace-restore.js';
+import { moveInWorkspaceBackup, readSignedMoveW1Receipt } from './workspace-restore.js';
 import { restoreStagePath } from './workspace-restore-inventory.js';
 
 const restoreCommitInterception = vi.hoisted(() => ({
@@ -2912,6 +2913,162 @@ describe('D0-2 same-deployment restore', () => {
       '--request-id',
       f.requestId,
     ]);
+  }, 120_000);
+
+  it('WM 389 / command identity: MOVE W3 rollback conflicts with stopped restore across readable and damaged manifests and refuses W1 signing', async () => {
+    const { f, input, targetRoot } = await freshMove();
+    const db = openCoreDb(targetRoot);
+    try {
+      db.sqlite.exec(`CREATE TRIGGER reject_move_w1 BEFORE UPDATE OF lifecycle_state ON workspace_registry
+        WHEN OLD.lifecycle_state = 'restoring' AND NEW.lifecycle_state = 'active'
+        BEGIN SELECT RAISE(ABORT, 'fixture refuses move publication'); END`);
+    } finally {
+      db.sqlite.close();
+    }
+    await expect(moveInWorkspaceBackup(input)).rejects.toThrow();
+    const target = openCoreDb(targetRoot);
+    try {
+      const raw = readWorkspaceLifecycleReceipt(
+        { coreDb: target, workspaceId },
+        'workspace.backup-restore',
+        input.requestId
+      );
+      expect(JSON.parse(raw!)).toMatchObject({ refusal: 'recovery-required' });
+    } finally {
+      target.sqlite.close();
+    }
+    // Exact MOVE replay still replays its committed W3 refusal.
+    await expect(moveInWorkspaceBackup(input)).rejects.toMatchObject({
+      code: 'recovery-required',
+    });
+    const argv = [
+      'restore',
+      '--data-root',
+      targetRoot,
+      '--workspace-id',
+      workspaceId,
+      '--bundle-root',
+      f.bundleRoot,
+      '--request-id',
+      input.requestId,
+    ];
+    await refuses(f, 'request-conflict', argv);
+    writeFileSync(join(f.bundleRoot, 'manifest.json'), 'AFTER-ROLLBACK-DAMAGE');
+    await refuses(f, 'request-conflict', argv);
+    // Signing a W1 receipt for a W3 rollback must conflict rather than replay the W3 refusal.
+    const { privateKey } = generateKeyPairSync('ed25519');
+    const signingKey = Buffer.from(privateKey.export({ format: 'pem', type: 'pkcs8' }));
+    await expect(
+      readSignedMoveW1Receipt(targetRoot, workspaceId, input.requestId, signingKey)
+    ).rejects.toMatchObject({ code: 'request-conflict' });
+  }, 120_000);
+
+  it('WM 389 / shared lifecycle-delete key: ordinary workspace.delete refuses to replay a MOVE-out retirement receipt', async () => {
+    const { f, input, targetRoot } = await freshMove();
+    await archiveRestorePredecessor(f);
+    const beforeSource = openCoreDb(f.dataRoot);
+    let archivedRevision: number;
+    try {
+      archivedRevision = readWorkspaceLifecycle(beforeSource.sqlite, workspaceId)!.revision;
+    } finally {
+      beforeSource.sqlite.close();
+    }
+    const bundleRoot = join(f.root, 'offline-move-shared-delete');
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    const secretPath = join(f.root, 'shared-delete-private.pem');
+    const keyPath = join(f.root, 'shared-delete-public.pem');
+    const receiptPath = join(f.root, 'shared-delete-receipt.json');
+    writeFileSync(secretPath, privateKey.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600 });
+    writeFileSync(keyPath, publicKey.export({ format: 'pem', type: 'spki' }));
+    const backupId = allocateEntityId('wsbak');
+    await expect(
+      runCli(
+        [
+          'capture',
+          '--source-data-root',
+          f.dataRoot,
+          '--workspace-id',
+          workspaceId,
+          '--expected-source-deployment-id',
+          f.manifest.sourceDeploymentId,
+          '--bundle-root',
+          bundleRoot,
+          '--backup-id',
+          backupId,
+          '--purpose',
+          'move',
+        ],
+        () => {},
+        f
+      )
+    ).resolves.toMatchObject({ disposition: 'prepared' });
+    const finish = [
+      'finish',
+      '--data-root',
+      f.dataRoot,
+      '--workspace-id',
+      workspaceId,
+      '--backup-id',
+      backupId,
+    ];
+    await expect(
+      runCli(
+        [
+          ...finish,
+          '--target-deployment-id',
+          readDataRootLayoutMarker(targetRoot).deploymentId,
+          '--target-request-id',
+          input.requestId,
+          '--target-public-key',
+          keyPath,
+        ],
+        () => {},
+        f
+      )
+    ).resolves.toMatchObject({ disposition: 'sealed' });
+    const target = await runCli(
+      [
+        'move-in',
+        '--data-root',
+        targetRoot,
+        '--bundle-root',
+        bundleRoot,
+        '--request-id',
+        input.requestId,
+        '--target-owner-id',
+        input.targetOwnerId,
+        '--receipt-signing-key',
+        secretPath,
+      ],
+      () => {},
+      f
+    );
+    const receipt = target.targetW1Receipt!;
+    writeFileSync(receiptPath, JSON.stringify(receipt));
+    const retired = await runCli([...finish, '--target-w1-receipt', receiptPath], () => {}, f);
+    expect(retired.disposition).toBe('moved-out');
+    // Ordinary workspace.delete sharing the same revision and requestId must conflict, not replay MOVE-out.
+    const source = openCoreDb(f.dataRoot);
+    try {
+      await expect(
+        deleteWorkspaceGeneration(
+          {
+            coreDb: source,
+            workspaceId,
+            store: f.store,
+            deletion: {
+              admission: new FileStorageAdmission(f.dataRoot, () => 0n),
+              release: f.manifest.release,
+            },
+          },
+          { kind: 'user', userId: f.ownerId },
+          archivedRevision,
+          receipt.requestId
+        )
+      ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+    } finally {
+      source.sqlite.close();
+    }
   }, 120_000);
 
   it('WM 389 / command identity: changed backup under the same request refuses request-conflict', async () => {
