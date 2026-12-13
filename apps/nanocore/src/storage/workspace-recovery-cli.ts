@@ -17,7 +17,7 @@ import { inspectWorkspaceRecovery } from './workspace-move.js';
 import type { WorkspaceMoveMemberMapping } from './workspace-move-mapping.js';
 import { type MoveTarget, type MoveW1Receipt, movePublicKeyPin } from './workspace-move-receipt.js';
 import { WorkspaceRecoveryError } from './workspace-recovery-error.js';
-import { recoveryReport, withRecoveryRoot } from './workspace-recovery-journal.js';
+import { recoveryReport, refuseRecovery, withRecoveryRoot } from './workspace-recovery-journal.js';
 import {
   abandonWorkspaceRecoveryAtCore,
   finishWorkspaceRecoveryAtCore,
@@ -429,26 +429,26 @@ export async function runWorkspaceRecoveryCli(
       expectedRelease,
       admission: configuredFileStorageAdmission(args.dataRoot).forPath(args.dataRoot),
     });
-    const report = args.receiptSigningKey
-      ? {
-          ...result,
-          targetW1Receipt: await readSignedMoveW1Receipt(
-            args.dataRoot,
-            result.workspaceId,
-            args.requestId,
-            await readFile(args.receiptSigningKey),
-            result.capture
-              ? moveInRequestHash({
-                  workspaceId: result.workspaceId,
-                  backupId: result.capture.backupId,
-                  manifestDigest: result.capture.manifestDigest,
-                  targetOwnerId: args.targetOwnerId,
-                  memberMappings: args.memberMappings,
-                })
-              : undefined
-          ),
-        }
-      : result;
+    let report = result;
+    if (args.receiptSigningKey) {
+      if (!result.capture) refuseRecovery('request-conflict');
+      report = {
+        ...result,
+        targetW1Receipt: await readSignedMoveW1Receipt(
+          args.dataRoot,
+          result.workspaceId,
+          args.requestId,
+          await readFile(args.receiptSigningKey),
+          moveInRequestHash({
+            workspaceId: result.workspaceId,
+            backupId: result.capture.backupId,
+            manifestDigest: result.capture.manifestDigest,
+            targetOwnerId: args.targetOwnerId,
+            memberMappings: args.memberMappings,
+          })
+        ),
+      };
+    }
     write(`${JSON.stringify(report)}\n`);
     return report as WorkspaceRecoveryCliReport;
   }

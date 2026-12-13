@@ -278,14 +278,17 @@ function readVerifiedAdmissionReceipt(
   return decoded.report;
 }
 
-/** Signs only the target's original committed MOVE W1 receipt. */
+const sha256DigestPattern = /^sha256:[0-9a-f]{64}$/;
+
+/** Signs only the target's original committed MOVE W1 receipt matching the expected input hash. */
 export async function readSignedMoveW1Receipt(
   dataRoot: string,
   workspaceId: string,
   requestId: string,
   signingKey: Buffer,
-  expectedInputHash?: string
+  expectedInputHash: string
 ): Promise<MoveW1Receipt> {
+  if (!sha256DigestPattern.test(expectedInputHash)) refuseRecovery('request-conflict');
   return withRecoveryRoot(dataRoot, async (coreDb) => {
     const retained = readWorkspaceRecoveryLifecycleReceipt(
       { coreDb, workspaceId },
