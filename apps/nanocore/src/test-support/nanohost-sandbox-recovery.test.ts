@@ -314,6 +314,7 @@ for (const factory of ['adapter', 'modeled'] as const) {
         await expectRecoveryRequired(recoverCleanup(harness.exchange, SANDBOX_ONE, operation));
       }
       expectCleanupCounts(harness, SANDBOX_ONE, 0, 0);
+      expectCleanupCounts(harness, SANDBOX_TWO, 0, 0);
     });
 
     it('SC-6 an opened sandbox without status waits for evidence or abort', async () => {
