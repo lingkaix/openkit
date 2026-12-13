@@ -97,6 +97,7 @@ import {
   rmSync,
   writeSync,
 } from 'node:fs';
+import { lstat as lstatAsync, readFile as readFileAsync } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -3932,6 +3933,34 @@ export function readSnapshotRecord(
     record = readRetainedV1(JSON.parse(readFileSync(path, 'utf8')), (value) =>
       validateSnapshotRecord(workspaceDb, value)
     );
+  } catch (cause) {
+    if (cause instanceof SyntaxError || cause instanceof z.ZodError || cause instanceof TypeError) {
+      throw new AgentEnvironmentSnapshotReadError(cause);
+    }
+    throw cause;
+  }
+
+  if (record.launchId !== launchId || record.snapshotId !== snapshotId) {
+    throw new Error(`Agent environment package snapshot path mismatch: ${snapshotId}`);
+  }
+
+  return record;
+}
+
+/** Off-loop async variant of {@link readSnapshotRecord} that keeps disk I/O off the control loop. */
+export async function readSnapshotRecordAsync(
+  workspaceDb: Pick<WorkspaceDb, 'workspaceId'>,
+  path: string,
+  launchId: string,
+  snapshotId: string
+): Promise<AgentEnvironmentPackageSnapshotReadRecord> {
+  if (!(await lstatAsync(path)).isFile()) {
+    throw new Error(`Agent environment package snapshot is not a regular file: ${snapshotId}`);
+  }
+  const raw = await readFileAsync(path, 'utf8');
+  let record: AgentEnvironmentPackageSnapshotReadRecord;
+  try {
+    record = readRetainedV1(JSON.parse(raw), (value) => validateSnapshotRecord(workspaceDb, value));
   } catch (cause) {
     if (cause instanceof SyntaxError || cause instanceof z.ZodError || cause instanceof TypeError) {
       throw new AgentEnvironmentSnapshotReadError(cause);

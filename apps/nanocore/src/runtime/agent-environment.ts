@@ -9,6 +9,7 @@ import {
 export { assertCurrentWorkerCredentialAuthority } from './worker-credential-authority.js';
 
 import { existsSync } from 'node:fs';
+import { setImmediate as yieldToMain } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { GoalTaskLinkSchema, type MaterializedWorkspaceRoot } from '@openkit/app-api-schemas';
 import {
@@ -66,7 +67,7 @@ import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { WORKER_TURN_LAUNCH_POLICY_SNAPSHOT_ID } from '../policy/permission-decisions.js';
 import { createSecurityCanaryMcpSupply } from '../security/canaries.js';
 import { readProduct } from '../storage/control-store-product-records.js';
-import { type CoreDb, openWorkspaceReadDb } from '../storage/db.js';
+import { borrowWorkspaceReadDb, type CoreDb, openWorkspaceReadDb } from '../storage/db.js';
 import { workspaceDbPath } from '../storage/fs-layout.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
 import { type VaultBackend, vaultSecretMaterialToString } from '../vault/vault-backend.js';
@@ -261,6 +262,21 @@ export type ResolveSessionCompatibilityKeyInput = Omit<
  * @returns Parsed Agent Environment Package.
  * @throws Error when no supported container backend is selected.
  */
+function memoizeRuntimeConfigRead(
+  readRuntimeConfig?: (() => PublicNetworkConfiguration) | undefined
+): (() => PublicNetworkConfiguration) | undefined {
+  if (!readRuntimeConfig) return undefined;
+  let cached: PublicNetworkConfiguration | undefined;
+  let loaded = false;
+  return () => {
+    if (!loaded) {
+      cached = readRuntimeConfig();
+      loaded = true;
+    }
+    return cached!;
+  };
+}
+
 export async function resolveAgentEnvironmentPackage(
   input: ResolveAgentEnvironmentPackageInput
 ): Promise<AgentEnvironmentPackage> {
@@ -271,7 +287,13 @@ export async function resolveAgentEnvironmentPackage(
       input.backend,
       'materialize'
     );
-    assertCurrentWorkspaceSources(resolved, input.readRuntimeConfig, input.coreDb);
+    await yieldToMain();
+    const postConfig = memoizeRuntimeConfigRead(input.readRuntimeConfig);
+    assertCurrentWorkspaceSources(resolved, postConfig, input.coreDb);
+    const nativeLogMaxBytes =
+      postConfig?.().openKitConfig.policy?.workDataCapture?.nativeLogMaxBytes ??
+      DEFAULT_NATIVE_LOG_MAX_BYTES;
+    await yieldToMain();
     return AgentEnvironmentPackageSchema.parse({
       ...resolved,
       observability: {
@@ -280,9 +302,7 @@ export async function resolveAgentEnvironmentPackage(
         evidence: {
           collectBackendLogs: true,
           collectSessionFiles: true,
-          nativeLogMaxBytes:
-            input.readRuntimeConfig?.().openKitConfig.policy?.workDataCapture?.nativeLogMaxBytes ??
-            DEFAULT_NATIVE_LOG_MAX_BYTES,
+          nativeLogMaxBytes,
         },
       },
     });
@@ -328,6 +348,22 @@ export function resolveAgentEnvironmentPackageMetadata(
     input.backend,
     'metadata-only',
     hasWorkerContextPackageCheckpoint(input.coreDb, input.turn)
+  );
+}
+
+/** Control-loop friendly async variant of {@link resolveAgentEnvironmentPackageMetadata}. */
+export async function resolveAgentEnvironmentPackageMetadataAsync(
+  input: ResolveSessionCompatibilityKeyInput
+): Promise<AgentEnvironmentPackagePreview> {
+  if (input.backend?.kind !== 'openshell') {
+    throw new Error('AgentSession compatibility requires a container backend.');
+  }
+  return await resolveOpenShellAgentEnvironmentPackage(
+    input,
+    input.backend,
+    'metadata-only',
+    hasWorkerContextPackageCheckpoint(input.coreDb, input.turn),
+    true
   );
 }
 
@@ -459,26 +495,22 @@ function hasWorkerContextPackageCheckpoint(coreDb: CoreDb | undefined, turn: Tur
     return false;
   }
   const workspaceId = workspaceIdForOwner(turn.owner);
-  const workspaceDb = openWorkspaceReadDb(coreDb.dataRoot, workspaceId);
-  try {
-    const checkpointTable = workspaceDb.sqlite
-      .prepare(
-        `SELECT 1 FROM sqlite_master
+  const workspaceDb = borrowWorkspaceReadDb(coreDb.dataRoot, workspaceId);
+  const checkpointTable = workspaceDb.sqlite
+    .prepare(
+      `SELECT 1 FROM sqlite_master
          WHERE type = 'table' AND name = 'worker_turn_checkpoints'`
-      )
-      .get();
-    if (!checkpointTable) return false;
-    return Boolean(
-      workspaceDb.sqlite
-        .prepare(
-          `SELECT 1 FROM worker_turn_checkpoints
+    )
+    .get();
+  if (!checkpointTable) return false;
+  return Boolean(
+    workspaceDb.sqlite
+      .prepare(
+        `SELECT 1 FROM worker_turn_checkpoints
            WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?`
-        )
-        .get(workspaceId, turn.threadId, turn.id)
-    );
-  } finally {
-    workspaceDb.sqlite.close();
-  }
+      )
+      .get(workspaceId, turn.threadId, turn.id)
+  );
 }
 
 /**
@@ -493,19 +525,29 @@ function resolveOpenShellAgentEnvironmentPackage(
   input: Omit<ResolveAgentEnvironmentPackageInput, 'captureCoverage'>,
   backend: ResolveOpenShellAgentEnvironmentBackendInput,
   credentialResolution: 'metadata-only',
-  includeExpectedContextPackage?: boolean
+  includeExpectedContextPackage?: boolean,
+  yieldBeforeParse?: false
 ): AgentEnvironmentPackagePreview;
 function resolveOpenShellAgentEnvironmentPackage(
   input: Omit<ResolveAgentEnvironmentPackageInput, 'captureCoverage'>,
   backend: ResolveOpenShellAgentEnvironmentBackendInput,
+  credentialResolution: 'metadata-only',
+  includeExpectedContextPackage: boolean,
+  yieldBeforeParse: true
+): Promise<AgentEnvironmentPackagePreview>;
+function resolveOpenShellAgentEnvironmentPackage(
+  input: Omit<ResolveAgentEnvironmentPackageInput, 'captureCoverage'>,
+  backend: ResolveOpenShellAgentEnvironmentBackendInput,
   credentialResolution: 'materialize',
-  includeExpectedContextPackage?: boolean
+  includeExpectedContextPackage?: boolean,
+  yieldBeforeParse?: boolean
 ): Promise<AgentEnvironmentPackagePreview>;
 function resolveOpenShellAgentEnvironmentPackage(
   input: Omit<ResolveAgentEnvironmentPackageInput, 'captureCoverage'>,
   backend: ResolveOpenShellAgentEnvironmentBackendInput,
   credentialResolution: 'materialize' | 'metadata-only',
-  includeExpectedContextPackage = false
+  includeExpectedContextPackage = false,
+  yieldBeforeParse = false
 ): AgentEnvironmentPackagePreview | Promise<AgentEnvironmentPackagePreview> {
   if (Object.keys(backend).some((key) => key !== 'kind')) {
     throw new Error('Agent Environment Package backends cannot select retired placement or URLs.');
@@ -521,12 +563,15 @@ function resolveOpenShellAgentEnvironmentPackage(
       'Agent resources is not supported; leave resources empty or absent.'
     );
   }
+  const readRuntimeConfig = memoizeRuntimeConfigRead(input.readRuntimeConfig);
+  const configInput =
+    readRuntimeConfig === input.readRuntimeConfig ? input : { ...input, readRuntimeConfig };
   const workspaceSourceInputs = input.workspaceRoots.map((root) => ({
     access: root.access,
     id: root.id,
     kind: 'directory' as const,
     materialization: workspaceInputMaterialization(root),
-    source: workspaceInputSource(root, input),
+    source: workspaceInputSource(root, configInput),
     target: root.workerPath,
   }));
   const agent = projectAgentEnvironmentIdentity(input.agentSetup);
@@ -544,14 +589,14 @@ function resolveOpenShellAgentEnvironmentPackage(
       })
     : input.workspaceMcpServerCatalog;
   const snapshotId = input.packageSnapshotId ?? `aepsnap_${input.turn.id}_${input.launchId}`;
-  const physical = physicalThreadAccess(input, agent.agentId, responsibleUserId);
+  const physical = physicalThreadAccess(configInput, agent.agentId, responsibleUserId);
   const publicGrants = physical.network
     ? sandboxAccess.network.filter(
         (grant) => 'publicAccess' in grant && grant.publicAccess !== undefined
       )
     : [];
   if (publicGrants.length > 0) {
-    if (!input.coreDb || !input.readRuntimeConfig) {
+    if (!input.coreDb || !readRuntimeConfig) {
       throw new Error('Public network current admission metadata is required.');
     }
     const lineage = {
@@ -583,7 +628,7 @@ function resolveOpenShellAgentEnvironmentPackage(
         sandbox: sandboxAccess,
         mcp: manifest.mcp,
       },
-      input.readRuntimeConfig(),
+      readRuntimeConfig(),
       mcpCatalog,
       input.supportedRequiredFeatures
     );
@@ -720,7 +765,7 @@ function resolveOpenShellAgentEnvironmentPackage(
     workspaceId: workspaceIdForOwner(input.turn.owner),
     credentialResolution,
     readProviderAccessShape: (profileId) =>
-      readConfiguredWorkerProviderAccessShape(input.readRuntimeConfig?.().gatewayConfig, profileId),
+      readConfiguredWorkerProviderAccessShape(readRuntimeConfig?.().gatewayConfig, profileId),
     ...(input.providerCredentialSink
       ? { providerCredentialSink: input.providerCredentialSink }
       : {}),
@@ -1109,9 +1154,16 @@ function resolveOpenShellAgentEnvironmentPackage(
       },
     });
   };
-  if (credentialArtifacts instanceof Promise) return credentialArtifacts.then(finish);
-  const complete = finish(credentialArtifacts);
-  return credentialResolution === 'materialize' ? Promise.resolve(complete) : complete;
+  if (credentialArtifacts instanceof Promise) {
+    return credentialArtifacts.then(async (resolved) => {
+      await yieldToMain();
+      return finish(resolved);
+    });
+  }
+  if (credentialResolution === 'materialize' || yieldBeforeParse) {
+    return yieldToMain().then(() => finish(credentialArtifacts));
+  }
+  return finish(credentialArtifacts);
 }
 
 /**

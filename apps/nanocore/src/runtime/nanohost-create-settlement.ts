@@ -4,6 +4,7 @@ import { FsStore } from '../lib/store.js';
 import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import {
+  borrowAdmittedWorkspaceReadDb,
   type CoreDb,
   openAdmittedWorkspaceReadDb,
   readWorkspaceLifecycle,
@@ -14,7 +15,10 @@ import {
   readDurableOriginalCommitByRequestId,
 } from '../storage/lifecycle-commit-p03.js';
 import { isSandboxReadyByBinding } from '../storage/sandbox-allocation-read.js';
-import { findNamedAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
+import {
+  findNamedAgentEnvironmentPackageSnapshot,
+  findNamedAgentEnvironmentPackageSnapshotAtDataRootAsync,
+} from './aep-snapshot-ledger.js';
 import {
   acceptSchedulerExecutionObservation,
   listOpenSchedulerExecutionAttempts,
@@ -79,7 +83,15 @@ export function readCreateReceiptSubject(
   attempt: SchedulerExecutionAttemptRecord,
   readNative: NativeRead,
   target: { readonly identityId: string; readonly targetId: string; readonly deploymentId: string },
-  requireOriginalPlacement = false
+  requireOriginalPlacement = false,
+  deferPackageCheck?: {
+    resolved?: SchedulerExecutionAttemptRecord;
+    header?: {
+      readonly create: NonNullable<ReturnType<typeof readCreateOccurrence>>;
+      readonly anchor: NonNullable<ReturnType<typeof getWorkerBackendSession>>;
+      readonly laterEffect: boolean;
+    };
+  }
 ) {
   if (requireOriginalPlacement) {
     const creator = readNative((sqlite) => {
@@ -101,55 +113,43 @@ export function readCreateReceiptSubject(
     if (creator.attemptId !== attempt.attemptId)
       attempt = requireSchedulerExecutionAttempt(coreDb, creator.attemptId);
   }
-  const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
-  try {
-    const create = readCreateOccurrence(workspace, attempt);
-    if (!create || create.identityId !== target.identityId || create.targetId !== target.targetId)
-      return null;
-    const anchor = readNative((sqlite) => getWorkerBackendSession({ sqlite }, attempt.attemptId));
+  const workspace = borrowAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
+  const create = readCreateOccurrence(workspace, attempt);
+  if (!create || create.identityId !== target.identityId || create.targetId !== target.targetId)
+    return null;
+  const anchor = readNative((sqlite) => getWorkerBackendSession({ sqlite }, attempt.attemptId));
+  if (
+    !anchor ||
+    anchor.workspaceId !== attempt.workspaceId ||
+    anchor.threadId !== attempt.threadId ||
+    anchor.turnId !== attempt.turnId ||
+    anchor.launchId !== attempt.launchId ||
+    anchor.sandboxBindingRef !== attempt.bindingRef ||
+    anchor.packageSnapshotId !== create.packageSnapshotId ||
+    anchor.deploymentId !== target.deploymentId ||
+    anchor.runtimeTargetId !== target.targetId ||
+    anchor.originPhysicalEpoch !== create.originPhysicalEpoch
+  )
+    return null;
+  if (requireOriginalPlacement) {
+    const generation = readWorkspaceLifecycle(coreDb.sqlite, attempt.workspaceId)?.generation;
+    const placement = readNative((sqlite) =>
+      readNanoHostOriginalPlacement({ sqlite }, `worker_backend_sessions:${attempt.attemptId}`)
+    );
     if (
-      !anchor ||
-      anchor.workspaceId !== attempt.workspaceId ||
-      anchor.threadId !== attempt.threadId ||
-      anchor.turnId !== attempt.turnId ||
-      anchor.launchId !== attempt.launchId ||
-      anchor.sandboxBindingRef !== attempt.bindingRef ||
-      anchor.packageSnapshotId !== create.packageSnapshotId ||
-      anchor.deploymentId !== target.deploymentId ||
-      anchor.runtimeTargetId !== target.targetId ||
-      anchor.originPhysicalEpoch !== create.originPhysicalEpoch
+      generation == null ||
+      !placement ||
+      placement.attachment.kind !== 'attached' ||
+      placement.attachment.storageRef !== create.storageRef ||
+      placement.attachment.attachmentGeneration !== create.generation ||
+      placement.deploymentId !== target.deploymentId ||
+      readCreateOrReservationOccurrence(workspace, generation, attempt, placement).create
+        ?.requestId !== create.requestId
     )
       return null;
-    if (requireOriginalPlacement) {
-      const generation = readWorkspaceLifecycle(coreDb.sqlite, attempt.workspaceId)?.generation;
-      const placement = readNative((sqlite) =>
-        readNanoHostOriginalPlacement({ sqlite }, `worker_backend_sessions:${attempt.attemptId}`)
-      );
-      if (
-        generation == null ||
-        !placement ||
-        placement.attachment.kind !== 'attached' ||
-        placement.attachment.storageRef !== create.storageRef ||
-        placement.attachment.attachmentGeneration !== create.generation ||
-        placement.deploymentId !== target.deploymentId ||
-        readCreateOrReservationOccurrence(workspace, generation, attempt, placement).create
-          ?.requestId !== create.requestId
-      )
-        return null;
-    }
-    // A submitted Turn cannot be pre-grant. Its exact historical Create and placement
-    // still prove the Stop subject without decoding its old package as a current input.
-    const pkg =
-      attempt.deadline === null
-        ? findNamedAgentEnvironmentPackageSnapshot(
-            workspace,
-            workspace.workspaceId,
-            anchor.launchId,
-            anchor.packageSnapshotId
-          )?.snapshot
-        : undefined;
-    const laterEffect = workspace.sqlite
-      .prepare(`
+  }
+  const laterEffect = workspace.sqlite
+    .prepare(`
       SELECT 1 FROM control_execution_steps
       WHERE execution_id=? AND ordinal > ?
         AND json_extract(control_json,'$.attemptId')=?
@@ -157,38 +157,90 @@ export function readCreateReceiptSubject(
         AND json_extract(invocation_json,'$.carriage.operation') IN ('sandbox.create','bridge.open','sandbox.delete')
       LIMIT 1
     `)
-      .get(create.original.ref.execution.executionId, create.ordinal, attempt.attemptId);
-    const preGrant =
-      !!pkg &&
-      attempt.deadline === null &&
-      !laterEffect &&
-      (attempt.operationId === null ||
-        createNanoHostInitialImageRequest(anchor, attempt.attemptId, pkg).requestId ===
-          attempt.operationId);
-    return {
-      create,
-      anchor,
-      preGrant,
-      sandboxId: nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId),
-    };
-  } finally {
-    workspace.sqlite.close();
+    .get(create.original.ref.execution.executionId, create.ordinal, attempt.attemptId);
+  if (deferPackageCheck) {
+    deferPackageCheck.resolved = attempt;
+    deferPackageCheck.header = { create, anchor, laterEffect: Boolean(laterEffect) };
+    return null;
   }
+  // A submitted Turn cannot be pre-grant. Its exact historical Create and placement
+  // still prove the Stop subject without decoding its old package as a current input.
+  const pkg =
+    attempt.deadline === null
+      ? findNamedAgentEnvironmentPackageSnapshot(
+          workspace,
+          workspace.workspaceId,
+          anchor.launchId,
+          anchor.packageSnapshotId
+        )?.snapshot
+      : undefined;
+  const preGrant =
+    !!pkg &&
+    attempt.deadline === null &&
+    !laterEffect &&
+    (attempt.operationId === null ||
+      createNanoHostInitialImageRequest(anchor, attempt.attemptId, pkg).requestId ===
+        attempt.operationId);
+  return {
+    create,
+    anchor,
+    preGrant,
+    sandboxId: nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId),
+  };
 }
 
 export type CreateReceiptSubject = NonNullable<ReturnType<typeof readCreateReceiptSubject>>;
+
+/** Off-loop async variant of {@link readCreateReceiptSubject} for control-loop callers. */
+export async function readCreateReceiptSubjectAsync(
+  coreDb: CoreDb,
+  attempt: SchedulerExecutionAttemptRecord,
+  readNative: NativeRead,
+  target: { readonly identityId: string; readonly targetId: string; readonly deploymentId: string },
+  requireOriginalPlacement = false
+): Promise<CreateReceiptSubject | null> {
+  const deferred: Parameters<typeof readCreateReceiptSubject>[5] = {};
+  readCreateReceiptSubject(coreDb, attempt, readNative, target, requireOriginalPlacement, deferred);
+  if (!deferred.resolved || !deferred.header) return null;
+  const { resolved, header } = deferred;
+  const pkg =
+    resolved.deadline === null
+      ? (
+          await findNamedAgentEnvironmentPackageSnapshotAtDataRootAsync(
+            coreDb.dataRoot,
+            resolved.workspaceId,
+            header.anchor.launchId,
+            header.anchor.packageSnapshotId
+          )
+        )?.snapshot
+      : undefined;
+  const preGrant =
+    !!pkg &&
+    resolved.deadline === null &&
+    !header.laterEffect &&
+    (resolved.operationId === null ||
+      createNanoHostInitialImageRequest(header.anchor, resolved.attemptId, pkg).requestId ===
+        resolved.operationId);
+  return {
+    create: header.create,
+    anchor: header.anchor,
+    preGrant,
+    sandboxId: nanoHostIncarnationIdFromBackendSessionId(header.anchor.backendSessionId),
+  };
+}
 
 /** Settles the original Create journal entry before any scheduler or Volume write. */
 async function settleCreateJournal(
   coreDb: CoreDb,
   create: CreateOccurrence,
-  outcome: CreateReceiptOutcome
+  outcome: CreateReceiptOutcome,
+  sharedStore?: FsStore
 ): Promise<void> {
   const { ref } = create.original;
   if (ref.execution.owner.kind !== 'workspace')
     throw new Error('NanoHost Create journal scope conflicts.');
   const scope = { dataRoot: coreDb.dataRoot, workspaceId: ref.execution.owner.workspaceId };
-  const store = new FsStore({ dataRoot: coreDb.dataRoot });
+  const store = sharedStore ?? new FsStore({ dataRoot: coreDb.dataRoot });
   const workspace = openAdmittedWorkspaceReadDb(scope.dataRoot, scope.workspaceId);
   let prepared: ReturnType<typeof prepareCreateJournalConsumption>;
   try {
@@ -229,13 +281,14 @@ type NativeCreateSettlement = {
   readonly attachment?: AdmittedWorkerStorageAttachment;
   readonly transition?: WriteNanoHostStorageTransition | undefined;
   readonly recoveryStorage?: CreateRecoveryStorage;
+  readonly store?: FsStore | undefined;
 };
 
 /** Settles the exact receipt on the original owners. Scope stays held on successor Epochs. */
 export async function settleCreateReceipt(
   input: NativeCreateSettlement & { readonly subject: CreateReceiptSubject }
 ): Promise<void> {
-  await settleCreateJournal(input.coreDb, input.subject.create, input.outcome);
+  await settleCreateJournal(input.coreDb, input.subject.create, input.outcome, input.store);
   return applyAcknowledgedCreate(input);
 }
 

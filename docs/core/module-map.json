@@ -234,6 +234,7 @@
             "openWorkspaceGenerationSqliteForWorker",
             "readWorkspaceLifecycle",
             "serverStoragePath",
+            "tryBorrowWorkspaceGenerationSqliteOnMain",
             "WorkspaceDb"
           ]
         },
@@ -283,7 +284,11 @@
         {
           "id": "P65",
           "path": "apps/nanocore/src/storage/db.ts",
-          "exports": ["openWorkspaceGenerationSqliteForWorker"]
+          "exports": [
+            "openWorkspaceGenerationSqliteForWorker",
+            "borrowWorkspaceReadDb",
+            "borrowAdmittedWorkspaceReadDb"
+          ]
         },
         {
           "id": "P70",
@@ -605,7 +610,8 @@
             "artifactImportPredecessor",
             "applyArtifactVersionCommit",
             "readArtifactVersionCommit",
-            "readArtifactVersionCommits"
+            "readArtifactVersionCommits",
+            "getWorkspaceProductReadHandle"
           ]
         },
         {
@@ -1008,7 +1014,7 @@
         {
           "id": "P29",
           "path": "apps/nanocore/src/storage/workspace-file-records.ts",
-          "exports": ["recoverArtifactVersions"]
+          "exports": ["recoverArtifactVersions", "readSnapshotRecordAsync"]
         },
         {
           "id": "P09",
@@ -1208,10 +1214,21 @@
           "id": "P60",
           "path": "apps/nanocore/src/runtime/aep-snapshot-ledger.ts",
           "exports": [
+            "AgentEnvironmentPackageSnapshotReadRecord",
+            "WorkspaceSnapshotRootRef",
             "findNamedAgentEnvironmentPackageSnapshotAtDataRoot",
+            "findNamedAgentEnvironmentPackageSnapshotAsync",
+            "findNamedAgentEnvironmentPackageSnapshotAtDataRootAsync",
+            "requireAgentEnvironmentPackageSnapshotAsync",
+            "recordAgentEnvironmentPackageSnapshotAsync",
             "sessionCompatibilityKeyFromPackage",
             "listExportableAgentEnvironmentPackageSnapshots"
           ]
+        },
+        {
+          "id": "P79",
+          "path": "apps/nanocore/src/runtime/agent-environment.ts",
+          "exports": ["resolveAgentEnvironmentPackageMetadataAsync"]
         },
         {
           "id": "P13",

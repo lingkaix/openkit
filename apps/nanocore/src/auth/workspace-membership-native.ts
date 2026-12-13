@@ -1,6 +1,7 @@
 import { existsSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { isMainThread } from 'node:worker_threads';
 import type { WorkspaceInvitation, WorkspaceMember } from '@openkit/app-api-schemas';
 import { allocateEntityId, compareCodeUnits, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
@@ -9,6 +10,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import {
   commitInSingleFileTransaction,
   openWorkspaceGenerationSqliteForWorker,
+  tryBorrowWorkspaceGenerationSqliteOnMain,
 } from '../storage/lifecycle-commit-p03.js';
 import {
   workspaceInvitations,
@@ -172,8 +174,17 @@ export function readWorkspaceMembershipSnapshotInWorker(
   selection?: WorkspaceMembershipSelection,
   dependencyFailure?: 'throw'
 ): WorkspaceMembershipSnapshot | null {
+  let borrowedMain = false;
   try {
-    const sqlite = getOrOpenWorkerReadHandle(dataRoot, workspaceId, generation);
+    let sqlite: Database.Database | null = null;
+    if (isMainThread) {
+      sqlite = tryBorrowWorkspaceGenerationSqliteOnMain(
+        generationDbPath(dataRoot, workspaceId, generation),
+        workspaceId
+      );
+      borrowedMain = sqlite !== null;
+    }
+    sqlite ??= getOrOpenWorkerReadHandle(dataRoot, workspaceId, generation);
     if (!sqlite) return null;
     const invitations =
       selection === undefined
@@ -202,7 +213,8 @@ export function readWorkspaceMembershipSnapshotInWorker(
     };
     return snapshot;
   } catch (error) {
-    if (selection === undefined) closeWorkspaceMembershipReaderHandle(dataRoot, workspaceId);
+    if (!borrowedMain && selection === undefined)
+      closeWorkspaceMembershipReaderHandle(dataRoot, workspaceId);
     if (error instanceof WorkspaceMembershipListLimit) throw error;
     if (dependencyFailure === 'throw') {
       throw new Error(`Workspace membership authority is unavailable for ${workspaceId}.`, {
@@ -212,7 +224,8 @@ export function readWorkspaceMembershipSnapshotInWorker(
     return null;
   } finally {
     // A keyed query returns copied facts. Its reader must not hold the WAL open past the writer.
-    if (selection !== undefined) closeWorkspaceMembershipReaderHandle(dataRoot, workspaceId);
+    if (!borrowedMain && selection !== undefined)
+      closeWorkspaceMembershipReaderHandle(dataRoot, workspaceId);
   }
 }
 

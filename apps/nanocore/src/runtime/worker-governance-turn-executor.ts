@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { setImmediate as yieldToMain } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   WorkspaceInputSnapshot,
@@ -95,6 +96,7 @@ import {
 } from '../storage/core-journal-native.js';
 import {
   bindWorkspaceSqlite,
+  borrowAdmittedWorkspaceReadDb,
   type CoreDb,
   openAdmittedWorkspaceReadDb,
   type WorkspaceDb,
@@ -156,7 +158,7 @@ import {
 import {
   AgentEnvironmentSnapshotReadError,
   findNamedAgentEnvironmentPackageSnapshotAtDataRoot,
-  recordAgentEnvironmentPackageSnapshot,
+  recordAgentEnvironmentPackageSnapshotAsync,
   requireAgentEnvironmentPackageSnapshot,
   sessionCompatibilityKeyFromPackage,
 } from './aep-snapshot-ledger.js';
@@ -169,11 +171,11 @@ import {
   type ResolvedAgentEnvironmentRuntimeEnvCredential,
   type ResolvedAgentEnvironmentRuntimeFileCredential,
   resolveAgentEnvironmentPackage,
-  resolveAgentEnvironmentPackageMetadata,
+  resolveAgentEnvironmentPackageMetadataAsync,
 } from './agent-environment.js';
 import {
   readOccupiedWorker,
-  readReleasedResident,
+  readReleasedResidentAsync,
   receiptWorkspace,
 } from './nanohost-attempt-records.js';
 import { publishRecoveredWorkerReport } from './worker-recovery.js';
@@ -230,7 +232,10 @@ import {
   nanoHostExactDeleteDigest,
   nanoHostIncarnationIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
-import { drainNanoHostSandboxAdmission } from './nanohost-harness.js';
+import {
+  drainNanoHostSandboxAdmission,
+  retireUnusedNanoHostSandboxTurn,
+} from './nanohost-harness.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import type { NanoHostEnvironmentRead } from './native-environment.js';
 import {
@@ -239,7 +244,7 @@ import {
   type ExecutableThreadSessionPlan,
   requireExecutableThreadSessionPlan,
   selectContinuationStorageFromSessionPlan,
-  selectThreadSessionPlan,
+  selectThreadSessionPlanAsync,
   sessionSelectionTargetFromSetup,
   type ThreadBindResident,
 } from './native-resume-selection.js';
@@ -1393,14 +1398,15 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       const { launchId, workerStorageChoice } = recycle;
       checkUnusedLaunch(launchId);
       input = { ...input, workerStorageChoice };
-      const { sessionPlan } = this.selectContinuationStorage(input, workerStorageChoice);
-      await this.requireMaterializationCapacity(launchId, input);
+      const { sessionPlan } = await this.selectContinuationStorage(input, workerStorageChoice);
+      const recyclePreview = await this.previewAgentEnvironmentPackage(launchId, input);
+      await this.requireMaterializationCapacity(launchId, input, recyclePreview);
       return {
         launchId,
         workerStorageChoice,
         currentResident: null,
         replacementRequired: false,
-        sessionCompatibilityKey: this.previewSessionCompatibilityKey(launchId, input),
+        sessionCompatibilityKey: sessionCompatibilityKeyFromPackage(recyclePreview),
         ...(sessionPlan ? { sessionPlan } : {}),
       };
     }
@@ -1410,7 +1416,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     };
     let current: ReleasedResident | null;
     try {
-      current = readReleasedResident(
+      current = await readReleasedResidentAsync(
         this.coreDb,
         scope,
         this.backend.readThreadHandleLaunch?.(scope)?.launchId,
@@ -1424,10 +1430,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         409
       );
     }
-    let { sessionPlan, workerStorageChoice } = this.selectContinuationStorage(
+    let { sessionPlan, workerStorageChoice } = await this.selectContinuationStorage(
       input,
       input.workerStorageChoice
     );
+    await yieldToMain();
     input = { ...input, ...(workerStorageChoice ? { workerStorageChoice } : {}) };
     const hasLogin = input.agentSetup.manifest.sandbox?.credentialDeclarations.some(
       (declaration) => declaration.visibility === 'runtime-token'
@@ -1531,7 +1538,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         );
       }
       checkLogin(loginReplacement ? input.freshLaunchId : current.id);
-      const verified = readReleasedResident(
+      const verified = await readReleasedResidentAsync(
         this.coreDb,
         scope,
         this.backend.readThreadHandleLaunch?.(scope)?.launchId,
@@ -1545,7 +1552,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         );
       current = verified;
       if (current.nativeHandleDigest !== null) {
-        const refreshedPlan = this.selectContinuationStorage(input, workerStorageChoice);
+        const refreshedPlan = await this.selectContinuationStorage(input, workerStorageChoice);
         sessionPlan = refreshedPlan.sessionPlan;
         workerStorageChoice = refreshedPlan.workerStorageChoice;
         input = { ...input, ...(workerStorageChoice ? { workerStorageChoice } : {}) };
@@ -1560,12 +1567,14 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           409
         );
       }
-      const sessionCompatibilityKey = this.previewSessionCompatibilityKey(
+      await yieldToMain();
+      const environmentPackage = await this.previewAgentEnvironmentPackage(
         input.freshLaunchId,
         input
       );
-      const environmentPackage = this.previewAgentEnvironmentPackage(input.freshLaunchId, input);
-      await this.requireMaterializationCapacity(input.freshLaunchId, input);
+      const sessionCompatibilityKey = sessionCompatibilityKeyFromPackage(environmentPackage);
+      await yieldToMain();
+      await this.requireMaterializationCapacity(input.freshLaunchId, input, environmentPackage);
       checkLogin(input.freshLaunchId);
       let disposition: WorkerGovernanceHarnessContinuityDisposition;
       try {
@@ -1604,20 +1613,22 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         sessionCompatibilityKey,
       };
     }
-    // A prospective Session grant must never be projected onto the predecessor.
+    await yieldToMain();
+    const currentEnvironmentPackage = loginReplacement
+      ? await this.previewAgentEnvironmentPackage(input.freshLaunchId, input)
+      : await this.previewAgentEnvironmentPackage(current.id, input);
     const currentCompatibilityKey = loginReplacement
       ? current.sessionCompatibilityKey
-      : this.previewSessionCompatibilityKey(current.id, input);
+      : sessionCompatibilityKeyFromPackage(currentEnvironmentPackage);
     if (!currentCompatibilityKey)
       throw new TurnStartValidationError(
         'recovery_required',
         'Predecessor compatibility identity is unavailable.',
         409
       );
-    const currentEnvironmentPackage = loginReplacement
-      ? this.previewAgentEnvironmentPackage(input.freshLaunchId, input)
-      : this.previewAgentEnvironmentPackage(current.id, input);
-    if (!loginReplacement) await this.requireMaterializationCapacity(current.id, input);
+    await yieldToMain();
+    if (!loginReplacement)
+      await this.requireMaterializationCapacity(current.id, input, currentEnvironmentPackage);
     checkLogin(loginReplacement ? input.freshLaunchId : current.id);
     const reuseAllowed =
       !loginReplacement &&
@@ -1657,7 +1668,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     }
     checkLogin(loginReplacement ? input.freshLaunchId : current.id);
     if (recordedDuringInspection) {
-      const refreshed = readReleasedResident(
+      const refreshed = await readReleasedResidentAsync(
         this.coreDb,
         scope,
         this.backend.readThreadHandleLaunch?.(scope)?.launchId,
@@ -1671,7 +1682,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         );
       }
       current = refreshed;
-      sessionPlan = this.selectContinuationStorage(input, workerStorageChoice).sessionPlan;
+      sessionPlan = (await this.selectContinuationStorage(input, workerStorageChoice)).sessionPlan;
     }
     const currentResident = current;
     if (reuseAllowed && workerGovernanceContinuityDisposition(disposition) === 'reusable') {
@@ -1711,8 +1722,14 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     }
     checkUnusedLaunch(input.freshLaunchId);
     checkLogin(input.freshLaunchId);
-    const freshCompatibilityKey = this.previewSessionCompatibilityKey(input.freshLaunchId, input);
-    await this.requireMaterializationCapacity(input.freshLaunchId, input);
+    await yieldToMain();
+    const freshPreviewPackage = await this.previewAgentEnvironmentPackage(
+      input.freshLaunchId,
+      input
+    );
+    const freshCompatibilityKey = sessionCompatibilityKeyFromPackage(freshPreviewPackage);
+    await yieldToMain();
+    await this.requireMaterializationCapacity(input.freshLaunchId, input, freshPreviewPackage);
     checkLogin(input.freshLaunchId);
     return {
       ...(workerStorageChoice ? { workerStorageChoice } : {}),
@@ -1784,7 +1801,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         const pkg =
           previewPackage ??
           (activePrep
-            ? this.previewAgentEnvironmentPackage(prepared.launchId, activePrep)
+            ? await this.previewAgentEnvironmentPackage(prepared.launchId, activePrep)
             : undefined);
         const retirementSelection = pkg
           ? buildSchedulerRetirementSelection(
@@ -1817,9 +1834,9 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       return recycle.workerStorageChoice;
     }
     const workspaceId = workspaceIdForOwner(input.preparation.turn.owner);
-    const verifyPreparedSessionPlan = (resident: ReleasedResident | null) => {
+    const verifyPreparedSessionPlan = async (resident: ReleasedResident | null) => {
       if (!prepared.sessionPlan) return;
-      const { sessionPlan: currentPlan } = this.selectContinuationStorage(
+      const { sessionPlan: currentPlan } = await this.selectContinuationStorage(
         input.preparation,
         prepared.workerStorageChoice ?? input.preparation.workerStorageChoice,
         prepared.sessionPlan.mode === 'bind' && resident ? bindResidentFromReleased(resident) : null
@@ -1849,9 +1866,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           prepared.sessionPlan,
           prepared.workerStorageChoice ?? input.preparation.workerStorageChoice
         )
-      : this.selectContinuationStorage(
-          input.preparation,
-          prepared.workerStorageChoice ?? input.preparation.workerStorageChoice
+      : (
+          await this.selectContinuationStorage(
+            input.preparation,
+            prepared.workerStorageChoice ?? input.preparation.workerStorageChoice
+          )
         ).workerStorageChoice;
     let preparation = {
       ...input.preparation,
@@ -1899,13 +1918,13 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       workspaceId: workspaceIdForOwner(preparation.turn.owner),
       threadId: preparation.turn.threadId,
     };
-    const current = readReleasedResident(
+    const current = await readReleasedResidentAsync(
       this.coreDb,
       scope,
       this.backend.readThreadHandleLaunch?.(scope)?.launchId,
       true
     );
-    verifyPreparedSessionPlan(current);
+    await verifyPreparedSessionPlan(current);
     if (!this.backend.prepareHarnessContinuity) {
       throw new TurnStartValidationError(
         'recovery_required',
@@ -1925,7 +1944,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         const resolvedPackage = environmentPackage
           ? environmentPackage.scope.launchId === prepared.launchId
             ? environmentPackage
-            : this.previewAgentEnvironmentPackage(prepared.launchId, preparation)
+            : await this.previewAgentEnvironmentPackage(prepared.launchId, preparation)
           : undefined;
         preparedForRetirement = preparation;
         const result = await this.backend.prepareHarnessContinuity!({
@@ -2012,14 +2031,13 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           409
         );
       }
-      const freshCompatibilityKey = this.previewSessionCompatibilityKey(
+      await yieldToMain();
+      const freshEnvironmentPackage = await this.previewAgentEnvironmentPackage(
         prepared.launchId,
         preparation
       );
-      const freshEnvironmentPackage = this.previewAgentEnvironmentPackage(
-        prepared.launchId,
-        preparation
-      );
+      const freshCompatibilityKey = sessionCompatibilityKeyFromPackage(freshEnvironmentPackage);
+      await yieldToMain();
       if (freshCompatibilityKey !== prepared.sessionCompatibilityKey) {
         throw new TurnStartValidationError(
           'recovery_required',
@@ -2027,7 +2045,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           409
         );
       }
-      await this.requireMaterializationCapacity(prepared.launchId, preparation);
+      await this.requireMaterializationCapacity(
+        prepared.launchId,
+        preparation,
+        freshEnvironmentPackage
+      );
       const disposition = await inspectBackendContinuity(
         prepared.launchId,
         freshCompatibilityKey,
@@ -2050,12 +2072,12 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             'Selected retirement revision contradicts its captured owner.',
             409
           );
-        await finalizeInput();
+        await finalizeInput(undefined, freshEnvironmentPackage);
         return { ...workerStorageChoice, expectedRevision: advance.revision };
       }
       if (typeof disposition !== 'string' && 'residentBindingRef' in disposition) {
         // The previous member is proved absent; only the Sandbox writer stays resident.
-        await finalizeInput(disposition.residentBindingRef);
+        await finalizeInput(disposition.residentBindingRef, freshEnvironmentPackage);
         return workerStorageChoice;
       }
       if (workerGovernanceContinuityDisposition(disposition) !== 'absent') {
@@ -2065,7 +2087,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           409
         );
       }
-      await finalizeInput();
+      await finalizeInput(undefined, freshEnvironmentPackage);
       return workerStorageChoice;
     }
 
@@ -2075,18 +2097,20 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         'The released run changed after scheduler dispatch.',
         409
       );
+    await yieldToMain();
+    const currentEnvironmentPackage = loginReplacement
+      ? await this.previewAgentEnvironmentPackage(prepared.launchId, preparation)
+      : await this.previewAgentEnvironmentPackage(current.id, preparation);
     const currentCompatibilityKey = loginReplacement
       ? current.sessionCompatibilityKey
-      : this.previewSessionCompatibilityKey(current.id, preparation);
+      : sessionCompatibilityKeyFromPackage(currentEnvironmentPackage);
     if (!currentCompatibilityKey)
       throw new TurnStartValidationError(
         'recovery_required',
         'Predecessor compatibility identity is unavailable.',
         409
       );
-    const currentEnvironmentPackage = loginReplacement
-      ? this.previewAgentEnvironmentPackage(prepared.launchId, preparation)
-      : this.previewAgentEnvironmentPackage(current.id, preparation);
+    await yieldToMain();
     const reuseAllowed =
       current.state === 'claimed' &&
       current.agentId === preparation.agentSetup.manifest.id &&
@@ -2104,7 +2128,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           409
         );
       }
-      await this.requireMaterializationCapacity(current.id, preparation);
+      await this.requireMaterializationCapacity(current.id, preparation, currentEnvironmentPackage);
       const disposition = await inspectBackendContinuity(
         current.id,
         currentCompatibilityKey,
@@ -2121,7 +2145,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       await finalizeInput(
         typeof disposition === 'object' && 'residentBindingRef' in disposition
           ? disposition.residentBindingRef
-          : undefined
+          : undefined,
+        currentEnvironmentPackage
       );
       return workerStorageChoice;
     }
@@ -2133,14 +2158,13 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         409
       );
     }
-    const freshCompatibilityKey = this.previewSessionCompatibilityKey(
+    await yieldToMain();
+    const freshEnvironmentPackage = await this.previewAgentEnvironmentPackage(
       prepared.launchId,
       preparation
     );
-    const freshEnvironmentPackage = this.previewAgentEnvironmentPackage(
-      prepared.launchId,
-      preparation
-    );
+    const freshCompatibilityKey = sessionCompatibilityKeyFromPackage(freshEnvironmentPackage);
+    await yieldToMain();
     if (freshCompatibilityKey !== prepared.sessionCompatibilityKey) {
       throw new TurnStartValidationError(
         'recovery_required',
@@ -2166,11 +2190,12 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         409
       );
     }
-    verifyPreparedSessionPlan(current);
+    await verifyPreparedSessionPlan(current);
     if (!prepared.sessionPlan) {
       if (
         !isDeepStrictEqual(
-          this.selectContinuationStorage(preparation, workerStorageChoice).workerStorageChoice,
+          (await this.selectContinuationStorage(preparation, workerStorageChoice))
+            .workerStorageChoice,
           workerStorageChoice
         )
       ) {
@@ -2329,30 +2354,27 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   }
 
   /** Joins one Workspace read snapshot session plan to its exact storage selection. */
-  private selectContinuationStorage(
+  private async selectContinuationStorage(
     input: PrepareLaunchForTurnInput,
     choice: SchedulerWorkerStorageChoice | undefined,
     liveResident?: ThreadBindResident | null
-  ): {
+  ): Promise<{
     readonly sessionPlan: ExecutableThreadSessionPlan | undefined;
     readonly workerStorageChoice: SchedulerWorkerStorageChoice | undefined;
-  } {
-    const workspaceDb = this.openWorkspaceDb(workspaceIdForOwner(input.turn.owner));
-    let sessionPlan: ExecutableThreadSessionPlan | undefined;
-    try {
-      sessionPlan = workspaceDb
-        ? requireExecutableThreadSessionPlan(
-            selectThreadSessionPlan(
-              input.turn.threadId,
-              sessionSelectionTargetFromSetup(input.agentSetup),
-              workspaceDb,
-              liveResident
-            )
+  }> {
+    const workspaceDb = this.coreDb
+      ? borrowAdmittedWorkspaceReadDb(this.coreDb.dataRoot, workspaceIdForOwner(input.turn.owner))
+      : null;
+    const sessionPlan: ExecutableThreadSessionPlan | undefined = workspaceDb
+      ? requireExecutableThreadSessionPlan(
+          await selectThreadSessionPlanAsync(
+            input.turn.threadId,
+            sessionSelectionTargetFromSetup(input.agentSetup),
+            workspaceDb,
+            liveResident
           )
-        : undefined;
-    } finally {
-      workspaceDb?.sqlite.close();
-    }
+        )
+      : undefined;
     const readStorageRevision = (storageRef: string) =>
       this.coreDb
         ? (requireNanoHostObservation(
@@ -2374,7 +2396,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   /** Rejects admission when the current NanoHost target cannot host the resolved package. */
   private async requireMaterializationCapacity(
     launchId: string,
-    input: PrepareLaunchForTurnInput
+    input: PrepareLaunchForTurnInput,
+    previewPackage?: AgentEnvironmentPackagePreview
   ): Promise<void> {
     if (!this.backend.inspectMaterializationCapacity) {
       return;
@@ -2382,7 +2405,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     let capacity: 'available' | 'capacity-saturated';
     try {
       capacity = await this.backend.inspectMaterializationCapacity(
-        this.previewAgentEnvironmentPackage(launchId, input)
+        previewPackage ?? (await this.previewAgentEnvironmentPackage(launchId, input))
       );
     } catch (cause) {
       if (cause instanceof WorkerGovernanceCapacityUnavailableError) throw cause;
@@ -2452,26 +2475,21 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     }
   }
 
-  /** Computes the metadata-only compatibility key used by admission and full launch. */
-  private previewSessionCompatibilityKey(
-    launchId: string,
-    input: PrepareLaunchForTurnInput
-  ): string {
-    return sessionCompatibilityKeyFromPackage(this.previewAgentEnvironmentPackage(launchId, input));
-  }
-
   /** Reads durable admission before preview or dispatch; missing history cannot become default-off. */
   private requireTurnCaptureCoverage(
     turn: Pick<import('@openkit/protocol').Turn, 'owner' | 'threadId' | 'id'>
   ) {
-    const workspaceDb = this.openWorkspaceDb(workspaceIdForOwner(turn.owner));
-    if (!workspaceDb)
+    if (!this.coreDb)
       throw new TurnStartValidationError(
         'recovery_required',
         'Worker capture admission is not durable.',
         409
       );
     try {
+      const workspaceDb = borrowAdmittedWorkspaceReadDb(
+        this.coreDb.dataRoot,
+        workspaceIdForOwner(turn.owner)
+      );
       const binding = readWorkObservationTurnBinding(workspaceDb, {
         threadId: turn.threadId,
         turnId: turn.id,
@@ -2484,8 +2502,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         'Worker capture admission is unavailable.',
         409
       );
-    } finally {
-      workspaceDb.sqlite.close();
     }
   }
 
@@ -2504,17 +2520,17 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   }
 
   /** Resolves one complete secret-free AEP for admission without backend or Store effects. */
-  private previewAgentEnvironmentPackage(
+  private async previewAgentEnvironmentPackage(
     launchId: string,
     input: PrepareLaunchForTurnInput
-  ): AgentEnvironmentPackagePreview {
+  ): Promise<AgentEnvironmentPackagePreview> {
     this.recheckPreparedLogin(input, launchId);
     const preparedSnapshot =
       this.coreDb && input.attemptId && input.turn.status === 'running'
         ? requireSchedulerExecutionAttempt(this.coreDb, input.attemptId).inputRef
         : null;
     const resolvePackage = (workSlotRef: string) =>
-      resolveAgentEnvironmentPackageMetadata({
+      resolveAgentEnvironmentPackageMetadataAsync({
         launchId,
         ...(preparedSnapshot ? { packageSnapshotId: preparedSnapshot } : {}),
         agentSetup: input.agentSetup,
@@ -2548,11 +2564,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       responsibleUserIdForActor(input.turn.triggerActor),
       this.readNanoHostEnvironment
     );
-    const planned = resolvePackage(plannedWorkSlotRef);
+    const planned = await resolvePackage(plannedWorkSlotRef);
     if (input.workerStorageChoice) return planned;
     const residentWorkSlotRef = this.resolveResidentWorkerStorageWorkSlotRef?.(planned);
     return residentWorkSlotRef && residentWorkSlotRef !== plannedWorkSlotRef
-      ? resolvePackage(residentWorkSlotRef)
+      ? await resolvePackage(residentWorkSlotRef)
       : planned;
   }
 
@@ -3787,12 +3803,19 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       };
       // This inexpensive recheck is a snapshot; materialize owns the final capacity decision.
       // Publication precedes every incoming reservation or effect.
-      await this.requireMaterializationCapacity(resolvedLaunchId, launchPreparation);
-      const launchEnvironmentPackage = this.previewAgentEnvironmentPackage(
+      await yieldToMain();
+      const launchEnvironmentPackage = await this.previewAgentEnvironmentPackage(
         resolvedLaunchId,
         launchPreparation
       );
+      await yieldToMain();
+      await this.requireMaterializationCapacity(
+        resolvedLaunchId,
+        launchPreparation,
+        launchEnvironmentPackage
+      );
       const launchCompatibilityKey = sessionCompatibilityKeyFromPackage(launchEnvironmentPackage);
+      await yieldToMain();
       if (
         context.sessionCompatibilityKey &&
         context.sessionCompatibilityKey !== launchCompatibilityKey
@@ -3808,7 +3831,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         workspaceId: workspaceIdForOwner(turn.owner),
         threadId: turn.threadId,
       };
-      existingResident = readReleasedResident(
+      existingResident = await readReleasedResidentAsync(
         this.coreDb,
         residentScope,
         this.backend.readThreadHandleLaunch?.(residentScope)?.launchId
@@ -3860,7 +3883,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           }
         } else {
           sessionPlan = requireExecutableThreadSessionPlan(
-            selectThreadSessionPlan(
+            await selectThreadSessionPlanAsync(
               turn.threadId,
               selectedTarget,
               workspaceDb,
@@ -3964,6 +3987,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       const runtimeFileCredentials: ResolvedAgentEnvironmentRuntimeFileCredential[] = [];
       const credentialReceipts: CreateVaultInjectionReceiptInput[] = [];
       this.recheckPreparedLogin(launchPreparation, resolvedLaunchId);
+      await yieldToMain();
       const resolvedEnvironmentPackage = await resolveAgentEnvironmentPackage({
         captureCoverage,
         ...(this.readRuntimeConfig ? { readRuntimeConfig: this.readRuntimeConfig } : {}),
@@ -4121,12 +4145,14 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             launchContext.harnessLoginSelection?.threadLogin?.referenceId ?? null
           );
         }
+        await yieldToMain();
         if (workspaceDb) {
-          recordAgentEnvironmentPackageSnapshot(workspaceDb, {
+          await recordAgentEnvironmentPackageSnapshotAsync(workspaceDb, {
             createdAt: preparedWorkerContext ? timestamp : this.currentTime(),
             environmentPackage: launchPackage,
           });
         }
+        await yieldToMain();
         if (workspaceDb)
           await bindWorkerCheckpointToPreparedSession({
             coreDb: this.coreDb!,
@@ -4420,6 +4446,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         (recycle || !existingResident) && runtimeFileCredentials.length > 0
           ? () => deliverPreparedBindings(runtimeFileCredentials)
           : undefined;
+      await yieldToMain();
       await this.backend.prepareLaunch(
         materialization,
         workspaceDb,
@@ -6175,8 +6202,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           hasLiveSandboxTurnReservation(sqlite, attempt.attemptId)
         );
         if (hasLiveReservation.state === 'ready' && hasLiveReservation.value) {
-          await this.nanoHostHarnessWriter().harnessLifecycle({
-            kind: 'sandbox.retire-unused-turn',
+          await retireUnusedNanoHostSandboxTurn(this.nanoHostHarnessWriter(), {
             attemptId: attempt.attemptId,
             timestamp: this.currentTime(),
           });
@@ -7467,127 +7493,122 @@ export async function beginWorkerTurnJournalStep(
     additionalAuthorityRef?: string;
   }
 ): Promise<ExecutionJournalIntent> {
-  const workspaceDb = openAdmittedWorkspaceReadDb(
+  const workspaceDb = borrowAdmittedWorkspaceReadDb(
     workspaceScope.dataRoot,
     workspaceScope.workspaceId
   );
-  let intent: ExecutionJournalIntent;
-  try {
-    const original = await readWorkerTurnJournalObligation(
-      workspaceDb,
-      turnId,
-      'materialize',
-      correlation?.attemptId
-        ? { attemptId: correlation.attemptId }
-        : carriage?.bindingRef
-          ? { bindingRef: carriage.bindingRef }
-          : undefined
-    );
-    const { root, invocation } = original;
-    if (root.phase === 'closed') throw new Error('Worker journal execution is already closed.');
-    const parent = correlation?.parent;
-    const inspected = correlation?.inspectedStep
-      ? await original.reader.readInvocation(correlation.inspectedStep)
-      : undefined;
-    const inspectedSpan = inspected
-      ? (await original.reader.readEndedSteps(inspected.ref.execution)).find(
-          (step) => step.ref.stepId === inspected.ref.stepId
-        )?.span
-      : undefined;
-    const selectedCarriage = carriage ?? { ...invocation.carriage, operation: `worker.${kind}` };
-    let deadlineUnixNano = correlation
-      ? correlation.deadline === null
-        ? null
-        : BigInt(Date.parse(correlation.deadline)) * 1_000_000n
-      : invocation.control.deadlineUnixNano;
-    // Execution work cannot acquire a later expiry than its originally admitted Turn.
-    // Cleanup and receipt consumption have their separately bounded invocation allowance.
-    if (
-      !['inspect-cleanup', 'consume-receipt', 'cancel'].includes(kind) &&
-      invocation.control.deadlineUnixNano !== null &&
-      (deadlineUnixNano === null || deadlineUnixNano > invocation.control.deadlineUnixNano)
-    )
-      deadlineUnixNano = invocation.control.deadlineUnixNano;
-    const span = {
-      ...original.span,
-      spanId: randomBytes(8).toString('hex'),
-      startTimeUnixNano: BigInt(Date.now()) * 1_000_000n,
-      endTimeUnixNano: null,
-      name: `worker.${kind}`,
-      parentSpanId: parent?.span.spanId ?? root.span.spanId,
-      status: { code: 'UNSET' as const },
-      events: [],
-      links: inspectedSpan
-        ? [
-            {
-              traceId: inspectedSpan.traceId,
-              spanId: inspectedSpan.spanId,
-              flags: inspectedSpan.flags,
-              attributes: [],
-              droppedAttributesCount: 0,
-            },
-          ]
-        : [],
-    };
-    intent = {
-      execution: {
-        ref: root.ref,
-        definitionVersion: root.definitionVersion,
-        workId: root.workId,
-        fingerprint: root.fingerprint,
-        exclusionRefs: root.exclusionRefs,
-        span: { ...root.span, endTimeUnixNano: null },
-      },
-      stepId: randomUUID(),
-      parentStepId: parent?.stepId ?? null,
-      control: {
-        ...invocation.control,
+  const original = await readWorkerTurnJournalObligation(
+    workspaceDb,
+    turnId,
+    'materialize',
+    correlation?.attemptId
+      ? { attemptId: correlation.attemptId }
+      : carriage?.bindingRef
+        ? { bindingRef: carriage.bindingRef }
+        : undefined
+  );
+  const { root, invocation } = original;
+  if (root.phase === 'closed') throw new Error('Worker journal execution is already closed.');
+  const parent = correlation?.parent;
+  const inspected = correlation?.inspectedStep
+    ? await original.reader.readInvocation(correlation.inspectedStep)
+    : undefined;
+  const inspectedSpan = inspected
+    ? (await original.reader.readEndedSteps(inspected.ref.execution)).find(
+        (step) => step.ref.stepId === inspected.ref.stepId
+      )?.span
+    : undefined;
+  const selectedCarriage = carriage ?? { ...invocation.carriage, operation: `worker.${kind}` };
+  let deadlineUnixNano = correlation
+    ? correlation.deadline === null
+      ? null
+      : BigInt(Date.parse(correlation.deadline)) * 1_000_000n
+    : invocation.control.deadlineUnixNano;
+  // Execution work cannot acquire a later expiry than its originally admitted Turn.
+  // Cleanup and receipt consumption have their separately bounded invocation allowance.
+  if (
+    !['inspect-cleanup', 'consume-receipt', 'cancel'].includes(kind) &&
+    invocation.control.deadlineUnixNano !== null &&
+    (deadlineUnixNano === null || deadlineUnixNano > invocation.control.deadlineUnixNano)
+  )
+    deadlineUnixNano = invocation.control.deadlineUnixNano;
+  const span = {
+    ...original.span,
+    spanId: randomBytes(8).toString('hex'),
+    startTimeUnixNano: BigInt(Date.now()) * 1_000_000n,
+    endTimeUnixNano: null,
+    name: `worker.${kind}`,
+    parentSpanId: parent?.span.spanId ?? root.span.spanId,
+    status: { code: 'UNSET' as const },
+    events: [],
+    links: inspectedSpan
+      ? [
+          {
+            traceId: inspectedSpan.traceId,
+            spanId: inspectedSpan.spanId,
+            flags: inspectedSpan.flags,
+            attributes: [],
+            droppedAttributesCount: 0,
+          },
+        ]
+      : [],
+  };
+  const intent: ExecutionJournalIntent = {
+    execution: {
+      ref: root.ref,
+      definitionVersion: root.definitionVersion,
+      workId: root.workId,
+      fingerprint: root.fingerprint,
+      exclusionRefs: root.exclusionRefs,
+      span: { ...root.span, endTimeUnixNano: null },
+    },
+    stepId: randomUUID(),
+    parentStepId: parent?.stepId ?? null,
+    control: {
+      ...invocation.control,
+      kind,
+      operationId: selectedCarriage.requestId,
+      fingerprint: commandInputHash({
+        execution: root.fingerprint,
         kind,
-        operationId: selectedCarriage.requestId,
-        fingerprint: commandInputHash({
-          execution: root.fingerprint,
-          kind,
-          carriage: selectedCarriage,
-        }),
-        ...(correlation?.target !== undefined ? { target: correlation.target } : {}),
-        ...(correlation?.inputRefs === undefined ? {} : { inputRefs: correlation.inputRefs }),
-        ...(correlation?.additionalAuthorityRef === undefined
-          ? {}
-          : {
-              authorityRefs: [
-                ...invocation.control.authorityRefs,
-                correlation.additionalAuthorityRef,
-              ],
-            }),
-        invocationId: randomUUID(),
-        outputRefs: [],
-        ...(correlation
-          ? {
-              operationId: correlation.operationId,
-              deadlineUnixNano,
-            }
-          : {}),
-      },
-      parent: parent
+        carriage: selectedCarriage,
+      }),
+      ...(correlation?.target !== undefined ? { target: correlation.target } : {}),
+      ...(correlation?.inputRefs === undefined ? {} : { inputRefs: correlation.inputRefs }),
+      ...(correlation?.additionalAuthorityRef === undefined
+        ? {}
+        : {
+            authorityRefs: [
+              ...invocation.control.authorityRefs,
+              correlation.additionalAuthorityRef,
+            ],
+          }),
+      invocationId: randomUUID(),
+      outputRefs: [],
+      ...(correlation
         ? {
-            ref: { execution: parent.execution.ref, stepId: parent.stepId },
-            deadlineUnixNano: parent.control.deadlineUnixNano,
+            operationId: correlation.operationId,
+            deadlineUnixNano,
           }
-        : null,
-      carriage: selectedCarriage,
-      inspectedStep: correlation?.inspectedStep ?? null,
-      span,
-    };
-    if (
-      parent?.control.deadlineUnixNano !== null &&
-      parent?.control.deadlineUnixNano !== undefined &&
-      (intent.control.deadlineUnixNano === null ||
-        intent.control.deadlineUnixNano > parent.control.deadlineUnixNano)
-    )
-      throw new Error('Worker child invocation cannot renew its original parent allowance.');
-  } finally {
-    workspaceDb.sqlite.close();
-  }
+        : {}),
+    },
+    parent: parent
+      ? {
+          ref: { execution: parent.execution.ref, stepId: parent.stepId },
+          deadlineUnixNano: parent.control.deadlineUnixNano,
+        }
+      : null,
+    carriage: selectedCarriage,
+    inspectedStep: correlation?.inspectedStep ?? null,
+    span,
+  };
+  if (
+    parent?.control.deadlineUnixNano !== null &&
+    parent?.control.deadlineUnixNano !== undefined &&
+    (intent.control.deadlineUnixNano === null ||
+      intent.control.deadlineUnixNano > parent.control.deadlineUnixNano)
+  )
+    throw new Error('Worker child invocation cannot renew its original parent allowance.');
   await store.writeWorkspaceExecutionJournalIntent(workspaceScope.workspaceId, intent);
   return intent;
 }
@@ -7601,68 +7622,63 @@ export async function endWorkerTurnJournalStep(
   outputRefs: readonly string[] = [],
   consumeIntent?: ExecutionJournalIntent
 ): Promise<void> {
-  const workspaceDb = openAdmittedWorkspaceReadDb(
+  const workspaceDb = borrowAdmittedWorkspaceReadDb(
     workspaceScope.dataRoot,
     workspaceScope.workspaceId
   );
-  let settlement: Parameters<FsStore['settleWorkspaceExecutionJournalStep']>[1];
-  try {
-    const { root, reader } = await readWorkerTurnJournal(workspaceDb, intent.execution.workId);
-    const { control, parent, carriage, inspectedStep } = intent;
-    const ref = { execution: root.ref, stepId: intent.stepId };
-    // A reservation request advancing after this read makes the settlement revision stale.
-    if (
-      control.kind === 'materialize' &&
-      carriage.operation === 'sandbox.create' &&
-      !isDeepStrictEqual(
-        control.authorityRefs,
-        (await reader.readInvocation(ref)).control.authorityRefs
-      )
+  const { root, reader } = await readWorkerTurnJournal(workspaceDb, intent.execution.workId);
+  const { control, parent, carriage, inspectedStep } = intent;
+  const ref = { execution: root.ref, stepId: intent.stepId };
+  // A reservation request advancing after this read makes the settlement revision stale.
+  if (
+    control.kind === 'materialize' &&
+    carriage.operation === 'sandbox.create' &&
+    !isDeepStrictEqual(
+      control.authorityRefs,
+      (await reader.readInvocation(ref)).control.authorityRefs
     )
-      throw new Error('NanoHost Create reservation changed before settlement.');
-    const acknowledgedHarnessWait =
-      control.operationId === null &&
-      parent === null &&
-      inspectedStep === null &&
-      state === 'completed' &&
-      outputRefs.length === 1 &&
-      /^worker\.(?:session\.(?:open|inspect|close)|turn\.(?:start|steer|interrupt))\.wait$/.test(
-        carriage.operation
-      );
-    const observedCommand =
-      control.operationId !== null &&
-      [
-        'open-session',
-        'inspect-session',
-        'deliver-start',
-        'deliver-steer',
-        'collect',
-        'consume-receipt',
-      ].includes(control.kind);
-    const observedChild =
-      root.phase === 'open' &&
-      control.attemptId !== null &&
-      (observedCommand || acknowledgedHarnessWait)
-        ? { control, parent, carriage, inspectedStep }
-        : undefined;
-    settlement = {
-      ref,
-      expectedExecutionRevision: root.revision,
-      state,
-      outputRefs,
-      span: {
-        ...intent.span,
-        endTimeUnixNano: BigInt(Date.now()) * 1_000_000n,
-        status: { code: state === 'completed' ? 'OK' : 'ERROR' },
-      },
-      nextPhase: root.phase,
-      terminalCause: root.terminalCause,
-      exclusionRefs: root.exclusionRefs,
-      ...(observedChild ? { observedChild } : {}),
-    };
-  } finally {
-    workspaceDb.sqlite.close();
-  }
+  )
+    throw new Error('NanoHost Create reservation changed before settlement.');
+  const acknowledgedHarnessWait =
+    control.operationId === null &&
+    parent === null &&
+    inspectedStep === null &&
+    state === 'completed' &&
+    outputRefs.length === 1 &&
+    /^worker\.(?:session\.(?:open|inspect|close)|turn\.(?:start|steer|interrupt))\.wait$/.test(
+      carriage.operation
+    );
+  const observedCommand =
+    control.operationId !== null &&
+    [
+      'open-session',
+      'inspect-session',
+      'deliver-start',
+      'deliver-steer',
+      'collect',
+      'consume-receipt',
+    ].includes(control.kind);
+  const observedChild =
+    root.phase === 'open' &&
+    control.attemptId !== null &&
+    (observedCommand || acknowledgedHarnessWait)
+      ? { control, parent, carriage, inspectedStep }
+      : undefined;
+  const settlement: Parameters<FsStore['settleWorkspaceExecutionJournalStep']>[1] = {
+    ref,
+    expectedExecutionRevision: root.revision,
+    state,
+    outputRefs,
+    span: {
+      ...intent.span,
+      endTimeUnixNano: BigInt(Date.now()) * 1_000_000n,
+      status: { code: state === 'completed' ? 'OK' : 'ERROR' },
+    },
+    nextPhase: root.phase,
+    terminalCause: root.terminalCause,
+    exclusionRefs: root.exclusionRefs,
+    ...(observedChild ? { observedChild } : {}),
+  };
   await store.settleWorkspaceExecutionJournalStep(
     workspaceScope.workspaceId,
     settlement,

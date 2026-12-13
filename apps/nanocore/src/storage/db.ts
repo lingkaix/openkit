@@ -24,6 +24,7 @@ import { BootConfigError } from '../config/mode.js';
 import { configureOwnedSqlite } from './control-store.js';
 import {
   bindWorkspaceProductReaderResetHook,
+  getWorkspaceProductReadHandle,
   openControlStoreProductReadHandle,
   ownMainScopeReadHandle,
 } from './control-store-product-records.js';
@@ -804,6 +805,34 @@ export function tryOpenImmutableArchivedWorkspaceDb(
 export function openAdmittedWorkspaceReadDb(dataRoot: string, workspaceId: string): WorkspaceDb {
   assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
   return openWorkspaceReadDb(dataRoot, workspaceId);
+}
+
+/** Borrows the retained Main Workspace product read handle for one synchronous read; never close it. */
+export function borrowWorkspaceReadDb(dataRoot: string, workspaceId: string): WorkspaceDb {
+  const reader = getWorkspaceProductReadHandle(workspaceDbPath(dataRoot, workspaceId), {
+    kind: 'workspace',
+    workspaceId,
+  });
+  return bindWorkspaceSqlite(reader.sqlite, dataRoot, workspaceId);
+}
+
+/** Borrows an exact Workspace generation's retained Main product reader, or null when unavailable. */
+export function tryBorrowWorkspaceGenerationSqliteOnMain(
+  path: string,
+  workspaceId: string
+): Database.Database | null {
+  if (!isMainThread) return null;
+  try {
+    return getWorkspaceProductReadHandle(path, { kind: 'workspace', workspaceId }).sqlite;
+  } catch {
+    return null;
+  }
+}
+
+/** Borrows the retained Main Workspace product read handle for one synchronous admitted read; never close it. */
+export function borrowAdmittedWorkspaceReadDb(dataRoot: string, workspaceId: string): WorkspaceDb {
+  assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
+  return borrowWorkspaceReadDb(dataRoot, workspaceId);
 }
 
 /** Opens an existing Workspace database after the current boot already verified its layout. */

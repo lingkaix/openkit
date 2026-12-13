@@ -14,8 +14,8 @@ import type { HarnessLoginReplacement } from '../operation-contract.js';
 import { TurnStartValidationError } from '../operation-error.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import {
+  borrowAdmittedWorkspaceReadDb,
   type CoreDb,
-  openAdmittedWorkspaceReadDb,
   readWorkspaceLifecycle,
   type WorkspaceDb,
 } from '../storage/db.js';
@@ -158,12 +158,8 @@ export function assertPreparedHarnessLoginThread(
 }
 
 function readLogin(coreDb: CoreDb, input: PrepareLaunchForTurnInput): HarnessLoginThreadRead {
-  const db = openAdmittedWorkspaceReadDb(coreDb.dataRoot, workspaceIdForOwner(input.turn.owner));
-  try {
-    return readHarnessLoginThread(db, input.turn.threadId);
-  } finally {
-    db.sqlite.close();
-  }
+  const db = borrowAdmittedWorkspaceReadDb(coreDb.dataRoot, workspaceIdForOwner(input.turn.owner));
+  return readHarnessLoginThread(db, input.turn.threadId);
 }
 
 /** A fixed refusal never exposes private inventory or silently retries another candidate. */

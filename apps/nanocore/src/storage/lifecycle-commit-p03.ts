@@ -6,6 +6,7 @@ import {
   openWorkspaceGenerationSqliteForWorker,
   readWorkspaceLifecycle,
   serverStoragePath,
+  tryBorrowWorkspaceGenerationSqliteOnMain,
   type WorkspaceDb,
 } from './db.js';
 
@@ -14,6 +15,7 @@ export {
   openWorkspaceGenerationSqliteForWorker,
   readWorkspaceLifecycle,
   serverStoragePath,
+  tryBorrowWorkspaceGenerationSqliteOnMain,
   type WorkspaceDb,
 };
 

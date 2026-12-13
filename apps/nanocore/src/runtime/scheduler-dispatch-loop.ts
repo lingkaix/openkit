@@ -39,6 +39,8 @@ import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { admitCoreScheduler } from '../storage/control-store-admission.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import {
+  borrowAdmittedWorkspaceReadDb,
+  borrowWorkspaceReadDb,
   type CoreDb,
   listExistingWorkspaceDatabaseScopes,
   openAdmittedWorkspaceReadDb,
@@ -365,93 +367,89 @@ function schedulerEntryPublicationComplete(
     if (error instanceof StoreRecordNotFoundError) return false;
     throw error;
   }
-  const workspaceDb = openWorkspaceReadDb(input.coreDb.dataRoot, entry.workspaceId);
-  try {
-    if (running) {
-      const prior = readReleasedSandboxRefusalPredecessor(input.coreDb, entry);
-      return (
-        !!prior &&
-        readTurnSandboxRun(workspaceDb.sqlite, entry)?.reservation.attemptId === prior.attemptId
-      );
-    }
-    if (entry.triggerActor.kind === 'automation') {
-      const r = acceptedOccurrence(workspaceDb, entry);
-      if (!r || recurringTurnPublicationIssue(input.coreDb, input.store, entry)) return false;
-      if (r.source.kind === 'event') {
-        const sourceThreadId = input.store.getThread(
-          entry.workspaceId,
-          entry.threadId
-        ).parentThreadId;
-        if (!sourceThreadId) return false;
-        const entries = listSchedulerAdmissionEntriesForTurn(input.coreDb, {
-          workspaceId: entry.workspaceId,
-          threadId: sourceThreadId,
-          turnId: r.source.sourceTurnId,
-        });
-        if (entries.length !== 1) return false;
-        const poll = acceptedOccurrence(workspaceDb, entries[0]!);
-        if (
-          poll?.source.kind !== 'slot' ||
-          poll.scheduleId !== r.scheduleId ||
-          poll.definitionRevision !== r.definitionRevision ||
-          poll.generation !== r.generation
-        )
-          return false;
-        return { sourceThreadId };
-      }
-      return true;
-    }
-    const receipts = workspaceDb.sqlite
-      .prepare(
-        'SELECT response_id AS responseId, response_json AS responseJson FROM idempotency_requests WHERE request_id = ?'
+  const workspaceDb = borrowWorkspaceReadDb(input.coreDb.dataRoot, entry.workspaceId);
+  if (running) {
+    const prior = readReleasedSandboxRefusalPredecessor(input.coreDb, entry);
+    return (
+      !!prior &&
+      readTurnSandboxRun(workspaceDb.sqlite, entry)?.reservation.attemptId === prior.attemptId
+    );
+  }
+  if (entry.triggerActor.kind === 'automation') {
+    const r = acceptedOccurrence(workspaceDb, entry);
+    if (!r || recurringTurnPublicationIssue(input.coreDb, input.store, entry)) return false;
+    if (r.source.kind === 'event') {
+      const sourceThreadId = input.store.getThread(
+        entry.workspaceId,
+        entry.threadId
+      ).parentThreadId;
+      if (!sourceThreadId) return false;
+      const entries = listSchedulerAdmissionEntriesForTurn(input.coreDb, {
+        workspaceId: entry.workspaceId,
+        threadId: sourceThreadId,
+        turnId: r.source.sourceTurnId,
+      });
+      if (entries.length !== 1) return false;
+      const poll = acceptedOccurrence(workspaceDb, entries[0]!);
+      if (
+        poll?.source.kind !== 'slot' ||
+        poll.scheduleId !== r.scheduleId ||
+        poll.definitionRevision !== r.definitionRevision ||
+        poll.generation !== r.generation
       )
-      .all(entry.requestId) as Array<{ responseId: string; responseJson: string | null }>;
-    if (
-      receipts.some(
-        (receipt) =>
-          receipt.responseId === entry.turnId ||
-          (receipt.responseJson &&
-            JSON.parse(receipt.responseJson)?.downstream?.turnId === entry.turnId)
-      )
+        return false;
+      return { sourceThreadId };
+    }
+    return true;
+  }
+  const receipts = workspaceDb.sqlite
+    .prepare(
+      'SELECT response_id AS responseId, response_json AS responseJson FROM idempotency_requests WHERE request_id = ?'
     )
-      return true;
-    const reviewReceipts = workspaceDb.sqlite
-      .prepare(`SELECT review.decision_request_id AS decisionRequestId FROM artifact_reviews AS review
+    .all(entry.requestId) as Array<{ responseId: string; responseJson: string | null }>;
+  if (
+    receipts.some(
+      (receipt) =>
+        receipt.responseId === entry.turnId ||
+        (receipt.responseJson &&
+          JSON.parse(receipt.responseJson)?.downstream?.turnId === entry.turnId)
+    )
+  )
+    return true;
+  const reviewReceipts = workspaceDb.sqlite
+    .prepare(`SELECT review.decision_request_id AS decisionRequestId FROM artifact_reviews AS review
       JOIN idempotency_requests AS receipt ON receipt.request_id = review.decision_request_id
         AND receipt.command_name = 'artifact.review.decide' AND receipt.response_kind = 'artifact_review'
         AND receipt.response_id = review.review_id
       WHERE review.workspace_id = ? AND review.source_thread_id = ? AND review.follow_up_turn_id = ?
         AND review.source_agent_id = ?`)
-      .all(entry.workspaceId, entry.threadId, entry.turnId, entry.requestedAgentId) as Array<{
-      decisionRequestId: string;
-    }>;
-    if (
-      reviewReceipts.some(
-        (receipt) =>
-          deriveArtifactReviewWorkerRequestId(receipt.decisionRequestId) === entry.requestId
-      )
+    .all(entry.workspaceId, entry.threadId, entry.turnId, entry.requestedAgentId) as Array<{
+    decisionRequestId: string;
+  }>;
+  if (
+    reviewReceipts.some(
+      (receipt) =>
+        deriveArtifactReviewWorkerRequestId(receipt.decisionRequestId) === entry.requestId
     )
-      return true;
-    if (readAssistantTaskHandoffSource(input.store, workspaceDb, { ...entry, turnInput }))
-      return true;
-    if (activationPublicationComplete(input, entry, turnInput)) return true;
-    const checkpoint = workspaceDb.sqlite
-      .prepare(
-        'SELECT goal_id AS goalId, task_id AS taskId FROM worker_turn_checkpoints WHERE workspace_id = ? AND thread_id = ? AND turn_id = ? AND request_id = ?'
-      )
-      .get(entry.workspaceId, entry.threadId, entry.turnId, entry.requestId) as
-      | { goalId: string | null; taskId: string | null }
-      | undefined;
-    if (checkpoint?.goalId && checkpoint.taskId) return true;
-    const outcome = workspaceDb.sqlite
-      .prepare(
-        "SELECT schema_version AS schemaVersion FROM pending_requests WHERE workspace_id = ? AND thread_id = ? AND delivery_turn_id = ? AND delivery_cause = 'outcome' LIMIT 1"
-      )
-      .get(entry.workspaceId, entry.threadId, entry.turnId);
-    return outcome ? readRetainedV1(outcome, () => true) : false;
-  } finally {
-    workspaceDb.sqlite.close();
-  }
+  )
+    return true;
+  if (readAssistantTaskHandoffSource(input.store, workspaceDb, { ...entry, turnInput }))
+    return true;
+  if (activationPublicationComplete(input, entry, turnInput)) return true;
+  const checkpoint = workspaceDb.sqlite
+    .prepare(
+      'SELECT goal_id AS goalId, task_id AS taskId FROM worker_turn_checkpoints WHERE workspace_id = ? AND thread_id = ? AND turn_id = ? AND request_id = ?'
+    )
+    .get(entry.workspaceId, entry.threadId, entry.turnId, entry.requestId) as
+    | { goalId: string | null; taskId: string | null }
+    | undefined;
+  if (checkpoint?.goalId && checkpoint.taskId) return true;
+  const outcome = workspaceDb.sqlite
+    .prepare(
+      "SELECT schema_version AS schemaVersion FROM pending_requests WHERE workspace_id = ? AND thread_id = ? AND delivery_turn_id = ? AND delivery_cause = 'outcome' LIMIT 1"
+    )
+    .get(entry.workspaceId, entry.threadId, entry.turnId);
+  return outcome ? readRetainedV1(outcome, () => true) : false;
 }
 
 /** Resolves the existing administrator-home activation receipt and immutable result for its queued successor. */
@@ -670,8 +668,7 @@ async function dispatchSchedulerAdmission(
     const current = requireSchedulerAdmissionEntry(input.coreDb, entry.queueEntryId);
     assertAgentWorkNotPaused(input.agentWorkPaused?.());
     if (!currentSchedulerDispatchAuthority(input, current, sourceThreadId)) throw authorityDenial;
-    const admittedDb = openAdmittedWorkspaceReadDb(input.coreDb.dataRoot, entry.workspaceId);
-    admittedDb.sqlite.close();
+    borrowAdmittedWorkspaceReadDb(input.coreDb.dataRoot, entry.workspaceId);
     const handle = await startTurn({
       assertAgentWorkAvailable: () => assertAgentWorkNotPaused(input.agentWorkPaused?.()),
       onMaterialization: () => {

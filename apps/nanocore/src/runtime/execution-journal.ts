@@ -1034,9 +1034,13 @@ function readRoot(db: CoreDb | WorkspaceDb, ref: ExecutionJournalRef): Execution
 export { readRoot as readExecutionJournalRoot };
 
 /** Decodes retained step facts without interpreting diagnostic values as control authority. */
-function storedStep(db: CoreDb | WorkspaceDb, ref: ExecutionStepRef) {
+function storedStep(
+  db: CoreDb | WorkspaceDb,
+  ref: ExecutionStepRef,
+  preloadedRoot?: ExecutionJournalExecution
+) {
   stepRefSchema.parse(ref);
-  const root = readRoot(db, ref.execution);
+  const root = preloadedRoot ?? readRoot(db, ref.execution);
   const row = stepRowSchema.parse(
     db.sqlite
       .prepare('SELECT * FROM control_execution_steps WHERE execution_id = ? AND step_id = ?')
@@ -1247,8 +1251,12 @@ export function readUnusedWorkerTurnJournal(
 }
 
 /** Reads an ended step with its original root span identity; open intents are not exportable. */
-function endedStep(db: CoreDb | WorkspaceDb, ref: ExecutionStepRef): EndedExecutionStep {
-  const stored = storedStep(db, ref);
+function endedStep(
+  db: CoreDb | WorkspaceDb,
+  ref: ExecutionStepRef,
+  preloadedRoot?: ExecutionJournalExecution
+): EndedExecutionStep {
+  const stored = storedStep(db, ref, preloadedRoot);
   if (stored.row.state === 'intent' || stored.span.endTimeUnixNano === null)
     throw new Error('Execution step has not ended.');
   return {
@@ -1270,7 +1278,7 @@ export function readExecutionJournalLinkedInspections(
 ) {
   const owner = ref.execution.owner;
   requireScope(db, owner);
-  storedStep(db, ref);
+  const root = storedStep(db, ref).root;
   const rows = db.sqlite
     .prepare(
       "SELECT execution_id, step_id FROM control_execution_steps WHERE inspected_execution_id = ? AND inspected_step_id = ? AND state <> 'intent' ORDER BY execution_id, ordinal"
@@ -1278,10 +1286,14 @@ export function readExecutionJournalLinkedInspections(
     .all(ref.execution.executionId, ref.stepId) as { execution_id: string; step_id: string }[];
   return rows.map((row) => ({
     inspectedStep: ref,
-    inspection: endedStep(db, {
-      execution: { owner, executionId: row.execution_id },
-      stepId: row.step_id,
-    }),
+    inspection: endedStep(
+      db,
+      {
+        execution: { owner, executionId: row.execution_id },
+        stepId: row.step_id,
+      },
+      row.execution_id === ref.execution.executionId ? root : undefined
+    ),
   }));
 }
 
@@ -1370,13 +1382,15 @@ export function createExecutionStepJournalReader(
     },
     async readEndedSteps(ref) {
       check(ref);
-      readRoot(db, ref);
+      const root = readRoot(db, ref);
       const rows = db.sqlite
         .prepare(
           "SELECT step_id FROM control_execution_steps WHERE execution_id = ? AND state <> 'intent' ORDER BY ordinal"
         )
         .all(ref.executionId) as { step_id: string }[];
-      return rows.map((row) => endedStep(db, { execution: ref, stepId: text.parse(row.step_id) }));
+      return rows.map((row) =>
+        endedStep(db, { execution: ref, stepId: text.parse(row.step_id) }, root)
+      );
     },
     async readLinkedInspections(ref) {
       check(ref.execution);

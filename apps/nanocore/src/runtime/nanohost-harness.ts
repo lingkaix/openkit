@@ -136,6 +136,17 @@ export async function drainNanoHostSandboxAdmission(
   await publishLocalHarness(writer, { ...input, kind: 'sandbox.drain' });
 }
 
+/** Retires an unused pre-T1 Sandbox turn reservation through the selected writer before returning. */
+export async function retireUnusedNanoHostSandboxTurn(
+  writer: CoreDb | LocalHarnessWriter,
+  input: { readonly attemptId: string; readonly timestamp: string }
+): Promise<void> {
+  const payload: ControlHarnessLifecycleInput = { ...input, kind: 'sandbox.retire-unused-turn' };
+  await ('harnessLifecycle' in writer
+    ? writer.harnessLifecycle(structuredClone(payload))
+    : publishHarness(writer, payload));
+}
+
 /** Commits the sandbox.fence tuple through the selected writer before returning. */
 export async function fenceNanoHostSandboxRuntime(
   writer: CoreDb | LocalHarnessWriter,

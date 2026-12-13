@@ -93,7 +93,12 @@ export interface AdmittedNanoHostTransportStorage {
     readonly desiredObjects?: NanoHostDesiredObjectsOwner;
     transport(input: ControlNanoHostTransportInput): Promise<ControlNanoHostTransportResult>;
     harnessLifecycle(
-      input: z.output<typeof ControlHarnessLifecycleInputSchema.nanoHostLocal>
+      input:
+        | z.output<typeof ControlHarnessLifecycleInputSchema.nanoHostLocal>
+        | Extract<
+            z.output<typeof ControlHarnessLifecycleInputSchema>,
+            { kind: 'sandbox.retire-unused-turn' }
+          >
     ): Promise<void | string>;
     transitionRuntimeTarget(
       kernel: NanoHostRuntimeTargetEpochKernel,
