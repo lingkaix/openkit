@@ -555,8 +555,10 @@ impl HostKernel {
         if desired.revision == self.applied_revision {
             if let Some(prev) = &self.last_desired_canonical {
                 if prev != &content_canonical {
-                    self.ending_cause = Some("desired_revision_conflict");
-                    self.dirty = true;
+                    if self.ending_cause != Some("desired_revision_conflict") {
+                        self.ending_cause = Some("desired_revision_conflict");
+                        self.dirty = true;
+                    }
                     return;
                 }
             } else {
@@ -1795,12 +1797,36 @@ mod tests {
             desired_event(2, vec![image_acquire_obj("img-other", HostObjectWant::Run)]),
             120,
         );
-        assert!(!conflict
-            .iter()
-            .any(|a| matches!(a, KernelAction::StartObject { .. })));
+        assert!(
+            !conflict
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { .. }))
+        );
+        assert!(
+            conflict
+                .iter()
+                .any(|a| matches!(a, KernelAction::SendExchange)),
+            "first equal-revision conflict must report Ending once"
+        );
         let inv = kernel.snapshot_inventory(120).unwrap();
         assert_eq!(inv.health.status, HostHealthStatus::Ending);
         assert_eq!(inv.seq, 1);
+        kernel.note_exchange_sent(120);
+
+        // Repeating the same conflicting equal revision must not spin in a 0ms SendExchange loop.
+        let repeat_conflict = kernel.decide(
+            desired_event(2, vec![image_acquire_obj("img-other", HostObjectWant::Run)]),
+            130,
+        );
+        assert!(
+            !repeat_conflict
+                .iter()
+                .any(|a| matches!(a, KernelAction::SendExchange)),
+            "repeated equal-revision conflict must not re-emit immediate SendExchange"
+        );
+        let inv2 = kernel.snapshot_inventory(130).unwrap();
+        assert_eq!(inv2.health.status, HostHealthStatus::Ending);
+        assert_eq!(inv2.health.cause.as_deref(), Some("desired_revision_conflict"));
     }
 
     #[test]
