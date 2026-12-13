@@ -1442,6 +1442,8 @@ mod openshell_provider_tests;
 #[cfg(test)]
 mod openshell_upgrade_tests;
 #[cfg(test)]
+mod s5_h2_fixture_witness_tests;
+#[cfg(test)]
 mod session_test_peer;
 #[cfg(all(test, target_os = "linux"))]
 mod slow_pull_tests;

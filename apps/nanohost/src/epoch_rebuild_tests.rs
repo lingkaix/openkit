@@ -31,7 +31,7 @@ impl Drop for FixtureRoot {
     }
 }
 
-/// Uses the real admission/readiness wire and reports only the first post-readiness poll.
+/// Report readiness only after a healthy exchange on the admitted Epoch.
 async fn ready_peer(
     socket: tokio::net::TcpStream,
     ready: tokio::sync::oneshot::Sender<serde_json::Value>,
@@ -44,12 +44,9 @@ async fn ready_peer(
         let (request, mut respond) = request.unwrap();
         let path = request.uri().path().to_owned();
         let mut body = request.into_body();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = body.data().await {
-            let chunk = chunk.unwrap();
-            body.flow_control().release_capacity(chunk.len()).unwrap();
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = crate::s5_h2_fixture_witness_tests::read_session_fixture_body(
+            &mut connection, &mut body, false,
+        ).await.unwrap().expect("complete fixture request");
         if path == "/api/nanohost/transport/session/admit" {
             assert!(!admitted);
             assert_eq!(bytes, b"{}");
@@ -85,14 +82,26 @@ async fn ready_peer(
             if path == "/api/nanohost/transport/session/readiness" {
                 assert!(readiness.is_none());
                 readiness = Some(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap());
-            } else if !path.ends_with("/receipts/poll") {
-                assert!(path.starts_with("/api/nanohost/transport/effects/"));
-                assert!(!path.ends_with("/result"));
+            } else {
+                assert_eq!(path, "/api/nanohost/transport/objects/exchange");
+                let inventory: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let original = readiness.as_ref().expect("readiness before exchange");
+                assert_eq!(inventory["session"]["physicalEpoch"], original["physicalEpoch"]);
+                assert_eq!(inventory["session"]["receiptStoreId"], original["receiptStoreId"]);
+                assert_eq!(inventory["session"]["connectionGeneration"], 1);
+                assert_eq!(inventory["health"]["status"], "healthy");
+                let desired = serde_json::json!({
+                    "schemaVersion": 1, "revision": 1, "objects": [],
+                    "session": {"physicalEpoch": original["physicalEpoch"], "connectionGeneration": 1}
+                });
+                let mut stream = respond.send_response(
+                    http::Response::builder().status(200).body(()).unwrap(), false,
+                ).unwrap();
+                stream.send_data(bytes::Bytes::from(desired.to_string()), true).unwrap();
                 if let Some(ready) = ready.take() {
-                    ready
-                        .send(readiness.clone().expect("readiness before polling"))
-                        .unwrap();
+                    ready.send(original.clone()).unwrap();
                 }
+                continue;
             }
             respond
                 .send_response(

@@ -5,7 +5,7 @@
 //!
 //! Verifies the three loopback h2 fixture body-read conditions:
 //! 1. Delivering DATA only after HEADERS requires driving `connection.poll_closed(cx)`.
-//! 2. Remote `CANCEL` is accepted only for an explicitly trailing effect poll, never strict reads.
+//! 2. Only a trailing exchange at fixture shutdown may end in remote CANCEL.
 //! 3. Raw `REFUSED_STREAM` followed immediately by peer EOF in the same connection poll must
 //!    fail the fixture rather than exiting cleanly on `Poll::Ready(Ok(()))` (red on base `557847459`).
 
@@ -17,13 +17,11 @@ use bytes::Bytes;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 
-/// Models the base `main.rs:2181-2209` inline connection-poll loop before #879 lands.
-/// Note: when `connection.poll_closed(cx)` returns `Poll::Ready(Ok(()))` alongside a peer
-/// `RST_STREAM` frame, this base pattern exits with `Ok(None)` without re-polling `body.poll_data`.
-async fn base_inline_fixture_body_read<T>(
+/// Drive the connection while reading DATA, including resets delivered with EOF.
+pub(crate) async fn read_session_fixture_body<T>(
     connection: &mut h2::server::Connection<T, Bytes>,
     body: &mut h2::RecvStream,
-    is_trailing_effect_poll: bool,
+    trailing_exchange: bool,
 ) -> Result<Option<Vec<u8>>, h2::Error>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -37,8 +35,13 @@ where
             match connection.poll_closed(cx) {
                 Poll::Pending => body.poll_data(cx).map(Some),
                 Poll::Ready(result) => {
-                    result.expect("Core peer connection");
-                    Poll::Ready(None)
+                    if let Err(error) = result {
+                        return Poll::Ready(Some(Some(Err(error))));
+                    }
+                    Poll::Ready(match body.poll_data(cx) {
+                        Poll::Ready(chunk) => Some(chunk),
+                        Poll::Pending => None,
+                    })
                 }
             }
         })
@@ -52,7 +55,7 @@ where
                 bytes.extend_from_slice(&chunk);
             }
             Some(Err(error))
-                if is_trailing_effect_poll
+                if trailing_exchange
                     && error.is_reset()
                     && error.is_remote()
                     && error.reason() == Some(h2::Reason::CANCEL) =>
@@ -77,7 +80,7 @@ async fn s5_879_drives_data_after_headers() {
         let (request, mut respond) = connection.accept().await.unwrap().unwrap();
         let _ = headers_seen_tx.send(());
         let mut body = request.into_body();
-        let bytes = base_inline_fixture_body_read(&mut connection, &mut body, false)
+        let bytes = read_session_fixture_body(&mut connection, &mut body, false)
             .await
             .unwrap()
             .expect("DATA after HEADERS must complete");
@@ -130,7 +133,7 @@ async fn s5_879_trailing_remote_cancel_distinguished_from_strict_read() {
             let (request, _respond) = connection.accept().await.unwrap().unwrap();
             let _ = headers_seen_tx.send(());
             let mut body = request.into_body();
-            base_inline_fixture_body_read(&mut connection, &mut body, is_trailing).await
+            read_session_fixture_body(&mut connection, &mut body, is_trailing).await
         });
 
         let client_stream = TcpStream::connect(addr).await.unwrap();
@@ -140,7 +143,7 @@ async fn s5_879_trailing_remote_cancel_distinguished_from_strict_read() {
         });
         let request = http::Request::builder()
             .method("POST")
-            .uri("http://127.0.0.1/api/nanohost/transport/effects/sandbox.create")
+            .uri("http://127.0.0.1/api/nanohost/transport/objects/exchange")
             .body(())
             .unwrap();
         let (_response_fut, mut send_stream) = send_request.send_request(request, false).unwrap();
@@ -153,7 +156,7 @@ async fn s5_879_trailing_remote_cancel_distinguished_from_strict_read() {
         if is_trailing {
             assert!(
                 outcome.is_ok(),
-                "trailing effect poll accepts remote CANCEL"
+                "trailing exchange accepts remote CANCEL"
             );
         } else {
             let err = outcome.expect_err("strict read must fail on remote CANCEL");
@@ -163,16 +166,8 @@ async fn s5_879_trailing_remote_cancel_distinguished_from_strict_read() {
     }
 }
 
-/// Red witness on `557847459`: raw `REFUSED_STREAM` + TCP write-half EOF in the same connection
-/// poll is swallowed by base `main.rs:2181-2191` because `connection.poll_closed(cx)` returns
-/// `Poll::Ready(Ok(()))` without re-polling `body.poll_data(cx)`.
-///
-/// Flip to an ordinary passing test (remove `#[should_panic]`) when #879 lands the shared
-/// `read_session_fixture_body` helper and binds this test to it.
+/// REFUSED_STREAM is not an expected trailing CANCEL, even when EOF arrives with it.
 #[tokio::test(flavor = "current_thread")]
-#[should_panic(
-    expected = "REFUSED_STREAM must fail even when EOF arrives in the same connection poll"
-)]
 async fn s5_879_refused_stream_with_same_poll_eof_must_fail() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -186,7 +181,7 @@ async fn s5_879_refused_stream_with_same_poll_eof_must_fail() {
         let _ = headers_seen_tx.send(());
         resume_read_rx.await.unwrap();
         let mut body = request.into_body();
-        base_inline_fixture_body_read(&mut connection, &mut body, true).await
+        read_session_fixture_body(&mut connection, &mut body, true).await
     });
 
     // Perform a minimal raw HTTP/2 client handshake on stream 1 so we can buffer one
