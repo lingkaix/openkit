@@ -344,7 +344,8 @@ it('replays the original committed abandonment while the next Host generation is
       throw new Error('Reconnect allocation failed.');
     expect(reconnect.value.connectionGeneration).toBe(target.connectionGeneration + 1);
     expect(reconnect.value.ready).toBe(false);
-    expect(reconnect.value.physicalEpoch).toBeNull();
+    // Reconnect on an Online target preserves its physical_epoch with reattach_pending until fenced/ready.
+    expect(reconnect.value.physicalEpoch).toBe(target.physicalEpoch);
     expect(decide()).toEqual(first);
     expect(await snapshot()).toEqual(committed);
     expect(decide({ ...request, requestId: randomUUID() })).toEqual({

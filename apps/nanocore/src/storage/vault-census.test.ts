@@ -386,7 +386,7 @@ it.runIf(process.platform === 'linux')(
     await warm(core);
     expect(listVaultReferences(core)).toEqual(references);
     expect(listVaultGrants(core)).toEqual(grants);
-    const limit = '440';
+    const targetPoolSize = '4';
     const child = spawnSync(
       process.execPath,
       [
@@ -394,7 +394,7 @@ it.runIf(process.platform === 'linux')(
         'tsx',
         fileURLToPath(new URL('./test-support/vault-census-child.ts', import.meta.url)),
         core.dataRoot,
-        limit,
+        targetPoolSize,
         userId,
         ...ids,
       ],

@@ -453,7 +453,7 @@ it.each([
     expect(next).toEqual({ status: 'terminal-ack' });
     expect(order).toEqual([]);
     expect(db.sqlite.prepare('SELECT status FROM control_turns WHERE id=?').get(turn.id)).toEqual({
-      status,
+      status: status === 'completed' ? 'Completed' : 'Failed',
     });
     const canonical = store.getTurnEventsForExport(turn.id).slice(-1);
     expect(canonical).toHaveLength(1);

@@ -31,18 +31,21 @@ function handles() {
 
 const warnings: unknown[][] = [];
 console.warn = (...args: unknown[]) => warnings.push(args);
-// Node raises the soft limit during startup. Lower it only inside this disposable child.
-execFileSync('prlimit', ['--pid', String(process.pid), `--nofile=${limit}:`], {
+// Node raises the soft limit during startup. Pick a limit centered in the mod-5 bucket
+// for the requested poolSize so a 1-fd fluctuation in /proc/self/fd cannot shift Math.floor((limit - used - 384) / 5).
+const targetPoolSize = Number(limit);
+const usedBeforeLimit = (await readdir('/proc/self/fd')).length;
+const effectiveLimit = 384 + usedBeforeLimit + targetPoolSize * 5 + 2;
+execFileSync('prlimit', ['--pid', String(process.pid), `--nofile=${effectiveLimit}:`], {
   timeout: 5000,
 });
-const used = (await readdir('/proc/self/fd')).length;
 const pool = await prepareVaultHomes(core, {
   closed: () => false,
   unavailable: () => new Error('Unexpected incomplete inventory'),
 });
 try {
   // SUP-CENSUS-DESIGN-1212 reserves 384 descriptors and budgets five per home.
-  const poolSize = Math.floor((Number(limit) - used - 384) / 5);
+  const poolSize = targetPoolSize;
   assert(poolSize > 0 && poolSize < ids.length);
   assert.equal(warnings.length, 1);
   assert.equal(warnings[0]?.length, 1);

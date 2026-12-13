@@ -4,10 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
-import {
-  createNanoHostHarnessRuntime,
-  openNanoHostHarnessHandle,
-} from '../runtime/nanohost-harness.js';
+import { openNanoHostHarnessHandle } from '../runtime/nanohost-harness.js';
 import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor-factory.js';
 import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
@@ -17,6 +14,7 @@ import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
+import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createWorkerEnvironmentOperations } from '../worker-environments/worker-environment-operations.js';
@@ -130,7 +128,7 @@ it('lists an admitted empty Worker inventory and treats an empty RuntimeTarget a
     (unavailable.executionBackend as WorkerGovernanceBackend).prepareHarnessContinuity!(continuity)
   ).rejects.toMatchObject({ code: 'operation_storage_unavailable', status: 503 });
 
-  await createNanoHostHarnessRuntime(native.value.owner, {
+  await createTestHarnessOnReadySandbox(coreDb, native.value.owner, {
     adapterId: 'codex',
     adapterVersion: '0.153.4',
     harnessBindingRef: 'idle-harness-binding',

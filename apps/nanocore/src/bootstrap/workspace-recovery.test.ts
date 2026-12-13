@@ -30,16 +30,10 @@ import {
   nanoHostSandboxCompatibilityKey,
 } from '../runtime/nanohost-compatibility.js';
 import {
-  createNanoHostHarnessRuntime,
   deriveNanoHostBindingCompatibilityKey,
   openNanoHostHarnessHandle,
 } from '../runtime/nanohost-harness.js';
 import { readScheduledAdmissionText } from '../runtime/scheduler-dispatch-input.js';
-import {
-  activateWorkerStorageAttachment,
-  createWorkerStorageBinding,
-  reserveWorkerStorageAttachment,
-} from '../runtime/worker-storage-binding-records.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import {
   getControlStoreWorkerClient,
@@ -70,6 +64,7 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
 import { fixtureSandboxIdentity as nanoHostBackendSessionId } from '../test-support/sandbox-identity.js';
+import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { queueTestOccurrence } from '../test-support/scheduling.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -597,21 +592,41 @@ describe('D0-3 actual next-boot admission', () => {
         const adapterId = pkg.control.adapter.targetRuntime;
         const adapterVersion = pkg.agent.runtimeVersion;
         const harnessInstanceId = 'fixture-harness';
-        await createNanoHostHarnessRuntime(native.owner, {
-          adapterId,
-          adapterVersion,
-          sandboxBindingRef,
-          sandboxCompatibilityKey,
-          harnessCompatibilityKey,
-          harnessInstanceId,
-          runtimeTargetId,
-          originPhysicalEpoch,
-          harnessBindingRef: 'original-boot-harness-binding',
-          sandboxRuntimeId: testEntityId('sbxi', 'original-boot-sandbox'),
-          sandboxIntegrationBindingRef: 'original-boot-integration',
-          imageDigest: `sha256:${'f'.repeat(64)}`,
-          timestamp: now,
-        });
+        const layout = {
+          family: 'openkit-worker',
+          version: '1',
+          uid: 1000,
+          gid: 1000,
+          workingDirectory: '/workspace',
+          platform: { architecture: 'amd64', os: 'linux' },
+          targets: [{ target: '/workspace' }],
+        } as const;
+        await createTestHarnessOnReadySandbox(
+          core,
+          native.owner,
+          {
+            adapterId,
+            adapterVersion,
+            sandboxBindingRef,
+            sandboxCompatibilityKey,
+            harnessCompatibilityKey,
+            harnessInstanceId,
+            runtimeTargetId,
+            originPhysicalEpoch,
+            harnessBindingRef: 'original-boot-harness-binding',
+            sandboxRuntimeId: testEntityId('sbxi', 'original-boot-sandbox'),
+            sandboxIntegrationBindingRef: 'original-boot-integration',
+            imageDigest: `sha256:${'f'.repeat(64)}`,
+            timestamp: now,
+          },
+          {
+            workspaceId: pkg.scope.workspaceId,
+            threadId: pkg.scope.threadId,
+            responsibleUserId: actor.id,
+            launchId: pkg.scope.launchId,
+            layout,
+          }
+        );
         await openNanoHostHarnessHandle(native.owner, {
           bindingCompatibilityKey: deriveNanoHostBindingCompatibilityKey({
             adapterId,
@@ -632,42 +647,6 @@ describe('D0-3 actual next-boot admission', () => {
           throw new Error('Boot fixture requires an exact reference image.');
         const imageRef = pkg.runtime.image.ref;
         mutateAdmittedTestNanoHost(core, (sqlite) => {
-          const owner = { sqlite };
-          const layout = {
-            family: 'openkit-worker',
-            version: '1',
-            uid: 1000,
-            gid: 1000,
-            workingDirectory: '/workspace',
-            platform: { architecture: 'amd64', os: 'linux' },
-            targets: [{ target: '/workspace' }],
-          } as const;
-          const common = {
-            deploymentId,
-            layout,
-            runtimeTargetId,
-            workspaceId: pkg.scope.workspaceId,
-            now,
-          };
-          const association = createWorkerStorageBinding(owner, common);
-          const reserved = reserveWorkerStorageAttachment(owner, {
-            ...common,
-            expectedRevision: association.revision,
-            storageRef: association.storageRef,
-            launchId: pkg.scope.launchId,
-            threadId: pkg.scope.threadId,
-            responsibleUserId: actor.id,
-            purpose: 'work',
-            authorizeContributor: (contributor) => contributor.responsibleUserId === actor.id,
-          });
-          activateWorkerStorageAttachment(owner, {
-            attachmentGeneration: reserved.attachmentGeneration,
-            expectedRevision: reserved.revision,
-            storageRef: reserved.storageRef,
-            sandboxBindingRef,
-            targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
-            now,
-          });
           sqlite
             .prepare(
               'UPDATE worker_backend_sessions SET backend_session_id=?, staging_directory_ref=?, backend_lineage_json=?, worker_recovery_json=? WHERE attempt_id=?'
