@@ -716,6 +716,86 @@ export function applyNanoHostDesiredObjectsMutation(
     }
   }
 
+  // Validate all reported statuses against durable Core specs before any write so a rejected
+  // Sync commits zero partial `last_status_json`, revision, or sequence changes.
+  for (const status of inventory.objects) {
+    const row = activeById.get(status.id);
+    if (!row) continue;
+    if (row.kind !== status.kind) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        `Host inventory kind ${status.kind} disagrees with Core desired object ${status.id} (${row.kind}).`
+      );
+    }
+    if (row.kind === 'sandbox' && status.phase === 'absent' && status.proof.kind === 'exact_stop') {
+      const spec = JSON.parse(row.specJson) as {
+        readonly incarnationId?: unknown;
+        readonly sandboxId?: unknown;
+      };
+      if (
+        status.proof.observingPhysicalEpoch !== inventory.session.physicalEpoch ||
+        status.proof.incarnationId !== spec.incarnationId ||
+        status.proof.sandboxId !== spec.sandboxId
+      ) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_protocol_fault',
+          'Host Sandbox absence proof conflicts with its original incarnation or authenticated readiness.'
+        );
+      }
+    }
+    if (row.kind === 'transfer' && status.phase === 'succeeded') {
+      const spec = JSON.parse(row.specJson) as {
+        readonly operation?: unknown;
+        readonly relativePath?: unknown;
+        readonly slot?: unknown;
+      };
+      const meta = row.settlementMetaJson
+        ? (JSON.parse(row.settlementMetaJson) as Record<string, unknown>)
+        : null;
+      if (spec.operation === 'export' && status.result.state === 'exported') {
+        const staged = meta?.stagedExport as
+          | {
+              readonly stagingPath?: string;
+              readonly byteLength?: number;
+              readonly sha256?: string;
+              readonly relativePath?: string;
+              readonly slot?: string;
+            }
+          | undefined;
+        if (
+          !staged?.stagingPath ||
+          staged.byteLength !== status.result.byteLength ||
+          staged.sha256 !== status.result.sha256 ||
+          staged.relativePath !== spec.relativePath ||
+          staged.slot !== spec.slot
+        ) {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            `Transfer export ${row.objectId} claimed exported without matching staged bytes.`
+          );
+        }
+      } else if (spec.operation === 'collect' && status.result.outcome === 'candidate') {
+        const staged = meta?.stagedCollect as
+          | {
+              readonly stagingPath?: string;
+              readonly byteLength?: number;
+              readonly sha256?: string;
+            }
+          | undefined;
+        if (
+          !staged?.stagingPath ||
+          staged.byteLength !== status.result.byteLength ||
+          staged.sha256 !== status.result.sha256
+        ) {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            `Transfer collect ${row.objectId} claimed candidate without matching staged archive.`
+          );
+        }
+      }
+    }
+  }
+
   const observedUpdates: Array<{
     readonly record: StoredNanoHostDesiredObject;
     readonly status: HostObjectStatus;
@@ -728,12 +808,6 @@ export function applyNanoHostDesiredObjectsMutation(
       const historical = readNanoHostDesiredObject(sqlite, input.targetId, status.id);
       if (!historical) untrackedObjects.push(status);
       continue;
-    }
-    if (row.kind !== status.kind) {
-      throw new NanoHostDesiredObjectsRefusal(
-        'nanohost_object_protocol_fault',
-        `Host inventory kind ${status.kind} disagrees with Core desired object ${status.id} (${row.kind}).`
-      );
     }
     const statusJson = canonicalJsonText(status);
     const attempt = attemptOfStatus(status);

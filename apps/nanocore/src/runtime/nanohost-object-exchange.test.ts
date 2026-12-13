@@ -1387,4 +1387,161 @@ describe('nanohost desired objects store and exchange', () => {
       coreDb.sqlite.close();
     }
   });
+
+  it('rejects a wrong-object exact_stop proof atomically without persisting lastStatus or advancing revision', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const targetId = 'host-1';
+      const physicalConnection = {};
+      let leaseRenewals = 0;
+      const readiness = {
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        nativeStorage: storage,
+      };
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: () => readiness,
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {
+          leaseRenewals += 1;
+        },
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+
+      const s1 = 'sbxi_01950000-0000-7000-8000-0000000000a1';
+      const s2 = 'sbxi_01950000-0000-7000-8000-0000000000a2';
+      await exchange.admitSandboxObject({
+        spec: {
+          incarnationId: s1,
+          sandboxId: s1,
+          attemptId: 'attempt-wrong-proof',
+          leaseId: 'attempt-wrong-proof',
+          packageSnapshotId: 'pkg-wrong-proof',
+          backendSessionId: s1,
+          originPhysicalEpoch: TEST_EPOCH,
+          createRequestId: 'create-wrong-proof',
+          deleteRequestId: 'delete-wrong-proof',
+          imageDigest: TEST_DIGEST,
+          sandboxBindingRef: 'bind-wrong-proof',
+          sandboxIntegrationBindingRef: 'int-wrong-proof',
+          policyIntent: {},
+          storage: {
+            attachmentGeneration: 1,
+            layoutDigest: TEST_DIGEST,
+            scopeDigest: TEST_DIGEST,
+            storageRef: 'storage-wrong-proof',
+            targets: [{ target: '/openkit/threads', volumeRef: 'vol-wrong-proof' }],
+          },
+        },
+      });
+      await exchange.withdrawSandboxObject({
+        incarnationId: s1,
+        deleteRequestId: 'delete-wrong-proof',
+      });
+
+      // Establish pre-post status (`unknown`) on S1 at seq=1, revision=2.
+      await exchange.exchange(
+        physicalConnection,
+        new TextEncoder().encode(
+          JSON.stringify({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: TEST_EPOCH,
+              connectionGeneration: 1,
+              receiptStoreId: TEST_STORE,
+            },
+            seq: 1,
+            appliedRevision: 2,
+            health: { status: 'healthy', ownerReviewLagMs: 0 },
+            objects: [
+              {
+                id: s1,
+                kind: 'sandbox',
+                phase: 'unknown',
+                attempt: 1,
+                what: 'teardown_pending',
+                inspection: 'sandbox.delete',
+              },
+            ],
+          })
+        )
+      );
+      const before = exchange.readDesiredObject(targetId, s1);
+      const beforeSet = exchange.readDesiredSet(targetId);
+      expect(before?.lastStatus?.phase).toBe('unknown');
+      expect(beforeSet.revision).toBe(2);
+      expect(leaseRenewals).toBe(1);
+
+      // Post { id: S1, phase: 'absent', proof: exact_stop(S2) } -> must fail 409 atomically.
+      await expect(
+        exchange.exchange(
+          physicalConnection,
+          new TextEncoder().encode(
+            JSON.stringify({
+              schemaVersion: 1,
+              session: {
+                physicalEpoch: TEST_EPOCH,
+                connectionGeneration: 1,
+                receiptStoreId: TEST_STORE,
+              },
+              seq: 2,
+              appliedRevision: 2,
+              health: { status: 'healthy', ownerReviewLagMs: 0 },
+              objects: [
+                {
+                  id: s1,
+                  kind: 'sandbox',
+                  phase: 'absent',
+                  proof: {
+                    kind: 'exact_stop',
+                    incarnationId: s2,
+                    sandboxId: s2,
+                    originPhysicalEpoch: TEST_EPOCH,
+                    observingPhysicalEpoch: TEST_EPOCH,
+                    writerObservation: {},
+                  },
+                },
+              ],
+            })
+          )
+        )
+      ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
+
+      // Rejected post must leave zero durable trace: pre-post lastStatus, revision, seq, and lease untouched.
+      const after = exchange.readDesiredObject(targetId, s1);
+      expect(after?.lastStatus).toEqual(before?.lastStatus);
+      expect(after?.want).toBe('absent');
+      expect(after?.settledAt).toBeNull();
+      expect(after?.desiredRevision).toBe(before?.desiredRevision);
+      expect(after?.lastObservedSeq).toBe(1);
+      expect(exchange.readDesiredSet(targetId).revision).toBe(beforeSet.revision);
+      expect(leaseRenewals).toBe(1);
+
+      // recoverSandboxObject(S1) observes pre-post state (unknown -> 409 recovery_required), never S2's proof.
+      let consumed = 0;
+      await expect(
+        exchange.recoverSandboxObject({
+          incarnationId: s1,
+          sandboxId: s1,
+          operation: 'sandbox.delete',
+          originPhysicalEpoch: TEST_EPOCH,
+          deleteRequestId: 'delete-wrong-proof',
+          consumeResult: async () => {
+            consumed += 1;
+          },
+        })
+      ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+      expect(consumed).toBe(0);
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
 });
