@@ -154,6 +154,7 @@ interface PendingOutcome extends PendingOutcomeScope {
   readonly executor: PendingExecutorKind | null;
   /** The delivery owner's proved submission when the startup scan already ran its proof. */
   readonly prepared?: {
+    readonly responsibleUserId: string;
     readonly submit: ((posting?: ControlStorePublicationGuard) => Promise<void>) | undefined;
   };
 }
@@ -176,6 +177,13 @@ export interface PendingAdmissionDependencies extends PendingRequestDatabase {
   agentWorkPaused?: () => boolean;
   /** Core authority used while re-evaluating a grant. */
   coreDb?: CoreDb;
+  /** Detached delivery and recovery use current membership for the selected requesters. */
+  withWorkspaceMembership?: <T>(
+    coreDb: CoreDb,
+    selector: { mode: 'workspace'; workspaceId: string; memberUserIds: string[] },
+    run: () => T | Promise<T>,
+    onMissingSnapshot: () => never
+  ) => Promise<T>;
   /** Current configured Agent authority, independent of historical Turns. */
   agentAuthority?: (record: PendingRequestRecord) => boolean;
   /** Owning command source may recheck its requester without an AgentSession. */
@@ -442,6 +450,7 @@ function scanFrozenPendingDelivery(
                 ? {
                     ...outcome,
                     prepared: {
+                      responsibleUserId: record.responsibleUserId,
                       submit: delivery.prepareTurn(store, turn.id, {
                         workspaceId,
                         threadId: turn.threadId,
@@ -526,7 +535,12 @@ async function deliverStartupOutcome(
           503
         );
       // Resolves at the original admission ACK, not at Worker completion.
-      await submit(posting);
+      await withPendingMembership(
+        dependencies,
+        workspaceId,
+        [outcome.prepared.responsibleUserId],
+        () => submit(posting)
+      );
       return;
     } catch (error) {
       if (error instanceof TurnStartValidationError) {
@@ -931,7 +945,7 @@ async function planPendingBootTailStep(
   turnThreadId: (turnId: string) => string | undefined,
   now: string
 ): Promise<PendingBootTailStep | null> {
-  const unavailable = selectUnavailableRequests(store, dependencies, sqlite, census);
+  const unavailable = await selectUnavailableRequests(store, dependencies, sqlite, census);
   const waiting = unavailable.records.length
     ? []
     : selectWaitingInvalidations(store, sqlite, census);
@@ -1733,11 +1747,32 @@ export async function admitIfIdle(
   if (!busy) await admitNextOutcome(store, dependencies, workspaceId, threadId);
 }
 
+function withPendingMembership<T>(
+  dependencies: PendingAdmissionDependencies,
+  workspaceId: string,
+  memberUserIds: string[],
+  run: () => T | Promise<T>
+) {
+  if (!dependencies.coreDb || !dependencies.withWorkspaceMembership) return run();
+  return dependencies.withWorkspaceMembership(
+    dependencies.coreDb,
+    { mode: 'workspace', workspaceId, memberUserIds },
+    run,
+    () => {
+      throw new PendingRequestCommandError(
+        'recovery_required',
+        'Pending requester membership is unavailable.',
+        409
+      );
+    }
+  );
+}
+
 /**
- * The closeout's selection on one Thread's Pending census: canonical, unclaimed records whose
- * requester lost current authority, with the invalidating event of each.
+ * Select canonical, unclaimed requests whose requester lost current authority.
+ * Finish the census reads before yielding so the caller can close its Workspace handle.
  */
-function selectUnavailableRequests(
+async function selectUnavailableRequests(
   store: FsStore,
   dependencies: PendingAdmissionDependencies,
   sqlite: import('better-sqlite3').Database,
@@ -1754,20 +1789,32 @@ function selectUnavailableRequests(
           !dependencies.agentAuthority(record)
         ? 'agent-authority-revoked'
         : null;
-  const records = census.filter(
+  const candidates = census.filter(
     (record) =>
       canonicalRecordIsUsable(store, sqlite, record) &&
-      loss(record) &&
       record.claim !== 'claimed' &&
       (record.state === 'pending' ||
         record.delivery === 'undelivered' ||
         needsInvalidationPublication(record))
   );
-  return {
-    census,
-    records,
-    events: records.map((record) => ({ requestId: record.requestId, event: loss(record)! })),
-  };
+  const records: PendingRequestRecord[] = [];
+  const events: { requestId: string; event: string }[] = [];
+  // The Worker returns at most 256 member rows and always includes the Workspace owner.
+  const batchSize = 255;
+  for (let offset = 0; offset < candidates.length; offset += batchSize) {
+    const batch = candidates.slice(offset, offset + batchSize);
+    const memberUserIds = [...new Set(batch.map((record) => record.responsibleUserId))];
+    await withPendingMembership(dependencies, batch[0]!.workspaceId, memberUserIds, () => {
+      for (const record of batch) {
+        const event = loss(record);
+        if (event) {
+          records.push(record);
+          events.push({ requestId: record.requestId, event });
+        }
+      }
+    });
+  }
+  return { census, records, events };
 }
 
 /** Closes only canonical, unclaimed requests whose requester lost current authority. */
@@ -1777,11 +1824,11 @@ async function closeoutUnavailableRequests(
   workspaceId: string,
   threadId: string
 ): Promise<boolean> {
-  const { inputs, ...selection } = withWorkspace(dependencies, workspaceId, (sqlite) => {
+  const { inputs, selection } = withWorkspace(dependencies, workspaceId, (sqlite) => {
     assertPendingAssociations(store, sqlite, workspaceId, threadId);
     return {
       inputs: controlPendingPlanInputs(sqlite, workspaceId, threadId),
-      ...selectUnavailableRequests(
+      selection: selectUnavailableRequests(
         store,
         dependencies,
         sqlite,
@@ -1789,11 +1836,12 @@ async function closeoutUnavailableRequests(
       ),
     };
   });
-  if (!selection.records.length) return false;
+  const unavailable = await selection;
+  if (!unavailable.records.length) return false;
   const publication = closeoutPublication(
     workspaceId,
     threadId,
-    selection,
+    unavailable,
     allocateEntityId('tu'),
     new Date().toISOString()
   );
@@ -1833,7 +1881,7 @@ async function publishPendingCloseout(
 function closeoutPublication(
   workspaceId: string,
   threadId: string,
-  selection: ReturnType<typeof selectUnavailableRequests>,
+  selection: Awaited<ReturnType<typeof selectUnavailableRequests>>,
   turnId: string,
   now: string
 ) {

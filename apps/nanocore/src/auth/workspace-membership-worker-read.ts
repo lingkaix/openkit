@@ -4,6 +4,7 @@ import { serverStoragePath } from '../storage/lifecycle-commit-p03.js';
 import {
   hasRegisteredWorkspaceMembershipReader,
   invalidateWorkspaceMembershipSnapshot,
+  resolveWorkspaceMembershipSnapshot,
   runWithWorkspaceMembershipContext,
   type WorkspaceMembershipSelection,
   type WorkspaceMembershipSnapshot,
@@ -68,27 +69,40 @@ export async function fetchWorkerWorkspaceMembershipSnapshots(
  * Runs an async HTTP or runtime handler inside Worker-fetched Workspace membership snapshots.
  * Never opens a Workspace DB synchronously on the Main thread; skips the Worker hop when already
  * executing inside the Storage Worker or direct unit test context.
+ * A keyed caller can refuse an absent or invalidated snapshot before it infers revocation.
  */
 export async function withWorkerWorkspaceMembership<T>(
   coreDb: DataRootOwner | undefined,
   selector: WorkspaceMembershipQuerySelector,
-  fn: () => Promise<T> | T
+  fn: () => Promise<T> | T,
+  onMissingSnapshot?: () => never
 ): Promise<T> {
   if (!coreDb || hasRegisteredWorkspaceMembershipReader()) {
     return await fn();
   }
   const workspaceId = selector.mode === 'workspace' ? selector.workspaceId : undefined;
+  let generation: number | null = null;
   return await runWithWorkspaceMembershipContext(
     coreDb.dataRoot,
     workspaceId,
     async () => {
       try {
-        return await fetchWorkerWorkspaceMembershipSnapshots(coreDb, selector);
+        const snapshots = await fetchWorkerWorkspaceMembershipSnapshots(coreDb, selector);
+        generation = snapshots[0]?.generation ?? null;
+        return snapshots;
       } catch (cause) {
         invalidateWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId);
         throw cause;
       }
     },
-    fn
+    () => {
+      if (
+        onMissingSnapshot &&
+        workspaceId &&
+        !resolveWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId, generation)
+      )
+        onMissingSnapshot();
+      return fn();
+    }
   );
 }

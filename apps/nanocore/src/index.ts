@@ -723,6 +723,7 @@ const bootResult = await runBootPhases({
         const schedulerRecovery = await runSchedulerRestartRecovery(recoveryCoreDb, recoveryInput);
         for (const [attemptId, state] of schedulerRecovery.held) restartHeld.set(attemptId, state);
         const pendingWorkspace = {
+          withWorkspaceMembership: withWorkerWorkspaceMembership,
           coreDb: recoveryCoreDb,
           agentWorkPaused: () =>
             runtimeConfigSnapshot!.openKitConfig.security?.pauseAgentWork === true,

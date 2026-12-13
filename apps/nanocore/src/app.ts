@@ -3387,6 +3387,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
   };
 
   const pendingAdmission: PendingAdmissionDependencies = {
+    withWorkspaceMembership: withWorkerWorkspaceMembership,
     agentAuthority: (record) =>
       runtimeConfig().agentManifests.some((manifest) => manifest.id === record.agentId),
     agentWorkPaused: () => runtimeConfig().openKitConfig.security?.pauseAgentWork === true,
