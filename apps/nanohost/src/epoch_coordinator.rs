@@ -5309,6 +5309,13 @@ mod transfer_export_tests;
 
 #[cfg(test)]
 mod tests {
+    impl super::EpochCoordinator {
+        /// A cold coordinator behind the fixture's replacement barrier, never a live owner.
+        pub(crate) fn fixture_successor_epoch(&mut self) {
+            self.physical_epoch = "hepoch_019af584-0000-7abc-8123-456789abcdee".into();
+        }
+    }
+
     #[tokio::test]
     async fn unwinding_a_create_keeps_the_other_incarnations_original() {
         use super::{EpochCoordinator, LifecycleEffectKind, LifecycleEffectRequest};

@@ -2599,7 +2599,9 @@ pub(crate) mod tests {
                                         _ => b"\x10\x01\x1a\x09native-id".to_vec(),
                                     })
                                 }
-                                _ => panic!("unexpected Gateway method"),
+                                // Receipt witnesses deliberately have no Worker Shim endpoint.
+                            "ExecSandbox" if case == "foreign-delete-completed" => ("14", Vec::new()),
+                            _ => panic!("unexpected Gateway method {method}"),
                             };
                             if code != "0" && case == "rejected-present" && method == "CreateSandbox" {
                                 let mut stream = respond.send_response(http::Response::builder().status(200)
