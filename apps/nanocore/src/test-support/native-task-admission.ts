@@ -52,6 +52,7 @@ import { configuredFileStorageAdmission } from '../storage/configured-file-admis
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import {
+  currentAdmittedTestNanoHostStorage,
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
   readAdmittedTestNanoHostSettled,
@@ -189,8 +190,13 @@ export async function createNativeTaskAdmissionFixture(
     },
   }
 ) {
-  const runtimeTarget = await recordTestNativeRuntimeTarget(coreDb);
   const wireCreate = options.stockCreateTransport;
+  const existingStorage = wireCreate ? currentAdmittedTestNanoHostStorage(coreDb) : undefined;
+  const existingTarget = existingStorage?.owner.readRuntimeTarget('target_local');
+  const runtimeTarget =
+    existingTarget?.state === 'ready' && existingTarget.value?.physicalEpoch
+      ? existingTarget.value
+      : await recordTestNativeRuntimeTarget(coreDb);
   if (wireCreate && !runtimeTarget.physicalEpoch)
     throw new Error('Stock Create peer requires an admitted physical Epoch.');
   const stockCreatePeer =
@@ -207,7 +213,9 @@ export async function createNativeTaskAdmissionFixture(
     getControlStoreWorkerClient().getFileStorageAdmission(coreDb.dataRoot) ??
     configuredFileStorageAdmission(coreDb.dataRoot);
   const startup = observeNativeTaskStartup(store);
-  const admitted = await reopenAdmittedTestNanoHost(coreDb);
+  const admitted = existingStorage
+    ? ({ state: 'ready', value: existingStorage } as const)
+    : await reopenAdmittedTestNanoHost(coreDb);
   const { owner } = admitted.value;
   const harnessWriter = owner.harnessTurnLifecycle;
   const workerControlGateway =
@@ -584,12 +592,31 @@ export async function createNativeTaskAdmissionFixture(
               ? AbortSignal.any([request.signal, controller.signal])
               : controller.signal;
             const calls = stockCreatePeer.providerCreateCalls();
+            const authorized = Promise.withResolvers<void>();
+            const origAuthorize = request.authorize;
             const draining = wireCreate.dispatch.objectExchange.startSandboxObject({
               ...request,
+              authorize: async () => {
+                try {
+                  await origAuthorize?.();
+                } finally {
+                  authorized.resolve();
+                }
+              },
               signal,
             });
             void draining.catch(() => undefined);
             try {
+              // Wait until authorize() and upsertDesiredObject commit so stockCreatePeer.create() does not race with readNanoHost.
+              await Promise.race([authorized.promise, draining]);
+              await vi.waitFor(async () => {
+                const row = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
+                  sqlite
+                    .prepare('SELECT want FROM nanohost_desired_objects WHERE object_id = ?')
+                    .get(request.spec.incarnationId)
+                );
+                if (!row) throw new Error('Desired sandbox object not persisted yet.');
+              });
               let reply = await stockCreatePeer.create();
               if (stockCreatePeer.providerCreateCalls() === calls) {
                 await vi.waitFor(async () => {
