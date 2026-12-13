@@ -146,6 +146,21 @@ export function deniedPoll() {
   );
 }
 
+/** History needs only the canonical Turn header, never a page of Item histories. */
+export function scheduledHistoryPublicationIssue(
+  store: Dependencies['store'],
+  entry: CoreSchedulerQueueEntry
+) {
+  let turn: ReturnType<typeof store.getTurnMetadata> | null;
+  try {
+    turn = store.getTurnMetadata(entry.workspaceId, entry.threadId, entry.turnId);
+  } catch (error) {
+    if (!(error instanceof StoreRecordNotFoundError)) throw error;
+    turn = null;
+  }
+  return recurringCanonicalTurnPublicationIssue(entry, turn);
+}
+
 /** Check the original poll, including its exact live launch and package, on both delivery and recovery. */
 export function validatePollSource(
   input: Pick<Dependencies, 'store' | 'schedules'>,

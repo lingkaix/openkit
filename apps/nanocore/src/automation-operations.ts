@@ -9,6 +9,7 @@ import { StoreRecordNotFoundError } from './lib/store.js';
 import type { OperationInvocationDependencies } from './operation-composition.js';
 import { type OperationImplementations, publicOperationActor } from './operation-contract.js';
 import { OperationError } from './operation-error.js';
+import { scheduledHistoryPublicationIssue } from './runtime/recurring-schedule-service.js';
 import { findSchedulerAdmissionForStart } from './scheduler-records.js';
 import { matchesOccurrence, RECURRING_DEADLINE_MS } from './storage/recurring-records.js';
 /** Joins fixed-interval operations to the durable Workspace schedule owner. */
@@ -49,6 +50,7 @@ export function createAutomationOperationImplementations(
             ? findSchedulerAdmissionForStart(dependencies.coreDb!, record)
             : null;
         const queued = original && matchesOccurrence(entry.record, original) ? original : null;
+
         const code =
           outcome?.kind === 'refused'
             ? outcome.reason === 'thread_busy'
@@ -89,7 +91,9 @@ export function createAutomationOperationImplementations(
                 ? 'turn_missing'
                 : original && !queued
                   ? 'turn_contradictory'
-                  : null,
+                  : queued
+                    ? scheduledHistoryPublicationIssue(dependencies.store!, queued)
+                    : null,
             ...(!outcome ? { publicationUncertainSince: record.createdAt } : {}),
           },
         };

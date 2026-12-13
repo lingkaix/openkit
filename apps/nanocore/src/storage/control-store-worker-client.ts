@@ -10126,7 +10126,7 @@ class ControlStoreWorkerClient {
       if (result.kind === 'denied')
         throw new OperationError(
           WORKSPACE_ACCESS_DENIED.code,
-          result.message,
+          WORKSPACE_ACCESS_DENIED.message,
           WORKSPACE_ACCESS_DENIED.status
         );
       return result;

@@ -11,7 +11,7 @@ import { readPublishedTurnFileRecords } from '../storage/workspace-file-records.
 type Turn = import('zod').infer<typeof TurnSchema>;
 export function recurringCanonicalTurnPublicationIssue(
   entry: CoreSchedulerQueueEntry,
-  turn: Turn | null
+  turn: Omit<Turn, 'items'> | null
 ): AutomationOccurrence['publicationIssue'] {
   if (!turn) return 'turn_missing';
   if (
