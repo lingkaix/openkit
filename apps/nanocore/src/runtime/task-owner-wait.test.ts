@@ -54,6 +54,30 @@ describe('Worker Task outcome', () => {
   });
 
   it.each([
+    [false, 'length'],
+    [true, 'error'],
+  ] as const)(
+    'projects a length K6 receipt with cleanup_unresolved=%s as %s',
+    async (unresolved, stopReason) => {
+      const task: WorkspaceTask = {
+        ...stopping,
+        state: 'Failed',
+        target_terminal: 'Failed',
+        terminalReason: 'length',
+        terminalReceiptKey: 'task-terminal:original-task',
+        cleanup_unresolved: unresolved,
+        unresolvedIds: unresolved ? ['original-participant'] : [],
+      };
+      await expect(
+        waitForTerminalWorkerTask(store, 'workspace', 'original-turn', () => task)
+      ).resolves.toEqual({
+        stopReason,
+        diagnosticsSummary: unresolved ? 'Task cleanup remains unresolved.' : 'length',
+      });
+    }
+  );
+
+  it.each([
     ['Completed', 'completed'],
     ['Failed', 'error'],
   ] as const)('maps the retained %s receipt to %s', async (state, stopReason) => {

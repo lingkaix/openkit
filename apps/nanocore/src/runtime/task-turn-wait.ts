@@ -24,7 +24,10 @@ export async function waitForTerminalWorkerTask(
         return { stopReason: 'aborted', diagnosticsSummary: task.terminalReason };
       if (task.state === 'Failed')
         return {
-          stopReason: 'error',
+          // K6 can also record unresolved cleanup after a length stop.
+          // That receipt must still project as an error.
+          stopReason:
+            !task.cleanup_unresolved && task.terminalReason === 'length' ? 'length' : 'error',
           diagnosticsSummary: task.cleanup_unresolved
             ? 'Task cleanup remains unresolved.'
             : task.terminalReason,
