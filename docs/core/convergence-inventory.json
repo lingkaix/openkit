@@ -57,8 +57,8 @@
           "kind": "typescript-schema",
           "symbol": "export const controlWorkspaces",
           "path": "apps/nanocore/src/storage/schema/work-product.ts",
-          "lineStart": 23,
-          "lineEnd": 23
+          "lineStart": 22,
+          "lineEnd": 22
         }
       ],
       "tests": [
@@ -273,8 +273,8 @@
           "kind": "typescript-schema",
           "symbol": "export const controlTurns",
           "path": "apps/nanocore/src/storage/schema/work-product.ts",
-          "lineStart": 67,
-          "lineEnd": 67
+          "lineStart": 49,
+          "lineEnd": 49
         }
       ],
       "tests": [
@@ -315,8 +315,8 @@
           "kind": "typescript-schema",
           "symbol": "export const controlThreads",
           "path": "apps/nanocore/src/storage/schema/work-product.ts",
-          "lineStart": 29,
-          "lineEnd": 29
+          "lineStart": 37,
+          "lineEnd": 37
         }
       ],
       "tests": [
@@ -375,8 +375,8 @@
           "kind": "sql-ddl",
           "symbol": "pending_requests",
           "path": "apps/nanocore/drizzle/workspace/0000_baseline.sql",
-          "lineStart": 311,
-          "lineEnd": 311
+          "lineStart": 358,
+          "lineEnd": 358
         }
       ],
       "tests": [
@@ -405,8 +405,8 @@
           "kind": "sql-ddl",
           "symbol": "server_work_intents",
           "path": "apps/nanocore/drizzle/services/server-work/0000_baseline.sql",
-          "lineStart": 174,
-          "lineEnd": 174
+          "lineStart": 175,
+          "lineEnd": 175
         }
       ],
       "tests": [
@@ -564,8 +564,8 @@
           "kind": "sql-ddl",
           "symbol": "worker_control_records",
           "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
-          "lineStart": 219,
-          "lineEnd": 219
+          "lineStart": 218,
+          "lineEnd": 218
         }
       ],
       "tests": [
@@ -594,8 +594,8 @@
           "kind": "sql-ddl",
           "symbol": "worker_control_rejected_evidence",
           "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
-          "lineStart": 234,
-          "lineEnd": 234
+          "lineStart": 233,
+          "lineEnd": 233
         }
       ],
       "tests": [
@@ -624,8 +624,8 @@
           "kind": "sql-ddl",
           "symbol": "worker_control_sequence_fingerprints",
           "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
-          "lineStart": 250,
-          "lineEnd": 250
+          "lineStart": 249,
+          "lineEnd": 249
         }
       ],
       "tests": [
@@ -684,21 +684,21 @@
           "kind": "typescript-schema",
           "symbol": "export const sandboxRuntimeRecords",
           "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
-          "lineStart": 13,
-          "lineEnd": 13
+          "lineStart": 12,
+          "lineEnd": 12
         }
       ],
       "tests": [
         {
           "path": "apps/nanocore/src/runtime/nanohost-harness-records.test.ts",
-          "lineStart": 5139,
-          "lineEnd": 5139,
-          "name": "S4P W5 — isolates slot turnover A to B across reused provider address, stale drain/restore, env-check, Harness result and foreign storage participant"
+          "lineStart": 5177,
+          "lineEnd": 5177,
+          "name": "S4P W5 — isolates slot turnover A to B on the same Host, stale drain/restore, env-check, Harness result and foreign storage participant"
         },
         {
           "path": "apps/nanocore/src/runtime/nanohost-harness-records.test.ts",
-          "lineStart": 1906,
-          "lineEnd": 1906,
+          "lineStart": 1953,
+          "lineEnd": 1953,
           "name": "refuses Sandbox publication when the pre-effect physical Epoch is no longer current"
         }
       ]
@@ -720,8 +720,8 @@
           "kind": "typescript-schema",
           "symbol": "export const harnessInstanceRecords",
           "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
-          "lineStart": 61,
-          "lineEnd": 61
+          "lineStart": 72,
+          "lineEnd": 72
         }
       ],
       "tests": [
@@ -750,8 +750,8 @@
           "kind": "typescript-schema",
           "symbol": "export const harnessHandles",
           "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
-          "lineStart": 129,
-          "lineEnd": 129
+          "lineStart": 140,
+          "lineEnd": 140
         }
       ],
       "tests": [
@@ -788,8 +788,8 @@
           "kind": "typescript-schema",
           "symbol": "export const harnessHandleImageDigests",
           "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
-          "lineStart": 195,
-          "lineEnd": 195
+          "lineStart": 194,
+          "lineEnd": 194
         }
       ],
       "tests": [
@@ -854,8 +854,8 @@
           "kind": "typescript-schema",
           "symbol": "export const workerStorageContributors",
           "path": "apps/nanocore/src/storage/schema/worker-storage-bindings.ts",
-          "lineStart": 76,
-          "lineEnd": 76
+          "lineStart": 72,
+          "lineEnd": 72
         }
       ],
       "tests": [
@@ -1033,8 +1033,8 @@
       "spec": {
         "heading": "Command Idempotency",
         "path": "docs/core/protocol.md",
-        "lineStart": 541,
-        "lineEnd": 541
+        "lineStart": 537,
+        "lineEnd": 537
       },
       "schemaTypes": [
         {
@@ -1137,8 +1137,8 @@
           "kind": "typescript-schema",
           "symbol": "export const vaultGrants",
           "path": "apps/nanocore/src/storage/schema/vault-grants.ts",
-          "lineStart": 27,
-          "lineEnd": 27
+          "lineStart": 22,
+          "lineEnd": 22
         }
       ],
       "tests": [
@@ -1317,8 +1317,8 @@
           "kind": "sql-ddl",
           "symbol": "openkit_access_tokens",
           "path": "apps/nanocore/drizzle/core/0000_baseline.sql",
-          "lineStart": 97,
-          "lineEnd": 97
+          "lineStart": 96,
+          "lineEnd": 96
         }
       ],
       "tests": [
@@ -1339,8 +1339,8 @@
       "spec": {
         "heading": "Active Work Semantics",
         "path": "docs/core/work-model.md",
-        "lineStart": 325,
-        "lineEnd": 325
+        "lineStart": 311,
+        "lineEnd": 311
       },
       "schemaTypes": [
         {
@@ -1433,8 +1433,8 @@
           "kind": "schema-field",
           "symbol": "workSlotRef: text",
           "path": "apps/nanocore/src/storage/schema/worker-storage-bindings.ts",
-          "lineStart": 98,
-          "lineEnd": 98
+          "lineStart": 96,
+          "lineEnd": 96
         }
       ],
       "tests": [
@@ -1464,8 +1464,8 @@
           "kind": "wire-validator",
           "symbol": "fn is_physical_epoch",
           "path": "apps/nanohost/src/nanocore_session.rs",
-          "lineStart": 1456,
-          "lineEnd": 1456
+          "lineStart": 1413,
+          "lineEnd": 1413
         },
         {
           "kind": "wire-schema",
@@ -1501,8 +1501,8 @@
           "kind": "wire-enum",
           "symbol": "pub enum OuterSessionOperation",
           "path": "apps/nanohost/src/nanocore_session.rs",
-          "lineStart": 1234,
-          "lineEnd": 1234
+          "lineStart": 1191,
+          "lineEnd": 1191
         }
       ],
       "tests": [
@@ -1537,8 +1537,8 @@
           "kind": "request-identity-function",
           "symbol": "export function createNanoHostEffectRequest",
           "path": "apps/nanocore/src/runtime/nanohost-effect-identity.ts",
-          "lineStart": 44,
-          "lineEnd": 44
+          "lineStart": 82,
+          "lineEnd": 82
         }
       ],
       "tests": [
@@ -1741,15 +1741,15 @@
           "kind": "retained-type",
           "symbol": "struct ReceiptRecord",
           "path": "apps/nanohost/src/receipt_store.rs",
-          "lineStart": 82,
-          "lineEnd": 82
+          "lineStart": 66,
+          "lineEnd": 66
         },
         {
           "kind": "retained-type",
           "symbol": "enum CreateOutcome",
           "path": "apps/nanohost/src/receipt_store.rs",
-          "lineStart": 42,
-          "lineEnd": 42
+          "lineStart": 43,
+          "lineEnd": 43
         }
       ],
       "tests": [
@@ -1790,8 +1790,8 @@
           "kind": "wire-schema",
           "symbol": "CreateReceiptReportSchema",
           "path": "apps/nanocore/src/runtime/nanohost-create-receipt.ts",
-          "lineStart": 68,
-          "lineEnd": 68
+          "lineStart": 85,
+          "lineEnd": 85
         }
       ],
       "tests": [
@@ -1838,8 +1838,8 @@
           "kind": "sql-ddl",
           "symbol": "nanohost_physical_epochs",
           "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
-          "lineStart": 92,
-          "lineEnd": 92
+          "lineStart": 90,
+          "lineEnd": 90
         }
       ],
       "tests": [
@@ -1868,8 +1868,8 @@
           "kind": "sqlite-schema",
           "symbol": "worker_retirement_coverage",
           "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
-          "lineStart": 280,
-          "lineEnd": 280
+          "lineStart": 279,
+          "lineEnd": 279
         }
       ],
       "tests": [
@@ -1951,8 +1951,8 @@
           "kind": "typescript-schema",
           "symbol": "worker.collection-lost",
           "path": "apps/nanocore/src/storage/work-observations.ts",
-          "lineStart": 273,
-          "lineEnd": 273
+          "lineStart": 282,
+          "lineEnd": 282
         }
       ],
       "tests": [
@@ -2196,8 +2196,8 @@
         {
           "label": "docs/core/README.md",
           "path": "docs/core/README.md",
-          "lineStart": 204,
-          "lineEnd": 204
+          "lineStart": 202,
+          "lineEnd": 202
         }
       ]
     },

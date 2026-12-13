@@ -61,7 +61,7 @@
     "check:generated-truth-index": "node scripts/generate-truth-index.mjs --check",
     "check:truth-envelope": "node scripts/check-truth-envelope.mjs",
     "check:omni-validate": "node scripts/check-omni-validate.mjs",
-    "check:lifecycle-contract": "node scripts/check-lifecycle-contract.mjs"
+    "check:lifecycle-contract": "node --max-old-space-size=5120 scripts/check-lifecycle-contract.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.6",
