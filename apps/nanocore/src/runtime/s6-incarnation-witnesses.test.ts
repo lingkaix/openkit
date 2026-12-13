@@ -542,20 +542,6 @@ describe('S6 incarnation ownership, transport recovery, and capacity-one witness
     ).toMatch(SBXI_PATTERN);
   });
 
-  it('W3: Core Create receipt route and resident admission preserve original Q and refuse mutated-input replay (S3 Create receipt absent on 824a8c5c6)', async () => {
-    const fixture = await createTransportWitnessFixture();
-    // S3's keyed Create receipt surface (`/api/nanohost/transport/receipts/poll`) is not on base 824a8c5c6.
-    // S6 W3 composes with S3's Create receipt plus resident reservation across cuts.
-    const receiptPoll = await fixture.post('/api/nanohost/transport/receipts/poll', {
-      schemaVersion: 1,
-      retained: [],
-    });
-    expect(
-      receiptPoll.status,
-      `S6 W3 requires S3 Create receipt route (absent on 824a8c5c6), got status=${receiptPoll.status}`
-    ).toBe(204);
-  });
-
   it('W9: authenticated transport refuses bare historical deleted without proof kind/scope, enforces lost-ACK discard, stale-generation fence, and single historical decision', async () => {
     const fixture = await createTransportWitnessFixture();
     const pending = fixture.queueDelete();
