@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { execFile, execFileSync } from 'node:child_process';
 import {
   createHash,
@@ -211,6 +212,7 @@ import {
   ensureLocalUser,
   FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID,
 } from '../test-support/local-user.js';
+import { withNanoHostObjectExchange } from '../test-support/nanohost-object-adapter.js';
 import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import {
   retainPreparedTestNanoHostSubmission,
@@ -12437,7 +12439,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         nanoHostRecovery: testNanoHostRecoveryJoins(native),
         readRuntimeConfig: () => loadRuntimeConfig(coreDb.dataRoot),
         workerControlGateway: new WorkerControlGateway(),
-        nanoHostSessionDispatch: {
+        nanoHostSessionDispatch: withNanoHostObjectExchange({
           async effect(connectionOrRequest, carriedRequest) {
             const request = carriedRequest ?? (connectionOrRequest as NanoHostSessionEffectRequest);
             effects.push(request);
@@ -12627,7 +12629,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           async route() {
             throw new Error('Unexpected PRE route.');
           },
-        },
+        }),
       });
       const releaseReceipts = () =>
         coreDb.sqlite
@@ -13506,7 +13508,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
               env: {},
               fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
               vaultBackend: () => vaultUnlockState.backend(),
-              nanoHostSessionDispatch: {
+              nanoHostSessionDispatch: withNanoHostObjectExchange({
                 async effect(connectionOrRequest, carriedRequest) {
                   const request =
                     carriedRequest ?? (connectionOrRequest as NanoHostSessionEffectRequest);
@@ -13520,7 +13522,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
                 async route() {
                   throw new Error('Unexpected semantic route.');
                 },
-              },
+              }),
             });
       const executor = production?.turnExecutor ?? fixtureExecutor;
       if (!(executor instanceof WorkerGovernanceTurnExecutor))
@@ -16737,7 +16739,7 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
       }),
     env: {},
     workerControlGateway: new WorkerControlGateway(),
-    nanoHostSessionDispatch: {
+    nanoHostSessionDispatch: withNanoHostObjectExchange({
       async effect(connectionOrRequest, carriedRequest) {
         const request = carriedRequest ?? (connectionOrRequest as NanoHostSessionEffectRequest);
         effects.push(request);
@@ -16810,7 +16812,7 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
       async route() {
         throw new Error('Unexpected route.');
       },
-    },
+    }),
   });
   const backend = (runtime.turnExecutor as unknown as { readonly backend: WorkerGovernanceBackend })
     .backend;
