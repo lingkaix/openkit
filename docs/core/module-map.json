@@ -296,8 +296,11 @@
           "exports": [
             "readNanoHostDesiredSet",
             "readNanoHostDesiredObject",
+            "readNanoHostObjectBlob",
+            "readNanoHostDurableReconcileSnapshot",
             "NanoHostDesiredObjectsRefusal",
-            "StoredNanoHostDesiredObject"
+            "StoredNanoHostDesiredObject",
+            "NanoHostDurableReconcileSnapshot"
           ]
         },
         {
@@ -681,10 +684,18 @@
             "createNanoHostObjectExchange",
             "NanoHostObjectExchange",
             "NanoHostObjectExchangeError",
+            "HostImageAdmitRequest",
+            "HostImageAdmitResult",
+            "HostImageWaitRequest",
             "HostImageExecutionContext",
             "HostImageObjectRequest",
             "HostImageRecoveryRequest",
             "HostImageSettlementMeta",
+            "HostSandboxAdmitRequest",
+            "HostSandboxWithdrawRequest",
+            "HostStorageAdmitRequest",
+            "HostStorageRunRequest",
+            "HostObjectAdmitResult",
             "NanoHostExchangeReadiness",
             "NanoHostObjectBuildInput",
             "HostObjectStatusConsumer"

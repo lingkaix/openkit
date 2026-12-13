@@ -462,3 +462,11 @@ CREATE TABLE `nanohost_desired_objects` (
 );
 --> statement-breakpoint
 CREATE INDEX `nanohost_desired_objects_active_idx` ON `nanohost_desired_objects` (`target_id`, `forgotten_at`, `desired_revision`);
+--> statement-breakpoint
+CREATE TABLE `nanohost_object_blobs` (
+	`digest` text PRIMARY KEY NOT NULL CHECK (`digest` GLOB 'sha256:*' AND length(`digest`) = 71),
+	`byte_length` integer NOT NULL CHECK (`byte_length` BETWEEN 1 AND 262144),
+	`content_base64` text NOT NULL,
+	`created_at` text NOT NULL,
+	`schema_version` integer DEFAULT 1 NOT NULL CHECK (`schema_version` = 1)
+);

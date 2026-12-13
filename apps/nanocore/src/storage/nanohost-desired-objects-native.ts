@@ -1,5 +1,5 @@
 import { canonicalJsonText, compareCodeUnits } from '@openkit/protocol';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import {
   HOST_OBJECT_WANT_ORDER,
   type HostDesiredObject,
@@ -12,14 +12,26 @@ import {
   NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS,
 } from '@openkit/worker-protocol';
 import type Database from 'better-sqlite3';
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import { assertControlProductWriter } from './control-product-writer.js';
 import {
   nanohostDesiredObjects,
   nanohostDesiredRevisions,
+  nanohostObjectBlobs,
 } from './nanohost-desired-objects-schema.js';
+
+/** Maximum durable build-input blob length persisted in `nanohost_object_blobs` (FORMAT-03). */
+const NANOHOST_OBJECT_BLOB_MAX_BYTES = 262_144;
+
+const ControlNanoHostObjectBlobSchema = z
+  .object({
+    digest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    byteLength: z.number().int().min(1).max(NANOHOST_OBJECT_BLOB_MAX_BYTES),
+    contentBase64: z.string().min(1),
+  })
+  .strict();
 
 /** Stored durable view of one Core desired object and its last observed Host status. */
 export const StoredNanoHostDesiredObjectSchema = z
@@ -52,6 +64,7 @@ export const ControlNanoHostDesiredObjectsInputSchema = z.discriminatedUnion('ki
       targetId: z.string().min(1),
       object: HostDesiredObjectSchema,
       settlementMeta: z.record(z.string(), z.unknown()).nullable().optional(),
+      blob: ControlNanoHostObjectBlobSchema.optional(),
       observedAt: z.string().min(1),
     })
     .strict(),
@@ -62,6 +75,7 @@ export const ControlNanoHostDesiredObjectsInputSchema = z.discriminatedUnion('ki
       objectId: z.string().min(1),
       want: HostObjectWantSchema,
       settledAt: z.string().min(1).optional(),
+      settlementMetaPatch: z.record(z.string(), z.unknown()).nullable().optional(),
       observedAt: z.string().min(1),
     })
     .strict(),
@@ -265,6 +279,162 @@ export function readNanoHostDesiredObject(
   return row ? decodeStoredRow(row) : null;
 }
 
+/** Reads and verifies one durable content-addressed object blob (FORMAT-03, R4). */
+export function readNanoHostObjectBlob(
+  sqlite: Database.Database,
+  digest: string
+): { readonly digest: string; readonly byteLength: number; readonly body: Buffer } | null {
+  const orm = drizzle(sqlite);
+  const row = orm
+    .select()
+    .from(nanohostObjectBlobs)
+    .where(eq(nanohostObjectBlobs.digest, digest))
+    .get();
+  if (!row) return null;
+  const body = Buffer.from(row.contentBase64, 'base64');
+  if (body.byteLength !== row.byteLength || `sha256:${sha256Hex(body)}` !== row.digest) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Durable object blob ${digest} failed integrity verification.`
+    );
+  }
+  return { digest: row.digest, byteLength: row.byteLength, body };
+}
+
+/** Durable NanoHost native-table snapshot used by boot re-derivation (R4). */
+export interface NanoHostDurableReconcileSnapshot {
+  readonly sandboxes: readonly {
+    readonly sandboxRuntimeId: string;
+    readonly originPhysicalEpoch: string;
+    readonly sandboxBindingRef: string;
+    readonly sandboxIntegrationBindingRef: string;
+    readonly imageDigest: string;
+    readonly lifecycleState: string;
+    readonly firstSendState: string | null;
+    readonly createRequestId: string | null;
+    readonly stopRequestId: string | null;
+    readonly attemptId: string | null;
+    readonly packageSnapshotId: string | null;
+    readonly backendSessionId: string | null;
+    readonly storageRef: string | null;
+    readonly attachmentGeneration: number | null;
+    readonly layoutDigest: string | null;
+    readonly scopeDigest: string | null;
+    readonly targetsJson: string | null;
+  }[];
+  readonly settledImageRequestIds: readonly string[];
+}
+
+/** Reads durable Sandbox runtime records and settled image request IDs for boot re-derivation (R4). */
+export function readNanoHostDurableReconcileSnapshot(
+  sqlite: Database.Database,
+  targetId: string
+): NanoHostDurableReconcileSnapshot {
+  const orm = drizzle(sqlite);
+  const sandboxes = orm.all<NanoHostDurableReconcileSnapshot['sandboxes'][number]>(sql`
+    SELECT
+      r.sandbox_runtime_id AS sandboxRuntimeId,
+      r.origin_physical_epoch AS originPhysicalEpoch,
+      r.sandbox_binding_ref AS sandboxBindingRef,
+      r.sandbox_integration_binding_ref AS sandboxIntegrationBindingRef,
+      r.image_digest AS imageDigest,
+      r.lifecycle_state AS lifecycleState,
+      r.first_send_state AS firstSendState,
+      r.create_request_id AS createRequestId,
+      r.stop_request_id AS stopRequestId,
+      (
+        SELECT s.attempt_id FROM worker_backend_sessions s
+        WHERE s.sandbox_binding_ref = r.sandbox_binding_ref
+        ORDER BY s.created_at ASC LIMIT 1
+      ) AS attemptId,
+      (
+        SELECT s.package_snapshot_id FROM worker_backend_sessions s
+        WHERE s.sandbox_binding_ref = r.sandbox_binding_ref
+        ORDER BY s.created_at ASC LIMIT 1
+      ) AS packageSnapshotId,
+      (
+        SELECT s.backend_session_id FROM worker_backend_sessions s
+        WHERE s.sandbox_binding_ref = r.sandbox_binding_ref
+        ORDER BY s.created_at ASC LIMIT 1
+      ) AS backendSessionId,
+      b.storage_ref AS storageRef,
+      b.attachment_generation AS attachmentGeneration,
+      b.layout_digest AS layoutDigest,
+      b.scope_digest AS scopeDigest,
+      b.targets_json AS targetsJson
+    FROM sandbox_runtime_records r
+    LEFT JOIN worker_storage_bindings b
+      ON b.current_sandbox_binding_ref = r.sandbox_binding_ref
+    WHERE r.runtime_target_id = ${targetId}
+  `);
+  const settledRows = orm.all<{ requestId: string }>(
+    sql`SELECT request_id AS requestId FROM worker_image_settlements`
+  );
+  return {
+    sandboxes,
+    settledImageRequestIds: settledRows.map((row) => row.requestId),
+  };
+}
+
+function mergeSettlementMeta(
+  existingJson: string | null,
+  patch: Record<string, unknown> | null | undefined
+): string | null {
+  if (!patch) return existingJson;
+  const base = existingJson ? (JSON.parse(existingJson) as Record<string, unknown>) : {};
+  return canonicalJsonText({ ...base, ...patch });
+}
+
+function storeVerifiedObjectBlob(
+  orm: ReturnType<typeof drizzle>,
+  blob: z.infer<typeof ControlNanoHostObjectBlobSchema>,
+  observedAt: string
+): void {
+  const bytes = Buffer.from(blob.contentBase64, 'base64');
+  if (bytes.byteLength !== blob.byteLength || `sha256:${sha256Hex(bytes)}` !== blob.digest) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Durable object blob ${blob.digest} digest or byte length disagrees with content.`,
+      400
+    );
+  }
+  const existing = orm
+    .select({ digest: nanohostObjectBlobs.digest })
+    .from(nanohostObjectBlobs)
+    .where(eq(nanohostObjectBlobs.digest, blob.digest))
+    .get();
+  if (existing) return;
+  orm
+    .insert(nanohostObjectBlobs)
+    .values({
+      digest: blob.digest,
+      byteLength: blob.byteLength,
+      contentBase64: blob.contentBase64,
+      createdAt: observedAt,
+      schemaVersion: 1,
+    })
+    .run();
+}
+
+function pruneUnreferencedObjectBlobs(orm: ReturnType<typeof drizzle>): void {
+  const activeRows = orm
+    .select({ specJson: nanohostDesiredObjects.specJson })
+    .from(nanohostDesiredObjects)
+    .where(isNull(nanohostDesiredObjects.forgottenAt))
+    .all();
+  const referenced = new Set<string>();
+  for (const row of activeRows) {
+    const spec = JSON.parse(row.specJson) as Record<string, unknown>;
+    if (typeof spec.dockerfileDigest === 'string') referenced.add(spec.dockerfileDigest);
+  }
+  const stored = orm.select({ digest: nanohostObjectBlobs.digest }).from(nanohostObjectBlobs).all();
+  for (const blob of stored) {
+    if (!referenced.has(blob.digest)) {
+      orm.delete(nanohostObjectBlobs).where(eq(nanohostObjectBlobs.digest, blob.digest)).run();
+    }
+  }
+}
+
 function ensureRevisionRow(
   orm: ReturnType<typeof drizzle>,
   targetId: string,
@@ -318,6 +488,9 @@ export function applyNanoHostDesiredObjectsMutation(
     const revRow = ensureRevisionRow(orm, input.targetId, input.observedAt);
     const specJson = canonicalJsonText(input.object.spec);
     const specDigest = sha256CanonicalJson(input.object.spec);
+    if (input.blob) {
+      storeVerifiedObjectBlob(orm, input.blob, input.observedAt);
+    }
     const existing = orm
       .select()
       .from(nanohostDesiredObjects)
@@ -335,18 +508,25 @@ export function applyNanoHostDesiredObjectsMutation(
           `Desired object ${input.object.id} has an immutable spec and cannot be rewritten.`
         );
       }
-      if (HOST_OBJECT_WANT_ORDER[input.object.want] > HOST_OBJECT_WANT_ORDER[existing.want]) {
-        const nextRevision = revRow.revision + 1;
-        orm
-          .update(nanohostDesiredRevisions)
-          .set({ revision: nextRevision, updatedAt: input.observedAt })
-          .where(eq(nanohostDesiredRevisions.targetId, input.targetId))
-          .run();
+      const nextMetaJson = mergeSettlementMeta(existing.settlementMetaJson, input.settlementMeta);
+      const wantAdvances =
+        HOST_OBJECT_WANT_ORDER[input.object.want] > HOST_OBJECT_WANT_ORDER[existing.want];
+      const metaChanged = nextMetaJson !== existing.settlementMetaJson;
+      if (wantAdvances || metaChanged) {
+        const nextRevision = wantAdvances ? revRow.revision + 1 : revRow.revision;
+        if (wantAdvances) {
+          orm
+            .update(nanohostDesiredRevisions)
+            .set({ revision: nextRevision, updatedAt: input.observedAt })
+            .where(eq(nanohostDesiredRevisions.targetId, input.targetId))
+            .run();
+        }
         orm
           .update(nanohostDesiredObjects)
           .set({
-            want: input.object.want,
-            desiredRevision: nextRevision,
+            want: wantAdvances ? input.object.want : existing.want,
+            desiredRevision: wantAdvances ? nextRevision : existing.desiredRevision,
+            settlementMetaJson: nextMetaJson,
             updatedAt: input.observedAt,
           })
           .where(
@@ -419,7 +599,15 @@ export function applyNanoHostDesiredObjectsMutation(
     }
     const wantAdvances = HOST_OBJECT_WANT_ORDER[input.want] > HOST_OBJECT_WANT_ORDER[existing.want];
     const settledAt = existing.settledAt ?? input.settledAt ?? null;
-    if (!wantAdvances && settledAt === existing.settledAt) {
+    const nextMetaJson = mergeSettlementMeta(
+      existing.settlementMetaJson,
+      input.settlementMetaPatch
+    );
+    if (
+      !wantAdvances &&
+      settledAt === existing.settledAt &&
+      nextMetaJson === existing.settlementMetaJson
+    ) {
       return {
         kind: 'advance-want',
         revision: revRow.revision,
@@ -440,6 +628,7 @@ export function applyNanoHostDesiredObjectsMutation(
         want: wantAdvances ? input.want : existing.want,
         desiredRevision: wantAdvances ? nextRevision : existing.desiredRevision,
         settledAt,
+        settlementMetaJson: nextMetaJson,
         updatedAt: input.observedAt,
       })
       .where(
@@ -577,6 +766,7 @@ export function applyNanoHostDesiredObjectsMutation(
   }
 
   // Once Host has applied the forget revision and omitted the object from Sync, close the tombstone.
+  let closedAnyTombstone = false;
   for (const row of activeRows) {
     if (
       row.want === 'forget' &&
@@ -593,7 +783,11 @@ export function applyNanoHostDesiredObjectsMutation(
           )
         )
         .run();
+      closedAnyTombstone = true;
     }
+  }
+  if (closedAnyTombstone) {
+    pruneUnreferencedObjectBlobs(orm);
   }
 
   orm

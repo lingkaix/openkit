@@ -93,7 +93,9 @@ import {
   settleNanoHostHarnessOperation,
 } from './nanohost-harness.js';
 import {
+  type CoreJournalReconcileSources,
   createNanoHostObjectExchange,
+  type DurableStorageWriterHoldSnapshot,
   type NanoHostExchangeReadiness,
   type NanoHostObjectExchange,
   NanoHostObjectExchangeError,
@@ -904,8 +906,12 @@ export function createNanoHostSessionDispatch(
       }
       const actor = ActorRefSchema.parse(imageExecution.actor);
       const workId = z.string().min(1).parse(imageExecution.workId);
-      const previous = drizzle(coreDb.sqlite).all<{ executionId: string; stepId: string }>(
-        sql`SELECT execution_id AS executionId, step_id AS stepId FROM control_execution_steps
+      const previous = drizzle(coreDb.sqlite).all<{
+        executionId: string;
+        stepId: string;
+        state: string;
+      }>(
+        sql`SELECT execution_id AS executionId, step_id AS stepId, state FROM control_execution_steps
           WHERE json_extract(invocation_json, '$.carriage.operation') = 'image.acquire'
             AND json_extract(invocation_json, '$.carriage.requestId') = ${objectId}
             AND json_extract(control_json, '$.kind') = 'resolve-setup'`
@@ -913,14 +919,17 @@ export function createNanoHostSessionDispatch(
       if (previous.length !== 0) {
         if (previous.length !== 1) throw new WorkerImageSettlementConflict();
         const original = previous[0]!;
-        await abandonImageExecution(
-          coreDb,
-          {
-            execution: { owner: { kind: 'server' }, executionId: original.executionId },
-            stepId: original.stepId,
-          },
-          true
-        );
+        const ref: ExecutionStepRef = {
+          execution: { owner: { kind: 'server' }, executionId: original.executionId },
+          stepId: original.stepId,
+        };
+        if (original.state === 'intent') {
+          return {
+            originalExecutionRef: { executionId: original.executionId, stepId: original.stepId },
+            abandon: (accepted) => abandonImageExecution(coreDb, ref, accepted),
+          };
+        }
+        await abandonImageExecution(coreDb, ref, true);
         throw new Error('Image intent already exists; only result reconciliation is permitted.');
       }
       const executionId = randomUUID();
@@ -953,7 +962,13 @@ export function createNanoHostSessionDispatch(
         parentStepId: null,
         parent: null,
         inspectedStep: null,
-        carriage: { operation: 'image.acquire', requestId: objectId, sequence: null, bindingRef },
+        carriage: {
+          operation: 'image.acquire',
+          requestId: objectId,
+          sequence: null,
+          bindingRef,
+          imageReference,
+        },
         control: {
           definitionVersion: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
           kind: 'resolve-setup',
@@ -1004,7 +1019,10 @@ export function createNanoHostSessionDispatch(
         throw new Error('Image execution provenance is unavailable.');
       }
       return {
-        originalExecution: admitted.ref,
+        originalExecutionRef: {
+          executionId: admitted.ref.execution.executionId,
+          stepId: admitted.ref.stepId,
+        },
         abandon: (accepted) => abandonImageExecution(coreDb, admitted.ref, accepted),
       };
     },
@@ -1021,7 +1039,7 @@ export function createNanoHostSessionDispatch(
       if (!known) return null;
       return settledImageResult(known, meta, requestId, meta.operation);
     },
-    async settlePreparedImage({ objectId, meta, outcome, readiness, originalExecution }) {
+    async settlePreparedImage({ objectId, meta, outcome, readiness, originalExecutionRef }) {
       if (!input.coreDb || !input.settlePreparedImage) {
         throw new WorkerImageSettlementDeferred();
       }
@@ -1034,6 +1052,12 @@ export function createNanoHostSessionDispatch(
         operation: meta.operation,
         outcome,
       });
+      const originalExecution: ExecutionStepRef | undefined = originalExecutionRef
+        ? {
+            execution: { owner: { kind: 'server' }, executionId: originalExecutionRef.executionId },
+            stepId: originalExecutionRef.stepId,
+          }
+        : undefined;
       await input.settlePreparedImage({
         settlement,
         target: {
@@ -1043,7 +1067,7 @@ export function createNanoHostSessionDispatch(
           connectionGeneration: readiness.connectionGeneration,
           physicalEpoch: readiness.physicalEpoch,
         },
-        ...(originalExecution ? { originalExecution: originalExecution as ExecutionStepRef } : {}),
+        ...(originalExecution ? { originalExecution } : {}),
       });
       const storage = readiness.nativeStorage ?? readNativeStorageForObjects();
       if (!storage) throw new WorkerImageSettlementDeferred();
@@ -1240,11 +1264,16 @@ export function createNanoHostSessionDispatch(
       } else {
         requireCurrentReadiness(physicalReadiness);
       }
-      const settleWriterHold =
+      const writerHold =
         operation === 'storage.inspect'
-          ? captureWriterHoldInspection(physicalReadiness, spec, input.readStorageBinding)
+          ? captureWriterHoldSnapshot(physicalReadiness, spec, input.readStorageBinding)
           : undefined;
-      return { settleWriterHold };
+      return { writerHold };
+    },
+    async resolveStorageWriterHold({ readiness, writerHold, observed }) {
+      const owner = readiness.nativeStorage?.owner ?? readNativeStorageForObjects()?.owner;
+      if (!owner) return;
+      await resolveCapturedWriterHold(owner, writerHold, observed);
     },
     async settleRetirementInspection({
       physicalConnection,
@@ -1252,7 +1281,6 @@ export function createNanoHostSessionDispatch(
       requestId,
       result,
       required,
-      signal,
     }) {
       const physicalReadiness = readyPhysicalConnections.get(physicalConnection);
       const receiveEffectResult =
@@ -1284,10 +1312,8 @@ export function createNanoHostSessionDispatch(
           input.sessionAuthority,
           receipt,
           () => {
-            signal?.throwIfAborted();
             assertCurrentCarriage(physicalConnection, physicalReadiness, true);
-          },
-          signal
+          }
         );
         if (!accepted && required) {
           throw effectTransportError(503, 'NanoHost effect receipt occurrence is unavailable.');
@@ -1304,6 +1330,13 @@ export function createNanoHostSessionDispatch(
         }
         throw error;
       }
+    },
+    readCoreJournalReconcileSources(targetId): CoreJournalReconcileSources {
+      const coreDb = input.coreDb;
+      if (!coreDb) {
+        return { openImageAcquires: [], openIdleSandboxDeletes: [], openRetirementInspections: [] };
+      }
+      return readOpenCoreJournalReconcileSources(coreDb, targetId);
     },
     createNotEnqueuedError: (operation, objectId, message) =>
       new NanoHostEffectNotEnqueuedError(operation, objectId, message),
@@ -1684,6 +1717,7 @@ export function createNanoHostSessionDispatch(
 
     armBootLeaseTimer(runtimeTarget, bootObservedAt) {
       refreshHostLeaseTimer(runtimeTarget, bootObservedAt);
+      void objectExchange.reconcileDurableDesiredObjects(runtimeTarget.targetId).catch(() => {});
     },
 
     async readiness(physicalConnection, body, runtimeTarget) {
@@ -1794,6 +1828,7 @@ export function createNanoHostSessionDispatch(
         dropSettledFileExportEpoch(settledFileExports, previousEpoch);
       }
       currentReadiness = acceptedReadiness;
+      await objectExchange.reconcileDurableDesiredObjects(runtimeTarget.targetId).catch(() => {});
       refreshHostLeaseTimer(runtimeTarget, observation.observedAt);
     },
 
@@ -2156,12 +2191,12 @@ async function settleNanoHostFileExport(
   }
 }
 
-/** Captures a held attachment before inspecting it; a late result cannot select a newer hold. */
-function captureWriterHoldInspection(
+/** Captures a pure durable writer-hold snapshot before inspecting storage (R4). */
+function captureWriterHoldSnapshot(
   readiness: NanoHostPhysicalReadiness,
   command: Readonly<Record<string, unknown>>,
   readStorageBinding: CreateNanoHostSessionDispatchInput['readStorageBinding']
-): ((result: unknown) => Promise<void>) | undefined {
+): DurableStorageWriterHoldSnapshot | undefined {
   const { runtimeTarget, physicalEpoch, connectionGeneration } = readiness;
   const { targetId, deploymentId } = runtimeTarget;
   const owner = runtimeTarget.nativeStorage?.owner;
@@ -2177,41 +2212,185 @@ function captureWriterHoldInspection(
     binding.deploymentId !== deploymentId
   )
     return;
-  const sandboxBindingRef = binding.currentSandboxBindingRef;
-  return async (body) => {
-    const result = RetirementInspectionReceiptSchema.shape.result.safeParse(body);
-    if (!result.success || !('storageRef' in result.data)) return;
-    const observed = result.data;
-    if (observed.storageRef !== storageRef || observed.attachment !== null) return;
-    const retainedTargets = new Map(
-      binding.targets.map(({ target, volumeRef }) => [target, volumeRef])
-    );
-    const available =
-      observed.state === 'available' &&
-      observed.scopeDigest === binding.scopeDigest &&
-      observed.layoutDigest === binding.layoutDigest &&
-      observed.targets.length === retainedTargets.size &&
-      observed.targets.every(({ target, volumeRef, initialized }) => {
-        if (!initialized || retainedTargets.get(target) !== volumeRef) return false;
-        return retainedTargets.delete(target);
-      });
-    const missing =
-      observed.state === 'missing' &&
-      observed.scopeDigest === null &&
-      observed.layoutDigest === null &&
-      observed.targets.length === 0;
-    if (!available && !missing) return; // An unavailable or ambiguous read is not loss.
-    await owner.harnessLifecycle({
-      kind: 'sandbox.resolve-writer-hold',
-      storageRef,
-      expectedRevision: binding.revision,
-      attachmentGeneration: binding.attachmentGeneration,
-      sandboxBindingRef,
-      observer: { targetId, physicalEpoch, connectionGeneration },
-      outcome: available ? 'available' : 'lost',
-      timestamp: new Date().toISOString(),
-    });
+  return {
+    storageRef,
+    revision: binding.revision,
+    attachmentGeneration: binding.attachmentGeneration,
+    sandboxBindingRef: binding.currentSandboxBindingRef,
+    targetId,
+    deploymentId,
+    physicalEpoch,
+    connectionGeneration,
+    scopeDigest: binding.scopeDigest,
+    layoutDigest: binding.layoutDigest,
+    targets: binding.targets.map(({ target, volumeRef }) => ({ target, volumeRef })),
   };
+}
+
+/** Resolves a durably captured writer hold from Host storage inspection evidence (R4). */
+async function resolveCapturedWriterHold(
+  owner: NonNullable<NanoHostReadinessRuntimeTarget['nativeStorage']>['owner'],
+  hold: DurableStorageWriterHoldSnapshot,
+  body: unknown
+): Promise<void> {
+  const result = RetirementInspectionReceiptSchema.shape.result.safeParse(body);
+  if (!result.success || !('storageRef' in result.data)) return;
+  const observed = result.data;
+  if (observed.storageRef !== hold.storageRef || observed.attachment !== null) return;
+  const retainedTargets = new Map(hold.targets.map(({ target, volumeRef }) => [target, volumeRef]));
+  const available =
+    observed.state === 'available' &&
+    observed.scopeDigest === hold.scopeDigest &&
+    observed.layoutDigest === hold.layoutDigest &&
+    observed.targets.length === retainedTargets.size &&
+    observed.targets.every(({ target, volumeRef, initialized }) => {
+      if (!initialized || retainedTargets.get(target) !== volumeRef) return false;
+      return retainedTargets.delete(target);
+    });
+  const missing =
+    observed.state === 'missing' &&
+    observed.scopeDigest === null &&
+    observed.layoutDigest === null &&
+    observed.targets.length === 0;
+  if (!available && !missing) return; // An unavailable or ambiguous read is not loss.
+  await owner.harnessLifecycle({
+    kind: 'sandbox.resolve-writer-hold',
+    storageRef: hold.storageRef,
+    expectedRevision: hold.revision,
+    attachmentGeneration: hold.attachmentGeneration,
+    sandboxBindingRef: hold.sandboxBindingRef,
+    observer: {
+      targetId: hold.targetId,
+      physicalEpoch: hold.physicalEpoch,
+      connectionGeneration: hold.connectionGeneration,
+    },
+    outcome: available ? 'available' : 'lost',
+    timestamp: new Date().toISOString(),
+  });
+}
+
+/** Reads open durable Core journal steps for boot re-derivation of missing wants (R4). */
+function readOpenCoreJournalReconcileSources(
+  coreDb: CoreDb,
+  targetId: string
+): CoreJournalReconcileSources {
+  const orm = drizzle(coreDb.sqlite);
+  const openImageAcquires: CoreJournalReconcileSources['openImageAcquires'][number][] = [];
+  const imageRows = orm.all<{
+    executionId: string;
+    stepId: string;
+    controlJson: string;
+    invocationJson: string;
+  }>(sql`
+    SELECT execution_id AS executionId, step_id AS stepId, control_json AS controlJson, invocation_json AS invocationJson
+    FROM control_execution_steps
+    WHERE state = 'intent'
+      AND json_extract(control_json, '$.definitionVersion') = ${CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION}
+      AND json_extract(control_json, '$.kind') = 'resolve-setup'
+      AND json_extract(control_json, '$.target.targetId') = ${targetId}
+      AND json_extract(invocation_json, '$.carriage.operation') = 'image.acquire'
+  `);
+  for (const row of imageRows) {
+    try {
+      const control = JSON.parse(row.controlJson) as { readonly inputRefs?: readonly string[] };
+      const invocation = JSON.parse(row.invocationJson) as {
+        readonly carriage?: { readonly requestId?: string; readonly imageReference?: string };
+      };
+      const objectId = invocation.carriage?.requestId;
+      const imageReference = invocation.carriage?.imageReference;
+      const artifactRef = control.inputRefs?.[0] ?? '';
+      const inputRef = control.inputRefs?.[1] ?? '';
+      const artifactMatch = /^artifact\/v1:([^:]+):1:(sha256:[0-9a-f]{64})$/.exec(artifactRef);
+      const inputMatch = /^image-input\/v1:(sha256:[0-9a-f]{64})$/.exec(inputRef);
+      if (objectId && imageReference && artifactMatch && inputMatch) {
+        openImageAcquires.push({
+          objectId,
+          imageReference,
+          settlementMeta: {
+            operation: 'image.acquire',
+            authoredArtifactId: artifactMatch[1]!,
+            authoredArtifactVersion: 1,
+            authoredContentDigest: artifactMatch[2]!,
+            inputDigest: inputMatch[1]!,
+          },
+          originalExecutionRef: { executionId: row.executionId, stepId: row.stepId },
+        });
+      }
+    } catch {
+      // Ignore malformed legacy journal rows.
+    }
+  }
+
+  const openIdleSandboxDeletes: CoreJournalReconcileSources['openIdleSandboxDeletes'][number][] =
+    [];
+  const idleRows = orm.all<{ controlJson: string; invocationJson: string }>(sql`
+    SELECT control_json AS controlJson, invocation_json AS invocationJson
+    FROM control_execution_steps
+    WHERE state = 'intent'
+      AND json_extract(control_json, '$.definitionVersion') = 'core-idle-cleanup/v1'
+      AND json_extract(control_json, '$.target.targetId') = ${targetId}
+      AND json_extract(invocation_json, '$.carriage.operation') = 'sandbox.delete'
+  `);
+  for (const row of idleRows) {
+    try {
+      const control = JSON.parse(row.controlJson) as {
+        readonly authorityRefs?: readonly string[];
+        readonly target?: { readonly allocationRef?: string | null };
+      };
+      const invocation = JSON.parse(row.invocationJson) as {
+        readonly carriage?: { readonly requestId?: string; readonly bindingRef?: string | null };
+      };
+      const deleteRequestId = invocation.carriage?.requestId;
+      const incarnationId =
+        invocation.carriage?.bindingRef ?? control.target?.allocationRef ?? undefined;
+      const sandboxBindingRef = control.authorityRefs?.[0] ?? '';
+      if (deleteRequestId && incarnationId && isEntityId('sbxi', incarnationId)) {
+        openIdleSandboxDeletes.push({ incarnationId, sandboxBindingRef, deleteRequestId });
+      }
+    } catch {
+      // Ignore malformed rows.
+    }
+  }
+
+  const openRetirementInspections: CoreJournalReconcileSources['openRetirementInspections'][number][] =
+    [];
+  const inspectionRows = orm.all<{ controlJson: string }>(sql`
+    SELECT control_json AS controlJson
+    FROM control_execution_steps
+    WHERE state = 'intent'
+      AND json_extract(control_json, '$.definitionVersion') = 'core-workspace-recovery/v1'
+      AND json_extract(control_json, '$.kind') = 'inspect-cleanup'
+      AND json_extract(invocation_json, '$.carriage.operation') = 'storage.inspect'
+  `);
+  for (const row of inspectionRows) {
+    try {
+      const control = JSON.parse(row.controlJson) as { readonly inputRefs?: readonly string[] };
+      const intent = JSON.parse(control.inputRefs?.[0] ?? 'null') as {
+        readonly requestId?: string;
+        readonly storageRef?: string;
+        readonly attachmentGeneration?: number;
+        readonly target?: { readonly targetId?: string };
+      } | null;
+      if (
+        intent &&
+        intent.target?.targetId === targetId &&
+        typeof intent.requestId === 'string' &&
+        typeof intent.storageRef === 'string' &&
+        typeof intent.attachmentGeneration === 'number' &&
+        intent.attachmentGeneration > 0
+      ) {
+        openRetirementInspections.push({
+          requestId: intent.requestId,
+          storageRef: intent.storageRef,
+          attachmentGeneration: intent.attachmentGeneration,
+        });
+      }
+    } catch {
+      // Ignore malformed rows.
+    }
+  }
+
+  return { openImageAcquires, openIdleSandboxDeletes, openRetirementInspections };
 }
 
 /** Rechecks one process-local readiness observation against its durable current owner. */

@@ -87,6 +87,7 @@ enum ReadinessFailure {
 
 /// Classifies one typed Ready observation without retaining SDK diagnostics.
 #[cfg(test)]
+#[cfg(test)]
 fn classify_ready_observation(
     observation: Result<(SandboxPhase, &str, &str), ()>,
     accepted_id: &str,
@@ -435,6 +436,7 @@ impl WorkerBootstrapMonitor {
     }
 
     /// Shares completion proofs and diagnostic join ownership with the existing monitor.
+    #[cfg(test)]
     pub(crate) fn task_handles(&self) -> Option<HarnessTaskHandles> {
         Some((self.response.clone(), self.bridge_route.clone()?))
     }
@@ -2189,7 +2191,7 @@ impl EnvironmentProvider for NanoHostOpenShellClient {
                 .await
                 .map(Present::Provisioned),
             #[cfg(not(test))]
-            KeepPresent::Provision { .. } => Err(EpochFault::IdentityMismatch.into()),
+            KeepPresent::_Unused(_) => Err(EpochFault::IdentityMismatch.into()),
             KeepPresent::Carry((sandbox_name, worker_bootstrap, route_projection)) => {
                 let sandbox_id = worker_bootstrap.sandbox_id.clone();
                 let sandbox_integration_binding_ref =
@@ -2231,7 +2233,7 @@ impl EnvironmentProvider for NanoHostOpenShellClient {
     async fn keep_absent(&self, order: KeepAbsent<'_, Self::Bridge>) -> Result<Absent, EpochFault> {
         match order {
             #[cfg(not(test))]
-            KeepAbsent::Sandbox { .. } => Err(EpochFault::IdentityMismatch),
+            KeepAbsent::_Unused(_) => Err(EpochFault::IdentityMismatch),
             KeepAbsent::Carrier(bridge) => {
                 self.close_sandbox_bridge(bridge).await?;
                 Ok(Absent::CarrierClosed)

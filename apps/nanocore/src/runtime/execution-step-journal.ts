@@ -177,6 +177,8 @@ export interface ExecutionInvocationCarriage {
   readonly kernelEvidence?: KernelExecutionEvidence | undefined;
   /** Authenticated result on the exact server-owned idle Delete consumption. */
   readonly idleDeleteReceipt?: CoreIdleDeleteReceipt | undefined;
+  /** Additive authored image reference for boot re-derivation of `core-image-acquire/v1` wants (R4). */
+  readonly imageReference?: string | undefined;
 }
 
 /** Original local clock anchor; a missing process witness after restart cannot authorize a fresh allowance. */

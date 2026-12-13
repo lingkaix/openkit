@@ -18,8 +18,11 @@ import {
 } from '@openkit/worker-protocol';
 import {
   NanoHostDesiredObjectsRefusal,
+  type NanoHostDurableReconcileSnapshot,
   readNanoHostDesiredObject,
   readNanoHostDesiredSet,
+  readNanoHostDurableReconcileSnapshot,
+  readNanoHostObjectBlob,
   type StoredNanoHostDesiredObject,
 } from '../storage/nanohost-desired-objects-native.js';
 import type {
@@ -50,12 +53,66 @@ export interface NanoHostExchangeReadiness {
   readonly nativeStorage?: AdmittedNanoHostTransportStorage | undefined;
 }
 
-/** Immutable Dockerfile bytes retained in Core memory for an active image.build object. */
+/** Immutable Dockerfile bytes loaded from durable content-addressed storage (`FORMAT-03`, R4). */
 export interface NanoHostObjectBuildInput {
   readonly objectId: string;
   readonly body: Buffer;
   readonly byteLength: number;
   readonly sha256: string;
+}
+
+/** Durable Core execution journal reference stored inside `settlementMeta` (R4). */
+export interface DurableExecutionStepRefMeta {
+  readonly executionId: string;
+  readonly stepId: string;
+}
+
+/** Durable writer-hold snapshot captured at `storage.inspect` admission and replayed across restarts (R4). */
+export interface DurableStorageWriterHoldSnapshot {
+  readonly storageRef: string;
+  readonly revision: number;
+  readonly attachmentGeneration: number;
+  readonly sandboxBindingRef: string;
+  readonly targetId: string;
+  readonly deploymentId: string;
+  readonly physicalEpoch: string;
+  readonly connectionGeneration: number;
+  readonly scopeDigest: string;
+  readonly layoutDigest: string;
+  readonly targets: readonly { readonly target: string; readonly volumeRef: string }[];
+}
+
+/** Durable Core journal rows inspected on boot to re-derive any missing wants (R4). */
+export interface CoreJournalReconcileSources {
+  readonly openImageAcquires: readonly {
+    readonly objectId: string;
+    readonly imageReference: string;
+    readonly settlementMeta: HostImageSettlementMeta;
+    readonly originalExecutionRef: DurableExecutionStepRefMeta;
+  }[];
+  readonly openIdleSandboxDeletes: readonly {
+    readonly incarnationId: string;
+    readonly sandboxBindingRef: string;
+    readonly deleteRequestId: string;
+  }[];
+  readonly openRetirementInspections: readonly {
+    readonly requestId: string;
+    readonly storageRef: string;
+    readonly attachmentGeneration: number;
+  }[];
+}
+
+/** Result returned by non-blocking durable admission (`admit*Object`). */
+export interface HostObjectAdmitResult {
+  readonly targetId: string;
+  readonly objectId: string;
+  readonly revision: number;
+  readonly status: HostObjectStatus | null;
+}
+
+/** Result returned by non-blocking durable image admission (`admitImageObject`). */
+export interface HostImageAdmitResult extends HostObjectAdmitResult {
+  readonly alreadySettled?: { readonly digest: string } | undefined;
 }
 
 /** Prepared image settlement metadata stored durably alongside a desired image object. */
@@ -74,18 +131,31 @@ export interface HostImageExecutionContext {
   readonly authorize: () => boolean;
 }
 
-/** High-level request to execute one image operation as a durable desired object. */
-export interface HostImageObjectRequest {
+/** Non-blocking request to durably admit one image object with a caller-chosen deterministic objectId. */
+export interface HostImageAdmitRequest {
   readonly objectId: string;
+  readonly targetId?: string | undefined;
   readonly operation: 'image.acquire' | 'image.build' | 'image.inspect';
   readonly spec: HostImageObjectSpec;
-  /** Raw UTF-8 Dockerfile bytes for image.build (served on the byte route, never in snapshots). */
+  /** Raw UTF-8 Dockerfile bytes for image.build (persisted in `nanohost_object_blobs`, FORMAT-03). */
   readonly dockerfileBody?: Buffer | undefined;
   readonly settlementMeta?: HostImageSettlementMeta | undefined;
   /** Authenticated provenance for administrative image.acquire Core journal admission. */
   readonly imageExecution?: HostImageExecutionContext | undefined;
   /** Optional live authority recheck before durable object admission. */
   readonly authorize?: (() => void | Promise<void>) | undefined;
+}
+
+/** Synchronous wait request for an already-admitted image object (never withdraws on wait failure). */
+export interface HostImageWaitRequest {
+  readonly targetId?: string | undefined;
+  readonly objectId: string;
+  readonly requireDurableSettlement?: boolean | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/** High-level synchronous helper composing `admitImageObject` + `waitForImageObject`. */
+export interface HostImageObjectRequest extends HostImageAdmitRequest {
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -97,10 +167,27 @@ export interface HostImageRecoveryRequest {
   readonly signal?: AbortSignal | undefined;
 }
 
-/** Request to start one standing Sandbox incarnation object (Create + Worker Shim bridge). */
-export interface HostSandboxStartRequest {
+/** Non-blocking request to durably admit one standing Sandbox incarnation object. */
+export interface HostSandboxAdmitRequest {
   readonly spec: HostSandboxObjectSpec;
+  readonly targetId?: string | undefined;
   readonly authorize?: (() => void | Promise<void>) | undefined;
+}
+
+/** Explicit non-blocking withdrawal request (`want = absent`) for a Sandbox incarnation object. */
+export interface HostSandboxWithdrawRequest {
+  readonly incarnationId: string;
+  readonly targetId?: string | undefined;
+  readonly spec?: HostSandboxObjectSpec | undefined;
+  readonly stopMode?: 'live' | 'idle' | undefined;
+  readonly idleDeleteReceiptRequired?: true | undefined;
+  readonly deleteRequestId?: string | undefined;
+  readonly operationLabel?: string | undefined;
+  readonly authorize?: (() => void | Promise<void>) | undefined;
+}
+
+/** Request to start one standing Sandbox incarnation object (admit + await Create). */
+export interface HostSandboxStartRequest extends HostSandboxAdmitRequest {
   readonly consumeResult?:
     | ((value: Readonly<Record<string, unknown>>) => Promise<void>)
     | undefined;
@@ -158,9 +245,10 @@ export interface HostStorageVolumeTarget {
   readonly hostStoreId: string;
 }
 
-/** Storage operation (`storage.inspect` or `storage.purge`) executed over durable storage objects. */
-export interface HostStorageRunRequest {
+/** Non-blocking request to durably admit one storage object (`storage.inspect` or `storage.purge`). */
+export interface HostStorageAdmitRequest {
   readonly objectId: string;
+  readonly targetId?: string | undefined;
   readonly operation: 'storage.inspect' | 'storage.purge';
   readonly spec: HostStorageObjectSpec;
   readonly authorize?: (() => void) | undefined;
@@ -170,6 +258,9 @@ export interface HostStorageRunRequest {
   readonly deliveryDeadlineUnixMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
 }
+
+/** Synchronous helper composing `admitStorageObject` + status wait (never withdraws on wait failure). */
+export type HostStorageRunRequest = HostStorageAdmitRequest;
 
 /** Domain status observer registered by each kind owner (image, sandbox, storage, transfer). */
 export type HostObjectStatusConsumer = (
@@ -190,7 +281,7 @@ export interface CreateNanoHostObjectExchangeInput {
   readonly onHealthySync: (readiness: NanoHostExchangeReadiness, observedAt: string) => void;
   /** Verifies deciding storage is configured before admitting prepared image work. */
   readonly requireImageDecidingStorage?: () => void;
-  /** Admits Core execution journal intent (`core-image-acquire/v1`) before desired-object upsert. */
+  /** Admits Core execution journal intent (`core-image-acquire/v1`) before desired-object upsert (idempotent). */
   readonly admitCoreImageJournal?: (input: {
     readonly readiness: NanoHostExchangeReadiness;
     readonly objectId: string;
@@ -198,7 +289,7 @@ export interface CreateNanoHostObjectExchangeInput {
     readonly imageExecution: HostImageExecutionContext;
     readonly settlementMeta: HostImageSettlementMeta;
   }) => Promise<{
-    readonly originalExecution: unknown;
+    readonly originalExecutionRef: DurableExecutionStepRefMeta;
     readonly abandon: (accepted: boolean) => Promise<void>;
   }>;
   /** Reads an already-durable prepared image settlement from worker_image_settlements. */
@@ -214,7 +305,7 @@ export interface CreateNanoHostObjectExchangeInput {
       | { readonly kind: 'success'; readonly imageDigest: string }
       | { readonly kind: 'failure'; readonly failureCode: 'effect_failed' };
     readonly readiness: NanoHostExchangeReadiness;
-    readonly originalExecution?: unknown;
+    readonly originalExecutionRef?: DurableExecutionStepRefMeta | undefined;
   }) => Promise<void>;
   /** Validates Sandbox spec policyIntent and non-secret credentialBindings at Core admission. */
   readonly validateSandboxSpec?: (spec: HostSandboxObjectSpec) => void;
@@ -241,7 +332,7 @@ export interface CreateNanoHostObjectExchangeInput {
     readonly result: Record<string, unknown>;
     readonly idleDeleteReceiptRequired?: true | undefined;
   }) => Promise<boolean>;
-  /** Validates pre-admission pins (`volumeTarget`, `retirementInspection`) and captures held writers. */
+  /** Validates pre-admission pins (`volumeTarget`, `retirementInspection`) and returns durable writer-hold snapshot. */
   readonly verifyStorageAdmission?: (input: {
     readonly readiness: NanoHostExchangeReadiness;
     readonly operation: 'storage.inspect' | 'storage.purge';
@@ -249,7 +340,13 @@ export interface CreateNanoHostObjectExchangeInput {
     readonly spec: HostStorageObjectSpec;
     readonly retirementInspection?: RetirementInspectionIntent | undefined;
     readonly volumeTarget?: HostStorageVolumeTarget | undefined;
-  }) => { readonly settleWriterHold?: ((result: unknown) => Promise<void>) | undefined };
+  }) => { readonly writerHold?: DurableStorageWriterHoldSnapshot | undefined };
+  /** Durably resolves a captured storage writer hold from durable `settlementMeta.writerHold` (R4). */
+  readonly resolveStorageWriterHold?: (input: {
+    readonly readiness: NanoHostExchangeReadiness;
+    readonly writerHold: DurableStorageWriterHoldSnapshot;
+    readonly observed: Record<string, unknown>;
+  }) => Promise<void>;
   /** Durably records a `retirement-inspection-result` receipt before forgetting the storage object. */
   readonly settleRetirementInspection?: (input: {
     readonly physicalConnection: object;
@@ -257,8 +354,9 @@ export interface CreateNanoHostObjectExchangeInput {
     readonly requestId: string;
     readonly result: Record<string, unknown>;
     readonly required: boolean;
-    readonly signal?: AbortSignal | undefined;
   }) => Promise<boolean>;
+  /** Reads open Core journal records (`core-image-acquire/v1`, `core-idle-cleanup/v1`, retirement inspection) for boot re-derivation (R4). */
+  readonly readCoreJournalReconcileSources?: (targetId: string) => CoreJournalReconcileSources;
   /** Throws the exact pre-admission not-enqueued error expected by existing callers. */
   readonly createNotEnqueuedError: (operation: string, objectId: string, message: string) => Error;
   /** Optional clock override for deterministic tests. */
@@ -286,14 +384,16 @@ export interface NanoHostObjectExchange {
   upsertDesiredObject(
     targetId: string,
     object: HostDesiredObject,
-    settlementMeta?: Record<string, unknown> | null
+    settlementMeta?: Record<string, unknown> | null,
+    blob?: { readonly digest: string; readonly byteLength: number; readonly contentBase64: string }
   ): Promise<number>;
   /** Monotonically advances an existing object's want (run -> absent -> forget). */
   advanceDesiredWant(
     targetId: string,
     objectId: string,
     want: HostObjectWant,
-    settledAt?: string
+    settledAt?: string,
+    settlementMetaPatch?: Record<string, unknown> | null
   ): Promise<number>;
   /** Reads one durable desired object record from SQLite. */
   readDesiredObject(targetId: string, objectId: string): StoredNanoHostDesiredObject | null;
@@ -302,6 +402,10 @@ export interface NanoHostObjectExchange {
     readonly revision: number;
     readonly objects: readonly HostDesiredObject[];
   };
+  /** Re-derives any missing or withdrawn wants from durable Core + NanoHost records on boot/ready (R4). */
+  reconcileDurableDesiredObjects(
+    targetId: string
+  ): Promise<{ readonly derived: number; readonly withdrawn: number; readonly forgotten: number }>;
   /** Awaits a matching status for an object ID, reading SQLite immediately and on each Sync. */
   waitForObjectStatus(
     targetId: string,
@@ -309,10 +413,29 @@ export interface NanoHostObjectExchange {
     predicate: (status: HostObjectStatus, record: StoredNanoHostDesiredObject) => boolean,
     signal?: AbortSignal
   ): Promise<HostObjectStatus>;
-  /** Executes one image operation (acquire, build, inspect) end to end over image objects. */
+  /** Durably admits one image object (idempotent by objectId; persists build input blob; never waits). */
+  admitImageObject(request: HostImageAdmitRequest): Promise<HostImageAdmitResult>;
+  /** Reads durable status for one image object. */
+  readImageObjectStatus(objectId: string, targetId?: string): StoredNanoHostDesiredObject | null;
+  /** Explicitly withdraws one image object (`want = absent`). */
+  withdrawImageObject(objectId: string, targetId?: string): Promise<number>;
+  /** Awaits terminal status on an already-admitted image object (never withdraws on wait failure). */
+  waitForImageObject(request: HostImageWaitRequest): Promise<Record<string, unknown>>;
+  /** Synchronous helper composing `admitImageObject` + `waitForImageObject`. */
   runImageObject(request: HostImageObjectRequest): Promise<Record<string, unknown>>;
   /** Recovers a previously admitted prepared image operation without replaying it (R10). */
   recoverImageObject(request: HostImageRecoveryRequest): Promise<Record<string, unknown>>;
+  /** Durably admits one standing Sandbox incarnation object (idempotent; never waits). */
+  admitSandboxObject(request: HostSandboxAdmitRequest): Promise<HostObjectAdmitResult>;
+  /** Reads durable status for one Sandbox incarnation object. */
+  readSandboxObjectStatus(
+    incarnationId: string,
+    targetId?: string
+  ): StoredNanoHostDesiredObject | null;
+  /** Explicitly withdraws one Sandbox incarnation object (`want = absent`, durable stop metadata). */
+  withdrawSandboxObject(
+    request: HostSandboxWithdrawRequest
+  ): Promise<{ readonly targetId: string; readonly objectId: string; readonly revision: number }>;
   /** Admits one standing Sandbox incarnation object and awaits its settled Create outcome. */
   startSandboxObject(request: HostSandboxStartRequest): Promise<Record<string, unknown>>;
   /** Observes Worker Shim bridge readiness on a standing Sandbox incarnation object (R10). */
@@ -323,7 +446,13 @@ export interface NanoHostObjectExchange {
   stopSandboxObject(request: HostSandboxStopRequest): Promise<Record<string, unknown>>;
   /** Recovers Sandbox cleanup outcome from durable object status without result-only maps. */
   recoverSandboxObject(request: HostSandboxRecoveryRequest): Promise<Record<string, unknown>>;
-  /** Executes one storage operation (`storage.inspect` or `storage.purge`) over storage objects. */
+  /** Durably admits one storage object (`storage.inspect` or `storage.purge`; idempotent; never waits). */
+  admitStorageObject(request: HostStorageAdmitRequest): Promise<HostObjectAdmitResult>;
+  /** Reads durable status for one storage object. */
+  readStorageObjectStatus(objectId: string, targetId?: string): StoredNanoHostDesiredObject | null;
+  /** Explicitly withdraws one storage object (`want = absent`). */
+  withdrawStorageObject(objectId: string, targetId?: string): Promise<number>;
+  /** Synchronous helper composing `admitStorageObject` + status wait (never withdraws on wait failure). */
   runStorageObject(request: HostStorageRunRequest): Promise<Record<string, unknown>>;
   /** Returns a backend-neutral node driver backed by this exchange store (R11). */
   createNodeDriver(targetId: string): HostObjectNodeDriver;
@@ -335,22 +464,8 @@ export function createNanoHostObjectExchange(
 ): NanoHostObjectExchange {
   const now = deps.now ?? (() => new Date().toISOString());
   const consumers = new Map<HostDesiredObject['kind'], HostObjectStatusConsumer[]>();
+  /** Notification-only wakeups; never a source of truth (waiters always read SQLite first, R4). */
   const waiters = new Map<string, Set<() => void>>();
-  /** Ephemeral byte cache for active image.build objects (verified against durable dockerfileDigest). */
-  const buildInputs = new Map<string, NanoHostObjectBuildInput>();
-  /** Live Core execution step references for administrative image.acquire objects. */
-  const imageOriginalExecutions = new Map<string, unknown>();
-  /** Tracks live stop waiters so the durable status consumer distinguishes live vs result-only stops. */
-  const liveSandboxStopWaiters = new Set<string>();
-  /** Tracks live storage runs (retirement inspection & writer-hold settlement) across Sync arrival. */
-  const liveStorageRuns = new Map<
-    string,
-    {
-      readonly retirementInspection?: RetirementInspectionIntent | undefined;
-      readonly settleWriterHold?: ((result: unknown) => Promise<void>) | undefined;
-      readonly signal?: AbortSignal | undefined;
-    }
-  >();
 
   const waiterKey = (targetId: string, objectId: string) => `${targetId}\u0000${objectId}`;
   /** Serializes desired-object writes against the single-writer NanoHost SQLite scope. */
@@ -419,10 +534,15 @@ export function createNanoHostObjectExchange(
     return { revision: result.value.revision, objects: result.value.objects };
   }
 
+  function resolveTargetId(explicitTargetId?: string): string | null {
+    return explicitTargetId ?? deps.readCurrentReadiness()?.targetId ?? deps.readFallbackTargetId();
+  }
+
   async function upsertDesiredObject(
     targetId: string,
     object: HostDesiredObject,
-    settlementMeta: Record<string, unknown> | null = null
+    settlementMeta: Record<string, unknown> | null = null,
+    blob?: { readonly digest: string; readonly byteLength: number; readonly contentBase64: string }
   ): Promise<number> {
     const storage = requireStorage();
     try {
@@ -432,6 +552,7 @@ export function createNanoHostObjectExchange(
           targetId,
           object,
           settlementMeta,
+          ...(blob ? { blob } : {}),
           observedAt: now(),
         })
       );
@@ -445,7 +566,8 @@ export function createNanoHostObjectExchange(
     targetId: string,
     objectId: string,
     want: HostObjectWant,
-    settledAt?: string
+    settledAt?: string,
+    settlementMetaPatch?: Record<string, unknown> | null
   ): Promise<number> {
     const storage = requireStorage();
     try {
@@ -456,6 +578,7 @@ export function createNanoHostObjectExchange(
           objectId,
           want,
           ...(settledAt ? { settledAt } : {}),
+          ...(settlementMetaPatch !== undefined ? { settlementMetaPatch } : {}),
           observedAt: now(),
         })
       );
@@ -463,6 +586,149 @@ export function createNanoHostObjectExchange(
     } catch (error) {
       translateRefusal(error);
     }
+  }
+
+  async function reconcileDurableDesiredObjects(
+    targetId: string
+  ): Promise<{ readonly derived: number; readonly withdrawn: number; readonly forgotten: number }> {
+    const storage = deps.readNativeStorage();
+    if (!storage?.owner.desiredObjects) return { derived: 0, withdrawn: 0, forgotten: 0 };
+    const snapRead = storage.owner.read((sqlite) =>
+      readNanoHostDurableReconcileSnapshot(sqlite, targetId)
+    );
+    const nativeSnapshot: NanoHostDurableReconcileSnapshot =
+      snapRead.state === 'ready' ? snapRead.value : { sandboxes: [], settledImageRequestIds: [] };
+    const settledImages = new Set(nativeSnapshot.settledImageRequestIds);
+    const journalSources = deps.readCoreJournalReconcileSources?.(targetId) ?? {
+      openImageAcquires: [],
+      openIdleSandboxDeletes: [],
+      openRetirementInspections: [],
+    };
+    const desired = readDesiredSet(targetId);
+    const activeById = new Map<string, StoredNanoHostDesiredObject>();
+    for (const obj of desired.objects) {
+      const rec = readDesiredObject(targetId, obj.id);
+      if (rec) activeById.set(obj.id, rec);
+    }
+
+    let derived = 0;
+    let withdrawn = 0;
+    let forgotten = 0;
+
+    // 1. Image re-derivation from durable `core-image-acquire/v1` and `worker_image_settlements`.
+    for (const openImage of journalSources.openImageAcquires) {
+      const existing = readDesiredObject(targetId, openImage.objectId);
+      if (settledImages.has(openImage.objectId)) {
+        if (existing && existing.forgottenAt === null && existing.want !== 'forget') {
+          await advanceDesiredWant(targetId, openImage.objectId, 'forget', now());
+          forgotten += 1;
+        }
+        continue;
+      }
+      if (!existing) {
+        await upsertDesiredObject(
+          targetId,
+          {
+            id: openImage.objectId,
+            kind: 'image',
+            want: 'run',
+            spec: { operation: 'acquire', imageReference: openImage.imageReference },
+          },
+          {
+            ...openImage.settlementMeta,
+            originalExecutionRef: openImage.originalExecutionRef,
+          }
+        );
+        derived += 1;
+      }
+    }
+    for (const record of activeById.values()) {
+      if (
+        record.kind === 'image' &&
+        record.want !== 'forget' &&
+        settledImages.has(record.objectId)
+      ) {
+        await advanceDesiredWant(targetId, record.objectId, 'forget', now());
+        forgotten += 1;
+      }
+    }
+
+    // 2. Sandbox re-derivation from durable `sandbox_runtime_records` + `core-idle-cleanup/v1`.
+    const sandboxRowsById = new Map(
+      nativeSnapshot.sandboxes.map((row) => [row.sandboxRuntimeId, row])
+    );
+    const idleDeleteByIncarnation = new Map(
+      journalSources.openIdleSandboxDeletes.map((entry) => [entry.incarnationId, entry])
+    );
+    for (const record of activeById.values()) {
+      if (record.kind !== 'sandbox' || record.want !== 'run') continue;
+      const runtimeRow = sandboxRowsById.get(record.objectId);
+      const idleDelete = idleDeleteByIncarnation.get(record.objectId);
+      const needsWithdraw =
+        !runtimeRow ||
+        runtimeRow.lifecycleState === 'closing' ||
+        runtimeRow.lifecycleState === 'lost' ||
+        runtimeRow.lifecycleState === 'stopped' ||
+        idleDelete !== undefined;
+      if (needsWithdraw) {
+        await advanceDesiredWant(
+          targetId,
+          record.objectId,
+          'absent',
+          undefined,
+          idleDelete ? { stopMode: 'idle', idleDeleteReceiptRequired: true } : { stopMode: 'idle' }
+        );
+        withdrawn += 1;
+      }
+    }
+    for (const row of nativeSnapshot.sandboxes) {
+      const existing = readDesiredObject(targetId, row.sandboxRuntimeId);
+      if (existing) continue;
+      const idleDelete = idleDeleteByIncarnation.get(row.sandboxRuntimeId);
+      const needsAbsentDerivation =
+        row.lifecycleState === 'closing' ||
+        row.lifecycleState === 'lost' ||
+        row.lifecycleState === 'stopped' ||
+        (row.lifecycleState === 'allocating' && row.firstSendState === 'sent') ||
+        idleDelete !== undefined;
+      if (!needsAbsentDerivation) continue;
+      const derivedSpec = buildDerivedAbsentSandboxSpec(row, idleDelete?.deleteRequestId);
+      if (!derivedSpec) continue;
+      await upsertDesiredObject(
+        targetId,
+        {
+          id: row.sandboxRuntimeId,
+          kind: 'sandbox',
+          want: 'absent',
+          spec: derivedSpec,
+        },
+        idleDelete ? { stopMode: 'idle', idleDeleteReceiptRequired: true } : { stopMode: 'idle' }
+      );
+      derived += 1;
+    }
+
+    // 3. Storage re-derivation from durable `retirement-inspection-scope` steps.
+    for (const inspection of journalSources.openRetirementInspections) {
+      const existing = readDesiredObject(targetId, inspection.requestId);
+      if (existing) continue;
+      await upsertDesiredObject(
+        targetId,
+        {
+          id: inspection.requestId,
+          kind: 'storage',
+          want: 'run',
+          spec: {
+            operation: 'inspect',
+            storageRef: inspection.storageRef,
+            attachmentGeneration: inspection.attachmentGeneration,
+          },
+        },
+        { retirementInspection: true }
+      );
+      derived += 1;
+    }
+
+    return { derived, withdrawn, forgotten };
   }
 
   async function waitForObjectStatus(
@@ -544,19 +810,18 @@ export function createNanoHostObjectExchange(
                 imageDigest: requireSha256Field(status.result.digest, 'image digest'),
               }
             : { kind: 'failure' as const, failureCode: 'effect_failed' as const };
+        const originalExecutionRef = parseExecutionStepRefMeta(
+          record.settlementMeta?.originalExecutionRef
+        );
         await deps.settlePreparedImage({
           objectId: record.objectId,
           meta,
           outcome,
           readiness,
-          ...(imageOriginalExecutions.has(record.objectId)
-            ? { originalExecution: imageOriginalExecutions.get(record.objectId) }
-            : {}),
+          ...(originalExecutionRef ? { originalExecutionRef } : {}),
         });
       }
     }
-    buildInputs.delete(record.objectId);
-    imageOriginalExecutions.delete(record.objectId);
     return { markSettledAndForget: true };
   });
 
@@ -675,10 +940,14 @@ export function createNanoHostObjectExchange(
             'Host Sandbox absence proof conflicts with its original incarnation or authenticated readiness.'
           );
         }
+        const resultOnly = record.settlementMeta?.stopMode !== 'live';
+        const idleDeleteReceiptRequired =
+          record.settlementMeta?.idleDeleteReceiptRequired === true ? true : undefined;
         await deps.settleSandboxStopReceipt?.({
           physicalConnection: connection,
           readiness,
-          resultOnly: !liveSandboxStopWaiters.has(record.objectId),
+          resultOnly,
+          idleDeleteReceiptRequired,
           result: {
             requestId: spec.deleteRequestId,
             state: 'deleted',
@@ -696,39 +965,48 @@ export function createNanoHostObjectExchange(
   });
 
   // Built-in durable status consumer for storage objects (`storage.inspect`, `storage.purge`).
+  // Reads all retirement-inspection and writer-hold facts solely from durable `settlementMeta` (R4).
   registerStatusConsumer('storage', async (record, status, readiness, _observedAt, connection) => {
     const parsedSpec = HostStorageObjectSpecSchema.safeParse(record.spec);
     if (!parsedSpec.success) return;
     const spec = parsedSpec.data;
-    const live = liveStorageRuns.get(record.objectId);
+    const isRetirementInspection = record.settlementMeta?.retirementInspection === true;
+    const writerHold = parseDurableWriterHold(record.settlementMeta?.writerHold);
 
     if (status.phase === 'succeeded') {
       const sanitized = sanitizeStorageObjectResult(spec.operation, status.result);
       if (spec.operation === 'inspect') {
-        if (live?.retirementInspection || !live) {
+        if (isRetirementInspection || record.settlementMeta === null) {
           await deps.settleRetirementInspection?.({
             physicalConnection: connection,
             readiness,
             requestId: record.objectId,
             result: sanitized,
-            required: Boolean(live?.retirementInspection),
-            signal: live?.signal,
+            required: isRetirementInspection,
           });
         }
-        await live?.settleWriterHold?.(sanitized);
+        if (writerHold) {
+          await deps.resolveStorageWriterHold?.({
+            readiness,
+            writerHold,
+            observed: sanitized,
+          });
+        }
       }
       return { markSettledAndForget: true };
     }
 
     if (status.phase === 'failed') {
-      if (spec.operation === 'inspect' && (live?.retirementInspection || !live)) {
+      if (
+        spec.operation === 'inspect' &&
+        (isRetirementInspection || record.settlementMeta === null)
+      ) {
         await deps.settleRetirementInspection?.({
           physicalConnection: connection,
           readiness,
           requestId: record.objectId,
           result: { failureCode: 'effect_failed' },
-          required: Boolean(live?.retirementInspection),
-          signal: live?.signal,
+          required: isRetirementInspection,
         });
       }
       return { markSettledAndForget: true };
@@ -893,18 +1171,28 @@ export function createNanoHostObjectExchange(
         'Build input is unavailable for this image object.'
       );
     }
-    const staged = buildInputs.get(objectId);
+    const storage = requireStorage(readiness);
+    const blobRead = storage.owner.read((sqlite) =>
+      readNanoHostObjectBlob(sqlite, dockerfileDigest)
+    );
+    const durableBlob = blobRead.state === 'ready' ? blobRead.value : null;
     if (
-      !staged ||
-      staged.sha256 !== dockerfileDigest ||
-      staged.byteLength !== durable.spec.dockerfileByteLength
+      !durableBlob ||
+      durableBlob.digest !== dockerfileDigest ||
+      durableBlob.byteLength !== durable.spec.dockerfileByteLength
     ) {
       throw new NanoHostObjectExchangeError(
         409,
         'nanohost_build_input_unavailable',
-        'Staged Dockerfile bytes are unavailable for this image object.'
+        'Durable Dockerfile bytes are unavailable for this image object.'
       );
     }
+    const staged: NanoHostObjectBuildInput = {
+      objectId,
+      body: durableBlob.body,
+      byteLength: durableBlob.byteLength,
+      sha256: durableBlob.digest,
+    };
     const sent = await send(
       staged,
       async (write) => {
@@ -924,14 +1212,25 @@ export function createNanoHostObjectExchange(
     }
   }
 
-  async function runImageObject(request: HostImageObjectRequest): Promise<Record<string, unknown>> {
+  async function admitImageObject(request: HostImageAdmitRequest): Promise<HostImageAdmitResult> {
     if (request.settlementMeta) {
       const known = await deps.readSettledPreparedImage(request.objectId, request.settlementMeta);
-      if (known) return { digest: known.digest };
+      if (known) {
+        const targetId = resolveTargetId(request.targetId) ?? '';
+        const existing = targetId ? readDesiredObject(targetId, request.objectId) : null;
+        return {
+          targetId,
+          objectId: request.objectId,
+          revision: existing?.desiredRevision ?? 0,
+          status: existing?.lastStatus ?? null,
+          alreadySettled: { digest: known.digest },
+        };
+      }
       deps.requireImageDecidingStorage?.();
     }
     const readiness = deps.readCurrentReadiness();
-    if (!readiness) {
+    const targetId = request.targetId ?? readiness?.targetId ?? deps.readFallbackTargetId();
+    if (!targetId || (!readiness && request.imageExecution)) {
       throw deps.createNotEnqueuedError(
         request.operation,
         request.objectId,
@@ -941,6 +1240,9 @@ export function createNanoHostObjectExchange(
     if (request.authorize) {
       await request.authorize();
     }
+    let buildBlob:
+      | { readonly digest: string; readonly byteLength: number; readonly contentBase64: string }
+      | undefined;
     if (request.spec.operation === 'build') {
       const body = request.dockerfileBody;
       if (!body || body.byteLength !== request.spec.dockerfileByteLength) {
@@ -958,16 +1260,16 @@ export function createNanoHostObjectExchange(
           'Image build Dockerfile bytes do not match declared digest.'
         );
       }
-      buildInputs.set(request.objectId, {
-        objectId: request.objectId,
-        body,
+      buildBlob = {
+        digest: computedDigest,
         byteLength: body.byteLength,
-        sha256: computedDigest,
-      });
+        contentBase64: body.toString('base64'),
+      };
     }
 
+    // Write order (R4): durable Core execution journal FIRST, then durable desired object SECOND.
     let journal: {
-      readonly originalExecution: unknown;
+      readonly originalExecutionRef: DurableExecutionStepRefMeta;
       readonly abandon: (accepted: boolean) => Promise<void>;
     } | null = null;
     if (
@@ -976,7 +1278,7 @@ export function createNanoHostObjectExchange(
       request.settlementMeta &&
       request.imageExecution
     ) {
-      if (!deps.admitCoreImageJournal) {
+      if (!deps.admitCoreImageJournal || !readiness) {
         throw deps.createNotEnqueuedError(
           request.operation,
           request.objectId,
@@ -990,56 +1292,85 @@ export function createNanoHostObjectExchange(
         imageExecution: request.imageExecution,
         settlementMeta: request.settlementMeta,
       });
-      imageOriginalExecutions.set(request.objectId, journal.originalExecution);
     }
+    const metaPayload: Record<string, unknown> | null =
+      request.settlementMeta || journal
+        ? {
+            ...(request.settlementMeta ?? {}),
+            ...(journal ? { originalExecutionRef: journal.originalExecutionRef } : {}),
+          }
+        : null;
     try {
-      await upsertDesiredObject(
-        readiness.targetId,
+      const revision = await upsertDesiredObject(
+        targetId,
         {
           id: request.objectId,
           kind: 'image',
           want: 'run',
           spec: request.spec,
         },
-        request.settlementMeta ? { ...request.settlementMeta } : null
+        metaPayload,
+        buildBlob
       );
+      const record = readDesiredObject(targetId, request.objectId);
+      return {
+        targetId,
+        objectId: request.objectId,
+        revision,
+        status: record?.lastStatus ?? null,
+      };
     } catch (error) {
-      buildInputs.delete(request.objectId);
-      imageOriginalExecutions.delete(request.objectId);
-      if (journal) await journal.abandon(false);
       if (error instanceof NanoHostObjectExchangeError && error.status === 503) {
         throw deps.createNotEnqueuedError(request.operation, request.objectId, error.message);
       }
       throw error;
     }
+  }
 
-    let status: HostObjectStatus;
-    try {
-      status = await waitForObjectStatus(
-        readiness.targetId,
-        request.objectId,
-        (observed, record) => {
-          if (observed.phase === 'succeeded' || observed.phase === 'failed') {
-            return request.settlementMeta ? record.settledAt !== null : true;
-          }
-          return observed.phase === 'unknown' || observed.phase === 'absent';
-        },
-        request.signal
+  function readImageObjectStatus(
+    objectId: string,
+    targetId?: string
+  ): StoredNanoHostDesiredObject | null {
+    const resolved = resolveTargetId(targetId);
+    if (!resolved) return null;
+    const record = readDesiredObject(resolved, objectId);
+    return record?.kind === 'image' ? record : null;
+  }
+
+  async function withdrawImageObject(objectId: string, targetId?: string): Promise<number> {
+    const resolved = resolveTargetId(targetId);
+    if (!resolved) {
+      throw new NanoHostObjectExchangeError(
+        503,
+        'nanohost_object_storage_unavailable',
+        'NanoHost target is unavailable for image withdrawal.'
       );
-    } catch (error) {
-      // Explicit withdrawal via want=absent; never rely on omission (R6).
-      const current = readDesiredObject(readiness.targetId, request.objectId);
-      const possiblyStarted =
-        current?.lastStatus !== null &&
-        current?.lastStatus !== undefined &&
-        current.lastStatus.phase !== 'queued';
-      if (current && current.want === 'run') {
-        await advanceDesiredWant(readiness.targetId, request.objectId, 'absent').catch(() => {});
-      }
-      if (journal) await journal.abandon(possiblyStarted).catch(() => {});
-      throw error;
     }
+    return advanceDesiredWant(resolved, objectId, 'absent');
+  }
 
+  async function waitForImageObject(
+    request: HostImageWaitRequest
+  ): Promise<Record<string, unknown>> {
+    const targetId = resolveTargetId(request.targetId);
+    if (!targetId) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'recovery_required',
+        'NanoHost target is unavailable for image status wait.'
+      );
+    }
+    const status = await waitForObjectStatus(
+      targetId,
+      request.objectId,
+      (observed, record) => {
+        if (observed.phase === 'succeeded' || observed.phase === 'failed') {
+          return request.requireDurableSettlement ? record.settledAt !== null : true;
+        }
+        return observed.phase === 'unknown' || observed.phase === 'absent';
+      },
+      request.signal
+    );
     if (status.phase === 'succeeded') {
       return { ...status.result };
     }
@@ -1051,14 +1382,12 @@ export function createNanoHostObjectExchange(
       );
     }
     if (status.phase === 'unknown') {
-      if (journal) await journal.abandon(true).catch(() => {});
       throw new NanoHostObjectExchangeError(
         409,
         'recovery_required',
         `NanoHost image object ${request.objectId} outcome is unknown: ${status.what}.`
       );
     }
-    if (journal) await journal.abandon(false).catch(() => {});
     const absentReason = status.phase === 'absent' ? status.proof.kind : status.phase;
     throw new NanoHostObjectExchangeError(
       409,
@@ -1067,12 +1396,26 @@ export function createNanoHostObjectExchange(
     );
   }
 
+  async function runImageObject(request: HostImageObjectRequest): Promise<Record<string, unknown>> {
+    const admitted = await admitImageObject(request);
+    if (admitted.alreadySettled) {
+      return { digest: admitted.alreadySettled.digest };
+    }
+    // Wait helper never withdraws the want on abort or failure; withdrawal is always explicit (R4).
+    return waitForImageObject({
+      targetId: admitted.targetId,
+      objectId: admitted.objectId,
+      requireDurableSettlement: Boolean(request.settlementMeta),
+      signal: request.signal,
+    });
+  }
+
   async function recoverImageObject(
     request: HostImageRecoveryRequest
   ): Promise<Record<string, unknown>> {
     const known = await deps.readSettledPreparedImage(request.objectId, request.settlementMeta);
     if (known) return { digest: known.digest };
-    const targetId = deps.readCurrentReadiness()?.targetId ?? deps.readFallbackTargetId();
+    const targetId = resolveTargetId();
     if (!targetId) {
       throw new NanoHostObjectExchangeError(
         409,
@@ -1088,39 +1431,22 @@ export function createNanoHostObjectExchange(
         `NanoHost image recovery has no durable object record for ${request.objectId}.`
       );
     }
-    const status = await waitForObjectStatus(
+    return waitForImageObject({
       targetId,
-      request.objectId,
-      (observed, record) => {
-        if (observed.phase === 'succeeded' || observed.phase === 'failed') {
-          return record.settledAt !== null;
-        }
-        return observed.phase === 'unknown' || observed.phase === 'absent';
-      },
-      request.signal
-    );
-    if (status.phase === 'succeeded') return { ...status.result };
-    if (status.phase === 'failed') {
-      throw new NanoHostObjectExchangeError(
-        500,
-        'effect_failed',
-        `NanoHost effect failed: ${status.cause}.`
-      );
-    }
-    throw new NanoHostObjectExchangeError(
-      409,
-      'recovery_required',
-      `NanoHost image object ${request.objectId} did not settle cleanly (${status.phase}).`
-    );
+      objectId: request.objectId,
+      requireDurableSettlement: true,
+      signal: request.signal,
+    });
   }
 
-  async function startSandboxObject(
-    request: HostSandboxStartRequest
-  ): Promise<Record<string, unknown>> {
+  async function admitSandboxObject(
+    request: HostSandboxAdmitRequest
+  ): Promise<HostObjectAdmitResult> {
     const spec = HostSandboxObjectSpecSchema.parse(request.spec);
     deps.validateSandboxSpec?.(spec);
     const readiness = deps.readCurrentReadiness();
-    if (!readiness || readiness.physicalEpoch !== spec.originPhysicalEpoch) {
+    const targetId = request.targetId ?? readiness?.targetId ?? deps.readFallbackTargetId();
+    if (!targetId || (readiness && readiness.physicalEpoch !== spec.originPhysicalEpoch)) {
       throw deps.createNotEnqueuedError(
         'sandbox.create',
         spec.createRequestId,
@@ -1131,22 +1457,105 @@ export function createNanoHostObjectExchange(
       await request.authorize();
     }
     try {
-      await upsertDesiredObject(readiness.targetId, {
+      const revision = await upsertDesiredObject(targetId, {
         id: spec.incarnationId,
         kind: 'sandbox',
         want: 'run',
         spec,
       });
+      const record = readDesiredObject(targetId, spec.incarnationId);
+      return {
+        targetId,
+        objectId: spec.incarnationId,
+        revision,
+        status: record?.lastStatus ?? null,
+      };
     } catch (error) {
       if (error instanceof NanoHostObjectExchangeError && error.status === 503) {
         throw deps.createNotEnqueuedError('sandbox.create', spec.createRequestId, error.message);
       }
       throw error;
     }
+  }
+
+  function readSandboxObjectStatus(
+    incarnationId: string,
+    targetId?: string
+  ): StoredNanoHostDesiredObject | null {
+    const resolved = resolveTargetId(targetId);
+    if (!resolved) return null;
+    const record = readDesiredObject(resolved, incarnationId);
+    return record?.kind === 'sandbox' ? record : null;
+  }
+
+  async function withdrawSandboxObject(
+    request: HostSandboxWithdrawRequest
+  ): Promise<{ readonly targetId: string; readonly objectId: string; readonly revision: number }> {
+    const targetId = resolveTargetId(request.targetId);
+    const opLabel = request.operationLabel ?? 'sandbox.stop';
+    if (!targetId) {
+      throw deps.createNotEnqueuedError(
+        opLabel,
+        request.deleteRequestId ?? request.incarnationId,
+        'NanoHost is not ready for Sandbox withdrawal.'
+      );
+    }
+    if (request.authorize) {
+      await request.authorize();
+    }
+    const metaPatch: Record<string, unknown> = {
+      stopMode: request.stopMode ?? 'live',
+      ...(request.idleDeleteReceiptRequired ? { idleDeleteReceiptRequired: true } : {}),
+    };
+    const durable = readDesiredObject(targetId, request.incarnationId);
+    if (!durable) {
+      if (!request.spec) {
+        throw deps.createNotEnqueuedError(
+          opLabel,
+          request.deleteRequestId ?? request.incarnationId,
+          `NanoHost Sandbox object ${request.incarnationId} is absent from durable desired state.`
+        );
+      }
+      const parsed = HostSandboxObjectSpecSchema.parse(request.spec);
+      const revision = await upsertDesiredObject(
+        targetId,
+        {
+          id: parsed.incarnationId,
+          kind: 'sandbox',
+          want: 'absent',
+          spec: parsed,
+        },
+        metaPatch
+      );
+      return { targetId, objectId: parsed.incarnationId, revision };
+    }
+    if (durable.kind !== 'sandbox') {
+      throw deps.createNotEnqueuedError(
+        opLabel,
+        request.deleteRequestId ?? request.incarnationId,
+        `NanoHost object ${request.incarnationId} is not a Sandbox object.`
+      );
+    }
+    const revision = await advanceDesiredWant(
+      targetId,
+      request.incarnationId,
+      'absent',
+      undefined,
+      metaPatch
+    );
+    return { targetId, objectId: request.incarnationId, revision };
+  }
+
+  async function startSandboxObject(
+    request: HostSandboxStartRequest
+  ): Promise<Record<string, unknown>> {
+    const admitted = await admitSandboxObject(request);
+    const readiness = deps.readCurrentReadiness();
+    const spec = request.spec;
 
     const status = await waitForObjectStatus(
-      readiness.targetId,
-      spec.incarnationId,
+      admitted.targetId,
+      admitted.objectId,
       (observed) => {
         if (
           observed.phase === 'attempting' &&
@@ -1175,7 +1584,7 @@ export function createNanoHostObjectExchange(
         receiptPhysicalEpoch:
           typeof status.facts.receiptPhysicalEpoch === 'string'
             ? status.facts.receiptPhysicalEpoch
-            : readiness.physicalEpoch,
+            : (readiness?.physicalEpoch ?? spec.originPhysicalEpoch),
       };
       await request.consumeResult?.(result);
       return result;
@@ -1193,7 +1602,7 @@ export function createNanoHostObjectExchange(
           receiptPhysicalEpoch:
             typeof detail.receiptPhysicalEpoch === 'string'
               ? detail.receiptPhysicalEpoch
-              : readiness.physicalEpoch,
+              : (readiness?.physicalEpoch ?? spec.originPhysicalEpoch),
         };
         await request.consumeResult?.(result);
         return result;
@@ -1210,7 +1619,7 @@ export function createNanoHostObjectExchange(
           receiptPhysicalEpoch:
             typeof detail.receiptPhysicalEpoch === 'string'
               ? detail.receiptPhysicalEpoch
-              : readiness.physicalEpoch,
+              : (readiness?.physicalEpoch ?? spec.originPhysicalEpoch),
         });
       }
       throw new NanoHostObjectExchangeError(
@@ -1264,31 +1673,15 @@ export function createNanoHostObjectExchange(
   async function closeSandboxBridge(
     request: HostSandboxBridgeCloseRequest
   ): Promise<Record<string, unknown>> {
-    const readiness = deps.readCurrentReadiness();
-    if (!readiness) {
-      throw deps.createNotEnqueuedError(
-        'bridge.close',
-        request.incarnationId,
-        'NanoHost is not ready for Sandbox bridge close.'
-      );
-    }
-    if (request.authorize) {
-      await request.authorize();
-    }
-    const durable = readDesiredObject(readiness.targetId, request.incarnationId);
-    if (!durable || durable.kind !== 'sandbox') {
-      throw deps.createNotEnqueuedError(
-        'bridge.close',
-        request.incarnationId,
-        `NanoHost Sandbox object ${request.incarnationId} is absent from durable desired state.`
-      );
-    }
-    if (durable.want === 'run') {
-      await advanceDesiredWant(readiness.targetId, request.incarnationId, 'absent');
-    }
+    const withdrawn = await withdrawSandboxObject({
+      incarnationId: request.incarnationId,
+      stopMode: 'live',
+      operationLabel: 'bridge.close',
+      authorize: request.authorize,
+    });
     const status = await waitForObjectStatus(
-      readiness.targetId,
-      request.incarnationId,
+      withdrawn.targetId,
+      withdrawn.objectId,
       (observed) =>
         observed.phase === 'releasing' ||
         observed.phase === 'absent' ||
@@ -1309,50 +1702,28 @@ export function createNanoHostObjectExchange(
   async function stopSandboxObject(
     request: HostSandboxStopRequest
   ): Promise<Record<string, unknown>> {
-    const readiness = deps.readCurrentReadiness();
-    const opLabel = request.operationLabel ?? 'sandbox.stop';
-    if (!readiness) {
-      throw deps.createNotEnqueuedError(
-        opLabel,
-        request.deleteRequestId,
-        'NanoHost is not ready for Sandbox stop admission.'
-      );
-    }
-    if (request.authorize) {
-      await request.authorize();
-    }
-    const durable = readDesiredObject(readiness.targetId, request.incarnationId);
-    if (!durable || durable.kind !== 'sandbox') {
-      throw deps.createNotEnqueuedError(
-        opLabel,
-        request.deleteRequestId,
-        `NanoHost Sandbox object ${request.incarnationId} is absent from durable desired state.`
-      );
-    }
-    liveSandboxStopWaiters.add(request.incarnationId);
-    try {
-      if (durable.want === 'run') {
-        await advanceDesiredWant(readiness.targetId, request.incarnationId, 'absent');
-      }
-      const status = await waitForObjectStatus(
-        readiness.targetId,
-        request.incarnationId,
-        (observed) =>
-          observed.phase === 'absent' ||
-          observed.phase === 'failed' ||
-          observed.phase === 'unknown',
-        request.signal
-      );
-      return projectSandboxStopStatus(status, request.originPhysicalEpoch);
-    } finally {
-      liveSandboxStopWaiters.delete(request.incarnationId);
-    }
+    const withdrawn = await withdrawSandboxObject({
+      incarnationId: request.incarnationId,
+      stopMode: 'live',
+      idleDeleteReceiptRequired: request.idleDeleteReceiptRequired,
+      deleteRequestId: request.deleteRequestId,
+      operationLabel: request.operationLabel,
+      authorize: request.authorize,
+    });
+    const status = await waitForObjectStatus(
+      withdrawn.targetId,
+      withdrawn.objectId,
+      (observed) =>
+        observed.phase === 'absent' || observed.phase === 'failed' || observed.phase === 'unknown',
+      request.signal
+    );
+    return projectSandboxStopStatus(status, request.originPhysicalEpoch);
   }
 
   async function recoverSandboxObject(
     request: HostSandboxRecoveryRequest
   ): Promise<Record<string, unknown>> {
-    const targetId = deps.readCurrentReadiness()?.targetId ?? deps.readFallbackTargetId();
+    const targetId = resolveTargetId();
     if (!targetId) {
       throw new NanoHostObjectExchangeError(
         409,
@@ -1390,11 +1761,12 @@ export function createNanoHostObjectExchange(
     return result;
   }
 
-  async function runStorageObject(
-    request: HostStorageRunRequest
-  ): Promise<Record<string, unknown>> {
+  async function admitStorageObject(
+    request: HostStorageAdmitRequest
+  ): Promise<HostObjectAdmitResult> {
     const readiness = deps.readCurrentReadiness();
-    if (!readiness) {
+    const targetId = request.targetId ?? readiness?.targetId ?? deps.readFallbackTargetId();
+    if (!targetId || (!readiness && (request.volumeTarget || request.retirementInspection))) {
       throw deps.createNotEnqueuedError(
         request.operation,
         request.objectId,
@@ -1422,26 +1794,80 @@ export function createNanoHostObjectExchange(
     }
     request.authorize?.();
     const recheckAfter = request.beforeDelivery?.();
-    const admission = deps.verifyStorageAdmission?.({
-      readiness,
-      operation: request.operation,
-      objectId: request.objectId,
-      spec,
-      retirementInspection: request.retirementInspection,
-      volumeTarget: request.volumeTarget,
-    });
+    const admission =
+      readiness && deps.verifyStorageAdmission
+        ? deps.verifyStorageAdmission({
+            readiness,
+            operation: request.operation,
+            objectId: request.objectId,
+            spec,
+            retirementInspection: request.retirementInspection,
+            volumeTarget: request.volumeTarget,
+          })
+        : undefined;
     if (typeof recheckAfter === 'function') recheckAfter();
 
-    const existing = readDesiredObject(readiness.targetId, request.objectId);
-    if (existing?.lastStatus) {
-      if (existing.lastStatus.phase === 'succeeded') {
-        return sanitizeStorageObjectResult(spec.operation, existing.lastStatus.result);
+    const metaPayload: Record<string, unknown> | null =
+      request.retirementInspection || admission?.writerHold
+        ? {
+            ...(request.retirementInspection ? { retirementInspection: true } : {}),
+            ...(admission?.writerHold ? { writerHold: admission.writerHold } : {}),
+          }
+        : null;
+    const revision = await upsertDesiredObject(
+      targetId,
+      {
+        id: request.objectId,
+        kind: 'storage',
+        want: 'run',
+        spec,
+      },
+      metaPayload
+    );
+    const record = readDesiredObject(targetId, request.objectId);
+    return {
+      targetId,
+      objectId: request.objectId,
+      revision,
+      status: record?.lastStatus ?? null,
+    };
+  }
+
+  function readStorageObjectStatus(
+    objectId: string,
+    targetId?: string
+  ): StoredNanoHostDesiredObject | null {
+    const resolved = resolveTargetId(targetId);
+    if (!resolved) return null;
+    const record = readDesiredObject(resolved, objectId);
+    return record?.kind === 'storage' ? record : null;
+  }
+
+  async function withdrawStorageObject(objectId: string, targetId?: string): Promise<number> {
+    const resolved = resolveTargetId(targetId);
+    if (!resolved) {
+      throw new NanoHostObjectExchangeError(
+        503,
+        'nanohost_object_storage_unavailable',
+        'NanoHost target is unavailable for storage withdrawal.'
+      );
+    }
+    return advanceDesiredWant(resolved, objectId, 'absent');
+  }
+
+  async function runStorageObject(
+    request: HostStorageRunRequest
+  ): Promise<Record<string, unknown>> {
+    const admitted = await admitStorageObject(request);
+    if (admitted.status) {
+      if (admitted.status.phase === 'succeeded') {
+        return sanitizeStorageObjectResult(request.spec.operation, admitted.status.result);
       }
-      if (existing.lastStatus.phase === 'failed') {
+      if (admitted.status.phase === 'failed') {
         throw new NanoHostObjectExchangeError(
           500,
           'effect_failed',
-          `NanoHost effect failed: ${existing.lastStatus.cause}.`
+          `NanoHost effect failed: ${admitted.status.cause}.`
         );
       }
     }
@@ -1460,22 +1886,10 @@ export function createNanoHostObjectExchange(
     }
     const effectiveSignal = combinedController?.signal ?? request.signal;
 
-    liveStorageRuns.set(request.objectId, {
-      retirementInspection: request.retirementInspection,
-      settleWriterHold: admission?.settleWriterHold,
-      signal: effectiveSignal,
-    });
-
     try {
-      await upsertDesiredObject(readiness.targetId, {
-        id: request.objectId,
-        kind: 'storage',
-        want: 'run',
-        spec,
-      });
       const status = await waitForObjectStatus(
-        readiness.targetId,
-        request.objectId,
+        admitted.targetId,
+        admitted.objectId,
         (observed) =>
           observed.phase === 'succeeded' ||
           observed.phase === 'failed' ||
@@ -1484,7 +1898,7 @@ export function createNanoHostObjectExchange(
         effectiveSignal
       );
       if (status.phase === 'succeeded') {
-        return sanitizeStorageObjectResult(spec.operation, status.result);
+        return sanitizeStorageObjectResult(request.spec.operation, status.result);
       }
       if (status.phase === 'failed') {
         throw new NanoHostObjectExchangeError(
@@ -1499,12 +1913,8 @@ export function createNanoHostObjectExchange(
         `NanoHost storage operation outcome is unknown (${status.phase}).`
       );
     } catch (error) {
+      // Wait helper never withdraws the want on abort or wait failure; withdrawal is explicit (R4).
       if (effectiveSignal?.aborted) {
-        if (!request.retirementInspection) {
-          void advanceDesiredWant(readiness.targetId, request.objectId, 'absent').catch(
-            () => undefined
-          );
-        }
         throw new Error('NanoHost original effect allowance ended; outcome requires inspection.');
       }
       throw error;
@@ -1513,7 +1923,6 @@ export function createNanoHostObjectExchange(
       if (combinedController && request.signal) {
         request.signal.removeEventListener('abort', onExternalAbort);
       }
-      liveStorageRuns.delete(request.objectId);
     }
   }
 
@@ -1538,17 +1947,123 @@ export function createNanoHostObjectExchange(
     advanceDesiredWant,
     readDesiredObject,
     readDesiredSet,
+    reconcileDurableDesiredObjects,
     waitForObjectStatus,
+    admitImageObject,
+    readImageObjectStatus,
+    withdrawImageObject,
+    waitForImageObject,
     runImageObject,
     recoverImageObject,
+    admitSandboxObject,
+    readSandboxObjectStatus,
+    withdrawSandboxObject,
     startSandboxObject,
     awaitSandboxBridgeOpen,
     closeSandboxBridge,
     stopSandboxObject,
     recoverSandboxObject,
+    admitStorageObject,
+    readStorageObjectStatus,
+    withdrawStorageObject,
     runStorageObject,
     createNodeDriver,
   };
+}
+
+function parseExecutionStepRefMeta(value: unknown): DurableExecutionStepRefMeta | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const candidate = value as Record<string, unknown>;
+  if (typeof candidate.executionId !== 'string' || typeof candidate.stepId !== 'string') {
+    return null;
+  }
+  return { executionId: candidate.executionId, stepId: candidate.stepId };
+}
+
+function parseDurableWriterHold(value: unknown): DurableStorageWriterHoldSnapshot | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const candidate = value as Record<string, unknown>;
+  if (
+    typeof candidate.storageRef !== 'string' ||
+    typeof candidate.revision !== 'number' ||
+    typeof candidate.attachmentGeneration !== 'number' ||
+    typeof candidate.sandboxBindingRef !== 'string' ||
+    typeof candidate.targetId !== 'string' ||
+    typeof candidate.deploymentId !== 'string' ||
+    typeof candidate.physicalEpoch !== 'string' ||
+    typeof candidate.connectionGeneration !== 'number' ||
+    typeof candidate.scopeDigest !== 'string' ||
+    typeof candidate.layoutDigest !== 'string' ||
+    !Array.isArray(candidate.targets)
+  ) {
+    return null;
+  }
+  return candidate as unknown as DurableStorageWriterHoldSnapshot;
+}
+
+function buildDerivedAbsentSandboxSpec(
+  row: NanoHostDurableReconcileSnapshot['sandboxes'][number],
+  overrideDeleteRequestId?: string
+): HostSandboxObjectSpec | null {
+  const attemptId = row.attemptId ?? row.sandboxRuntimeId;
+  const packageSnapshotId = row.packageSnapshotId ?? row.sandboxBindingRef;
+  const backendSessionId = row.backendSessionId ?? row.sandboxRuntimeId;
+  const createRequestId =
+    row.createRequestId ?? sha256Hex(`derived-create:${row.sandboxRuntimeId}`);
+  const deleteRequestId =
+    overrideDeleteRequestId ??
+    row.stopRequestId ??
+    sha256Hex(`derived-delete:${row.sandboxRuntimeId}`);
+  const parsedTargets: { target: string; volumeRef: string }[] = [];
+  if (row.targetsJson) {
+    try {
+      const decoded = JSON.parse(row.targetsJson) as unknown;
+      if (Array.isArray(decoded)) {
+        for (const item of decoded) {
+          if (
+            item &&
+            typeof item === 'object' &&
+            typeof (item as Record<string, unknown>).target === 'string' &&
+            typeof (item as Record<string, unknown>).volumeRef === 'string'
+          ) {
+            parsedTargets.push({
+              target: String((item as Record<string, unknown>).target),
+              volumeRef: String((item as Record<string, unknown>).volumeRef),
+            });
+          }
+        }
+      }
+    } catch {
+      // Fall through to placeholder target below if binding targets were malformed.
+    }
+  }
+  const zeroDigest = `sha256:${'0'.repeat(64)}`;
+  const parsed = HostSandboxObjectSpecSchema.safeParse({
+    incarnationId: row.sandboxRuntimeId,
+    sandboxId: row.sandboxRuntimeId,
+    attemptId,
+    leaseId: attemptId,
+    packageSnapshotId,
+    backendSessionId,
+    originPhysicalEpoch: row.originPhysicalEpoch,
+    createRequestId,
+    deleteRequestId,
+    imageDigest: row.imageDigest,
+    sandboxBindingRef: row.sandboxBindingRef,
+    sandboxIntegrationBindingRef: row.sandboxIntegrationBindingRef,
+    policyIntent: {},
+    storage: {
+      attachmentGeneration: row.attachmentGeneration ?? 1,
+      layoutDigest: row.layoutDigest ?? zeroDigest,
+      scopeDigest: row.scopeDigest ?? zeroDigest,
+      storageRef: row.storageRef ?? `derived-${row.sandboxRuntimeId}`,
+      targets:
+        parsedTargets.length > 0
+          ? parsedTargets
+          : [{ target: '/openkit/threads', volumeRef: `derived-${row.sandboxRuntimeId}` }],
+    },
+  });
+  return parsed.success ? parsed.data : null;
 }
 
 function pickObjectFields(value: unknown, fields: readonly string[]): Record<string, unknown> {

@@ -18,6 +18,7 @@ const ROOT: &str = "/var/lib/openkit/nanohost-receipts";
 const IDENTITY: &str = ".store-identity.json";
 const IDENTITY_STAGING: &str = ".store-identity.tmp";
 const MAX_RECEIPT_BYTES: usize = 16 * 1024;
+#[cfg(test)]
 const RETAINED_PAGE_SIZE: usize = 64;
 const RESERVED_OUTCOME_BYTES: usize = 192;
 
@@ -50,23 +51,6 @@ pub(crate) enum CreateOutcome {
 }
 
 impl CreateOutcome {
-    /// Projects the same compact decision used by keyed lookup.
-    pub(crate) fn live_result(&self) -> Value {
-        match self {
-            Self::Created { outcome_digest } => {
-                json!({"state": "created", "outcomeDigest": outcome_digest})
-            }
-            Self::EffectFailed {
-                storage_evidence,
-                outcome_digest,
-            } => json!({
-                "failureCode": "effect_failed",
-                "storageEvidence": storage_evidence,
-                "outcomeDigest": outcome_digest
-            }),
-        }
-    }
-
     fn is_valid(&self) -> bool {
         match self {
             Self::Created { outcome_digest } | Self::EffectFailed { outcome_digest, .. } => {
@@ -489,6 +473,7 @@ impl ReceiptStore {
     }
 
     /// Forms one bounded attestation with a closed disposition for each requested key.
+    #[cfg(test)]
     pub(crate) fn report(&self, request_ids: &[String]) -> Value {
         let intact = self.check_identity().is_ok();
         let reports: Vec<_> = request_ids
@@ -563,6 +548,7 @@ impl ReceiptStore {
     }
 
     /// Advances a wrapping ASCII cursor without letting unreadable or retained keys starve later keys.
+    #[cfg(test)]
     pub(crate) fn retained_page(&self, cursor: &mut Option<String>) -> io::Result<Vec<Value>> {
         let mut keys = Vec::new();
         for entry in fs::read_dir(&self.root)? {

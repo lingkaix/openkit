@@ -526,12 +526,14 @@ pub enum CreateCertaintyLossPoint {
     /// The Gateway create request did not produce a proved response.
     CreateRequestUnproved,
     /// The Gateway create response omitted a usable accepted identity.
+    #[cfg(test)]
     CreateResponseInvalid,
     /// A typed Ready observation could not be obtained.
     ReadyObservationUnproved,
     /// The accepted Sandbox entered the terminal Error phase.
     ReadyErrorPhase,
     /// The accepted Sandbox did not become Ready before the fixed deadline.
+    #[cfg(test)]
     ReadyTimeout,
 }
 
@@ -540,9 +542,11 @@ impl CreateCertaintyLossPoint {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::CreateRequestUnproved => "create-request-unproved",
+            #[cfg(test)]
             Self::CreateResponseInvalid => "create-response-invalid",
             Self::ReadyObservationUnproved => "ready-observation-unproved",
             Self::ReadyErrorPhase => "ready-error-phase",
+            #[cfg(test)]
             Self::ReadyTimeout => "ready-timeout",
         }
     }
@@ -634,6 +638,7 @@ pub enum MemberProofKind {
     /// The monitor failure channel disconnected without a fault.
     MonitorDisconnected,
     /// Explicit close found no retained response and route task pair.
+    #[cfg(test)]
     TasksAbsent,
 }
 
@@ -644,6 +649,7 @@ impl MemberProofKind {
             Self::WaitError => "wait-error",
             Self::LockFailure => "lock-failure",
             Self::MonitorDisconnected => "monitor-disconnected",
+            #[cfg(test)]
             Self::TasksAbsent => "tasks-absent",
         }
     }
@@ -857,6 +863,7 @@ impl EpochFault {
 /// calling OpenShell. Live cleanup still proceeds through the ordinary owner,
 /// while mismatched, partial, reordered, or auxiliary-bearing input fails closed.
 /// A second create is rejected before OpenShell can produce an untracked Sandbox.
+#[cfg(test)]
 fn preflight_lifecycle_result(
     request: &LifecycleEffectRequest,
     current_sandbox_name: Option<&str>,
@@ -1833,6 +1840,7 @@ impl EpochMemberMonitor {
     }
 
     /// Retains the exact response and route task proofs beside the existing child monitor.
+    #[cfg(test)]
     fn watch_harness(&self, bootstrap: &WorkerBootstrapMonitor) -> Result<(), EpochFault> {
         let tasks = bootstrap
             .task_handles()
@@ -1853,6 +1861,7 @@ impl EpochMemberMonitor {
     }
 
     /// Establishes the explicit-close exemption before bridge ownership is removed.
+    #[cfg(test)]
     fn begin_bridge_close(&self) -> Result<(), EpochFault> {
         let mut tasks = match self.harness_tasks.lock() {
             Ok(tasks) => tasks,
@@ -2013,6 +2022,7 @@ pub struct LifecycleEffectOutput {
 /// Collection consumes at most one second of the existing operation deadline. Its
 /// future and kill-on-drop child are dropped before deletion starts, including on
 /// timeout. This uses the current coordinator allowance, not C1 parent carriage.
+#[cfg(test)]
 async fn sandbox_delete_with_observation(
     deletion: impl std::future::Future<Output = Result<LifecycleEffectResult, EpochFault>>,
     observation: impl std::future::Future<Output = Option<serde_json::Value>>,
@@ -2923,7 +2933,7 @@ impl EpochCoordinator {
             .admitted_slots
             .get_mut(id)
             .ok_or(StopIncarnationError::Refused)?;
-        let deadline = *original
+        let _ = original
             .stop_deadline
             .get_or_insert_with(|| Instant::now() + INCARNATION_STOP_ALLOWANCE);
         let original = original.clone();
@@ -3604,20 +3614,6 @@ impl EpochCoordinator {
         }
     }
 
-    /// Inspects one exact verified local image without acquisition.
-    pub fn inspect_image(&self, digest: &str) -> Result<serde_json::Value, &'static str> {
-        #[cfg(test)]
-        if let Some(layout) = &self.fixture_storage_layout {
-            if layout.digest != digest {
-                return Err("fixture image digest mismatch");
-            }
-            return Ok(layout.result_json());
-        }
-        self.persistent_volumes
-            .inspect_image(digest)
-            .map(|layout| layout.result_json())
-    }
-
     /// A definite no-Sandbox observation names the failed Create, never a sibling.
     pub(crate) fn has_no_live_sandbox(&self, sandbox_id: &str) -> bool {
         self.incarnation_id_for_name(sandbox_id).is_none_or(|id| {
@@ -3872,17 +3868,9 @@ impl EpochCoordinator {
         self.settle(released.map_err(|_| EpochFault::IdentityMismatch))
     }
 
+    #[cfg(test)]
     fn fixture_named_sandbox_is_current(&self, name: &str) -> bool {
-        #[cfg(test)]
-        {
-            self.fixture_settle_named_sandbox
-                && self.collection_test_sandbox.as_deref() == Some(name)
-        }
-        #[cfg(not(test))]
-        {
-            let _ = name;
-            false
-        }
+        self.fixture_settle_named_sandbox && self.collection_test_sandbox.as_deref() == Some(name)
     }
 
     /// Exempts expected task completion before deleting the exact current Sandbox.
@@ -4134,135 +4122,22 @@ impl EpochCoordinator {
         })
     }
 
-    /// Verifies and imports one retained digest or exact fixed-registry image.
-    ///
-    /// # Errors
-    ///
-    /// Returns an attempt-local failure without registry fallback for a local
-    /// digest or treating validation as successful acquisition evidence.
+    /// Legacy synchronous test shim kept only for untouched `#[cfg(test)]` image-acquisition tests (V-5).
+    #[cfg(test)]
     pub fn acquire_image(
         &mut self,
         request_id: &str,
         reference: &str,
     ) -> Result<ImageEffectEvidence, &'static str> {
-        let request = ImageEffectRequest::reference(request_id, reference);
-        request.validate().map_err(|_| "image.acquire rejected")?;
-        let acquired_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| "image.acquire clock unavailable")?
-            .as_secs();
-        let local_digest = is_canonical_local_digest(reference);
-        let digest = if local_digest {
-            reference.to_string()
-        } else {
-            let registries = BTreeSet::from(["docker.io".to_string(), "ghcr.io".to_string()]);
-            let acquisition = RegistryAcquisition::validate(
-                AcquisitionTrigger::AuthorizedAttempt,
-                reference,
-                &registries,
-            )
-            .map_err(|_| "image.acquire rejected")?;
-            // Registry blobs and the finished archive share disposable epoch state storage.
-            let staging = self
-                .epoch_root
-                .join("acquisitions")
-                .join(format!("{:x}", Sha256::digest(request_id.as_bytes())));
-            tokio::task::block_in_place(|| {
-                self.runtime
-                    .block_on(acquisition.acquire(&staging, &self.image_store, acquired_at))
-            })
-            .map_err(|error| error.report_effect_failure(&mut io::stderr().lock()))?
-        };
-        import_attempt_image(&self.image_store, &digest, &mut self.image_backend)
-            .map_err(|_| "image.acquire import failed")?;
-        let evidence = ImageEffectEvidence::new(request.request_id(), &digest);
-        evidence
-            .validate_result_identity(request_id)
-            .map_err(|_| "image.acquire result rejected")?;
-        Ok(evidence)
-    }
-
-    /// Builds, stores, and imports one exact resolved AEP attempt image.
-    ///
-    /// # Errors
-    ///
-    /// Returns an attempt-local validation, capability, build, store, or import
-    /// failure. The fixed registry bootstrap set is not projected into sandbox
-    /// or ordinary Dockerfile `RUN` authority.
-    pub fn execute_image_build(
-        &mut self,
-        request_id: &str,
-        dockerfile_digest: &str,
-        arguments_digest: &str,
-        definition: BuildDefinition,
-    ) -> Result<ImageEffectEvidence, &'static str> {
-        let context_ref = &definition.context_ref;
-        if context_ref != EMPTY_BUILD_CONTEXT_REF
-            || definition.context_digest != EMPTY_BUILD_CONTEXT_DIGEST
-        {
-            return Err("image.build context rejected");
-        }
-        let actual_dockerfile_digest = format!(
-            "sha256:{:x}",
-            Sha256::digest(definition.dockerfile.as_bytes())
-        );
-        let canonical_arguments = definition
-            .arguments
-            .iter()
-            .cloned()
-            .collect::<BTreeMap<_, _>>();
-        let actual_arguments_digest = format!(
-            "sha256:{:x}",
-            Sha256::digest(
-                serde_json::to_vec(&canonical_arguments)
-                    .map_err(|_| "image.build arguments rejected")?
-            )
-        );
-        if dockerfile_digest != actual_dockerfile_digest
-            || arguments_digest != actual_arguments_digest
-        {
-            return Err("image.build lineage rejected");
-        }
-        let request = ImageEffectRequest::build(
-            request_id,
-            &definition.context_digest,
-            dockerfile_digest,
-            arguments_digest,
-        );
-        request.validate().map_err(|_| "image.build rejected")?;
-        let registries = BTreeSet::from(["docker.io".to_string(), "ghcr.io".to_string()]);
-        let build_root = self
-            .run_root
-            .join("acquisitions")
-            .join(format!("{:x}", Sha256::digest(request_id.as_bytes())));
-        let plan = BuildPlan::validate(
-            definition,
-            &registries,
-            self.image_backend.docker_socket(),
-            &build_root,
-        )
-        .map_err(|_| "image.build rejected")?;
-        let acquired_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| "image.build clock unavailable")?
-            .as_secs();
-        let digest = plan
-            .execute_and_admit(
-                &self.image_store,
-                acquired_at,
-                |digest, alias, content, deadline| {
-                    self.image_backend
-                        .bind_retained_parent(digest, alias, content, deadline)
-                        .map_err(|_| crate::image_acquisition::AcquisitionError::Backend)
-                },
-            )
-            .map_err(|_| "image.build failed")?;
-        import_attempt_image(&self.image_store, &digest, &mut self.image_backend)
-            .map_err(|_| "image.build import failed")?;
+        let handle = self.image_executor_handle();
+        let digest = tokio::task::block_in_place(|| {
+            self.runtime
+                .block_on(handle.acquire_image_async(request_id, reference))
+        })?;
         let evidence = ImageEffectEvidence::new(request_id, &digest);
         evidence
             .validate_result_identity(request_id)
-            .map_err(|_| "image.build result rejected")?;
+            .map_err(|_| "image.acquire result rejected")?;
         Ok(evidence)
     }
 

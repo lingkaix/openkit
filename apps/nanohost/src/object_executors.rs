@@ -800,8 +800,8 @@ async fn run_sandbox_stop(
             storage_ref,
             scope_digest,
             attachment_generation,
-            ..
-        }))) => {
+            outcome_digest,
+        }))) if !outcome_digest.is_empty() => {
             return ExecutorOutcome::Absent {
                 proof: HostObjectAbsenceProof::ExactStop {
                     incarnation_id: spec.incarnation_id,
@@ -874,7 +874,10 @@ async fn run_sandbox_stop(
                     }
                     Ok(_) => return StopStep::Pending,
                     Err(StopIncarnationError::Refused) => return StopStep::Refused,
-                    Err(StopIncarnationError::Epoch(_)) => return StopStep::EpochFault,
+                    Err(StopIncarnationError::Epoch(fault)) => {
+                        eprintln!("nanohost sandbox stop epoch fault: {fault:?}");
+                        return StopStep::EpochFault;
+                    }
                 }
             };
             let Some(storage) = stopped_storage else {

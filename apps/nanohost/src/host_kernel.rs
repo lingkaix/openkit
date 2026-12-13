@@ -303,6 +303,7 @@ impl HostKernel {
     }
 
     /// Returns whether the kernel has at least one active or retained object.
+    #[cfg(test)]
     pub fn has_objects(&self) -> bool {
         !self.objects.is_empty()
     }
@@ -313,11 +314,13 @@ impl HostKernel {
     }
 
     /// Returns whether the kernel is waiting for the first Desired snapshot after connect.
+    #[cfg(test)]
     pub fn awaiting_first_desired(&self) -> bool {
         self.awaiting_first_desired
     }
 
     /// Returns the last accepted Desired revision.
+    #[cfg(test)]
     pub fn applied_revision(&self) -> u64 {
         self.applied_revision
     }

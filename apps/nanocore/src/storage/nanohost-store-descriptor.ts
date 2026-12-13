@@ -8,6 +8,7 @@ export const nanoHostStoreDescriptor = {
     'nanohost_desired_objects',
     'nanohost_desired_revisions',
     'nanohost_integration_identities',
+    'nanohost_object_blobs',
     'nanohost_physical_epochs',
     'nanohost_runtime_targets',
     'nanohost_transport_tokens',

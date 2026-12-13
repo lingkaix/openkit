@@ -15,6 +15,7 @@ import {
   NanoHostDesiredObjectsRefusal,
   readNanoHostDesiredObject,
   readNanoHostDesiredSet,
+  readNanoHostObjectBlob,
 } from '../storage/nanohost-desired-objects-native.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
@@ -587,11 +588,24 @@ describe('nanohost desired objects store and exchange', () => {
           }
           return operation === 'storage.inspect'
             ? {
-                settleWriterHold: async () => {
-                  settledHolds.push(spec.storageRef);
+                writerHold: {
+                  storageRef: spec.storageRef,
+                  revision: 1,
+                  attachmentGeneration: spec.attachmentGeneration,
+                  sandboxBindingRef: 'sbx-binding-1',
+                  targetId,
+                  deploymentId,
+                  physicalEpoch: TEST_EPOCH,
+                  connectionGeneration: 1,
+                  scopeDigest: TEST_DIGEST,
+                  layoutDigest: TEST_DIGEST,
+                  targets: [{ target: '/openkit/threads', volumeRef: 'vol_1' }],
                 },
               }
             : {};
+        },
+        resolveStorageWriterHold: async ({ writerHold }) => {
+          settledHolds.push(writerHold.storageRef);
         },
         createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
       });
@@ -685,6 +699,304 @@ describe('nanohost desired objects store and exchange', () => {
       expect(sync2.objects.every((o) => o.want === 'forget')).toBe(true);
       expect(await inspectPromise).toMatchObject({ storageRef: 'wst_1', state: 'available' });
       expect(await purgePromise).toEqual({ state: 'purged', storageRef: 'wst_2' });
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('serves image.build input bytes from durable nanohost_object_blobs after Core restart and prunes on forget', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const targetId = 'host-1';
+      const physicalConnection = {};
+      const readiness = {
+        targetId,
+        identityId: 'host-1',
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        nativeStorage: storage,
+      };
+      const makeExchange = () =>
+        createNanoHostObjectExchange({
+          requireExchangeReadiness: (conn) => {
+            if (conn !== physicalConnection) throw new Error('wrong connection');
+            return readiness;
+          },
+          readCurrentReadiness: () => readiness,
+          readFallbackTargetId: () => targetId,
+          readNativeStorage: () => storage,
+          onHealthySync: () => {},
+          readSettledPreparedImage: async () => null,
+          settlePreparedImage: async () => {},
+          createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+        });
+
+      const dockerfileBody = Buffer.from('FROM scratch\nCOPY . /\n', 'utf8');
+      const dockerfileDigest = `sha256:${createHash('sha256').update(dockerfileBody).digest('hex')}`;
+      const objectId = '7'.repeat(64);
+      const spec = {
+        operation: 'build' as const,
+        contextRef: 'empty',
+        contextDigest: TEST_DIGEST,
+        dockerfileDigest,
+        dockerfileByteLength: dockerfileBody.byteLength,
+        arguments: {},
+        argumentsDigest: TEST_DIGEST,
+        egress: [],
+        layerLimit: 8,
+        outputLimitBytes: 1024 * 1024,
+        timeLimitSeconds: 120,
+      };
+
+      // Instance 1 admits image.build non-blockingly and drops out of memory (simulating restart).
+      const instance1 = makeExchange();
+      const admitted = await instance1.admitImageObject({
+        objectId,
+        operation: 'image.build',
+        spec,
+        dockerfileBody,
+      });
+      expect(admitted.objectId).toBe(objectId);
+
+      // Instance 2 (fresh process, zero in-memory state) serves fetchBuildInput from SQLite blob.
+      const instance2 = makeExchange();
+      let deliveredBytes: Buffer | null = null;
+      await instance2.fetchBuildInput(
+        physicalConnection,
+        new Request('http://local/api/nanohost/transport/objects/bytes/build-input', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ objectId, dockerfileDigest }),
+        }),
+        () => {},
+        async (file, commit) => {
+          return commit(() => {
+            deliveredBytes = file.body;
+          });
+        }
+      );
+      expect(deliveredBytes).toEqual(dockerfileBody);
+
+      // Host succeeds, Core advances want -> forget, Host drops object -> durable blob pruned.
+      const sync1 = await instance2.exchange(
+        physicalConnection,
+        new TextEncoder().encode(
+          JSON.stringify({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: TEST_EPOCH,
+              connectionGeneration: 1,
+              receiptStoreId: TEST_STORE,
+            },
+            seq: 1,
+            appliedRevision: admitted.revision,
+            health: { status: 'healthy', ownerReviewLagMs: 10 },
+            objects: [
+              {
+                id: objectId,
+                kind: 'image',
+                phase: 'succeeded',
+                attempt: 1,
+                result: { digest: TEST_DIGEST },
+              },
+            ],
+          })
+        )
+      );
+      expect(sync1.objects[0]).toMatchObject({ id: objectId, want: 'forget' });
+
+      await instance2.exchange(
+        physicalConnection,
+        new TextEncoder().encode(
+          JSON.stringify({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: TEST_EPOCH,
+              connectionGeneration: 1,
+              receiptStoreId: TEST_STORE,
+            },
+            seq: 2,
+            appliedRevision: sync1.revision,
+            health: { status: 'healthy', ownerReviewLagMs: 10 },
+            objects: [],
+          })
+        )
+      );
+      const afterPrune = storage.owner.read((sqlite) =>
+        readNanoHostObjectBlob(sqlite, dockerfileDigest)
+      );
+      expect(afterPrune.state).toBe('ready');
+      if (afterPrune.state === 'ready') expect(afterPrune.value).toBeNull();
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('splits admit/read/withdraw cleanly and never withdraws on wait failure', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const targetId = 'host-1';
+      const readiness = {
+        targetId,
+        identityId: 'host-1',
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        nativeStorage: storage,
+      };
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: () => readiness,
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+
+      const objectId = '8'.repeat(64);
+      const spec = { operation: 'acquire' as const, imageReference: 'ghcr.io/openkit/a:1' };
+      const first = await exchange.admitImageObject({
+        objectId,
+        operation: 'image.acquire',
+        spec,
+      });
+      // Idempotent repeat with identical spec is a no-op.
+      const second = await exchange.admitImageObject({
+        objectId,
+        operation: 'image.acquire',
+        spec,
+      });
+      expect(second.revision).toBe(first.revision);
+      // Different spec for same objectId conflicts (409).
+      await expect(
+        exchange.admitImageObject({
+          objectId,
+          operation: 'image.acquire',
+          spec: { operation: 'acquire', imageReference: 'ghcr.io/openkit/b:2' },
+        })
+      ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_spec_conflict' });
+
+      // Aborted wait NEVER withdraws the durable want.
+      const abort = new AbortController();
+      abort.abort(new Error('caller disconnected'));
+      await expect(exchange.waitForImageObject({ objectId, signal: abort.signal })).rejects.toThrow(
+        'caller disconnected'
+      );
+      expect(exchange.readImageObjectStatus(objectId)?.want).toBe('run');
+
+      // Explicit withdraw advances want -> absent.
+      await exchange.withdrawImageObject(objectId);
+      expect(exchange.readImageObjectStatus(objectId)?.want).toBe('absent');
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('re-derives missing Image, Sandbox, and Storage wants from durable records on boot', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const targetId = 'host-1';
+      const imageObjId = '9'.repeat(64);
+      const inspectObjId = 'a'.repeat(64);
+      const activeSbxi = 'sbxi_01950000-0000-7000-8000-000000000099';
+      const deleteReqId = 'b'.repeat(64);
+
+      const readiness = {
+        targetId,
+        identityId: 'host-1',
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        nativeStorage: storage,
+      };
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: () => readiness,
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        readCoreJournalReconcileSources: () => ({
+          openImageAcquires: [
+            {
+              objectId: imageObjId,
+              imageReference: 'ghcr.io/openkit/recovered:1',
+              settlementMeta: {
+                operation: 'image.acquire',
+                authoredArtifactId: 'art_1',
+                authoredArtifactVersion: 1,
+                authoredContentDigest: TEST_DIGEST,
+                inputDigest: TEST_DIGEST,
+              },
+              originalExecutionRef: { executionId: 'exec_1', stepId: 'step_1' },
+            },
+          ],
+          openIdleSandboxDeletes: [
+            {
+              incarnationId: activeSbxi,
+              sandboxBindingRef: 'sbx-binding-99',
+              deleteRequestId: deleteReqId,
+            },
+          ],
+          openRetirementInspections: [
+            {
+              requestId: inspectObjId,
+              storageRef: 'wst_99',
+              attachmentGeneration: 3,
+            },
+          ],
+        }),
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+
+      // Pre-seed a running Sandbox desired object whose runtime record is already gone / idle-delete open.
+      await exchange.admitSandboxObject({
+        spec: {
+          incarnationId: activeSbxi,
+          sandboxId: activeSbxi,
+          attemptId: 'att_99',
+          leaseId: 'att_99',
+          packageSnapshotId: 'pkg_99',
+          backendSessionId: activeSbxi,
+          originPhysicalEpoch: TEST_EPOCH,
+          createRequestId: 'c'.repeat(64),
+          deleteRequestId: deleteReqId,
+          imageDigest: TEST_DIGEST,
+          sandboxBindingRef: 'sbx-binding-99',
+          sandboxIntegrationBindingRef: 'integration-binding-99',
+          policyIntent: {},
+          storage: {
+            attachmentGeneration: 1,
+            layoutDigest: TEST_DIGEST,
+            scopeDigest: TEST_DIGEST,
+            storageRef: 'wst_99',
+            targets: [{ target: '/openkit/threads', volumeRef: 'vol_99' }],
+          },
+        },
+      });
+
+      const reconciled = await exchange.reconcileDurableDesiredObjects(targetId);
+      expect(reconciled).toEqual({ derived: 2, withdrawn: 1, forgotten: 0 });
+      expect(exchange.readImageObjectStatus(imageObjId)).toMatchObject({
+        want: 'run',
+        spec: { operation: 'acquire', imageReference: 'ghcr.io/openkit/recovered:1' },
+      });
+      expect(exchange.readSandboxObjectStatus(activeSbxi)).toMatchObject({
+        want: 'absent',
+        settlementMeta: { stopMode: 'idle', idleDeleteReceiptRequired: true },
+      });
+      expect(exchange.readStorageObjectStatus(inspectObjId)).toMatchObject({
+        want: 'run',
+        spec: { operation: 'inspect', storageRef: 'wst_99', attachmentGeneration: 3 },
+        settlementMeta: { retirementInspection: true },
+      });
     } finally {
       coreDb.sqlite.close();
     }

@@ -44,3 +44,12 @@ export const nanohostDesiredObjects = sqliteTable(
     ),
   ]
 );
+
+/** Durable content-addressed build-input blobs referenced by desired objects (FORMAT-03, R4). */
+export const nanohostObjectBlobs = sqliteTable('nanohost_object_blobs', {
+  digest: text('digest').primaryKey().notNull(),
+  byteLength: integer('byte_length').notNull(),
+  contentBase64: text('content_base64').notNull(),
+  createdAt: text('created_at').notNull(),
+  schemaVersion: integer('schema_version').notNull().default(writeRetainedV1({}).schemaVersion),
+});

@@ -488,6 +488,7 @@ const invocationSchema = z.object({
     kernelInput: KernelInputStepSchema.optional(),
     kernelEvidence: KernelExecutionEvidenceSchema.optional(),
     idleDeleteReceipt: CoreIdleDeleteReceiptSchema.optional(),
+    imageReference: text.optional(),
   }),
   clock: z.object({ processWitness: text, admittedUnixNano: nano, admittedMonotonicNano: nano }),
 });
