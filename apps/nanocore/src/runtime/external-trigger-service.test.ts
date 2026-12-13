@@ -850,7 +850,7 @@ describe('bounded scheduled poll event admission', () => {
       f.db.sqlite.pragma('query_only = ON');
       const refused = f.admit();
       await expect(refused).rejects.toBeInstanceOf(ControlStoreWorkerError);
-      await expect(refused).rejects.toMatchObject({ code: 'sql-failed', commit: 'not-committed' });
+      await expect(refused).rejects.toMatchObject({ code: 'constraint', commit: 'not-committed' });
       expect(await f.event()).toBeNull();
       expect(queueCount(f.db)).toBe(1);
       ws.sqlite.exec('DROP TRIGGER reject_external');
