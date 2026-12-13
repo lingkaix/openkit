@@ -56,26 +56,70 @@ const IMAGE_INSPECTION = {
   },
 } as const;
 
-/** Creates a complete dispatcher double while retaining exact effect requests. */
+/** Creates a dispatcher double speaking the object exchange while retaining exact effect-shaped
+ * requests: each object call is translated back into the recorded request shape so the
+ * preparation-classification assertions stay exact. */
 function createDispatch(
   effect: (request: NanoHostSessionEffectRequest) => Promise<unknown>,
   expectResultOnly?: (
     expectations: readonly NanoHostResultOnlyExpectation[]
   ) => Promise<{ readonly kind: 'image.acquire' | 'image.build'; readonly result: unknown }>
 ): NanoHostSessionDispatch {
-  return {
-    effect: effect as NanoHostSessionDispatch['effect'],
-    ...(expectResultOnly ? { expectResultOnly } : {}),
-    async fileExportResult() {},
-    async imageBuildInput() {
-      throw new Error('Unexpected image input request.');
+  const objectExchange = {
+    async runImageObject(call: {
+      readonly objectId: string;
+      readonly operation: 'image.acquire' | 'image.build' | 'image.inspect';
+      readonly spec: Record<string, unknown> & { readonly operation: string };
+      readonly settlementMeta?: unknown;
+      readonly imageExecution?: unknown;
+      readonly authorize?: () => void;
+    }): Promise<unknown> {
+      const { operation, ...rest } = call.spec;
+      const input =
+        operation === 'acquire'
+          ? { imageReference: rest.imageReference }
+          : operation === 'inspect'
+            ? { imageDigest: rest.imageDigest }
+            : rest;
+      return effect({
+        kind: call.operation,
+        requestId: call.objectId,
+        input,
+        ...(call.settlementMeta ? { imageSettlement: call.settlementMeta } : {}),
+        ...(call.imageExecution ? { imageExecution: call.imageExecution } : {}),
+      } as NanoHostSessionEffectRequest);
     },
-    async poll() {
-      return null;
+    async recoverImageObject(call: {
+      readonly objectId: string;
+      readonly operation: 'image.acquire' | 'image.build';
+      readonly settlementMeta?: unknown;
+    }): Promise<unknown> {
+      if (!expectResultOnly) throw new Error('Unexpected image object recovery.');
+      const recovered = await expectResultOnly([
+        {
+          kind: call.operation,
+          requestId: call.objectId,
+          ...(call.settlementMeta ? { imageSettlement: call.settlementMeta } : {}),
+        } as NanoHostResultOnlyExpectation,
+      ]);
+      return recovered.result;
     },
-    async result() {},
-    async route() {},
+    async runStorageObject(call: {
+      readonly objectId: string;
+      readonly operation: string;
+      readonly spec: Record<string, unknown>;
+    }): Promise<unknown> {
+      return effect({
+        kind: call.operation,
+        requestId: call.objectId,
+        input: call.spec,
+      } as NanoHostSessionEffectRequest);
+    },
   };
+  return {
+    objectExchange,
+    async route() {},
+  } as unknown as NanoHostSessionDispatch;
 }
 
 describe('Worker environment runtime effects', () => {
@@ -155,13 +199,13 @@ describe('Worker environment runtime effects', () => {
           authoredArtifactVersion: 1,
           authoredContentDigest: CANDIDATE.contentDigest,
           inputDigest: commandInputHash(IMAGE),
+          operation: 'image.acquire',
         },
         requestId: workerEnvironmentEffectRequestId(identity, 'image.acquire'),
       },
       {
         input: { imageDigest: IMAGE_DIGEST },
         kind: 'image.inspect',
-        beforeDelivery: expect.any(Function),
         requestId: workerEnvironmentEffectRequestId(identity, 'image.inspect'),
       },
     ]);
@@ -180,6 +224,7 @@ describe('Worker environment runtime effects', () => {
             authoredArtifactVersion: 1,
             authoredContentDigest: CANDIDATE.contentDigest,
             inputDigest: commandInputHash(IMAGE),
+            operation: 'image.acquire',
           },
           requestId: workerEnvironmentEffectRequestId(identity, 'image.acquire'),
         },
@@ -258,13 +303,13 @@ describe('Worker environment runtime effects', () => {
           authoredArtifactVersion: 1,
           authoredContentDigest: CANDIDATE.contentDigest,
           inputDigest: commandInputHash(localImage),
+          operation: 'image.acquire',
         },
         requestId: workerEnvironmentEffectRequestId(identity, 'image.acquire'),
       },
       {
         input: { imageDigest: IMAGE_DIGEST },
         kind: 'image.inspect',
-        beforeDelivery: expect.any(Function),
         requestId: workerEnvironmentEffectRequestId(identity, 'image.inspect'),
       },
     ]);
