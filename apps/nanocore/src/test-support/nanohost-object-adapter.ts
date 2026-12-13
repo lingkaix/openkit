@@ -58,6 +58,41 @@ export function nanoHostObjectExchangeFromEffects(
   const unimplemented = (name: string) => () => {
     throw new Error(`Object-exchange adapter does not implement ${name}.`);
   };
+  /**
+   * Production admit order (nanohost-object-exchange.ts): `authorize` gates first, then
+   * `beforeDelivery` (whose optional post function runs immediately). Both rejections
+   * stop the call before the Native ever sees the operation.
+   */
+  const gateDelivery = async (request: {
+    authorize?: () => unknown;
+    beforeDelivery?: () => unknown;
+  }) => {
+    if (request.authorize) await request.authorize();
+    if (request.beforeDelivery) {
+      const post = await request.beforeDelivery();
+      if (typeof post === 'function') post();
+    }
+  };
+  /**
+   * Exactly-once result consumption matching the production exchange: the consumer
+   * travels inside the effect-shaped request for carriage-era mock compatibility, but
+   * when the mock never invokes it the adapter consumes after the handler answers.
+   * Consumption failures propagate either way.
+   */
+  const trackConsume = (consumeResult?: (value: Readonly<Record<string, unknown>>) => unknown) => {
+    let consumed = false;
+    const pass = consumeResult
+      ? async (value: Readonly<Record<string, unknown>>) => {
+          consumed = true;
+          await consumeResult(value);
+        }
+      : undefined;
+    const settle = async (result: unknown) => {
+      if (consumeResult && !consumed)
+        await consumeResult(result as Readonly<Record<string, unknown>>);
+    };
+    return { pass, settle };
+  };
   const exchange = {
     admitImageObject: unimplemented('admitImageObject'),
     admitSandboxObject: unimplemented('admitSandboxObject'),
@@ -65,23 +100,27 @@ export function nanoHostObjectExchangeFromEffects(
     admitTransferObject: unimplemented('admitTransferObject'),
     advanceDesiredWant: unimplemented('advanceDesiredWant'),
     awaitSandboxBridgeOpen: async ({
+      authorize,
       incarnationId,
       signal,
     }: {
+      authorize?: () => unknown;
       incarnationId: string;
       signal?: AbortSignal;
-    }) =>
-      invoke({
+    }) => {
+      if (authorize) await authorize();
+      return invoke({
         input: { incarnationId, sandboxId: incarnationId },
         kind: 'bridge.open',
         ...(signal ? { signal } : {}),
-      }),
+      });
+    },
     closeSandboxBridge: async ({
       authorize,
       incarnationId,
       signal,
     }: {
-      authorize: () => void | Promise<void>;
+      authorize: () => unknown;
       incarnationId: string;
       signal?: AbortSignal;
     }) => {
@@ -130,67 +169,121 @@ export function nanoHostObjectExchangeFromEffects(
     },
     registerStatusConsumer: () => {},
     runImageObject: async ({
+      authorize,
+      beforeDelivery,
+      consumeResult,
       dockerfileBody,
       objectId,
       operation,
       signal,
       spec,
     }: {
+      authorize?: () => unknown;
+      beforeDelivery?: () => unknown;
+      consumeResult?: (value: Readonly<Record<string, unknown>>) => Promise<void>;
       dockerfileBody?: Buffer;
       objectId: string;
       operation: 'image.acquire' | 'image.build' | 'image.inspect';
       signal?: AbortSignal;
       spec: Record<string, unknown>;
-    }) =>
-      invoke({
+    }) => {
+      await gateDelivery({
+        ...(authorize ? { authorize } : {}),
+        ...(beforeDelivery ? { beforeDelivery } : {}),
+      });
+      const consume = trackConsume(consumeResult);
+      const result = await invoke({
         input: imageInput(operation, spec, dockerfileBody),
         kind: operation,
         requestId: objectId,
+        ...(consume.pass ? { consumeResult: consume.pass } : {}),
         ...(signal ? { signal } : {}),
-      }),
+      });
+      await consume.settle(result);
+      return result;
+    },
     runStorageObject: async ({
+      authorize,
+      beforeDelivery,
+      consumeResult,
       objectId,
       operation,
       signal,
       spec,
     }: {
+      authorize?: () => unknown;
+      beforeDelivery?: () => unknown;
+      consumeResult?: (value: Readonly<Record<string, unknown>>) => Promise<void>;
       objectId: string;
       operation: string;
       signal?: AbortSignal;
       spec: Record<string, unknown>;
-    }) =>
-      invoke({
+    }) => {
+      await gateDelivery({
+        ...(authorize ? { authorize } : {}),
+        ...(beforeDelivery ? { beforeDelivery } : {}),
+      });
+      const consume = trackConsume(consumeResult);
+      const result = await invoke({
         input: objectInput(spec),
         kind: operation,
         requestId: objectId,
+        ...(consume.pass ? { consumeResult: consume.pass } : {}),
         ...(signal ? { signal } : {}),
-      }),
+      });
+      await consume.settle(result);
+      return result;
+    },
     runTransferObject: async ({
+      authorize,
+      beforeDelivery,
+      consumeResult,
       objectId,
       operation,
       signal,
       spec,
     }: {
+      authorize?: () => unknown;
+      beforeDelivery?: () => unknown;
+      consumeResult?: (value: Readonly<Record<string, unknown>>) => Promise<void>;
       objectId: string;
       operation: string;
       signal?: AbortSignal;
       spec: Record<string, unknown>;
-    }) =>
-      invoke({
+    }) => {
+      await gateDelivery({
+        ...(authorize ? { authorize } : {}),
+        ...(beforeDelivery ? { beforeDelivery } : {}),
+      });
+      const consume = trackConsume(consumeResult);
+      const result = await invoke({
         input: objectInput(spec),
         kind: operation,
         requestId: objectId,
+        ...(consume.pass ? { consumeResult: consume.pass } : {}),
         ...(signal ? { signal } : {}),
-      }),
+      });
+      await consume.settle(result);
+      return result;
+    },
     startSandboxObject: async ({
+      authorize,
+      beforeDelivery,
       consumeResult,
       signal,
       spec,
     }: {
+      authorize?: () => unknown;
+      beforeDelivery?: () => unknown;
       consumeResult?: (result: Readonly<Record<string, unknown>>) => Promise<void>;
       signal?: AbortSignal;
       spec: Record<string, unknown>;
     }) => {
+      await gateDelivery({
+        ...(authorize ? { authorize } : {}),
+        ...(beforeDelivery ? { beforeDelivery } : {}),
+      });
+      const consume = trackConsume(consumeResult);
       const createInput = (spec.createInput ?? {}) as Record<string, unknown>;
       const input: Record<string, unknown> = {
         ...createInput,
@@ -206,10 +299,12 @@ export function nanoHostObjectExchangeFromEffects(
         requestId?: string;
         signal?: AbortSignal;
       } = { input, kind: 'sandbox.create' };
-      if (consumeResult) request.consumeResult = consumeResult;
+      if (consume.pass) request.consumeResult = consume.pass;
       if (typeof spec.createRequestId === 'string') request.requestId = spec.createRequestId;
       if (signal) request.signal = signal;
-      return invoke(request);
+      const result = await invoke(request);
+      await consume.settle(result);
+      return result;
     },
     stopSandboxObject: async ({
       authorize,
@@ -219,7 +314,7 @@ export function nanoHostObjectExchangeFromEffects(
       originPhysicalEpoch,
       signal,
     }: {
-      authorize: () => void | Promise<void>;
+      authorize: () => unknown;
       deleteRequestId?: string;
       incarnationId: string;
       operationLabel?: string;
