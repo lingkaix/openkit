@@ -115,6 +115,7 @@ import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../s
 import { readDataRootLayoutMarker, resolveDataRootPath } from '../storage/fs-layout.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import { readWorkObservationTurnBinding } from '../storage/work-observations.js';
+import { hintTaskRetirement } from '../storage/workspace-task-native.js';
 import {
   commandRequestExpiresAt,
   commandRequestKey,
@@ -1138,6 +1139,11 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
         } finally {
           releaseDb.sqlite.close();
         }
+        await hintTaskRetirement(
+          this.coreDb.dataRoot,
+          store.getTurnById(turnId),
+          (dataRoot, input) => getControlStoreWorkerClient().journal({ dataRoot }, input)
+        );
       }
     }
   }
