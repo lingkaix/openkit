@@ -4165,472 +4165,449 @@ mod tests {
         }
     }
 
-    /// Parses Core dispatcher output before intervening with an unowned authority field.
+    async fn import_fixture_bytes(command: serde_json::Value) -> RawImportEntry {
+        let id = command["requestId"].as_str().unwrap().to_owned();
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server_io).await.unwrap();
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            assert_eq!(
+                request.uri().path(),
+                "/api/nanohost/transport/objects/bytes/import"
+            );
+            let mut stream = request.into_body();
+            let input = crate::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                &mut connection,
+                &mut stream,
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&input).unwrap(),
+                serde_json::json!({"objectId":command["requestId"]})
+            );
+            let body = match command["entryKind"].as_str().unwrap() {
+                "directory" => Vec::new(),
+                "file" => command["body"]["hex"]
+                    .as_str()
+                    .unwrap()
+                    .as_bytes()
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                    .collect(),
+                _ => panic!("invalid import entry kind"),
+            };
+            let mut headers = Response::builder()
+                .status(200)
+                .header("content-type", FILE_CONTENT_TYPE)
+                .header(
+                    "x-openkit-object-id",
+                    command["requestId"].as_str().unwrap(),
+                )
+                .header("content-length", body.len().to_string())
+                .header(REQUEST_ID_HEADER, command["requestId"].as_str().unwrap())
+                .header(
+                    IMPORT_INCARNATION_HEADER,
+                    command["incarnationId"].as_str().unwrap(),
+                )
+                .header(
+                    IMPORT_ATTACHMENT_GENERATION_HEADER,
+                    command["attachmentGeneration"]
+                        .as_u64()
+                        .unwrap()
+                        .to_string(),
+                )
+                .header(SLOT_HEADER, command["slot"].as_str().unwrap())
+                .header(
+                    RELATIVE_PATH_HEADER,
+                    command["relativePath"].as_str().unwrap(),
+                )
+                .header(ENTRY_KIND_HEADER, command["entryKind"].as_str().unwrap());
+            if command["entryKind"] == "file" {
+                headers = headers
+                    .header(
+                        EXECUTABLE_HEADER,
+                        command["executable"].as_bool().unwrap().to_string(),
+                    )
+                    .header(SHA256_HEADER, command["sha256"].as_str().unwrap())
+                    .header(BYTE_LENGTH_HEADER, body.len().to_string());
+            }
+            respond
+                .send_response(headers.body(()).unwrap(), false)
+                .unwrap()
+                .send_data(Bytes::from(body), true)
+                .unwrap();
+            assert!(connection.accept().await.transpose().unwrap().is_none());
+        });
+        let (mut sender, driver) = h2::client::handshake(client_io).await.unwrap();
+        let driver = tokio::spawn(driver);
+        let (entry, binding) = fetch_transfer_import_bytes(
+            "http://nanocore.test",
+            &mut sender,
+            &id,
+            std::env::temp_dir().as_path(),
+        )
+        .await
+        .unwrap();
+        assert!(binding.is_none());
+        drop(sender);
+        server.await.unwrap();
+        driver.await.unwrap().unwrap();
+        entry
+    }
+
+    /// The archived Core fixture supplies domain inputs, not a current transport
+    /// envelope. Project the four current object kinds and exercise their parsers.
     #[tokio::test]
-    async fn core_produced_fixed_commands_reject_unknown_top_level_fields() {
-        let fixtures: serde_json::Value =
+    async fn core_produced_inputs_reject_unknown_object_authority_fields() {
+        use crate::object_contract::{
+            parse_image_spec, parse_sandbox_spec, parse_storage_spec, parse_transfer_spec,
+        };
+        use serde_json::{Value, json};
+        let fixtures: Value =
             serde_json::from_str(include_str!("core-effect-command-fixture.json")).unwrap();
+        let original = |op: &str| {
+            &fixtures
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["kind"] == op)
+                .unwrap()["command"]
+        };
+        let open = original("bridge.open");
         for fixture in fixtures.as_array().unwrap() {
             let operation = fixture["kind"].as_str().unwrap();
-            let (index, (_, _, kind)) = EFFECT_PATHS
-                .iter()
-                .enumerate()
-                .find(|(_, (path, _, _))| path.rsplit('/').next() == Some(operation))
-                .unwrap();
-            let bridge = *kind == RuntimeEffectKind::OpenBridge;
-            for (extra, legacy_bridge) in [(false, false), (true, false), (false, true)] {
-                if legacy_bridge && !bridge {
-                    continue;
+            let kind = RuntimeEffectKind::parse(operation).unwrap();
+            let mut hydrated = fixture["command"].clone();
+            let request_id = hydrated["requestId"].as_str().unwrap().to_owned();
+            let mut spec = hydrated.clone();
+            let map = spec.as_object_mut().unwrap();
+            map.remove("requestId");
+            let mut file_data = None;
+            let parse: fn(&Value) -> bool = match operation {
+                "image.acquire" | "image.build" | "image.inspect" => {
+                    for key in ["leaseId", "backendSessionId", "packageSnapshotId"] {
+                        map.remove(key);
+                    }
+                    spec["operation"] = json!(operation.strip_prefix("image.").unwrap());
+                    if operation == "image.build" {
+                        let dockerfile = fixture["input"]["dockerfile"].as_str().unwrap();
+                        assert_eq!(spec["dockerfileByteLength"], dockerfile.len());
+                        assert_eq!(
+                            spec["dockerfileDigest"],
+                            format!("sha256:{:x}", Sha256::digest(dockerfile.as_bytes()))
+                        );
+                        hydrated["dockerfile"] = json!(dockerfile);
+                    }
+                    |value| parse_image_spec(value).is_ok()
                 }
-                let mut command = fixture["command"].clone();
-                let dockerfile = fixture["input"]["dockerfile"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .as_bytes()
-                    .to_vec();
-                if extra {
-                    command
-                        .as_object_mut()
+                "sandbox.create" => {
+                    spec["createInput"] = spec.clone();
+                    spec["createRequestId"] = json!(request_id);
+                    spec["deleteRequestId"] = original("sandbox.delete")["requestId"].clone();
+                    spec["originPhysicalEpoch"] = json!(TEST_PHYSICAL_EPOCH);
+                    spec["attemptId"] = hydrated["leaseId"].clone();
+                    spec["bridgeOpenRequestId"] = open["requestId"].clone();
+                    spec["bridgeCloseRequestId"] = original("bridge.close")["requestId"].clone();
+                    for field in ["sandboxBindingRef", "sandboxIntegrationBindingRef"] {
+                        spec[field] = open[field].clone();
+                    }
+                    let decoded = parse_sandbox_spec(&spec).unwrap();
+                    assert_eq!(
+                        json!(decoded.credential_bindings),
+                        hydrated["credentialBindings"]
+                    );
+                    assert_eq!(decoded.incarnation_id, open["incarnationId"]);
+                    for field in [
+                        "sandboxBindingRef",
+                        "sandboxIntegrationBindingRef",
+                        "originPhysicalEpoch",
+                    ] {
+                        let mut missing = spec.clone();
+                        missing.as_object_mut().unwrap().remove(field);
+                        assert!(parse_sandbox_spec(&missing).is_err(), "missing {field}");
+                    }
+                    |value| parse_sandbox_spec(value).is_ok()
+                }
+                "sandbox.delete" | "bridge.open" | "bridge.close" => {
+                    assert_eq!(
+                        spec["incarnationId"],
+                        original("sandbox.create")["incarnationId"]
+                    );
+                    // These are no longer distinct objects. The lifecycle identity
+                    // checks below still apply to the corresponding owner inputs.
+                    |value| parse_sandbox_spec(value).is_ok()
+                }
+                "storage.inspect" | "storage.purge" => {
+                    spec["operation"] = json!(operation.strip_prefix("storage.").unwrap());
+                    |value| parse_storage_spec(value).is_ok()
+                }
+                "reference.import" => {
+                    map.remove("body");
+                    spec["operation"] = json!("import");
+                    file_data = Some(import_fixture_bytes(hydrated.clone()).await);
+                    |value| parse_transfer_spec(value).is_ok()
+                }
+                "file.export" => {
+                    spec["operation"] = json!("export");
+                    spec["incarnationId"] = hydrated["sandboxId"].clone();
+                    spec["purpose"] = json!("terminal");
+                    |value| parse_transfer_spec(value).is_ok()
+                }
+                "workspace.collect" => {
+                    let checks = map.remove("checkValues").unwrap();
+                    let previous = map.remove("previousHead").unwrap();
+                    spec["operation"] = json!("collect");
+                    spec["incarnationId"] = hydrated["sandboxId"].clone();
+                    spec["lastCaptured"] = previous;
+                    spec["hasCredentialChecks"] =
+                        json!(checks.as_array().is_some_and(|items| !items.is_empty()));
+                    spec["attemptNonce"] = json!(request_id);
+                    |value| parse_transfer_spec(value).is_ok()
+                }
+                _ => panic!("unexpected fixture operation {operation}"),
+            };
+            let standalone =
+                !matches!(operation, "sandbox.delete" | "bridge.open" | "bridge.close");
+            assert_eq!(
+                parse(&spec),
+                standalone,
+                "unexpected parser result: {operation}"
+            );
+            spec["futureAuthority"] = json!(true);
+            assert!(!parse(&spec), "{operation} admitted unknown authority");
+            let input = &hydrated;
+            let text = |key: &str| input[key].as_str().unwrap();
+            match kind {
+                RuntimeEffectKind::CreateSandbox => {
+                    let policy =
+                        crate::openshell_policy::render_sandbox_policy(&input["policyIntent"])
+                            .expect("Core-produced sandbox policy must parse for execution");
+                    let endpoint = &policy.network_policies["scoped_package_read"].endpoints[0];
+                    assert!(endpoint.allow_encoded_slash);
+                    assert_eq!(
+                        endpoint.access,
+                        openshell_sdk::raw::proto::NetworkAccessPreset::ReadOnly as i32
+                    );
+                    assert_eq!(endpoint.protocol, "rest");
+                    assert_eq!(
+                        endpoint.enforcement,
+                        openshell_sdk::raw::proto::NetworkEnforcementMode::Enforce as i32
+                    );
+                    assert_eq!(endpoint.host, "packages.example.com");
+                    assert_eq!(endpoint.port, 443);
+                    assert!(endpoint.rules.is_empty());
+                    let storage = crate::parse_storage_attachment(input.get("storage"))
+                        .expect("Core-produced storage must parse for execution");
+                    crate::parse_sandbox_environment(input.get("environment"))
+                        .expect("Core-produced environment must parse for execution");
+                    assert!(crate::storage_targets_allowed(&policy, &storage));
+                    crate::openshell_client::LifecycleEffectRequest::new(
+                        &request_id,
+                        text("leaseId"),
+                        text("sandboxId"),
+                        crate::openshell_client::LifecycleEffectKind::CreateSandbox,
+                    )
+                    .validate()
+                    .unwrap();
+                }
+                RuntimeEffectKind::DeleteSandbox | RuntimeEffectKind::CloseBridge => {
+                    crate::openshell_client::LifecycleEffectRequest::new(
+                        &request_id,
+                        text("leaseId"),
+                        text("sandboxId"),
+                        if kind == RuntimeEffectKind::DeleteSandbox {
+                            crate::openshell_client::LifecycleEffectKind::DeleteSandbox
+                        } else {
+                            crate::openshell_client::LifecycleEffectKind::CloseBridge
+                        },
+                    )
+                    .validate()
+                    .unwrap();
+                }
+                RuntimeEffectKind::OpenBridge => {
+                    // Sandbox identity comes from the admitted create, never bridge carriage.
+                    let sandbox = fixtures
+                        .as_array()
                         .unwrap()
-                        .insert("futureAuthority".into(), serde_json::json!(true));
+                        .iter()
+                        .find(|item| item["kind"] == "sandbox.create")
+                        .unwrap()["command"]["sandboxId"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    crate::openshell_client::WorkerBootstrapRequest {
+                        request_id: request_id.clone(),
+                        sandbox_id: sandbox,
+                        sandbox_integration_binding_ref: text("sandboxIntegrationBindingRef")
+                            .to_string(),
+                        sandbox_binding_ref: text("sandboxBindingRef").to_string(),
+                    }
+                    .validate()
+                    .unwrap();
                 }
-                if legacy_bridge {
-                    command.as_object_mut().unwrap().remove("sandboxBindingRef");
+                RuntimeEffectKind::AcquireImage => {
+                    crate::image_acquisition::ImageEffectRequest::reference(
+                        &request_id,
+                        text("imageReference"),
+                    )
+                    .validate()
+                    .unwrap();
                 }
-                let (client_io, server_io) = tokio::io::duplex(65536);
-                let raw_import = *kind == RuntimeEffectKind::ImportReference && !extra;
-                let additive_collect = *kind == RuntimeEffectKind::CollectWorkspace;
-                let body = if raw_import {
-                    match command["entryKind"].as_str().unwrap() {
-                        "directory" => Vec::new(),
-                        "file" => command["body"]["hex"]
-                            .as_str()
+                RuntimeEffectKind::BuildImage => {
+                    crate::image_acquisition::ImageEffectRequest::build(
+                        &request_id,
+                        text("contextDigest"),
+                        text("dockerfileDigest"),
+                        text("argumentsDigest"),
+                    )
+                    .validate()
+                    .unwrap();
+                    let definition = crate::image_acquisition::BuildDefinition {
+                        context_ref: text("contextRef").into(),
+                        context_digest: text("contextDigest").into(),
+                        dockerfile: text("dockerfile").into(),
+                        arguments: input["arguments"]
+                            .as_object()
                             .unwrap()
-                            .as_bytes()
-                            .as_chunks::<2>()
-                            .0
                             .iter()
-                            .map(|pair| {
-                                u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()
+                            .map(|(key, value)| (key.clone(), value.as_str().unwrap().into()))
+                            .collect(),
+                        egress_grants: input["egress"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|grant| {
+                                format!(
+                                    "{}:{}",
+                                    grant["host"].as_str().unwrap(),
+                                    u16::try_from(grant["port"].as_u64().unwrap()).unwrap()
+                                )
                             })
                             .collect(),
-                        _ => panic!("invalid fixture import entry kind"),
-                    }
-                } else {
-                    serde_json::to_vec(&command).unwrap()
-                };
-                let server = tokio::spawn(async move {
-                    let mut connection = h2::server::handshake(server_io).await.unwrap();
-                    let (_, mut respond) = connection.accept().await.unwrap().unwrap();
-                    let mut headers = Response::builder()
-                        .status(200)
-                        .header(
-                            ORIGIN_EPOCH_HEADER,
-                            "hepoch_019af584-0000-7abc-8123-456789abcdef",
-                        )
-                        .header(
-                            "content-type",
-                            if raw_import {
-                                FILE_CONTENT_TYPE
-                            } else {
-                                "application/json"
-                            },
-                        );
-                    if raw_import {
-                        headers = headers
-                            .header("content-length", body.len().to_string())
-                            .header(REQUEST_ID_HEADER, command["requestId"].as_str().unwrap())
-                            .header(
-                                IMPORT_INCARNATION_HEADER,
-                                command["incarnationId"].as_str().unwrap(),
-                            )
-                            .header(
-                                IMPORT_ATTACHMENT_GENERATION_HEADER,
-                                command["attachmentGeneration"]
-                                    .as_u64()
+                        time_limit: std::time::Duration::from_secs(
+                            input["timeLimitSeconds"].as_u64().unwrap(),
+                        ),
+                        output_limit_bytes: input["outputLimitBytes"].as_u64().unwrap(),
+                        layer_limit: u32::try_from(input["layerLimit"].as_u64().unwrap()).unwrap(),
+                    };
+                    crate::image_acquisition::BuildPlan::validate(
+                        definition,
+                        &std::collections::BTreeSet::from(["docker.io".into()]),
+                        std::path::Path::new("/run/openkit/pin/docker.sock"),
+                        std::path::Path::new("/var/lib/openkit/pin/build"),
+                    )
+                    .unwrap();
+                }
+                RuntimeEffectKind::InspectImage => {
+                    crate::persistent_volume::validate_digest(text("imageDigest")).unwrap();
+                }
+                RuntimeEffectKind::InspectStorage | RuntimeEffectKind::PurgeStorage => {
+                    crate::persistent_volume::validate_opaque_ref(text("storageRef")).unwrap();
+                    assert!(
+                        input["attachmentGeneration"]
+                            .as_u64()
+                            .is_some_and(|value| value > 0 && value <= 9_007_199_254_740_991)
+                    );
+                }
+                RuntimeEffectKind::ExportFile | RuntimeEffectKind::ImportReference => {
+                    let (sandbox_id, slot, path, sha256, byte_length, presence, file_kind) =
+                        if let Some(raw) = &file_data {
+                            let (sha256, byte_length, file_kind) = match &raw.entry {
+                                crate::sandbox_bridge::ImportEntry::File { executable, file } => (
+                                    file.digest().to_string(),
+                                    file.length(),
+                                    crate::sandbox_bridge::FileEffectKind::ImportReference {
+                                        executable: *executable,
+                                    },
+                                ),
+                                crate::sandbox_bridge::ImportEntry::Directory => (
+                                    String::new(),
+                                    0,
+                                    crate::sandbox_bridge::FileEffectKind::ImportDirectory,
+                                ),
+                            };
+                            (
+                                fixture["command"]["sandboxId"]
+                                    .as_str()
                                     .unwrap()
                                     .to_string(),
-                            )
-                            .header(SLOT_HEADER, command["slot"].as_str().unwrap())
-                            .header(
-                                RELATIVE_PATH_HEADER,
-                                command["relativePath"].as_str().unwrap(),
-                            )
-                            .header(ENTRY_KIND_HEADER, command["entryKind"].as_str().unwrap());
-                        if command["entryKind"] == "file" {
-                            headers = headers
-                                .header(
-                                    EXECUTABLE_HEADER,
-                                    command["executable"].as_bool().unwrap().to_string(),
-                                )
-                                .header(SHA256_HEADER, command["sha256"].as_str().unwrap())
-                                .header(BYTE_LENGTH_HEADER, body.len().to_string());
-                        }
-                    }
-                    let mut response = respond
-                        .send_response(headers.body(()).unwrap(), false)
-                        .unwrap();
-                    response.send_data(Bytes::from(body), true).unwrap();
-                    while let Some(request) = connection.accept().await {
-                        let (request, mut respond) = request.unwrap();
-                        assert!(request.uri().path().ends_with("/image.build/input"));
-                        let bytes = &dockerfile;
-                        let headers = Response::builder()
-                            .status(200)
-                            .header("content-type", FILE_CONTENT_TYPE)
-                            .header("content-length", bytes.len().to_string())
-                            .header(REQUEST_ID_HEADER, command["requestId"].as_str().unwrap())
-                            .header(SHA256_HEADER, command["dockerfileDigest"].as_str().unwrap())
-                            .header(BYTE_LENGTH_HEADER, bytes.len().to_string());
-                        respond
-                            .send_response(headers.body(()).unwrap(), false)
-                            .unwrap()
-                            .send_data(Bytes::copy_from_slice(bytes), true)
-                            .unwrap();
-                    }
-                });
-                let (mut sender, driver) = h2::client::handshake(client_io).await.unwrap();
-                let driver = tokio::spawn(driver);
-                let mut cursor = index;
-                let result = poll_effect_command(
-                    "http://nanocore.test",
-                    &mut sender,
-                    &mut cursor,
-                    false,
-                    std::env::temp_dir().as_path(),
-                )
-                .await;
-                if legacy_bridge || (extra && !additive_collect) {
-                    assert!(
-                        result.is_err(),
-                        "{operation} admitted changed authority fields (extra={extra}, legacy={legacy_bridge})"
-                    );
-                } else {
-                    assert!(
-                        matches!(result, Ok(Some(_))),
-                        "{operation} refused its Core-produced command"
-                    );
-                    let command = result.unwrap().unwrap();
-                    let input = &command.input;
-                    let text = |key: &str| input[key].as_str().unwrap();
-                    match kind {
-                        RuntimeEffectKind::CreateSandbox => {
-                            let policy = crate::openshell_policy::render_sandbox_policy(
-                                &input["policyIntent"],
-                            )
-                            .expect("Core-produced sandbox policy must parse for execution");
-                            let endpoint =
-                                &policy.network_policies["scoped_package_read"].endpoints[0];
-                            assert!(endpoint.allow_encoded_slash);
-                            assert_eq!(
-                                endpoint.access,
-                                openshell_sdk::raw::proto::NetworkAccessPreset::ReadOnly as i32
-                            );
-                            assert_eq!(endpoint.protocol, "rest");
-                            assert_eq!(
-                                endpoint.enforcement,
-                                openshell_sdk::raw::proto::NetworkEnforcementMode::Enforce as i32
-                            );
-                            assert_eq!(endpoint.host, "packages.example.com");
-                            assert_eq!(endpoint.port, 443);
-                            assert!(endpoint.rules.is_empty());
-                            let storage = crate::parse_storage_attachment(input.get("storage"))
-                                .expect("Core-produced storage must parse for execution");
-                            crate::parse_sandbox_environment(input.get("environment"))
-                                .expect("Core-produced environment must parse for execution");
-                            assert!(crate::storage_targets_allowed(&policy, &storage));
-                            crate::openshell_client::LifecycleEffectRequest::new(
-                                &command.request_id,
-                                text("leaseId"),
-                                text("sandboxId"),
-                                crate::openshell_client::LifecycleEffectKind::CreateSandbox,
-                            )
-                            .validate()
-                            .unwrap();
-                        }
-                        RuntimeEffectKind::DeleteSandbox | RuntimeEffectKind::CloseBridge => {
-                            crate::openshell_client::LifecycleEffectRequest::new(
-                                &command.request_id,
-                                text("leaseId"),
-                                text("sandboxId"),
-                                if *kind == RuntimeEffectKind::DeleteSandbox {
-                                    crate::openshell_client::LifecycleEffectKind::DeleteSandbox
-                                } else {
-                                    crate::openshell_client::LifecycleEffectKind::CloseBridge
-                                },
-                            )
-                            .validate()
-                            .unwrap();
-                        }
-                        RuntimeEffectKind::OpenBridge => {
-                            // Sandbox identity comes from the admitted create, never bridge carriage.
-                            let sandbox = fixtures
-                                .as_array()
-                                .unwrap()
-                                .iter()
-                                .find(|item| item["kind"] == "sandbox.create")
-                                .unwrap()["command"]["sandboxId"]
-                                .as_str()
-                                .unwrap()
-                                .to_string();
-                            crate::openshell_client::WorkerBootstrapRequest {
-                                request_id: command.request_id.clone(),
-                                sandbox_id: sandbox,
-                                sandbox_integration_binding_ref: text(
-                                    "sandboxIntegrationBindingRef",
-                                )
-                                .to_string(),
-                                sandbox_binding_ref: text("sandboxBindingRef").to_string(),
-                            }
-                            .validate()
-                            .unwrap();
-                        }
-                        RuntimeEffectKind::AcquireImage => {
-                            crate::image_acquisition::ImageEffectRequest::reference(
-                                &command.request_id,
-                                text("imageReference"),
-                            )
-                            .validate()
-                            .unwrap();
-                        }
-                        RuntimeEffectKind::BuildImage => {
-                            crate::image_acquisition::ImageEffectRequest::build(
-                                &command.request_id,
-                                text("contextDigest"),
-                                text("dockerfileDigest"),
-                                text("argumentsDigest"),
-                            )
-                            .validate()
-                            .unwrap();
-                            let definition = crate::image_acquisition::BuildDefinition {
-                                context_ref: text("contextRef").into(),
-                                context_digest: text("contextDigest").into(),
-                                dockerfile: text("dockerfile").into(),
-                                arguments: input["arguments"]
-                                    .as_object()
-                                    .unwrap()
-                                    .iter()
-                                    .map(|(key, value)| {
-                                        (key.clone(), value.as_str().unwrap().into())
-                                    })
-                                    .collect(),
-                                egress_grants: input["egress"]
-                                    .as_array()
-                                    .unwrap()
-                                    .iter()
-                                    .map(|grant| {
-                                        format!(
-                                            "{}:{}",
-                                            grant["host"].as_str().unwrap(),
-                                            u16::try_from(grant["port"].as_u64().unwrap()).unwrap()
-                                        )
-                                    })
-                                    .collect(),
-                                time_limit: std::time::Duration::from_secs(
-                                    input["timeLimitSeconds"].as_u64().unwrap(),
-                                ),
-                                output_limit_bytes: input["outputLimitBytes"].as_u64().unwrap(),
-                                layer_limit: u32::try_from(input["layerLimit"].as_u64().unwrap())
-                                    .unwrap(),
-                            };
-                            crate::image_acquisition::BuildPlan::validate(
-                                definition,
-                                &std::collections::BTreeSet::from(["docker.io".into()]),
-                                std::path::Path::new("/run/openkit/pin/docker.sock"),
-                                std::path::Path::new("/var/lib/openkit/pin/build"),
-                            )
-                            .unwrap();
-                        }
-                        RuntimeEffectKind::InspectImage => {
-                            crate::persistent_volume::validate_digest(text("imageDigest")).unwrap();
-                        }
-                        RuntimeEffectKind::InspectStorage | RuntimeEffectKind::PurgeStorage => {
-                            crate::persistent_volume::validate_opaque_ref(text("storageRef"))
-                                .unwrap();
-                            assert!(
-                                input["attachmentGeneration"]
-                                    .as_u64()
-                                    .is_some_and(
-                                        |value| value > 0 && value <= 9_007_199_254_740_991
-                                    )
-                            );
-                        }
-                        RuntimeEffectKind::ExportFile | RuntimeEffectKind::ImportReference => {
-                            let (sandbox_id, slot, path, sha256, byte_length, presence, file_kind) =
-                                if let Some(raw) = &command.file_data {
-                                    let (sha256, byte_length, file_kind) = match &raw.entry {
-                                        crate::sandbox_bridge::ImportEntry::File { executable, file } => (
-                                            file.digest().to_string(),
-                                            file.length(),
-                                            crate::sandbox_bridge::FileEffectKind::ImportReference { executable: *executable },
-                                        ),
-                                        crate::sandbox_bridge::ImportEntry::Directory => (
-                                            String::new(),
-                                            0,
-                                            crate::sandbox_bridge::FileEffectKind::ImportDirectory,
-                                        ),
-                                    };
-                                    (
-                                        fixture["command"]["sandboxId"]
-                                            .as_str()
-                                            .unwrap()
-                                            .to_string(),
-                                        raw.slot.clone(),
-                                        raw.relative_path.clone(),
-                                        sha256,
-                                        byte_length,
-                                        crate::sandbox_bridge::FileEffectPresence::Required,
-                                        file_kind,
-                                    )
-                                } else {
-                                    assert_eq!(input["finalStatusAccepted"], true);
-                                    assert_eq!(input["terminalBarrierProved"], true);
-                                    (
-                                        text("sandboxId").into(),
-                                        text("slot").into(),
-                                        text("relativePath").into(),
-                                        String::new(),
-                                        input["maxByteLength"].as_u64().unwrap(),
-                                        match text("presence") {
-                                            "required" => {
-                                                crate::sandbox_bridge::FileEffectPresence::Required
-                                            }
-                                            "optional" => {
-                                                crate::sandbox_bridge::FileEffectPresence::Optional
-                                            }
-                                            _ => panic!("invalid file presence"),
-                                        },
-                                        crate::sandbox_bridge::FileEffectKind::ExportFile,
-                                    )
-                                };
-                            crate::sandbox_bridge::FileEffectRequest {
-                                artifact_submission: false,
-                                request_id: command.request_id.clone(),
-                                sandbox_id,
-                                slot,
-                                relative_path: path,
+                                raw.slot.clone(),
+                                raw.relative_path.clone(),
                                 sha256,
                                 byte_length,
-                                presence,
-                                kind: file_kind,
-                            }
-                            .validate()
-                            .unwrap();
-                        }
-                        RuntimeEffectKind::CollectWorkspace => {
-                            crate::workspace_collect::validate_collect_command(
-                                &serde_json::to_vec(input).unwrap(),
+                                crate::sandbox_bridge::FileEffectPresence::Required,
+                                file_kind,
                             )
-                            .unwrap();
-                        }
+                        } else {
+                            assert_eq!(input["finalStatusAccepted"], true);
+                            assert_eq!(input["terminalBarrierProved"], true);
+                            (
+                                text("sandboxId").into(),
+                                text("slot").into(),
+                                text("relativePath").into(),
+                                String::new(),
+                                input["maxByteLength"].as_u64().unwrap(),
+                                match text("presence") {
+                                    "required" => {
+                                        crate::sandbox_bridge::FileEffectPresence::Required
+                                    }
+                                    "optional" => {
+                                        crate::sandbox_bridge::FileEffectPresence::Optional
+                                    }
+                                    _ => panic!("invalid file presence"),
+                                },
+                                crate::sandbox_bridge::FileEffectKind::ExportFile,
+                            )
+                        };
+                    crate::sandbox_bridge::FileEffectRequest {
+                        artifact_submission: false,
+                        request_id: request_id.clone(),
+                        sandbox_id,
+                        slot,
+                        relative_path: path,
+                        sha256,
+                        byte_length,
+                        presence,
+                        kind: file_kind,
                     }
+                    .validate()
+                    .unwrap();
                 }
-                drop(sender);
-                driver.abort();
-                server.abort();
+                RuntimeEffectKind::CollectWorkspace => {
+                    crate::workspace_collect::validate_collect_command(
+                        &serde_json::to_vec(input).unwrap(),
+                    )
+                    .unwrap();
+                }
             }
         }
     }
 
     #[tokio::test]
-    async fn image_settlement_deferral_redelivers_without_new_effect_or_connection() {
-        for (kind, nonempty) in [
-            (RuntimeEffectKind::AcquireImage, false),
-            (RuntimeEffectKind::BuildImage, false),
-            (RuntimeEffectKind::InspectImage, false),
-            (RuntimeEffectKind::AcquireImage, true),
+    async fn r2_image_settlement_reconnect_retains_exact_status_and_attempt() {
+        let outcome = serde_json::json!([{
+            "id":"a".repeat(64), "kind":"image", "phase":"succeeded", "attempt":1,
+            "result":{"digest":format!("sha256:{}", "b".repeat(64))},
+        }]);
+        for lost in [
+            ExchangeReply::PhysicalClose,
+            ExchangeReply::Rejected(StatusCode::SERVICE_UNAVAILABLE),
         ] {
-            let (client_io, server_io) = tokio::io::duplex(4096);
-            let (mut sender, connection) = h2::client::handshake(client_io)
+            let failure = exchange_session(1, outcome.clone(), vec![lost])
                 .await
-                .expect("client handshake");
-            let client_driver = tokio::spawn(connection);
-            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let observed = requests.clone();
-            let server = tokio::spawn(async move {
-                let mut connection = h2::server::handshake(server_io)
+                .unwrap_err();
+            assert_eq!(failure.disposition(), OuterSessionDisposition::Reconnect);
+            assert_eq!(
+                exchange_session(2, outcome.clone(), vec![ExchangeReply::Desired])
                     .await
-                    .expect("server handshake");
-                let mut count = 0;
-                while let Some(request) = connection.accept().await {
-                    let (request, mut respond) = request.expect("result request");
-                    let path = request.uri().path().to_string();
-                    let mut body = request.into_body();
-                    let mut bytes = Vec::new();
-                    while let Some(chunk) = body.data().await {
-                        let chunk = chunk.expect("body");
-                        body.flow_control()
-                            .release_capacity(chunk.len())
-                            .expect("flow control");
-                        bytes.extend_from_slice(&chunk);
-                    }
-                    observed.lock().expect("observations").push((path, bytes));
-                    count += 1;
-                    let mut stream = respond
-                        .send_response(
-                            Response::builder()
-                                .status(if count == 1 {
-                                    StatusCode::SERVICE_UNAVAILABLE
-                                } else {
-                                    StatusCode::NO_CONTENT
-                                })
-                                .body(())
-                                .expect("response"),
-                            !nonempty,
-                        )
-                        .expect("send response");
-                    if nonempty {
-                        stream
-                            .send_data(Bytes::from_static(b"invalid"), true)
-                            .expect("body");
-                    }
-                }
-            });
-            let command = PolledEffectCommand {
-                kind,
-                request_id: "a".repeat(64),
-                origin_physical_epoch: None,
-                input: serde_json::json!({}),
-                trace_context: opentelemetry::Context::new(),
-                file_data: None,
-                admission_failure: None,
-            };
-            let started = tokio::time::Instant::now();
-            let delivered = submit_effect_result(
-                "http://nanocore.test",
-                &mut sender,
-                &command,
-                serde_json::json!({"digest": format!("sha256:{}", "b".repeat(64))}),
-            )
-            .await;
-            client_driver.abort();
-            server.abort();
-            let observations = requests.lock().expect("observations");
-            if !nonempty
-                && matches!(
-                    kind,
-                    RuntimeEffectKind::AcquireImage | RuntimeEffectKind::BuildImage
-                )
-            {
-                assert!(started.elapsed() >= std::time::Duration::from_secs(1));
-                assert!(
-                    delivered.is_ok(),
-                    "image result must be deferred, not rejected: {delivered:?}"
-                );
-                assert_eq!(observations.len(), 2);
-                assert_eq!(
-                    observations[0], observations[1],
-                    "only identical result delivery may repeat"
-                );
-            } else {
-                assert_eq!(
-                    delivered
-                        .expect_err("non-image deferral is forbidden")
-                        .disposition(),
-                    OuterSessionDisposition::Terminal
-                );
-                assert_eq!(observations.len(), 1);
-            }
+                    .unwrap(),
+                2
+            );
         }
     }
 
@@ -5192,26 +5169,21 @@ mod tests {
         assert!(source.contains("reconnect"));
         assert!(!source.contains("h2::server::Builder::new()"));
         assert!(!source.contains("priority"));
-        assert!(source.contains("requestId"));
-        for operation in [
-            "sandbox.create",
-            "sandbox.delete",
-            "bridge.open",
-            "bridge.close",
-            "image.acquire",
-            "image.build",
-            "file.export",
-            "reference.import",
+        for suffix in [
+            "exchange",
+            "bytes/build-input",
+            "bytes/import",
+            "bytes/export",
+            "bytes/collect-checks",
+            "bytes/collect",
         ] {
-            let command_path = format!("/api/nanohost/transport/effects/{operation}");
-            let result_path = format!("{command_path}/result");
-            assert!(source.contains(&command_path), "missing {command_path}");
-            assert!(source.contains(&result_path), "missing {result_path}");
+            let path = format!("/api/nanohost/transport/objects/{suffix}");
+            assert!(source.contains(&path), "missing {path}");
         }
         assert!(!source.contains("attempt-session.cleanup"));
         assert!(!source.contains("/effects/{operation}"));
         for bridge_rule in [
-            "sandboxIntegrationBindingRef",
+            "sandbox_integration_binding_ref",
             "x-openkit-integration-binding",
             "/worker-control/harness/poll",
             "/worker-control/harness/result",
@@ -5281,7 +5253,7 @@ mod tests {
         assert!(readiness_exchange.contains("tokio::time::timeout_at"));
 
         let main_source = include_str!("main.rs")
-            .split_once("#[cfg(test)]")
+            .split_once("\n#[cfg(test)]\nasync fn run_sessions_fixture(")
             .expect("NanoHost main production section")
             .0;
         let epoch_start = main_source
@@ -5781,150 +5753,94 @@ mod tests {
             let mut connection = h2::server::handshake(server_io)
                 .await
                 .expect("server handshake");
-            for expected_path in [
-                "/api/nanohost/transport/effects/image.build",
-                "/api/nanohost/transport/effects/image.build/input",
-            ] {
-                let (request, mut respond) = connection
-                    .accept()
-                    .await
-                    .expect("request stream")
-                    .expect("accepted request");
-                assert_eq!(request.method(), Method::POST);
-                assert_eq!(request.uri().path(), expected_path);
-                assert_eq!(
-                    request.headers().get("content-type").unwrap(),
-                    "application/json"
-                );
-                if expected_path.ends_with("/input") {
-                    assert_eq!(
-                        request.headers().get(REQUEST_ID_HEADER).unwrap(),
-                        server_request_id.as_str()
-                    );
-                } else {
-                    assert!(request.headers().get(REQUEST_ID_HEADER).is_none());
-                }
-                let mut body = request.into_body();
-                let mut request_bytes = BytesMut::new();
-                while let Some(chunk) = body.data().await {
-                    let chunk = chunk.expect("request body");
-                    body.flow_control()
-                        .release_capacity(chunk.len())
-                        .expect("request flow control");
-                    request_bytes.extend_from_slice(&chunk);
-                }
-                assert_eq!(request_bytes.as_ref(), b"{}");
-                if expected_path.ends_with("/input") {
-                    let response = Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", FILE_CONTENT_TYPE)
-                        .header("content-length", server_bytes.len().to_string())
-                        .header(REQUEST_ID_HEADER, server_request_id.as_str())
-                        .header(SHA256_HEADER, server_digest.as_str())
-                        .header(BYTE_LENGTH_HEADER, server_bytes.len().to_string())
-                        .header("date", "Mon, 10 Aug 2026 00:00:00 GMT")
-                        .header("cache-control", "no-store")
-                        .body(())
-                        .expect("raw input response");
-                    let mut response_body = respond
-                        .send_response(response, false)
-                        .expect("raw input response send");
-                    let response_bytes = server_bytes.clone();
-                    let mut send_response = tokio::spawn(async move {
-                        let chunk_count = response_bytes
-                            .chunks(FILE_DATA_APPLICATION_CHUNK_BYTES)
-                            .count();
-                        for (index, chunk) in response_bytes
-                            .chunks(FILE_DATA_APPLICATION_CHUNK_BYTES)
-                            .enumerate()
-                        {
-                            send_h2_bytes(
-                                &mut response_body,
-                                Bytes::copy_from_slice(chunk),
-                                index + 1 == chunk_count,
-                            )
-                            .await
-                            .expect("bounded raw input body");
-                        }
-                    });
-                    tokio::select! {
-                        result = &mut send_response => result.expect("raw response task"),
-                        request = connection.accept() => {
-                            let _ = request;
-                            panic!("unexpected request while raw image input response was active");
-                        }
-                    }
-                    tokio::select! {
-                        verified = &mut verified_receiver => {
-                            verified.expect("client verified complete raw response");
-                        }
-                        request = connection.accept() => {
-                            let _ = request;
-                            panic!("unexpected request before raw image input verification");
-                        }
-                    }
-                } else {
-                    let metadata = serde_json::json!({
-                        "arguments": { "NODE_VERSION": "24.16.0" },
-                        "argumentsDigest": format!("sha256:{}", "1".repeat(64)),
-                        "contextDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-                        "contextRef": "build-context://empty/v1",
-                        "dockerfileByteLength": server_bytes.len(),
-                        "dockerfileDigest": server_digest.as_str(),
-                        "egress": [{ "host": "registry.npmjs.org", "port": 443 }],
-                        "layerLimit": 128,
-                        "outputLimitBytes": 21_474_836_480_u64,
-                        "requestId": server_request_id.as_str(),
-                        "timeLimitSeconds": 1800,
-                    });
-                    let response = Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", "application/json")
-                        .body(())
-                        .expect("metadata response");
-                    let mut response_body = respond
-                        .send_response(response, false)
-                        .expect("metadata response send");
+            let expected_path = "/api/nanohost/transport/objects/bytes/build-input";
+            let (request, mut respond) = connection
+                .accept()
+                .await
+                .expect("request stream")
+                .expect("accepted request");
+            assert_eq!(request.method(), Method::POST);
+            assert_eq!(request.uri().path(), expected_path);
+            assert_eq!(
+                request.headers().get("content-type").unwrap(),
+                "application/json"
+            );
+            assert!(request.headers().get(REQUEST_ID_HEADER).is_none());
+            let mut body = request.into_body();
+            let mut request_bytes = BytesMut::new();
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.expect("request body");
+                body.flow_control()
+                    .release_capacity(chunk.len())
+                    .expect("request flow control");
+                request_bytes.extend_from_slice(&chunk);
+            }
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&request_bytes).unwrap(),
+                serde_json::json!({"objectId":server_request_id, "dockerfileDigest":server_digest})
+            );
+            let response = Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", FILE_CONTENT_TYPE)
+                .header("content-length", server_bytes.len().to_string())
+                .header("x-openkit-object-id", server_request_id.as_str())
+                .header(SHA256_HEADER, server_digest.as_str())
+                .header(BYTE_LENGTH_HEADER, server_bytes.len().to_string())
+                .header("date", "Mon, 10 Aug 2026 00:00:00 GMT")
+                .header("cache-control", "no-store")
+                .body(())
+                .expect("raw input response");
+            let mut response_body = respond
+                .send_response(response, false)
+                .expect("raw input response send");
+            let response_bytes = server_bytes.clone();
+            let mut send_response = tokio::spawn(async move {
+                let chunk_count = response_bytes
+                    .chunks(FILE_DATA_APPLICATION_CHUNK_BYTES)
+                    .count();
+                for (index, chunk) in response_bytes
+                    .chunks(FILE_DATA_APPLICATION_CHUNK_BYTES)
+                    .enumerate()
+                {
                     send_h2_bytes(
                         &mut response_body,
-                        Bytes::from(serde_json::to_vec(&metadata).expect("metadata JSON")),
-                        true,
+                        Bytes::copy_from_slice(chunk),
+                        index + 1 == chunk_count,
                     )
                     .await
-                    .expect("metadata body");
+                    .expect("bounded raw input body");
+                }
+            });
+            tokio::select! {
+                result = &mut send_response => result.expect("raw response task"),
+                request = connection.accept() => {
+                    let _ = request;
+                    panic!("unexpected request while raw image input response was active");
+                }
+            }
+            tokio::select! {
+                verified = &mut verified_receiver => {
+                    verified.expect("client verified complete raw response");
+                }
+                request = connection.accept() => {
+                    let _ = request;
+                    panic!("unexpected request before raw image input verification");
                 }
             }
         });
-
-        let mut cursor = 5;
-        let command = poll_effect_command(
+        let verified = fetch_object_build_input(
             "http://sandbox-integration:80",
             &mut sender,
-            &mut cursor,
-            false,
-            std::env::temp_dir().as_path(),
+            &request_id,
+            &dockerfile_digest,
+            dockerfile_bytes.len() as u64,
         )
         .await
-        .expect("verified image.build command")
-        .expect("pending image.build command");
-        assert_eq!(command.kind, RuntimeEffectKind::BuildImage);
-        assert_eq!(command.request_id, request_id);
+        .expect("complete verified object input");
         assert!(
-            command
-                .input
-                .get("dockerfile")
-                .and_then(serde_json::Value::as_str)
-                == Some(dockerfile.as_str()),
-            "verified image.build input bytes were not attached to the command"
+            verified == dockerfile,
+            "verified bytes differ from the selected input"
         );
-        assert_eq!(
-            command
-                .input
-                .get("dockerfileDigest")
-                .and_then(serde_json::Value::as_str),
-            Some(dockerfile_digest.as_str())
-        );
-        assert!(command.input.get("dockerfileByteLength").is_none());
         verified_sender
             .send(())
             .expect("signal complete client verification");
@@ -5960,7 +5876,7 @@ mod tests {
                     .expect("accepted request");
                 assert_eq!(
                     request.uri().path(),
-                    "/api/nanohost/transport/effects/image.build/input"
+                    "/api/nanohost/transport/objects/bytes/build-input"
                 );
                 let mut body = request.into_body();
                 let mut request_bytes = BytesMut::new();
@@ -5971,8 +5887,10 @@ mod tests {
                         .expect("request flow control");
                     request_bytes.extend_from_slice(&chunk);
                 }
-                assert_eq!(request_bytes.as_ref(), b"{}");
-
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&request_bytes).unwrap(),
+                    serde_json::json!({"objectId":server_request_id, "dockerfileDigest":server_digest})
+                );
                 let mut response = Response::builder()
                     .status(StatusCode::OK)
                     .header(
@@ -5984,21 +5902,22 @@ mod tests {
                         },
                     )
                     .header("content-length", dockerfile.len().to_string())
-                    .header(REQUEST_ID_HEADER, server_request_id.as_str())
+                    .header("x-openkit-object-id", server_request_id.as_str())
                     .header(BYTE_LENGTH_HEADER, dockerfile.len().to_string());
                 if case != "missing" {
                     response = response.header(SHA256_HEADER, server_digest.as_str());
                 }
                 if case == "duplicate" {
-                    response = response.header(REQUEST_ID_HEADER, server_request_id.as_str());
+                    response = response.header("x-openkit-object-id", server_request_id.as_str());
                 }
                 respond
                     .send_response(response.body(()).expect("invalid raw input response"), true)
                     .expect("invalid raw input response send");
+                assert!(connection.accept().await.transpose().unwrap().is_none());
             });
 
             assert!(
-                fetch_image_build_input(
+                fetch_object_build_input(
                     "http://sandbox-integration:80",
                     &mut sender,
                     &request_id,
@@ -6009,6 +5928,7 @@ mod tests {
                 .is_err(),
                 "{case} image build input was accepted"
             );
+            drop(sender);
             server.await.expect("server task");
             client_driver.abort();
         }
@@ -6221,114 +6141,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wp5_r7_submits_one_exact_typed_failure_then_continues_polling() {
-        let (client_io, server_io) = tokio::io::duplex(4096);
-        let (mut sender, connection) = h2::client::handshake(client_io)
+    async fn wp5_r7_inventory_has_one_exact_typed_failure_until_forgotten() {
+        let failure = serde_json::json!([{
+            "id":"a".repeat(64), "kind":"image", "phase":"failed", "attempt":1,
+            "cause":"effect_failed", "residue":"none",
+        }]);
+        let generation = exchange_session(1, failure, vec![ExchangeReply::Desired; 2])
             .await
-            .expect("client handshake");
-        let client_driver = tokio::spawn(connection);
-        let request_id = "a".repeat(64);
-        let expected_request_id = request_id.clone();
-        let (release_server, hold_server) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
-            let mut connection = h2::server::handshake(server_io)
-                .await
-                .expect("server handshake");
-            for (index, expected_path) in [
-                "/api/nanohost/transport/effects/image.acquire/result",
-                "/api/nanohost/transport/effects/image.acquire",
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let (request, mut respond) = connection
-                    .accept()
-                    .await
-                    .expect("request stream")
-                    .expect("accepted request");
-                assert_eq!(request.uri().path(), expected_path);
-                let mut body = request.into_body();
-                let mut bytes = BytesMut::new();
-                while let Some(chunk) = body.data().await {
-                    let chunk = chunk.expect("request body");
-                    body.flow_control()
-                        .release_capacity(chunk.len())
-                        .expect("request flow control");
-                    bytes.extend_from_slice(&chunk);
-                }
-                if index == 0 {
-                    let value: serde_json::Value =
-                        serde_json::from_slice(&bytes).expect("typed failure JSON");
-                    let object = value.as_object().expect("typed failure object");
-                    assert_eq!(object.len(), 2);
-                    assert_eq!(
-                        object.get("requestId").and_then(serde_json::Value::as_str),
-                        Some(expected_request_id.as_str())
-                    );
-                    assert_eq!(
-                        object
-                            .get("failureCode")
-                            .and_then(serde_json::Value::as_str),
-                        Some("effect_failed")
-                    );
-                } else {
-                    assert_eq!(bytes.as_ref(), b"{}");
-                }
-                respond
-                    .send_response(
-                        Response::builder()
-                            .status(StatusCode::NO_CONTENT)
-                            .body(())
-                            .expect("empty response"),
-                        true,
-                    )
-                    .expect("response send");
-            }
-            tokio::select! {
-                _ = hold_server => {}
-                request = connection.accept() => {
-                    let _ = request;
-                    panic!("unexpected third request");
-                }
-            }
-        });
-        let command = PolledEffectCommand {
-            kind: RuntimeEffectKind::AcquireImage,
-            request_id,
-            origin_physical_epoch: None,
-            input: serde_json::json!({ "imageReference": "openkit/worker:test" }),
-            trace_context: opentelemetry::Context::new(),
-            file_data: None,
-            admission_failure: None,
-        };
-
-        submit_effect_result(
-            "http://sandbox-integration:80",
-            &mut sender,
-            &command,
-            serde_json::json!({ "failureCode": "effect_failed" }),
-        )
-        .await
-        .expect("empty 204 typed-failure acknowledgement");
-        let mut cursor = 4;
-        assert!(
-            poll_effect_command(
-                "http://sandbox-integration:80",
-                &mut sender,
-                &mut cursor,
-                false,
-                std::env::temp_dir().as_path()
-            )
-            .await
-            .expect("next poll after definite failure")
-            .is_none()
-        );
-        let _ = release_server.send(());
-        server.await.expect("server task");
-        client_driver.abort();
+            .unwrap();
+        assert_eq!(generation, 1);
 
         let source = include_str!("nanocore_session.rs")
-            .split_once("#[cfg(test)]")
+            .split_once("\n#[cfg(test)]\nmod tests {")
             .expect("NanoCore session production section")
             .0;
         assert!(source.contains("pub enum OuterSessionDisposition"));
@@ -6389,11 +6213,81 @@ mod tests {
     }
 
     #[derive(Clone, Copy)]
-    enum TestEffectResponse {
-        NoContent,
+    enum ExchangeReply {
+        Desired,
         Rejected(StatusCode),
         PhysicalClose,
         OversizedBody,
+    }
+
+    fn inventory(
+        generation: u64,
+        seq: u64,
+        objects: serde_json::Value,
+    ) -> crate::object_contract::HostObjectInventory {
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion":1,
+            "session":{"physicalEpoch":TEST_PHYSICAL_EPOCH, "connectionGeneration":generation,
+                "receiptStoreId":TEST_RECEIPT_STORE_ID},
+            "seq":seq, "appliedRevision":1,
+            "health":{"status":"healthy","ownerReviewLagMs":0},
+            "objects":objects,
+        }))
+        .unwrap()
+    }
+
+    async fn exchange_session(
+        generation: u64,
+        objects: serde_json::Value,
+        replies: Vec<ExchangeReply>,
+    ) -> Result<u64, OuterSessionFailure> {
+        let count = replies.len();
+        let (io, server) = scripted_outer_server(
+            generation,
+            TestReadinessResponse::Status(StatusCode::NO_CONTENT),
+            None,
+            replies
+                .into_iter()
+                .map(|reply| (objects.clone(), reply))
+                .collect(),
+        );
+        let (context, presentation) = test_outer_credentials();
+        let result = run_outer_session(
+            io,
+            "http://nanocore.test",
+            &context,
+            &presentation,
+            (generation > 1).then_some(generation - 1),
+            (
+                TEST_PHYSICAL_EPOCH,
+                TEST_RECEIPT_STORE_ID,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
+            |admitted, mut sender| async move {
+                assert_eq!(admitted, generation);
+                for seq in 1..=count {
+                    let snapshot = inventory(admitted, seq as u64, objects.clone());
+                    let (desired, canonical) =
+                        exchange_objects("http://nanocore.test", &mut sender, &snapshot).await?;
+                    assert_eq!(desired.session.connection_generation, generation);
+                    assert_eq!(desired.session.physical_epoch, TEST_PHYSICAL_EPOCH);
+                    assert_eq!(desired.revision, 1);
+                    assert!(desired.objects.is_empty());
+                    assert_eq!(
+                        canonical,
+                        crate::object_contract::canonical_json_string(
+                            &serde_json::to_value(desired).unwrap()
+                        )
+                    );
+                }
+                Ok(())
+            },
+        )
+        .await;
+        server.await.expect("physical exchange script");
+        result
     }
 
     #[derive(Clone, Copy)]
@@ -6412,7 +6306,7 @@ mod tests {
         generation: u64,
         readiness_response: TestReadinessResponse,
         readiness_delay: Option<std::time::Duration>,
-        effects: Vec<(&'static str, TestEffectResponse)>,
+        exchanges: Vec<(serde_json::Value, ExchangeReply)>,
     ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
         let (client_io, server_io) = tokio::io::duplex(4096);
         let server = tokio::spawn(async move {
@@ -6528,67 +6422,54 @@ mod tests {
                 }
             }
 
-            for (expected_path, response) in effects {
-                let (request, mut respond) = connection
-                    .accept()
-                    .await
-                    .expect("effect request stream")
-                    .expect("accepted effect request");
-                assert_eq!(request.uri().path(), expected_path);
+            for (index, (objects, reply)) in exchanges.into_iter().enumerate() {
+                let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+                assert_eq!(request.method(), Method::POST);
+                assert_eq!(
+                    request.uri().path(),
+                    "/api/nanohost/transport/objects/exchange"
+                );
+                assert_eq!(request.headers()["content-type"], "application/json");
                 let mut body = request.into_body();
-                while let Some(chunk) = body.data().await {
-                    let chunk = chunk.expect("effect request body");
-                    body.flow_control()
-                        .release_capacity(chunk.len())
-                        .expect("effect request flow control");
-                }
-                match response {
-                    TestEffectResponse::NoContent => {
-                        respond
-                            .send_response(
-                                Response::builder()
-                                    .status(StatusCode::NO_CONTENT)
-                                    .body(())
-                                    .expect("empty effect response"),
-                                true,
-                            )
-                            .expect("empty effect response send");
-                    }
-                    TestEffectResponse::Rejected(status) => {
-                        let mut response = respond
-                            .send_response(
-                                Response::builder().status(status).body(()).unwrap(),
-                                false,
-                            )
-                            .unwrap();
-                        response
-                            .send_data(
-                                Bytes::from_static(
-                                    b"{\"code\":\"nanohost_transport_effect_rejected\"}",
-                                ),
-                                true,
-                            )
-                            .unwrap();
-                    }
-                    TestEffectResponse::PhysicalClose => return,
-                    TestEffectResponse::OversizedBody => {
-                        let mut body = respond
-                            .send_response(
-                                Response::builder().status(StatusCode::OK).body(()).unwrap(),
-                                false,
-                            )
-                            .unwrap();
-                        body.send_data(
-                            Bytes::from(vec![
-                                b'x';
-                                crate::sandbox_bridge::NANOHOST_CONTROL_IN_FLIGHT_BYTES
-                                    + 1
-                            ]),
-                            true,
-                        )
-                        .unwrap();
-                    }
-                }
+                let bytes = crate::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                    &mut connection,
+                    &mut body,
+                    false,
+                )
+                .await
+                .unwrap()
+                .expect("complete inventory");
+                let observed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    observed["session"],
+                    serde_json::json!({
+                        "connectionGeneration":generation,
+                        "physicalEpoch":TEST_PHYSICAL_EPOCH,
+                        "receiptStoreId":TEST_RECEIPT_STORE_ID,
+                    })
+                );
+                assert_eq!(observed["seq"], index + 1);
+                assert_eq!(observed["objects"], objects);
+                assert_eq!(
+                    bytes,
+                    crate::object_contract::canonical_json_string(&observed).as_bytes()
+                );
+                let (status, payload) = match reply {
+                    ExchangeReply::PhysicalClose => return,
+                    ExchangeReply::Rejected(status) => (status, br#"{"code":"unavailable"}"#.to_vec()),
+                    ExchangeReply::OversizedBody => (
+                        StatusCode::OK, vec![b'x'; crate::object_contract::MAX_SNAPSHOT_BYTES + 1],
+                    ),
+                    ExchangeReply::Desired => (StatusCode::OK, serde_json::to_vec(&serde_json::json!({
+                        "schemaVersion":1, "revision":1,
+                        "session":{"physicalEpoch":TEST_PHYSICAL_EPOCH,"connectionGeneration":generation},
+                        "objects":[],
+                    })).unwrap()),
+                };
+                let mut response = respond
+                    .send_response(Response::builder().status(status).body(()).unwrap(), false)
+                    .unwrap();
+                response.send_data(Bytes::from(payload), true).unwrap();
             }
             assert!(
                 connection
@@ -6602,174 +6483,62 @@ mod tests {
         (client_io, server)
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn effect_poll_retry_survives_transient_503_on_json_and_raw_routes() {
-        let (context, presentation) = test_outer_credentials();
-        for kind in [
-            RuntimeEffectKind::InspectStorage,
-            RuntimeEffectKind::ImportReference,
-        ] {
-            let cursor = EFFECT_PATHS
-                .iter()
-                .position(|(_, _, item)| *item == kind)
-                .unwrap();
-            let path = EFFECT_PATHS[cursor].0;
-            let next_path = EFFECT_PATHS[(cursor + 1) % EFFECT_PATHS.len()].0;
-            let (io, server) = scripted_outer_server(
-                8,
-                TestReadinessResponse::Status(StatusCode::NO_CONTENT),
-                None,
-                vec![
-                    (
-                        path,
-                        TestEffectResponse::Rejected(StatusCode::SERVICE_UNAVAILABLE),
-                    ),
-                    (path, TestEffectResponse::NoContent),
-                    (next_path, TestEffectResponse::NoContent),
-                ],
-            );
-            let generation = run_outer_session(
-                io,
-                "http://nanocore.test",
-                &context,
-                &presentation,
-                Some(7),
-                (
-                    TEST_PHYSICAL_EPOCH,
-                    TEST_RECEIPT_STORE_ID,
-                    test_startup_deadline(),
-                    None,
-                    || Ok(None),
-                ),
-                |_, mut sender| async move {
-                    let mut cursor = cursor;
-                    for _ in 0..2 {
-                        assert!(
-                            poll_effect_command(
-                                "http://nanocore.test",
-                                &mut sender,
-                                &mut cursor,
-                                false,
-                                std::env::temp_dir().as_path(),
-                            )
-                            .await?
-                            .is_none()
-                        );
-                    }
-                    Ok(())
-                },
+    #[tokio::test]
+    async fn b4_r2_readiness_then_503_reconnects_without_an_accepted_exchange() {
+        for generation in 1..=3 {
+            let failure = exchange_session(
+                generation,
+                serde_json::json!([]),
+                vec![ExchangeReply::Rejected(StatusCode::SERVICE_UNAVAILABLE)],
             )
             .await
-            .expect("503 must leave the same authoritative session able to poll");
-            assert_eq!(generation, 8);
-            server
-                .await
-                .expect("the same HTTP/2 session served both poll paths");
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn effect_poll_retry_ends_session_on_exhaustion_or_terminal_refusal() {
-        let (context, presentation) = test_outer_credentials();
-        let cursor = EFFECT_PATHS
-            .iter()
-            .position(|(_, _, item)| *item == RuntimeEffectKind::InspectStorage)
-            .unwrap();
-        let path = EFFECT_PATHS[cursor].0;
-        for (status, responses) in [
-            (StatusCode::SERVICE_UNAVAILABLE, 3),
-            (StatusCode::CONFLICT, 1),
-        ] {
-            let (io, server) = scripted_outer_server(
-                8,
-                TestReadinessResponse::Status(StatusCode::NO_CONTENT),
-                None,
-                vec![(path, TestEffectResponse::Rejected(status)); responses],
-            );
-            let failure = run_outer_session(
-                io,
-                "http://nanocore.test",
-                &context,
-                &presentation,
-                Some(7),
-                (
-                    TEST_PHYSICAL_EPOCH,
-                    TEST_RECEIPT_STORE_ID,
-                    test_startup_deadline(),
-                    None,
-                    || Ok(None),
-                ),
-                |_, mut sender| async move {
-                    let mut cursor = cursor;
-                    poll_effect_command(
-                        "http://nanocore.test",
-                        &mut sender,
-                        &mut cursor,
-                        false,
-                        std::env::temp_dir().as_path(),
-                    )
-                    .await
-                    .map(|_| ())
-                },
-            )
-            .await
-            .expect_err("the outer session must stop");
-            assert_eq!(failure.disposition(), OuterSessionDisposition::Terminal);
-            assert_eq!(failure.stage, OuterSessionStage::Poll);
-            assert_eq!(failure.operation, OuterSessionOperation::InspectStorage);
-            assert_eq!(failure.status(), Some(status.as_u16()));
-            assert_eq!(failure.reconnect_after(), Some(8));
-            server.await.expect("only the allowed number of polls");
+            .unwrap_err();
+            assert_eq!(failure.disposition(), OuterSessionDisposition::Reconnect);
+            assert_eq!(failure.status(), Some(503));
+            assert_eq!(failure.reconnect_after(), Some(generation));
+            assert_eq!(failure.reason(), "object exchange temporarily unavailable");
         }
     }
 
     #[tokio::test]
-    async fn terminal_poll_body_failure_preserves_received_http_status() {
-        let (io, server) = scripted_outer_server(
-            1,
-            TestReadinessResponse::Status(StatusCode::NO_CONTENT),
-            None,
-            vec![(
-                "/api/nanohost/transport/effects/sandbox.create",
-                TestEffectResponse::OversizedBody,
-            )],
-        );
-        let (context, presentation) = test_outer_credentials();
-        let failure = run_outer_session(
-            io,
-            "http://nanocore:80",
-            &context,
-            &presentation,
-            None,
-            (
-                TEST_PHYSICAL_EPOCH,
-                TEST_RECEIPT_STORE_ID,
-                test_startup_deadline(),
-                None,
-                || Ok(None),
-            ),
-            |_, mut sender| async move {
-                let mut cursor = 0;
-                poll_effect_command(
-                    "http://nanocore:80",
-                    &mut sender,
-                    &mut cursor,
-                    false,
-                    std::env::temp_dir().as_path(),
-                )
+    async fn r2_terminal_exchange_refusal_does_not_retry_or_expose_the_response_body() {
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::CONFLICT,
+            StatusCode::FORBIDDEN,
+        ] {
+            let failure = exchange_session(
+                8,
+                serde_json::json!([]),
+                vec![ExchangeReply::Rejected(status)],
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(failure.disposition(), OuterSessionDisposition::Terminal);
+            assert_eq!(failure.stage, OuterSessionStage::Poll);
+            assert_eq!(failure.operation, OuterSessionOperation::None);
+            assert_eq!(failure.status(), Some(status.as_u16()));
+            assert_eq!(failure.reconnect_after(), Some(8));
+            assert_eq!(failure.reason(), "object exchange rejected");
+            assert!(!failure.to_string().contains("unavailable"));
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_exchange_body_failure_preserves_received_http_status() {
+        let failure =
+            exchange_session(1, serde_json::json!([]), vec![ExchangeReply::OversizedBody])
                 .await
-                .map(|_| ())
-            },
-        )
-        .await
-        .expect_err("response over the control bound must remain terminal");
+                .unwrap_err();
         assert_eq!(failure.disposition(), OuterSessionDisposition::Terminal);
-        assert_eq!(failure.reason(), "effect response exceeded bound");
+        assert_eq!(
+            failure.reason(),
+            "object exchange desired snapshot exceeds bound"
+        );
         assert_eq!(
             failure.to_string(),
-            "nanohost outer session failure: disposition=terminal stage=poll operation=sandbox.create status=200"
+            "nanohost outer session failure: disposition=terminal stage=poll operation=none status=200"
         );
-        server.await.expect("scripted server");
     }
 
     /// Returns the accepted startup budget for tests that start their own connection.
@@ -7282,442 +7051,40 @@ mod tests {
         tokio::time::resume();
     }
 
-    async fn first_poll_physical_close_after_readiness(
-        reconnect_after: Option<u64>,
-    ) -> OuterSessionFailure {
-        let generation = reconnect_after.map_or(1, |predecessor| predecessor + 1);
-        let (client_io, server) = scripted_outer_server(
-            generation,
-            TestReadinessResponse::Status(StatusCode::NO_CONTENT),
-            None,
-            vec![(
-                "/api/nanohost/transport/effects/sandbox.create",
-                TestEffectResponse::PhysicalClose,
-            )],
-        );
-        let (context, presentation) = test_outer_credentials();
-        let failure = run_outer_session(
-            client_io,
-            "http://nanocore.test",
-            &context,
-            &presentation,
-            reconnect_after,
-            (
-                TEST_PHYSICAL_EPOCH,
-                TEST_RECEIPT_STORE_ID,
-                test_startup_deadline(),
-                None,
-                || Ok(None),
-            ),
-            |_, mut sender| async move {
-                let mut cursor = effect_cursor_start(false);
-                poll_effect_command(
-                    "http://nanocore.test",
-                    &mut sender,
-                    &mut cursor,
-                    false,
-                    std::env::temp_dir().as_path(),
-                )
-                .await
-                .map(|_| ())
-            },
-        )
-        .await
-        .expect_err("physical close during first poll response must fail the outer session");
-        server.await.expect("server task");
-        failure
-    }
-
     #[tokio::test]
-    async fn create_first_poll_physical_close_reconnects_on_initial_and_successor_sessions() {
-        let initial = first_poll_physical_close_after_readiness(None).await;
-        assert_eq!(
-            initial.disposition(),
-            OuterSessionDisposition::Reconnect,
-            "an initial-session first-poll physical close remains eligible for ordinary reconnect"
-        );
-
-        for predecessor in 7..15 {
-            let successor = first_poll_physical_close_after_readiness(Some(predecessor)).await;
-            assert_eq!(
-                successor.disposition(),
-                OuterSessionDisposition::Reconnect,
-                "the successor can inspect the original Create receipt after a lost poll"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn nhc_imp_5c_retained_result_and_post_first_poll_close_remain_reconnectable() {
-        let (context, presentation) = test_outer_credentials();
-        let command = PolledEffectCommand {
-            kind: RuntimeEffectKind::CreateSandbox,
-            request_id: "a".repeat(64),
-            origin_physical_epoch: None,
-            input: serde_json::json!({}),
-            trace_context: opentelemetry::Context::new(),
-            file_data: None,
-            admission_failure: None,
-        };
-        let (client_io, server) = scripted_outer_server(
-            8,
-            TestReadinessResponse::Status(StatusCode::NO_CONTENT),
-            None,
-            vec![
-                (
-                    "/api/nanohost/transport/effects/sandbox.create/result",
-                    TestEffectResponse::NoContent,
-                ),
-                (
-                    "/api/nanohost/transport/effects/sandbox.create",
-                    TestEffectResponse::PhysicalClose,
-                ),
-            ],
-        );
-        let post_retained_result_poll_loss = run_outer_session(
-            client_io,
-            "http://nanocore.test",
-            &context,
-            &presentation,
-            Some(7),
-            (
-                TEST_PHYSICAL_EPOCH,
-                TEST_RECEIPT_STORE_ID,
-                test_startup_deadline(),
-                None,
-                || Ok(None),
-            ),
-            |_, mut sender| async move {
-                let mut cursor = effect_cursor_start(true);
-                submit_effect_result(
-                    "http://nanocore.test",
-                    &mut sender,
-                    &command,
-                    serde_json::json!({ "sandboxId": "sandbox-a" }),
-                )
-                .await?;
-                poll_effect_command(
-                    "http://nanocore.test",
-                    &mut sender,
-                    &mut cursor,
-                    false,
-                    std::env::temp_dir().as_path(),
-                )
-                .await
-                .map(|_| ())
-            },
-        )
-        .await
-        .expect_err("post-retained-result poll response loss must fail the physical session");
-        server.await.expect("retained-result server task");
-        assert_eq!(
-            post_retained_result_poll_loss.disposition(),
-            OuterSessionDisposition::Reconnect,
-            "a delivered eligible retained result must prevent the following poll from activating the result-absence terminal window"
-        );
-
-        let (client_io, server) = scripted_outer_server(
-            8,
-            TestReadinessResponse::Status(StatusCode::NO_CONTENT),
-            None,
-            vec![
-                (
-                    "/api/nanohost/transport/effects/sandbox.create",
-                    TestEffectResponse::NoContent,
-                ),
-                (
-                    "/api/nanohost/transport/effects/sandbox.delete",
-                    TestEffectResponse::PhysicalClose,
-                ),
-            ],
-        );
-        let later_poll_loss = run_outer_session(
-            client_io,
-            "http://nanocore.test",
-            &context,
-            &presentation,
-            Some(7),
-            (
-                TEST_PHYSICAL_EPOCH,
-                TEST_RECEIPT_STORE_ID,
-                test_startup_deadline(),
-                None,
-                || Ok(None),
-            ),
-            |_, mut sender| async move {
-                let mut cursor = effect_cursor_start(false);
-                assert!(
-                    poll_effect_command(
-                        "http://nanocore.test",
-                        &mut sender,
-                        &mut cursor,
-                        false,
-                        std::env::temp_dir().as_path()
-                    )
-                    .await?
-                    .is_none()
-                );
-                poll_effect_command(
-                    "http://nanocore.test",
-                    &mut sender,
-                    &mut cursor,
-                    false,
-                    std::env::temp_dir().as_path(),
-                )
-                .await
-                .map(|_| ())
-            },
-        )
-        .await
-        .expect_err("later poll response loss must fail the physical session");
-        server.await.expect("later-poll server task");
-        assert_eq!(
-            later_poll_loss.disposition(),
-            OuterSessionDisposition::Reconnect,
-            "a complete first poll closes the successor-only terminal response window"
-        );
-    }
-
-    #[tokio::test]
-    async fn nhc_imp_5c_successor_post_cycle_poll_close_remains_reconnectable() {
-        let (context, presentation) = test_outer_credentials();
-        let command = PolledEffectCommand {
-            kind: RuntimeEffectKind::CreateSandbox,
-            request_id: "a".repeat(64),
-            origin_physical_epoch: None,
-            input: serde_json::json!({}),
-            trace_context: opentelemetry::Context::new(),
-            file_data: None,
-            admission_failure: None,
-        };
-        let mut dispositions = Vec::new();
-        for has_retained_result in [false, true] {
-            let mut effects = Vec::new();
-            if has_retained_result {
-                effects.push((
-                    "/api/nanohost/transport/effects/sandbox.create/result",
-                    TestEffectResponse::NoContent,
-                ));
-            }
-            effects.extend(
-                EFFECT_PATHS
-                    .iter()
-                    .map(|(path, _, _)| (*path, TestEffectResponse::NoContent)),
-            );
-            effects.push((
-                "/api/nanohost/transport/effects/sandbox.create",
-                TestEffectResponse::PhysicalClose,
-            ));
-            let (client_io, server) = scripted_outer_server(
-                8,
-                TestReadinessResponse::Status(StatusCode::NO_CONTENT),
-                None,
-                effects,
-            );
-            let command = &command;
-            let failure = run_outer_session(
-                client_io,
-                "http://nanocore.test",
-                &context,
-                &presentation,
-                Some(7),
-                (
-                    TEST_PHYSICAL_EPOCH,
-                    TEST_RECEIPT_STORE_ID,
-                    test_startup_deadline(),
-                    None,
-                    || Ok(None),
-                ),
-                |_, mut sender| async move {
-                    let mut cursor = effect_cursor_start(has_retained_result);
-                    if has_retained_result {
-                        submit_effect_result(
-                            "http://nanocore.test",
-                            &mut sender,
-                            command,
-                            serde_json::json!({ "sandboxId": "sandbox-a" }),
-                        )
-                        .await?;
-                    }
-                    for _ in 0..EFFECT_PATHS.len() {
-                        assert!(
-                            poll_effect_command(
-                                "http://nanocore.test",
-                                &mut sender,
-                                &mut cursor,
-                                false,
-                                std::env::temp_dir().as_path()
-                            )
-                            .await?
-                            .is_none()
-                        );
-                    }
-                    poll_effect_command(
-                        "http://nanocore.test",
-                        &mut sender,
-                        &mut cursor,
-                        false,
-                        std::env::temp_dir().as_path(),
-                    )
+    async fn r2_first_and_later_close_reconnect_on_initial_and_successor_sessions() {
+        use ExchangeReply::{Desired, PhysicalClose};
+        for generation in [1, 8, 9] {
+            for replies in [
+                vec![PhysicalClose],
+                vec![Desired, PhysicalClose],
+                vec![Desired, Desired, PhysicalClose],
+            ] {
+                let failure = exchange_session(generation, serde_json::json!([]), replies)
                     .await
-                    .map(|_| ())
-                },
-            )
-            .await
-            .expect_err("post-cycle physical close must fail the physical session");
-            server.await.expect("post-cycle server task");
-            assert_eq!(failure.stage, OuterSessionStage::Poll);
-            assert_eq!(failure.operation, OuterSessionOperation::CreateSandbox);
-            assert_eq!(failure.status, None);
-            dispositions.push((has_retained_result, failure.disposition()));
+                    .unwrap_err();
+                assert_eq!(failure.disposition(), OuterSessionDisposition::Reconnect);
+                assert_eq!(failure.reconnect_after(), Some(generation));
+            }
         }
-        assert_eq!(
-            dispositions,
-            vec![
-                (false, OuterSessionDisposition::Reconnect),
-                (true, OuterSessionDisposition::Reconnect),
-            ],
-            "a completed polling cycle must not reopen the successor first-poll terminal window, with or without a delivered retained result"
-        );
     }
 
     #[tokio::test]
-    async fn nhc_fnd_059_live_bridge_poll_close_remains_reconnectable() {
-        let (client_io, server) = scripted_outer_server(
-            1,
-            TestReadinessResponse::Status(StatusCode::NO_CONTENT),
-            None,
-            vec![(
-                "/api/nanohost/transport/effects/bridge.open",
-                TestEffectResponse::PhysicalClose,
-            )],
-        );
-        let (context, presentation) = test_outer_credentials();
-        let failure = run_outer_session(
-            client_io,
-            "http://nanocore.test",
-            &context,
-            &presentation,
-            None,
-            (
-                TEST_PHYSICAL_EPOCH,
-                TEST_RECEIPT_STORE_ID,
-                test_startup_deadline(),
-                None,
-                || Ok(None),
-            ),
-            |_, mut sender| async move {
-                let mut cursor = 2;
-                poll_effect_command(
-                    "http://nanocore.test",
-                    &mut sender,
-                    &mut cursor,
-                    true,
-                    std::env::temp_dir().as_path(),
-                )
-                .await
-                .map(|_| ())
-            },
-        )
-        .await
-        .expect_err("live bridge poll response loss must fail only the physical session");
-        server.await.expect("live bridge server task");
+    async fn nhc_fnd_059_live_bridge_inventory_close_remains_reconnectable() {
+        let standing = serde_json::json!([{
+            "id": TEST_IMPORT_INCARNATION, "kind":"sandbox","phase":"running","attempt":1,
+            "facts":{"bridge":"open"},
+        }]);
+        let failure = exchange_session(1, standing.clone(), vec![ExchangeReply::PhysicalClose])
+            .await
+            .unwrap_err();
         assert_eq!(failure.disposition(), OuterSessionDisposition::Reconnect);
-        assert_ne!(failure.reason(), "bridge.open command delivery unknown");
-    }
-
-    #[test]
-    fn nhc_imp_5c_cursor_start_has_exact_retained_result_polarity() {
-        assert_eq!(effect_cursor_start(false), 0);
-        assert_eq!(effect_cursor_start(true), EFFECT_OPERATION_COUNT);
-        assert!(
-            include_str!("main.rs").contains("effect_cursor_start(pending_result.is_some())"),
-            "the outer loop must derive the effect cursor start directly from retained-result presence"
-        );
-    }
-
-    #[tokio::test]
-    async fn nhc_imp_5c_effect_poll_cursor_completes_and_wraps_one_fair_cycle() {
-        let (client_io, server_io) = tokio::io::duplex(4096);
-        let (mut sender, connection) = h2::client::handshake(client_io)
-            .await
-            .expect("client handshake");
-        let client_driver = tokio::spawn(connection);
-        let (release_server, mut hold_server) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
-            let mut connection = h2::server::handshake(server_io)
-                .await
-                .expect("server handshake");
-            let mut observed = Vec::new();
-            for _ in 0..EFFECT_PATHS.len() {
-                let (request, mut respond) = connection
-                    .accept()
-                    .await
-                    .expect("poll request stream")
-                    .expect("accepted poll request");
-                observed.push(request.uri().path().to_string());
-                let mut body = request.into_body();
-                while let Some(chunk) = body.data().await {
-                    let chunk = chunk.expect("poll request body");
-                    body.flow_control()
-                        .release_capacity(chunk.len())
-                        .expect("poll request flow control");
-                }
-                respond
-                    .send_response(
-                        Response::builder()
-                            .status(StatusCode::NO_CONTENT)
-                            .body(())
-                            .expect("empty poll response"),
-                        true,
-                    )
-                    .expect("empty poll response send");
-            }
-            tokio::select! {
-                _ = &mut hold_server => {}
-                request = connection.accept() => {
-                    assert!(request.transpose().expect("post-cycle connection").is_none());
-                }
-            }
-            observed
-        });
-        let mut cursor = usize::MAX - 3;
-        for _ in 0..EFFECT_PATHS.len() {
-            assert!(
-                poll_effect_command(
-                    "http://nanocore.test",
-                    &mut sender,
-                    &mut cursor,
-                    false,
-                    std::env::temp_dir().as_path()
-                )
-                .await
-                .expect("bounded fair poll")
-                .is_none()
-            );
-        }
-        let _ = release_server.send(());
-        let observed = server.await.expect("fair-cycle server task");
         assert_eq!(
-            observed,
-            vec![
-                "/api/nanohost/transport/effects/sandbox.create",
-                "/api/nanohost/transport/effects/sandbox.delete",
-                "/api/nanohost/transport/effects/bridge.open",
-                "/api/nanohost/transport/effects/bridge.close",
-                "/api/nanohost/transport/effects/image.acquire",
-                "/api/nanohost/transport/effects/image.build",
-                "/api/nanohost/transport/effects/file.export",
-                "/api/nanohost/transport/effects/reference.import",
-                "/api/nanohost/transport/effects/image.inspect",
-                "/api/nanohost/transport/effects/storage.inspect",
-                "/api/nanohost/transport/effects/storage.purge",
-                "/api/nanohost/transport/effects/workspace.collect",
-            ],
-            "the cursor boundary must wrap through one complete fair operation cycle instead of saturating on reference.import"
+            exchange_session(2, standing, vec![ExchangeReply::Desired])
+                .await
+                .unwrap(),
+            2
         );
-        drop(sender);
-        client_driver.abort();
     }
 
     fn collect_request_id() -> String {
@@ -8103,24 +7470,24 @@ mod tests {
         (polled, submitted, observed)
     }
 
-    #[test]
-    fn h1_r2_lost_collection_result_is_cleared_and_export_is_retained() {
-        assert!(clear_lost_effect_result(
-            RuntimeEffectKind::CollectWorkspace
-        ));
-        assert!(clear_lost_effect_result(RuntimeEffectKind::InspectImage));
-        assert!(clear_lost_effect_result(RuntimeEffectKind::InspectStorage));
-        assert!(clear_lost_effect_result(RuntimeEffectKind::PurgeStorage));
-        assert!(!clear_lost_effect_result(RuntimeEffectKind::ExportFile));
-        assert!(!clear_lost_effect_result(RuntimeEffectKind::CreateSandbox));
-        assert!(!clear_lost_effect_result(
-            RuntimeEffectKind::ImportReference
-        ));
-        let main = include_str!("main.rs");
-        assert!(main.contains("nanocore_session::clear_lost_effect_result(command.kind)"));
-        assert!(main.contains("clear_pending_after_failure(pending_result, &failure)"));
-        assert!(main.contains("workspace_collect::execute_collect"));
-        assert_eq!(effect_cursor_start(false), 0);
+    #[tokio::test]
+    async fn h1_r2_lost_transfer_status_keeps_the_attempt_not_the_bulk_bytes() {
+        for operation in ["collect", "export"] {
+            let status = serde_json::json!([{
+                "id":"ab".repeat(32), "kind":"transfer", "phase":"unknown",
+                "attempt":1, "what":operation, "inspection":"required",
+            }]);
+            let lost = exchange_session(1, status.clone(), vec![ExchangeReply::PhysicalClose])
+                .await
+                .unwrap_err();
+            assert_eq!(lost.disposition(), OuterSessionDisposition::Reconnect);
+            assert_eq!(
+                exchange_session(2, status, vec![ExchangeReply::Desired])
+                    .await
+                    .unwrap(),
+                2
+            );
+        }
     }
 
     #[tokio::test]
