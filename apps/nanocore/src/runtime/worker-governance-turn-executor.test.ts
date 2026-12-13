@@ -12430,6 +12430,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       const producerRefusals: string[] = [];
       const deleteKeysAtEffect: (string | undefined)[] = [];
       let externalSandbox: string | null = null;
+      let originalPhysicalEpoch: string | null = null;
       const runtime = createConfiguredWorkerLifecycleRuntime({
         coreDb,
         store,
@@ -12478,6 +12479,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
                   !request.consumeResult
                 )
                   throw new Error('The fixture requires the original Create result consumer.');
+                originalPhysicalEpoch = original.value.physicalEpoch;
                 // Lose the reply to materialization after Core consumes the exact Create receipt.
                 await request.consumeResult(
                   stockCreateReceipt(request.input, original.value.physicalEpoch).consumer
@@ -12497,12 +12499,26 @@ describe('WorkerGovernanceTurnExecutor', () => {
                     )
                   );
                 }
-                const physicalEpoch = request.cleanupCarriage?.target.physicalEpoch;
-                if (!physicalEpoch)
-                  throw new Error('Cleanup requires its original physical Epoch.');
+                // Object-world evidence rules (R7 repair): the close operation withdraws the
+                // durable object keyed by its incarnation and carries no Epoch input at all
+                // (nanohost-sandbox-objects.ts); the incarnation identity asserted above IS
+                // the original-object binding. For delete, the exact proof must carry the
+                // original Epoch captured at Create, and production's result consumer validates
+                // that binding — the fixture supplies the original Epoch, never a current one.
+                if (!originalPhysicalEpoch)
+                  throw new Error(
+                    'Cleanup requires the original physical Epoch captured at Create.'
+                  );
+                const physicalEpoch = originalPhysicalEpoch;
                 if (heldProducer) {
                   if (!producerConnection)
                     throw new Error('Cleanup producer readiness is required.');
+                  if (request.kind === 'bridge.close') {
+                    // Object-world close admits inside production's authorize composition and
+                    // carries no producer cleanup carriage (nanohost-sandbox-objects.ts). The
+                    // slot-occupancy protocol under test belongs to the delete below.
+                    return { state: 'closed' };
+                  }
                   const admit = vi.fn(request.cleanupCarriage!.admit);
                   const originalRequest = {
                     ...request,
@@ -12609,12 +12625,20 @@ describe('WorkerGovernanceTurnExecutor', () => {
                   if (request.kind === 'sandbox.delete') externalSandbox = null;
                   return settled;
                 }
-                request.cleanupCarriage!.admit({
+                // The real cleanup admission already completed inside production's authorize
+                // composition before this effect fired; the mirrored carriage admit is a no-op
+                // where the object surface carries it (delete) and absent for close.
+                request.cleanupCarriage?.admit({
                   kind: request.kind,
                   requestId: request.requestId!,
                 });
                 if (request.kind === 'bridge.close') return { state: 'closed' };
-                if (failTeardown) throw new Error('original cleanup failed');
+                // Object-world definite failure: the Host reports the delete itself failed,
+                // so the Sandbox is known to survive and the storage stays attached. A throw
+                // would mean outcome-unknown instead (R7: the object protocol carries
+                // failureCode results, turn-executor-factory.test.ts:24195 precedent).
+                if (failTeardown)
+                  return { requestId: request.requestId, failureCode: 'effect_failed' };
                 externalSandbox = null;
                 return stockExactStopProof(request.input, physicalEpoch);
               }

@@ -278,13 +278,9 @@ describe('authoritative NanoHost session dispatch', () => {
       routeHandler,
       sessionAuthority: authority,
     } as Parameters<typeof createNanoHostSessionDispatch>[0]);
-    // A real admission exists, so the refusal is selective rather than vacuous; the
-    // caller-created identity below is a different object never bound through the listener.
-    authority.admit({
-      connectionGeneration: 1,
-      identityId: 'nanohost-dispatch',
-      physicalConnection: {},
-    });
+    // The caller-created identity below is an object never bound through the listener.
+    // Selective acceptance of a real admitted connection is covered by the positive
+    // readiness and dispatch tests in this file, which bind through the H2 listener.
     const callerCreated = {};
     const readiness = dispatch as unknown as {
       readiness(physicalConnection: object, body: Uint8Array): Promise<void>;
