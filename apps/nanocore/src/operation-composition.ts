@@ -13,6 +13,11 @@ import { createCommunicationCredentialOperationImplementations } from './auth/cr
 import { createNanoHostOperationImplementations } from './auth/nanohost-operations.js';
 import type { NanoHostTransportSessionAuthority } from './auth/nanohost-transport-session.js';
 import { createAutomationOperationImplementations } from './automation-operations.js';
+import {
+  refuseScope,
+  scopeAdmissionFailures,
+  settleWorkspaceRecoveryScope,
+} from './bootstrap/readiness.js';
 import { createCallerOperationImplementations } from './caller-operation-implementations.js';
 import {
   createCatalogOperationImplementations,
@@ -271,7 +276,11 @@ export function createOperationImplementations(dependencies: OperationInvocation
       'workspace.backup-capture': snapshot['workspace.backup-capture'],
       'workspace.backup-verify': snapshot['workspace.backup-verify'],
     },
-    createWorkspaceRestoreOperationImplementations(dependencies),
+    createWorkspaceRestoreOperationImplementations(dependencies, {
+      refuseScope,
+      scopeAdmissionFailures,
+      settleWorkspaceRecoveryScope,
+    }),
     createCallerOperationImplementations(dependencies),
     createChannelOperationImplementations(dependencies.channelServices),
     createMaterialOperationImplementations({

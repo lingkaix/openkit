@@ -707,11 +707,12 @@ function planArchiveChildCommands(owner: LifecycleOwner, actor: Actor) {
 export function readWorkspaceDrainCensusAtRoot(
   coreDb: CoreDb,
   dataRoot: string,
-  workspaceId: string
+  workspaceId: string,
+  readNativeEvidence?: ReadCheckpointNativeEvidence
 ): string[] {
   const db = openWorkspaceReadDb(dataRoot, workspaceId);
   try {
-    return readWorkspaceDrainCensus(db, coreDb);
+    return readWorkspaceDrainCensus(db, coreDb, readNativeEvidence);
   } finally {
     db.sqlite.close();
   }

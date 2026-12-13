@@ -1,7 +1,10 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { WorkspaceMoveW1ReceiptSchema } from '@openkit/app-api-schemas';
+import {
+  WorkspaceMoveW1ReceiptSchema,
+  WorkspaceSnapshotReportSchema,
+} from '@openkit/app-api-schemas';
 import { allocateEntityId, isEntityId } from '@openkit/protocol';
 import { RELEASE_IDENTITY_PATH, readReleaseIdentity } from '../diagnostics/release-identity.js';
 import { ConvergenceRemovedError } from '../operation-error-core.js';
@@ -13,6 +16,7 @@ import {
   stageWorkspaceBackup,
   WORKSPACE_BACKUP_POLICY,
 } from './workspace-backup.js';
+import { readWorkspaceLifecycleReceipt } from './workspace-lifecycle.js';
 import { inspectWorkspaceRecovery } from './workspace-move.js';
 import type { WorkspaceMoveMemberMapping } from './workspace-move-mapping.js';
 import { type MoveTarget, type MoveW1Receipt, movePublicKeyPin } from './workspace-move-receipt.js';
@@ -370,28 +374,45 @@ export async function runWorkspaceRecoveryCli(
   }
   if (args.command === 'restore') {
     const expectedRelease = installedRelease(deps.releaseIdentityPath ?? RELEASE_IDENTITY_PATH);
-    const manifest = readWorkspaceBackupManifest(args.bundleRoot);
-    const result = await withRecoveryRoot(args.dataRoot, (coreDb) =>
-      restoreArchivedWorkspace(
-        {
-          coreDb,
-          dataRoot: args.dataRoot,
-          sourceBundle: args.bundleRoot,
-          currentAuthority: () => undefined,
-          verification: {
-            ...WORKSPACE_BACKUP_POLICY,
-            stagingParent: join(args.dataRoot, 'server/backups'),
-            expectedRelease,
-            admission: configuredFileStorageAdmission(args.dataRoot).forPath(args.dataRoot),
-          },
-        },
-        {
-          workspaceId: args.workspaceId,
-          backupId: manifest.backupId,
-          requestId: args.requestId,
-          acknowledgeLostSafety: args.acknowledgeLostSafety,
+    const result = await withRecoveryRoot(
+      args.dataRoot,
+      async (coreDb, _admission, readTask, root) => {
+        // WM 389: check an existing committed receipt before rereading a bundle that may have been damaged post-commit.
+        const existingReceipt = readWorkspaceLifecycleReceipt(
+          { coreDb, workspaceId: args.workspaceId },
+          'workspace.backup-restore',
+          args.requestId
+        );
+        let manifest: ReturnType<typeof readWorkspaceBackupManifest> | undefined;
+        try {
+          manifest = readWorkspaceBackupManifest(args.bundleRoot);
+        } catch (error) {
+          if (existingReceipt)
+            return WorkspaceSnapshotReportSchema.parse(JSON.parse(existingReceipt));
+          throw error;
         }
-      )
+        return restoreArchivedWorkspace(
+          {
+            coreDb,
+            dataRoot: args.dataRoot,
+            sourceBundle: args.bundleRoot,
+            currentAuthority: root.assertCurrent,
+            readStoppedTaskEvidence: readTask,
+            verification: {
+              ...WORKSPACE_BACKUP_POLICY,
+              stagingParent: join(args.dataRoot, 'server/backups'),
+              expectedRelease,
+              admission: configuredFileStorageAdmission(args.dataRoot).forPath(args.dataRoot),
+            },
+          },
+          {
+            workspaceId: args.workspaceId,
+            backupId: manifest.backupId,
+            requestId: args.requestId,
+            acknowledgeLostSafety: args.acknowledgeLostSafety,
+          }
+        );
+      }
     );
     write(`${JSON.stringify(result)}\n`);
     return result as WorkspaceRecoveryCliReport;
