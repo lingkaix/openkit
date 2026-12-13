@@ -350,11 +350,15 @@ export function beginNanoHostEpochRetirement(
       }
     },
     (db, { target, previous }) => {
+      const unclosedReady = readActiveReadyPlacement(target, previous);
       const fence = {
         schemaVersion: 1,
         placement,
         intent: null,
         receipt: null,
+        ...(unclosedReady && unclosedReady.physicalEpoch === placement.physicalEpoch
+          ? { readyPlacement: unclosedReady }
+          : {}),
         lastTransition: previous?.lastTransition,
       };
       if (
@@ -605,6 +609,48 @@ export function settleNanoHostEpochInvalidation(
   replaceTargetState(sqlite, target, { ...fence, receipt });
 }
 
+/** Identifies the exact generation that held readiness on the current or retiring Epoch. */
+function readActiveReadyPlacement(
+  target: EpochTargetRow | undefined,
+  retained: z.infer<typeof retainedTargetState> | null
+): NanoHostEpochPlacement | null {
+  if (!target) return null;
+  if (target.ready === 1 && target.physicalEpoch !== null) {
+    return {
+      deploymentId: target.deploymentId,
+      runtimeTargetId: target.targetId,
+      physicalEpoch: target.physicalEpoch,
+      generation: String(target.generation),
+    };
+  }
+  const ready = retained?.readyPlacement;
+  if (
+    !ready ||
+    ready.deploymentId !== target.deploymentId ||
+    ready.runtimeTargetId !== target.targetId
+  ) {
+    return null;
+  }
+  const readyGeneration = Number(ready.generation);
+  if (
+    target.physicalEpoch !== null &&
+    target.lifecycleState === 'Online' &&
+    target.reattachPending === 1 &&
+    ready.physicalEpoch === target.physicalEpoch &&
+    readyGeneration < target.generation
+  ) {
+    return ready;
+  }
+  if (
+    target.physicalEpoch === null &&
+    retained?.placement?.physicalEpoch === ready.physicalEpoch &&
+    readyGeneration <= target.generation
+  ) {
+    return ready;
+  }
+  return null;
+}
+
 /** Guards generation replacement and prevents a fenced generation from returning to readiness. */
 function assertNanoHostEpochTransition(
   target: EpochTargetRow | undefined,
@@ -663,39 +709,18 @@ export function applyNanoHostRuntimeTargetMutation(
     return recoveryRequired;
   }
 
+  const activeReadyPlacement = readActiveReadyPlacement(target, retained);
   let closedPlacement: NanoHostEpochPlacement | null = null;
-  // A connection close records the original generation without declaring Host
-  // loss. A later allocation alone cannot attest an older connection's Epoch.
-  if (facts.kind === 'close' && target) {
-    if (target.ready && target.physicalEpoch && facts.closedGeneration === target.generation) {
-      closedPlacement = {
-        deploymentId: target.deploymentId,
-        runtimeTargetId: target.targetId,
-        physicalEpoch: target.physicalEpoch,
-        generation: String(target.generation),
-      };
-    } else if (
-      !target.ready &&
-      target.physicalEpoch === null &&
-      fence?.generation === String(facts.closedGeneration)
-    ) {
-      closedPlacement = fence;
-    } else if (
-      !target.ready &&
-      target.physicalEpoch !== null &&
-      target.lifecycleState === 'Online' &&
-      target.reattachPending === 1 &&
-      facts.closedGeneration < target.generation &&
-      (facts.authoritativeGeneration === target.generation ||
-        facts.authoritativeGeneration === null)
-    ) {
-      closedPlacement = {
-        deploymentId: target.deploymentId,
-        runtimeTargetId: target.targetId,
-        physicalEpoch: target.physicalEpoch,
-        generation: String(facts.closedGeneration),
-      };
-    }
+  // Only closing the exact generation that held readiness on the retained Epoch
+  // advances its Host watermark; allocation and discarded-candidate closes cannot.
+  if (
+    facts.kind === 'close' &&
+    target &&
+    activeReadyPlacement !== null &&
+    String(facts.closedGeneration) === activeReadyPlacement.generation &&
+    facts.authoritativeGeneration !== facts.closedGeneration
+  ) {
+    closedPlacement = activeReadyPlacement;
   }
   let preRetiredEpoch: string | null = null;
   if (retiresHost && target) {
@@ -747,6 +772,22 @@ export function applyNanoHostRuntimeTargetMutation(
   if (value) {
     if (closedPlacement) recordPhysicalEpochClose(sqlite, closedPlacement);
     if (facts.kind === 'ready') recordPhysicalEpochReadiness(sqlite, facts, fence);
+    const nextReadyPlacement: NanoHostEpochPlacement | null =
+      value.ready && value.physicalEpoch !== null
+        ? {
+            deploymentId: value.deploymentId,
+            runtimeTargetId: value.targetId,
+            physicalEpoch: value.physicalEpoch,
+            generation: String(value.connectionGeneration),
+          }
+        : (facts.kind === 'allocate' || facts.kind === 'close') &&
+            activeReadyPlacement !== null &&
+            closedPlacement === null &&
+            (value.physicalEpoch === activeReadyPlacement.physicalEpoch ||
+              (value.physicalEpoch === null &&
+                fence?.physicalEpoch === activeReadyPlacement.physicalEpoch))
+          ? activeReadyPlacement
+          : null;
     replaceTargetState(
       sqlite,
       {
@@ -764,6 +805,7 @@ export function applyNanoHostRuntimeTargetMutation(
         placement: fence,
         intent: retained?.intent ?? null,
         receipt: retained?.receipt ?? null,
+        ...(nextReadyPlacement ? { readyPlacement: nextReadyPlacement } : {}),
         lastTransition: {
           occurrenceId: original.occurrenceId,
           originalDigest: sha256CanonicalJson(original),

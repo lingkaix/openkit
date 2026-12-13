@@ -1037,4 +1037,358 @@ describe('native no-Turn epoch fence', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it.each([
+    [
+      'discarded-candidate-after-predecessor',
+      'S13 / P1 — discarded rotation candidate close cannot advance the retained Epoch watermark or successor coverage',
+    ],
+    [
+      'skipped-allocation-before-predecessor',
+      'S13 / P1 — exact ready predecessor close across skipped candidate allocation advances watermark to 1',
+    ],
+  ])('%s: %s', async (interleaving) => {
+    const root = mkdtempSync(join(tmpdir(), 'openkit-nanohost-discarded-candidate-'));
+    const databasePath = join(root, 'state.sqlite');
+    const sqlite = new Database(databasePath);
+    try {
+      migrate(drizzle(sqlite), {
+        migrationsFolder: fileURLToPath(
+          new URL('../../drizzle/extensions/nanohost/', import.meta.url)
+        ),
+      });
+    } finally {
+      sqlite.close();
+    }
+    const require = createRequire(import.meta.url);
+    const worker = new Worker(
+      `
+      const assert = require('node:assert/strict');
+      const { once } = require('node:events');
+      const http2 = require('node:http2');
+      const { workerData } = require('node:worker_threads');
+      const Database = require(workerData.sqlite);
+      (async () => {
+        const {
+          applyNanoHostRuntimeTargetMutation,
+          beginNanoHostEpochRetirement,
+          prepareNanoHostRuntimeTargetTransition,
+          settleNanoHostEpochInvalidation,
+          stageNanoHostEpochInvalidation,
+        } = await import(workerData.fenceModule);
+        const { readNanoHostPhysicalEpochHistory, vaultEpochFenceOccurrence } = await import(
+          workerData.relayModule
+        );
+        const {
+          createNanoHostTransportSessionAuthority,
+          readNanoHostPhysicalConnectionContext,
+        } = await import(workerData.sessionModule);
+        const { readAppliedNanoHostPhysicalEpochFence } = await import(workerData.recordsModule);
+        const { sha256CanonicalJson } = await import(workerData.digestModule);
+        const { storageRequestId } = await import(workerData.ownerModule);
+        const { databasePath, interleaving, originEpoch, successorEpoch, receiptStoreId } =
+          workerData;
+        const targetId = 'target-overlap-' + interleaving;
+        const deploymentId = 'dep-overlap-' + interleaving;
+        const originSubject = {
+          deploymentId,
+          runtimeTargetId: targetId,
+          physicalEpoch: originEpoch,
+        };
+        let db = new Database(databasePath, { fileMustExist: true });
+        const observe = (read) => {
+          const reader = new Database(databasePath, { fileMustExist: true, readonly: true });
+          try {
+            return read(reader);
+          } finally {
+            reader.close();
+          }
+        };
+        const write = (fn) => db.transaction(fn).immediate();
+        let occSeq = 0;
+        const capture = (raw) =>
+          observe((reader) =>
+            prepareNanoHostRuntimeTargetTransition(reader, raw, 'overlap-occ-' + String(++occSeq))
+          );
+        const mutate = (prepared) =>
+          write(() => applyNanoHostRuntimeTargetMutation(db, prepared));
+        const reopen = () => {
+          db.close();
+          db = new Database(databasePath, { fileMustExist: true });
+        };
+        const watermark = () =>
+          observe((reader) => readNanoHostPhysicalEpochHistory(reader, originSubject))
+            ?.closedUpToGeneration ?? null;
+        const authority = createNanoHostTransportSessionAuthority();
+        let tick = 0;
+        const nextTimestamp = () =>
+          '2026-12-13T00:00:' + String(++tick).padStart(2, '0') + '.000Z';
+        let captureSession = null;
+        const server = http2.createServer((request, response) => {
+          const physical = readNanoHostPhysicalConnectionContext(request);
+          assert.ok(physical, 'expected real native HTTP/2 session context');
+          captureSession?.(physical);
+          captureSession = null;
+          response.end();
+        });
+        const clients = [];
+        server.listen(0, '127.0.0.1');
+        await once(server, 'listening');
+        const address = server.address();
+        const origin = 'http://127.0.0.1:' + String(address.port);
+        const allocateAndAdmit = async (expectedGeneration, expectedRole) => {
+          const allocation = mutate(
+            capture({
+              kind: 'allocate',
+              targetId,
+              identityId: targetId,
+              deploymentId,
+              observedAt: nextTimestamp(),
+            })
+          );
+          assert.equal(allocation.state, 'ready');
+          assert.equal(allocation.value.connectionGeneration, expectedGeneration);
+          const captured = new Promise((resolve) => {
+            captureSession = resolve;
+          });
+          const client = http2.connect(origin);
+          clients.push(client);
+          await once(client, 'connect');
+          const req = client.request({ ':path': '/admit/' + String(expectedGeneration) });
+          req.resume();
+          req.end();
+          const physical = await captured;
+          await once(req, 'end');
+          const admission = authority.admit({
+            identityId: targetId,
+            connectionGeneration: expectedGeneration,
+            physicalConnection: physical,
+            onClose: (result) => {
+              if (!db.open) return;
+              assert.equal(result.identityId, targetId);
+              const closed = mutate(
+                capture({
+                  kind: 'close',
+                  targetId,
+                  closedGeneration: result.closedGeneration,
+                  authoritativeGeneration: result.authoritativeGeneration,
+                  observedAt: nextTimestamp(),
+                })
+              );
+              assert.equal(closed.state, 'ready');
+            },
+          });
+          assert.equal(admission.role, expectedRole);
+          return { client, physical };
+        };
+        const disconnect = async ({ client, physical }) => {
+          const closed = new Promise((resolve) => {
+            physical.prependOnceListener('close', resolve);
+          });
+          client.destroy();
+          await closed;
+          return await authority.closePhysicalConnection(physical);
+        };
+        const settleRetirement = (retiring) => {
+          write(() => beginNanoHostEpochRetirement(db, retiring));
+          const occ = vaultEpochFenceOccurrence(retiring);
+          const targetPayload = {
+            runtimeTargetId: retiring.runtimeTargetId,
+            physicalEpoch: retiring.physicalEpoch,
+            holderReceiptIds: [],
+          };
+          const fenceIntent = {
+            ...occ,
+            requestId: storageRequestId(occ),
+            expectedGeneration: retiring.generation,
+            inputDigest: sha256CanonicalJson(targetPayload),
+            target: targetPayload,
+          };
+          const fenceReceipt = {
+            intent: fenceIntent,
+            disposition: 'applied',
+            result: { fencedHolderReceiptIds: [] },
+            receiptDigest: '2'.repeat(64),
+          };
+          write(() => stageNanoHostEpochInvalidation(db, fenceIntent));
+          write(() => settleNanoHostEpochInvalidation(db, fenceReceipt));
+        };
+        try {
+          const conn1 = await allocateAndAdmit(1, 'authoritative');
+          const ready1 = mutate(
+            capture({
+              kind: 'ready',
+              targetId,
+              identityId: targetId,
+              deploymentId,
+              connectionGeneration: 1,
+              predecessorFenced: true,
+              ready: true,
+              freshEmpty: true,
+              physicalEpoch: originEpoch,
+              receiptStoreId,
+              observedAt: nextTimestamp(),
+            })
+          );
+          assert.equal(ready1.state, 'ready');
+          assert.equal(ready1.value.ready, true);
+          assert.equal(watermark(), 0);
+
+          const conn2 = await allocateAndAdmit(2, 'candidate');
+          assert.equal(watermark(), 0);
+
+          if (interleaving === 'discarded-candidate-after-predecessor') {
+            authority.discardPendingSuccessor(targetId);
+            const conn3 = await allocateAndAdmit(3, 'candidate');
+            assert.equal(watermark(), 0);
+
+            const close1 = await disconnect(conn1);
+            assert.deepEqual(close1, {
+              identityId: targetId,
+              closedGeneration: 1,
+              authoritativeGeneration: 3,
+            });
+            assert.equal(watermark(), 1);
+            assert.equal(authority.mayCarryWork(conn3.physical), true);
+
+            const close2 = await disconnect(conn2);
+            assert.deepEqual(close2, {
+              identityId: targetId,
+              closedGeneration: 2,
+              authoritativeGeneration: 3,
+            });
+            assert.equal(watermark(), 1);
+          } else {
+            const close2 = await disconnect(conn2);
+            assert.deepEqual(close2, {
+              identityId: targetId,
+              closedGeneration: 2,
+              authoritativeGeneration: 1,
+            });
+            assert.equal(watermark(), 0);
+
+            const conn3 = await allocateAndAdmit(3, 'candidate');
+            assert.equal(watermark(), 0);
+
+            const close1 = await disconnect(conn1);
+            assert.deepEqual(close1, {
+              identityId: targetId,
+              closedGeneration: 1,
+              authoritativeGeneration: 3,
+            });
+            assert.equal(watermark(), 1);
+            assert.equal(authority.mayCarryWork(conn3.physical), true);
+          }
+
+          const ready3Prepared = capture({
+            kind: 'ready',
+            targetId,
+            identityId: targetId,
+            deploymentId,
+            connectionGeneration: 3,
+            predecessorFenced: true,
+            ready: true,
+            freshEmpty: true,
+            physicalEpoch: successorEpoch,
+            receiptStoreId,
+            observedAt: nextTimestamp(),
+          });
+          assert.deepEqual(ready3Prepared.retirement, {
+            ...originSubject,
+            generation: '3',
+          });
+          settleRetirement(ready3Prepared.retirement);
+          const ready3 = mutate(ready3Prepared);
+          assert.equal(ready3.state, 'ready');
+          assert.equal(ready3.value.ready, true);
+
+          reopen();
+          const expectedProof = sha256CanonicalJson({
+            original: { ...originSubject, generation: '1' },
+            placement: {
+              deploymentId,
+              runtimeTargetId: targetId,
+              physicalEpoch: successorEpoch,
+            },
+            connectionGeneration: 3,
+            receiptStoreId,
+          });
+          const history = observe((reader) =>
+            readNanoHostPhysicalEpochHistory(reader, originSubject)
+          );
+          assert.deepEqual(history, {
+            closedUpToGeneration: 1,
+            fencedByEpoch: successorEpoch,
+            fenceProofRef: expectedProof,
+          });
+          const appliedGen1 = observe((reader) =>
+            readAppliedNanoHostPhysicalEpochFence(
+              {},
+              { ...originSubject, minimumGeneration: 1 },
+              null,
+              reader
+            )
+          );
+          assert.deepEqual(appliedGen1, {
+            receipt: { receiptDigest: 'sha256:' + expectedProof },
+            coveredGeneration: 1,
+            fencedByEpoch: successorEpoch,
+          });
+          const appliedGen2 = observe((reader) =>
+            readAppliedNanoHostPhysicalEpochFence(
+              {},
+              { ...originSubject, minimumGeneration: 2 },
+              null,
+              reader
+            )
+          );
+          assert.equal(appliedGen2, null);
+        } finally {
+          for (const client of clients) {
+            if (!client.destroyed) client.destroy();
+          }
+          await new Promise((resolve) => server.close(() => resolve()));
+          db.close();
+        }
+      })().catch((error) => {
+        process.nextTick(() => {
+          throw error;
+        });
+      });
+      `,
+      {
+        eval: true,
+        workerData: {
+          databasePath,
+          interleaving,
+          originEpoch: EPOCH_B,
+          successorEpoch: EPOCH_E,
+          receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+          sqlite: require.resolve('better-sqlite3'),
+          fenceModule: new URL(
+            '../../dist/storage/nanohost-epoch-invalidation-native.js',
+            import.meta.url
+          ).href,
+          relayModule: new URL('../../dist/storage/nanohost-epoch-invalidation.js', import.meta.url)
+            .href,
+          sessionModule: new URL('../../dist/auth/nanohost-transport-session.js', import.meta.url)
+            .href,
+          recordsModule: new URL('../../dist/storage/command-request-records.js', import.meta.url)
+            .href,
+          digestModule: import.meta.resolve('@openkit/protocol/digest'),
+          ownerModule: new URL('../../dist/storage/storage-owner.js', import.meta.url).href,
+        },
+      }
+    );
+    try {
+      await new Promise<void>((resolve, reject) => {
+        worker.once('error', reject);
+        worker.once('exit', (code) =>
+          code === 0 ? resolve() : reject(new Error(`Overlap epoch worker exited ${code}.`))
+        );
+      });
+    } finally {
+      await worker.terminate();
+    }
+  });
 });

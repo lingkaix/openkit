@@ -56,6 +56,7 @@ export const retainedTargetState = z.object({
   placement: epochPlacement.nullable(),
   intent: epochIntent.nullable(),
   receipt: epochReceipt.nullable(),
+  readyPlacement: epochPlacement.optional(),
   lastTransition: z
     .object({
       occurrenceId: NanoHostRuntimeTargetTransitionSchema.shape.occurrenceId,
