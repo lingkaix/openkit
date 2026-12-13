@@ -1899,7 +1899,7 @@ describe('persisted execution journal contracts', () => {
     const physical = {
       backendKind: 'openshell',
       backendVersion: '0.0.80',
-      workerSessionId: 'sandbox-first-submit',
+      workerSessionId: nanoHostBackendSessionId(testEntityId('sbxi', 'first-submit-sandbox')),
     };
     const input = { attemptId, observedAt, placement };
     const submit = (command = input) =>
