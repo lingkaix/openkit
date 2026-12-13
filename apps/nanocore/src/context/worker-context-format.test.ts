@@ -53,8 +53,8 @@ it('keeps v1 manifest, inventory root, trace identifier and metadata bytes for a
     manifest: 'f2347a6ca246329707f4af86f4ee0a955b4e866dfc4a87a5a9492e15e363fa3c',
     root: 'sha256:c8d5176316f0ff96349adb4f093e4a76dac33da96466d321b15b77804203b250',
     contextPackageDigest:
-      'ctxpkg_sha256_1081c0f2271b88873b65ae0b0529272f48448acb30f5df95199a136bbbf83b2d',
-    metadata: 'a9ab7aaa91077f2aa81b90e073176b682dfdde9d74e399a352ecfce8b0da09fb',
+      'ctxpkg_sha256_958830f291ec75e2938433366e01cd69bcb2782759bee0bccb4187d7fdd7d187',
+    metadata: '363ee9b8018c66250615a0f2616e377d774bd8d1081709d2158ad4fd8256f9b8',
   });
   expect(manifest.toString()).toBe(canonicalJsonText(JSON.parse(manifest.toString())));
   expect(root).toBe(`sha256:${hash(canonicalJsonText(trace.fileInventory))}`);

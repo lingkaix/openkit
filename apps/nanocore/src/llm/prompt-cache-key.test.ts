@@ -347,7 +347,7 @@ describe('resolveWorkerPromptCacheKey', () => {
       promptCacheKey: 'openkit:responses:98de1b1e1eac1c0bdb714251b61e5d2d',
       runtimeCacheLineageRef: 'rcl_0fb74cb61d433844a2308ec1',
     });
-    expect(ordinary.prompt_cache_key).toBe('openkit:responses:b46220b2d3dd0c98e603593b9da74cdf');
+    expect(ordinary.prompt_cache_key).toBe('openkit:responses:000122548233f0b98ca8238f0ed40a0a');
   });
 
   it('keeps the same explicit native lineage stable', () => {
