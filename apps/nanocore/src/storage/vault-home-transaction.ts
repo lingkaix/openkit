@@ -18,7 +18,7 @@ import {
 import { coreDbPath, userDbPath } from './fs-layout.js';
 import { applyScopedMigrations } from './migrate.js';
 import { releaseVaultReader, vaultHomeReader } from './vault-home-readers.js';
-import { tenantPath, type VaultOwner, vaultOrigin } from './vault-homes.js';
+import { isVaultHomeExcluded, tenantPath, type VaultOwner, vaultOrigin } from './vault-homes.js';
 
 // A fresh token denotes a completed tenant COMMIT, not an attempted mutation.
 // Compare across one synchronous Core write; a later rollback cannot undo it.
@@ -36,7 +36,7 @@ export function writeVaultHome<T>(
   assertControlProductWriter(core.sqlite);
   const origin = vaultOrigin(core, owner);
   if (origin.scope === 'server') return write(core.sqlite);
-  if (!isScopeAdmitted(core.dataRoot, origin.scope, origin.id))
+  if (!isScopeAdmitted(core.dataRoot, origin.scope, origin.id) || isVaultHomeExcluded(core, origin))
     throw new ControlProductPreconditionError();
   const path = tenantPath(core, origin);
   const present = vaultHomeReader(path, origin.scope, openSupportedScopeReadOnlySqlite);

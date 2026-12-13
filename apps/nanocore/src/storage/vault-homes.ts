@@ -59,6 +59,31 @@ type Routing = {
   inventory: (homes: number) => void;
 };
 const serving = new WeakMap<CoreDb, Routing>();
+const repairExclusions = new WeakMap<CoreDb, ReadonlySet<string>>();
+
+/** Reports whether a Workspace home is excluded from the active supply-repair pass. */
+export function isVaultHomeExcluded(core: CoreDb, origin: VaultOrigin): boolean {
+  return origin.scope === 'workspace' && Boolean(repairExclusions.get(core)?.has(origin.id));
+}
+
+/** Applies Boot's authority exclusions to every Vault read and write during one synchronous repair pass. */
+function withVaultHomeExclusions<T>(
+  core: CoreDb,
+  excludedWorkspaceIds: readonly string[] | undefined,
+  run: () => T
+): T {
+  if (!excludedWorkspaceIds?.length) return run();
+  const previous = repairExclusions.get(core);
+  const next = new Set(previous);
+  for (const id of excludedWorkspaceIds) next.add(id);
+  repairExclusions.set(core, next);
+  try {
+    return run();
+  } finally {
+    if (previous) repairExclusions.set(core, previous);
+    else repairExclusions.delete(core);
+  }
+}
 
 /** Database-internal boot seam. Yield between batches; never hold a read transaction. */
 export async function warmVaultHomes(core: CoreDb, routing: Routing) {
@@ -156,6 +181,7 @@ function probe<T>(
 ): T | null | undefined {
   if (origin.scope === 'server') return read(core.sqlite);
   if (!isScopeAdmitted(core.dataRoot, origin.scope, origin.id)) return undefined;
+  if (isVaultHomeExcluded(core, origin)) return undefined;
   if (origin.scope === 'workspace' && serving.get(core)?.closed(origin.id)) return undefined;
   const path = tenantPath(core, origin);
   let sqlite: Database.Database | null | undefined;
@@ -199,40 +225,52 @@ export function vaultRows(
         kind: 'repair-writers';
         unavailableWorkspaceIds: string[];
         excludedWorkspaceIds?: readonly string[];
+        withinExclusions?: (rows: QueryRow[]) => void;
       },
   params: readonly string[] = [],
   only?: VaultOwner,
   visit?: Visit
 ): QueryRow[] {
-  // Only Boot's writer discovery may report gaps. This query identifies work,
-  // never authority: repair still requires unique grant and reference reads.
-  const sql =
-    typeof query === 'string'
-      ? query
-      : 'SELECT credential_writer_json AS writer FROM vault_references WHERE credential_writer_json IS NOT NULL';
-  const excluded =
-    typeof query !== 'string' && query.excludedWorkspaceIds?.length
-      ? new Set(query.excludedWorkspaceIds)
-      : undefined;
-  const rows: QueryRow[] = [];
-  for (const origin of only ? [vaultOrigin(core, only)] : vaultHomes(core)) {
-    if (excluded && origin.scope === 'workspace' && excluded.has(origin.id)) continue;
-    const found = probe(core, origin, (sqlite) => {
-      visit?.(origin, (query, id) => {
-        if (!sqlite.open) return undefined;
-        const row = statement(sqlite, query).get(id) as Record<string, unknown> | undefined;
-        return row && located(origin, row);
+  const run = () => {
+    // Only Boot's writer discovery may report gaps. This query identifies work,
+    // never authority: repair still requires unique grant and reference reads.
+    const sql =
+      typeof query === 'string'
+        ? query
+        : 'SELECT credential_writer_json AS writer FROM vault_references WHERE credential_writer_json IS NOT NULL';
+    const excluded =
+      typeof query !== 'string' && query.excludedWorkspaceIds?.length
+        ? new Set(query.excludedWorkspaceIds)
+        : undefined;
+    const rows: QueryRow[] = [];
+    for (const origin of only ? [vaultOrigin(core, only)] : vaultHomes(core)) {
+      if (
+        typeof query !== 'string' &&
+        (isVaultHomeExcluded(core, origin) ||
+          (excluded && origin.scope === 'workspace' && excluded.has(origin.id)))
+      )
+        continue;
+      const found = probe(core, origin, (sqlite) => {
+        visit?.(origin, (query, id) => {
+          if (!sqlite.open) return undefined;
+          const row = statement(sqlite, query).get(id) as Record<string, unknown> | undefined;
+          return row && located(origin, row);
+        });
+        return statement(sqlite, sql).all(...params) as Record<string, unknown>[];
       });
-      return statement(sqlite, sql).all(...params) as Record<string, unknown>[];
-    });
-    if (found === undefined) {
-      if (typeof query === 'string' || origin.scope !== 'workspace') throw unavailable(core);
-      query.unavailableWorkspaceIds.push(origin.id);
-      continue;
+      if (found === undefined) {
+        if (typeof query === 'string' || origin.scope !== 'workspace') throw unavailable(core);
+        query.unavailableWorkspaceIds.push(origin.id);
+        continue;
+      }
+      if (found) for (const row of found) rows.push(located(origin, row));
     }
-    if (found) for (const row of found) rows.push(located(origin, row));
-  }
-  return rows;
+    if (typeof query !== 'string' && query.withinExclusions) query.withinExclusions(rows);
+    return rows;
+  };
+  return typeof query !== 'string'
+    ? withVaultHomeExclusions(core, query.excludedWorkspaceIds, run)
+    : run();
 }
 
 type Route = {
