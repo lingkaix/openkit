@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -1204,17 +1204,127 @@ impl DockerImageBackend {
         }
         Ok(())
     }
+}
+
+/// Aborts local archive validation promptly when cancellation is signalled before backend contact (G8).
+struct CancellableReadSeek<'a, R> {
+    inner: &'a mut R,
+    cancelled: Option<&'a AtomicBool>,
+}
+
+impl<R: Read> Read for CancellableReadSeek<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self
+            .cancelled
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl<R: Seek> Seek for CancellableReadSeek<'_, R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        if self
+            .cancelled
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        self.inner.seek(pos)
+    }
+}
+
+/// Distinguishes pre-contact load refusals from post-spawn failures (G2, G3).
+enum GatedLoadError {
+    CancelledBeforeContact,
+    DeadlineBeforeContact,
+    FailedBeforeContact,
+    FailedAfterContact,
+}
+
+impl DockerImageBackend {
+    /// Probes exact image presence without extending the caller's absolute deadline (G4).
+    fn contains_digest_before(
+        &self,
+        digest: &str,
+        deadline: Instant,
+    ) -> Result<bool, ImageImportError> {
+        #[cfg(test)]
+        let budget = self.probe_budget;
+        #[cfg(not(test))]
+        let budget = IMAGE_METADATA_TIMEOUT;
+        let deadline = deadline.min(Instant::now() + budget);
+        let mut command = self.command();
+        command.args(["image", "inspect", digest]);
+        run_bounded_probe(command, deadline).map_err(|_| ImageImportError::Probe)
+    }
+
+    /// Re-verifies the installed manifest digest without extending the caller's absolute deadline (G4).
+    fn inspect_digest_before(
+        &self,
+        digest: &str,
+        deadline: Instant,
+    ) -> Result<String, ImageImportError> {
+        let deadline = deadline.min(Instant::now() + IMAGE_METADATA_TIMEOUT);
+        let actual = self.inspect_manifest(digest, deadline)?;
+        if actual == digest {
+            Ok(actual)
+        } else {
+            Err(ImageImportError::DigestMismatch)
+        }
+    }
+}
+
+impl DockerImageBackend {
     /// Loads verified content without extending the caller's absolute deadline.
     fn import_verified_before(
         &self,
-        mut content: File,
+        content: File,
         deadline: Instant,
     ) -> Result<(), ImageImportError> {
+        self.import_verified_gated(content, deadline, None, None)
+            .map_err(|_| ImageImportError::Load)
+    }
+
+    /// Enforces `ImageLoadGate` after local archive validation and flips `backend_contacted`
+    /// exclusively upon `Command::spawn` returning `Ok(child)` (G2, G3, G4, G8).
+    fn import_verified_gated(
+        &self,
+        mut content: File,
+        deadline: Instant,
+        cancelled: Option<&AtomicBool>,
+        backend_contacted: Option<&AtomicBool>,
+    ) -> Result<(), GatedLoadError> {
         let deadline = deadline.min(Instant::now() + MID_EPOCH_IMPORT_TIMEOUT);
-        verify_raw_import_names_before(&mut content, deadline)
-            .map_err(|_| ImageImportError::Load)?;
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(GatedLoadError::CancelledBeforeContact);
+        }
         if Instant::now() >= deadline {
-            return Err(ImageImportError::Load);
+            return Err(GatedLoadError::DeadlineBeforeContact);
+        }
+        {
+            let mut reader = CancellableReadSeek {
+                inner: &mut content,
+                cancelled,
+            };
+            if verify_raw_import_names_before(&mut reader, deadline).is_err() {
+                return Err(if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                    GatedLoadError::CancelledBeforeContact
+                } else if Instant::now() >= deadline {
+                    GatedLoadError::DeadlineBeforeContact
+                } else {
+                    GatedLoadError::FailedBeforeContact
+                });
+            }
+        }
+        // Single ImageLoadGate immediately before physical backend spawn (G2).
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(GatedLoadError::CancelledBeforeContact);
+        }
+        if Instant::now() >= deadline {
+            return Err(GatedLoadError::DeadlineBeforeContact);
         }
         let mut child = self
             .command()
@@ -1223,11 +1333,14 @@ impl DockerImageBackend {
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
-            .map_err(|_| ImageImportError::Load)?;
+            .map_err(|_| GatedLoadError::FailedBeforeContact)?;
+        if let Some(contacted) = backend_contacted {
+            contacted.store(true, Ordering::SeqCst);
+        }
         if wait_for_child_success(&mut child, deadline) {
             Ok(())
         } else {
-            Err(ImageImportError::Load)
+            Err(GatedLoadError::FailedAfterContact)
         }
     }
 }
@@ -1313,45 +1426,87 @@ impl ImageAcquireError {
 
 enum TrackedImportError {
     CancelledBeforeContact,
-    Import,
+    DeadlineBeforeContact,
+    FailedBeforeContact,
+    ImportAfterContact,
 }
 
-fn import_attempt_image_tracked<B: ImageBackend>(
+fn import_attempt_image_tracked_before(
     store: &ImageStore,
     digest: &str,
-    backend: &mut B,
+    backend: &DockerImageBackend,
     cancelled: &AtomicBool,
     backend_contacted: &AtomicBool,
+    deadline: Instant,
 ) -> Result<AttemptImportOutcome, TrackedImportError> {
-    let content = store
-        .read_verified(digest)
-        .map_err(|_| TrackedImportError::Import)?;
-    if backend
-        .contains_digest(digest)
-        .map_err(|_| TrackedImportError::Import)?
-    {
-        if backend
-            .inspect_digest(digest)
-            .map_err(|_| TrackedImportError::Import)?
-            != digest
-        {
-            return Err(TrackedImportError::Import);
-        }
-        return Ok(AttemptImportOutcome::AlreadyPresent);
-    }
     if cancelled.load(Ordering::SeqCst) {
         return Err(TrackedImportError::CancelledBeforeContact);
     }
-    backend_contacted.store(true, Ordering::SeqCst);
-    backend
-        .import_verified(digest, content, MID_EPOCH_IMPORT_TIMEOUT)
-        .map_err(|_| TrackedImportError::Import)?;
+    if Instant::now() >= deadline {
+        return Err(TrackedImportError::DeadlineBeforeContact);
+    }
+    let content = store
+        .read_verified(digest)
+        .map_err(|_| TrackedImportError::FailedBeforeContact)?;
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(TrackedImportError::CancelledBeforeContact);
+    }
+    if Instant::now() >= deadline {
+        return Err(TrackedImportError::DeadlineBeforeContact);
+    }
+    match backend.contains_digest_before(digest, deadline) {
+        Ok(true) => {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(TrackedImportError::CancelledBeforeContact);
+            }
+            if Instant::now() >= deadline {
+                return Err(TrackedImportError::DeadlineBeforeContact);
+            }
+            if backend
+                .inspect_digest_before(digest, deadline)
+                .map_err(|_| TrackedImportError::FailedBeforeContact)?
+                != digest
+            {
+                return Err(TrackedImportError::FailedBeforeContact);
+            }
+            return Ok(AttemptImportOutcome::AlreadyPresent);
+        }
+        Ok(false) => {}
+        Err(_) => {
+            return Err(if cancelled.load(Ordering::SeqCst) {
+                TrackedImportError::CancelledBeforeContact
+            } else if Instant::now() >= deadline {
+                TrackedImportError::DeadlineBeforeContact
+            } else {
+                TrackedImportError::FailedBeforeContact
+            });
+        }
+    }
+    match backend.import_verified_gated(content, deadline, Some(cancelled), Some(backend_contacted))
+    {
+        Ok(()) => {}
+        Err(GatedLoadError::CancelledBeforeContact) => {
+            return Err(TrackedImportError::CancelledBeforeContact);
+        }
+        Err(GatedLoadError::DeadlineBeforeContact) => {
+            return Err(TrackedImportError::DeadlineBeforeContact);
+        }
+        Err(GatedLoadError::FailedBeforeContact) => {
+            return Err(TrackedImportError::FailedBeforeContact);
+        }
+        Err(GatedLoadError::FailedAfterContact) => {
+            return Err(TrackedImportError::ImportAfterContact);
+        }
+    }
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(TrackedImportError::ImportAfterContact);
+    }
     if backend
-        .inspect_digest(digest)
-        .map_err(|_| TrackedImportError::Import)?
+        .inspect_digest_before(digest, deadline)
+        .map_err(|_| TrackedImportError::ImportAfterContact)?
         != digest
     {
-        return Err(TrackedImportError::Import);
+        return Err(TrackedImportError::ImportAfterContact);
     }
     Ok(AttemptImportOutcome::Imported)
 }
@@ -1386,6 +1541,7 @@ impl ImageExecutorHandle {
 
     /// Runs `image.acquire` with cooperative cancellation during async registry fetch,
     /// while joining any started blocking Docker import before returning (R7, T12/T22/T23, OQ-4).
+    #[cfg(test)]
     pub(crate) async fn acquire_image_cancellable(
         &self,
         request_id: &str,
@@ -1393,8 +1549,31 @@ impl ImageExecutorHandle {
         cancelled: &Arc<AtomicBool>,
         notify: &tokio::sync::Notify,
     ) -> Result<String, ImageAcquireError> {
+        self.acquire_image_cancellable_before(
+            request_id,
+            reference,
+            cancelled,
+            notify,
+            Instant::now() + Duration::from_millis(crate::object_contract::DEADLINE_IMAGE_ACQUIRE_MS),
+        )
+        .await
+    }
+
+    /// Runs `image.acquire` bounded by one absolute end-to-end `deadline` with post-validation
+    /// `ImageLoadGate` contact tracking (G2, G3, G4, G8).
+    pub(crate) async fn acquire_image_cancellable_before(
+        &self,
+        request_id: &str,
+        reference: &str,
+        cancelled: &Arc<AtomicBool>,
+        notify: &tokio::sync::Notify,
+        deadline: Instant,
+    ) -> Result<String, ImageAcquireError> {
         if cancelled.load(Ordering::SeqCst) {
             return Err(ImageAcquireError::Failed("image.acquire cancelled"));
+        }
+        if Instant::now() >= deadline {
+            return Err(ImageAcquireError::Failed("image.acquire deadline exceeded"));
         }
         let request = ImageEffectRequest::reference(request_id, reference);
         request
@@ -1424,6 +1603,10 @@ impl ImageExecutorHandle {
             if cancelled.load(Ordering::SeqCst) {
                 return Err(ImageAcquireError::Failed("image.acquire cancelled"));
             }
+            if Instant::now() >= deadline {
+                return Err(ImageAcquireError::Failed("image.acquire deadline exceeded"));
+            }
+            let deadline_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
             let acquired = tokio::select! {
                 biased;
                 () = &mut cancel_fut => {
@@ -1431,32 +1614,33 @@ impl ImageExecutorHandle {
                     let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(cleanup)).await;
                     return Err(ImageAcquireError::Failed("image.acquire cancelled"));
                 }
+                () = deadline_sleep => {
+                    let cleanup = staging.clone();
+                    let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(cleanup)).await;
+                    return Err(ImageAcquireError::Failed("image.acquire deadline exceeded"));
+                }
                 res = acquisition.acquire(&staging, &self.image_store, acquired_at) => res,
             };
             acquired.map_err(|error| {
                 ImageAcquireError::Failed(error.report_effect_failure(&mut io::stderr().lock()))
             })?
         };
-        if cancelled.load(Ordering::SeqCst) {
-            return Err(ImageAcquireError::Failed("image.acquire cancelled"));
-        }
-        // R7/T12/T22/T23: Once Docker image load starts on a blocking worker, join it before
-        // returning completion so exec:image is never released while the backend import is live.
-        // OQ-4: After mutating backend contact (`import_verified`), cancellation or failure
-        // cannot prove no residue and must report Unknown rather than Failed(None).
+        // R7/T12/T22/T23 + G2/G3: `ImageLoadGate` enforces cancel/deadline after local archive
+        // verification immediately before `Command::spawn` and joins any spawned load child.
         let store = self.image_store.clone();
-        let mut backend = self.image_backend.clone();
+        let backend = self.image_backend.clone();
         let digest_for_import = digest.clone();
         let cancelled_for_import = Arc::clone(cancelled);
         let backend_contacted = Arc::new(AtomicBool::new(false));
         let contacted_for_import = Arc::clone(&backend_contacted);
         let import_result = tokio::task::spawn_blocking(move || {
-            import_attempt_image_tracked(
+            import_attempt_image_tracked_before(
                 &store,
                 &digest_for_import,
-                &mut backend,
+                &backend,
                 &cancelled_for_import,
                 &contacted_for_import,
+                deadline,
             )
         })
         .await;
@@ -1481,7 +1665,13 @@ impl ImageExecutorHandle {
             Err(TrackedImportError::CancelledBeforeContact) => {
                 return Err(ImageAcquireError::Failed("image.acquire cancelled"));
             }
-            Err(TrackedImportError::Import) => {
+            Err(TrackedImportError::DeadlineBeforeContact) => {
+                return Err(ImageAcquireError::Failed("image.acquire deadline exceeded"));
+            }
+            Err(TrackedImportError::FailedBeforeContact) => {
+                return Err(ImageAcquireError::Failed("image.acquire import failed"));
+            }
+            Err(TrackedImportError::ImportAfterContact) => {
                 return Err(if contacted {
                     ImageAcquireError::Unknown("image.acquire import failed after backend contact")
                 } else {
@@ -1496,13 +1686,17 @@ impl ImageExecutorHandle {
         Ok(evidence.resulting_digest().to_string())
     }
 
-    /// Executes `image.build` + Docker import on a blocking worker thread.
+    /// Executes `image.build` + Docker import on a blocking worker thread bounded by `deadline` (G2/G3/G4).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_image_blocking(
         &self,
         request_id: &str,
         dockerfile_digest: &str,
         arguments_digest: &str,
         definition: BuildDefinition,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+        mutated: &AtomicBool,
     ) -> Result<String, &'static str> {
         if definition.context_ref != EMPTY_BUILD_CONTEXT_REF
             || definition.context_digest != EMPTY_BUILD_CONTEXT_DIGEST
@@ -1553,20 +1747,35 @@ impl ImageExecutorHandle {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "image.build clock unavailable")?
             .as_secs();
+        // ImageBuildGate immediately before mutating build execution / daemon import (G2/G3).
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("image.build cancelled");
+        }
+        if Instant::now() >= deadline {
+            return Err("image.build deadline exceeded");
+        }
+        mutated.store(true, Ordering::SeqCst);
         let mut backend = self.image_backend.clone();
         let digest = plan
             .execute_and_admit(
                 &self.image_store,
                 acquired_at,
-                |digest, alias, content, deadline| {
+                |digest, alias, content, cb_deadline| {
                     backend
-                        .bind_retained_parent(digest, alias, content, deadline)
+                        .bind_retained_parent(digest, alias, content, cb_deadline.min(deadline))
                         .map_err(|_| crate::image_acquisition::AcquisitionError::Backend)
                 },
             )
             .map_err(|_| "image.build failed")?;
-        import_attempt_image(&self.image_store, &digest, &mut backend)
-            .map_err(|_| "image.build import failed")?;
+        import_attempt_image_tracked_before(
+            &self.image_store,
+            &digest,
+            &backend,
+            cancelled,
+            mutated,
+            deadline,
+        )
+        .map_err(|_| "image.build import failed")?;
         let evidence = ImageEffectEvidence::new(request_id, &digest);
         evidence
             .validate_result_identity(request_id)
@@ -2895,12 +3104,31 @@ impl EpochCoordinator {
     }
 
     /// Creates the exact original once and binds its verified native object identity.
+    #[cfg(test)]
     pub(crate) fn create_reserved_incarnation(
         &mut self,
         request: &LifecycleEffectRequest,
         spec: SandboxSpec,
         policy: SandboxPolicy,
         mounts: &[StorageMount],
+    ) -> Result<ReservedCreate, &'static str> {
+        self.create_reserved_incarnation_before(
+            request,
+            spec,
+            policy,
+            mounts,
+            Instant::now() + Duration::from_secs(120),
+        )
+    }
+
+    /// Creates the exact original once bounded by the caller's absolute `deadline` (G4).
+    pub(crate) fn create_reserved_incarnation_before(
+        &mut self,
+        request: &LifecycleEffectRequest,
+        spec: SandboxSpec,
+        policy: SandboxPolicy,
+        mounts: &[StorageMount],
+        deadline: Instant,
     ) -> Result<ReservedCreate, &'static str> {
         use crate::openshell_address::BoundAddress;
 
@@ -2930,7 +3158,11 @@ impl EpochCoordinator {
         {
             carrier.record_projection(path.clone(), first);
         }
+        if Instant::now() >= deadline {
+            return Err("sandbox Create deadline exceeded");
+        }
         let started = Instant::now();
+        let create_deadline = deadline.min(Instant::now() + Duration::from_secs(120));
         let result = {
             let incarnation = self.incarnation_bindings()
                 .and_then(|bindings| bindings.admitted_slots.get(&id))
@@ -2947,7 +3179,7 @@ impl EpochCoordinator {
                         spec,
                         policy,
                         (mounts, projection.as_deref()),
-                        tokio::time::Instant::now() + Duration::from_secs(120),
+                        tokio::time::Instant::from_std(create_deadline),
                     ))
             })
         };
@@ -2963,7 +3195,7 @@ impl EpochCoordinator {
                 let id = original.id.clone();
                 let epoch = self.physical_epoch.clone();
                 let stopped = self
-                    .stop_selected_incarnation(&id, &epoch, request.sandbox_id(), absent)
+                    .stop_selected_incarnation(&id, &epoch, request.sandbox_id(), absent, deadline)
                     .map_err(|_| "sandbox Create rejected cleanup identity conflicts")?;
                 if stopped.state != "deleted" {
                     return Err("sandbox Create rejected cleanup unproved");
@@ -3031,8 +3263,21 @@ impl EpochCoordinator {
         id: &str,
         generation: Option<u64>,
     ) -> Result<&SandboxRef, crate::openshell_address::AddressError> {
+        self.prove_incarnation_before(id, generation, Instant::now() + Duration::from_secs(5))
+    }
+
+    /// Selects the exact admitted row and inspects its provider bounded by `deadline` (G4).
+    pub(crate) fn prove_incarnation_before(
+        &self,
+        id: &str,
+        generation: Option<u64>,
+        deadline: Instant,
+    ) -> Result<&SandboxRef, crate::openshell_address::AddressError> {
         use crate::openshell_address::{AddressError, BoundAddress};
 
+        if Instant::now() >= deadline {
+            return Err(AddressError::Unknown);
+        }
         let bindings = self.incarnation_bindings().ok_or(AddressError::Unknown)?;
         let incarnation = bindings
             .admitted_slots
@@ -3054,10 +3299,11 @@ impl EpochCoordinator {
         let scope = self.incarnation_scope();
         let mut rows = [self.incarnation_row(incarnation)];
         let address = BoundAddress::from_rows(scope, &mut rows, id)?;
+        let effective = deadline.min(Instant::now() + Duration::from_secs(5));
         let observed = tokio::task::block_in_place(|| {
             self.runtime.block_on(async {
-                tokio::time::timeout(
-                    Duration::from_secs(5),
+                tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(effective),
                     self.client.inspect_incarnation(&address),
                 )
                 .await
@@ -3078,7 +3324,18 @@ impl EpochCoordinator {
         origin: &str,
         name: &str,
     ) -> Result<LifecycleEffectOutput, StopIncarnationError> {
-        self.stop_selected_incarnation(id, origin, name, false)
+        self.stop_incarnation_before(id, origin, name, Instant::now() + INCARNATION_STOP_ALLOWANCE)
+    }
+
+    /// Selects the original once and runs Stop/re-proof strictly within `stop_deadline` (G4).
+    pub(crate) fn stop_incarnation_before(
+        &mut self,
+        id: &str,
+        origin: &str,
+        name: &str,
+        stop_deadline: Instant,
+    ) -> Result<LifecycleEffectOutput, StopIncarnationError> {
+        self.stop_selected_incarnation(id, origin, name, false, stop_deadline)
     }
 
     /// Projects the original storage tuple for an admitted incarnation before stop (r07, G5).
@@ -3118,6 +3375,7 @@ impl EpochCoordinator {
         origin: &str,
         name: &str,
         rejected_create_absent: bool,
+        stop_deadline: Instant,
     ) -> Result<LifecycleEffectOutput, StopIncarnationError> {
         use crate::openshell_address::sandbox_name;
 
@@ -3141,7 +3399,7 @@ impl EpochCoordinator {
             .ok_or(StopIncarnationError::Refused)?;
         if let Some(stopped) = bindings.stopped.get(id) {
             // A historical retry is inspection only, even if a successor now occupies the slot.
-            return match self.prove_stopped_incarnation(stopped, name) {
+            return match self.prove_stopped_incarnation(stopped, name, stop_deadline) {
                 Ok(()) => Ok(LifecycleEffectOutput {
                     state: "deleted".to_owned(),
                     resource_summary: None,
@@ -3172,9 +3430,10 @@ impl EpochCoordinator {
             .admitted_slots
             .get_mut(id)
             .ok_or(StopIncarnationError::Refused)?;
-        let _ = original
+        let effective_deadline = original
             .stop_deadline
-            .get_or_insert_with(|| Instant::now() + INCARNATION_STOP_ALLOWANCE);
+            .map_or(stop_deadline, |existing| existing.min(stop_deadline));
+        original.stop_deadline = Some(effective_deadline);
         let original = original.clone();
         let resource_summary = match self.stop_original(&original, name, rejected_create_absent) {
             Ok(summary) => summary,
@@ -3251,7 +3510,11 @@ impl EpochCoordinator {
         let admitted = tokio::task::block_in_place(|| {
             let mut joined = ingress.close(name)?;
             while joined.is_none() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
+                let wait = Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now()));
+                if wait.is_zero() {
+                    break;
+                }
+                std::thread::sleep(wait);
                 joined = ingress.close(name)?;
             }
             joined.ok_or("original Docker mutations remain unproved")
@@ -3343,9 +3606,13 @@ impl EpochCoordinator {
         &self,
         original: &SandboxIncarnation,
         name: &str,
+        stop_deadline: Instant,
     ) -> Result<(), &'static str> {
         use crate::openshell_address::BoundAddress;
 
+        if Instant::now() >= stop_deadline {
+            return Err("original Sandbox stop re-proof allowance ended");
+        }
         let admitted = self
             .docker_ingress
             .as_ref()
@@ -3368,7 +3635,7 @@ impl EpochCoordinator {
         let native = original.native_id.as_deref();
         tokio::task::block_in_place(|| {
             self.runtime.block_on(async {
-                tokio::time::timeout(INCARNATION_STOP_ALLOWANCE, async {
+                tokio::time::timeout_at(tokio::time::Instant::from_std(stop_deadline), async {
                     if native.is_none() {
                         // The stopped owner can lack a native ID only after a proved Create rejection.
                         if !admitted.is_empty() {
@@ -4414,13 +4681,14 @@ impl EpochCoordinator {
     }
 
     /// Consumes sealed private material without creating any Worker-readable file.
-    pub(crate) fn import_static_provider(
+    pub(crate) fn import_static_provider_before(
         &mut self,
         sandbox: &SandboxRef,
         request_id: &str,
         relative_path: &Path,
         entry: &crate::sandbox_bridge::ImportEntry,
         metadata: &serde_json::Value,
+        deadline: Instant,
     ) -> Result<serde_json::Value, &'static str> {
         use crate::openshell_provider::ProviderRefusal;
         let mut binding = crate::openshell_provider_delivery::prepare_static_binding(metadata)
@@ -4489,10 +4757,14 @@ impl EpochCoordinator {
         } else {
             providers.push(binding.clone());
         }
+        if Instant::now() >= deadline {
+            return Err("reference.import failed or unknown");
+        }
+        let effective = deadline.min(Instant::now() + Duration::from_secs(90));
         let result = tokio::task::block_in_place(|| {
             self.runtime.block_on(async {
-                tokio::time::timeout(
-                    Duration::from_secs(90),
+                tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(effective),
                     self.client
                         .activate_static_provider(sandbox, &prior, &binding, material),
                 )

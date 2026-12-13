@@ -113,7 +113,7 @@ pub enum KernelAction {
 
 /// Distinguishes primary object execution from Sandbox Stop execution inside the reducer (I8, I9).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum ExecPhase {
+enum ExecPhase {
     Attempt,
     Release,
 }

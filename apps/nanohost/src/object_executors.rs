@@ -9,12 +9,12 @@ use crate::epoch_coordinator::{
     EpochCoordinator, ImageAcquireError, ImageExecutorHandle, ReservedCreate, StopIncarnationError,
 };
 use crate::file_transfer;
-use crate::host_kernel::{ExecPhase, ExecutorOutcome, KernelAction, KernelEvent};
+use crate::host_kernel::{ExecutorOutcome, KernelAction, KernelEvent};
 use crate::image_acquisition::BuildDefinition;
 use crate::nanocore_session;
 use crate::object_contract::{
-    DEADLINE_SANDBOX_RELEASE_MS, FailureResidue, HostImageObjectSpec, HostObjectAbsenceProof,
-    HostObjectKind, HostSandboxObjectSpec, HostStorageOperation, HostTransferCollectMode,
+    FailureResidue, HostImageObjectSpec, HostObjectAbsenceProof, HostObjectKind,
+    HostSandboxObjectSpec, HostStorageOperation, HostTransferCollectMode,
     HostTransferExportPresence, HostTransferExportPurpose, HostTransferObjectSpec,
     parse_image_spec, parse_sandbox_spec, parse_storage_spec, parse_transfer_spec,
     spec_operation_tag,
@@ -39,11 +39,200 @@ use opentelemetry::trace::SpanContext;
 use opentelemetry::{Context as OtelContext, KeyValue};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, mpsc};
+
+/// Immutable per-execution cancellation and single end-to-end deadline context (G1, G4, G7).
+#[derive(Clone)]
+struct ExecCtx {
+    exec_id: u64,
+    deadline_at: Instant,
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+/// Reason an execution aborted before or at an Effect-Start Gate (G1, G2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GateAbort {
+    Cancelled,
+    DeadlineExceeded,
+}
+
+/// Witness returned exclusively by `EffectGate::enter` after passing synchronous post-lock checks (G2).
+#[derive(Clone)]
+struct StartedPermit {
+    deadline_at: Instant,
+}
+
+/// Single choke point enforcing post-lock gate entry and truthful contact/residue classification (G2, G3, OQ-1).
+struct EffectGate {
+    mutating: bool,
+    started: bool,
+}
+
+impl ExecCtx {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn remaining(&self) -> Duration {
+        self.deadline_at.saturating_duration_since(Instant::now())
+    }
+
+    fn check_gate(&self) -> Result<(), GateAbort> {
+        if self.is_cancelled() {
+            return Err(GateAbort::Cancelled);
+        }
+        if Instant::now() >= self.deadline_at {
+            return Err(GateAbort::DeadlineExceeded);
+        }
+        Ok(())
+    }
+
+    /// Races any pre-gate async future against cancellation and `deadline_at` (G1, G4).
+    async fn run_cancellable<F, T>(&self, fut: F) -> Result<T, GateAbort>
+    where
+        F: Future<Output = T>,
+    {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        self.check_gate()?;
+        let deadline_sleep =
+            tokio::time::sleep_until(tokio::time::Instant::from_std(self.deadline_at));
+        tokio::select! {
+            biased;
+            () = &mut notified => Err(self.check_gate().err().unwrap_or(GateAbort::Cancelled)),
+            () = deadline_sleep => Err(GateAbort::DeadlineExceeded),
+            value = fut => Ok(value),
+        }
+    }
+
+    /// Interruptible acquisition of the shared `EpochCoordinator` lock before `spawn_blocking` (G1).
+    async fn lock_coordinator(
+        &self,
+        coordinator: &Arc<Mutex<EpochCoordinator>>,
+    ) -> Result<OwnedMutexGuard<EpochCoordinator>, GateAbort> {
+        self.run_cancellable(Arc::clone(coordinator).lock_owned())
+            .await
+    }
+
+    /// Interruptible acquisition of the shared `ReceiptStore` lock before `spawn_blocking` (G1).
+    async fn lock_receipt_store(
+        &self,
+        receipt_store: &Arc<Mutex<ReceiptStore>>,
+    ) -> Result<OwnedMutexGuard<ReceiptStore>, GateAbort> {
+        self.run_cancellable(Arc::clone(receipt_store).lock_owned())
+            .await
+    }
+
+    /// Sleeps for at most `backoff` clamped down to `deadline_at`, interruptibly via `notify` (G4, GS-16).
+    async fn sleep_backoff(&self, backoff: Duration) -> Result<(), GateAbort> {
+        self.check_gate()?;
+        let rem = self.remaining();
+        if rem.is_zero() {
+            return Err(GateAbort::DeadlineExceeded);
+        }
+        let wait = backoff.min(rem);
+        self.run_cancellable(tokio::time::sleep(wait)).await?;
+        self.check_gate()
+    }
+}
+
+impl EffectGate {
+    const fn new(mutating: bool) -> Self {
+        Self {
+            mutating,
+            started: false,
+        }
+    }
+
+    /// Synchronously validates cancel and deadline inside the acquired lock right before physical contact (G2).
+    fn enter(&mut self, ctx: &ExecCtx) -> Result<StartedPermit, GateAbort> {
+        ctx.check_gate()?;
+        self.started = true;
+        Ok(StartedPermit {
+            deadline_at: ctx.deadline_at,
+        })
+    }
+
+    /// Maps a gate abort to `Failed(None)` (pre-contact or read-only per OQ-1) or `Unknown` (post-contact mutating or Stop, G3).
+    fn abort_outcome(&self, abort: GateAbort, is_release: bool) -> ExecutorOutcome {
+        if is_release {
+            let what = match abort {
+                GateAbort::Cancelled => "sandbox_stop_cancelled",
+                GateAbort::DeadlineExceeded => "sandbox_stop_pending_deadline",
+            };
+            return ExecutorOutcome::Unknown {
+                what: what.to_string(),
+                inspection: "epoch_replacement_required".to_string(),
+                detail: None,
+            };
+        }
+        if self.started && self.mutating {
+            let what = match abort {
+                GateAbort::Cancelled => "cancelled_after_contact",
+                GateAbort::DeadlineExceeded => "deadline_exceeded_after_contact",
+            };
+            return ExecutorOutcome::Unknown {
+                what: what.to_string(),
+                inspection: "inspect_host_state".to_string(),
+                detail: None,
+            };
+        }
+        let cause = match abort {
+            GateAbort::Cancelled => "cancelled",
+            GateAbort::DeadlineExceeded => "deadline_exceeded",
+        };
+        ExecutorOutcome::Failed {
+            cause: cause.to_string(),
+            residue: FailureResidue::None,
+            detail: None,
+        }
+    }
+}
+
+/// Zeroizes all string bytes inside a staged JSON payload on drop (G1).
+struct ZeroizingJsonValue(Value);
+
+impl ZeroizingJsonValue {
+    fn as_value(&self) -> &Value {
+        &self.0
+    }
+}
+
+fn zeroize_json_value(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            // SAFETY: filling a UTF-8 buffer with ASCII NUL (0x00) preserves valid UTF-8.
+            unsafe {
+                text.as_bytes_mut().fill(0);
+            }
+            text.clear();
+        }
+        Value::Array(items) => {
+            for item in items {
+                zeroize_json_value(item);
+            }
+        }
+        Value::Object(map) => {
+            for (_, entry) in map.iter_mut() {
+                zeroize_json_value(entry);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+impl Drop for ZeroizingJsonValue {
+    fn drop(&mut self) {
+        zeroize_json_value(&mut self.0);
+    }
+}
 
 /// Tracks active off-loop object tasks across outer-session reconnects.
 pub struct ObjectExecutorRuntime {
@@ -54,9 +243,9 @@ pub struct ObjectExecutorRuntime {
     startup_context: SpanContext,
     file_staging_root: PathBuf,
     origin: Instant,
-    event_tx: mpsc::UnboundedSender<(ExecPhase, KernelEvent)>,
-    event_rx: mpsc::UnboundedReceiver<(ExecPhase, KernelEvent)>,
-    cancels: HashMap<(String, ExecPhase), (Arc<AtomicBool>, Arc<Notify>)>,
+    event_tx: mpsc::UnboundedSender<KernelEvent>,
+    event_rx: mpsc::UnboundedReceiver<KernelEvent>,
+    cancels: HashMap<(String, u64), (Arc<AtomicBool>, Arc<Notify>)>,
 }
 
 /// Starts one content-free local execution span linked to the Epoch's startup span (TRACE-R7).
@@ -76,13 +265,33 @@ fn finish_effect_observation(observation: &mut Observation, outcome: &ExecutorOu
 }
 
 impl ObjectExecutorRuntime {
-    /// Creates an executor runtime bound to the Epoch's off-loop handles.
+    /// Creates an executor runtime bound to the Epoch's off-loop handles using the current instant as origin.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         image_handle: ImageExecutorHandle,
         coordinator: Arc<Mutex<EpochCoordinator>>,
         receipt_store: Arc<Mutex<ReceiptStore>>,
         physical_epoch: String,
         file_staging_root: PathBuf,
+    ) -> Self {
+        Self::with_origin(
+            image_handle,
+            coordinator,
+            receipt_store,
+            physical_epoch,
+            file_staging_root,
+            Instant::now(),
+        )
+    }
+
+    /// Creates an executor runtime sharing the reducer's single monotonic `origin` clock (G4).
+    pub fn with_origin(
+        image_handle: ImageExecutorHandle,
+        coordinator: Arc<Mutex<EpochCoordinator>>,
+        receipt_store: Arc<Mutex<ReceiptStore>>,
+        physical_epoch: String,
+        file_staging_root: PathBuf,
+        origin: Instant,
     ) -> Self {
         let startup_context = coordinator
             .try_lock()
@@ -96,44 +305,65 @@ impl ObjectExecutorRuntime {
             physical_epoch,
             startup_context,
             file_staging_root,
-            origin: Instant::now(),
+            origin,
             event_tx,
             event_rx,
             cancels: HashMap::new(),
         }
     }
 
-    /// Single enforcement point for I8: registers a live `(AtomicBool, Notify)` cancel handle
-    /// keyed by `(id, ExecPhase)` before spawning any primary Attempt or Release executor.
-    fn register_cancel(&mut self, id: &str, phase: ExecPhase) -> (Arc<AtomicBool>, Arc<Notify>) {
+    /// Converts a reducer millisecond deadline into the shared monotonic `Instant` without extending it (G4).
+    fn deadline_instant(&self, deadline_ms: u64) -> Instant {
+        self.origin
+            .checked_add(Duration::from_millis(deadline_ms))
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600))
+    }
+
+    /// Single enforcement point for G7/I8: registers a live `(AtomicBool, Notify)` cancel handle
+    /// keyed by `(id, exec_id)` and constructs the immutable `ExecCtx` for one execution.
+    fn register_exec(&mut self, id: &str, exec_id: u64, deadline_ms: u64) -> ExecCtx {
         let cancelled = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
         self.cancels.insert(
-            (id.to_string(), phase),
+            (id.to_string(), exec_id),
             (Arc::clone(&cancelled), Arc::clone(&notify)),
         );
-        (cancelled, notify)
+        ExecCtx {
+            exec_id,
+            deadline_at: self.deadline_instant(deadline_ms),
+            cancelled,
+            notify,
+        }
+    }
+
+    fn signal_cancels_for(&self, id: &str) {
+        for ((obj_id, _), (flag, notify)) in &self.cancels {
+            if obj_id == id {
+                flag.store(true, Ordering::SeqCst);
+                notify.notify_waiters();
+            }
+        }
+    }
+
+    fn remove_cancel_for_event(&mut self, event: &KernelEvent) {
+        if let KernelEvent::ExecutorFinished { id, attempt, .. }
+        | KernelEvent::ExecutorRunning { id, attempt, .. } = event
+        {
+            self.cancels.remove(&(id.clone(), *attempt));
+        }
     }
 
     /// Non-blockingly drains the next completed/progress event from any off-loop worker.
     pub fn try_recv(&mut self) -> Option<KernelEvent> {
-        let (phase, event) = self.event_rx.try_recv().ok()?;
-        if let KernelEvent::ExecutorFinished { ref id, .. }
-        | KernelEvent::ExecutorRunning { ref id, .. } = event
-        {
-            self.cancels.remove(&(id.clone(), phase));
-        }
+        let event = self.event_rx.try_recv().ok()?;
+        self.remove_cancel_for_event(&event);
         Some(event)
     }
 
     /// Waits asynchronously for the next event from any off-loop worker.
     pub async fn recv(&mut self) -> Option<KernelEvent> {
-        let (phase, event) = self.event_rx.recv().await?;
-        if let KernelEvent::ExecutorFinished { ref id, .. }
-        | KernelEvent::ExecutorRunning { ref id, .. } = event
-        {
-            self.cancels.remove(&(id.clone(), phase));
-        }
+        let event = self.event_rx.recv().await?;
+        self.remove_cancel_for_event(&event);
         Some(event)
     }
 
@@ -150,34 +380,30 @@ impl ObjectExecutorRuntime {
                 kind,
                 spec,
                 attempt,
-                ..
+                deadline_ms,
             } => {
-                let (cancelled, notify) = self.register_cancel(&id, ExecPhase::Attempt);
+                let ctx = self.register_exec(&id, attempt, deadline_ms);
                 match kind {
                     HostObjectKind::Image => {
                         self.spawn_image_object(
                             id,
                             spec,
-                            attempt,
-                            cancelled,
-                            notify,
+                            ctx,
                             authority.map(str::to_string),
                             sender.cloned(),
                         );
                     }
                     HostObjectKind::Sandbox => {
-                        self.spawn_sandbox_start(id, spec, attempt, cancelled);
+                        self.spawn_sandbox_start(id, spec, ctx);
                     }
                     HostObjectKind::Storage => {
-                        self.spawn_storage_object(id, spec, attempt, cancelled);
+                        self.spawn_storage_object(id, spec, ctx);
                     }
                     HostObjectKind::Transfer => {
                         self.spawn_transfer_object(
                             id,
                             spec,
-                            attempt,
-                            cancelled,
-                            notify,
+                            ctx,
                             authority.map(str::to_string),
                             sender.cloned(),
                         );
@@ -185,12 +411,7 @@ impl ObjectExecutorRuntime {
                 }
             }
             KernelAction::CancelAttempt { id, .. } => {
-                for phase in [ExecPhase::Attempt, ExecPhase::Release] {
-                    if let Some((flag, notify)) = self.cancels.get(&(id.clone(), phase)) {
-                        flag.store(true, Ordering::SeqCst);
-                        notify.notify_waiters();
-                    }
-                }
+                self.signal_cancels_for(&id);
             }
             KernelAction::StopObject {
                 id,
@@ -199,19 +420,10 @@ impl ObjectExecutorRuntime {
                 attempt,
                 deadline_ms,
             } => {
-                if let Some((flag, notify)) = self.cancels.get(&(id.clone(), ExecPhase::Attempt)) {
-                    flag.store(true, Ordering::SeqCst);
-                    notify.notify_waiters();
-                }
+                self.signal_cancels_for(&id);
                 if kind == HostObjectKind::Sandbox {
-                    let (cancelled, notify) = self.register_cancel(&id, ExecPhase::Release);
-                    let now = Instant::now();
-                    let max_deadline = now + Duration::from_millis(DEADLINE_SANDBOX_RELEASE_MS);
-                    let stop_deadline = self
-                        .origin
-                        .checked_add(Duration::from_millis(deadline_ms))
-                        .map_or(max_deadline, |abs| abs.min(max_deadline));
-                    self.spawn_sandbox_stop(id, spec, attempt, cancelled, notify, stop_deadline);
+                    let ctx = self.register_exec(&id, attempt, deadline_ms);
+                    self.spawn_sandbox_stop(id, spec, ctx);
                 }
             }
             KernelAction::RetireSandboxReceipts {
@@ -230,14 +442,11 @@ impl ObjectExecutorRuntime {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn spawn_image_object(
         &self,
         id: String,
         raw_spec: Value,
-        attempt: u64,
-        cancelled: Arc<AtomicBool>,
-        notify: Arc<Notify>,
+        ctx: ExecCtx,
         authority: Option<String>,
         sender: Option<h2::client::SendRequest<Bytes>>,
     ) {
@@ -254,7 +463,7 @@ impl ObjectExecutorRuntime {
                     detail: None,
                 },
                 Ok(HostImageObjectSpec::Acquire { image_reference }) => {
-                    run_image_acquire(handle, &id, &image_reference, cancelled, notify).await
+                    run_image_acquire(handle, &id, &image_reference, &ctx).await
                 }
                 Ok(HostImageObjectSpec::Build {
                     context_ref,
@@ -286,39 +495,29 @@ impl ObjectExecutorRuntime {
                         layer_limit,
                         output_limit_bytes,
                         time_limit_seconds,
-                        cancelled,
-                        notify,
+                        &ctx,
                     )
                     .await
                 }
                 Ok(HostImageObjectSpec::Inspect { image_digest }) => {
-                    run_image_inspect(handle, &image_digest, cancelled).await
+                    run_image_inspect(handle, &image_digest, &ctx).await
                 }
             };
             finish_effect_observation(&mut observation, &outcome);
-            let _ = tx.send((
-                ExecPhase::Attempt,
-                KernelEvent::ExecutorFinished {
-                    id,
-                    attempt,
-                    outcome,
-                },
-            ));
+            let _ = tx.send(KernelEvent::ExecutorFinished {
+                id,
+                attempt: ctx.exec_id,
+                outcome,
+            });
         });
     }
 
-    fn spawn_storage_object(
-        &self,
-        id: String,
-        raw_spec: Value,
-        attempt: u64,
-        cancelled: Arc<AtomicBool>,
-    ) {
+    fn spawn_storage_object(&self, id: String, raw_spec: Value, ctx: ExecCtx) {
         let tx = self.event_tx.clone();
         let coordinator = Arc::clone(&self.coordinator);
         let startup_context = self.startup_context.clone();
         let operation = spec_operation_tag(HostObjectKind::Storage, &raw_spec);
-        tokio::task::spawn_blocking(move || {
+        tokio::spawn(async move {
             let mut observation = start_effect_observation(operation, &startup_context);
             let outcome = match parse_storage_spec(&raw_spec) {
                 Err(reason) => ExecutorOutcome::Failed {
@@ -326,64 +525,82 @@ impl ObjectExecutorRuntime {
                     residue: FailureResidue::None,
                     detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
                 },
-                Ok(_) if cancelled.load(Ordering::SeqCst) => ExecutorOutcome::Failed {
-                    cause: "cancelled".to_string(),
-                    residue: FailureResidue::None,
-                    detail: None,
-                },
                 Ok(spec) => {
-                    let mut coordinator = coordinator.blocking_lock();
-                    match spec.operation {
-                        HostStorageOperation::Inspect => {
-                            let mut inspection = coordinator
-                                .inspect_storage(&spec.storage_ref, spec.attachment_generation);
-                            if let Some(name) = inspection["attachment"]["sandboxId"].as_str() {
-                                match coordinator.incarnation_id_for_name(name) {
-                                    Some(incarnation_id) => {
-                                        inspection["attachment"]["sandboxId"] =
-                                            serde_json::json!(incarnation_id);
-                                        ExecutorOutcome::Succeeded { result: inspection }
+                    let mut gate =
+                        EffectGate::new(matches!(spec.operation, HostStorageOperation::Purge));
+                    match ctx.lock_coordinator(&coordinator).await {
+                        Err(abort) => gate.abort_outcome(abort, false),
+                        Ok(mut coord_guard) => match gate.enter(&ctx) {
+                            Err(abort) => gate.abort_outcome(abort, false),
+                            Ok(_permit) => {
+                                let result = tokio::task::spawn_blocking(move || {
+                                    match spec.operation {
+                                        HostStorageOperation::Inspect => {
+                                            let mut inspection = coord_guard.inspect_storage(
+                                                &spec.storage_ref,
+                                                spec.attachment_generation,
+                                            );
+                                            if let Some(name) =
+                                                inspection["attachment"]["sandboxId"].as_str()
+                                            {
+                                                match coord_guard.incarnation_id_for_name(name) {
+                                                    Some(incarnation_id) => {
+                                                        inspection["attachment"]["sandboxId"] =
+                                                            serde_json::json!(incarnation_id);
+                                                        ExecutorOutcome::Succeeded {
+                                                            result: inspection,
+                                                        }
+                                                    }
+                                                    None => ExecutorOutcome::Failed {
+                                                        cause: "storage attachment identity unproved"
+                                                            .to_string(),
+                                                        residue: FailureResidue::None,
+                                                        detail: Some(serde_json::json!({
+                                                            "failureCode": "effect_failed"
+                                                        })),
+                                                    },
+                                                }
+                                            } else {
+                                                ExecutorOutcome::Succeeded { result: inspection }
+                                            }
+                                        }
+                                        HostStorageOperation::Purge => {
+                                            let result = coord_guard.purge_storage(
+                                                &spec.storage_ref,
+                                                spec.attachment_generation,
+                                            );
+                                            ExecutorOutcome::Succeeded { result }
+                                        }
                                     }
-                                    None => ExecutorOutcome::Failed {
-                                        cause: "storage attachment identity unproved".to_string(),
-                                        residue: FailureResidue::None,
-                                        detail: Some(serde_json::json!({
-                                            "failureCode": "effect_failed"
-                                        })),
+                                })
+                                .await;
+                                match result {
+                                    Ok(outcome) => outcome,
+                                    Err(_) => ExecutorOutcome::Unknown {
+                                        what: "storage worker task panicked".to_string(),
+                                        inspection: "inspect_host_state".to_string(),
+                                        detail: None,
                                     },
                                 }
-                            } else {
-                                ExecutorOutcome::Succeeded { result: inspection }
                             }
-                        }
-                        HostStorageOperation::Purge => {
-                            let result = coordinator
-                                .purge_storage(&spec.storage_ref, spec.attachment_generation);
-                            ExecutorOutcome::Succeeded { result }
-                        }
+                        },
                     }
                 }
             };
             finish_effect_observation(&mut observation, &outcome);
-            let _ = tx.send((
-                ExecPhase::Attempt,
-                KernelEvent::ExecutorFinished {
-                    id,
-                    attempt,
-                    outcome,
-                },
-            ));
+            let _ = tx.send(KernelEvent::ExecutorFinished {
+                id,
+                attempt: ctx.exec_id,
+                outcome,
+            });
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn spawn_transfer_object(
         &self,
         id: String,
         raw_spec: Value,
-        attempt: u64,
-        cancelled: Arc<AtomicBool>,
-        notify: Arc<Notify>,
+        ctx: ExecCtx,
         authority: Option<String>,
         sender: Option<h2::client::SendRequest<Bytes>>,
     ) {
@@ -400,11 +617,6 @@ impl ObjectExecutorRuntime {
                     residue: FailureResidue::None,
                     detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
                 },
-                Ok(_) if cancelled.load(Ordering::SeqCst) => ExecutorOutcome::Failed {
-                    cause: "cancelled".to_string(),
-                    residue: FailureResidue::None,
-                    detail: None,
-                },
                 Ok(spec) => {
                     run_transfer_object(
                         &id,
@@ -413,31 +625,21 @@ impl ObjectExecutorRuntime {
                         staging_root,
                         authority,
                         sender,
-                        cancelled,
-                        notify,
+                        &ctx,
                     )
                     .await
                 }
             };
             finish_effect_observation(&mut observation, &outcome);
-            let _ = tx.send((
-                ExecPhase::Attempt,
-                KernelEvent::ExecutorFinished {
-                    id,
-                    attempt,
-                    outcome,
-                },
-            ));
+            let _ = tx.send(KernelEvent::ExecutorFinished {
+                id,
+                attempt: ctx.exec_id,
+                outcome,
+            });
         });
     }
 
-    fn spawn_sandbox_start(
-        &self,
-        id: String,
-        raw_spec: Value,
-        attempt: u64,
-        cancelled: Arc<AtomicBool>,
-    ) {
+    fn spawn_sandbox_start(&self, id: String, raw_spec: Value, ctx: ExecCtx) {
         let coordinator = Arc::clone(&self.coordinator);
         let receipt_store = Arc::clone(&self.receipt_store);
         let physical_epoch = self.physical_epoch.clone();
@@ -448,7 +650,7 @@ impl ObjectExecutorRuntime {
             let event = match parse_sandbox_spec(&raw_spec) {
                 Err(reason) => KernelEvent::ExecutorFinished {
                     id,
-                    attempt,
+                    attempt: ctx.exec_id,
                     outcome: ExecutorOutcome::Failed {
                         cause: reason.to_string(),
                         residue: FailureResidue::None,
@@ -459,11 +661,10 @@ impl ObjectExecutorRuntime {
                     run_sandbox_start(
                         id,
                         spec,
-                        attempt,
                         physical_epoch,
                         coordinator,
                         receipt_store,
-                        cancelled,
+                        &ctx,
                         &tx,
                     )
                     .await
@@ -477,19 +678,11 @@ impl ObjectExecutorRuntime {
                 }
             );
             observation.finish(returned);
-            let _ = tx.send((ExecPhase::Attempt, event));
+            let _ = tx.send(event);
         });
     }
 
-    fn spawn_sandbox_stop(
-        &self,
-        id: String,
-        raw_spec: Value,
-        attempt: u64,
-        cancelled: Arc<AtomicBool>,
-        notify: Arc<Notify>,
-        stop_deadline: Instant,
-    ) {
+    fn spawn_sandbox_stop(&self, id: String, raw_spec: Value, ctx: ExecCtx) {
         let coordinator = Arc::clone(&self.coordinator);
         let receipt_store = Arc::clone(&self.receipt_store);
         let physical_epoch = self.physical_epoch.clone();
@@ -504,27 +697,15 @@ impl ObjectExecutorRuntime {
                     detail: Some(serde_json::json!({ "cause": reason })),
                 },
                 Ok(spec) => {
-                    run_sandbox_stop(
-                        spec,
-                        physical_epoch,
-                        coordinator,
-                        receipt_store,
-                        cancelled,
-                        notify,
-                        stop_deadline,
-                    )
-                    .await
+                    run_sandbox_stop(spec, physical_epoch, coordinator, receipt_store, &ctx).await
                 }
             };
             finish_effect_observation(&mut observation, &outcome);
-            let _ = tx.send((
-                ExecPhase::Release,
-                KernelEvent::ExecutorFinished {
-                    id,
-                    attempt,
-                    outcome,
-                },
-            ));
+            let _ = tx.send(KernelEvent::ExecutorFinished {
+                id,
+                attempt: ctx.exec_id,
+                outcome,
+            });
         });
     }
 }
@@ -561,20 +742,37 @@ fn canonical_create_input(spec: &HostSandboxObjectSpec) -> Value {
 async fn run_sandbox_start(
     id: String,
     spec: HostSandboxObjectSpec,
-    attempt: u64,
     physical_epoch: String,
     coordinator: Arc<Mutex<EpochCoordinator>>,
     receipt_store: Arc<Mutex<ReceiptStore>>,
-    cancelled: Arc<AtomicBool>,
-    tx: &mpsc::UnboundedSender<(ExecPhase, KernelEvent)>,
+    ctx: &ExecCtx,
+    tx: &mpsc::UnboundedSender<KernelEvent>,
 ) -> KernelEvent {
+    let attempt = ctx.exec_id;
+    let mut gate = EffectGate::new(true);
+
     // R5: A new Epoch adopts no live Sandbox; inspect ReceiptStore for prior-Epoch Create recovery.
     if spec.origin_physical_epoch != physical_epoch {
+        let store_guard = match ctx.lock_receipt_store(&receipt_store).await {
+            Ok(guard) => guard,
+            Err(abort) => {
+                return KernelEvent::ExecutorFinished {
+                    id,
+                    attempt,
+                    outcome: gate.abort_outcome(abort, false),
+                };
+            }
+        };
+        if let Err(abort) = ctx.check_gate() {
+            return KernelEvent::ExecutorFinished {
+                id,
+                attempt,
+                outcome: gate.abort_outcome(abort, false),
+            };
+        }
         let create_req_id = spec.create_request_id.clone();
-        let store = Arc::clone(&receipt_store);
         let looked_up = tokio::task::spawn_blocking(move || {
-            let guard = store.blocking_lock();
-            let (status, record) = guard.lookup_receipt(&create_req_id);
+            let (status, record) = store_guard.lookup_receipt(&create_req_id);
             (status, record.and_then(|r| serde_json::to_value(r).ok()))
         })
         .await;
@@ -602,50 +800,127 @@ async fn run_sandbox_start(
     }
 
     let create_input = canonical_create_input(&spec);
-    let spec_for_create = spec.clone();
-    let epoch_for_create = physical_epoch.clone();
-    let coord_for_create = Arc::clone(&coordinator);
-    let store_for_create = Arc::clone(&receipt_store);
-    let cancelled_for_create = Arc::clone(&cancelled);
 
-    let create_step = tokio::task::spawn_blocking(move || -> Result<CreateOutcome, &'static str> {
-        let admission = {
-            let mut store = store_for_create.blocking_lock();
-            store
-                .admit(
-                    &spec_for_create.create_request_id,
-                    &spec_for_create.origin_physical_epoch,
-                    &create_input,
-                )
-                .map_err(|_| "sandbox Create admission refused")?
-        };
-        match admission {
-            CreateAdmission::Replay(outcome) => Ok(outcome),
-            CreateAdmission::First => {
-                if cancelled_for_create.load(Ordering::SeqCst) {
-                    let outcome = create_failure(StorageEvidence::NotTouched, None)?;
-                    let store = store_for_create.blocking_lock();
-                    let _ = store.settle(&spec_for_create.create_request_id, outcome.clone());
-                    return Ok(outcome);
-                }
-                let outcome = {
-                    let mut coord = coord_for_create.blocking_lock();
-                    execute_sandbox_create(&mut coord, &spec_for_create, &create_input, &epoch_for_create)?
+    // Step 1a: Admit or replay Create receipt without holding `coordinator` (A6, G1).
+    let admission = {
+        let mut store_guard = match ctx.lock_receipt_store(&receipt_store).await {
+            Ok(guard) => guard,
+            Err(abort) => {
+                return KernelEvent::ExecutorFinished {
+                    id,
+                    attempt,
+                    outcome: gate.abort_outcome(abort, false),
                 };
-                {
-                    let store = store_for_create.blocking_lock();
-                    store
-                        .settle(&spec_for_create.create_request_id, outcome.clone())
-                        .map_err(|_| "sandbox Create receipt settlement unavailable")?;
-                }
-                Ok(outcome)
             }
-        }
-    })
-    .await;
+        };
+        let create_req_id = spec.create_request_id.clone();
+        let origin_epoch = spec.origin_physical_epoch.clone();
+        let input_for_admit = create_input.clone();
+        let ctx_for_admit = ctx.clone();
+        tokio::task::spawn_blocking(move || -> Result<CreateAdmission, &'static str> {
+            let admitted = store_guard
+                .admit(&create_req_id, &origin_epoch, &input_for_admit)
+                .map_err(|_| "sandbox Create admission refused")?;
+            if matches!(admitted, CreateAdmission::First) && ctx_for_admit.check_gate().is_err() {
+                let outcome = create_failure(StorageEvidence::NotTouched, None)?;
+                let _ = store_guard.settle(&create_req_id, outcome.clone());
+                return Ok(CreateAdmission::Replay(outcome));
+            }
+            Ok(admitted)
+        })
+        .await
+    };
 
-    let outcome = match create_step {
-        Ok(Ok(outcome)) => outcome,
+    let outcome = match admission {
+        Ok(Ok(CreateAdmission::Replay(outcome))) => outcome,
+        Ok(Ok(CreateAdmission::First)) => {
+            // Step 1b: Acquire `coordinator` interruptibly and pass `SandboxCreateGate` inside lock (G1, G2).
+            let create_result = match ctx.lock_coordinator(&coordinator).await {
+                Err(_abort) => None,
+                Ok(mut coord_guard) => match gate.enter(ctx) {
+                    Err(_abort) => None,
+                    Ok(permit) => {
+                        let spec_for_create = spec.clone();
+                        let epoch_for_create = physical_epoch.clone();
+                        let input_for_create = create_input.clone();
+                        Some(
+                            tokio::task::spawn_blocking(move || {
+                                execute_sandbox_create(
+                                    &mut coord_guard,
+                                    &spec_for_create,
+                                    &input_for_create,
+                                    &epoch_for_create,
+                                    permit.deadline_at,
+                                )
+                            })
+                            .await,
+                        )
+                    }
+                },
+            };
+            let settled_outcome = match create_result {
+                None => match create_failure(StorageEvidence::NotTouched, None) {
+                    Ok(outcome) => outcome,
+                    Err(reason) => {
+                        return KernelEvent::ExecutorFinished {
+                            id,
+                            attempt,
+                            outcome: ExecutorOutcome::Unknown {
+                                what: reason.to_string(),
+                                inspection: "required".to_string(),
+                                detail: None,
+                            },
+                        };
+                    }
+                },
+                Some(Ok(Ok(outcome))) => outcome,
+                Some(Ok(Err(reason))) => {
+                    return KernelEvent::ExecutorFinished {
+                        id,
+                        attempt,
+                        outcome: ExecutorOutcome::Unknown {
+                            what: reason.to_string(),
+                            inspection: "required".to_string(),
+                            detail: None,
+                        },
+                    };
+                }
+                Some(Err(_)) => {
+                    return KernelEvent::ExecutorFinished {
+                        id,
+                        attempt,
+                        outcome: ExecutorOutcome::Unknown {
+                            what: "sandbox create worker panicked".to_string(),
+                            inspection: "required".to_string(),
+                            detail: None,
+                        },
+                    };
+                }
+            };
+            // Step 1c: Settle Create receipt after releasing `coordinator` (A6).
+            let store_for_settle = Arc::clone(&receipt_store);
+            let req_id_for_settle = spec.create_request_id.clone();
+            let outcome_for_settle = settled_outcome.clone();
+            let settle_res = tokio::task::spawn_blocking(move || {
+                let store = store_for_settle.blocking_lock();
+                store
+                    .settle(&req_id_for_settle, outcome_for_settle)
+                    .map_err(|_| "sandbox Create receipt settlement unavailable")
+            })
+            .await;
+            if !matches!(settle_res, Ok(Ok(()))) && gate.started {
+                return KernelEvent::ExecutorFinished {
+                    id,
+                    attempt,
+                    outcome: ExecutorOutcome::Unknown {
+                        what: "sandbox Create receipt settlement unavailable".to_string(),
+                        inspection: "required".to_string(),
+                        detail: None,
+                    },
+                };
+            }
+            settled_outcome
+        }
         Ok(Err(reason)) => {
             return KernelEvent::ExecutorFinished {
                 id,
@@ -703,14 +978,30 @@ async fn run_sandbox_start(
     };
 
     // Report settled Create immediately in Attempting.facts while opening the Worker Shim bridge.
-    let _ = tx.send((
-        ExecPhase::Attempt,
-        KernelEvent::ExecutorProgress {
-            id: id.clone(),
-            attempt,
-            step: Some("bridge_open".to_string()),
-            progress: None,
-            facts: Some(serde_json::json!({
+    let _ = tx.send(KernelEvent::ExecutorProgress {
+        id: id.clone(),
+        attempt,
+        step: Some("bridge_open".to_string()),
+        progress: None,
+        facts: Some(serde_json::json!({
+            "state": "created",
+            "outcomeDigest": outcome_digest,
+            "receiptPhysicalEpoch": physical_epoch,
+            "createRequestId": spec.create_request_id,
+            "incarnationId": spec.incarnation_id,
+            "sandboxId": spec.sandbox_id,
+            "bridgeOpen": false,
+        })),
+    });
+
+    // Step 2: Acquire `coordinator` interruptibly and pass `BridgeOpenGate` inside lock (G1, G2, OQ-4).
+    let cancelled_after_create = || KernelEvent::ExecutorFinished {
+        id: id.clone(),
+        attempt,
+        outcome: ExecutorOutcome::Failed {
+            cause: "cancelled_after_create".to_string(),
+            residue: FailureResidue::Present,
+            detail: Some(serde_json::json!({
                 "state": "created",
                 "outcomeDigest": outcome_digest,
                 "receiptPhysicalEpoch": physical_epoch,
@@ -720,43 +1011,30 @@ async fn run_sandbox_start(
                 "bridgeOpen": false,
             })),
         },
-    ));
-
-    if cancelled.load(Ordering::SeqCst) {
-        return KernelEvent::ExecutorFinished {
-            id,
-            attempt,
-            outcome: ExecutorOutcome::Failed {
-                cause: "cancelled_after_create".to_string(),
-                residue: FailureResidue::Present,
-                detail: Some(serde_json::json!({
-                    "state": "created",
-                    "outcomeDigest": outcome_digest,
-                    "receiptPhysicalEpoch": physical_epoch,
-                    "createRequestId": spec.create_request_id,
-                    "incarnationId": spec.incarnation_id,
-                    "sandboxId": spec.sandbox_id,
-                    "bridgeOpen": false,
-                })),
-            },
-        };
-    }
+    };
+    let mut coord_guard = match ctx.lock_coordinator(&coordinator).await {
+        Ok(guard) => guard,
+        Err(_) => return cancelled_after_create(),
+    };
+    let bridge_permit = match gate.enter(ctx) {
+        Ok(permit) => permit,
+        Err(_) => return cancelled_after_create(),
+    };
 
     // Fold Worker Shim bridge open into the standing Sandbox object (compare.md Corrections 1 & 4, R10).
     let spec_for_bridge = spec.clone();
-    let coord_for_bridge = Arc::clone(&coordinator);
     let bridge_res = tokio::task::spawn_blocking(move || -> Result<bool, &'static str> {
-        let mut coord = coord_for_bridge.blocking_lock();
-        if coord.has_live_incarnation_bridge(&spec_for_bridge.incarnation_id) {
+        if coord_guard.has_live_incarnation_bridge(&spec_for_bridge.incarnation_id) {
             return Ok(true);
         }
-        let reference = coord
+        let reference = coord_guard
             .can_start_incarnation_bridge(&spec_for_bridge.incarnation_id)
             .then(|| {
-                coord
-                    .prove_incarnation(
+                coord_guard
+                    .prove_incarnation_before(
                         &spec_for_bridge.incarnation_id,
                         Some(spec_for_bridge.storage.attachment_generation),
+                        bridge_permit.deadline_at,
                     )
                     .ok()
             })
@@ -783,7 +1061,7 @@ async fn run_sandbox_start(
                 .clone(),
             sandbox_binding_ref: spec_for_bridge.sandbox_binding_ref.clone(),
         };
-        let output = coord.execute_incarnation_bridge(
+        let output = coord_guard.execute_incarnation_bridge(
             &spec_for_bridge.incarnation_id,
             &request,
             Some(bootstrap),
@@ -810,7 +1088,7 @@ async fn run_sandbox_start(
             }),
         },
         _ => {
-            // Sandbox was created even though bridge open failed: report residue=Present so Core sends want=Absent.
+            // OQ-4: Sandbox was created even though bridge open failed; keep standing claims (residue=Present).
             KernelEvent::ExecutorFinished {
                 id,
                 attempt,
@@ -840,20 +1118,9 @@ async fn run_sandbox_stop(
     physical_epoch: String,
     coordinator: Arc<Mutex<EpochCoordinator>>,
     receipt_store: Arc<Mutex<ReceiptStore>>,
-    cancelled: Arc<AtomicBool>,
-    notify: Arc<Notify>,
-    stop_deadline: Instant,
+    ctx: &ExecCtx,
 ) -> ExecutorOutcome {
-    let cancelled_outcome = || ExecutorOutcome::Unknown {
-        what: "sandbox_stop_cancelled".to_string(),
-        inspection: "epoch_replacement_required".to_string(),
-        detail: None,
-    };
-    let deadline_exceeded_outcome = || ExecutorOutcome::Unknown {
-        what: "sandbox_stop_pending_deadline".to_string(),
-        inspection: "epoch_replacement_required".to_string(),
-        detail: None,
-    };
+    let mut gate = EffectGate::new(true);
 
     if spec.origin_physical_epoch != physical_epoch {
         return ExecutorOutcome::Absent {
@@ -883,9 +1150,8 @@ async fn run_sandbox_stop(
     {
         let spec_clone = spec.clone();
         let epoch_clone = physical_epoch.clone();
-        let store = Arc::clone(&receipt_store);
+        let store_guard = Arc::clone(&receipt_store).lock_owned().await;
         let settled = tokio::task::spawn_blocking(move || {
-            let store_guard = store.blocking_lock();
             store_guard.lookup_stop_replay(
                 &spec_clone.delete_request_id,
                 &epoch_clone,
@@ -919,58 +1185,77 @@ async fn run_sandbox_stop(
         }
     }
 
-    if cancelled.load(Ordering::SeqCst) {
-        return cancelled_outcome();
-    }
-    if Instant::now() >= stop_deadline {
-        return deadline_exceeded_outcome();
-    }
-
-    // Step 1: Close Worker Shim bridge if open (folded into Sandbox teardown, compare.md Correction 1).
+    // Step 1: Close Worker Shim bridge if open, gated inside `coordinator` lock (BridgeCloseGate, G1, G2).
     {
-        let spec_clone = spec.clone();
-        let coord = Arc::clone(&coordinator);
-        let loc = locator.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let mut guard = coord.blocking_lock();
-            if guard.has_live_incarnation_bridge(&spec_clone.incarnation_id)
-                && guard
-                    .prove_incarnation(
+        let mut coord_guard = match ctx.lock_coordinator(&coordinator).await {
+            Ok(guard) => guard,
+            Err(abort) => return gate.abort_outcome(abort, true),
+        };
+        if let Err(abort) = ctx.check_gate() {
+            return gate.abort_outcome(abort, true);
+        }
+        if coord_guard.has_live_incarnation_bridge(&spec.incarnation_id) {
+            let permit = match gate.enter(ctx) {
+                Ok(permit) => permit,
+                Err(abort) => return gate.abort_outcome(abort, true),
+            };
+            let spec_clone = spec.clone();
+            let loc = locator.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if coord_guard
+                    .prove_incarnation_before(
                         &spec_clone.incarnation_id,
                         Some(spec_clone.storage.attachment_generation),
+                        permit.deadline_at,
                     )
                     .is_ok_and(|sandbox| sandbox.name == loc)
-            {
-                let close_req_id = spec_clone
-                    .bridge_close_request_id
-                    .as_deref()
-                    .unwrap_or(&spec_clone.delete_request_id);
-                let request = LifecycleEffectRequest::new(
-                    close_req_id,
-                    &spec_clone.lease_id,
-                    &loc,
-                    LifecycleEffectKind::CloseBridge,
-                );
-                let _ = guard.execute_incarnation_bridge(
-                    &spec_clone.incarnation_id,
-                    &request,
-                    None,
-                );
-            }
-        })
-        .await;
+                {
+                    let close_req_id = spec_clone
+                        .bridge_close_request_id
+                        .as_deref()
+                        .unwrap_or(&spec_clone.delete_request_id);
+                    let request = LifecycleEffectRequest::new(
+                        close_req_id,
+                        &spec_clone.lease_id,
+                        &loc,
+                        LifecycleEffectKind::CloseBridge,
+                    );
+                    let _ = coord_guard.execute_incarnation_bridge(
+                        &spec_clone.incarnation_id,
+                        &request,
+                        None,
+                    );
+                }
+            })
+            .await;
+        }
     }
 
-    // Step 2: Check durable Stop replay or admit Stop in ReceiptStore (R5 unchanged format).
-    // Never hold `receipt_store` and `coordinator` simultaneously; re-check replay after retaking `receipt_store` (A6).
+    // Step 2: Check durable Stop replay or admit Stop in ReceiptStore without overlapping locks (A6, G1, G2).
+    let storage = {
+        let coord_guard = match ctx.lock_coordinator(&coordinator).await {
+            Ok(guard) => guard,
+            Err(abort) => return gate.abort_outcome(abort, true),
+        };
+        if let Err(abort) = ctx.check_gate() {
+            return gate.abort_outcome(abort, true);
+        }
+        coord_guard
+            .stopped_storage(&spec.incarnation_id, &physical_epoch)
+            .or_else(|| coord_guard.admitted_storage(&spec.incarnation_id, &physical_epoch))
+            .cloned()
+    };
+
     let replay_or_admit = {
+        let mut store_guard = match ctx.lock_receipt_store(&receipt_store).await {
+            Ok(guard) => guard,
+            Err(abort) => return gate.abort_outcome(abort, true),
+        };
         let spec_clone = spec.clone();
         let epoch_clone = physical_epoch.clone();
-        let coord = Arc::clone(&coordinator);
-        let store = Arc::clone(&receipt_store);
-        tokio::task::spawn_blocking(move || -> Result<Option<StopAdmission>, &'static str> {
-            {
-                let store_guard = store.blocking_lock();
+        let ctx_clone = ctx.clone();
+        tokio::task::spawn_blocking(
+            move || -> Result<Result<Option<StopAdmission>, &'static str>, GateAbort> {
                 if let Some(existing) = store_guard
                     .lookup_stop_replay(
                         &spec_clone.delete_request_id,
@@ -978,81 +1263,63 @@ async fn run_sandbox_stop(
                         &spec_clone.sandbox_id,
                         &spec_clone.incarnation_id,
                     )
-                    .map_err(|_| "sandbox Stop receipt lookup refused")?
+                    .map_err(|_| "sandbox Stop receipt lookup refused")
+                    .transpose()
                 {
-                    return Ok(Some(existing));
+                    return Ok(existing.map(Some));
                 }
-            }
-            let storage = {
-                let coord_guard = coord.blocking_lock();
-                coord_guard
-                    .stopped_storage(&spec_clone.incarnation_id, &epoch_clone)
-                    .or_else(|| {
-                        coord_guard.admitted_storage(&spec_clone.incarnation_id, &epoch_clone)
-                    })
-                    .cloned()
-            };
-            let mut store_guard = store.blocking_lock();
-            if let Some(existing) = store_guard
-                .lookup_stop_replay(
-                    &spec_clone.delete_request_id,
+                ctx_clone.check_gate()?;
+                if let Some(storage) = storage {
+                    let admitted = store_guard
+                        .admit_stop(
+                            &spec_clone.delete_request_id,
+                            &epoch_clone,
+                            &spec_clone.sandbox_id,
+                            &spec_clone.incarnation_id,
+                            &storage.storage_ref,
+                            &storage.scope_digest,
+                            storage.attachment_generation,
+                        )
+                        .map_err(|_| "sandbox Stop admission refused");
+                    return Ok(admitted.map(Some));
+                }
+                // I3: If Create settled pre-materialization (e.g. cancelled at NotTouched prior to
+                // reserve_incarnation or retired unmaterialized), admit Stop from spec.storage.
+                if store_guard.is_settled_unmaterialized_create(
+                    &spec_clone.create_request_id,
                     &epoch_clone,
+                    &spec_clone.lease_id,
                     &spec_clone.sandbox_id,
-                    &spec_clone.incarnation_id,
-                )
-                .map_err(|_| "sandbox Stop receipt lookup refused")?
-            {
-                return Ok(Some(existing));
-            }
-            if let Some(storage) = storage {
-                let admitted = store_guard
-                    .admit_stop(
-                        &spec_clone.delete_request_id,
-                        &epoch_clone,
-                        &spec_clone.sandbox_id,
-                        &spec_clone.incarnation_id,
-                        &storage.storage_ref,
-                        &storage.scope_digest,
-                        storage.attachment_generation,
-                    )
-                    .map_err(|_| "sandbox Stop admission refused")?;
-                return Ok(Some(admitted));
-            }
-            // I3: If Create settled pre-materialization (e.g. cancelled at NotTouched prior to
-            // reserve_incarnation or retired unmaterialized), admit Stop from spec.storage.
-            if store_guard.is_settled_unmaterialized_create(
-                &spec_clone.create_request_id,
-                &epoch_clone,
-                &spec_clone.lease_id,
-                &spec_clone.sandbox_id,
-                &spec_clone.storage.storage_ref,
-                spec_clone.storage.attachment_generation,
-            ) {
-                let admitted = store_guard
-                    .admit_stop(
-                        &spec_clone.delete_request_id,
-                        &epoch_clone,
-                        &spec_clone.sandbox_id,
-                        &spec_clone.incarnation_id,
-                        &spec_clone.storage.storage_ref,
-                        &spec_clone.storage.scope_digest,
-                        spec_clone.storage.attachment_generation,
-                    )
-                    .map_err(|_| "sandbox Stop admission refused")?;
-                return Ok(Some(admitted));
-            }
-            Ok(None)
-        })
+                    &spec_clone.storage.storage_ref,
+                    spec_clone.storage.attachment_generation,
+                ) {
+                    let admitted = store_guard
+                        .admit_stop(
+                            &spec_clone.delete_request_id,
+                            &epoch_clone,
+                            &spec_clone.sandbox_id,
+                            &spec_clone.incarnation_id,
+                            &spec_clone.storage.storage_ref,
+                            &spec_clone.storage.scope_digest,
+                            spec_clone.storage.attachment_generation,
+                        )
+                        .map_err(|_| "sandbox Stop admission refused");
+                    return Ok(admitted.map(Some));
+                }
+                Ok(Ok(None))
+            },
+        )
         .await
     };
 
     let stop_admission = match replay_or_admit {
-        Ok(Ok(Some(StopAdmission::Replay {
+        Ok(Err(abort)) => return gate.abort_outcome(abort, true),
+        Ok(Ok(Ok(Some(StopAdmission::Replay {
             storage_ref,
             scope_digest,
             attachment_generation,
             outcome_digest,
-        }))) if !outcome_digest.is_empty() => {
+        })))) if !outcome_digest.is_empty() => {
             return ExecutorOutcome::Absent {
                 proof: HostObjectAbsenceProof::ExactStop {
                     incarnation_id: spec.incarnation_id,
@@ -1068,8 +1335,8 @@ async fn run_sandbox_stop(
                 },
             };
         }
-        Ok(Ok(admission)) => admission,
-        Ok(Err(reason)) => {
+        Ok(Ok(Ok(admission))) => admission,
+        Ok(Ok(Err(reason))) => {
             return ExecutorOutcome::Unknown {
                 what: reason.to_string(),
                 inspection: "epoch_replacement_required".to_string(),
@@ -1085,22 +1352,19 @@ async fn run_sandbox_stop(
         }
     };
 
-    if cancelled.load(Ordering::SeqCst) {
-        return cancelled_outcome();
-    }
-
-    // Step 3: Execute physical stop bounded by the original absolute release deadline and interruptible via Notify (I7, I8).
+    // Step 3: Execute physical stop gated synchronously inside `coordinator` lock on every iteration (G1, G2, G4).
     loop {
-        if cancelled.load(Ordering::SeqCst) {
-            return cancelled_outcome();
-        }
-        if Instant::now() >= stop_deadline {
-            return deadline_exceeded_outcome();
-        }
+        let mut coord_guard = match ctx.lock_coordinator(&coordinator).await {
+            Ok(guard) => guard,
+            Err(abort) => return gate.abort_outcome(abort, true),
+        };
+        let permit = match gate.enter(ctx) {
+            Ok(permit) => permit,
+            Err(abort) => return gate.abort_outcome(abort, true),
+        };
         let spec_clone = spec.clone();
         let epoch_clone = physical_epoch.clone();
         let loc = locator.clone();
-        let coord = Arc::clone(&coordinator);
         let store = Arc::clone(&receipt_store);
         let settle_needed = matches!(
             stop_admission,
@@ -1120,12 +1384,13 @@ async fn run_sandbox_stop(
 
         let step = tokio::task::spawn_blocking(move || -> StopStep {
             let (storage_tuple, resource_summary) = {
-                let mut coord_guard = coord.blocking_lock();
-                match coord_guard.stop_incarnation(
+                let res = coord_guard.stop_incarnation_before(
                     &spec_clone.incarnation_id,
                     &spec_clone.origin_physical_epoch,
                     &loc,
-                ) {
+                    permit.deadline_at,
+                );
+                let out = match res {
                     Ok(proof) if proof.state == "deleted" => {
                         // I3: Fall back to spec.storage when stopped_storage is absent.
                         let tuple = coord_guard
@@ -1174,7 +1439,10 @@ async fn run_sandbox_stop(
                         eprintln!("nanohost sandbox stop epoch fault: {fault:?}");
                         return StopStep::EpochFault;
                     }
-                }
+                };
+                // Drop `coordinator` explicitly before acquiring `receipt_store` (A6).
+                drop(coord_guard);
+                out
             };
             let (storage_ref, scope_digest, attachment_generation) = match storage_tuple {
                 Some(tuple) => tuple,
@@ -1241,26 +1509,8 @@ async fn run_sandbox_stop(
                 };
             }
             Ok(StopStep::Pending) => {
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if cancelled.load(Ordering::SeqCst) {
-                    return cancelled_outcome();
-                }
-                let now = Instant::now();
-                if now >= stop_deadline {
-                    return deadline_exceeded_outcome();
-                }
-                let wait =
-                    Duration::from_millis(250).min(stop_deadline.saturating_duration_since(now));
-                tokio::select! {
-                    biased;
-                    () = &mut notified => {
-                        if cancelled.load(Ordering::SeqCst) {
-                            return cancelled_outcome();
-                        }
-                    }
-                    () = tokio::time::sleep(wait) => {}
+                if let Err(abort) = ctx.sleep_backoff(Duration::from_millis(250)).await {
+                    return gate.abort_outcome(abort, true);
                 }
             }
             Ok(StopStep::Refused) => {
@@ -1513,6 +1763,7 @@ fn execute_sandbox_create(
     spec: &HostSandboxObjectSpec,
     input: &Value,
     expected_epoch: &str,
+    deadline: Instant,
 ) -> Result<CreateOutcome, &'static str> {
     let parsed = (|| {
         let (_, name) = openshell_address::command_address(input).ok_or("sandbox address invalid")?;
@@ -1576,9 +1827,13 @@ fn execute_sandbox_create(
         coordinator.retire_unmaterialized_incarnation(&request);
         return inspect_create_failure(coordinator, sandbox_id, &storage);
     }
-    if let ReservedCreate::Rejected =
-        coordinator.create_reserved_incarnation(&request, sandbox_spec, policy, &mounts)?
-    {
+    if let ReservedCreate::Rejected = coordinator.create_reserved_incarnation_before(
+        &request,
+        sandbox_spec,
+        policy,
+        &mounts,
+        deadline,
+    )? {
         return inspect_create_failure(coordinator, sandbox_id, &storage);
     }
     let inspection =
@@ -1604,11 +1859,16 @@ async fn run_image_acquire(
     handle: ImageExecutorHandle,
     object_id: &str,
     image_reference: &str,
-    cancelled: Arc<AtomicBool>,
-    notify: Arc<Notify>,
+    ctx: &ExecCtx,
 ) -> ExecutorOutcome {
     match handle
-        .acquire_image_cancellable(object_id, image_reference, &cancelled, &notify)
+        .acquire_image_cancellable_before(
+            object_id,
+            image_reference,
+            &ctx.cancelled,
+            &ctx.notify,
+            ctx.deadline_at,
+        )
         .await
     {
         Ok(digest) => ExecutorOutcome::Succeeded {
@@ -1643,15 +1903,11 @@ async fn run_image_build(
     layer_limit: u32,
     output_limit_bytes: u64,
     time_limit_seconds: u64,
-    cancelled: Arc<AtomicBool>,
-    notify: Arc<Notify>,
+    ctx: &ExecCtx,
 ) -> ExecutorOutcome {
-    if cancelled.load(Ordering::SeqCst) {
-        return ExecutorOutcome::Failed {
-            cause: "image.build cancelled".to_string(),
-            residue: FailureResidue::None,
-            detail: None,
-        };
+    let mut gate = EffectGate::new(true);
+    if let Err(abort) = ctx.check_gate() {
+        return gate.abort_outcome(abort, false);
     }
     let (Some(authority), Some(mut sender)) = (authority, sender) else {
         return ExecutorOutcome::Failed {
@@ -1660,36 +1916,20 @@ async fn run_image_build(
             detail: None,
         };
     };
-    let dockerfile = {
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if cancelled.load(Ordering::SeqCst) {
-            return ExecutorOutcome::Failed {
-                cause: "image.build cancelled".to_string(),
-                residue: FailureResidue::None,
-                detail: None,
-            };
-        }
-        tokio::select! {
-            biased;
-            () = &mut notified => {
-                return ExecutorOutcome::Failed {
-                    cause: "image.build cancelled".to_string(),
-                    residue: FailureResidue::None,
-                    detail: None,
-                };
-            }
-            fetched = nanocore_session::fetch_object_build_input(
-                &authority,
-                &mut sender,
-                object_id,
-                &dockerfile_digest,
-                dockerfile_byte_length,
-            ) => fetched,
-        }
+    let fetched = match ctx
+        .run_cancellable(nanocore_session::fetch_object_build_input(
+            &authority,
+            &mut sender,
+            object_id,
+            &dockerfile_digest,
+            dockerfile_byte_length,
+        ))
+        .await
+    {
+        Ok(fetched) => fetched,
+        Err(abort) => return gate.abort_outcome(abort, false),
     };
-    let dockerfile = match dockerfile {
+    let dockerfile = match fetched {
         Ok(content) => content,
         Err(reason) => {
             return ExecutorOutcome::Failed {
@@ -1699,38 +1939,61 @@ async fn run_image_build(
             };
         }
     };
-    if cancelled.load(Ordering::SeqCst) {
-        return ExecutorOutcome::Failed {
-            cause: "image.build cancelled".to_string(),
-            residue: FailureResidue::None,
-            detail: None,
-        };
-    }
+    let permit = match gate.enter(ctx) {
+        Ok(permit) => permit,
+        Err(abort) => return gate.abort_outcome(abort, false),
+    };
+    let time_limit = Duration::from_secs(time_limit_seconds).min(ctx.remaining());
     let definition = BuildDefinition {
         context_ref,
         context_digest,
         dockerfile,
         arguments,
         egress_grants,
-        time_limit: Duration::from_secs(time_limit_seconds),
+        time_limit,
         output_limit_bytes,
         layer_limit,
     };
     let obj_id = object_id.to_string();
+    let cancelled_for_build = Arc::clone(&ctx.cancelled);
+    let mutated = Arc::new(AtomicBool::new(false));
+    let mutated_for_build = Arc::clone(&mutated);
     let result = tokio::task::spawn_blocking(move || {
-        handle.build_image_blocking(&obj_id, &dockerfile_digest, &arguments_digest, definition)
+        handle.build_image_blocking(
+            &obj_id,
+            &dockerfile_digest,
+            &arguments_digest,
+            definition,
+            permit.deadline_at,
+            &cancelled_for_build,
+            &mutated_for_build,
+        )
     })
     .await;
-    if cancelled.load(Ordering::SeqCst) {
-        return ExecutorOutcome::Unknown {
-            what: "image.build cancelled during execution".to_string(),
-            inspection: "inspect_local_image_store".to_string(),
-            detail: None,
+    let did_mutate = mutated.load(Ordering::SeqCst);
+    if ctx.is_cancelled() {
+        return if did_mutate {
+            ExecutorOutcome::Unknown {
+                what: "image.build cancelled during execution".to_string(),
+                inspection: "inspect_local_image_store".to_string(),
+                detail: None,
+            }
+        } else {
+            ExecutorOutcome::Failed {
+                cause: "image.build cancelled".to_string(),
+                residue: FailureResidue::None,
+                detail: None,
+            }
         };
     }
     match result {
         Ok(Ok(digest)) => ExecutorOutcome::Succeeded {
             result: serde_json::json!({ "digest": digest }),
+        },
+        Ok(Err(reason)) if did_mutate => ExecutorOutcome::Unknown {
+            what: reason.to_string(),
+            inspection: "inspect_local_image_store".to_string(),
+            detail: None,
         },
         Ok(Err(reason)) => ExecutorOutcome::Failed {
             cause: reason.to_string(),
@@ -1748,24 +2011,18 @@ async fn run_image_build(
 async fn run_image_inspect(
     handle: ImageExecutorHandle,
     image_digest: &str,
-    cancelled: Arc<AtomicBool>,
+    ctx: &ExecCtx,
 ) -> ExecutorOutcome {
-    if cancelled.load(Ordering::SeqCst) {
-        return ExecutorOutcome::Failed {
-            cause: "image.inspect cancelled".to_string(),
-            residue: FailureResidue::None,
-            detail: None,
-        };
+    // OQ-1: read-only inspect reports Failed(None) on cancel/deadline/error (never Unknown residue).
+    let mut gate = EffectGate::new(false);
+    if let Err(abort) = gate.enter(ctx) {
+        return gate.abort_outcome(abort, false);
     }
     let digest = image_digest.to_string();
     let result =
         tokio::task::spawn_blocking(move || handle.inspect_image_blocking(&digest)).await;
-    if cancelled.load(Ordering::SeqCst) {
-        return ExecutorOutcome::Failed {
-            cause: "image.inspect cancelled".to_string(),
-            residue: FailureResidue::None,
-            detail: None,
-        };
+    if let Err(abort) = ctx.check_gate() {
+        return gate.abort_outcome(abort, false);
     }
     match result {
         Ok(Ok(inspection)) => ExecutorOutcome::Succeeded { result: inspection },
@@ -1774,9 +2031,9 @@ async fn run_image_inspect(
             residue: FailureResidue::None,
             detail: None,
         },
-        Err(_) => ExecutorOutcome::Unknown {
-            what: "image inspect worker task panicked".to_string(),
-            inspection: "retry_inspect".to_string(),
+        Err(_) => ExecutorOutcome::Failed {
+            cause: "image inspect worker task panicked".to_string(),
+            residue: FailureResidue::None,
             detail: None,
         },
     }
@@ -1790,8 +2047,7 @@ async fn run_transfer_object(
     staging_root: PathBuf,
     authority: Option<String>,
     sender: Option<h2::client::SendRequest<Bytes>>,
-    cancelled: Arc<AtomicBool>,
-    notify: Arc<Notify>,
+    ctx: &ExecCtx,
 ) -> ExecutorOutcome {
     match spec {
         HostTransferObjectSpec::Import {
@@ -1801,6 +2057,10 @@ async fn run_transfer_object(
             relative_path,
             ..
         } => {
+            let mut gate = EffectGate::new(true);
+            if let Err(abort) = ctx.check_gate() {
+                return gate.abort_outcome(abort, false);
+            }
             let (Some(authority), Some(mut sender)) = (authority, sender) else {
                 return ExecutorOutcome::Failed {
                     cause: "transfer.import session unavailable".to_string(),
@@ -1808,37 +2068,21 @@ async fn run_transfer_object(
                     detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
                 };
             };
-            // I8/I10 (A7): Cancel interrupts the H2 receive phase directly, dropping the
-            // H2 stream (RST_STREAM) and staged anonymous/disk FileStage immediately.
-            let fetched = {
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if cancelled.load(Ordering::SeqCst) {
-                    return ExecutorOutcome::Failed {
-                        cause: "cancelled".to_string(),
-                        residue: FailureResidue::None,
-                        detail: None,
-                    };
-                }
-                tokio::select! {
-                    biased;
-                    () = &mut notified => {
-                        return ExecutorOutcome::Failed {
-                            cause: "cancelled".to_string(),
-                            residue: FailureResidue::None,
-                            detail: None,
-                        };
-                    }
-                    fetched = nanocore_session::fetch_transfer_import_bytes(
-                        &authority,
-                        &mut sender,
-                        object_id,
-                        &staging_root,
-                    ) => fetched,
-                }
+            // G1 (A7): Interruptible H2 receive with unsealed staging so pre-gate drop scrubs memfd bytes.
+            let fetched = match ctx
+                .run_cancellable(nanocore_session::fetch_transfer_import_bytes(
+                    &authority,
+                    &mut sender,
+                    object_id,
+                    &staging_root,
+                    false,
+                ))
+                .await
+            {
+                Ok(fetched) => fetched,
+                Err(abort) => return gate.abort_outcome(abort, false),
             };
-            let (file_data, provider_binding) = match fetched {
+            let (mut file_data, raw_provider_binding) = match fetched {
                 Ok(fetched) => fetched,
                 Err(reason) => {
                     return ExecutorOutcome::Failed {
@@ -1848,13 +2092,7 @@ async fn run_transfer_object(
                     };
                 }
             };
-            if cancelled.load(Ordering::SeqCst) {
-                return ExecutorOutcome::Failed {
-                    cause: "cancelled".to_string(),
-                    residue: FailureResidue::None,
-                    detail: None,
-                };
-            }
+            let provider_binding = raw_provider_binding.map(ZeroizingJsonValue);
             if file_data.incarnation_id != incarnation_id
                 || file_data.attachment_generation != attachment_generation
                 || file_data.slot != slot
@@ -1866,56 +2104,107 @@ async fn run_transfer_object(
                     detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
                 };
             }
+            // G1/G2 (A7, GS-6, GS-7): Await coordinator interruptibly while unsealed `file_data` and
+            // `provider_binding` live on this task; cancel drops & scrubs both immediately before lock grant.
+            let mut coord_guard = match ctx.lock_coordinator(&coordinator).await {
+                Ok(guard) => guard,
+                Err(abort) => return gate.abort_outcome(abort, false),
+            };
+            if let Err(abort) = ctx.check_gate() {
+                return gate.abort_outcome(abort, false);
+            }
             let obj_id = object_id.to_string();
-            let result = tokio::task::spawn_blocking(move || {
-                let mut coordinator = coordinator.blocking_lock();
-                let sandbox = coordinator
-                    .prove_incarnation(
-                        &file_data.incarnation_id,
-                        Some(file_data.attachment_generation),
-                    )
-                    .map_err(|_| "reference.import attachment binding refused")?
-                    .clone();
-                if let Some(metadata) = provider_binding {
-                    coordinator.import_static_provider(
+            let ctx_for_import = ctx.clone();
+            enum ImportStep {
+                PreGateAborted(GateAbort),
+                PreGateFailed(&'static str),
+                Succeeded(Value),
+                PostGateUnproved(&'static str),
+            }
+            let result = tokio::task::spawn_blocking(move || -> ImportStep {
+                let sandbox = match coord_guard.prove_incarnation_before(
+                    &file_data.incarnation_id,
+                    Some(file_data.attachment_generation),
+                    ctx_for_import.deadline_at,
+                ) {
+                    Ok(sandbox) => sandbox.clone(),
+                    Err(_) => {
+                        if let Err(abort) = ctx_for_import.check_gate() {
+                            return ImportStep::PreGateAborted(abort);
+                        }
+                        return ImportStep::PreGateFailed(
+                            "reference.import attachment binding refused",
+                        );
+                    }
+                };
+                // Single TransferImportGate right before sealing & mutating Sandbox write (G2, G3).
+                let permit = match gate.enter(&ctx_for_import) {
+                    Ok(permit) => permit,
+                    Err(abort) => return ImportStep::PreGateAborted(abort),
+                };
+                if let crate::sandbox_bridge::ImportEntry::File { file, .. } = &mut file_data.entry
+                    && file.seal_for_delivery().is_err()
+                {
+                    return ImportStep::PreGateFailed("transfer.import staging seal failed");
+                }
+                let import_outcome = if let Some(metadata) = provider_binding {
+                    coord_guard.import_static_provider_before(
                         &sandbox,
                         &obj_id,
                         &file_data.relative_path,
                         &file_data.entry,
-                        &metadata,
+                        metadata.as_value(),
+                        permit.deadline_at,
                     )
                 } else {
-                    let carriage = coordinator.import_reference(
+                    match coord_guard.import_reference(
                         &sandbox,
                         &obj_id,
                         &file_data.slot,
                         &file_data.relative_path,
                         &file_data.entry,
-                    )?;
-                    let mut out = serde_json::json!({
-                        "byteLength": carriage.byte_length(),
-                        "reference": carriage.complete()?,
-                    });
-                    if matches!(
-                        file_data.slot.as_str(),
-                        "runtime-credential" | "runtime-credential-replace"
                     ) {
-                        out["credentialProtection"] = serde_json::json!({
-                            "ephemeral": true,
-                            "outsideRetainedStorage": true,
-                            "excludedFromCapture": true,
-                            "excludedFromExport": true
-                        });
+                        Ok(carriage) => match carriage.complete() {
+                            Ok(reference) => {
+                                let mut out = serde_json::json!({
+                                    "byteLength": carriage.byte_length(),
+                                    "reference": reference,
+                                });
+                                if matches!(
+                                    file_data.slot.as_str(),
+                                    "runtime-credential" | "runtime-credential-replace"
+                                ) {
+                                    out["credentialProtection"] = serde_json::json!({
+                                        "ephemeral": true,
+                                        "outsideRetainedStorage": true,
+                                        "excludedFromCapture": true,
+                                        "excludedFromExport": true
+                                    });
+                                }
+                                Ok(out)
+                            }
+                            Err(reason) => Err(reason),
+                        },
+                        Err(reason) => Err(reason),
                     }
-                    Ok(out)
+                };
+                match import_outcome {
+                    Ok(value) => ImportStep::Succeeded(value),
+                    Err(reason) => ImportStep::PostGateUnproved(reason),
                 }
             })
             .await;
             match result {
-                Ok(Ok(value)) => ExecutorOutcome::Succeeded { result: value },
-                Ok(Err(reason)) => ExecutorOutcome::Failed {
+                Ok(ImportStep::PreGateAborted(abort)) => EffectGate::new(true).abort_outcome(abort, false),
+                Ok(ImportStep::PreGateFailed(reason)) => ExecutorOutcome::Failed {
                     cause: reason.to_string(),
-                    residue: FailureResidue::Unknown,
+                    residue: FailureResidue::None,
+                    detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
+                },
+                Ok(ImportStep::Succeeded(value)) => ExecutorOutcome::Succeeded { result: value },
+                Ok(ImportStep::PostGateUnproved(reason)) => ExecutorOutcome::Unknown {
+                    what: reason.to_string(),
+                    inspection: "inspect_sandbox_state".to_string(),
                     detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
                 },
                 Err(_) => ExecutorOutcome::Unknown {
@@ -1942,6 +2231,10 @@ async fn run_transfer_object(
             lease_id,
             backend_session_id,
         } => {
+            let mut gate = EffectGate::new(false);
+            if let Err(abort) = ctx.check_gate() {
+                return gate.abort_outcome(abort, false);
+            }
             let live = purpose == HostTransferExportPurpose::ArtifactSubmission;
             let presence = match presence {
                 HostTransferExportPresence::Required => FileEffectPresence::Required,
@@ -1995,6 +2288,14 @@ async fn run_transfer_object(
                     };
                 }
             };
+            let mut coordinator = match ctx.lock_coordinator(&coordinator).await {
+                Ok(guard) => guard,
+                Err(abort) => return gate.abort_outcome(abort, false),
+            };
+            let permit = match gate.enter(ctx) {
+                Ok(permit) => permit,
+                Err(abort) => return gate.abort_outcome(abort, false),
+            };
             let obj_id = object_id.to_string();
             let slot_clone = slot.clone();
             let rel_clone = relative_path.clone();
@@ -2004,9 +2305,8 @@ async fn run_transfer_object(
                 Refused(&'static str),
             }
             let exported = tokio::task::spawn_blocking(move || {
-                let mut coordinator = coordinator.blocking_lock();
                 let proved = coordinator
-                    .prove_incarnation(&incarnation_id, None)
+                    .prove_incarnation_before(&incarnation_id, None, permit.deadline_at)
                     .is_ok_and(|sandbox| sandbox.name == native_name);
                 if !proved {
                     return Ok(LocalExportOutcome::Refused("binding_conflict"));
@@ -2044,12 +2344,8 @@ async fn run_transfer_object(
                     result: serde_json::json!({ "state": "refused", "reasonCode": reason_code }),
                 },
                 Ok(Ok(LocalExportOutcome::Retained(retained))) => {
-                    if cancelled.load(Ordering::SeqCst) {
-                        return ExecutorOutcome::Failed {
-                            cause: "transfer.export cancelled before upload".to_string(),
-                            residue: FailureResidue::None,
-                            detail: None,
-                        };
+                    if let Err(abort) = ctx.check_gate() {
+                        return gate.abort_outcome(abort, false);
                     }
                     let (Some(authority), Some(mut sender)) = (authority, sender) else {
                         return ExecutorOutcome::Failed {
@@ -2058,34 +2354,18 @@ async fn run_transfer_object(
                             detail: None,
                         };
                     };
-                    let uploaded = {
-                        let notified = notify.notified();
-                        tokio::pin!(notified);
-                        notified.as_mut().enable();
-                        if cancelled.load(Ordering::SeqCst) {
-                            return ExecutorOutcome::Failed {
-                                cause: "cancelled".to_string(),
-                                residue: FailureResidue::None,
-                                detail: None,
-                            };
-                        }
-                        tokio::select! {
-                            biased;
-                            () = &mut notified => {
-                                return ExecutorOutcome::Failed {
-                                    cause: "cancelled".to_string(),
-                                    residue: FailureResidue::None,
-                                    detail: None,
-                                };
-                            }
-                            uploaded = nanocore_session::upload_transfer_export_bytes(
-                                &authority,
-                                &mut sender,
-                                object_id,
-                                max_byte_length,
-                                &retained,
-                            ) => uploaded,
-                        }
+                    let uploaded = match ctx
+                        .run_cancellable(nanocore_session::upload_transfer_export_bytes(
+                            &authority,
+                            &mut sender,
+                            object_id,
+                            max_byte_length,
+                            &retained,
+                        ))
+                        .await
+                    {
+                        Ok(uploaded) => uploaded,
+                        Err(abort) => return gate.abort_outcome(abort, false),
                     };
                     match uploaded {
                         Ok(()) => ExecutorOutcome::Succeeded {
@@ -2131,6 +2411,10 @@ async fn run_transfer_object(
             attempt_nonce: _,
             extra_command,
         } => {
+            let mut gate = EffectGate::new(false);
+            if let Err(abort) = ctx.check_gate() {
+                return gate.abort_outcome(abort, false);
+            }
             let check_values = if has_credential_checks {
                 let (Some(auth), Some(snd)) = (&authority, &sender) else {
                     return ExecutorOutcome::Failed {
@@ -2140,32 +2424,16 @@ async fn run_transfer_object(
                     };
                 };
                 let mut snd_clone = snd.clone();
-                let fetched_checks = {
-                    let notified = notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if cancelled.load(Ordering::SeqCst) {
-                        return ExecutorOutcome::Failed {
-                            cause: "cancelled".to_string(),
-                            residue: FailureResidue::None,
-                            detail: None,
-                        };
-                    }
-                    tokio::select! {
-                        biased;
-                        () = &mut notified => {
-                            return ExecutorOutcome::Failed {
-                                cause: "cancelled".to_string(),
-                                residue: FailureResidue::None,
-                                detail: None,
-                            };
-                        }
-                        fetched = nanocore_session::fetch_transfer_collect_checks(
-                            auth,
-                            &mut snd_clone,
-                            object_id,
-                        ) => fetched,
-                    }
+                let fetched_checks = match ctx
+                    .run_cancellable(nanocore_session::fetch_transfer_collect_checks(
+                        auth,
+                        &mut snd_clone,
+                        object_id,
+                    ))
+                    .await
+                {
+                    Ok(fetched) => fetched,
+                    Err(abort) => return gate.abort_outcome(abort, false),
                 };
                 match fetched_checks {
                     Ok(values) => values,
@@ -2180,13 +2448,6 @@ async fn run_transfer_object(
             } else {
                 serde_json::json!({ "runtimeEnv": [], "loopbackDigests": [] })
             };
-            if cancelled.load(Ordering::SeqCst) {
-                return ExecutorOutcome::Failed {
-                    cause: "cancelled".to_string(),
-                    residue: FailureResidue::None,
-                    detail: None,
-                };
-            }
             let mut collect_input = serde_json::json!({
                 "requestId": object_id,
                 "storageRef": storage_ref,
@@ -2224,11 +2485,17 @@ async fn run_transfer_object(
                 }
             };
             drop(collect_input);
+            let mut coord_guard = match ctx.lock_coordinator(&coordinator).await {
+                Ok(guard) => guard,
+                Err(abort) => return gate.abort_outcome(abort, false),
+            };
+            if let Err(abort) = gate.enter(ctx) {
+                return gate.abort_outcome(abort, false);
+            }
             let obj_id = object_id.to_string();
             let collected = tokio::task::spawn_blocking(move || {
-                let mut coordinator = coordinator.blocking_lock();
                 // Ephemeral checkValues drop immediately when validated_input exits scope (R6).
-                workspace_collect::execute_collect(&mut coordinator, &obj_id, &validated_input)
+                workspace_collect::execute_collect(&mut coord_guard, &obj_id, &validated_input)
             })
             .await;
             match collected {
@@ -2243,6 +2510,9 @@ async fn run_transfer_object(
                     }
                 }
                 Ok(delivery @ WorkspaceCollectDelivery::Candidate(_)) => {
+                    if let Err(abort) = ctx.check_gate() {
+                        return gate.abort_outcome(abort, false);
+                    }
                     let (Some(authority), Some(mut sender)) = (authority, sender) else {
                         return ExecutorOutcome::Failed {
                             cause: "transfer.collect candidate session unavailable".to_string(),
@@ -2250,33 +2520,19 @@ async fn run_transfer_object(
                             detail: None,
                         };
                     };
-                    let uploaded = {
-                        let notified = notify.notified();
-                        tokio::pin!(notified);
-                        notified.as_mut().enable();
-                        if cancelled.load(Ordering::SeqCst) {
-                            return ExecutorOutcome::Failed {
-                                cause: "cancelled".to_string(),
-                                residue: FailureResidue::None,
-                                detail: None,
-                            };
-                        }
-                        tokio::select! {
-                            biased;
-                            () = &mut notified => {
-                                return ExecutorOutcome::Failed {
-                                    cause: "cancelled".to_string(),
-                                    residue: FailureResidue::None,
-                                    detail: None,
-                                };
-                            }
-                            uploaded = nanocore_session::upload_transfer_collect_candidate(
-                                &authority,
-                                &mut sender,
-                                object_id,
-                                &delivery,
-                            ) => uploaded,
-                        }
+                    let upload_deadline = tokio::time::Instant::now() + ctx.remaining();
+                    let uploaded = match ctx
+                        .run_cancellable(nanocore_session::upload_transfer_collect_candidate_before(
+                            &authority,
+                            &mut sender,
+                            object_id,
+                            &delivery,
+                            upload_deadline,
+                        ))
+                        .await
+                    {
+                        Ok(uploaded) => uploaded,
+                        Err(abort) => return gate.abort_outcome(abort, false),
                     };
                     match uploaded {
                         Ok(()) => {

@@ -766,12 +766,13 @@ async fn run_sessions(
     let receipt_store = Arc::new(Mutex::new(receipt_store));
     let kernel_origin = tokio::time::Instant::now();
     let mut kernel = HostKernel::new(2, 0);
-    let mut object_runtime = ObjectExecutorRuntime::new(
+    let mut object_runtime = ObjectExecutorRuntime::with_origin(
         image_handle,
         Arc::clone(&coordinator),
         Arc::clone(&receipt_store),
         physical_epoch.clone(),
         file_staging_root,
+        kernel_origin.into_std(),
     );
     let selection_context = session_inputs.selection_context.clone();
     let mut reconnect_after = None;

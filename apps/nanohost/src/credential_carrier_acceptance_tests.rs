@@ -1104,7 +1104,7 @@ async fn credential_carrier_outer_import_refuses_excess_in_one_or_split_data_fra
         });
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            fetch_transfer_import_bytes("http://core:80", &mut sender, &id, &staging_root),
+            fetch_transfer_import_bytes("http://core:80", &mut sender, &id, &staging_root, true),
         )
         .await;
         assert!(result.is_ok(), "outer carriage did not settle");

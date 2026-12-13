@@ -165,6 +165,30 @@ impl FileStage {
     pub fn length(&self) -> u64 {
         self.length
     }
+
+    /// Verifies a complete source while deferring anonymous memory seals until delivery gate entry (G1/G2).
+    pub fn complete_unsealed(mut self, expected: Option<(u64, &str)>) -> io::Result<VerifiedFile> {
+        self.file.sync_all()?;
+        if let Some(directory) = &self.directory {
+            require_capacity(
+                &File::open(directory)?,
+                *RESERVED_BYTES.lock().map_err(|_| invalid())?,
+            )?;
+        }
+        let digest = format!("sha256:{:x}", self.digest.clone().finalize());
+        if expected.is_some_and(|(length, hash)| length != self.length || hash != digest) {
+            return Err(invalid());
+        }
+        self.file.seek(SeekFrom::Start(0))?;
+        if let Some(directory) = &self.directory {
+            fs::rename(directory.join("partial"), directory.join("payload"))?;
+            File::open(directory)?.sync_all()?;
+        }
+        Ok(VerifiedFile {
+            stage: self,
+            digest,
+        })
+    }
 }
 
 impl Write for FileStage {
@@ -273,6 +297,28 @@ impl VerifiedFile {
     /// Digest of the exact body, independent of transfer framing.
     pub fn digest(&self) -> &str {
         &self.digest
+    }
+
+    /// Applies immutable seals to an unsealed anonymous memory inode immediately before delivery (G1/G2).
+    pub fn seal_for_delivery(&mut self) -> io::Result<()> {
+        if self.stage.directory.is_some() || self.stage.sealed {
+            return Ok(());
+        }
+        if unsafe {
+            libc::fcntl(
+                self.stage.file.as_raw_fd(),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_WRITE
+                    | libc::F_SEAL_GROW
+                    | libc::F_SEAL_SHRINK
+                    | libc::F_SEAL_SEAL,
+            )
+        } != 0
+        {
+            return Err(invalid());
+        }
+        self.stage.sealed = true;
+        Ok(())
     }
 }
 

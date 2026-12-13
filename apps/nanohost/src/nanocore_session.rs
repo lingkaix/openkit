@@ -2569,6 +2569,7 @@ pub async fn fetch_transfer_import_bytes(
     sender: &mut h2::client::SendRequest<Bytes>,
     object_id: &str,
     staging_root: &std::path::Path,
+    seal_on_complete: bool,
 ) -> Result<(RawImportEntry, Option<serde_json::Value>), &'static str> {
     const OBJECT_ID_HEADER: &str = "x-openkit-object-id";
     let body = serde_json::json!({ "objectId": object_id }).to_string();
@@ -2763,9 +2764,12 @@ pub async fn fetch_transfer_import_bytes(
                     .map_err(|_| "transfer.import provider intent invalid")?;
                 provider_binding = Some(metadata);
             }
-            let file = stage
-                .complete(Some((byte_length, &sha256)))
-                .map_err(|_| "transfer.import body digest or length mismatch")?;
+            let file = if seal_on_complete {
+                stage.complete(Some((byte_length, &sha256)))
+            } else {
+                stage.complete_unsealed(Some((byte_length, &sha256)))
+            }
+            .map_err(|_| "transfer.import body digest or length mismatch")?;
             crate::sandbox_bridge::ImportEntry::File { executable, file }
         }
         _ => return Err("transfer.import entry kind invalid"),
@@ -2920,11 +2924,30 @@ pub async fn fetch_transfer_collect_checks(
 }
 
 /// Streams a workspace collection candidate archive under `POST /api/nanohost/transport/objects/bytes/collect`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn upload_transfer_collect_candidate(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
     object_id: &str,
     result: &crate::workspace_collect::WorkspaceCollectDelivery,
+) -> Result<(), &'static str> {
+    upload_transfer_collect_candidate_before(
+        authority,
+        sender,
+        object_id,
+        result,
+        tokio::time::Instant::now() + std::time::Duration::from_secs(120),
+    )
+    .await
+}
+
+/// Streams a workspace collection candidate archive bounded by the caller's absolute deadline (G4).
+pub async fn upload_transfer_collect_candidate_before(
+    authority: &str,
+    sender: &mut h2::client::SendRequest<Bytes>,
+    object_id: &str,
+    result: &crate::workspace_collect::WorkspaceCollectDelivery,
+    deadline: tokio::time::Instant,
 ) -> Result<(), &'static str> {
     const OBJECT_ID_HEADER: &str = "x-openkit-object-id";
     let attempt = async {
@@ -3006,7 +3029,9 @@ pub async fn upload_transfer_collect_candidate(
         }
         Ok(())
     };
-    tokio::time::timeout(std::time::Duration::from_secs(120), attempt)
+    let effective_deadline =
+        deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(120));
+    tokio::time::timeout_at(effective_deadline, attempt)
         .await
         .unwrap_or(Err("transfer.collect candidate upload timed out"))
 }
@@ -4117,6 +4142,7 @@ mod tests {
                 &mut sender,
                 &"a".repeat(64),
                 std::env::temp_dir().as_path(),
+                true,
             )
             .await;
             drop(sender);
@@ -4252,6 +4278,7 @@ mod tests {
             &mut sender,
             &id,
             std::env::temp_dir().as_path(),
+            true,
         )
         .await
         .unwrap();
@@ -4998,6 +5025,7 @@ mod tests {
                 &mut sender,
                 &"a".repeat(64),
                 std::env::temp_dir().as_path(),
+                true,
             )
             .await;
             let admitted = result.is_ok();
@@ -5920,6 +5948,7 @@ mod tests {
             &mut sender,
             &"a".repeat(64),
             std::env::temp_dir().as_path(),
+            true,
         )
         .await;
         drop(sender);
