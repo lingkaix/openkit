@@ -205,6 +205,7 @@ import {
   createNanoHostEffectRequest,
   createNanoHostMemberEffectRequest,
   type NanoHostEffectIdentityOperation,
+  nanoHostFixedEffectResultDigest,
   nanoHostIncarnationIdFromBackendSessionId,
   workerEnvironmentEffectRequestId,
 } from './nanohost-effect-identity.js';
@@ -376,7 +377,6 @@ import {
   getWorkerStorageBindingForSandbox,
   isProvedPreAllocationFailure,
   listWorkerStorageBindings,
-  markWorkerStorageAttachmentUnknown,
   releaseWorkerStorageAttachment,
   reserveWorkerStorageAttachment,
   resolveWorkerStorageWorkSlotRef,
@@ -3365,7 +3365,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         sandboxBindingRef: scope.sandboxBindingRef,
         timestamp: new Date().toISOString(),
       });
-      await this.fenceWorkerStorageForSandbox(scope.sandboxBindingRef);
       throw error;
     }
   }
@@ -3824,7 +3823,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               sandboxBindingRef: durableSandbox.sandboxBindingRef,
               timestamp: new Date().toISOString(),
             });
-            await this.fenceWorkerStorageForSandbox(durableSandbox.sandboxBindingRef);
           }
           if (session) {
             session.nativeSessionReusable = false;
@@ -4286,7 +4284,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               sandboxBindingRef,
               timestamp: new Date().toISOString(),
             });
-            await this.fenceWorkerStorageForSandbox(sandboxBindingRef);
           }
         )
         .catch(() => {});
@@ -4333,80 +4330,68 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               }
             : null
         );
-      } else if (
-        workspaceCleanupReceipts.length > 0 ||
-        readWorkspaceTaskForTurn(this.coreDb.dataRoot, anchor.workspaceId, anchor.turnId)
-      ) {
-        const stop = this.readNanoHost((owner) => {
-          const creator = readNanoHostCreatorForSession(owner, anchor);
-          return creator && readConsumedIdleDelete(this.coreDb, anchor, creator);
-        });
-        if (!stop) throw new NanoHostCleanupFencePendingError();
-        let storageInspectionRequestId: string | undefined;
-        if (storage) {
-          if (this.nanoHostOwner?.state !== 'ready' || !this.sessionDispatch)
-            throw new NanoHostCleanupFencePendingError();
-          const inspection = await this.nanoHostOwner.value.admitRetirementInspection?.({
-            workspaceId: anchor.workspaceId,
-            incarnationId: stop.result.incarnationId,
-            targetId: stop.observer.targetId,
-            originPhysicalEpoch,
-            timestamp: new Date().toISOString(),
-          });
-          storageInspectionRequestId = workerEnvironmentEffectRequestId(
-            stop.result.incarnationId,
-            'storage.inspect'
-          );
-          if (inspection) {
-            if (!this.sessionDispatch.objectExchange) throw new NanoHostCleanupFencePendingError();
-            await this.sessionDispatch.objectExchange.runStorageObject({
-              operation: 'storage.inspect',
-              objectId: storageInspectionRequestId,
-              retirementInspection: inspection,
-              beforeDelivery: () => () => {
-                const current = this.readNanoHost((owner) =>
-                  getWorkerStorageBinding(owner, { storageRef: inspection.storageRef })
-                );
-                if (
-                  !current ||
-                  current.currentSandboxBindingRef !== sandboxBindingRef ||
-                  current.workspaceId !== inspection.workspaceId ||
-                  current.revision !== inspection.revision ||
-                  current.attachmentGeneration !== inspection.attachmentGeneration ||
-                  current.scopeDigest !== inspection.scopeDigest ||
-                  current.layoutDigest !== inspection.layoutDigest
-                )
-                  throw new NanoHostCleanupFencePendingError();
-              },
-              spec: {
-                operation: 'inspect',
-                storageRef: inspection.storageRef,
-                attachmentGeneration: inspection.attachmentGeneration,
-              },
-            });
-          }
-        }
-        const release = await removeNanoHostSandboxRuntimeByBinding(
-          this.harnessWriter(),
-          sandboxBindingRef,
-          {
-            hostDeleteReceipt: stop.result,
-            workspaceCleanupReceipts,
-            ...(storageInspectionRequestId ? { storageInspectionRequestId } : {}),
-          }
-        );
-        if (release !== 'released') throw new NanoHostCleanupFencePendingError();
         this.forgetSharedSandbox(resident.sandboxCompatibilityKey);
         return;
-      } else {
-        // The idle Volume returns only through the M6 cover under the idle authority.
-        if (storage)
-          await this.harnessTurnLifecycle()?.disposeIdleMembers({
-            attemptId,
-            expectedRevision: storage.revision,
-          });
       }
-      await removeNanoHostSandboxRuntimeByBinding(this.harnessWriter(), sandboxBindingRef);
+      const stop = this.readNanoHost((owner) => {
+        const creator = readNanoHostCreatorForSession(owner, anchor);
+        return creator && readConsumedIdleDelete(this.coreDb, anchor, creator);
+      });
+      if (!stop) throw new NanoHostCleanupFencePendingError();
+      let storageInspectionRequestId: string | undefined;
+      if (storage) {
+        if (this.nanoHostOwner?.state !== 'ready' || !this.sessionDispatch)
+          throw new NanoHostCleanupFencePendingError();
+        const inspection = await this.nanoHostOwner.value.admitRetirementInspection?.({
+          workspaceId: anchor.workspaceId,
+          incarnationId: stop.result.incarnationId,
+          targetId: stop.observer.targetId,
+          originPhysicalEpoch,
+          timestamp: new Date().toISOString(),
+        });
+        storageInspectionRequestId = workerEnvironmentEffectRequestId(
+          stop.result.incarnationId,
+          'storage.inspect'
+        );
+        if (inspection) {
+          if (!this.sessionDispatch.objectExchange) throw new NanoHostCleanupFencePendingError();
+          await this.sessionDispatch.objectExchange.runStorageObject({
+            operation: 'storage.inspect',
+            objectId: storageInspectionRequestId,
+            retirementInspection: inspection,
+            beforeDelivery: () => () => {
+              const current = this.readNanoHost((owner) =>
+                getWorkerStorageBinding(owner, { storageRef: inspection.storageRef })
+              );
+              if (
+                !current ||
+                current.currentSandboxBindingRef !== sandboxBindingRef ||
+                current.workspaceId !== inspection.workspaceId ||
+                current.revision !== inspection.revision ||
+                current.attachmentGeneration !== inspection.attachmentGeneration ||
+                current.scopeDigest !== inspection.scopeDigest ||
+                current.layoutDigest !== inspection.layoutDigest
+              )
+                throw new NanoHostCleanupFencePendingError();
+            },
+            spec: {
+              operation: 'inspect',
+              storageRef: inspection.storageRef,
+              attachmentGeneration: inspection.attachmentGeneration,
+            },
+          });
+        }
+      }
+      const release = await removeNanoHostSandboxRuntimeByBinding(
+        this.harnessWriter(),
+        sandboxBindingRef,
+        {
+          hostDeleteReceipt: stop.result,
+          workspaceCleanupReceipts,
+          ...(storageInspectionRequestId ? { storageInspectionRequestId } : {}),
+        }
+      );
+      if (release !== 'released') throw new NanoHostCleanupFencePendingError();
       this.forgetSharedSandbox(resident.sandboxCompatibilityKey);
     } catch (error) {
       // The refusal already fences carriage. Preserve its exact attached writer for replay.
@@ -4415,7 +4400,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         sandboxBindingRef,
         timestamp: new Date().toISOString(),
       });
-      await this.fenceWorkerStorageForSandbox(sandboxBindingRef);
       throw error;
     }
   }
@@ -4690,23 +4674,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         cleanupProved: true,
         expectedRevision: binding.revision,
         sandboxBindingRef: binding.currentSandboxBindingRef,
-        storageRef: binding.storageRef,
-      },
-      this.storageTransitionWriter()
-    );
-  }
-
-  /** Fences only one retained association after Sandbox cleanup becomes uncertain. */
-  private async fenceWorkerStorageForSandbox(sandboxBindingRef: string): Promise<void> {
-    const binding = this.readNanoHost((owner) =>
-      getWorkerStorageBindingForSandbox(owner, { sandboxBindingRef })
-    );
-    if (!binding || binding.state === 'unknown') return;
-    await markWorkerStorageAttachmentUnknown(
-      this.coreDb,
-      {
-        attachmentGeneration: binding.attachmentGeneration,
-        expectedRevision: binding.revision,
         storageRef: binding.storageRef,
       },
       this.storageTransitionWriter()
@@ -10362,8 +10329,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         return;
       }
       if (value.failureCode !== 'effect_failed') checkDeleteResult(value);
-      const { resourceSummary: _diagnostic, stagingPath: _temporary, ...core } = value;
-      const actual = commandInputHash(core);
+      const actual = nanoHostFixedEffectResultDigest(operation, value);
       // The transport has admitted the candidate bytes and digest before this local outcome ACK.
       let candidateDigest: string | undefined;
       if (operation === 'workspace.collect' && value.outcome === 'candidate') {
@@ -10529,7 +10495,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           sandboxBindingRef: cleanupTarget.sandboxBindingRef,
           timestamp: new Date().toISOString(),
         });
-        await this.fenceWorkerStorageForSandbox(cleanupTarget.sandboxBindingRef);
       }
       // Only the dispatch owner's correlated pre-enqueue refusal proves this operation absent.
       // Earlier effects still require the ordinary cleanup fence; arbitrary failures stay unknown.
