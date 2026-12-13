@@ -6,7 +6,10 @@
 
 use crate::credential_carrier;
 use crate::epoch_coordinator::{
-    EpochCoordinator, ImageAcquireError, ImageExecutorHandle, ReservedCreate, StopIncarnationError,
+    BridgeOpenDecision, CreateOffLockOutcome, EpochCoordinator, ExportOffLockOutcome,
+    ImageAcquireError, ImageExecutorHandle, ImportOffLockOutcome,
+    REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE, StopOriginalOutcome, StopPlan, StopReproveOutcome,
+    join_detached_worker,
 };
 use crate::file_transfer;
 use crate::host_kernel::{ExecutorOutcome, KernelAction, KernelEvent};
@@ -22,7 +25,9 @@ use crate::object_contract::{
 use crate::openshell_address;
 use crate::openshell_client::{LifecycleEffectKind, LifecycleEffectRequest, WorkerBootstrapRequest};
 use crate::openshell_policy::render_sandbox_policy;
-use crate::persistent_volume::{StorageAttachmentRequest, StorageTargetBinding};
+use crate::persistent_volume::{
+    PersistentVolumeStore, StorageAttachmentRequest, StorageTargetBinding,
+};
 use crate::receipt_store::{
     self, CreateAdmission, CreateOutcome, ReceiptStore, StopAdmission, StorageEvidence,
     outcome_digest,
@@ -432,10 +437,13 @@ impl ObjectExecutorRuntime {
                 ..
             } => {
                 let receipt_store = Arc::clone(&self.receipt_store);
-                tokio::task::spawn_blocking(move || {
-                    let mut store = receipt_store.blocking_lock();
-                    let _ = store.ack(&create_request_id);
-                    let _ = store.ack(&delete_request_id);
+                tokio::spawn(async move {
+                    let mut store = receipt_store.lock_owned().await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = store.ack(&create_request_id);
+                        let _ = store.ack(&delete_request_id);
+                    })
+                    .await;
                 });
             }
             KernelAction::SendExchange | KernelAction::EndGeneration { .. } => {}
@@ -528,54 +536,73 @@ impl ObjectExecutorRuntime {
                 Ok(spec) => {
                     let mut gate =
                         EffectGate::new(matches!(spec.operation, HostStorageOperation::Purge));
-                    match ctx.lock_coordinator(&coordinator).await {
-                        Err(abort) => gate.abort_outcome(abort, false),
-                        Ok(mut coord_guard) => match gate.enter(&ctx) {
-                            Err(abort) => gate.abort_outcome(abort, false),
-                            Ok(_permit) => {
-                                let result = tokio::task::spawn_blocking(move || {
-                                    match spec.operation {
-                                        HostStorageOperation::Inspect => {
-                                            let mut inspection = coord_guard.inspect_storage(
-                                                &spec.storage_ref,
-                                                spec.attachment_generation,
-                                            );
-                                            if let Some(name) =
-                                                inspection["attachment"]["sandboxId"].as_str()
-                                            {
-                                                match coord_guard.incarnation_id_for_name(name) {
-                                                    Some(incarnation_id) => {
-                                                        inspection["attachment"]["sandboxId"] =
-                                                            serde_json::json!(incarnation_id);
-                                                        ExecutorOutcome::Succeeded {
-                                                            result: inspection,
-                                                        }
-                                                    }
-                                                    None => ExecutorOutcome::Failed {
-                                                        cause: "storage attachment identity unproved"
-                                                            .to_string(),
-                                                        residue: FailureResidue::None,
-                                                        detail: Some(serde_json::json!({
-                                                            "failureCode": "effect_failed"
-                                                        })),
-                                                    },
-                                                }
-                                            } else {
-                                                ExecutorOutcome::Succeeded { result: inspection }
-                                            }
-                                        }
-                                        HostStorageOperation::Purge => {
-                                            let result = coord_guard.purge_storage(
-                                                &spec.storage_ref,
-                                                spec.attachment_generation,
-                                            );
-                                            ExecutorOutcome::Succeeded { result }
-                                        }
-                                    }
+                    let volumes = {
+                        match ctx.lock_coordinator(&coordinator).await {
+                            Err(abort) => Err(gate.abort_outcome(abort, false)),
+                            Ok(coord_guard) => match gate.enter(&ctx) {
+                                Err(abort) => Err(gate.abort_outcome(abort, false)),
+                                Ok(_permit) => Ok(coord_guard.persistent_volumes_handle()),
+                            },
+                        }
+                    };
+                    match volumes {
+                        Err(outcome) => outcome,
+                        Ok(mut volumes) => match spec.operation {
+                            HostStorageOperation::Inspect => {
+                                let storage_ref = spec.storage_ref.clone();
+                                let attachment_generation = spec.attachment_generation;
+                                let inspected = tokio::task::spawn_blocking(move || {
+                                    volumes.inspect(&storage_ref, attachment_generation)
                                 })
                                 .await;
-                                match result {
-                                    Ok(outcome) => outcome,
+                                match inspected {
+                                    Ok(mut inspection) => {
+                                        if let Some(name) =
+                                            inspection["attachment"]["sandboxId"].as_str()
+                                        {
+                                            let incarnation_id = {
+                                                let coord_guard = coordinator.lock().await;
+                                                coord_guard
+                                                    .incarnation_id_for_name(name)
+                                                    .map(str::to_owned)
+                                            };
+                                            match incarnation_id {
+                                                Some(incarnation_id) => {
+                                                    inspection["attachment"]["sandboxId"] =
+                                                        serde_json::json!(incarnation_id);
+                                                    ExecutorOutcome::Succeeded {
+                                                        result: inspection,
+                                                    }
+                                                }
+                                                None => ExecutorOutcome::Failed {
+                                                    cause: "storage attachment identity unproved"
+                                                        .to_string(),
+                                                    residue: FailureResidue::None,
+                                                    detail: Some(serde_json::json!({
+                                                        "failureCode": "effect_failed"
+                                                    })),
+                                                },
+                                            }
+                                        } else {
+                                            ExecutorOutcome::Succeeded { result: inspection }
+                                        }
+                                    }
+                                    Err(_) => ExecutorOutcome::Failed {
+                                        cause: "storage inspect worker task panicked".to_string(),
+                                        residue: FailureResidue::None,
+                                        detail: None,
+                                    },
+                                }
+                            }
+                            HostStorageOperation::Purge => {
+                                let storage_ref = spec.storage_ref.clone();
+                                let attachment_generation = spec.attachment_generation;
+                                let purged = tokio::task::spawn_blocking(move || {
+                                    volumes.purge(&storage_ref, attachment_generation)
+                                })
+                                .await;
+                                match purged {
+                                    Ok(result) => ExecutorOutcome::Succeeded { result },
                                     Err(_) => ExecutorOutcome::Unknown {
                                         what: "storage worker task panicked".to_string(),
                                         inspection: "inspect_host_state".to_string(),
@@ -834,32 +861,16 @@ async fn run_sandbox_start(
     let outcome = match admission {
         Ok(Ok(CreateAdmission::Replay(outcome))) => outcome,
         Ok(Ok(CreateAdmission::First)) => {
-            // Step 1b: Acquire `coordinator` interruptibly and pass `SandboxCreateGate` inside lock (G1, G2).
-            let create_result = match ctx.lock_coordinator(&coordinator).await {
-                Err(_abort) => None,
-                Ok(mut coord_guard) => match gate.enter(ctx) {
-                    Err(_abort) => None,
-                    Ok(permit) => {
-                        let spec_for_create = spec.clone();
-                        let epoch_for_create = physical_epoch.clone();
-                        let input_for_create = create_input.clone();
-                        let ctx_for_create = ctx.clone();
-                        Some(
-                            tokio::task::spawn_blocking(move || {
-                                execute_sandbox_create(
-                                    &mut coord_guard,
-                                    &spec_for_create,
-                                    &input_for_create,
-                                    &epoch_for_create,
-                                    permit.deadline_at,
-                                    &ctx_for_create,
-                                )
-                            })
-                            .await,
-                        )
-                    }
-                },
-            };
+            // Step 1b: Pure in-memory reservation + SandboxCreateGate, then execute Create off-lock (C6).
+            let create_result = execute_sandbox_create_off_lock(
+                &coordinator,
+                &spec,
+                &create_input,
+                &physical_epoch,
+                &mut gate,
+                ctx,
+            )
+            .await;
             let settled_outcome = match create_result {
                 None => match create_failure(StorageEvidence::NotTouched, None) {
                     Ok(outcome) => outcome,
@@ -875,8 +886,8 @@ async fn run_sandbox_start(
                         };
                     }
                 },
-                Some(Ok(Ok(outcome))) => outcome,
-                Some(Ok(Err(reason))) => {
+                Some(Ok(outcome)) => outcome,
+                Some(Err(reason)) => {
                     return KernelEvent::ExecutorFinished {
                         id,
                         attempt,
@@ -887,25 +898,13 @@ async fn run_sandbox_start(
                         },
                     };
                 }
-                Some(Err(_)) => {
-                    return KernelEvent::ExecutorFinished {
-                        id,
-                        attempt,
-                        outcome: ExecutorOutcome::Unknown {
-                            what: "sandbox create worker panicked".to_string(),
-                            inspection: "required".to_string(),
-                            detail: None,
-                        },
-                    };
-                }
             };
-            // Step 1c: Settle Create receipt after releasing `coordinator` (A6).
-            let store_for_settle = Arc::clone(&receipt_store);
+            // Step 1c: Settle Create receipt without holding `coordinator` (A6, C6).
             let req_id_for_settle = spec.create_request_id.clone();
             let outcome_for_settle = settled_outcome.clone();
+            let store_guard = Arc::clone(&receipt_store).lock_owned().await;
             let settle_res = tokio::task::spawn_blocking(move || {
-                let store = store_for_settle.blocking_lock();
-                store
+                store_guard
                     .settle(&req_id_for_settle, outcome_for_settle)
                     .map_err(|_| "sandbox Create receipt settlement unavailable")
             })
@@ -996,7 +995,7 @@ async fn run_sandbox_start(
         })),
     });
 
-    // Step 2: Acquire `coordinator` interruptibly and pass `BridgeOpenGate` inside lock (G1, G2, OQ-4).
+    // Step 2: Plan BridgeOpen inside short pure-memory critical section, then execute off-lock (G1, G2, OQ-4, C6).
     let cancelled_after_create = || KernelEvent::ExecutorFinished {
         id: id.clone(),
         attempt,
@@ -1014,65 +1013,84 @@ async fn run_sandbox_start(
             })),
         },
     };
-    let mut coord_guard = match ctx.lock_coordinator(&coordinator).await {
-        Ok(guard) => guard,
-        Err(_) => return cancelled_after_create(),
-    };
-    let bridge_permit = match gate.enter(ctx) {
-        Ok(permit) => permit,
-        Err(_) => return cancelled_after_create(),
+    let (bridge_decision, bridge_permit) = {
+        let mut coord_guard = match ctx.lock_coordinator(&coordinator).await {
+            Ok(guard) => guard,
+            Err(_) => return cancelled_after_create(),
+        };
+        let bridge_permit = match gate.enter(ctx) {
+            Ok(permit) => permit,
+            Err(_) => return cancelled_after_create(),
+        };
+        let decision = coord_guard.begin_bridge_open_plan(
+            &spec.incarnation_id,
+            spec.storage.attachment_generation,
+            ctx.exec_id,
+        );
+        (decision, bridge_permit)
     };
 
-    // Fold Worker Shim bridge open into the standing Sandbox object (compare.md Corrections 1 & 4, R10).
-    let spec_for_bridge = spec.clone();
-    let ctx_for_bridge = ctx.clone();
-    let bridge_res = tokio::task::spawn_blocking(move || -> Result<bool, &'static str> {
-        if coord_guard.has_live_incarnation_bridge(&spec_for_bridge.incarnation_id) {
-            return Ok(true);
-        }
-        let reference = coord_guard
-            .can_start_incarnation_bridge(&spec_for_bridge.incarnation_id)
-            .then(|| {
-                coord_guard
-                    .prove_incarnation_before(
-                        &spec_for_bridge.incarnation_id,
-                        Some(spec_for_bridge.storage.attachment_generation),
+    // Fold Worker Shim bridge open into the standing Sandbox object off-lock (C6, R10).
+    let bridge_res: Result<Result<bool, &'static str>, tokio::task::JoinError> =
+        match bridge_decision {
+            Ok(BridgeOpenDecision::AlreadyOpen) => Ok(Ok(true)),
+            Ok(BridgeOpenDecision::NotReady) => Ok(Ok(false)),
+            Err(reason) => Ok(Err(reason)),
+            Ok(BridgeOpenDecision::Execute(plan)) => {
+                let cas = plan.prove.cas.clone();
+                let open_req_id = spec
+                    .bridge_open_request_id
+                    .clone()
+                    .unwrap_or_else(|| spec.create_request_id.clone());
+                let sandbox_name = plan.prove.sandbox.name.clone();
+                let request = LifecycleEffectRequest::new(
+                    &open_req_id,
+                    &spec.sandbox_integration_binding_ref,
+                    &sandbox_name,
+                    LifecycleEffectKind::OpenBridge,
+                );
+                let bootstrap = WorkerBootstrapRequest {
+                    sandbox_id: sandbox_name,
+                    request_id: open_req_id,
+                    sandbox_integration_binding_ref: spec.sandbox_integration_binding_ref.clone(),
+                    sandbox_binding_ref: spec.sandbox_binding_ref.clone(),
+                };
+                let ctx_for_bridge = ctx.clone();
+                let opened = tokio::task::spawn_blocking(move || {
+                    plan.execute_incarnation_bridge(
+                        &request,
+                        bootstrap,
                         bridge_permit.deadline_at,
                         Some((&ctx_for_bridge.cancelled, &ctx_for_bridge.notify)),
                     )
-                    .ok()
-            })
-            .flatten();
-        let Some(sandbox) = reference else {
-            return Ok(false);
+                })
+                .await;
+                match opened {
+                    Ok(Ok(Some((bridge, exec_monitor)))) => {
+                        let committed = {
+                            let mut coord_guard = coordinator.lock().await;
+                            coord_guard.commit_bridge_opened(&cas, bridge, exec_monitor)
+                        };
+                        match committed {
+                            Ok(()) => Ok(Ok(true)),
+                            Err(reason) => Ok(Err(reason)),
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        coordinator.lock().await.release_incarnation_exec_claim(&cas);
+                        Ok(Ok(false))
+                    }
+                    Ok(Err(reason)) => {
+                        coordinator.lock().await.release_incarnation_exec_claim(&cas);
+                        Ok(Err(reason))
+                    }
+                    Err(err) => {
+                        coordinator.lock().await.release_incarnation_exec_claim(&cas);
+                        Err(err)
+                    }
+                }
+            }
         };
-        let open_req_id = spec_for_bridge
-            .bridge_open_request_id
-            .clone()
-            .unwrap_or_else(|| spec_for_bridge.create_request_id.clone());
-        let sandbox_name = sandbox.name.clone();
-        let request = LifecycleEffectRequest::new(
-            &open_req_id,
-            &spec_for_bridge.sandbox_integration_binding_ref,
-            &sandbox_name,
-            LifecycleEffectKind::OpenBridge,
-        );
-        let bootstrap = WorkerBootstrapRequest {
-            sandbox_id: sandbox_name,
-            request_id: open_req_id,
-            sandbox_integration_binding_ref: spec_for_bridge
-                .sandbox_integration_binding_ref
-                .clone(),
-            sandbox_binding_ref: spec_for_bridge.sandbox_binding_ref.clone(),
-        };
-        let output = coord_guard.execute_incarnation_bridge(
-            &spec_for_bridge.incarnation_id,
-            &request,
-            Some(bootstrap),
-        )?;
-        Ok(output.state == "open")
-    })
-    .await;
 
     match bridge_res {
         Ok(Ok(true)) => KernelEvent::ExecutorRunning {
@@ -1189,51 +1207,70 @@ async fn run_sandbox_stop(
         }
     }
 
-    // Step 1: Close Worker Shim bridge if open, gated inside `coordinator` lock (BridgeCloseGate, G1, G2).
+    // Step 1: Close Worker Shim bridge if open; short in-memory plan/CAS, Gateway RPC off-lock (C6).
     {
-        let mut coord_guard = match ctx.lock_coordinator(&coordinator).await {
-            Ok(guard) => guard,
-            Err(abort) => return gate.abort_outcome(abort, true),
-        };
-        if let Err(abort) = ctx.check_gate() {
-            return gate.abort_outcome(abort, true);
-        }
-        if coord_guard.has_live_incarnation_bridge(&spec.incarnation_id) {
-            let permit = match gate.enter(ctx) {
-                Ok(permit) => permit,
+        let close_plan = {
+            let mut coord_guard = match ctx.lock_coordinator(&coordinator).await {
+                Ok(guard) => guard,
                 Err(abort) => return gate.abort_outcome(abort, true),
             };
-            let spec_clone = spec.clone();
+            if let Err(abort) = ctx.check_gate() {
+                return gate.abort_outcome(abort, true);
+            }
+            if let Some(plan) = coord_guard.begin_bridge_close_plan(
+                &spec.incarnation_id,
+                spec.storage.attachment_generation,
+                ctx.exec_id,
+            ) {
+                match gate.enter(ctx) {
+                    Ok(permit) => Some((plan, permit)),
+                    Err(abort) => {
+                        coord_guard.release_incarnation_exec_claim(&plan.prove.cas);
+                        return gate.abort_outcome(abort, true);
+                    }
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((plan, permit)) = close_plan {
+            let cas = plan.prove.cas.clone();
             let loc = locator.clone();
             let ctx_for_close = ctx.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if coord_guard
-                    .prove_incarnation_before(
-                        &spec_clone.incarnation_id,
-                        Some(spec_clone.storage.attachment_generation),
+            let proved_plan = tokio::task::spawn_blocking(move || {
+                let matched = plan
+                    .prove
+                    .prove_before(
                         permit.deadline_at,
                         Some((&ctx_for_close.cancelled, &ctx_for_close.notify)),
                     )
-                    .is_ok_and(|sandbox| sandbox.name == loc)
-                {
-                    let close_req_id = spec_clone
-                        .bridge_close_request_id
-                        .as_deref()
-                        .unwrap_or(&spec_clone.delete_request_id);
-                    let request = LifecycleEffectRequest::new(
-                        close_req_id,
-                        &spec_clone.lease_id,
-                        &loc,
-                        LifecycleEffectKind::CloseBridge,
-                    );
-                    let _ = coord_guard.execute_incarnation_bridge(
-                        &spec_clone.incarnation_id,
-                        &request,
-                        None,
-                    );
-                }
+                    .is_ok_and(|sandbox| sandbox.name == loc);
+                (plan, matched)
             })
             .await;
+            if let Ok((plan, true)) = proved_plan {
+                let bridge = coordinator.lock().await.take_bridge_for_close(&cas);
+                if let Some(bridge) = bridge {
+                    let close_req_id = spec
+                        .bridge_close_request_id
+                        .as_deref()
+                        .unwrap_or(&spec.delete_request_id)
+                        .to_owned();
+                    let lease_id = spec.lease_id.clone();
+                    let loc = locator.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let request = LifecycleEffectRequest::new(
+                            &close_req_id,
+                            &lease_id,
+                            &loc,
+                            LifecycleEffectKind::CloseBridge,
+                        );
+                        plan.execute_close_off_lock(&request, bridge);
+                    })
+                    .await;
+                }
+            }
+            coordinator.lock().await.release_incarnation_exec_claim(&cas);
         }
     }
 
@@ -1358,21 +1395,26 @@ async fn run_sandbox_stop(
         }
     };
 
-    // Step 3: Execute physical stop gated synchronously inside `coordinator` lock on every iteration (G1, G2, G4).
+    // Step 3: Plan physical Stop inside short pure-memory lock, execute off-lock, CAS-commit (G1, G2, G4, C6).
     loop {
-        let mut coord_guard = match ctx.lock_coordinator(&coordinator).await {
-            Ok(guard) => guard,
-            Err(abort) => return gate.abort_outcome(abort, true),
+        let (plan, permit) = {
+            let mut coord_guard = match ctx.lock_coordinator(&coordinator).await {
+                Ok(guard) => guard,
+                Err(abort) => return gate.abort_outcome(abort, true),
+            };
+            let permit = match gate.enter(ctx) {
+                Ok(permit) => permit,
+                Err(abort) => return gate.abort_outcome(abort, true),
+            };
+            let plan = coord_guard.begin_stop_plan(
+                &spec.incarnation_id,
+                &spec.origin_physical_epoch,
+                &locator,
+                permit.deadline_at,
+                ctx.exec_id,
+            );
+            (plan, permit)
         };
-        let permit = match gate.enter(ctx) {
-            Ok(permit) => permit,
-            Err(abort) => return gate.abort_outcome(abort, true),
-        };
-        let spec_clone = spec.clone();
-        let epoch_clone = physical_epoch.clone();
-        let loc = locator.clone();
-        let store = Arc::clone(&receipt_store);
-        let ctx_for_stop = ctx.clone();
         let settle_needed = matches!(
             stop_admission,
             Some(StopAdmission::First | StopAdmission::InFlight)
@@ -1380,131 +1422,179 @@ async fn run_sandbox_stop(
 
         enum StopStep {
             Deleted {
-                writer_observation: Value,
+                storage_tuple: (String, String, u64),
                 resource_summary: Option<Value>,
             },
             Pending,
             Refused,
             EpochFault,
-            SettleError,
         }
 
-        let step = tokio::task::spawn_blocking(move || -> StopStep {
-            let (storage_tuple, resource_summary) = {
-                let res = coord_guard.stop_incarnation_before(
-                    &spec_clone.incarnation_id,
-                    &spec_clone.origin_physical_epoch,
-                    &loc,
-                    permit.deadline_at,
-                    Some((&ctx_for_stop.cancelled, &ctx_for_stop.notify)),
-                );
-                let out = match res {
-                    Ok(proof) if proof.state == "deleted" => {
-                        // I3: Fall back to spec.storage when stopped_storage is absent.
-                        let tuple = coord_guard
-                            .stopped_storage(
-                                &spec_clone.incarnation_id,
-                                &spec_clone.origin_physical_epoch,
-                            )
-                            .map(|s| {
-                                (
-                                    s.storage_ref.clone(),
-                                    s.scope_digest.clone(),
-                                    s.attachment_generation,
-                                )
-                            })
-                            .unwrap_or_else(|| {
-                                (
-                                    spec_clone.storage.storage_ref.clone(),
-                                    spec_clone.storage.scope_digest.clone(),
-                                    spec_clone.storage.attachment_generation,
-                                )
-                            });
-                        (Some(tuple), proof.resource_summary)
-                    }
-                    Ok(_) => return StopStep::Pending,
-                    Err(StopIncarnationError::Refused) => {
-                        let unmaterialized = coord_guard
-                            .admitted_storage(
-                                &spec_clone.incarnation_id,
-                                &spec_clone.origin_physical_epoch,
-                            )
-                            .is_none()
-                            && coord_guard
-                                .stopped_storage(
-                                    &spec_clone.incarnation_id,
-                                    &spec_clone.origin_physical_epoch,
-                                )
-                                .is_none()
-                            && coord_guard.has_no_live_sandbox(&loc);
-                        if unmaterialized {
-                            (None, None)
-                        } else {
-                            return StopStep::Refused;
-                        }
-                    }
-                    Err(StopIncarnationError::Epoch(fault)) => {
-                        eprintln!("nanohost sandbox stop epoch fault: {fault:?}");
-                        return StopStep::EpochFault;
-                    }
-                };
-                // Drop `coordinator` explicitly before acquiring `receipt_store` (A6).
-                drop(coord_guard);
-                out
-            };
-            let (storage_ref, scope_digest, attachment_generation) = match storage_tuple {
-                Some(tuple) => tuple,
-                None => {
-                    let store_guard = store.blocking_lock();
-                    if !store_guard.is_settled_unmaterialized_create(
+        let step = match plan {
+            StopPlan::EpochFault(worker) => {
+                let _ = tokio::task::spawn_blocking(move || join_detached_worker(worker)).await;
+                StopStep::EpochFault
+            }
+            StopPlan::Refused => StopStep::Refused,
+            StopPlan::Unmaterialized => {
+                let spec_clone = spec.clone();
+                let store_guard = Arc::clone(&receipt_store).lock_owned().await;
+                let ok = tokio::task::spawn_blocking(move || {
+                    store_guard.is_settled_unmaterialized_create(
                         &spec_clone.create_request_id,
                         &spec_clone.origin_physical_epoch,
                         &spec_clone.lease_id,
                         &spec_clone.sandbox_id,
                         &spec_clone.storage.storage_ref,
                         spec_clone.storage.attachment_generation,
-                    ) {
-                        return StopStep::Refused;
-                    }
-                    (
-                        spec_clone.storage.storage_ref.clone(),
-                        spec_clone.storage.scope_digest.clone(),
-                        spec_clone.storage.attachment_generation,
                     )
-                }
-            };
-            let writer_observation =
-                stopped_writer_projection(&storage_ref, &scope_digest, attachment_generation);
-            let proof_json = serde_json::json!({
-                "state": "deleted",
-                "proofKind": "exact",
-                "sandboxId": spec_clone.sandbox_id,
-                "incarnationId": spec_clone.incarnation_id,
-                "originPhysicalEpoch": spec_clone.origin_physical_epoch,
-                "observingPhysicalEpoch": epoch_clone,
-                "writerObservation": writer_observation,
-            });
-            if settle_needed {
-                let store_guard = store.blocking_lock();
-                let settled = receipt_store::stop_outcome_digest(&proof_json).and_then(|digest| {
-                    store_guard.settle_stop(&spec_clone.delete_request_id, &digest)
-                });
-                if settled.is_err() {
-                    return StopStep::SettleError;
+                })
+                .await
+                .unwrap_or(false);
+                if ok {
+                    StopStep::Deleted {
+                        storage_tuple: (
+                            spec.storage.storage_ref.clone(),
+                            spec.storage.scope_digest.clone(),
+                            spec.storage.attachment_generation,
+                        ),
+                        resource_summary: None,
+                    }
+                } else {
+                    StopStep::Refused
                 }
             }
-            StopStep::Deleted {
-                writer_observation,
-                resource_summary,
+            StopPlan::Reprove(reprove_plan) => {
+                let cas = reprove_plan.cas.clone();
+                let ctx_for_stop = ctx.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    reprove_plan.execute(
+                        permit.deadline_at,
+                        Some((&ctx_for_stop.cancelled, &ctx_for_stop.notify)),
+                    )
+                })
+                .await;
+                match outcome {
+                    Ok(StopReproveOutcome::Deleted) => {
+                        let committed = {
+                            let coord_guard = coordinator.lock().await;
+                            coord_guard.commit_stop_reprove_deleted(&cas)
+                        };
+                        match committed {
+                            Ok(storage) => StopStep::Deleted {
+                                storage_tuple: (
+                                    storage.storage_ref,
+                                    storage.scope_digest,
+                                    storage.attachment_generation,
+                                ),
+                                resource_summary: None,
+                            },
+                            Err(_) => StopStep::Refused,
+                        }
+                    }
+                    Ok(StopReproveOutcome::Pending { shared_host_dead }) => {
+                        let pending = {
+                            let mut coord_guard = coordinator.lock().await;
+                            coord_guard.commit_stop_reprove_pending(shared_host_dead)
+                        };
+                        match pending {
+                            Ok(()) => StopStep::Pending,
+                            Err(worker) => {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || join_detached_worker(worker))
+                                        .await;
+                                StopStep::EpochFault
+                            }
+                        }
+                    }
+                    Err(_) => StopStep::EpochFault,
+                }
             }
-        })
-        .await;
+            StopPlan::Original(mut original_plan) => {
+                let cas = original_plan.cas.clone();
+                let ctx_for_stop = ctx.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let out = original_plan.execute(
+                        false,
+                        Some((&ctx_for_stop.cancelled, &ctx_for_stop.notify)),
+                    );
+                    (out, original_plan.resources)
+                })
+                .await;
+                match outcome {
+                    Ok((StopOriginalOutcome::Deleted { resource_summary }, _resources)) => {
+                        let committed = {
+                            let mut coord_guard = coordinator.lock().await;
+                            coord_guard.commit_stop_original_deleted(&cas, &locator)
+                        };
+                        match committed {
+                            Ok(storage) => StopStep::Deleted {
+                                storage_tuple: (
+                                    storage.storage_ref,
+                                    storage.scope_digest,
+                                    storage.attachment_generation,
+                                ),
+                                resource_summary,
+                            },
+                            Err(_) => StopStep::Refused,
+                        }
+                    }
+                    Ok((StopOriginalOutcome::Pending { shared_host_dead }, resources)) => {
+                        let pending = {
+                            let mut coord_guard = coordinator.lock().await;
+                            coord_guard.commit_stop_original_pending(
+                                &cas,
+                                resources,
+                                shared_host_dead,
+                            )
+                        };
+                        match pending {
+                            Ok(()) => StopStep::Pending,
+                            Err(worker) => {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || join_detached_worker(worker))
+                                        .await;
+                                StopStep::EpochFault
+                            }
+                        }
+                    }
+                    Err(_) => StopStep::EpochFault,
+                }
+            }
+        };
 
         match step {
-            Ok(StopStep::Deleted {
-                writer_observation,
+            StopStep::Deleted {
+                storage_tuple: (storage_ref, scope_digest, attachment_generation),
                 resource_summary,
-            }) => {
+            } => {
+                let writer_observation =
+                    stopped_writer_projection(&storage_ref, &scope_digest, attachment_generation);
+                let proof_json = serde_json::json!({
+                    "state": "deleted",
+                    "proofKind": "exact",
+                    "sandboxId": spec.sandbox_id,
+                    "incarnationId": spec.incarnation_id,
+                    "originPhysicalEpoch": spec.origin_physical_epoch,
+                    "observingPhysicalEpoch": physical_epoch,
+                    "writerObservation": writer_observation,
+                });
+                if settle_needed {
+                    let delete_req_id = spec.delete_request_id.clone();
+                    let store_guard = Arc::clone(&receipt_store).lock_owned().await;
+                    let settled = tokio::task::spawn_blocking(move || {
+                        receipt_store::stop_outcome_digest(&proof_json)
+                            .and_then(|digest| store_guard.settle_stop(&delete_req_id, &digest))
+                    })
+                    .await;
+                    if !matches!(settled, Ok(Ok(()))) {
+                        return ExecutorOutcome::Unknown {
+                            what: "sandbox_stop_receipt_settlement_unavailable".to_string(),
+                            inspection: "epoch_replacement_required".to_string(),
+                            detail: None,
+                        };
+                    }
+                }
                 return ExecutorOutcome::Absent {
                     proof: HostObjectAbsenceProof::ExactStop {
                         incarnation_id: spec.incarnation_id,
@@ -1516,28 +1606,21 @@ async fn run_sandbox_stop(
                     },
                 };
             }
-            Ok(StopStep::Pending) => {
+            StopStep::Pending => {
                 if let Err(abort) = ctx.sleep_backoff(Duration::from_millis(250)).await {
                     return gate.abort_outcome(abort, true);
                 }
             }
-            Ok(StopStep::Refused) => {
+            StopStep::Refused => {
                 return ExecutorOutcome::Unknown {
                     what: "sandbox_release_failed".to_string(),
                     inspection: "epoch_replacement_required".to_string(),
                     detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
                 };
             }
-            Ok(StopStep::EpochFault) => {
+            StopStep::EpochFault => {
                 return ExecutorOutcome::Unknown {
                     what: "sandbox_stop_epoch_fault".to_string(),
-                    inspection: "epoch_replacement_required".to_string(),
-                    detail: None,
-                };
-            }
-            Ok(StopStep::SettleError) | Err(_) => {
-                return ExecutorOutcome::Unknown {
-                    what: "sandbox_stop_receipt_settlement_unavailable".to_string(),
                     inspection: "epoch_replacement_required".to_string(),
                     detail: None,
                 };
@@ -1716,17 +1799,17 @@ fn create_failure(
     })
 }
 
-/// Classifies a no-Sandbox outcome from exact physical Volume evidence.
-fn inspect_create_failure(
-    coordinator: &EpochCoordinator,
-    sandbox_id: &str,
+/// Classifies a no-Sandbox outcome from exact physical Volume evidence off-lock (C6).
+fn inspect_create_failure_off_lock(
+    volumes: &PersistentVolumeStore,
+    has_no_live: bool,
     storage: &StorageAttachmentRequest,
 ) -> Result<CreateOutcome, &'static str> {
-    if !coordinator.has_no_live_sandbox(sandbox_id) {
+    if !has_no_live {
         return create_failure(StorageEvidence::Unusable, None);
     }
     let generation = storage.attachment_generation;
-    let inspection = coordinator.inspect_storage(&storage.storage_ref, generation);
+    let inspection = volumes.inspect(&storage.storage_ref, generation);
     let state = inspection["state"].as_str();
     if generation == 1 && state == Some("missing") {
         return create_failure(StorageEvidence::NotTouched, None);
@@ -1751,7 +1834,7 @@ fn inspect_create_failure(
         );
     }
     if generation > 1 && state == Some("conflicted") {
-        let prior = coordinator.inspect_storage(&storage.storage_ref, generation - 1);
+        let prior = volumes.inspect(&storage.storage_ref, generation - 1);
         if prior["state"] == "available"
             && prior["attachment"].is_null()
             && prior["scopeDigest"] == storage.scope_digest
@@ -1765,20 +1848,18 @@ fn inspect_create_failure(
     create_failure(StorageEvidence::Unusable, None)
 }
 
-/// Enters the Create owners after pure parsing, with a typed definite or uncertain outcome.
-fn execute_sandbox_create(
-    coordinator: &mut EpochCoordinator,
+/// Runs Sandbox Create with pure in-memory reservation/CAS commits and zero locks across I/O (C6).
+async fn execute_sandbox_create_off_lock(
+    coordinator: &Arc<Mutex<EpochCoordinator>>,
     spec: &HostSandboxObjectSpec,
     input: &Value,
     expected_epoch: &str,
-    deadline: Instant,
+    gate: &mut EffectGate,
     ctx: &ExecCtx,
-) -> Result<CreateOutcome, &'static str> {
+) -> Option<Result<CreateOutcome, &'static str>> {
     let parsed = (|| {
         let (_, name) = openshell_address::command_address(input).ok_or("sandbox address invalid")?;
-        if spec.origin_physical_epoch != expected_epoch
-            || expected_epoch != coordinator.physical_epoch()
-        {
+        if spec.origin_physical_epoch != expected_epoch {
             return Err("sandbox Create scope invalid");
         }
         let request = LifecycleEffectRequest::new(
@@ -1803,66 +1884,345 @@ fn execute_sandbox_create(
         }
         Ok((name, request, sandbox_spec, credentials, policy, storage))
     })();
-    let Ok((name, request, sandbox_spec, credentials, policy, storage)) = parsed else {
-        return create_failure(StorageEvidence::NotTouched, None);
-    };
-    let sandbox_id = name.as_str();
-    if coordinator
-        .reserve_incarnation(&spec.incarnation_id, &request, &storage)
-        .is_err()
-    {
-        return create_failure(StorageEvidence::NotTouched, None);
-    }
-    let mut mounts = match coordinator.prepare_storage(sandbox_id, &spec.image_digest, &storage) {
-        Ok(mounts) => mounts,
-        Err("persistent storage seed cleanup uncertain") => {
-            return Err("persistent storage seed cleanup uncertain");
-        }
+    let (name, request, sandbox_spec, credentials, policy, storage) = match parsed {
+        Ok(parts) => parts,
         Err(_) => {
-            coordinator.retire_unmaterialized_incarnation(&request);
-            return inspect_create_failure(coordinator, sandbox_id, &storage);
+            // Still pass the gate interruptibly so cancelled pre-contact creates report NotTouched.
+            let _guard = ctx.lock_coordinator(coordinator).await.ok()?;
+            let _permit = gate.enter(ctx).ok()?;
+            return Some(create_failure(StorageEvidence::NotTouched, None));
         }
     };
-    if coordinator
-        .prepare_credentials(sandbox_id, &spec.image_digest, credentials, &mut mounts)
-        .is_err()
-    {
-        if coordinator
-            .release_unsubmitted_storage(sandbox_id, &storage)
-            .is_err()
-        {
-            return create_failure(StorageEvidence::Unusable, None);
-        }
-        coordinator.retire_unmaterialized_incarnation(&request);
-        return inspect_create_failure(coordinator, sandbox_id, &storage);
+    let (mut plan, permit) = {
+        let mut coord_guard = ctx.lock_coordinator(coordinator).await.ok()?;
+        let permit = gate.enter(ctx).ok()?;
+        let plan = match coord_guard.begin_create_plan(
+            &spec.incarnation_id,
+            expected_epoch,
+            &request,
+            &storage,
+            ctx.exec_id,
+        ) {
+            Ok(plan) => plan,
+            Err(_) => return Some(create_failure(StorageEvidence::NotTouched, None)),
+        };
+        (plan, permit)
+    };
+    let cas = plan.cas.clone();
+    let volumes = plan.persistent_volumes.clone();
+    let image_digest = spec.image_digest.clone();
+    let ctx_for_create = ctx.clone();
+
+    enum CreateWork {
+        StorageSeedUncertain,
+        PrepareStorageFailed,
+        PrepareCredsUnsubmittedFailed,
+        PrepareCredsFailed,
+        OffLock(
+            CreateOffLockOutcome,
+            Option<Arc<std::sync::Mutex<credential_carrier::CredentialCarrier>>>,
+        ),
     }
-    if let ReservedCreate::Rejected = coordinator.create_reserved_incarnation_before(
-        &request,
-        sandbox_spec,
-        policy,
-        &mounts,
-        deadline,
-        Some((&ctx.cancelled, &ctx.notify)),
-    )? {
-        return inspect_create_failure(coordinator, sandbox_id, &storage);
-    }
-    let inspection =
-        coordinator.inspect_storage(&storage.storage_ref, storage.attachment_generation);
-    if inspection["state"] != "attached"
-        || inspection["attachment"]["sandboxId"] != sandbox_id
-        || inspection["scopeDigest"] != storage.scope_digest
-        || inspection["layoutDigest"] != storage.layout_digest
-    {
-        return Err("sandbox storage attachment proof unavailable");
-    }
-    let result = serde_json::json!({
-        "sandboxId": spec.sandbox_id,
-        "state": "created",
-        "storage": create_storage_outcome(&storage, storage.attachment_generation, &inspection),
-    });
-    Ok(CreateOutcome::Created {
-        outcome_digest: outcome_digest(&result)?,
+
+    let work = tokio::task::spawn_blocking(move || {
+        let mut mounts = match plan.prepare_storage(&image_digest) {
+            Ok(mounts) => mounts,
+            Err("persistent storage seed cleanup uncertain") => {
+                return (CreateWork::StorageSeedUncertain, plan);
+            }
+            Err(_) => return (CreateWork::PrepareStorageFailed, plan),
+        };
+        let carrier = match plan.prepare_credentials(&image_digest, credentials, &mut mounts) {
+            Ok(carrier) => carrier,
+            Err(_) => {
+                if plan.release_unsubmitted_storage().is_err() {
+                    return (CreateWork::PrepareCredsUnsubmittedFailed, plan);
+                }
+                return (CreateWork::PrepareCredsFailed, plan);
+            }
+        };
+        let out = plan.execute_create_off_lock(
+            sandbox_spec,
+            policy,
+            &mounts,
+            &carrier,
+            permit.deadline_at,
+            Some((&ctx_for_create.cancelled, &ctx_for_create.notify)),
+        );
+        (CreateWork::OffLock(out, carrier), plan)
     })
+    .await;
+
+    let (work, plan) = match work {
+        Ok(pair) => pair,
+        Err(_) => {
+            coordinator
+                .lock()
+                .await
+                .release_incarnation_exec_claim(&cas);
+            return Some(Err("sandbox create worker panicked"));
+        }
+    };
+
+    match work {
+        CreateWork::StorageSeedUncertain => {
+            coordinator
+                .lock()
+                .await
+                .release_incarnation_exec_claim(&cas);
+            Some(Err("persistent storage seed cleanup uncertain"))
+        }
+        CreateWork::PrepareStorageFailed | CreateWork::PrepareCredsFailed => {
+            let has_no_live = {
+                let mut coord_guard = coordinator.lock().await;
+                let _ = coord_guard.commit_create_unmaterialized_retire(&cas, &request);
+                coord_guard.has_no_live_sandbox(&name)
+            };
+            let storage_clone = storage.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                inspect_create_failure_off_lock(&volumes, has_no_live, &storage_clone)
+            })
+            .await;
+            Some(match outcome {
+                Ok(res) => res,
+                Err(_) => Err("sandbox create worker panicked"),
+            })
+        }
+        CreateWork::PrepareCredsUnsubmittedFailed => {
+            coordinator
+                .lock()
+                .await
+                .release_incarnation_exec_claim(&cas);
+            Some(create_failure(StorageEvidence::Unusable, None))
+        }
+        CreateWork::OffLock(CreateOffLockOutcome::PreContactErr(reason), carrier) => {
+            if carrier.is_none() {
+                let mut coord_guard = coordinator.lock().await;
+                if !coord_guard.commit_create_unmaterialized_retire(&cas, &request) {
+                    coord_guard.release_incarnation_exec_claim(&cas);
+                }
+            } else {
+                coordinator
+                    .lock()
+                    .await
+                    .release_incarnation_exec_claim(&cas);
+            }
+            Some(Err(reason))
+        }
+        CreateWork::OffLock(
+            CreateOffLockOutcome::Uncertain {
+                loss,
+                reason,
+                elapsed,
+            },
+            carrier,
+        ) => {
+            let worker = {
+                let mut coord_guard = coordinator.lock().await;
+                coord_guard.commit_create_uncertain(&cas, &request, carrier, loss, elapsed)
+            };
+            let _ = tokio::task::spawn_blocking(move || join_detached_worker(worker)).await;
+            Some(Err(reason))
+        }
+        CreateWork::OffLock(
+            CreateOffLockOutcome::Rejected {
+                resident_id,
+                absent,
+            },
+            carrier,
+        ) => {
+            let stop_plan = {
+                let mut coord_guard = coordinator.lock().await;
+                coord_guard.commit_create_rejected_begin_stop(
+                    &cas,
+                    &name,
+                    resident_id,
+                    carrier,
+                    permit.deadline_at,
+                )
+            };
+            let mut stop_plan = match stop_plan {
+                Ok(stop_plan) => stop_plan,
+                Err(reason) => return Some(Err(reason)),
+            };
+            let stop_cas = stop_plan.cas.clone();
+            let ctx_for_stop = ctx.clone();
+            let stopped = tokio::task::spawn_blocking(move || {
+                let out = stop_plan.execute(
+                    absent,
+                    Some((&ctx_for_stop.cancelled, &ctx_for_stop.notify)),
+                );
+                (out, stop_plan.resources)
+            })
+            .await;
+            match stopped {
+                Ok((StopOriginalOutcome::Deleted { .. }, _resources)) => {
+                    let committed = {
+                        let mut coord_guard = coordinator.lock().await;
+                        coord_guard
+                            .commit_stop_original_deleted(&stop_cas, &name)
+                            .map(|_| coord_guard.has_no_live_sandbox(&name))
+                    };
+                    let has_no_live = match committed {
+                        Ok(has_no_live) => has_no_live,
+                        Err(_) => return Some(Err("sandbox Create rejected cleanup CAS mismatch")),
+                    };
+                    let storage_clone = storage.clone();
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        inspect_create_failure_off_lock(&volumes, has_no_live, &storage_clone)
+                    })
+                    .await;
+                    Some(match outcome {
+                        Ok(res) => res,
+                        Err(_) => Err("sandbox create worker panicked"),
+                    })
+                }
+                Ok((StopOriginalOutcome::Pending { shared_host_dead }, resources)) => {
+                    let pending = {
+                        let mut coord_guard = coordinator.lock().await;
+                        coord_guard.commit_stop_original_pending(
+                            &stop_cas,
+                            resources,
+                            shared_host_dead,
+                        )
+                    };
+                    if let Err(worker) = pending {
+                        let _ = tokio::task::spawn_blocking(move || join_detached_worker(worker))
+                            .await;
+                    }
+                    Some(Err("sandbox Create rejected cleanup unproved"))
+                }
+                Err(_) => Some(Err("sandbox create worker panicked")),
+            }
+        }
+        CreateWork::OffLock(
+            CreateOffLockOutcome::Ready {
+                sandbox,
+                credential_mismatch,
+            },
+            carrier,
+        ) => {
+            let committed = {
+                let mut coord_guard = coordinator.lock().await;
+                coord_guard.commit_create_ready(&cas, sandbox, carrier)
+            };
+            if let Err(reason) = committed {
+                return Some(Err(reason));
+            }
+            if credential_mismatch {
+                return Some(Err("sandbox Create credential mounts unproved"));
+            }
+            let inspected = tokio::task::spawn_blocking(move || plan.inspect_storage()).await;
+            let Ok(inspection) = inspected else {
+                return Some(Err("sandbox create worker panicked"));
+            };
+            if inspection["state"] != "attached"
+                || inspection["attachment"]["sandboxId"] != name
+                || inspection["scopeDigest"] != storage.scope_digest
+                || inspection["layoutDigest"] != storage.layout_digest
+            {
+                return Some(Err("sandbox storage attachment proof unavailable"));
+            }
+            let result = serde_json::json!({
+                "sandboxId": spec.sandbox_id,
+                "state": "created",
+                "storage": create_storage_outcome(&storage, storage.attachment_generation, &inspection),
+            });
+            Some(outcome_digest(&result).map(|digest| CreateOutcome::Created {
+                outcome_digest: digest,
+            }))
+        }
+    }
+}
+
+/// Applies the off-lock CAS-checked stop owner after a file-effect failure without holding `coordinator` (C6).
+async fn stop_after_file_failure_off_lock(
+    coordinator: &Arc<Mutex<EpochCoordinator>>,
+    incarnation_id: &str,
+    physical_epoch: &str,
+    sandbox_name: &str,
+    deadline: Instant,
+    ctx: &ExecCtx,
+) -> bool {
+    let plan = {
+        let mut coord_guard = coordinator.lock().await;
+        coord_guard.begin_stop_plan(
+            incarnation_id,
+            physical_epoch,
+            sandbox_name,
+            deadline,
+            ctx.exec_id,
+        )
+    };
+    match plan {
+        StopPlan::Original(mut original_plan) => {
+            let cas = original_plan.cas.clone();
+            let ctx_for_stop = ctx.clone();
+            let stopped = tokio::task::spawn_blocking(move || {
+                let out = original_plan.execute(
+                    false,
+                    Some((&ctx_for_stop.cancelled, &ctx_for_stop.notify)),
+                );
+                (out, original_plan.resources)
+            })
+            .await;
+            match stopped {
+                Ok((StopOriginalOutcome::Deleted { .. }, _)) => coordinator
+                    .lock()
+                    .await
+                    .commit_stop_original_deleted(&cas, sandbox_name)
+                    .is_ok(),
+                Ok((StopOriginalOutcome::Pending { shared_host_dead }, resources)) => {
+                    let pending = coordinator.lock().await.commit_stop_original_pending(
+                        &cas,
+                        resources,
+                        shared_host_dead,
+                    );
+                    if let Err(worker) = pending {
+                        let _ = tokio::task::spawn_blocking(move || join_detached_worker(worker))
+                            .await;
+                    }
+                    false
+                }
+                Err(_) => false,
+            }
+        }
+        StopPlan::Reprove(reprove_plan) => {
+            let cas = reprove_plan.cas.clone();
+            let ctx_for_stop = ctx.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                reprove_plan.execute(
+                    deadline,
+                    Some((&ctx_for_stop.cancelled, &ctx_for_stop.notify)),
+                )
+            })
+            .await;
+            match outcome {
+                Ok(StopReproveOutcome::Deleted) => coordinator
+                    .lock()
+                    .await
+                    .commit_stop_reprove_deleted(&cas)
+                    .is_ok(),
+                Ok(StopReproveOutcome::Pending { shared_host_dead }) => {
+                    if let Err(worker) = coordinator
+                        .lock()
+                        .await
+                        .commit_stop_reprove_pending(shared_host_dead)
+                    {
+                        let _ = tokio::task::spawn_blocking(move || join_detached_worker(worker))
+                            .await;
+                    }
+                    false
+                }
+                Err(_) => false,
+            }
+        }
+        StopPlan::EpochFault(worker) => {
+            let _ = tokio::task::spawn_blocking(move || join_detached_worker(worker)).await;
+            false
+        }
+        StopPlan::Unmaterialized | StopPlan::Refused => false,
+    }
 }
 
 async fn run_image_acquire(
@@ -2114,64 +2474,134 @@ async fn run_transfer_object(
                     detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
                 };
             }
-            // G1/G2 (A7, GS-6, GS-7): Await coordinator interruptibly while unsealed `file_data` and
-            // `provider_binding` live on this task; cancel drops & scrubs both immediately before lock grant.
-            let mut coord_guard = match ctx.lock_coordinator(&coordinator).await {
-                Ok(guard) => guard,
+            // G1/G2 (A7, GS-6, GS-7, C6): Snapshot ImportPlan in pure memory while unsealed
+            // `file_data` and `provider_binding` live on this task; cancel drops & scrubs both
+            // immediately before lock grant, and all Gateway/Docker I/O executes completely off-lock.
+            let plan = {
+                let coord_guard = match ctx.lock_coordinator(&coordinator).await {
+                    Ok(guard) => guard,
+                    Err(abort) => return gate.abort_outcome(abort, false),
+                };
+                if let Err(abort) = ctx.check_gate() {
+                    return gate.abort_outcome(abort, false);
+                }
+                match coord_guard.plan_transfer_import(
+                    &file_data.incarnation_id,
+                    file_data.attachment_generation,
+                    ctx.exec_id,
+                ) {
+                    Ok(plan) => plan,
+                    Err(reason) => {
+                        return ExecutorOutcome::Failed {
+                            cause: reason.to_string(),
+                            residue: FailureResidue::None,
+                            detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
+                        };
+                    }
+                }
+            };
+            let incarnation_id = plan.prove.incarnation.id.clone();
+            let physical_epoch = plan.prove.physical_epoch.clone();
+            let sandbox_name = plan.prove.sandbox.name.clone();
+            let obj_id = object_id.to_string();
+            let ctx_for_prove = ctx.clone();
+            let proved = tokio::task::spawn_blocking(move || {
+                let res = plan.prove.prove_before(
+                    ctx_for_prove.deadline_at,
+                    Some((&ctx_for_prove.cancelled, &ctx_for_prove.notify)),
+                );
+                (plan, res)
+            })
+            .await;
+            let plan = match proved {
+                Ok((plan, Ok(_))) => plan,
+                Ok((_, Err(_))) => {
+                    if let Err(abort) = ctx.check_gate() {
+                        return gate.abort_outcome(abort, false);
+                    }
+                    return ExecutorOutcome::Failed {
+                        cause: "reference.import attachment binding refused".to_string(),
+                        residue: FailureResidue::None,
+                        detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
+                    };
+                }
+                Err(_) => {
+                    return ExecutorOutcome::Unknown {
+                        what: "transfer.import worker task panicked".to_string(),
+                        inspection: "inspect_sandbox_state".to_string(),
+                        detail: None,
+                    };
+                }
+            };
+            // Single TransferImportGate right before sealing & mutating Sandbox write (G2, G3).
+            let permit = match gate.enter(ctx) {
+                Ok(permit) => permit,
                 Err(abort) => return gate.abort_outcome(abort, false),
             };
-            if let Err(abort) = ctx.check_gate() {
-                return gate.abort_outcome(abort, false);
+            if let crate::sandbox_bridge::ImportEntry::File { file, .. } = &mut file_data.entry
+                && file.seal_for_delivery().is_err()
+            {
+                return ExecutorOutcome::Failed {
+                    cause: "transfer.import staging seal failed".to_string(),
+                    residue: FailureResidue::None,
+                    detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
+                };
             }
-            let obj_id = object_id.to_string();
-            let ctx_for_import = ctx.clone();
-            enum ImportStep {
-                PreGateAborted(GateAbort),
-                PreGateFailed(&'static str),
-                Succeeded(Value),
-                PostGateUnproved(&'static str),
-            }
-            let result = tokio::task::spawn_blocking(move || -> ImportStep {
-                let sandbox = match coord_guard.prove_incarnation_before(
-                    &file_data.incarnation_id,
-                    Some(file_data.attachment_generation),
-                    ctx_for_import.deadline_at,
-                    Some((&ctx_for_import.cancelled, &ctx_for_import.notify)),
-                ) {
-                    Ok(sandbox) => sandbox.clone(),
-                    Err(_) => {
-                        if let Err(abort) = ctx_for_import.check_gate() {
-                            return ImportStep::PreGateAborted(abort);
-                        }
-                        return ImportStep::PreGateFailed(
-                            "reference.import attachment binding refused",
+            let import_outcome = if let Some(metadata) = provider_binding {
+                let prepared = {
+                    let obj_id = obj_id.clone();
+                    let rel_path = file_data.relative_path.clone();
+                    let entry = file_data.entry;
+                    tokio::task::spawn_blocking(move || {
+                        let res = plan.prepare_static_provider_off_lock(
+                            &obj_id,
+                            &rel_path,
+                            &entry,
+                            metadata.as_value(),
                         );
+                        (plan, res)
+                    })
+                    .await
+                };
+                match prepared {
+                    Ok((plan, Ok((mut binding, material, byte_length)))) => {
+                        let cas = plan.prove.cas.clone();
+                        let committed = {
+                            let mut coord_guard = coordinator.lock().await;
+                            coord_guard.commit_static_provider_evidence(
+                                &cas,
+                                &mut binding,
+                                &material,
+                            )
+                        };
+                        match committed {
+                            Ok(prior) => {
+                                let rel_path = file_data.relative_path.clone();
+                                let ctx_for_import = ctx.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    plan.activate_static_provider_off_lock(
+                                        &rel_path,
+                                        byte_length,
+                                        &prior,
+                                        &binding,
+                                        material,
+                                        permit.deadline_at,
+                                        &ctx_for_import.cancelled,
+                                        &ctx_for_import.notify,
+                                    )
+                                })
+                                .await
+                            }
+                            Err(reason) => Ok(ImportOffLockOutcome::Unproved(reason)),
+                        }
                     }
-                };
-                // Single TransferImportGate right before sealing & mutating Sandbox write (G2, G3).
-                let permit = match gate.enter(&ctx_for_import) {
-                    Ok(permit) => permit,
-                    Err(abort) => return ImportStep::PreGateAborted(abort),
-                };
-                if let crate::sandbox_bridge::ImportEntry::File { file, .. } = &mut file_data.entry
-                    && file.seal_for_delivery().is_err()
-                {
-                    return ImportStep::PreGateFailed("transfer.import staging seal failed");
+                    Ok((_, Err(reason))) => Ok(ImportOffLockOutcome::Unproved(reason)),
+                    Err(err) => Err(err),
                 }
-                let import_outcome = if let Some(metadata) = provider_binding {
-                    coord_guard.import_static_provider_before(
-                        &sandbox,
-                        &obj_id,
-                        &file_data.relative_path,
-                        &file_data.entry,
-                        metadata.as_value(),
-                        permit.deadline_at,
-                        &ctx_for_import.cancelled,
-                        &ctx_for_import.notify,
-                    )
-                } else {
-                    match coord_guard.import_reference_cancellable_before(
-                        &sandbox,
+            } else {
+                let ctx_for_import = ctx.clone();
+                tokio::task::spawn_blocking(move || {
+                    plan.import_reference_off_lock(
                         &obj_id,
                         &file_data.slot,
                         &file_data.relative_path,
@@ -2179,50 +2609,40 @@ async fn run_transfer_object(
                         permit.deadline_at,
                         &ctx_for_import.cancelled,
                         &ctx_for_import.notify,
-                    ) {
-                        Ok(carriage) => match carriage.complete() {
-                            Ok(reference) => {
-                                let mut out = serde_json::json!({
-                                    "byteLength": carriage.byte_length(),
-                                    "reference": reference,
-                                });
-                                if matches!(
-                                    file_data.slot.as_str(),
-                                    "runtime-credential" | "runtime-credential-replace"
-                                ) {
-                                    out["credentialProtection"] = serde_json::json!({
-                                        "ephemeral": true,
-                                        "outsideRetainedStorage": true,
-                                        "excludedFromCapture": true,
-                                        "excludedFromExport": true
-                                    });
-                                }
-                                Ok(out)
-                            }
-                            Err(reason) => Err(reason),
-                        },
-                        Err(reason) => Err(reason),
-                    }
-                };
-                match import_outcome {
-                    Ok(value) => ImportStep::Succeeded(value),
-                    Err(reason) => ImportStep::PostGateUnproved(reason),
+                    )
+                })
+                .await
+            };
+            match import_outcome {
+                Ok(ImportOffLockOutcome::Succeeded(value)) => {
+                    ExecutorOutcome::Succeeded { result: value }
                 }
-            })
-            .await;
-            match result {
-                Ok(ImportStep::PreGateAborted(abort)) => EffectGate::new(true).abort_outcome(abort, false),
-                Ok(ImportStep::PreGateFailed(reason)) => ExecutorOutcome::Failed {
-                    cause: reason.to_string(),
-                    residue: FailureResidue::None,
-                    detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
-                },
-                Ok(ImportStep::Succeeded(value)) => ExecutorOutcome::Succeeded { result: value },
-                Ok(ImportStep::PostGateUnproved(reason)) => ExecutorOutcome::Unknown {
+                Ok(ImportOffLockOutcome::Unproved(reason)) => ExecutorOutcome::Unknown {
                     what: reason.to_string(),
                     inspection: "inspect_sandbox_state".to_string(),
                     detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
                 },
+                Ok(ImportOffLockOutcome::FailedNeedsCleanup) => {
+                    let cleaned = stop_after_file_failure_off_lock(
+                        &coordinator,
+                        &incarnation_id,
+                        &physical_epoch,
+                        &sandbox_name,
+                        permit.deadline_at,
+                        ctx,
+                    )
+                    .await;
+                    let reason = if cleaned {
+                        REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE
+                    } else {
+                        "reference.import failed or unknown"
+                    };
+                    ExecutorOutcome::Unknown {
+                        what: reason.to_string(),
+                        inspection: "inspect_sandbox_state".to_string(),
+                        detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
+                    }
+                }
                 Err(_) => ExecutorOutcome::Unknown {
                     what: "transfer.import worker task panicked".to_string(),
                     inspection: "inspect_sandbox_state".to_string(),
@@ -2304,39 +2724,56 @@ async fn run_transfer_object(
                     };
                 }
             };
-            let mut coordinator = match ctx.lock_coordinator(&coordinator).await {
-                Ok(guard) => guard,
-                Err(abort) => return gate.abort_outcome(abort, false),
+            let (export_plan, permit) = {
+                let coord_guard = match ctx.lock_coordinator(&coordinator).await {
+                    Ok(guard) => guard,
+                    Err(abort) => return gate.abort_outcome(abort, false),
+                };
+                let permit = match gate.enter(ctx) {
+                    Ok(permit) => permit,
+                    Err(abort) => return gate.abort_outcome(abort, false),
+                };
+                match coord_guard.plan_transfer_export(&incarnation_id, ctx.exec_id) {
+                    Ok(plan) => (plan, permit),
+                    Err(reason_code) => {
+                        return ExecutorOutcome::Succeeded {
+                            result: serde_json::json!({
+                                "state": "refused",
+                                "reasonCode": reason_code
+                            }),
+                        };
+                    }
+                }
             };
-            let permit = match gate.enter(ctx) {
-                Ok(permit) => permit,
-                Err(abort) => return gate.abort_outcome(abort, false),
-            };
+            let physical_epoch = export_plan.prove.physical_epoch.clone();
             let obj_id = object_id.to_string();
             let slot_clone = slot.clone();
             let rel_clone = relative_path.clone();
+            let native_for_export = native_name.clone();
             let ctx_for_export = ctx.clone();
             enum LocalExportOutcome {
                 Retained(crate::sandbox_bridge::RetainedExportResult),
                 Absent,
                 Refused(&'static str),
+                NeedsCleanup(&'static str),
+                Aborted,
             }
             let exported = tokio::task::spawn_blocking(move || {
+                let coordinator = export_plan;
                 let proved = coordinator
-                    .prove_incarnation_before(
-                        &incarnation_id,
-                        None,
+                    .prove
+                    .prove_before(
                         permit.deadline_at,
                         Some((&ctx_for_export.cancelled, &ctx_for_export.notify)),
                     )
-                    .is_ok_and(|sandbox| sandbox.name == native_name);
+                    .is_ok_and(|sandbox| sandbox.name == native_for_export);
                 if !proved {
                     return Ok(LocalExportOutcome::Refused("binding_conflict"));
                 }
                 let request = FileEffectRequest {
                     artifact_submission: live,
                     request_id: obj_id,
-                    sandbox_id: native_name,
+                    sandbox_id: native_for_export,
                     slot: slot_clone,
                     relative_path: PathBuf::from(&rel_clone),
                     sha256: String::new(),
@@ -2348,12 +2785,23 @@ async fn run_transfer_object(
                     &request,
                     terminal_barrier_proved.unwrap_or(false),
                     final_status_accepted.unwrap_or(false),
+                    permit.deadline_at,
+                    Some((&ctx_for_export.cancelled, &ctx_for_export.notify)),
                 ) {
-                    Ok(Some(retained)) => Ok(LocalExportOutcome::Retained(retained)),
-                    Ok(None) => Ok(LocalExportOutcome::Absent),
-                    Err("artifact_file_not_regular") if live => {
+                    Ok(ExportOffLockOutcome::Retained(retained)) => {
+                        Ok(LocalExportOutcome::Retained(retained))
+                    }
+                    Ok(ExportOffLockOutcome::Absent) => Ok(LocalExportOutcome::Absent),
+                    Ok(ExportOffLockOutcome::NotRegular) if live => {
                         Ok(LocalExportOutcome::Refused("artifact_file_not_regular"))
                     }
+                    Ok(ExportOffLockOutcome::NotRegular) => {
+                        Ok(LocalExportOutcome::NeedsCleanup("file.export failed or unknown"))
+                    }
+                    Ok(ExportOffLockOutcome::NeedsCleanup(error)) => {
+                        Ok(LocalExportOutcome::NeedsCleanup(error))
+                    }
+                    Ok(ExportOffLockOutcome::Aborted) => Ok(LocalExportOutcome::Aborted),
                     Err(error) => Err(error),
                 }
             })
@@ -2365,6 +2813,33 @@ async fn run_transfer_object(
                 Ok(Ok(LocalExportOutcome::Refused(reason_code))) => ExecutorOutcome::Succeeded {
                     result: serde_json::json!({ "state": "refused", "reasonCode": reason_code }),
                 },
+                Ok(Ok(LocalExportOutcome::Aborted)) => {
+                    if let Err(abort) = ctx.check_gate() {
+                        gate.abort_outcome(abort, false)
+                    } else {
+                        ExecutorOutcome::Failed {
+                            cause: "file.export failed or unknown".to_string(),
+                            residue: FailureResidue::None,
+                            detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
+                        }
+                    }
+                }
+                Ok(Ok(LocalExportOutcome::NeedsCleanup(reason))) => {
+                    let _ = stop_after_file_failure_off_lock(
+                        &coordinator,
+                        &incarnation_id,
+                        &physical_epoch,
+                        &native_name,
+                        permit.deadline_at,
+                        ctx,
+                    )
+                    .await;
+                    ExecutorOutcome::Failed {
+                        cause: reason.to_string(),
+                        residue: FailureResidue::None,
+                        detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
+                    }
+                }
                 Ok(Ok(LocalExportOutcome::Retained(retained))) => {
                     if let Err(abort) = ctx.check_gate() {
                         return gate.abort_outcome(abort, false);
@@ -2507,17 +2982,56 @@ async fn run_transfer_object(
                 }
             };
             drop(collect_input);
-            let mut coord_guard = match ctx.lock_coordinator(&coordinator).await {
-                Ok(guard) => guard,
-                Err(abort) => return gate.abort_outcome(abort, false),
+            let collect_plan = {
+                let coord_guard = match ctx.lock_coordinator(&coordinator).await {
+                    Ok(guard) => guard,
+                    Err(abort) => return gate.abort_outcome(abort, false),
+                };
+                let permit = match gate.enter(ctx) {
+                    Ok(permit) => permit,
+                    Err(abort) => return gate.abort_outcome(abort, false),
+                };
+                let native_name = match openshell_address::sandbox_name(&sandbox_id) {
+                    Ok(name) => name,
+                    Err(_) => {
+                        return ExecutorOutcome::Succeeded {
+                            result: serde_json::json!({
+                                "requestId": object_id,
+                                "outcome": "effect_failed"
+                            }),
+                        };
+                    }
+                };
+                match coord_guard.plan_transfer_collect(
+                    &native_name,
+                    &storage_ref,
+                    &scope_digest,
+                    attachment_generation,
+                    ctx.exec_id,
+                ) {
+                    Ok(plan) => (plan, permit),
+                    Err(_) => {
+                        return ExecutorOutcome::Succeeded {
+                            result: serde_json::json!({
+                                "requestId": object_id,
+                                "outcome": "effect_failed"
+                            }),
+                        };
+                    }
+                }
             };
-            if let Err(abort) = gate.enter(ctx) {
-                return gate.abort_outcome(abort, false);
-            }
+            let (collect_plan, permit) = collect_plan;
             let obj_id = object_id.to_string();
+            let ctx_for_collect = ctx.clone();
             let collected = tokio::task::spawn_blocking(move || {
                 // Ephemeral checkValues drop immediately when validated_input exits scope (R6).
-                workspace_collect::execute_collect(&mut coord_guard, &obj_id, &validated_input)
+                workspace_collect::execute_collect_with_plan(
+                    &collect_plan,
+                    &obj_id,
+                    &validated_input,
+                    permit.deadline_at,
+                    Some((&ctx_for_collect.cancelled, &ctx_for_collect.notify)),
+                )
             })
             .await;
             match collected {

@@ -455,6 +455,7 @@ fn validate_collect_value(value: &serde_json::Value) -> Result<CollectCommand, &
 ///
 /// Failures, including a missing worktree or an unavailable Git binary, become
 /// the two-member `effect_failed` result. The scan does not start for an invalid command.
+#[cfg(test)]
 pub fn execute_collect(
     coordinator: &crate::epoch_coordinator::EpochCoordinator,
     request_id: &str,
@@ -484,6 +485,58 @@ pub fn execute_collect(
     };
     let store = store_directory(
         coordinator.collection_scan_root(),
+        &command.storage_ref,
+        &resolved.volume_ref,
+        &command.work_slot,
+    );
+    let mut collector = match WorkspaceCollector::open_with_fd_started(
+        &git_bin,
+        &store,
+        resolved.worktree,
+        started,
+    ) {
+        Ok(collector) => collector,
+        Err(()) => return effect_failed(request_id),
+    };
+    collector.started = started;
+    collector.collect(&command)
+}
+
+/// Runs the production collection scan completely off-lock using a by-value `CollectPlan` snapshot (C6).
+pub(crate) fn execute_collect_with_plan(
+    plan: &crate::epoch_coordinator::CollectPlan,
+    request_id: &str,
+    input: &serde_json::Value,
+    deadline: Instant,
+    cancel: Option<(&std::sync::atomic::AtomicBool, &tokio::sync::Notify)>,
+) -> WorkspaceCollectDelivery {
+    let started = Instant::now();
+    let mut command = match validate_collect_value(input) {
+        Ok(command) if command.request_id == request_id => command,
+        _ => return effect_failed(request_id),
+    };
+    let Ok(name) = crate::openshell_address::sandbox_name(&command.sandbox_id) else {
+        return effect_failed(request_id);
+    };
+    command.sandbox_id = name;
+    if !plan
+        .prove
+        .prove_before(deadline, cancel)
+        .is_ok_and(|sandbox| sandbox.name == command.sandbox_id)
+    {
+        return effect_failed(request_id);
+    }
+    let resolved = match plan.persistent_volumes.resolve_collection(&command) {
+        Ok(resolved) => resolved,
+        Err(_) => return effect_failed(request_id),
+    };
+    command.native_provider_values = plan.native_provider_values.clone();
+    let git_bin = match pinned_git() {
+        Ok(path) => path,
+        Err(()) => return effect_failed(request_id),
+    };
+    let store = store_directory(
+        &plan.collection_scan_root,
         &command.storage_ref,
         &resolved.volume_ref,
         &command.work_slot,

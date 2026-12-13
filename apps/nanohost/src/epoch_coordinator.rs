@@ -38,10 +38,11 @@ use crate::image_acquisition::{
 };
 use crate::image_store::{ImageStore, StoreError};
 use crate::nanocore_session::OuterRouteProjection;
+#[cfg(test)]
+use crate::openshell_client::LifecycleEffectKind;
 use crate::openshell_client::{
-    HarnessTaskHandles, IncarnationCreate, IncarnationCreateFailure, LifecycleEffectKind,
-    LifecycleEffectRequest, LifecycleEffectResult, NanoHostOpenShellClient, WorkerBootstrapMonitor,
-    WorkerBootstrapRequest,
+    HarnessTaskHandles, IncarnationCreate, IncarnationCreateFailure, LifecycleEffectRequest,
+    LifecycleEffectResult, NanoHostOpenShellClient, WorkerBootstrapMonitor, WorkerBootstrapRequest,
 };
 use crate::openshell_release;
 use crate::persistent_volume::{PersistentVolumeStore, StorageAttachmentRequest, StorageMount};
@@ -1993,37 +1994,43 @@ pub(crate) struct EpochIncarnationBindings {
 }
 
 /// Stop refusals before observation or at the terminal Epoch boundary.
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) enum StopIncarnationError {
     /// The request cannot act on the admitted original.
     Refused,
     /// The original remains unproved and the Epoch must end without a Stop result.
+    #[allow(dead_code)]
     Epoch(EpochFault),
 }
 
 /// One Epoch-local original reservation, held even when the provider reply is lost.
 #[derive(Clone)]
-struct SandboxIncarnation {
-    id: String,
-    original_request: String,
-    attempt: String,
-    storage: StorageAttachmentRequest,
-    native_id: Option<String>,
-    stop_deadline: Option<Instant>,
+pub(crate) struct SandboxIncarnation {
+    pub(crate) id: String,
+    pub(crate) original_request: String,
+    pub(crate) attempt: String,
+    pub(crate) storage: StorageAttachmentRequest,
+    pub(crate) native_id: Option<String>,
+    pub(crate) stop_deadline: Option<Instant>,
+    /// Monotonic `exec_id` currently executing an off-lock mutation on this incarnation (C6 CAS).
+    pub(crate) owner_exec_id: Option<u64>,
 }
 
 #[derive(Default)]
-struct IncarnationResources {
-    sandbox: Option<SandboxRef>,
-    bridge: Option<OpenSandboxBridge>,
-    bootstrap: Option<WorkerBootstrapMonitor>,
-    credentials: Option<crate::credential_carrier::CredentialCarrier>,
-    providers: Vec<crate::openshell_provider_delivery::StaticProviderBinding>,
+pub(crate) struct IncarnationResources {
+    pub(crate) sandbox: Option<SandboxRef>,
+    pub(crate) bridge: Option<OpenSandboxBridge>,
+    pub(crate) bootstrap: Option<WorkerBootstrapMonitor>,
+    pub(crate) credentials: Option<Arc<Mutex<crate::credential_carrier::CredentialCarrier>>>,
+    pub(crate) providers: Vec<crate::openshell_provider_delivery::StaticProviderBinding>,
 }
 
+#[cfg(test)]
 const INCARNATION_STOP_ALLOWANCE: Duration = Duration::from_secs(90);
 
 /// The Create either bound a ready resident or proved and cleaned up a rejection.
+#[cfg(test)]
 pub(crate) enum ReservedCreate {
     Ready,
     Rejected,
@@ -2342,6 +2349,47 @@ impl EpochMemberMonitor {
         }
     }
 
+    /// Non-blocking liveness check for pure in-memory coordinator critical sections (C6).
+    /// Returns any monitor worker handle to join after releasing the coordinator lock.
+    fn check_liveness_nonblocking(&mut self) -> Result<(), (EpochFault, Option<JoinHandle<()>>)> {
+        let mut detached_worker = if self.member_failure_signal.is_failed() {
+            self.worker.take()
+        } else {
+            None
+        };
+        let fault = match self.member_failure.try_recv() {
+            Ok(fault) => Some(fault),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(EpochFault::MemberExited(Some(MemberFailure::new(
+                    MemberFailureSubject::Unknown,
+                    MemberObservation::ProofUnavailable(MemberProofKind::MonitorDisconnected),
+                ))))
+            }
+            Err(mpsc::TryRecvError::Empty) => Self::watched_task_failure(&self.harness_tasks)
+                .map(|failure| EpochFault::MemberExited(Some(failure))),
+        };
+        if let Some(fault) = fault {
+            if let Some(worker) = self.request_fence_detached(fault.clone()) {
+                detached_worker = Some(worker);
+            }
+            let reported = self.member_failure.try_recv().unwrap_or(fault);
+            return Err((reported, detached_worker));
+        }
+        if let Some(worker) = detached_worker {
+            return Err((EpochFault::MemberExited(None), Some(worker)));
+        }
+        Ok(())
+    }
+
+    /// Requests one export-before-fence without blocking inside the coordinator critical section (C6).
+    fn request_fence_detached(&mut self, fault: EpochFault) -> Option<JoinHandle<()>> {
+        if let Some(inspection) = &self.inspection {
+            inspection.close();
+        }
+        let _ = self.fence.try_send(Some(fault));
+        self.worker.take()
+    }
+
     /// Joins the existing fence before a completed local effect can publish its result.
     fn check_liveness(&mut self) -> Result<(), EpochFault> {
         // The monitor publishes the fence before it can finish cleanup and send the fault.
@@ -2451,6 +2499,7 @@ fn observe_fresh_writer_renewal(
 }
 
 /// Existing lifecycle state with optional delete-only, host-observed diagnostics.
+#[cfg(test)]
 pub struct LifecycleEffectOutput {
     /// Unchanged lifecycle result state.
     pub state: String,
@@ -2938,8 +2987,14 @@ impl EpochCoordinator {
                     .live_sandboxes
                     .get(&entry.id)
                     .and_then(|resources| resources.credentials.as_ref());
-                let expected_mounts = entry.storage.targets.len()
-                    + carrier.map_or(0, |carrier| carrier.mounts().len());
+                let (carrier_mounts_len, carrier_mounts_ok) = match carrier {
+                    Some(carrier) => match carrier.lock() {
+                        Ok(guard) => (guard.mounts().len(), guard.verify_mounts(&item.mounts).is_ok()),
+                        Err(_) => (0, false),
+                    },
+                    None => (0, true),
+                };
+                let expected_mounts = entry.storage.targets.len() + carrier_mounts_len;
                 let reported_mounts = rows
                     .iter()
                     .filter_map(|row| row["Source"].as_str())
@@ -2958,7 +3013,7 @@ impl EpochCoordinator {
                     && volumes == entry.storage.targets.len()
                     && actual_mounts.len() == expected_mounts
                     && actual_mounts == reported_mounts
-                    && carrier.is_none_or(|carrier| carrier.verify_mounts(&item.mounts).is_ok())
+                    && carrier_mounts_ok
                 {
                     candidates.push(LiveCandidate {
                         id: entry.id.clone(),
@@ -3085,11 +3140,22 @@ impl EpochCoordinator {
     }
 
     /// Reserves the original incarnation before the first attachment or provider effect.
+    #[cfg(test)]
     pub(crate) fn reserve_incarnation(
         &mut self,
         id: &str,
         request: &LifecycleEffectRequest,
         storage: &StorageAttachmentRequest,
+    ) -> Result<(), crate::openshell_address::AddressError> {
+        self.reserve_incarnation_with_owner(id, request, storage, None)
+    }
+
+    fn reserve_incarnation_with_owner(
+        &mut self,
+        id: &str,
+        request: &LifecycleEffectRequest,
+        storage: &StorageAttachmentRequest,
+        owner_exec_id: Option<u64>,
     ) -> Result<(), crate::openshell_address::AddressError> {
         use crate::openshell_address::{AddressError, BoundAddress, IncarnationRow};
 
@@ -3124,6 +3190,7 @@ impl EpochCoordinator {
             storage: storage.clone(),
             native_id: None,
             stop_deadline: None,
+            owner_exec_id,
         };
         let bindings = self
             .incarnation_bindings_mut()
@@ -3134,6 +3201,7 @@ impl EpochCoordinator {
     }
 
     /// Unwinds only the original admission after a definite no-Sandbox result.
+    #[cfg(test)]
     pub(crate) fn retire_unmaterialized_incarnation(&mut self, request: &LifecycleEffectRequest) {
         let matching_id = self.incarnation_bindings().and_then(|bindings| {
             bindings
@@ -3214,6 +3282,7 @@ impl EpochCoordinator {
     }
 
     /// Creates the exact original once bounded by `deadline` and optional `cancel` (G4, G8).
+    #[cfg(test)]
     pub(crate) fn create_reserved_incarnation_before(
         &mut self,
         request: &LifecycleEffectRequest,
@@ -3245,11 +3314,12 @@ impl EpochCoordinator {
             ingress.admit(request.sandbox_id())?;
         }
         if let Some(path) = &projection
-            && let Some(carrier) = self.live_sandboxes.get_mut(&id)
-                .and_then(|row| row.credentials.as_mut())
+            && let Some(carrier) = self.live_sandboxes.get(&id)
+                .and_then(|row| row.credentials.as_ref())
             && let Some(first) = mounts.iter().position(|mount| mount.credential.is_some())
+            && let Ok(mut guard) = carrier.lock()
         {
-            carrier.record_projection(path.clone(), first);
+            guard.record_projection(path.clone(), first);
         }
         if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst)) || Instant::now() >= deadline
         {
@@ -3349,7 +3419,12 @@ impl EpochCoordinator {
                     ))
             })
             .ok_or("credential mount proof unavailable")
-            .and_then(|rows| carrier.verify_mounts(&rows))
+            .and_then(|rows| {
+                carrier
+                    .lock()
+                    .map_err(|_| "credential carrier unavailable")?
+                    .verify_mounts(&rows)
+            })
             .is_err()
         });
         #[cfg(test)]
@@ -3363,6 +3438,7 @@ impl EpochCoordinator {
     }
 
     /// Selects the exact admitted row before reading its provider's live native identity.
+    #[cfg(test)]
     pub(crate) fn prove_incarnation(
         &self,
         id: &str,
@@ -3377,6 +3453,7 @@ impl EpochCoordinator {
     }
 
     /// Selects the exact admitted row and inspects its provider bounded by `deadline` and `cancel` (G4, G8).
+    #[cfg(test)]
     pub(crate) fn prove_incarnation_before(
         &self,
         id: &str,
@@ -3431,6 +3508,7 @@ impl EpochCoordinator {
     }
 
     /// Selects the original once and closes admission before observing physical absence.
+    #[cfg(test)]
     pub(crate) fn stop_incarnation(
         &mut self,
         id: &str,
@@ -3447,6 +3525,7 @@ impl EpochCoordinator {
     }
 
     /// Selects the original once and runs Stop/re-proof strictly within `stop_deadline` and `cancel` (G4, G8).
+    #[cfg(test)]
     pub(crate) fn stop_incarnation_before(
         &mut self,
         id: &str,
@@ -3489,6 +3568,7 @@ impl EpochCoordinator {
             .map(|entry| &entry.storage)
     }
 
+    #[cfg(test)]
     fn stop_selected_incarnation(
         &mut self,
         id: &str,
@@ -3597,12 +3677,14 @@ impl EpochCoordinator {
     }
 
     /// Enters the Delete failure owner without constructing a Stop result.
+    #[cfg(test)]
     fn fence_unproved_stop(&mut self) -> StopIncarnationError {
         let fault = EpochFault::DeleteOutcomeUncertain;
         let _ = self.settle::<()>(Err(fault.clone()));
         StopIncarnationError::Epoch(fault)
     }
 
+    #[cfg(test)]
     fn stop_original(
         &mut self,
         original: &SandboxIncarnation,
@@ -3705,15 +3787,21 @@ impl EpochCoordinator {
         }
         let resources = self.live_sandboxes.get_mut(&original.id);
         if let Some(carrier) = resources.as_ref().and_then(|row| row.credentials.as_ref()) {
-            carrier.withdraw_sources()?;
+            carrier
+                .lock()
+                .map_err(|_| "credential carrier unavailable")?
+                .withdraw_sources()?;
         }
         containers.kill_join(deadline)?;
         if let Some(resources) = resources {
             if let Some(monitor) = resources.bootstrap.take() {
                 monitor.discard_after_sandbox_deletion();
             }
-            if let Some(carrier) = &mut resources.credentials {
-                carrier.remove_after_absence()?;
+            if let Some(carrier) = &resources.credentials {
+                carrier
+                    .lock()
+                    .map_err(|_| "credential carrier unavailable")?
+                    .remove_after_absence()?;
                 resources.credentials = None;
             }
         }
@@ -3752,6 +3840,7 @@ impl EpochCoordinator {
         Ok(resource_summary)
     }
 
+    #[cfg(test)]
     fn prove_stopped_incarnation(
         &self,
         original: &SandboxIncarnation,
@@ -4219,6 +4308,7 @@ impl EpochCoordinator {
     }
 
     /// Resolves the retained Volume and exact writer generation before accepting collection.
+    #[cfg(test)]
     fn require_collection_incarnation(
         &self,
         command: &crate::workspace_collect::CollectCommand,
@@ -4240,6 +4330,7 @@ impl EpochCoordinator {
     }
 
     /// Proves live-epoch identity before the storage owner opens worker-controlled children.
+    #[cfg(test)]
     pub fn resolve_collection(
         &self,
         command: &crate::workspace_collect::CollectCommand,
@@ -4250,6 +4341,7 @@ impl EpochCoordinator {
 
     /// Borrows only this live Sandbox's raw-frame Provider deny-list for native capture.
     /// Missing evidence refuses collection; these values never enter a command projection.
+    #[cfg(test)]
     pub(crate) fn provider_capture_check_values(
         &self,
         command: &crate::workspace_collect::CollectCommand,
@@ -4293,24 +4385,8 @@ impl EpochCoordinator {
         })
     }
 
-    /// Removes the writer prepared before a Create that never entered the Gateway.
-    pub(crate) fn release_unsubmitted_storage(
-        &mut self,
-        sandbox_id: &str,
-        request: &StorageAttachmentRequest,
-    ) -> Result<(), &'static str> {
-        let id = self.incarnation_id_for_name(sandbox_id)
-            .ok_or("unsubmitted Create reservation unavailable")?;
-        if self.live_sandboxes.get(id).is_none_or(|row| {
-            row.sandbox.is_some() || row.credentials.is_some()
-        }) {
-            return Err("unsubmitted Create writer absence unproved");
-        }
-        self.persistent_volumes
-            .release_unsubmitted_writer(&WriterAbsenceProof(Some(sandbox_id)), request)
-    }
-
     /// Verifies the selected image and prepares one exact retained attachment.
+    #[cfg(test)]
     pub fn prepare_storage(
         &mut self,
         sandbox_id: &str,
@@ -4347,47 +4423,6 @@ impl EpochCoordinator {
         self.persistent_volumes.attach(sandbox_id, request, &layout)
     }
 
-    /// Prepares transient credential sources only after retained image seeding.
-    pub fn prepare_credentials(
-        &mut self,
-        sandbox_id: &str,
-        image_digest: &str,
-        bindings: Vec<crate::credential_carrier::CredentialBinding>,
-        mounts: &mut Vec<StorageMount>,
-    ) -> Result<(), &'static str> {
-        let id = self.incarnation_id_for_name(sandbox_id)
-            .ok_or("credential carrier reservation unavailable")?.to_owned();
-        if self.live_sandboxes.get(&id).is_none_or(|row| {
-            row.sandbox.is_some() || row.credentials.is_some()
-        }) {
-            return Err("credential carrier already bound");
-        }
-        if bindings.is_empty() {
-            return Ok(());
-        }
-        let layout = self.persistent_volumes.inspect_image(image_digest)?;
-        let points = self
-            .persistent_volumes
-            .prepare_credential_targets(mounts, &bindings, layout.uid, layout.gid)?;
-        let namespace = self
-            .monitor
-            .mount_namespace
-            .clone()
-            .ok_or("credential backend mount domain unavailable")?;
-        let carrier = crate::credential_carrier::CredentialCarrier::create_in_namespace(
-            namespace,
-            &self.run_root,
-            sandbox_id,
-            bindings,
-            layout.uid,
-            layout.gid,
-            points,
-        )?;
-        mounts.extend(carrier.mounts());
-        self.live_sandboxes.get_mut(&id).expect("original reservation").credentials = Some(carrier);
-        Ok(())
-    }
-
     /// Removal follows exact native absence. A failure enters the existing Epoch fence.
     #[cfg(test)]
     fn remove_credentials_after_absence(&mut self) -> Result<(), EpochFault> {
@@ -4417,6 +4452,7 @@ impl EpochCoordinator {
     }
 
     /// Inspects one exact association without creating or mounting it.
+    #[cfg(test)]
     pub fn inspect_storage(
         &self,
         storage_ref: &str,
@@ -4424,16 +4460,6 @@ impl EpochCoordinator {
     ) -> serde_json::Value {
         self.persistent_volumes
             .inspect(storage_ref, attachment_generation)
-    }
-
-    /// Purges one exact detached association through the local partial-removal fence.
-    pub fn purge_storage(
-        &mut self,
-        storage_ref: &str,
-        attachment_generation: u64,
-    ) -> serde_json::Value {
-        self.persistent_volumes
-            .purge(storage_ref, attachment_generation)
     }
 
     /// The original shim starts once. Reconnection reuses the live route projection.
@@ -4457,52 +4483,6 @@ impl EpochCoordinator {
             return true;
         }
         self.live_sandboxes.keys().any(|id| self.has_live_incarnation_bridge(id))
-    }
-
-    /// Opens or closes only the route and bootstrap for the proved owner of this request.
-    pub(crate) fn execute_incarnation_bridge(
-        &mut self,
-        id: &str,
-        request: &LifecycleEffectRequest,
-        mut bootstrap: Option<WorkerBootstrapRequest>,
-    ) -> Result<LifecycleEffectOutput, &'static str> {
-        let row = self.live_sandboxes.get_mut(id).ok_or("bridge incarnation unavailable")?;
-        let sandbox = row.sandbox.as_ref().filter(|sandbox| sandbox.name == request.sandbox_id())
-            .ok_or("bridge incarnation unavailable")?;
-        let bridge = match request.kind() {
-            LifecycleEffectKind::OpenBridge if row.bridge.is_none() && row.bootstrap.is_none() => {
-                bootstrap.as_mut().ok_or("bridge bootstrap unavailable")?
-                    .sandbox_id.clone_from(&sandbox.id);
-                None
-            }
-            LifecycleEffectKind::CloseBridge if bootstrap.is_none() => {
-                Some(row.bridge.take().ok_or("bridge incarnation unavailable")?)
-            }
-            _ => return Err("bridge original already owns its bootstrap"),
-        };
-        let routes = bootstrap.as_ref().map(|_| self.route_projection.clone());
-        let outcome = tokio::task::block_in_place(|| {
-            self.runtime.block_on(self.client.execute_lifecycle_effect(
-                request,
-                #[cfg(test)]
-                None,
-                bridge, bootstrap, routes,
-                #[cfg(test)]
-                None,
-            ))
-        }).map_err(|_| "bridge result unavailable")?;
-        let state = match outcome {
-            LifecycleEffectResult::BridgeOpened { bridge, exec_monitor } => {
-                let ready = harness_bridge_is_live(Some(&bridge), Some(&exec_monitor));
-                row.bridge = Some(bridge);
-                row.bootstrap = Some(exec_monitor);
-                if !ready { return Err("bridge result unavailable"); }
-                "open"
-            }
-            LifecycleEffectResult::BridgeClosed => "closed",
-            _ => return Err("bridge result conflicts with its original"),
-        };
-        Ok(LifecycleEffectOutput { state: state.to_owned(), resource_summary: None })
     }
 
     /// Settles one definite native Sandbox deletion before releasing retained state.
@@ -4815,6 +4795,7 @@ impl EpochCoordinator {
     }
 
     /// Applies the normal stop owner only to the bound resident the file operation reached.
+    #[cfg(test)]
     fn stop_after_file_failure(&mut self, sandbox: &SandboxRef) -> bool {
         let Some(original) = self.incarnation_id_for_name(&sandbox.name)
             .and_then(|id| self.incarnation_bindings()?.admitted_slots.get(id))
@@ -4829,6 +4810,7 @@ impl EpochCoordinator {
     }
 
     /// Classifies import failure only after the exact Sandbox cleanup has settled.
+    #[cfg(test)]
     fn cleanup_failed_reference_import(&mut self, sandbox: &SandboxRef) -> &'static str {
         if self.stop_after_file_failure(sandbox) {
             REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE
@@ -4837,234 +4819,14 @@ impl EpochCoordinator {
         }
     }
 
-    /// Consumes sealed private material without creating any Worker-readable file.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn import_static_provider_before(
-        &mut self,
-        sandbox: &SandboxRef,
-        request_id: &str,
-        relative_path: &Path,
-        entry: &crate::sandbox_bridge::ImportEntry,
-        metadata: &serde_json::Value,
-        deadline: Instant,
-        cancelled: &AtomicBool,
-        notify: &tokio::sync::Notify,
-    ) -> Result<serde_json::Value, &'static str> {
-        use crate::openshell_provider::ProviderRefusal;
-        let mut binding = crate::openshell_provider_delivery::prepare_static_binding(metadata)
-            .map_err(|_| "reference.import Provider intent invalid")?;
-        if metadata.get("expectedReceiptId").is_some() {
-            return Err("reference.import Provider replacement unavailable");
-        }
-        let file = match entry {
-            crate::sandbox_bridge::ImportEntry::File {
-                executable: false,
-                file,
-            } if file.length() > 0 && file.length() <= 1024 * 1024 => file,
-            _ => return Err("reference.import Provider carriage invalid"),
-        };
-        let request = FileEffectRequest {
-            artifact_submission: false,
-            request_id: request_id.into(),
-            sandbox_id: sandbox.name.clone(),
-            slot: "runtime-credential".into(),
-            relative_path: relative_path.to_path_buf(),
-            sha256: file.digest().into(),
-            byte_length: file.length(),
-            kind: FileEffectKind::ImportReference { executable: false },
-            presence: FileEffectPresence::Required,
-        };
-        request
-            .validate()
-            .map_err(|_| "reference.import Provider address invalid")?;
-        let mut source = read_import_staging(file, &request)
-            .map_err(|_| "reference.import Provider sealed body invalid")?;
-        let mut bytes = vec![0_u8; file.length() as usize];
-        std::io::Read::read_exact(&mut source, &mut bytes)
-            .map_err(|_| "reference.import Provider body incomplete")?;
-        let material = String::from_utf8(bytes)
-            .map_err(|_| "reference.import Provider material encoding invalid")?;
-        let id = self.incarnation_id_for_name(&sandbox.name).map(str::to_owned);
-        let scoped = id.as_ref().and_then(|id| self.live_sandboxes.get_mut(id));
-        let providers = match scoped {
-            Some(row) => &mut row.providers,
-            #[cfg(test)]
-            None => &mut self.static_provider_bindings,
-            #[cfg(not(test))]
-            None => return Err("reference.import Provider incarnation unavailable"),
-        };
-        let prior = providers.clone();
-        if let Some(existing) = prior
-            .iter()
-            .find(|value| value.provider_name == binding.provider_name)
-        {
-            binding
-                .comparison_values
-                .clone_from(&existing.comparison_values);
-        }
-        if !binding.comparison_values.contains(&material) {
-            if binding.comparison_values.len() >= 8 {
-                return Err("reference.import Provider comparison bound exceeded");
-            }
-            binding.comparison_values.push(material.clone());
-        }
-        // Retain private comparison evidence before any potentially unknown native exposure.
-        // The same Sandbox owner clears it only after absence and private Provider removal.
-        if let Some(existing) = providers.iter_mut()
-            .find(|value| value.provider_name == binding.provider_name)
-        {
-            *existing = binding.clone();
-        } else {
-            providers.push(binding.clone());
-        }
-        if cancelled.load(Ordering::SeqCst) || Instant::now() >= deadline {
-            return Err("reference.import failed or unknown");
-        }
-        let effective = deadline.min(Instant::now() + Duration::from_secs(90));
-        let result = tokio::task::block_in_place(|| {
-            self.runtime.block_on(async {
-                race_cancel_deadline(
-                    self.client
-                        .activate_static_provider(sandbox, &prior, &binding, material),
-                    effective,
-                    Some((cancelled, notify)),
-                )
-                .await
-                .unwrap_or(Err(ProviderRefusal::NativeUnproved))
-            })
-        });
-        match result {
-            Ok(proof) => Ok(
-                serde_json::json!({"byteLength": file.length(), "reference": format!("sandbox://{}/runtime-credential/{}", self.incarnation_id_for_name(&sandbox.name).ok_or("import subject unproved")?, relative_path.display()), "providerProtection": proof}),
-            ),
-            // An unfinished stock write cannot be converted to definite failure by a racing delete.
-            Err(ProviderRefusal::NativeUnproved) => Err("reference.import failed or unknown"),
-            Err(_) => Err(self.cleanup_failed_reference_import(sandbox)),
-        }
-    }
-
-    /// Imports one verified file or directory bounded by `deadline` and cancellable mid-stream (G4, G8).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn import_reference_cancellable_before(
-        &mut self,
-        sandbox: &SandboxRef,
-        request_id: &str,
-        slot: &str,
-        relative_path: &Path,
-        entry: &crate::sandbox_bridge::ImportEntry,
-        deadline: Instant,
-        cancelled: &AtomicBool,
-        notify: &tokio::sync::Notify,
-    ) -> Result<EffectCarriage, &'static str> {
-        if matches!(slot, "runtime-credential" | "runtime-credential-replace") {
-            if cancelled.load(Ordering::SeqCst) || Instant::now() >= deadline {
-                return Err("reference.import failed or unknown");
-            }
-            return self
-                .import_credential(sandbox, request_id, slot, relative_path, entry)
-                .map_err(|_| self.cleanup_failed_reference_import(sandbox));
-        }
-        let (sha256, byte_length, kind) = match entry {
-            crate::sandbox_bridge::ImportEntry::File { executable, file } => (
-                file.digest(),
-                file.length(),
-                FileEffectKind::ImportReference {
-                    executable: *executable,
-                },
-            ),
-            crate::sandbox_bridge::ImportEntry::Directory => {
-                ("", 0, FileEffectKind::ImportDirectory)
-            }
-        };
-        let request = FileEffectRequest {
-            artifact_submission: false,
-            request_id: request_id.to_string(),
-            sandbox_id: sandbox.name.clone(),
-            slot: slot.to_string(),
-            relative_path: relative_path.to_path_buf(),
-            sha256: sha256.to_string(),
-            byte_length,
-            kind,
-            presence: FileEffectPresence::Required,
-        };
-        request
-            .validate()
-            .map_err(|_| "reference.import request rejected")?;
-        let mut source = match entry {
-            crate::sandbox_bridge::ImportEntry::File { file, .. } => {
-                match read_import_staging(file, &request) {
-                    Ok(source) => Some(source),
-                    Err(_) => {
-                        return Err(self.cleanup_failed_reference_import(sandbox));
-                    }
-                }
-            }
-            crate::sandbox_bridge::ImportEntry::Directory => None,
-        };
-        let mut empty_source = std::io::empty();
-        let source: &mut dyn std::io::Read = match source.as_mut() {
-            Some(source) => source,
-            None => &mut empty_source,
-        };
-        let command = match request.helper_command() {
-            Ok(command) => command,
-            Err(_) => {
-                return Err(self.cleanup_failed_reference_import(sandbox));
-            }
-        };
-        let expected = if kind == FileEffectKind::ImportDirectory {
-            String::new()
-        } else {
-            format!("{} {}\n", request.sha256, request.byte_length)
-        };
-        let mut acknowledgement = Vec::new();
-        let result = tokio::task::block_in_place(|| {
-            self.runtime.block_on(race_cancel_deadline(
-                self.client.exec_sandbox_interactive(
-                    &sandbox.name,
-                    &command,
-                    source,
-                    byte_length as usize,
-                    &mut acknowledgement,
-                    expected.len(),
-                ),
-                deadline,
-                Some((cancelled, notify)),
-            ))
-        });
-        match result {
-            Ok(Ok(result))
-                if result.exit_status == 0 && acknowledgement == expected.as_bytes() =>
-            {
-                let carriage = EffectCarriage::reference(
-                    &request.request_id,
-                    &format!(
-                        "sandbox://{}/{}/{}",
-                        self.incarnation_id_for_name(&sandbox.name)
-                            .ok_or("import subject unproved")?,
-                        request.slot,
-                        request.relative_path.display()
-                    ),
-                    request.byte_length,
-                );
-                carriage.map_err(|_| self.cleanup_failed_reference_import(sandbox))
-            }
-            Ok(Ok(_)) => {
-                eprintln!("stage=reference-import outcome=stdout-acknowledgement");
-                Err(self.cleanup_failed_reference_import(sandbox))
-            }
-            Ok(Err(_)) => Err(self.cleanup_failed_reference_import(sandbox)),
-            // Cancelled or deadline-aborted after contact: stream dropped immediately, outcome Unknown (G8, GS-8).
-            Err(_) => Err("reference.import failed or unknown"),
-        }
-    }
-
-    /// Imports one verified file or declared directory into the current ready sandbox.
+    // Consumes sealed private material in off-lock `ImportPlan::prepare_static_provider_off_lock` (C6).
+    /// Consumes sealed private material via `ImportPlan` off-lock; this test helper imports references.
     ///
     /// # Errors
     ///
     /// Returns a bounded failure after exact sandbox cleanup; an unproved delete
     /// fences the epoch through the existing lifecycle owner.
+    #[cfg(test)]
     #[allow(dead_code)]
     pub fn import_reference(
         &mut self,
@@ -5166,6 +4928,7 @@ impl EpochCoordinator {
     }
 
     /// Imports only to an admitted memory inode, then proves the installed mount view.
+    #[cfg(test)]
     fn import_credential(
         &mut self,
         sandbox: &SandboxRef,
@@ -5183,36 +4946,44 @@ impl EpochCoordinator {
         };
         let id = self.incarnation_id_for_name(&sandbox.name).map(str::to_owned)
             .ok_or("credential incarnation unavailable")?;
-        let carrier = self.live_sandboxes.get_mut(&id).and_then(|row| row.credentials.as_mut())
+        let carrier = self
+            .live_sandboxes
+            .get(&id)
+            .and_then(|row| row.credentials.clone())
             .ok_or("credential binding unavailable")?;
-        let mount = if slot == "runtime-credential-replace" {
-            let components = relative_path
-                .iter()
-                .map(|value| {
-                    value
-                        .to_str()
-                        .ok_or("credential replacement identity invalid")
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            if components.len() != 3
-                || components.iter().any(|value| {
-                    value.len() != 64
-                        || !value
-                            .bytes()
-                            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-                })
-            {
-                return Err("credential replacement identity invalid");
+        let mount = {
+            let mut carrier = carrier
+                .lock()
+                .map_err(|_| "credential binding unavailable")?;
+            if slot == "runtime-credential-replace" {
+                let components = relative_path
+                    .iter()
+                    .map(|value| {
+                        value
+                            .to_str()
+                            .ok_or("credential replacement identity invalid")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if components.len() != 3
+                    || components.iter().any(|value| {
+                        value.len() != 64
+                            || !value
+                                .bytes()
+                                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+                    })
+                {
+                    return Err("credential replacement identity invalid");
+                }
+                carrier.replace(
+                    &sandbox.name,
+                    Path::new(components[0]),
+                    components[1],
+                    components[2],
+                    file,
+                )?
+            } else {
+                carrier.import(&sandbox.name, relative_path, file)?
             }
-            carrier.replace(
-                &sandbox.name,
-                Path::new(components[0]),
-                components[1],
-                components[2],
-                file,
-            )?
-        } else {
-            carrier.import(&sandbox.name, relative_path, file)?
         };
         tokio::task::block_in_place(|| {
             self.runtime
@@ -5223,7 +4994,12 @@ impl EpochCoordinator {
                 ))
         })
         .ok_or("credential mount proof unavailable")
-        .and_then(|rows| carrier.verify_mounts(&rows))?;
+        .and_then(|rows| {
+            carrier
+                .lock()
+                .map_err(|_| "credential binding unavailable")?
+                .verify_mounts(&rows)
+        })?;
         let command = vec![
             "/usr/local/bin/openkit-file-effect".to_string(),
             "credential.verify".to_string(),
@@ -5271,6 +5047,8 @@ impl EpochCoordinator {
     ///
     /// Returns a bounded failure after removing reachable staging and requesting
     /// exact sandbox cleanup; an unproved delete fences the epoch.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn export_file(
         &mut self,
         request: &FileEffectRequest,
@@ -5381,6 +5159,7 @@ impl EpochCoordinator {
     }
 
     /// Settles a typed lifecycle result or terminates the invalid epoch.
+    #[cfg(test)]
     fn settle<T>(&mut self, result: Result<T, EpochFault>) -> Result<T, EpochFault> {
         if let Err(fault) = result {
             match &fault {
@@ -5408,6 +5187,1938 @@ impl Drop for EpochCoordinator {
         if let Some(daemon) = &self.fixture_stop_daemon {
             daemon.abort();
         }
+    }
+}
+
+/// Compare-and-set witness proving an off-lock executor's commit matches what its plan read (C6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IncarnationCas {
+    pub(crate) incarnation_id: String,
+    pub(crate) attachment_generation: u64,
+    pub(crate) exec_id: u64,
+    pub(crate) expected_native_id: Option<String>,
+}
+
+/// Joins a detached monitor worker handle after releasing the coordinator critical section (C6).
+pub(crate) fn join_detached_worker(worker: Option<JoinHandle<()>>) {
+    if let Some(worker) = worker {
+        let _ = worker.join();
+    }
+}
+
+fn incarnation_scope_for<'a>(
+    client: &'a NanoHostOpenShellClient,
+    physical_epoch: &'a str,
+) -> crate::openshell_address::ProviderScope<'a> {
+    crate::openshell_address::ProviderScope {
+        gateway: client.endpoint(),
+        workspace: crate::openshell_address::GATEWAY_WORKSPACE,
+        host_epoch: physical_epoch,
+    }
+}
+
+fn incarnation_row_for<'a>(
+    scope: crate::openshell_address::ProviderScope<'a>,
+    incarnation: &'a SandboxIncarnation,
+) -> crate::openshell_address::IncarnationRow<'a> {
+    crate::openshell_address::IncarnationRow {
+        scope,
+        incarnation: &incarnation.id,
+        mapping_version: 1,
+        create_intent: &incarnation.original_request,
+        native_id: incarnation.native_id.as_deref(),
+        attachment_generation: incarnation.storage.attachment_generation,
+        stopped: incarnation.stop_deadline.is_some(),
+    }
+}
+
+/// Owned snapshot for proving an admitted incarnation against the Gateway off-lock (C6).
+#[derive(Clone)]
+pub(crate) struct ProvePlan {
+    pub(crate) cas: IncarnationCas,
+    pub(crate) sandbox: SandboxRef,
+    pub(crate) client: NanoHostOpenShellClient,
+    pub(crate) runtime: Handle,
+    pub(crate) physical_epoch: String,
+    pub(crate) docker_socket: PathBuf,
+    pub(crate) incarnation: SandboxIncarnation,
+}
+
+impl ProvePlan {
+    /// Inspects the admitted incarnation at the Gateway without holding `EpochCoordinator`.
+    pub(crate) fn prove_before(
+        &self,
+        deadline: Instant,
+        cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
+    ) -> Result<SandboxRef, crate::openshell_address::AddressError> {
+        use crate::openshell_address::{AddressError, BoundAddress};
+
+        if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst)) || Instant::now() >= deadline
+        {
+            return Err(AddressError::Unknown);
+        }
+        let scope = incarnation_scope_for(&self.client, &self.physical_epoch);
+        let mut rows = [incarnation_row_for(scope, &self.incarnation)];
+        let address = BoundAddress::from_rows(scope, &mut rows, &self.incarnation.id)?;
+        let effective = deadline.min(Instant::now() + Duration::from_secs(5));
+        let observed = tokio::task::block_in_place(|| {
+            self.runtime.block_on(async {
+                race_cancel_deadline(
+                    self.client.inspect_incarnation(&address),
+                    effective,
+                    cancel,
+                )
+                .await
+                .map_err(|_| AddressError::Unknown)?
+            })
+        })?;
+        let observed = observed.ok_or(AddressError::Unknown)?;
+        if observed.phase != openshell_sdk::SandboxPhase::Ready
+            || observed.name != self.sandbox.name
+        {
+            return Err(AddressError::Conflict);
+        }
+        Ok(self.sandbox.clone())
+    }
+}
+
+/// Owned snapshot for executing Sandbox Create off-lock (C6).
+pub(crate) struct CreatePlan {
+    pub(crate) cas: IncarnationCas,
+    pub(crate) name: String,
+    pub(crate) request: LifecycleEffectRequest,
+    pub(crate) storage: StorageAttachmentRequest,
+    pub(crate) incarnation: SandboxIncarnation,
+    pub(crate) client: NanoHostOpenShellClient,
+    pub(crate) runtime: Handle,
+    pub(crate) persistent_volumes: PersistentVolumeStore,
+    pub(crate) docker_socket: PathBuf,
+    pub(crate) run_root: PathBuf,
+    pub(crate) physical_epoch: String,
+    pub(crate) mount_namespace: Option<Arc<OwnedFd>>,
+    pub(crate) source_projection: Option<crate::sandbox_stop::SourceProjection>,
+    pub(crate) docker_ingress: Option<crate::docker_ingress::DockerIngressHandle>,
+    #[cfg(test)]
+    pub(crate) has_s0_docker: bool,
+    #[cfg(test)]
+    pub(crate) fixture_storage_failure: Option<&'static str>,
+    #[cfg(test)]
+    pub(crate) fixture_storage_layout: Option<crate::persistent_volume::ImageStorageLayout>,
+}
+
+/// Outcome of the off-lock Gateway Create call, returned by value for CAS commit (C6).
+pub(crate) enum CreateOffLockOutcome {
+    Ready {
+        sandbox: SandboxRef,
+        credential_mismatch: bool,
+    },
+    Rejected {
+        resident_id: Option<String>,
+        absent: bool,
+    },
+    Uncertain {
+        loss: CreateCertaintyLossPoint,
+        reason: &'static str,
+        elapsed: Duration,
+    },
+    PreContactErr(&'static str),
+}
+
+impl CreatePlan {
+    /// Verifies the image and prepares one retained attachment without holding `EpochCoordinator`.
+    pub(crate) fn prepare_storage(&mut self, image_digest: &str) -> Result<Vec<StorageMount>, &'static str> {
+        #[cfg(test)]
+        if let Some(error) = self.fixture_storage_failure {
+            return Err(error);
+        }
+        #[cfg(test)]
+        if let Some(layout) = &self.fixture_storage_layout {
+            let mut mounts = self
+                .persistent_volumes
+                .attach(&self.name, &self.storage, layout)?;
+            if self.has_s0_docker {
+                return Ok(mounts);
+            }
+            for mount in &mut mounts {
+                mount.source = Path::new(crate::persistent_volume::PERSISTENT_VOLUME_ROOT)
+                    .join("create-fixture")
+                    .join(
+                        mount
+                            .source
+                            .file_name()
+                            .ok_or("fixture volume name unavailable")?,
+                    );
+            }
+            return Ok(mounts);
+        }
+        let layout = self.persistent_volumes.inspect_image(image_digest)?;
+        self.persistent_volumes
+            .attach(&self.name, &self.storage, &layout)
+    }
+
+    /// Prepares transient credential sources off-lock and returns the carrier by value.
+    pub(crate) fn prepare_credentials(
+        &self,
+        image_digest: &str,
+        bindings: Vec<crate::credential_carrier::CredentialBinding>,
+        mounts: &mut Vec<StorageMount>,
+    ) -> Result<Option<Arc<Mutex<crate::credential_carrier::CredentialCarrier>>>, &'static str> {
+        if bindings.is_empty() {
+            return Ok(None);
+        }
+        let layout = self.persistent_volumes.inspect_image(image_digest)?;
+        let points = self.persistent_volumes.prepare_credential_targets(
+            mounts,
+            &bindings,
+            layout.uid,
+            layout.gid,
+        )?;
+        let namespace = self
+            .mount_namespace
+            .clone()
+            .ok_or("credential backend mount domain unavailable")?;
+        let carrier = crate::credential_carrier::CredentialCarrier::create_in_namespace(
+            namespace,
+            &self.run_root,
+            &self.name,
+            bindings,
+            layout.uid,
+            layout.gid,
+            points,
+        )?;
+        mounts.extend(carrier.mounts());
+        Ok(Some(Arc::new(Mutex::new(carrier))))
+    }
+
+    /// Removes an unsubmitted writer off-lock when preparation failed before Gateway contact.
+    pub(crate) fn release_unsubmitted_storage(&mut self) -> Result<(), &'static str> {
+        self.persistent_volumes
+            .release_unsubmitted_writer(&WriterAbsenceProof(Some(&self.name)), &self.storage)
+    }
+
+    /// Inspects the target volume association off-lock.
+    pub(crate) fn inspect_storage(&self) -> serde_json::Value {
+        self.persistent_volumes
+            .inspect(&self.storage.storage_ref, self.storage.attachment_generation)
+    }
+
+    /// Runs source projection, Docker ingress admission, Gateway Create, and credential mount proof off-lock.
+    pub(crate) fn execute_create_off_lock(
+        &self,
+        spec: SandboxSpec,
+        policy: SandboxPolicy,
+        mounts: &[StorageMount],
+        carrier: &Option<Arc<Mutex<crate::credential_carrier::CredentialCarrier>>>,
+        deadline: Instant,
+        cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
+    ) -> CreateOffLockOutcome {
+        use crate::openshell_address::BoundAddress;
+
+        let projection = match self
+            .source_projection
+            .as_ref()
+            .map(|projection| projection.prepare(&self.name, mounts))
+            .transpose()
+        {
+            Ok(projection) => projection,
+            Err(reason) => return CreateOffLockOutcome::PreContactErr(reason),
+        };
+        if let Some(ingress) = &self.docker_ingress
+            && let Err(reason) = ingress.admit(&self.name)
+        {
+            return CreateOffLockOutcome::PreContactErr(reason);
+        }
+        if let Some(path) = &projection
+            && let Some(carrier) = carrier
+            && let Some(first) = mounts.iter().position(|mount| mount.credential.is_some())
+            && let Ok(mut guard) = carrier.lock()
+        {
+            guard.record_projection(path.clone(), first);
+        }
+        if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst)) || Instant::now() >= deadline
+        {
+            return CreateOffLockOutcome::PreContactErr("sandbox Create deadline exceeded");
+        }
+        let started = Instant::now();
+        let create_deadline = deadline.min(Instant::now() + Duration::from_secs(120));
+        let scope = incarnation_scope_for(&self.client, &self.physical_epoch);
+        let mut rows = [incarnation_row_for(scope, &self.incarnation)];
+        let Ok(address) = BoundAddress::from_rows(scope, &mut rows, &self.incarnation.id) else {
+            return CreateOffLockOutcome::PreContactErr("sandbox Create original address conflicts");
+        };
+        let raced = tokio::task::block_in_place(|| {
+            self.runtime.block_on(race_cancel_deadline(
+                self.client.create_projected_incarnation(
+                    &address,
+                    self.request.request_id(),
+                    spec,
+                    policy,
+                    (mounts, projection.as_deref()),
+                    tokio::time::Instant::from_std(create_deadline),
+                ),
+                create_deadline,
+                cancel,
+            ))
+        });
+        let result = match raced {
+            Ok(result) => result,
+            Err(_) => {
+                return CreateOffLockOutcome::Uncertain {
+                    loss: CreateCertaintyLossPoint::CreateRequestUnproved,
+                    reason: "sandbox Create interrupted after contact",
+                    elapsed: started.elapsed(),
+                };
+            }
+        };
+        match result {
+            Ok(IncarnationCreate::Ready(sandbox)) => {
+                let credential_mismatch = carrier.as_ref().is_some_and(|carrier| {
+                    tokio::task::block_in_place(|| {
+                        self.runtime.block_on(
+                            crate::resource_summary::observe_credential_mounts(
+                                &self.docker_socket,
+                                &sandbox.id,
+                                &sandbox.name,
+                            ),
+                        )
+                    })
+                    .ok_or("credential mount proof unavailable")
+                    .and_then(|rows| {
+                        carrier
+                            .lock()
+                            .map_err(|_| "credential carrier unavailable")?
+                            .verify_mounts(&rows)
+                    })
+                    .is_err()
+                });
+                CreateOffLockOutcome::Ready {
+                    sandbox,
+                    credential_mismatch,
+                }
+            }
+            Ok(IncarnationCreate::Rejected(resident)) => CreateOffLockOutcome::Rejected {
+                absent: resident.is_none(),
+                resident_id: resident.map(|sandbox| sandbox.id),
+            },
+            Err(failure) => {
+                let (loss, reason) = match failure {
+                    IncarnationCreateFailure::ObservationUnproved(reason) => {
+                        (CreateCertaintyLossPoint::CreateRequestUnproved, reason)
+                    }
+                    IncarnationCreateFailure::Unproved(_, loss) => {
+                        (loss, "sandbox Create provider result unproved")
+                    }
+                };
+                CreateOffLockOutcome::Uncertain {
+                    loss,
+                    reason,
+                    elapsed: started.elapsed(),
+                }
+            }
+        }
+    }
+}
+
+/// Owned snapshot for opening a Sandbox Worker Shim bridge off-lock (C6).
+pub(crate) struct BridgeOpenPlan {
+    pub(crate) prove: ProvePlan,
+    pub(crate) route_projection: OuterRouteProjection,
+}
+
+/// Result of planning a Sandbox bridge open inside the short coordinator critical section.
+pub(crate) enum BridgeOpenDecision {
+    AlreadyOpen,
+    NotReady,
+    Execute(BridgeOpenPlan),
+}
+
+impl BridgeOpenPlan {
+    /// Proves the incarnation and executes `OpenBridge` against the Gateway off-lock (C6).
+    pub(crate) fn execute_incarnation_bridge(
+        &self,
+        request: &LifecycleEffectRequest,
+        mut bootstrap: WorkerBootstrapRequest,
+        deadline: Instant,
+        cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
+    ) -> Result<Option<(OpenSandboxBridge, WorkerBootstrapMonitor)>, &'static str> {
+        let Ok(sandbox) = self.prove.prove_before(deadline, cancel) else {
+            return Ok(None);
+        };
+        bootstrap.sandbox_id.clone_from(&sandbox.id);
+        let routes = Some(self.route_projection.clone());
+        let outcome = tokio::task::block_in_place(|| {
+            self.prove.runtime.block_on(
+                self.prove.client.execute_lifecycle_effect(
+                    request,
+                    #[cfg(test)]
+                    None,
+                    None,
+                    Some(bootstrap),
+                    routes,
+                    #[cfg(test)]
+                    None,
+                ),
+            )
+        })
+        .map_err(|_| "bridge result unavailable")?;
+        match outcome {
+            LifecycleEffectResult::BridgeOpened {
+                bridge,
+                exec_monitor,
+            } => {
+                if !harness_bridge_is_live(Some(&bridge), Some(&exec_monitor)) {
+                    return Err("bridge result unavailable");
+                }
+                Ok(Some((bridge, exec_monitor)))
+            }
+            _ => Err("bridge result conflicts with its original"),
+        }
+    }
+}
+
+/// Owned snapshot for closing a Sandbox Worker Shim bridge off-lock (C6).
+pub(crate) struct BridgeClosePlan {
+    pub(crate) prove: ProvePlan,
+}
+
+impl BridgeClosePlan {
+    /// Closes one taken bridge handle against the Gateway off-lock (C6).
+    pub(crate) fn execute_close_off_lock(
+        &self,
+        request: &LifecycleEffectRequest,
+        bridge: OpenSandboxBridge,
+    ) {
+        let _ = tokio::task::block_in_place(|| {
+            self.prove.runtime.block_on(
+                self.prove.client.execute_lifecycle_effect(
+                    request,
+                    #[cfg(test)]
+                    None,
+                    Some(bridge),
+                    None,
+                    None,
+                    #[cfg(test)]
+                    None,
+                ),
+            )
+        });
+    }
+}
+
+/// Owned snapshot for re-proving an already-stopped incarnation off-lock (C6).
+pub(crate) struct StopReprovePlan {
+    pub(crate) cas: IncarnationCas,
+    pub(crate) original: SandboxIncarnation,
+    pub(crate) name: String,
+    pub(crate) client: NanoHostOpenShellClient,
+    pub(crate) runtime: Handle,
+    pub(crate) persistent_volumes: PersistentVolumeStore,
+    pub(crate) docker_socket: PathBuf,
+    pub(crate) run_root: PathBuf,
+    pub(crate) physical_epoch: String,
+    pub(crate) docker_ingress: Option<crate::docker_ingress::DockerIngressHandle>,
+    pub(crate) source_projection: Option<crate::sandbox_stop::SourceProjection>,
+    #[cfg(test)]
+    pub(crate) fixture_stop_cgroup_root: Option<PathBuf>,
+}
+
+/// Outcome of off-lock stopped-incarnation re-proof (C6).
+pub(crate) enum StopReproveOutcome {
+    Deleted,
+    Pending { shared_host_dead: bool },
+}
+
+impl StopReprovePlan {
+    /// Executes physical absence re-proof without holding `EpochCoordinator`.
+    pub(crate) fn execute(
+        &self,
+        stop_deadline: Instant,
+        cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
+    ) -> StopReproveOutcome {
+        use crate::openshell_address::BoundAddress;
+
+        let reprove = (|| -> Result<(), &'static str> {
+            if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst))
+                || Instant::now() >= stop_deadline
+            {
+                return Err("original Sandbox stop re-proof allowance ended");
+            }
+            let admitted = self
+                .docker_ingress
+                .as_ref()
+                .ok_or("Docker admission unavailable")?
+                .closed_mutations(&self.name)?
+                .ok_or("original Docker mutations remain unproved")?;
+            let sources = self.source_projection.as_ref();
+            #[cfg(not(test))]
+            if sources.is_none() {
+                return Err("Sandbox source projections unavailable");
+            }
+            #[cfg(test)]
+            if sources.is_none() && self.fixture_stop_cgroup_root.is_none() {
+                return Err("Sandbox source projections unavailable");
+            }
+            if let Some(sources) = sources {
+                sources.require_absent(&self.name)?;
+                sources.require_carrier_absent(&self.run_root, &self.name)?;
+            }
+            let native = self.original.native_id.as_deref();
+            tokio::task::block_in_place(|| {
+                self.runtime.block_on(async {
+                    race_cancel_deadline(
+                        async {
+                            if native.is_none() {
+                                if !admitted.is_empty() {
+                                    return Err("rejected Create has retained Docker mutations");
+                                }
+                                let scope =
+                                    incarnation_scope_for(&self.client, &self.physical_epoch);
+                                let mut rows = [incarnation_row_for(scope, &self.original)];
+                                let address =
+                                    BoundAddress::from_rows(scope, &mut rows, &self.original.id)
+                                        .map_err(|_| "rejected Create stop address conflicts")?;
+                                if self
+                                    .client
+                                    .observe_create_rejection_scope(&address)
+                                    .await?
+                                    .is_some()
+                                {
+                                    return Err("rejected Create is present in Gateway inventory");
+                                }
+                            }
+                            crate::sandbox_stop::StopContainers::observe(
+                                &self.docker_socket,
+                                &self.name,
+                                native,
+                                admitted,
+                                #[cfg(test)]
+                                self.fixture_stop_cgroup_root.as_deref(),
+                            )
+                            .await?
+                            .prove_absent()
+                            .await
+                        },
+                        stop_deadline,
+                        cancel,
+                    )
+                    .await
+                    .map_err(|_| "original Sandbox stop re-proof allowance ended")?
+                })
+            })?;
+            self.persistent_volumes
+                .require_stopped_writer_detached(&self.name, &self.original.storage)
+        })();
+        match reprove {
+            Ok(()) => StopReproveOutcome::Deleted,
+            Err(stage) if self.original.native_id.is_none() => {
+                eprintln!("nanohost rejected Create stop re-proof pending: {stage}");
+                let shared_host_dead = self
+                    .docker_ingress
+                    .as_ref()
+                    .is_none_or(|ingress| !ingress.is_live())
+                    || self
+                        .source_projection
+                        .as_ref()
+                        .is_none_or(|sources| sources.require_closed_gate().is_err());
+                StopReproveOutcome::Pending { shared_host_dead }
+            }
+            Err(_) => StopReproveOutcome::Pending {
+                shared_host_dead: false,
+            },
+        }
+    }
+}
+
+/// Owned snapshot for stopping an active admitted incarnation off-lock (C6).
+pub(crate) struct StopOriginalPlan {
+    pub(crate) cas: IncarnationCas,
+    pub(crate) original: SandboxIncarnation,
+    pub(crate) name: String,
+    pub(crate) resources: IncarnationResources,
+    pub(crate) client: NanoHostOpenShellClient,
+    pub(crate) runtime: Handle,
+    pub(crate) persistent_volumes: PersistentVolumeStore,
+    pub(crate) docker_socket: PathBuf,
+    pub(crate) run_root: PathBuf,
+    pub(crate) docker_ingress: Option<crate::docker_ingress::DockerIngressHandle>,
+    pub(crate) source_projection: Option<crate::sandbox_stop::SourceProjection>,
+    #[cfg(test)]
+    pub(crate) fixture_stop_cgroup_root: Option<PathBuf>,
+}
+
+/// Outcome of off-lock physical Stop execution (C6).
+pub(crate) enum StopOriginalOutcome {
+    Deleted {
+        resource_summary: Option<serde_json::Value>,
+    },
+    Pending {
+        shared_host_dead: bool,
+    },
+}
+
+impl StopOriginalPlan {
+    /// Executes physical container freeze/kill/remove, source withdrawal, volume detach, and provider cleanup off-lock.
+    pub(crate) fn execute(
+        &mut self,
+        rejected_create_absent: bool,
+        cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
+    ) -> StopOriginalOutcome {
+        let stop_res = (|| -> Result<Option<serde_json::Value>, std::borrow::Cow<'static, str>> {
+            let deadline = self
+                .original
+                .stop_deadline
+                .ok_or("original Sandbox stop allowance unavailable")?;
+            if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst))
+                || Instant::now() >= deadline
+            {
+                return Err("original Sandbox stop allowance ended".into());
+            }
+            let ingress = self
+                .docker_ingress
+                .as_ref()
+                .ok_or("Docker admission unavailable")?;
+            let sources = self.source_projection.as_ref();
+            #[cfg(not(test))]
+            if sources.is_none() {
+                return Err("Sandbox source projections unavailable".into());
+            }
+            #[cfg(test)]
+            if sources.is_none() && self.fixture_stop_cgroup_root.is_none() {
+                return Err("Sandbox source projections unavailable".into());
+            }
+            let admitted = tokio::task::block_in_place(|| {
+                let mut joined = ingress.close(&self.name)?;
+                while joined.is_none()
+                    && Instant::now() < deadline
+                    && !cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst))
+                {
+                    let wait = Duration::from_millis(20)
+                        .min(deadline.saturating_duration_since(Instant::now()));
+                    if wait.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(wait);
+                    joined = ingress.close(&self.name)?;
+                }
+                joined.ok_or("original Docker mutations remain unproved")
+            })?;
+            let native = self.original.native_id.as_deref();
+            if native.is_none() && (!rejected_create_absent || !admitted.is_empty()) {
+                return Err("original native Sandbox identity unavailable".into());
+            }
+            self.resources.bridge.take();
+            let containers = tokio::task::block_in_place(|| {
+                self.runtime.block_on(async {
+                    race_cancel_deadline(
+                        crate::sandbox_stop::StopContainers::observe(
+                            &self.docker_socket,
+                            &self.name,
+                            native,
+                            admitted,
+                            #[cfg(test)]
+                            self.fixture_stop_cgroup_root.as_deref(),
+                        ),
+                        deadline,
+                        cancel,
+                    )
+                    .await
+                    .map_err(|_| "original Sandbox stop allowance ended")?
+                })
+            })?;
+            let resource_summary = native.and_then(|native| {
+                if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst)) {
+                    return None;
+                }
+                tokio::task::block_in_place(|| {
+                    self.runtime.block_on(async {
+                        race_cancel_deadline(
+                            observe_sandbox_before_stop(
+                                crate::resource_summary::observe_before_delete(
+                                    &self.docker_socket,
+                                    native,
+                                    &self.name,
+                                ),
+                                deadline.into(),
+                            ),
+                            deadline,
+                            cancel,
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                    })
+                })
+            });
+            containers.freeze(deadline)?;
+            if let Some(sources) = sources {
+                sources.withdraw(&self.name)?;
+            }
+            if let Some(carrier) = self.resources.credentials.as_ref() {
+                carrier
+                    .lock()
+                    .map_err(|_| "credential carrier unavailable")?
+                    .withdraw_sources()?;
+            }
+            containers.kill_join(deadline)?;
+            if let Some(monitor) = self.resources.bootstrap.take() {
+                monitor.discard_after_sandbox_deletion();
+            }
+            if let Some(carrier) = self.resources.credentials.as_ref() {
+                carrier
+                    .lock()
+                    .map_err(|_| "credential carrier unavailable")?
+                    .remove_after_absence()?;
+                self.resources.credentials = None;
+            }
+            if let Some(sources) = sources {
+                sources.require_absent(&self.name)?;
+                sources.require_carrier_absent(&self.run_root, &self.name)?;
+            }
+            tokio::task::block_in_place(|| {
+                self.runtime.block_on(async {
+                    race_cancel_deadline(containers.remove_and_prove(deadline), deadline, cancel)
+                        .await
+                        .map_err(|_| "original Sandbox stop allowance ended")?
+                })
+            })?;
+            if Instant::now() >= deadline {
+                return Err("original Sandbox stop allowance ended".into());
+            }
+            self.persistent_volumes
+                .detach_stopped_writer(&self.name, &self.original.storage)?;
+            if !self.resources.providers.is_empty() {
+                tokio::task::block_in_place(|| {
+                    self.runtime.block_on(async {
+                        race_cancel_deadline(
+                            self.client.remove_static_providers(&self.resources.providers),
+                            deadline,
+                            cancel,
+                        )
+                        .await
+                        .map_err(|_| "Sandbox Provider cleanup unproved")?
+                        .map_err(|_| "Sandbox Provider cleanup unproved")
+                    })
+                })?;
+                self.resources.providers.clear();
+            }
+            if Instant::now() >= deadline {
+                return Err("original Sandbox stop allowance ended".into());
+            }
+            Ok(resource_summary)
+        })();
+        match stop_res {
+            Ok(resource_summary) => StopOriginalOutcome::Deleted { resource_summary },
+            Err(stage) => {
+                eprintln!("nanohost Sandbox stop pending: {stage}");
+                let shared_host_dead = self
+                    .docker_ingress
+                    .as_ref()
+                    .is_none_or(|ingress| !ingress.is_live())
+                    || self
+                        .source_projection
+                        .as_ref()
+                        .is_none_or(|sources| sources.require_closed_gate().is_err());
+                if !shared_host_dead
+                    && let Some(ingress) = self.docker_ingress.as_ref()
+                {
+                    let _ = ingress.close(&self.name);
+                }
+                StopOriginalOutcome::Pending { shared_host_dead }
+            }
+        }
+    }
+}
+
+/// Dispatch result from planning one physical Stop iteration inside the short coordinator lock (C6).
+pub(crate) enum StopPlan {
+    Reprove(StopReprovePlan),
+    Original(StopOriginalPlan),
+    Unmaterialized,
+    Refused,
+    EpochFault(Option<JoinHandle<()>>),
+}
+
+/// Owned snapshot for executing `transfer.import` off-lock (C6).
+pub(crate) struct ImportPlan {
+    pub(crate) prove: ProvePlan,
+    pub(crate) credentials: Option<Arc<Mutex<crate::credential_carrier::CredentialCarrier>>>,
+}
+
+/// Outcome of off-lock `transfer.import` execution (C6).
+pub(crate) enum ImportOffLockOutcome {
+    Succeeded(serde_json::Value),
+    /// Non-cancel error that requires exact Sandbox cleanup before classifying failure.
+    FailedNeedsCleanup,
+    /// Interrupted/timed-out or native-unproved error without cleanup conversion.
+    Unproved(&'static str),
+}
+
+impl ImportPlan {
+    /// Prepares static-provider binding and validates/reads the sealed body off-lock before CAS commit.
+    pub(crate) fn prepare_static_provider_off_lock(
+        &self,
+        request_id: &str,
+        relative_path: &Path,
+        entry: &crate::sandbox_bridge::ImportEntry,
+        metadata: &serde_json::Value,
+    ) -> Result<(crate::openshell_provider_delivery::StaticProviderBinding, String, u64), &'static str> {
+        let binding = crate::openshell_provider_delivery::prepare_static_binding(metadata)
+            .map_err(|_| "reference.import Provider intent invalid")?;
+        if metadata.get("expectedReceiptId").is_some() {
+            return Err("reference.import Provider replacement unavailable");
+        }
+        let file = match entry {
+            crate::sandbox_bridge::ImportEntry::File {
+                executable: false,
+                file,
+            } if file.length() > 0 && file.length() <= 1024 * 1024 => file,
+            _ => return Err("reference.import Provider carriage invalid"),
+        };
+        let request = FileEffectRequest {
+            artifact_submission: false,
+            request_id: request_id.into(),
+            sandbox_id: self.prove.sandbox.name.clone(),
+            slot: "runtime-credential".into(),
+            relative_path: relative_path.to_path_buf(),
+            sha256: file.digest().into(),
+            byte_length: file.length(),
+            kind: FileEffectKind::ImportReference { executable: false },
+            presence: FileEffectPresence::Required,
+        };
+        request
+            .validate()
+            .map_err(|_| "reference.import Provider address invalid")?;
+        let mut source = read_import_staging(file, &request)
+            .map_err(|_| "reference.import Provider sealed body invalid")?;
+        let mut bytes = vec![0_u8; file.length() as usize];
+        std::io::Read::read_exact(&mut source, &mut bytes)
+            .map_err(|_| "reference.import Provider body incomplete")?;
+        let material = String::from_utf8(bytes)
+            .map_err(|_| "reference.import Provider material encoding invalid")?;
+        Ok((binding, material, file.length()))
+    }
+
+    /// Activates one static provider against the Gateway off-lock after comparison evidence was CAS-committed.
+    pub(crate) fn activate_static_provider_off_lock(
+        &self,
+        relative_path: &Path,
+        byte_length: u64,
+        prior: &[crate::openshell_provider_delivery::StaticProviderBinding],
+        binding: &crate::openshell_provider_delivery::StaticProviderBinding,
+        material: String,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+        notify: &tokio::sync::Notify,
+    ) -> ImportOffLockOutcome {
+        use crate::openshell_provider::ProviderRefusal;
+        if cancelled.load(Ordering::SeqCst) || Instant::now() >= deadline {
+            return ImportOffLockOutcome::Unproved("reference.import failed or unknown");
+        }
+        let effective = deadline.min(Instant::now() + Duration::from_secs(90));
+        let result = tokio::task::block_in_place(|| {
+            self.prove.runtime.block_on(async {
+                race_cancel_deadline(
+                    self.prove.client.activate_static_provider(
+                        &self.prove.sandbox,
+                        prior,
+                        binding,
+                        material,
+                    ),
+                    effective,
+                    Some((cancelled, notify)),
+                )
+                .await
+                .unwrap_or(Err(ProviderRefusal::NativeUnproved))
+            })
+        });
+        match result {
+            Ok(proof) => ImportOffLockOutcome::Succeeded(serde_json::json!({
+                "byteLength": byte_length,
+                "reference": format!(
+                    "sandbox://{}/runtime-credential/{}",
+                    self.prove.incarnation.id,
+                    relative_path.display()
+                ),
+                "providerProtection": proof,
+            })),
+            Err(ProviderRefusal::NativeUnproved) => {
+                ImportOffLockOutcome::Unproved("reference.import failed or unknown")
+            }
+            Err(_) => ImportOffLockOutcome::FailedNeedsCleanup,
+        }
+    }
+
+    /// Imports one verified file, directory, or runtime credential off-lock (C6).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn import_reference_off_lock(
+        &self,
+        request_id: &str,
+        slot: &str,
+        relative_path: &Path,
+        entry: &crate::sandbox_bridge::ImportEntry,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+        notify: &tokio::sync::Notify,
+    ) -> ImportOffLockOutcome {
+        if matches!(slot, "runtime-credential" | "runtime-credential-replace") {
+            if cancelled.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                return ImportOffLockOutcome::Unproved("reference.import failed or unknown");
+            }
+            return match self.import_credential_off_lock(
+                request_id,
+                slot,
+                relative_path,
+                entry,
+                deadline,
+                cancelled,
+                notify,
+            ) {
+                Ok(carriage) => match carriage.complete() {
+                    Ok(reference) => ImportOffLockOutcome::Succeeded(serde_json::json!({
+                        "byteLength": carriage.byte_length(),
+                        "reference": reference,
+                        "credentialProtection": {
+                            "ephemeral": true,
+                            "outsideRetainedStorage": true,
+                            "excludedFromCapture": true,
+                            "excludedFromExport": true
+                        }
+                    })),
+                    Err(reason) => ImportOffLockOutcome::Unproved(reason),
+                },
+                Err(_) => ImportOffLockOutcome::FailedNeedsCleanup,
+            };
+        }
+        let (sha256, byte_length, kind) = match entry {
+            crate::sandbox_bridge::ImportEntry::File { executable, file } => (
+                file.digest(),
+                file.length(),
+                FileEffectKind::ImportReference {
+                    executable: *executable,
+                },
+            ),
+            crate::sandbox_bridge::ImportEntry::Directory => {
+                ("", 0, FileEffectKind::ImportDirectory)
+            }
+        };
+        let request = FileEffectRequest {
+            artifact_submission: false,
+            request_id: request_id.to_string(),
+            sandbox_id: self.prove.sandbox.name.clone(),
+            slot: slot.to_string(),
+            relative_path: relative_path.to_path_buf(),
+            sha256: sha256.to_string(),
+            byte_length,
+            kind,
+            presence: FileEffectPresence::Required,
+        };
+        if request.validate().is_err() {
+            return ImportOffLockOutcome::Unproved("reference.import request rejected");
+        }
+        let mut source = match entry {
+            crate::sandbox_bridge::ImportEntry::File { file, .. } => {
+                match read_import_staging(file, &request) {
+                    Ok(source) => Some(source),
+                    Err(_) => return ImportOffLockOutcome::FailedNeedsCleanup,
+                }
+            }
+            crate::sandbox_bridge::ImportEntry::Directory => None,
+        };
+        let mut empty_source = std::io::empty();
+        let source: &mut dyn std::io::Read = match source.as_mut() {
+            Some(source) => source,
+            None => &mut empty_source,
+        };
+        let Ok(command) = request.helper_command() else {
+            return ImportOffLockOutcome::FailedNeedsCleanup;
+        };
+        let expected = if kind == FileEffectKind::ImportDirectory {
+            String::new()
+        } else {
+            format!("{} {}\n", request.sha256, request.byte_length)
+        };
+        let mut acknowledgement = Vec::new();
+        let result = tokio::task::block_in_place(|| {
+            self.prove.runtime.block_on(race_cancel_deadline(
+                self.prove.client.exec_sandbox_interactive(
+                    &self.prove.sandbox.name,
+                    &command,
+                    source,
+                    byte_length as usize,
+                    &mut acknowledgement,
+                    expected.len(),
+                ),
+                deadline,
+                Some((cancelled, notify)),
+            ))
+        });
+        match result {
+            Ok(Ok(result))
+                if result.exit_status == 0 && acknowledgement == expected.as_bytes() =>
+            {
+                let carriage = EffectCarriage::reference(
+                    &request.request_id,
+                    &format!(
+                        "sandbox://{}/{}/{}",
+                        self.prove.incarnation.id,
+                        request.slot,
+                        request.relative_path.display()
+                    ),
+                    request.byte_length,
+                );
+                match carriage {
+                    Ok(carriage) => match carriage.complete() {
+                        Ok(reference) => ImportOffLockOutcome::Succeeded(serde_json::json!({
+                            "byteLength": carriage.byte_length(),
+                            "reference": reference,
+                        })),
+                        Err(reason) => ImportOffLockOutcome::Unproved(reason),
+                    },
+                    Err(_) => ImportOffLockOutcome::FailedNeedsCleanup,
+                }
+            }
+            Ok(Ok(_)) => {
+                eprintln!("stage=reference-import outcome=stdout-acknowledgement");
+                ImportOffLockOutcome::FailedNeedsCleanup
+            }
+            Ok(Err(_)) => ImportOffLockOutcome::FailedNeedsCleanup,
+            Err(_) => ImportOffLockOutcome::Unproved("reference.import failed or unknown"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn import_credential_off_lock(
+        &self,
+        request_id: &str,
+        slot: &str,
+        relative_path: &Path,
+        entry: &crate::sandbox_bridge::ImportEntry,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+        notify: &tokio::sync::Notify,
+    ) -> Result<EffectCarriage, &'static str> {
+        let crate::sandbox_bridge::ImportEntry::File {
+            executable: false,
+            file,
+        } = entry
+        else {
+            return Err("credential import requires a non-executable file");
+        };
+        let carrier = self
+            .credentials
+            .as_ref()
+            .ok_or("credential binding unavailable")?;
+        let mount = {
+            let mut guard = carrier
+                .lock()
+                .map_err(|_| "credential binding unavailable")?;
+            if slot == "runtime-credential-replace" {
+                let components = relative_path
+                    .iter()
+                    .map(|value| {
+                        value
+                            .to_str()
+                            .ok_or("credential replacement identity invalid")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if components.len() != 3
+                    || components.iter().any(|value| {
+                        value.len() != 64
+                            || !value
+                                .bytes()
+                                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+                    })
+                {
+                    return Err("credential replacement identity invalid");
+                }
+                guard.replace(
+                    &self.prove.sandbox.name,
+                    Path::new(components[0]),
+                    components[1],
+                    components[2],
+                    file,
+                )?
+            } else {
+                guard.import(&self.prove.sandbox.name, relative_path, file)?
+            }
+        };
+        let rows = tokio::task::block_in_place(|| {
+            self.prove.runtime.block_on(
+                crate::resource_summary::observe_credential_mounts(
+                    &self.prove.docker_socket,
+                    &self.prove.sandbox.id,
+                    &self.prove.sandbox.name,
+                ),
+            )
+        })
+        .ok_or("credential mount proof unavailable")?;
+        carrier
+            .lock()
+            .map_err(|_| "credential binding unavailable")?
+            .verify_mounts(&rows)?;
+        let command = vec![
+            "/usr/local/bin/openkit-file-effect".to_string(),
+            "credential.verify".to_string(),
+            "--path".to_string(),
+            mount.target().to_string(),
+            "--length".to_string(),
+            file.length().to_string(),
+        ];
+        let mut source = file
+            .reader()
+            .map_err(|_| "credential import integrity unavailable")?;
+        let expected = b"OPENKIT_CREDENTIAL_MOUNT_V1\n";
+        let mut acknowledgement = Vec::new();
+        let result = tokio::task::block_in_place(|| {
+            self.prove.runtime.block_on(race_cancel_deadline(
+                self.prove.client.exec_sandbox_interactive(
+                    &self.prove.sandbox.name,
+                    &command,
+                    &mut source,
+                    file.length() as usize,
+                    &mut acknowledgement,
+                    expected.len(),
+                ),
+                deadline,
+                Some((cancelled, notify)),
+            ))
+        })
+        .map_err(|_| "credential mount view unavailable")?
+        .map_err(|_| "credential mount view unavailable")?;
+        if result.exit_status != 0 || acknowledgement != expected {
+            return Err("credential mount view unavailable");
+        }
+        EffectCarriage::reference(
+            request_id,
+            &format!(
+                "sandbox://{}/{}/{}",
+                self.prove.incarnation.id,
+                slot,
+                relative_path.display()
+            ),
+            file.length(),
+        )
+        .map_err(|_| "credential receipt proof unavailable")
+    }
+}
+
+/// Owned snapshot for executing `transfer.export` off-lock (C6).
+pub(crate) struct ExportPlan {
+    pub(crate) prove: ProvePlan,
+    pub(crate) file_staging_root: PathBuf,
+}
+
+/// Outcome of off-lock `transfer.export` execution (C6).
+pub(crate) enum ExportOffLockOutcome {
+    Retained(RetainedExportResult),
+    Absent,
+    NotRegular,
+    NeedsCleanup(&'static str),
+    Aborted,
+}
+
+impl ExportPlan {
+    /// Exports one regular file from the proved Sandbox without holding `EpochCoordinator` (C6).
+    pub(crate) fn export_file(
+        &self,
+        request: &FileEffectRequest,
+        terminal_barrier_proved: bool,
+        final_status: bool,
+        deadline: Instant,
+        cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
+    ) -> Result<ExportOffLockOutcome, &'static str> {
+        if self.prove.sandbox.name.as_str() != request.sandbox_id.as_str() {
+            return Err("file.export current sandbox mismatch");
+        }
+        if request.kind != FileEffectKind::ExportFile
+            || (!request.artifact_submission && (!terminal_barrier_proved || !final_status))
+        {
+            return Err("file.export terminal barrier missing");
+        }
+        request
+            .validate()
+            .map_err(|_| "file.export request rejected")?;
+        let command = request.helper_command()?;
+        let mut stage = crate::file_transfer::FileStage::create(
+            &self.file_staging_root,
+            request.byte_length,
+            0,
+        )
+        .map_err(|_| "file.export capacity unavailable")?;
+        let mut empty = std::io::empty();
+        let result = tokio::task::block_in_place(|| {
+            self.prove.runtime.block_on(race_cancel_deadline(
+                self.prove.client.exec_sandbox_interactive(
+                    &self.prove.sandbox.name,
+                    &command,
+                    &mut empty,
+                    0,
+                    &mut stage,
+                    request.byte_length as usize,
+                ),
+                deadline,
+                cancel,
+            ))
+        });
+        match result {
+            Ok(Ok(result)) if result.exit_status == 0 => {
+                match stage_export(request, stage, terminal_barrier_proved) {
+                    Ok(retained) => Ok(ExportOffLockOutcome::Retained(retained)),
+                    Err(error) => Ok(ExportOffLockOutcome::NeedsCleanup(error)),
+                }
+            }
+            Ok(Ok(result))
+                if result.exit_status == 2
+                    && result.stdout_bytes == 0
+                    && request.presence == FileEffectPresence::Optional =>
+            {
+                Ok(ExportOffLockOutcome::Absent)
+            }
+            Ok(Ok(result))
+                if request.artifact_submission
+                    && result.exit_status == 3
+                    && result.stdout_bytes == 0 =>
+            {
+                Ok(ExportOffLockOutcome::NotRegular)
+            }
+            Ok(Ok(_)) | Ok(Err(_)) => Ok(ExportOffLockOutcome::NeedsCleanup(
+                "file.export failed or unknown",
+            )),
+            Err(_) => Ok(ExportOffLockOutcome::Aborted),
+        }
+    }
+}
+
+/// Owned snapshot for executing `transfer.collect` off-lock (C6).
+pub(crate) struct CollectPlan {
+    pub(crate) prove: ProvePlan,
+    pub(crate) persistent_volumes: PersistentVolumeStore,
+    pub(crate) collection_scan_root: PathBuf,
+    pub(crate) native_provider_values: Vec<String>,
+}
+
+impl EpochCoordinator {
+    /// Returns a cloneable, lock-free handle to persistent volume storage (C6).
+    pub(crate) fn persistent_volumes_handle(&self) -> PersistentVolumeStore {
+        self.persistent_volumes.clone()
+    }
+
+    /// Pure in-memory snapshot for proving an admitted incarnation off-lock (C6).
+    pub(crate) fn plan_prove_incarnation(
+        &self,
+        id: &str,
+        generation: Option<u64>,
+        exec_id: u64,
+        require_unclaimed: bool,
+    ) -> Result<ProvePlan, crate::openshell_address::AddressError> {
+        use crate::openshell_address::AddressError;
+
+        let bindings = self.incarnation_bindings().ok_or(AddressError::Unknown)?;
+        let incarnation = bindings
+            .admitted_slots
+            .get(id)
+            .ok_or(AddressError::Conflict)?;
+        let observed = self
+            .live_sandboxes
+            .get(id)
+            .and_then(|row| row.sandbox.as_ref());
+        #[cfg(test)]
+        let observed = observed.or(self.current_sandbox.as_ref().filter(|sandbox| {
+            crate::openshell_address::sandbox_name(id).as_deref() == Ok(sandbox.name.as_str())
+        }));
+        let sandbox = observed.ok_or(AddressError::Conflict)?;
+        if incarnation.id != id
+            || incarnation.stop_deadline.is_some()
+            || generation.is_some_and(|value| value != incarnation.storage.attachment_generation)
+            || incarnation.native_id.as_deref() != Some(&sandbox.id)
+            || (require_unclaimed
+                && incarnation.owner_exec_id.is_some()
+                && incarnation.owner_exec_id != Some(exec_id))
+        {
+            return Err(AddressError::Conflict);
+        }
+        Ok(ProvePlan {
+            cas: IncarnationCas {
+                incarnation_id: incarnation.id.clone(),
+                attachment_generation: incarnation.storage.attachment_generation,
+                exec_id,
+                expected_native_id: incarnation.native_id.clone(),
+            },
+            sandbox: sandbox.clone(),
+            client: self.client.clone(),
+            runtime: self.runtime.clone(),
+            physical_epoch: self.physical_epoch.clone(),
+            docker_socket: self.image_backend.docker_socket().to_path_buf(),
+            incarnation: incarnation.clone(),
+        })
+    }
+
+    /// Pure in-memory reservation and snapshot for off-lock Sandbox Create (C6).
+    pub(crate) fn begin_create_plan(
+        &mut self,
+        id: &str,
+        expected_epoch: &str,
+        request: &LifecycleEffectRequest,
+        storage: &StorageAttachmentRequest,
+        exec_id: u64,
+    ) -> Result<CreatePlan, &'static str> {
+        if expected_epoch != self.physical_epoch {
+            return Err("sandbox Create scope invalid");
+        }
+        self.reserve_incarnation_with_owner(id, request, storage, Some(exec_id))
+            .map_err(|_| "sandbox Create reservation refused")?;
+        let incarnation = self
+            .incarnation_bindings()
+            .and_then(|bindings| bindings.admitted_slots.get(id))
+            .cloned()
+            .ok_or("sandbox Create lost its original reservation")?;
+        Ok(CreatePlan {
+            cas: IncarnationCas {
+                incarnation_id: id.to_owned(),
+                attachment_generation: storage.attachment_generation,
+                exec_id,
+                expected_native_id: None,
+            },
+            name: request.sandbox_id().to_owned(),
+            request: request.clone(),
+            storage: storage.clone(),
+            incarnation,
+            client: self.client.clone(),
+            runtime: self.runtime.clone(),
+            persistent_volumes: self.persistent_volumes.clone(),
+            docker_socket: self.image_backend.docker_socket().to_path_buf(),
+            run_root: self.run_root.clone(),
+            physical_epoch: self.physical_epoch.clone(),
+            mount_namespace: self.monitor.mount_namespace.clone(),
+            source_projection: self.source_projection.clone(),
+            docker_ingress: self.docker_ingress.as_ref().map(|ingress| ingress.handle()),
+            #[cfg(test)]
+            has_s0_docker: self.has_s0_docker(),
+            #[cfg(test)]
+            fixture_storage_failure: self.fixture_storage_failure,
+            #[cfg(test)]
+            fixture_storage_layout: self.fixture_storage_layout.clone(),
+        })
+    }
+
+    /// CAS commit: retires an unmaterialized Create reservation only if the plan's CAS still matches (C6).
+    pub(crate) fn commit_create_unmaterialized_retire(
+        &mut self,
+        cas: &IncarnationCas,
+        request: &LifecycleEffectRequest,
+    ) -> bool {
+        let matches_cas = self.incarnation_bindings().is_some_and(|bindings| {
+            bindings.admitted_slots.get(&cas.incarnation_id).is_some_and(|inc| {
+                inc.storage.attachment_generation == cas.attachment_generation
+                    && inc.owner_exec_id == Some(cas.exec_id)
+                    && inc.original_request == request.request_id()
+                    && inc.attempt == request.attempt_lineage()
+                    && inc.native_id.is_none()
+                    && inc.stop_deadline.is_none()
+            })
+        });
+        if !matches_cas {
+            return false;
+        }
+        let empty_resources = self.live_sandboxes.get(&cas.incarnation_id).is_none_or(|row| {
+            row.sandbox.is_none()
+                && row.credentials.is_none()
+                && row.bridge.is_none()
+                && row.bootstrap.is_none()
+                && row.providers.is_empty()
+        });
+        if !empty_resources {
+            return false;
+        }
+        if let Some(bindings) = self.incarnation_bindings_mut() {
+            bindings.admitted_slots.remove(&cas.incarnation_id);
+        }
+        self.live_sandboxes.remove(&cas.incarnation_id);
+        true
+    }
+
+    /// CAS commit: binds a Ready Sandbox and its credential carrier only if the plan's CAS matches (C6).
+    pub(crate) fn commit_create_ready(
+        &mut self,
+        cas: &IncarnationCas,
+        sandbox: SandboxRef,
+        carrier: Option<Arc<Mutex<crate::credential_carrier::CredentialCarrier>>>,
+    ) -> Result<(), &'static str> {
+        let bindings = self
+            .incarnation_bindings_mut()
+            .ok_or("sandbox Create lost its original reservation")?;
+        let inc = bindings
+            .admitted_slots
+            .get_mut(&cas.incarnation_id)
+            .ok_or("sandbox Create CAS mismatch")?;
+        if inc.storage.attachment_generation != cas.attachment_generation
+            || inc.owner_exec_id != Some(cas.exec_id)
+            || inc.native_id != cas.expected_native_id
+            || inc.stop_deadline.is_some()
+        {
+            return Err("sandbox Create CAS mismatch");
+        }
+        inc.native_id = Some(sandbox.id.clone());
+        inc.owner_exec_id = None;
+        #[cfg(test)]
+        {
+            self.current_sandbox = Some(sandbox.clone());
+        }
+        let row = self
+            .live_sandboxes
+            .get_mut(&cas.incarnation_id)
+            .ok_or("sandbox Create lost its original resources")?;
+        row.sandbox = Some(sandbox);
+        if carrier.is_some() {
+            row.credentials = carrier;
+        }
+        Ok(())
+    }
+
+    /// CAS commit: records a rejected Create's resident ID and prepares an off-lock Stop plan (C6).
+    pub(crate) fn commit_create_rejected_begin_stop(
+        &mut self,
+        cas: &IncarnationCas,
+        name: &str,
+        resident_id: Option<String>,
+        carrier: Option<Arc<Mutex<crate::credential_carrier::CredentialCarrier>>>,
+        stop_deadline: Instant,
+    ) -> Result<StopOriginalPlan, &'static str> {
+        let original = {
+            let bindings = self
+                .incarnation_bindings_mut()
+                .ok_or("sandbox Create lost its original reservation")?;
+            let inc = bindings
+                .admitted_slots
+                .get_mut(&cas.incarnation_id)
+                .ok_or("sandbox Create CAS mismatch")?;
+            if inc.storage.attachment_generation != cas.attachment_generation
+                || inc.owner_exec_id != Some(cas.exec_id)
+                || inc.native_id != cas.expected_native_id
+                || inc.stop_deadline.is_some()
+            {
+                return Err("sandbox Create CAS mismatch");
+            }
+            inc.native_id = resident_id.clone();
+            inc.stop_deadline = Some(stop_deadline);
+            inc.clone()
+        };
+        let mut resources = self
+            .live_sandboxes
+            .remove(&cas.incarnation_id)
+            .unwrap_or_default();
+        if carrier.is_some() {
+            resources.credentials = carrier;
+        }
+        Ok(StopOriginalPlan {
+            cas: IncarnationCas {
+                incarnation_id: cas.incarnation_id.clone(),
+                attachment_generation: cas.attachment_generation,
+                exec_id: cas.exec_id,
+                expected_native_id: resident_id,
+            },
+            original,
+            name: name.to_owned(),
+            resources,
+            client: self.client.clone(),
+            runtime: self.runtime.clone(),
+            persistent_volumes: self.persistent_volumes.clone(),
+            docker_socket: self.image_backend.docker_socket().to_path_buf(),
+            run_root: self.run_root.clone(),
+            docker_ingress: self.docker_ingress.as_ref().map(|ingress| ingress.handle()),
+            source_projection: self.source_projection.clone(),
+            #[cfg(test)]
+            fixture_stop_cgroup_root: self.fixture_stop_cgroup_root.clone(),
+        })
+    }
+
+    /// CAS commit: settles an uncertain Create outcome without holding the lock across monitor join (C6).
+    pub(crate) fn commit_create_uncertain(
+        &mut self,
+        cas: &IncarnationCas,
+        request: &LifecycleEffectRequest,
+        carrier: Option<Arc<Mutex<crate::credential_carrier::CredentialCarrier>>>,
+        loss: CreateCertaintyLossPoint,
+        elapsed: Duration,
+    ) -> Option<JoinHandle<()>> {
+        if let Some(bindings) = self.incarnation_bindings_mut()
+            && let Some(inc) = bindings.admitted_slots.get_mut(&cas.incarnation_id)
+            && inc.storage.attachment_generation == cas.attachment_generation
+            && inc.owner_exec_id == Some(cas.exec_id)
+        {
+            inc.owner_exec_id = None;
+            if carrier.is_some()
+                && let Some(row) = self.live_sandboxes.get_mut(&cas.incarnation_id)
+            {
+                row.credentials = carrier;
+            }
+        }
+        if self.has_create_sibling(&cas.incarnation_id) {
+            if let Some(ingress) = &self.docker_ingress {
+                let _ = ingress.close(request.sandbox_id());
+            }
+            None
+        } else {
+            self.monitor
+                .request_fence_detached(EpochFault::CreateOutcomeUncertain(
+                    CreateUncertainty::new(
+                        loss,
+                        request.sandbox_id(),
+                        request.request_id(),
+                        elapsed,
+                    ),
+                ))
+        }
+    }
+
+    /// Pure in-memory plan for opening a Sandbox Worker Shim bridge off-lock (C6).
+    pub(crate) fn begin_bridge_open_plan(
+        &mut self,
+        id: &str,
+        generation: u64,
+        exec_id: u64,
+    ) -> Result<BridgeOpenDecision, &'static str> {
+        if self.has_live_incarnation_bridge(id) {
+            return Ok(BridgeOpenDecision::AlreadyOpen);
+        }
+        if !self.can_start_incarnation_bridge(id) {
+            return Ok(BridgeOpenDecision::NotReady);
+        }
+        let prove = match self.plan_prove_incarnation(id, Some(generation), exec_id, true) {
+            Ok(prove) => prove,
+            Err(_) => return Ok(BridgeOpenDecision::NotReady),
+        };
+        if let Some(bindings) = self.incarnation_bindings_mut()
+            && let Some(inc) = bindings.admitted_slots.get_mut(id)
+        {
+            inc.owner_exec_id = Some(exec_id);
+        } else {
+            return Ok(BridgeOpenDecision::NotReady);
+        }
+        Ok(BridgeOpenDecision::Execute(BridgeOpenPlan {
+            prove,
+            route_projection: self.route_projection.clone(),
+        }))
+    }
+
+    /// CAS commit: stores an opened bridge and bootstrap monitor only if CAS still matches (C6).
+    pub(crate) fn commit_bridge_opened(
+        &mut self,
+        cas: &IncarnationCas,
+        bridge: OpenSandboxBridge,
+        exec_monitor: WorkerBootstrapMonitor,
+    ) -> Result<(), &'static str> {
+        let valid = self.incarnation_bindings().is_some_and(|bindings| {
+            bindings
+                .admitted_slots
+                .get(&cas.incarnation_id)
+                .is_some_and(|inc| {
+                    inc.storage.attachment_generation == cas.attachment_generation
+                        && inc.owner_exec_id == Some(cas.exec_id)
+                        && inc.native_id == cas.expected_native_id
+                        && inc.stop_deadline.is_none()
+                })
+        });
+        if !valid {
+            return Err("bridge open CAS mismatch");
+        }
+        let row = self
+            .live_sandboxes
+            .get_mut(&cas.incarnation_id)
+            .ok_or("bridge incarnation unavailable")?;
+        if row.bridge.is_some() || row.bootstrap.is_some() {
+            return Err("bridge original already owns its bootstrap");
+        }
+        row.bridge = Some(bridge);
+        row.bootstrap = Some(exec_monitor);
+        if let Some(bindings) = self.incarnation_bindings_mut()
+            && let Some(inc) = bindings.admitted_slots.get_mut(&cas.incarnation_id)
+        {
+            inc.owner_exec_id = None;
+        }
+        Ok(())
+    }
+
+    /// Pure in-memory plan for closing a live Sandbox bridge off-lock (C6).
+    pub(crate) fn begin_bridge_close_plan(
+        &mut self,
+        id: &str,
+        generation: u64,
+        exec_id: u64,
+    ) -> Option<BridgeClosePlan> {
+        if !self.has_live_incarnation_bridge(id) {
+            return None;
+        }
+        let prove = self
+            .plan_prove_incarnation(id, Some(generation), exec_id, true)
+            .ok()?;
+        if let Some(bindings) = self.incarnation_bindings_mut()
+            && let Some(inc) = bindings.admitted_slots.get_mut(id)
+        {
+            inc.owner_exec_id = Some(exec_id);
+            Some(BridgeClosePlan { prove })
+        } else {
+            None
+        }
+    }
+
+    /// CAS commit: takes the live bridge handle for off-lock close only if CAS matches (C6).
+    pub(crate) fn take_bridge_for_close(
+        &mut self,
+        cas: &IncarnationCas,
+    ) -> Option<OpenSandboxBridge> {
+        let matches = self.incarnation_bindings().is_some_and(|bindings| {
+            bindings.admitted_slots.get(&cas.incarnation_id).is_some_and(|inc| {
+                inc.storage.attachment_generation == cas.attachment_generation
+                    && inc.owner_exec_id == Some(cas.exec_id)
+                    && inc.native_id == cas.expected_native_id
+            })
+        });
+        if !matches {
+            return None;
+        }
+        self.live_sandboxes
+            .get_mut(&cas.incarnation_id)
+            .and_then(|row| row.bridge.take())
+    }
+
+    /// CAS release: clears `owner_exec_id` only if this exact `exec_id` still owns the incarnation (C6).
+    pub(crate) fn release_incarnation_exec_claim(&mut self, cas: &IncarnationCas) {
+        if let Some(bindings) = self.incarnation_bindings_mut()
+            && let Some(inc) = bindings.admitted_slots.get_mut(&cas.incarnation_id)
+            && inc.storage.attachment_generation == cas.attachment_generation
+            && inc.owner_exec_id == Some(cas.exec_id)
+        {
+            inc.owner_exec_id = None;
+        }
+    }
+
+    /// Pure in-memory plan for one physical Stop iteration off-lock (C6).
+    pub(crate) fn begin_stop_plan(
+        &mut self,
+        id: &str,
+        origin: &str,
+        name: &str,
+        stop_deadline: Instant,
+        exec_id: u64,
+    ) -> StopPlan {
+        use crate::openshell_address::sandbox_name;
+
+        if let Err((_fault, worker)) = self.monitor.check_liveness_nonblocking() {
+            return StopPlan::EpochFault(worker);
+        }
+        if origin != self.physical_epoch || sandbox_name(id).as_deref() != Ok(name) {
+            return StopPlan::Refused;
+        }
+        let Some(bindings) = self.incarnation_bindings() else {
+            return StopPlan::Refused;
+        };
+        if let Some(stopped) = bindings.stopped.get(id).cloned() {
+            let cas = IncarnationCas {
+                incarnation_id: stopped.id.clone(),
+                attachment_generation: stopped.storage.attachment_generation,
+                exec_id,
+                expected_native_id: stopped.native_id.clone(),
+            };
+            return StopPlan::Reprove(StopReprovePlan {
+                cas,
+                original: stopped,
+                name: name.to_owned(),
+                client: self.client.clone(),
+                runtime: self.runtime.clone(),
+                persistent_volumes: self.persistent_volumes.clone(),
+                docker_socket: self.image_backend.docker_socket().to_path_buf(),
+                run_root: self.run_root.clone(),
+                physical_epoch: self.physical_epoch.clone(),
+                docker_ingress: self.docker_ingress.as_ref().map(|ingress| ingress.handle()),
+                source_projection: self.source_projection.clone(),
+                #[cfg(test)]
+                fixture_stop_cgroup_root: self.fixture_stop_cgroup_root.clone(),
+            });
+        }
+        let admitted_exists = bindings.admitted_slots.contains_key(id);
+        if !admitted_exists {
+            return if self.has_no_live_sandbox(name) {
+                StopPlan::Unmaterialized
+            } else {
+                StopPlan::Refused
+            };
+        }
+        let original = {
+            let Some(bindings) = self.incarnation_bindings_mut() else {
+                return StopPlan::Refused;
+            };
+            let Some(inc) = bindings.admitted_slots.get_mut(id) else {
+                return StopPlan::Refused;
+            };
+            if inc.owner_exec_id.is_some() && inc.owner_exec_id != Some(exec_id) {
+                return StopPlan::Refused;
+            }
+            let effective_deadline = inc
+                .stop_deadline
+                .map_or(stop_deadline, |existing| existing.min(stop_deadline));
+            inc.stop_deadline = Some(effective_deadline);
+            inc.owner_exec_id = Some(exec_id);
+            inc.clone()
+        };
+        let resources = self.live_sandboxes.remove(id).unwrap_or_default();
+        let cas = IncarnationCas {
+            incarnation_id: original.id.clone(),
+            attachment_generation: original.storage.attachment_generation,
+            exec_id,
+            expected_native_id: original.native_id.clone(),
+        };
+        StopPlan::Original(StopOriginalPlan {
+            cas,
+            original,
+            name: name.to_owned(),
+            resources,
+            client: self.client.clone(),
+            runtime: self.runtime.clone(),
+            persistent_volumes: self.persistent_volumes.clone(),
+            docker_socket: self.image_backend.docker_socket().to_path_buf(),
+            run_root: self.run_root.clone(),
+            docker_ingress: self.docker_ingress.as_ref().map(|ingress| ingress.handle()),
+            source_projection: self.source_projection.clone(),
+            #[cfg(test)]
+            fixture_stop_cgroup_root: self.fixture_stop_cgroup_root.clone(),
+        })
+    }
+
+    /// CAS commit: verifies stopped row still matches plan after off-lock re-proof (C6).
+    pub(crate) fn commit_stop_reprove_deleted(
+        &self,
+        cas: &IncarnationCas,
+    ) -> Result<StorageAttachmentRequest, &'static str> {
+        let bindings = self
+            .incarnation_bindings()
+            .ok_or("sandbox Stop CAS mismatch")?;
+        let stopped = bindings
+            .stopped
+            .get(&cas.incarnation_id)
+            .ok_or("sandbox Stop CAS mismatch")?;
+        if stopped.storage.attachment_generation != cas.attachment_generation
+            || stopped.native_id != cas.expected_native_id
+        {
+            return Err("sandbox Stop CAS mismatch");
+        }
+        Ok(stopped.storage.clone())
+    }
+
+    /// CAS commit: moves an admitted incarnation to `stopped` only if the plan's CAS matches (C6).
+    pub(crate) fn commit_stop_original_deleted(
+        &mut self,
+        cas: &IncarnationCas,
+        name: &str,
+    ) -> Result<StorageAttachmentRequest, &'static str> {
+        let bindings = self
+            .incarnation_bindings_mut()
+            .ok_or("sandbox Stop CAS mismatch")?;
+        let valid = bindings.admitted_slots.get(&cas.incarnation_id).is_some_and(|inc| {
+            inc.storage.attachment_generation == cas.attachment_generation
+                && inc.owner_exec_id == Some(cas.exec_id)
+                && inc.native_id == cas.expected_native_id
+                && inc.stop_deadline.is_some()
+        });
+        if !valid {
+            return Err("sandbox Stop CAS mismatch");
+        }
+        let mut original = bindings
+            .admitted_slots
+            .remove(&cas.incarnation_id)
+            .ok_or("sandbox Stop CAS mismatch")?;
+        original.owner_exec_id = None;
+        let storage = original.storage.clone();
+        bindings.stopped.insert(cas.incarnation_id.clone(), original);
+        self.live_sandboxes.remove(&cas.incarnation_id);
+        #[cfg(test)]
+        if self
+            .current_sandbox
+            .as_ref()
+            .is_some_and(|sandbox| sandbox.name == name)
+        {
+            self.current_sandbox = None;
+        }
+        #[cfg(not(test))]
+        let _ = name;
+        Ok(storage)
+    }
+
+    /// CAS commit: restores uncleaned resources and releases `owner_exec_id` on Pending Stop (C6).
+    pub(crate) fn commit_stop_original_pending(
+        &mut self,
+        cas: &IncarnationCas,
+        resources: IncarnationResources,
+        shared_host_dead: bool,
+    ) -> Result<(), Option<JoinHandle<()>>> {
+        if let Some(bindings) = self.incarnation_bindings_mut()
+            && let Some(inc) = bindings.admitted_slots.get_mut(&cas.incarnation_id)
+            && inc.storage.attachment_generation == cas.attachment_generation
+            && inc.owner_exec_id == Some(cas.exec_id)
+        {
+            inc.owner_exec_id = None;
+            self.live_sandboxes.insert(cas.incarnation_id.clone(), resources);
+        }
+        if shared_host_dead {
+            return Err(self
+                .monitor
+                .request_fence_detached(EpochFault::DeleteOutcomeUncertain));
+        }
+        self.monitor
+            .check_liveness_nonblocking()
+            .map_err(|(_fault, worker)| worker)
+    }
+
+    /// Pure in-memory pending check after off-lock Stop re-proof (C6).
+    pub(crate) fn commit_stop_reprove_pending(
+        &mut self,
+        shared_host_dead: bool,
+    ) -> Result<(), Option<JoinHandle<()>>> {
+        if shared_host_dead {
+            return Err(self
+                .monitor
+                .request_fence_detached(EpochFault::DeleteOutcomeUncertain));
+        }
+        self.monitor
+            .check_liveness_nonblocking()
+            .map_err(|(_fault, worker)| worker)
+    }
+
+    /// Pure in-memory plan for off-lock `transfer.import` (C6).
+    pub(crate) fn plan_transfer_import(
+        &self,
+        id: &str,
+        generation: u64,
+        exec_id: u64,
+    ) -> Result<ImportPlan, &'static str> {
+        let prove = self
+            .plan_prove_incarnation(id, Some(generation), exec_id, true)
+            .map_err(|_| "reference.import attachment binding refused")?;
+        let credentials = self
+            .live_sandboxes
+            .get(id)
+            .and_then(|row| row.credentials.clone());
+        Ok(ImportPlan { prove, credentials })
+    }
+
+    /// CAS commit: records static provider comparison evidence before Gateway activation (C6).
+    pub(crate) fn commit_static_provider_evidence(
+        &mut self,
+        cas: &IncarnationCas,
+        binding: &mut crate::openshell_provider_delivery::StaticProviderBinding,
+        material: &str,
+    ) -> Result<Vec<crate::openshell_provider_delivery::StaticProviderBinding>, &'static str> {
+        let valid = self.incarnation_bindings().is_some_and(|bindings| {
+            bindings.admitted_slots.get(&cas.incarnation_id).is_some_and(|inc| {
+                inc.storage.attachment_generation == cas.attachment_generation
+                    && inc.native_id == cas.expected_native_id
+                    && inc.stop_deadline.is_none()
+                    && (inc.owner_exec_id.is_none() || inc.owner_exec_id == Some(cas.exec_id))
+            })
+        });
+        if !valid {
+            return Err("reference.import Provider CAS mismatch");
+        }
+        let providers = match self.live_sandboxes.get_mut(&cas.incarnation_id) {
+            Some(row) => &mut row.providers,
+            #[cfg(test)]
+            None => &mut self.static_provider_bindings,
+            #[cfg(not(test))]
+            None => return Err("reference.import Provider incarnation unavailable"),
+        };
+        let prior = providers.clone();
+        if let Some(existing) = prior
+            .iter()
+            .find(|value| value.provider_name == binding.provider_name)
+        {
+            binding
+                .comparison_values
+                .clone_from(&existing.comparison_values);
+        }
+        if !binding.comparison_values.contains(&material.to_owned()) {
+            if binding.comparison_values.len() >= 8 {
+                return Err("reference.import Provider comparison bound exceeded");
+            }
+            binding.comparison_values.push(material.to_owned());
+        }
+        if let Some(existing) = providers
+            .iter_mut()
+            .find(|value| value.provider_name == binding.provider_name)
+        {
+            *existing = binding.clone();
+        } else {
+            providers.push(binding.clone());
+        }
+        Ok(prior)
+    }
+
+    /// Pure in-memory plan for off-lock `transfer.export` (C6).
+    pub(crate) fn plan_transfer_export(
+        &self,
+        id: &str,
+        exec_id: u64,
+    ) -> Result<ExportPlan, &'static str> {
+        let prove = self
+            .plan_prove_incarnation(id, None, exec_id, true)
+            .map_err(|_| "binding_conflict")?;
+        Ok(ExportPlan {
+            prove,
+            file_staging_root: self.file_staging_root.clone(),
+        })
+    }
+
+    /// Pure in-memory plan for off-lock `transfer.collect` (C6).
+    pub(crate) fn plan_transfer_collect(
+        &self,
+        sandbox_name: &str,
+        storage_ref: &str,
+        scope_digest: &str,
+        attachment_generation: u64,
+        exec_id: u64,
+    ) -> Result<CollectPlan, &'static str> {
+        let id = self
+            .incarnation_id_for_name(sandbox_name)
+            .ok_or("collection Sandbox unproved")?;
+        let incarnation = self
+            .incarnation_bindings()
+            .and_then(|bindings| bindings.admitted_slots.get(id))
+            .ok_or("collection Sandbox unproved")?;
+        if storage_ref != incarnation.storage.storage_ref
+            || scope_digest != incarnation.storage.scope_digest
+        {
+            return Err("collection Sandbox binding conflicts");
+        }
+        let prove = self
+            .plan_prove_incarnation(id, Some(attachment_generation), exec_id, true)
+            .map_err(|_| "collection Sandbox binding conflicts")?;
+        if prove.sandbox.name != sandbox_name {
+            return Err("collection Sandbox binding conflicts");
+        }
+        let bindings = self
+            .live_sandboxes
+            .get(id)
+            .filter(|row| row.sandbox.is_some())
+            .map(|row| &row.providers);
+        #[cfg(test)]
+        let bindings = bindings.or_else(|| {
+            self.current_sandbox_name()
+                .is_ok_and(|name| name == sandbox_name)
+                .then_some(&self.static_provider_bindings)
+        });
+        let bindings = bindings.ok_or("Provider check Sandbox unproved")?;
+        let mut native_provider_values = Vec::new();
+        for binding in bindings {
+            if binding.comparison_values.is_empty() {
+                return Err("Provider check material unavailable");
+            }
+            native_provider_values.extend(binding.comparison_values.iter().cloned());
+        }
+        Ok(CollectPlan {
+            prove,
+            persistent_volumes: self.persistent_volumes.clone(),
+            collection_scan_root: self.collection_scan_root().to_path_buf(),
+            native_provider_values,
+        })
     }
 }
 
@@ -9888,5 +11599,125 @@ mod tests {
         assert!(coordinator.resolve_collection(&command).is_ok());
         drop(coordinator);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c6_cas_commits_refuse_mismatched_exec_id_generation_or_native_id() {
+        let root = std::env::temp_dir().join(format!("openkit-c6-cas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (mut coordinator, _) =
+            super::EpochCoordinator::collection_fixture_for(&root, super::EpochCoordinator::COLLECTION_FIXTURE_NAME);
+        coordinator.fixture_invalidation_reports(&root);
+        let id = super::EpochCoordinator::COLLECTION_FIXTURE_ID;
+        let name = super::EpochCoordinator::COLLECTION_FIXTURE_NAME;
+        let epoch = coordinator.physical_epoch().to_owned();
+        let storage = crate::persistent_volume::StorageAttachmentRequest {
+            storage_ref: "storage-one".to_owned(),
+            scope_digest: format!("sha256:{}", "b".repeat(64)),
+            layout_digest: format!("sha256:{}", "c".repeat(64)),
+            attachment_generation: 1,
+            targets: vec![crate::persistent_volume::StorageTargetBinding {
+                target: "/workspace".to_owned(),
+                volume_ref: "vol-one".to_owned(),
+            }],
+        };
+        let request = crate::openshell_client::LifecycleEffectRequest::new(
+            &"ab".repeat(32),
+            "attempt_00000000-0000-7000-8000-000000000001",
+            name,
+            crate::openshell_client::LifecycleEffectKind::CreateSandbox,
+        );
+
+        let (client, gateway) = crate::openshell_client::tests::create_gateway_fixture_for(
+            "ready-collection",
+            name,
+            Some((id, &epoch)),
+        )
+        .await;
+        let sandbox = client.workspace("default").get_sandbox(name).await.unwrap();
+        coordinator.fixture_gateway(client);
+
+        let plan = coordinator
+            .begin_create_plan(id, &epoch, &request, &storage, 10)
+            .expect("create plan reserved");
+
+        // 1. Wrong exec_id or wrong attachment_generation must refuse commit_create_ready.
+        let mut wrong_exec = plan.cas.clone();
+        wrong_exec.exec_id = 99;
+        assert!(
+            coordinator
+                .commit_create_ready(&wrong_exec, sandbox.clone(), None)
+                .is_err()
+        );
+        let mut wrong_gen = plan.cas.clone();
+        wrong_gen.attachment_generation = 2;
+        assert!(
+            coordinator
+                .commit_create_ready(&wrong_gen, sandbox.clone(), None)
+                .is_err()
+        );
+        // Exact CAS succeeds.
+        coordinator
+            .commit_create_ready(&plan.cas, sandbox, None)
+            .expect("exact create CAS commits");
+
+        // 2. Static provider CAS refuses wrong native_id or wrong generation without mutating providers.
+        let prove = coordinator
+            .plan_prove_incarnation(id, Some(1), 11, true)
+            .expect("prove plan");
+        let mut binding = crate::openshell_provider_delivery::StaticProviderBinding {
+            metadata: serde_json::json!({}),
+            profile: openshell_sdk::raw::proto::ProviderProfile::default(),
+            provider_name: "p1".to_owned(),
+            deployment: "dep".to_owned(),
+            workspace: "ws".to_owned(),
+            grant: "g1".to_owned(),
+            base_policy: openshell_sdk::raw::proto::SandboxPolicy::default(),
+            expires_at_ms: None,
+            comparison_values: Vec::new(),
+        };
+        let mut wrong_native = prove.cas.clone();
+        wrong_native.expected_native_id = Some("native-other".to_owned());
+        assert!(
+            coordinator
+                .commit_static_provider_evidence(&wrong_native, &mut binding, "secret-1")
+                .is_err()
+        );
+        assert!(coordinator.live_sandboxes[id].providers.is_empty());
+
+        // 3. Stop plan claims owner_exec_id=12; mismatched exec_id refuses commit_stop_original_deleted.
+        let stop_plan = coordinator.begin_stop_plan(
+            id,
+            &epoch,
+            name,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            12,
+        );
+        let super::StopPlan::Original(original_plan) = stop_plan else {
+            panic!("expected StopPlan::Original");
+        };
+        let mut wrong_stop_exec = original_plan.cas.clone();
+        wrong_stop_exec.exec_id = 13;
+        assert!(
+            coordinator
+                .commit_stop_original_deleted(&wrong_stop_exec, name)
+                .is_err()
+        );
+        // Original remains admitted until exact CAS commits.
+        assert!(coordinator.admitted_storage(id, &epoch).is_some());
+        coordinator
+            .commit_stop_original_deleted(&original_plan.cas, name)
+            .expect("exact stop CAS commits");
+        assert!(coordinator.stopped_storage(id, &epoch).is_some());
+
+        // 4. Reprove CAS refuses wrong native_id.
+        let mut wrong_reprove = original_plan.cas.clone();
+        wrong_reprove.expected_native_id = Some("native-other".to_owned());
+        assert!(coordinator.commit_stop_reprove_deleted(&wrong_reprove).is_err());
+        assert!(coordinator.commit_stop_reprove_deleted(&original_plan.cas).is_ok());
+
+        gateway.peer.abort();
+        drop(coordinator);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
