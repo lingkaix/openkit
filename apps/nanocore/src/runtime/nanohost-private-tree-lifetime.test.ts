@@ -82,40 +82,88 @@ it('propagates completed export cleanup failure, preserves sibling bytes and per
       target
     );
     const bytes = Buffer.from([0, 255, 128, 13, 10, 42]);
-    const requestId = 'b'.repeat(64);
-    const input = {
-      purpose: 'artifact-submission',
+    const objectId = 'b'.repeat(64);
+    const epoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
+    const spec = {
+      operation: 'export' as const,
+      purpose: 'artifact-submission' as const,
       submissionRequestId: 'export-lifetime',
       turnId: 'tu_00000000-0000-7000-8000-000000000001',
       launchId: 'launch_00000000-0000-7000-8000-000000000001',
       packageSnapshotId: 'package-lifetime',
       leaseId: 'lease-lifetime',
       backendSessionId: 'sbxi_01890f3e-0000-7000-8000-000000000001',
+      incarnationId: 'sbxi_01890f3e-0000-7000-8000-000000000001',
       sandboxId: 'sbxi_01890f3e-0000-7000-8000-000000000001',
       maxByteLength: bytes.length,
-      presence: 'optional',
+      presence: 'optional' as const,
       slot: 'turn-output',
       relativePath: 'result.bin',
     };
-    capture = dispatch.effect({ kind: 'file.export', requestId, input, signal: abort.signal });
+    capture = dispatch.objectExchange.runTransferObject({
+      objectId,
+      operation: 'file.export',
+      spec,
+      signal: abort.signal,
+    });
     void capture.catch(() => undefined);
-    expect(await dispatch.poll(physical, 'file.export')).toEqual({ ...input, requestId });
-    await dispatch.fileExportResult(
+    let seq = 0;
+    let appliedRevision = 0;
+    const sync = async (objects: ReadonlyArray<Record<string, unknown>> = []) => {
+      seq += 1;
+      const desired = (await dispatch.objectExchange.exchange(
+        physical,
+        new TextEncoder().encode(
+          JSON.stringify({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: epoch,
+              connectionGeneration: 1,
+              receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+            },
+            seq,
+            appliedRevision,
+            health: { status: 'healthy', ownerReviewLagMs: 0 },
+            objects,
+          })
+        )
+      )) as { revision: number; objects: ReadonlyArray<{ id: string; want: string }> };
+      appliedRevision = desired.revision;
+      return desired;
+    };
+    await vi.waitFor(async () => {
+      const desired = await sync();
+      expect(desired.objects).toContainEqual(
+        expect.objectContaining({ id: objectId, want: 'run' })
+      );
+    });
+    const sha256 = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+    await dispatch.objectExchange.receiveTransferExportBytes(
       physical,
-      new Request('http://local/file.export/result', {
+      new Request('http://local/api/nanohost/transport/objects/bytes/export', {
         method: 'POST',
         body: bytes,
         headers: {
           'content-type': 'application/octet-stream',
           'content-length': String(bytes.length),
-          'x-openkit-request-id': requestId,
-          'x-openkit-slot': input.slot,
-          'x-openkit-relative-path': input.relativePath,
+          'x-openkit-object-id': objectId,
+          'x-openkit-request-id': objectId,
+          'x-openkit-slot': spec.slot,
+          'x-openkit-relative-path': spec.relativePath,
           'x-openkit-byte-length': String(bytes.length),
-          'x-openkit-sha256': `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+          'x-openkit-sha256': sha256,
         },
       })
     );
+    await sync([
+      {
+        id: objectId,
+        kind: 'transfer',
+        phase: 'succeeded',
+        attempt: 1,
+        result: { state: 'exported', byteLength: bytes.length, sha256 },
+      },
+    ]);
     const result = (await capture) as { stagingPath: string; byteLength: number };
     expect(result.byteLength).toBe(bytes.length);
     expect(await readFile(result.stagingPath)).toEqual(bytes);

@@ -1124,4 +1124,30 @@ describe('NanoCore boot RuntimeTarget fencing', () => {
     expect(boot.selectedStorage()).toMatchObject({ state: 'unavailable', owner: 'nanohost' });
     expect(readBootTarget(fixture.dataRoot)).toEqual(before);
   });
+
+  it('S6: readiness refuses legacy 64-hex physicalEpoch', async () => {
+    const owner = openNanoHostTestOwner();
+    const coordinates = {
+      targetId,
+      identityId: 'nanohost-identity-legacy-epoch',
+      deploymentId: 'deployment-legacy-epoch',
+      observedAt: '2026-08-10T00:00:00.000Z',
+    };
+    const { connectionGeneration } = await allocateTarget(owner, coordinates);
+    await expect(
+      owner.transition({
+        ...coordinates,
+        kind: 'ready',
+        connectionGeneration,
+        physicalEpoch: 'a'.repeat(64),
+        freshEmpty: true,
+        predecessorFenced: true,
+        ready: true,
+        receiptStoreId: 'b'.repeat(64),
+        liveSandboxes: [],
+        liveMounts: [],
+        hostSequence: 1,
+      })
+    ).rejects.toThrow();
+  });
 });
