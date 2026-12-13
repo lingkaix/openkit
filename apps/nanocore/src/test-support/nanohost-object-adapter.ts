@@ -7,8 +7,91 @@
  * is therefore exact for the image family and approximate for transfer and sandbox
  * families: mocks must only read fields the durable spec retains.
  */
-import type { NanoHostObjectExchange } from '../runtime/nanohost-object-exchange.js';
+import type { HostObjectStatus } from '@openkit/worker-protocol';
+import {
+  type HostSandboxRecoveryRequest,
+  type NanoHostObjectExchange,
+  NanoHostObjectExchangeError,
+  projectSandboxCleanupRecovery,
+} from '../runtime/nanohost-object-exchange.js';
 import type { NanoHostSessionEffectRequest } from '../runtime/nanohost-session-dispatch.js';
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Translates a modeled Host peer's settled cleanup effect outcome into the observed
+ * `HostObjectStatus` recorded on its `sandbox` object. Non-object (`null`, `undefined`) or
+ * unsettled returns leave `current` unchanged so no synthetic settled status is invented, and
+ * an already-`absent` Sandbox is never regressed back to `releasing`.
+ */
+export function recordModeledSandboxCleanupStatus(
+  current: HostObjectStatus | null,
+  operation: 'bridge.close' | 'sandbox.delete',
+  input: {
+    readonly incarnationId: string;
+    readonly sandboxId: string;
+    readonly originPhysicalEpoch?: string | undefined;
+  },
+  outcome: unknown
+): HostObjectStatus | null {
+  if (!isPlainRecord(outcome)) return current;
+  if (operation === 'bridge.close') {
+    if (current?.phase === 'absent') return current;
+    return {
+      id: input.incarnationId,
+      kind: 'sandbox',
+      phase: 'releasing',
+      attempt: 1,
+      step: 'bridge.close',
+      startedAtMs: 0,
+      deadlineMs: 0,
+    };
+  }
+  if (
+    outcome.state === 'deleted' &&
+    (outcome.proofKind === undefined || outcome.proofKind === 'exact')
+  ) {
+    return {
+      id: input.incarnationId,
+      kind: 'sandbox',
+      phase: 'absent',
+      proof: {
+        kind: 'exact_stop',
+        incarnationId:
+          typeof outcome.incarnationId === 'string' ? outcome.incarnationId : input.incarnationId,
+        sandboxId: typeof outcome.sandboxId === 'string' ? outcome.sandboxId : input.sandboxId,
+        originPhysicalEpoch:
+          typeof outcome.originPhysicalEpoch === 'string'
+            ? outcome.originPhysicalEpoch
+            : (input.originPhysicalEpoch ?? ''),
+        observingPhysicalEpoch:
+          typeof outcome.observingPhysicalEpoch === 'string'
+            ? outcome.observingPhysicalEpoch
+            : (input.originPhysicalEpoch ?? ''),
+        writerObservation: isPlainRecord(outcome.writerObservation)
+          ? outcome.writerObservation
+          : {},
+        ...(isPlainRecord(outcome.resourceSummary)
+          ? { resourceSummary: outcome.resourceSummary }
+          : {}),
+      },
+    };
+  }
+  if (outcome.failureCode === 'effect_failed') {
+    return {
+      id: input.incarnationId,
+      kind: 'sandbox',
+      phase: 'failed',
+      attempt: 1,
+      cause: 'effect_failed',
+      residue: 'present',
+      detail: { failureCode: 'effect_failed' },
+    };
+  }
+  return current;
+}
 
 export type NanoHostMockEffectHandler = (
   request: NanoHostSessionEffectRequest
@@ -49,11 +132,35 @@ const objectInput = (spec: Record<string, unknown>): Record<string, unknown> => 
 export function nanoHostObjectExchangeFromEffects(
   handler: NanoHostMockEffectHandler
 ): NanoHostObjectExchange {
-  const resultsByRequestId = new Map<string, unknown>();
-  const invoke = async (request: NanoHostSessionEffectRequest): Promise<unknown> => {
-    const result = await handler(request);
-    if (request.requestId) resultsByRequestId.set(request.requestId, result);
-    return result;
+  const imageResults = new Map<string, Record<string, unknown>>();
+  const sandboxObjects = new Map<
+    string,
+    { readonly kind: 'sandbox'; lastStatus: HostObjectStatus | null }
+  >();
+  const invoke = async (request: NanoHostSessionEffectRequest): Promise<unknown> =>
+    handler(request);
+  const recordSandboxCleanup = (
+    operation: 'bridge.close' | 'sandbox.delete',
+    input: {
+      readonly incarnationId: string;
+      readonly sandboxId: string;
+      readonly originPhysicalEpoch?: string | undefined;
+    },
+    outcome: unknown
+  ) => {
+    const existing = sandboxObjects.get(input.incarnationId);
+    const nextStatus = recordModeledSandboxCleanupStatus(
+      existing?.lastStatus ?? null,
+      operation,
+      input,
+      outcome
+    );
+    if (!nextStatus) return;
+    if (existing) {
+      existing.lastStatus = nextStatus;
+      return;
+    }
+    sandboxObjects.set(input.incarnationId, { kind: 'sandbox', lastStatus: nextStatus });
   };
   const unimplemented = (name: string) => () => {
     throw new Error(`Object-exchange adapter does not implement ${name}.`);
@@ -118,21 +225,27 @@ export function nanoHostObjectExchangeFromEffects(
     closeSandboxBridge: async ({
       authorize,
       incarnationId,
+      sandboxId,
       signal,
     }: {
       authorize: () => unknown;
       incarnationId: string;
+      sandboxId?: string;
       signal?: AbortSignal;
     }) => {
       await authorize();
-      return invoke({
-        input: { incarnationId, sandboxId: incarnationId },
+      const effectiveSandboxId = sandboxId ?? incarnationId;
+      const result = await invoke({
+        input: { incarnationId, sandboxId: effectiveSandboxId },
         kind: 'bridge.close',
-        // The object surface carries no request id for bridge close; the adapter keys the
-        // operation by its original object so recovery can answer without replaying.
-        requestId: `bridge.close:${incarnationId}`,
         ...(signal ? { signal } : {}),
       });
+      recordSandboxCleanup(
+        'bridge.close',
+        { incarnationId, sandboxId: effectiveSandboxId },
+        result
+      );
+      return result;
     },
     createNodeDriver: unimplemented('createNodeDriver'),
     exchange: unimplemented('exchange'),
@@ -149,33 +262,21 @@ export function nanoHostObjectExchangeFromEffects(
     receiveTransferExportBytes: unimplemented('receiveTransferExportBytes'),
     reconcileDurableDesiredObjects: async () => ({ derived: 0, forgotten: 0, withdrawn: 0 }),
     recoverImageObject: async ({ objectId }: { objectId: string }) => {
-      if (!resultsByRequestId.has(objectId))
-        throw new Error('NanoHost original image outcome needs evidence.');
-      return resultsByRequestId.get(objectId) as Record<string, unknown>;
+      const recorded = imageResults.get(objectId);
+      if (!recorded) {
+        throw new NanoHostObjectExchangeError(
+          409,
+          'recovery_required',
+          `NanoHost image recovery has no settled outcome for ${objectId}.`
+        );
+      }
+      return recorded;
     },
-    recoverSandboxObject: async ({
-      consumeResult,
-      incarnationId,
-      operation,
-    }: {
-      consumeResult?: (value: Readonly<Record<string, unknown>>) => unknown;
-      deleteRequestId: string;
-      incarnationId?: string;
-      operation: 'bridge.close' | 'sandbox.delete';
-    }) => {
-      // Evidence keyed by the original object AND operation, matching production
-      // (nanohost-object-exchange.ts recoverSandboxObject reads the durable object by
-      // incarnation and projects per operation; deleteRequestId is never a lookup key).
-      // A result recorded for another object or another operation is never evidence:
-      // wrong-keyed recovery refuses rather than leaking it (fault-tolerance.md 32/164).
-      // The raw outcome is returned exactly once-wrapped by the production boundary
-      // (nanohost-sandbox-objects.ts), never double-wrapped here.
-      const key = `${operation}:${incarnationId}`;
-      if (!incarnationId || !resultsByRequestId.has(key))
-        throw new Error(`NanoHost original ${operation} outcome needs evidence.`);
-      const cached = resultsByRequestId.get(key);
-      if (consumeResult) await consumeResult(cached as Record<string, unknown>);
-      return cached as Record<string, unknown>;
+    recoverSandboxObject: async (request: HostSandboxRecoveryRequest) => {
+      const record = sandboxObjects.get(request.incarnationId);
+      const result = projectSandboxCleanupRecovery(record, record?.lastStatus, request);
+      await request.consumeResult?.(result);
+      return result;
     },
     registerStatusConsumer: () => {},
     runImageObject: async ({
@@ -210,6 +311,7 @@ export function nanoHostObjectExchangeFromEffects(
         ...(signal ? { signal } : {}),
       });
       await consume.settle(result);
+      if (isPlainRecord(result)) imageResults.set(objectId, result);
       return result;
     },
     runStorageObject: async ({
@@ -314,6 +416,20 @@ export function nanoHostObjectExchangeFromEffects(
       if (signal) request.signal = signal;
       const result = await invoke(request);
       await consume.settle(result);
+      if (typeof spec.incarnationId === 'string' && isPlainRecord(result)) {
+        if (!sandboxObjects.has(spec.incarnationId)) {
+          sandboxObjects.set(spec.incarnationId, {
+            kind: 'sandbox',
+            lastStatus: {
+              id: spec.incarnationId,
+              kind: 'sandbox',
+              phase: 'running',
+              attempt: 1,
+              facts: result,
+            },
+          });
+        }
+      }
       return result;
     },
     stopSandboxObject: async ({
@@ -360,7 +476,11 @@ export function nanoHostObjectExchangeFromEffects(
       if (deleteRequestId) request.requestId = deleteRequestId;
       if (signal) request.signal = signal;
       const result = await invoke(request as unknown as NanoHostSessionEffectRequest);
-      resultsByRequestId.set(`sandbox.delete:${incarnationId}`, result);
+      recordSandboxCleanup(
+        'sandbox.delete',
+        { incarnationId, sandboxId: incarnationId, originPhysicalEpoch },
+        result
+      );
       return result;
     },
     upsertDesiredObject: unimplemented('upsertDesiredObject'),

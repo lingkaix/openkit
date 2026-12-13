@@ -244,7 +244,7 @@ describe('nanoHostObjectExchangeFromEffects callback fidelity', () => {
           deleteRequestId,
           consumeResult: consumer,
         } as never)
-      ).rejects.toThrow(/needs evidence/);
+      ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
       expect(consumer).not.toHaveBeenCalled();
     }
     expect(handler).toHaveBeenCalledTimes(1);
@@ -293,7 +293,7 @@ describe('nanoHostObjectExchangeFromEffects callback fidelity', () => {
         operation: 'sandbox.delete',
         deleteRequestId: 'never-seen',
       } as never)
-    ).rejects.toThrow(/needs evidence/);
+    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
     expect(handler).not.toHaveBeenCalled();
   });
 });

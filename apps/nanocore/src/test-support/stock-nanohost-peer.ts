@@ -26,6 +26,7 @@ import { readExecutionJournalInvocation } from '../runtime/execution-journal.js'
 import {
   type NanoHostObjectExchange,
   NanoHostObjectExchangeError,
+  projectSandboxCleanupRecovery,
 } from '../runtime/nanohost-object-exchange.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
@@ -45,6 +46,7 @@ import {
   currentAdmittedTestNanoHostStorage,
   readAdmittedTestNanoHost,
 } from './admitted-nanohost.js';
+import { recordModeledSandboxCleanupStatus } from './nanohost-object-adapter.js';
 import { testNanoHostReadiness } from './nanohost-readiness.js';
 
 /** Common fixture readiness identity for one uninterrupted Host store. */
@@ -280,33 +282,40 @@ export function createModeledNanoHostObjectExchange(input: {
   ) => Promise<Record<string, unknown>>;
 }): NanoHostObjectExchange {
   const sandboxSpecs = new Map<string, HostSandboxObjectSpec>();
-  /**
-   * Settled teardown outcomes keyed by `operation:incarnationId`. Recovery consumes this
-   * evidence exactly the way production reads durable object state: it never re-executes
-   * the operation, and an outcome recorded for one object or operation is never evidence
-   * for another (fault-tolerance.md 32/164, TA-4).
-   */
-  const teardownOutcomes = new Map<string, Record<string, unknown>>();
-  const objects = new Map<
-    string,
-    {
-      readonly targetId: string;
-      readonly objectId: string;
-      readonly kind: HostDesiredObject['kind'];
-      want: HostObjectWant;
-      readonly spec: Record<string, unknown>;
-      readonly specCanonical: string;
-      revision: number;
-      lastStatus: HostObjectStatus | null;
-      result?: Record<string, unknown>;
-      settledAt: string | null;
-      updatedAt: string;
-    }
-  >();
+  type ModeledObjectEntry = {
+    readonly targetId: string;
+    readonly objectId: string;
+    readonly kind: HostDesiredObject['kind'];
+    want: HostObjectWant;
+    readonly spec: Record<string, unknown>;
+    readonly specCanonical: string;
+    revision: number;
+    lastStatus: HostObjectStatus | null;
+    result?: Record<string, unknown>;
+    settledAt: string | null;
+    updatedAt: string;
+  };
+  const objectsByKind: Record<HostDesiredObject['kind'], Map<string, ModeledObjectEntry>> = {
+    image: new Map(),
+    sandbox: new Map(),
+    storage: new Map(),
+    transfer: new Map(),
+  };
+  const findObjectAnyKind = (objectId: string): ModeledObjectEntry | undefined =>
+    objectsByKind.sandbox.get(objectId) ??
+    objectsByKind.image.get(objectId) ??
+    objectsByKind.storage.get(objectId) ??
+    objectsByKind.transfer.get(objectId);
+  const allObjects = (): ModeledObjectEntry[] => [
+    ...objectsByKind.image.values(),
+    ...objectsByKind.sandbox.values(),
+    ...objectsByKind.storage.values(),
+    ...objectsByKind.transfer.values(),
+  ];
   let revision = 0;
 
   const toStored = (
-    entry: NonNullable<ReturnType<typeof objects.get>>
+    entry: ModeledObjectEntry
   ): NonNullable<ReturnType<NanoHostObjectExchange['readDesiredObject']>> => ({
     targetId: entry.targetId,
     objectId: entry.objectId,
@@ -333,9 +342,10 @@ export function createModeledNanoHostObjectExchange(input: {
   ): { readonly revision: number; readonly status: HostObjectStatus | null } => {
     const spec = object.spec as Record<string, unknown>;
     const specCanonical = canonicalJsonText(spec);
-    const existing = objects.get(object.id);
+    const kindObjects = objectsByKind[object.kind];
+    const existing = kindObjects.get(object.id);
     if (existing) {
-      if (existing.kind !== object.kind || existing.specCanonical !== specCanonical) {
+      if (existing.specCanonical !== specCanonical) {
         throw new NanoHostObjectExchangeError(
           409,
           'nanohost_object_spec_conflict',
@@ -352,7 +362,7 @@ export function createModeledNanoHostObjectExchange(input: {
     }
     revision += 1;
     const now = new Date().toISOString();
-    objects.set(object.id, {
+    kindObjects.set(object.id, {
       targetId,
       objectId: object.id,
       kind: object.kind,
@@ -365,6 +375,50 @@ export function createModeledNanoHostObjectExchange(input: {
       updatedAt: now,
     });
     return { revision, status: null };
+  };
+
+  const recordSandboxCleanup = (
+    operation: 'bridge.close' | 'sandbox.delete',
+    request: {
+      readonly incarnationId: string;
+      readonly sandboxId: string;
+      readonly originPhysicalEpoch?: string | undefined;
+    },
+    outcome: unknown
+  ) => {
+    const existing = objectsByKind.sandbox.get(request.incarnationId);
+    const nextStatus = recordModeledSandboxCleanupStatus(
+      existing?.lastStatus ?? null,
+      operation,
+      request,
+      outcome
+    );
+    if (!nextStatus) return;
+    const now = new Date().toISOString();
+    if (existing) {
+      existing.want = 'absent';
+      existing.lastStatus = nextStatus;
+      existing.settledAt = now;
+      existing.updatedAt = now;
+      return;
+    }
+    revision += 1;
+    const spec = (sandboxSpecs.get(request.incarnationId) ?? {
+      incarnationId: request.incarnationId,
+      sandboxId: request.sandboxId,
+    }) as Record<string, unknown>;
+    objectsByKind.sandbox.set(request.incarnationId, {
+      targetId: 'modeled-target',
+      objectId: request.incarnationId,
+      kind: 'sandbox',
+      want: 'absent',
+      spec,
+      specCanonical: canonicalJsonText(spec),
+      revision,
+      lastStatus: nextStatus,
+      settledAt: now,
+      updatedAt: now,
+    });
   };
 
   const imageEffectInput = (
@@ -405,7 +459,7 @@ export function createModeledNanoHostObjectExchange(input: {
       return upsertModeled(targetId, object).revision;
     },
     async advanceDesiredWant(_targetId, objectId, want, settledAt) {
-      const existing = objects.get(objectId);
+      const existing = findObjectAnyKind(objectId);
       if (!existing) return revision;
       revision += 1;
       existing.want = want;
@@ -415,13 +469,13 @@ export function createModeledNanoHostObjectExchange(input: {
       return revision;
     },
     readDesiredObject(_targetId, objectId) {
-      const existing = objects.get(objectId);
+      const existing = findObjectAnyKind(objectId);
       return existing ? toStored(existing) : null;
     },
     readDesiredSet() {
       return {
         revision,
-        objects: [...objects.values()]
+        objects: allObjects()
           .filter((entry) => entry.want !== 'forget')
           .map(
             (entry) =>
@@ -438,7 +492,7 @@ export function createModeledNanoHostObjectExchange(input: {
       return { derived: 0, withdrawn: 0, forgotten: 0 };
     },
     async waitForObjectStatus(_targetId, objectId, predicate) {
-      const existing = objects.get(objectId);
+      const existing = findObjectAnyKind(objectId);
       if (existing?.lastStatus && predicate(existing.lastStatus, toStored(existing))) {
         return existing.lastStatus;
       }
@@ -461,11 +515,11 @@ export function createModeledNanoHostObjectExchange(input: {
       };
     },
     readImageObjectStatus(objectId) {
-      const existing = objects.get(objectId);
-      return existing?.kind === 'image' ? toStored(existing) : null;
+      const existing = objectsByKind.image.get(objectId);
+      return existing ? toStored(existing) : null;
     },
     async withdrawImageObject(objectId) {
-      const existing = objects.get(objectId);
+      const existing = objectsByKind.image.get(objectId);
       if (!existing) return revision;
       revision += 1;
       existing.want = 'absent';
@@ -474,7 +528,7 @@ export function createModeledNanoHostObjectExchange(input: {
       return revision;
     },
     async waitForImageObject(request) {
-      const existing = objects.get(request.objectId);
+      const existing = objectsByKind.image.get(request.objectId);
       if (existing?.result) return existing.result;
       throw new Error(`Modeled NanoHost image object ${request.objectId} is not settled.`);
     },
@@ -486,7 +540,7 @@ export function createModeledNanoHostObjectExchange(input: {
         input: imageEffectInput(request.spec, request.dockerfileBody),
         ...(request.signal ? { signal: request.signal } : {}),
       })) as Record<string, unknown>;
-      const existing = objects.get(request.objectId);
+      const existing = objectsByKind.image.get(request.objectId);
       if (existing) {
         existing.result = result;
         existing.lastStatus = {
@@ -501,7 +555,7 @@ export function createModeledNanoHostObjectExchange(input: {
       return result;
     },
     async recoverImageObject(request) {
-      const existing = objects.get(request.objectId);
+      const existing = objectsByKind.image.get(request.objectId);
       if (existing?.result) return existing.result;
       throw new NanoHostObjectExchangeError(
         409,
@@ -527,13 +581,13 @@ export function createModeledNanoHostObjectExchange(input: {
       };
     },
     readSandboxObjectStatus(incarnationId) {
-      const existing = objects.get(incarnationId);
-      return existing?.kind === 'sandbox' ? toStored(existing) : null;
+      const existing = objectsByKind.sandbox.get(incarnationId);
+      return existing ? toStored(existing) : null;
     },
     async withdrawSandboxObject(request) {
       if (request.authorize) await request.authorize();
       const targetId = request.targetId ?? 'modeled-target';
-      const existing = objects.get(request.incarnationId);
+      const existing = objectsByKind.sandbox.get(request.incarnationId);
       if (existing) {
         revision += 1;
         existing.want = 'absent';
@@ -552,6 +606,16 @@ export function createModeledNanoHostObjectExchange(input: {
         input: sandboxCreateInput(request.spec),
         ...(request.signal ? { signal: request.signal } : {}),
       })) as Record<string, unknown>;
+      const existing = objectsByKind.sandbox.get(request.spec.incarnationId);
+      if (existing && result && typeof result === 'object' && !Array.isArray(result)) {
+        existing.lastStatus = {
+          id: request.spec.incarnationId,
+          kind: 'sandbox',
+          phase: 'running',
+          attempt: 1,
+          facts: result,
+        };
+      }
       await request.consumeResult?.(result);
       return result;
     },
@@ -590,42 +654,31 @@ export function createModeledNanoHostObjectExchange(input: {
         },
         ...(request.signal ? { signal: request.signal } : {}),
       })) as Record<string, unknown>;
-      teardownOutcomes.set(`bridge.close:${request.incarnationId}`, result);
+      recordSandboxCleanup('bridge.close', request, result);
       return result;
     },
     async stopSandboxObject(request) {
-      const record = (result: Record<string, unknown>) => {
-        teardownOutcomes.set(`sandbox.delete:${request.incarnationId}`, result);
-        return result;
-      };
-      if (input.stopSandbox) return record(await input.stopSandbox(request));
-      if (request.authorize) await request.authorize();
-      return record(
-        (await input.effect({
-          kind: 'sandbox.delete',
-          requestId: request.deleteRequestId,
-          input: {
-            sandboxId: request.sandboxId,
-            incarnationId: request.incarnationId,
-            originPhysicalEpoch: request.originPhysicalEpoch,
-          },
-          ...(request.signal ? { signal: request.signal } : {}),
-        })) as Record<string, unknown>
-      );
+      const result = input.stopSandbox
+        ? await input.stopSandbox(request)
+        : await (async () => {
+            if (request.authorize) await request.authorize();
+            return (await input.effect({
+              kind: 'sandbox.delete',
+              requestId: request.deleteRequestId,
+              input: {
+                sandboxId: request.sandboxId,
+                incarnationId: request.incarnationId,
+                originPhysicalEpoch: request.originPhysicalEpoch,
+              },
+              ...(request.signal ? { signal: request.signal } : {}),
+            })) as Record<string, unknown>;
+          })();
+      recordSandboxCleanup('sandbox.delete', request, result);
+      return result;
     },
     async recoverSandboxObject(request) {
-      // Evidence-only recovery (fault-tolerance.md 32/164): the outcome of the original
-      // operation is consumed from what this Host already settled for this exact object
-      // and operation. Recovery never re-executes the effect, never synthesizes a proof
-      // from the current Epoch, and never serves another object's outcome.
-      const result = teardownOutcomes.get(`${request.operation}:${request.incarnationId}`);
-      if (!result) {
-        throw new NanoHostObjectExchangeError(
-          409,
-          'recovery_required',
-          `Modeled NanoHost Sandbox ${request.operation} for ${request.incarnationId} has no settled outcome.`
-        );
-      }
+      const existing = objectsByKind.sandbox.get(request.incarnationId);
+      const result = projectSandboxCleanupRecovery(existing, existing?.lastStatus, request);
       await request.consumeResult?.(result);
       return result;
     },
@@ -648,11 +701,11 @@ export function createModeledNanoHostObjectExchange(input: {
       };
     },
     readStorageObjectStatus(objectId) {
-      const existing = objects.get(objectId);
-      return existing?.kind === 'storage' ? toStored(existing) : null;
+      const existing = objectsByKind.storage.get(objectId);
+      return existing ? toStored(existing) : null;
     },
     async withdrawStorageObject(objectId) {
-      const existing = objects.get(objectId);
+      const existing = objectsByKind.storage.get(objectId);
       if (!existing) return revision;
       revision += 1;
       existing.want = 'absent';
@@ -723,11 +776,11 @@ export function createModeledNanoHostObjectExchange(input: {
       };
     },
     readTransferObjectStatus(objectId) {
-      const existing = objects.get(objectId);
-      return existing?.kind === 'transfer' ? toStored(existing) : null;
+      const existing = objectsByKind.transfer.get(objectId);
+      return existing ? toStored(existing) : null;
     },
     async withdrawTransferObject(objectId) {
-      const existing = objects.get(objectId);
+      const existing = objectsByKind.transfer.get(objectId);
       if (!existing) return revision;
       revision += 1;
       existing.want = 'absent';
