@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { requireSchedulerExecutionAttempt } from './execution-attempts.js';
 import { readCreateReceiptSubject } from './nanohost-create-settlement.js';
 import { workerEnvironmentEffectRequestId } from './nanohost-effect-identity.js';
+import type { NanoHostObjectExchange } from './nanohost-object-exchange.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 import { requireStorageInspection } from './worker-environment-runtime-effects.js';
 import { WorkerGovernanceCapacityUnavailableError } from './worker-governance-backend.js';
@@ -90,13 +91,7 @@ export function readPriorEpochQualification(
 
 /** The current-Host read this check needs; structural, so Execution uses no Hosts internals. */
 interface StorageInspectDispatch {
-  effect(request: {
-    readonly kind: 'storage.inspect';
-    readonly requestId: string;
-    readonly input: { readonly storageRef: string; readonly attachmentGeneration: number };
-    readonly beforeDelivery: () => () => void;
-    readonly signal: AbortSignal;
-  }): Promise<unknown>;
+  readonly objectExchange?: Pick<NanoHostObjectExchange, 'runStorageObject'> | undefined;
 }
 
 /**
@@ -120,15 +115,17 @@ export async function requireReleasedPriorEpochWriter(
   );
   let observed: ReturnType<typeof requireStorageInspection>;
   try {
+    if (!dispatch.objectExchange) throw unproved();
     observed = requireStorageInspection(
-      await dispatch.effect({
-        kind: 'storage.inspect',
-        requestId,
-        input: {
+      await dispatch.objectExchange.runStorageObject({
+        operation: 'storage.inspect',
+        objectId: requestId,
+        spec: {
+          operation: 'inspect',
           storageRef: binding.storageRef,
           attachmentGeneration: binding.attachmentGeneration,
         },
-        // The transport delivers a command only with an owner check; this admission must still be current.
+        // The object exchange admits only with an owner check; this admission must still be current.
         beforeDelivery: () => {
           assertCurrent();
           return assertCurrent;

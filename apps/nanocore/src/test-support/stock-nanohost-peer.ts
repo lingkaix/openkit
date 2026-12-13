@@ -346,7 +346,11 @@ export function createStockDetachedWriterHost(coreDb: CoreDb) {
         },
       } as const;
     },
-    async inspect(request: NanoHostSessionEffectRequest) {
+    async inspect(
+      request: NanoHostSessionEffectRequest & {
+        readonly retirementInspection?: import('../storage/nanohost-transport-owner.js').RetirementInspectionIntent;
+      }
+    ) {
       const inspection = request.retirementInspection;
       const binding = inspection && detachedWriters.get(inspection.incarnationId);
       if (!inspection || !binding)

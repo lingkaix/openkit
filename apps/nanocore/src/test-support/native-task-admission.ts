@@ -311,8 +311,13 @@ export async function createNativeTaskAdmissionFixture(
       }
       if (request.kind === 'storage.inspect' && options.inspectStorage)
         return options.inspectStorage(request);
-      if (request.kind === 'storage.inspect' && request.retirementInspection) {
-        const inspection = request.retirementInspection;
+      const retirementInspection = (
+        request as NanoHostSessionEffectRequest & {
+          readonly retirementInspection?: import('../storage/nanohost-transport-owner.js').RetirementInspectionIntent;
+        }
+      ).retirementInspection;
+      if (request.kind === 'storage.inspect' && retirementInspection) {
+        const inspection = retirementInspection;
         const binding = detachedWriters.get(inspection.incarnationId);
         if (!binding) throw new Error('The Host has no detached writer for this inspection.');
         return withStockNanoHostStopPeer(

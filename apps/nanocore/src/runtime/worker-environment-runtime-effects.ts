@@ -21,7 +21,6 @@ import { workerEnvironmentEffectRequestId as effectRequestId } from './nanohost-
 import {
   NanoHostEffectNotEnqueuedError,
   type NanoHostSessionDispatch,
-  type NanoHostSessionEffectRequest,
 } from './nanohost-session-dispatch.js';
 import {
   projectWorkerReleaseIdentity,
@@ -29,6 +28,10 @@ import {
 } from './worker-release-identity.js';
 import type { WorkerStorageBinding, WorkerStorageLayout } from './worker-storage-bindings.js';
 import { workerStorageLayoutDigest } from './worker-storage-bindings.js';
+
+type HostStorageRunRequest = Parameters<
+  NonNullable<NanoHostSessionDispatch['objectExchange']>['runStorageObject']
+>[0];
 
 /** Exact prepared image fact returned by the existing NanoHost image owner. */
 export interface PreparedWorkerEnvironmentImage {
@@ -80,7 +83,7 @@ export type WorkerStorageInspector = (input: {
     'storageRef' | 'attachmentGeneration' | 'scopeDigest' | 'layoutDigest'
   >;
   readonly commandRequestId: string;
-  readonly retirementInspection?: NanoHostSessionEffectRequest['retirementInspection'];
+  readonly retirementInspection?: HostStorageRunRequest['retirementInspection'];
   readonly signal?: AbortSignal;
 }) => Promise<WorkerEnvironmentStorageInspection>;
 
@@ -114,7 +117,7 @@ export interface WorkerEnvironmentRuntimeEffects {
     readonly authorize: () => boolean;
     readonly binding: WorkerStorageBinding;
     readonly commandRequestId: string;
-    readonly volumeTarget?: NonNullable<NanoHostSessionEffectRequest['volumeTarget']>;
+    readonly volumeTarget?: NonNullable<HostStorageRunRequest['volumeTarget']>;
     readonly deadline?: number;
   }): Promise<{ readonly state: 'purged' | 'retained' | 'unknown'; readonly storageRef: string }>;
 }
@@ -283,15 +286,24 @@ export function createWorkerEnvironmentRuntimeEffects(
 
     async inspectStorage(input) {
       requireAuthorized(input.authorize);
+      const requestId = effectRequestId(input.commandRequestId, 'storage.inspect');
+      if (!dispatch.objectExchange) {
+        throw new NanoHostEffectNotEnqueuedError(
+          'storage.inspect',
+          requestId,
+          'NanoHost object exchange is unavailable.'
+        );
+      }
       const result = requireStorageInspection(
-        await dispatch.effect({
+        await dispatch.objectExchange.runStorageObject({
+          operation: 'storage.inspect',
+          objectId: requestId,
           beforeDelivery: deliveryAuthority(input.authorize),
-          input: {
+          spec: {
+            operation: 'inspect',
             attachmentGeneration: input.binding.attachmentGeneration,
             storageRef: input.binding.storageRef,
           },
-          kind: 'storage.inspect',
-          requestId: effectRequestId(input.commandRequestId, 'storage.inspect'),
           ...(input.retirementInspection
             ? { retirementInspection: input.retirementInspection }
             : {}),
@@ -320,14 +332,22 @@ export function createWorkerEnvironmentRuntimeEffects(
       const requestId = effectRequestId(input.commandRequestId, kind);
       let reply: unknown;
       try {
-        reply = await dispatch.effect({
+        if (!dispatch.objectExchange) {
+          throw new NanoHostEffectNotEnqueuedError(
+            kind,
+            requestId,
+            'NanoHost object exchange is unavailable.'
+          );
+        }
+        reply = await dispatch.objectExchange.runStorageObject({
+          operation: kind,
+          objectId: requestId,
           beforeDelivery: deliveryAuthority(input.authorize),
-          input: {
+          spec: {
+            operation: 'purge',
             attachmentGeneration: input.binding.attachmentGeneration,
             storageRef: input.binding.storageRef,
           },
-          kind,
-          requestId,
           ...(input.volumeTarget ? { volumeTarget: input.volumeTarget } : {}),
           ...(input.deadline === undefined
             ? {}
@@ -366,7 +386,7 @@ type BoundWorkerEnvironmentEffects = WorkerEnvironmentRuntimeEffects & {
 };
 
 type VolumeEraseTarget = Omit<
-  NonNullable<NanoHostSessionEffectRequest['volumeTarget']>,
+  NonNullable<HostStorageRunRequest['volumeTarget']>,
   'physicalEpoch' | 'hostStoreId'
 > & {
   readonly physicalEpoch: string | null;

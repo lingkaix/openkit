@@ -65,9 +65,7 @@ import {
 } from '../telemetry.js';
 import { publishCoreJournal } from './core-journal-owner.js';
 import {
-  CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
-  createExecutionStepJournalReader,
   decodeExecutionJournalInvocation,
   encodeExecutionJournalValue,
   executionJournalProcessWitness,
@@ -200,8 +198,6 @@ function readHarnessPollProgress(value: Record<string, unknown>): Map<string, nu
 
 /** Closed NanoHost-owned runtime effect vocabulary (legacy poll routes not yet migrated to objects). */
 export const NANO_HOST_EFFECT_OPERATIONS = [
-  'storage.inspect',
-  'storage.purge',
   'file.export',
   'reference.import',
   'workspace.collect',
@@ -236,14 +232,6 @@ const NANO_HOST_EFFECT_PATHS = {
     command: '/api/nanohost/transport/effects/reference.import',
     result: '/api/nanohost/transport/effects/reference.import/result',
   },
-  'storage.inspect': {
-    command: '/api/nanohost/transport/effects/storage.inspect',
-    result: '/api/nanohost/transport/effects/storage.inspect/result',
-  },
-  'storage.purge': {
-    command: '/api/nanohost/transport/effects/storage.purge',
-    result: '/api/nanohost/transport/effects/storage.purge/result',
-  },
 } as const satisfies Record<
   NanoHostEffectOperation,
   { readonly command: string; readonly result: string }
@@ -262,10 +250,6 @@ export interface NanoHostSessionRouteRequest {
 
 /** One NanoHost-owned runtime effect request. */
 export interface NanoHostSessionEffectRequest {
-  /** Private read-only D09 grant for the exact detached writer. */
-  readonly retirementInspection?: RetirementInspectionIntent;
-  /** W8-driven erasure may enter only its current connection on the original Volume store. */
-  readonly volumeTarget?: NanoHostCleanupTarget & { readonly hostStoreId: string };
   /** Private claim authority for the first recovery cleanup and its exact continuation. */
   readonly cleanupCarriage?: NanoHostCleanupCarriage;
   /** Prepares the original owner's proof and returns its synchronous first-write recheck. */
@@ -486,8 +470,6 @@ export interface NanoHostSessionDispatch {
 interface PendingNanoHostEffect {
   readonly operation: NanoHostEffectOperation;
   readonly preparingResultOnly?: true;
-  readonly retirementInspection?: RetirementInspectionIntent;
-  settleWriterHold?: ReturnType<typeof captureWriterHoldInspection>;
   consumption?: NanoHostResultConsumption;
   readonly cleanupTarget?: NanoHostCleanupTarget;
   /** The cleanup right that admitted this command; a sealed incarnation rechecks it at delivery. */
@@ -1197,6 +1179,132 @@ export function createNanoHostSessionDispatch(
         throw error;
       }
     },
+    verifyStorageAdmission({
+      readiness,
+      operation,
+      objectId,
+      spec,
+      retirementInspection,
+      volumeTarget,
+    }) {
+      const physicalReadiness = currentReadiness;
+      if (
+        !physicalReadiness ||
+        physicalReadiness.runtimeTarget.targetId !== readiness.targetId ||
+        physicalReadiness.physicalEpoch !== readiness.physicalEpoch ||
+        physicalReadiness.connectionGeneration !== readiness.connectionGeneration
+      ) {
+        throw new NanoHostEffectNotEnqueuedError(
+          operation,
+          objectId,
+          'NanoHost physical readiness changed before storage admission.'
+        );
+      }
+      if (
+        volumeTarget &&
+        (operation !== 'storage.purge' ||
+          !matchesCleanupTarget(volumeTarget, physicalReadiness) ||
+          physicalReadiness.receiptStoreId !== volumeTarget.hostStoreId)
+      ) {
+        throw new NanoHostEffectNotEnqueuedError(
+          operation,
+          objectId,
+          'NanoHost volume target pin does not match current authenticated readiness.'
+        );
+      }
+      if (retirementInspection) {
+        if (
+          operation !== 'storage.inspect' ||
+          retirementInspection.requestId !== objectId ||
+          retirementInspection.storageRef !== spec.storageRef ||
+          retirementInspection.attachmentGeneration !== spec.attachmentGeneration ||
+          !matchesRetirementInspectionTarget(retirementInspection, physicalReadiness)
+        ) {
+          throw new NanoHostEffectNotEnqueuedError(
+            operation,
+            objectId,
+            'NanoHost retirement inspection pin does not match current authenticated readiness.'
+          );
+        }
+        const admitted =
+          physicalReadiness.runtimeTarget.nativeStorage?.owner.takeRetirementInspectionCarriage?.(
+            retirementInspection
+          );
+        if (admitted === false) {
+          throw new NanoHostEffectNotEnqueuedError(
+            operation,
+            objectId,
+            'NanoHost retirement inspection carriage is unavailable.'
+          );
+        }
+      } else {
+        requireCurrentReadiness(physicalReadiness);
+      }
+      const settleWriterHold =
+        operation === 'storage.inspect'
+          ? captureWriterHoldInspection(physicalReadiness, spec, input.readStorageBinding)
+          : undefined;
+      return { settleWriterHold };
+    },
+    async settleRetirementInspection({
+      physicalConnection,
+      readiness,
+      requestId,
+      result,
+      required,
+      signal,
+    }) {
+      const physicalReadiness = readyPhysicalConnections.get(physicalConnection);
+      const receiveEffectResult =
+        physicalReadiness?.runtimeTarget.nativeStorage?.owner.receiveEffectResult;
+      if (!receiveEffectResult || !physicalReadiness) {
+        if (required) {
+          throw effectTransportError(503, 'NanoHost effect receipt owner is unavailable.');
+        }
+        return false;
+      }
+      const receipt: NanoHostJournalResult = {
+        kind: 'retirement-inspection-result',
+        receipt: RetirementInspectionReceiptSchema.parse({
+          requestId,
+          observer: {
+            targetId: readiness.targetId,
+            identityId: readiness.identityId,
+            deploymentId: readiness.deploymentId,
+            physicalEpoch: readiness.physicalEpoch,
+            connectionGeneration: readiness.connectionGeneration,
+            receiptStoreId: readiness.receiptStoreId,
+          },
+          result,
+        }),
+      };
+      try {
+        const accepted = await receiveEffectResult(
+          physicalConnection,
+          input.sessionAuthority,
+          receipt,
+          () => {
+            signal?.throwIfAborted();
+            assertCurrentCarriage(physicalConnection, physicalReadiness, true);
+          },
+          signal
+        );
+        if (!accepted && required) {
+          throw effectTransportError(503, 'NanoHost effect receipt occurrence is unavailable.');
+        }
+        return accepted;
+      } catch (error) {
+        if (
+          error instanceof ControlStoreWorkerError &&
+          ['busy', 'unavailable', 'owner-recovery-required', 'owner-missing', 'not-open'].includes(
+            error.code
+          )
+        ) {
+          throw new NanoHostAcknowledgementUnavailable(error);
+        }
+        throw error;
+      }
+    },
     createNotEnqueuedError: (operation, objectId, message) =>
       new NanoHostEffectNotEnqueuedError(operation, objectId, message),
   });
@@ -1287,7 +1395,7 @@ export function createNanoHostSessionDispatch(
     ) {
       const effectPromise = (async () => {
         if (carriedRequest) {
-          if (carriedRequest.cleanupCarriage || carriedRequest.volumeTarget)
+          if (carriedRequest.cleanupCarriage)
             throw new Error('NanoHost recovery cleanup requires the queued dispatcher.');
           requireAuthoritativeSession(input.sessionAuthority, requestOrConnection);
           requireEffectRequest(carriedRequest);
@@ -1363,10 +1471,8 @@ export function createNanoHostSessionDispatch(
             command = WorkspaceCollectCommandSchema.parse({ ...request.input, requestId });
             if (Buffer.byteLength(JSON.stringify(command)) > 512 * 1024)
               throw effectTransportError(413, 'Workspace collection command is too large.');
-          } else if (operation === 'file.export') {
-            command = requireFileExportCommand(request.input, requestId);
           } else {
-            command = requireStorageCommand(request.input, requestId);
+            command = requireFileExportCommand(request.input, requestId);
           }
           const readiness = originalReadiness;
           if (!readiness) {
@@ -1374,27 +1480,7 @@ export function createNanoHostSessionDispatch(
           }
           if (currentReadiness !== readiness || pendingEffects.get(key) !== preparing)
             throw new NanoHostEffectNotEnqueuedError(operation, requestId);
-          if (
-            request.volumeTarget &&
-            (operation !== 'storage.purge' ||
-              !matchesCleanupTarget(request.volumeTarget, readiness) ||
-              readiness.receiptStoreId !== request.volumeTarget.hostStoreId)
-          )
-            throw new NanoHostEffectNotEnqueuedError(operation, requestId);
-          const retirementInspection = request.retirementInspection;
-          if (
-            retirementInspection &&
-            (operation !== 'storage.inspect' ||
-              retirementInspection.requestId !== requestId ||
-              retirementInspection.storageRef !== command.storageRef ||
-              retirementInspection.attachmentGeneration !== command.attachmentGeneration ||
-              !matchesRetirementInspectionTarget(retirementInspection, readiness))
-          )
-            throw new NanoHostEffectNotEnqueuedError(operation, requestId);
-          const observingPhysicalEpoch = retirementInspection
-            ? readiness.physicalEpoch
-            : requireCurrentReadiness(readiness);
-          const originPhysicalEpoch = observingPhysicalEpoch;
+          const originPhysicalEpoch = requireCurrentReadiness(readiness);
           if (
             request.signal?.aborted ||
             (deliveryDeadlineUnixMs !== undefined && deliveryDeadlineUnixMs <= Date.now())
@@ -1410,7 +1496,6 @@ export function createNanoHostSessionDispatch(
             pendingEffects.set(key, {
               operation,
               telemetryContext: captureTelemetryContext(),
-              ...(retirementInspection ? { retirementInspection } : {}),
               ...(collectionAbort ? { collectionAbort } : {}),
               accepted: false,
               signal: request.signal,
@@ -1437,7 +1522,7 @@ export function createNanoHostSessionDispatch(
                 if (pendingEffects.get(key) !== pending) return;
                 pending.collectionAbort?.abort();
                 const finish = async () => {
-                  if (!pending.accepted || pending.retirementInspection) {
+                  if (!pending.accepted) {
                     await removePendingEffectGroup(pendingEffects, operation, pending);
                   }
                   pending.reject(
@@ -1477,14 +1562,8 @@ export function createNanoHostSessionDispatch(
       if (!pollingReadiness) {
         throw new Error('NanoHost physical connection has not completed durable readiness.');
       }
-      const inspectionPoll = Boolean(
-        selectCommandEffect(pendingEffects, operation)?.retirementInspection
-      );
-      const assertPoll = () =>
-        assertCurrentCarriage(physicalConnection, pollingReadiness, inspectionPoll);
-      const pollingPhysicalEpoch = inspectionPoll
-        ? pollingReadiness.physicalEpoch
-        : requireCurrentReadiness(pollingReadiness);
+      const assertPoll = () => assertCurrentCarriage(physicalConnection, pollingReadiness, false);
+      const pollingPhysicalEpoch = requireCurrentReadiness(pollingReadiness);
       const priorConnectionEffects = [...pendingEffects.values()].filter(
         (candidate) =>
           !(
@@ -1492,7 +1571,6 @@ export function createNanoHostSessionDispatch(
             candidate.originPhysicalEpoch !== undefined &&
             candidate.originPhysicalEpoch === pollingPhysicalEpoch
           ) &&
-          !candidate.retirementInspection &&
           candidate.consumption?.connection !== physicalConnection &&
           candidate.accepted &&
           candidate.acceptedConnection !== physicalConnection
@@ -1588,25 +1666,6 @@ export function createNanoHostSessionDispatch(
           throw cause;
         }
         if (!effectAllowanceIsLive(pending)) return false;
-        const inspection = pending.retirementInspection;
-        if (
-          inspection &&
-          (!matchesRetirementInspectionTarget(inspection, pollingReadiness) ||
-            !pollingReadiness.runtimeTarget.nativeStorage?.owner.takeRetirementInspectionCarriage?.(
-              inspection
-            ))
-        ) {
-          await removePendingEffectGroup(pendingEffects, operation, pending);
-          pending.reject(new NanoHostEffectNotEnqueuedError(operation, requestId));
-          return false;
-        }
-        if (operation === 'storage.inspect') {
-          pending.settleWriterHold = captureWriterHoldInspection(
-            pollingReadiness,
-            originalCommand,
-            input.readStorageBinding
-          );
-        }
         // Set acceptance before the write. A failed native write can leave delivery uncertain.
         pending.accepted = true;
         pending.acceptedConnection = physicalConnection;
@@ -1738,9 +1797,8 @@ export function createNanoHostSessionDispatch(
       refreshHostLeaseTimer(runtimeTarget, observation.observedAt);
     },
 
-    async result(physicalConnection, operation, result, telemetryHeaders, signal) {
+    async result(physicalConnection, operation, result, telemetryHeaders) {
       return settleNanoHostCorrelatedResult(
-        input.coreDb,
         input.sessionAuthority,
         readyPhysicalConnections,
         pendingEffects,
@@ -1749,8 +1807,7 @@ export function createNanoHostSessionDispatch(
         physicalConnection,
         operation,
         result,
-        telemetryHeaders,
-        signal
+        telemetryHeaders
       );
     },
 
@@ -2227,7 +2284,6 @@ function matchesRetirementInspectionTarget(
 
 /** Settles one exact correlated result through the original physical and pending-effect owners. */
 async function settleNanoHostCorrelatedResult(
-  sessionCoreDb: CoreDb | undefined,
   sessionAuthority: NanoHostTransportSessionAuthority,
   readyPhysicalConnections: WeakMap<object, NanoHostPhysicalReadiness>,
   pendingEffects: PendingNanoHostEffects,
@@ -2236,28 +2292,14 @@ async function settleNanoHostCorrelatedResult(
   physicalConnection: object,
   operation: NanoHostEffectOperation,
   result: Readonly<Record<string, unknown>>,
-  telemetryHeaders: Headers | undefined,
-  signal?: AbortSignal
+  telemetryHeaders: Headers | undefined
 ): Promise<void> {
   requireAuthoritativeSession(sessionAuthority, physicalConnection);
   const resultReadiness = readyPhysicalConnections.get(physicalConnection);
-  const journalOwner = resultReadiness?.runtimeTarget.nativeStorage?.owner;
-  const hasJournalPort = journalOwner !== undefined && 'receiveEffectResult' in journalOwner;
-  const receiveEffectResult = journalOwner?.receiveEffectResult;
-  let journalResultKind: NanoHostJournalResult['kind'] | undefined;
   const assertResultReadiness = () => {
     requireAuthoritativeSession(sessionAuthority, physicalConnection);
     if (!resultReadiness)
       throw effectTransportError(409, 'NanoHost result readiness is unavailable.');
-    if (journalResultKind && hasJournalPort) {
-      if (
-        readyPhysicalConnections.get(physicalConnection) !== resultReadiness ||
-        sessionAuthority.connectionGeneration(physicalConnection) !==
-          resultReadiness.connectionGeneration
-      )
-        throw effectTransportError(409, 'NanoHost effect result readiness changed.');
-      return resultReadiness.physicalEpoch;
-    }
     return requireCurrentReadiness(resultReadiness);
   };
   const requestId = readRequestId(result);
@@ -2309,142 +2351,13 @@ async function settleNanoHostCorrelatedResult(
     Object.entries(result).filter(([name]) => name !== 'requestId')
   );
   const pending = pendingEffects.get(key);
-  if (operation === 'storage.inspect' && (!pending || pending.retirementInspection))
-    journalResultKind = 'retirement-inspection-result';
   const resultJson = JSON.stringify(resultBody);
-  const admitJournalResult = async (verifyOccurrence: () => void) => {
-    if (!journalResultKind) return false;
-    if (!receiveEffectResult || !resultReadiness) {
-      if (hasJournalPort || pending?.retirementInspection)
-        throw effectTransportError(503, 'NanoHost effect receipt owner is unavailable.');
-      return false;
-    }
-    const { runtimeTarget, connectionGeneration, physicalEpoch, receiptStoreId } = resultReadiness;
-    const observer = {
-      targetId: runtimeTarget.targetId,
-      identityId: runtimeTarget.identityId,
-      deploymentId: runtimeTarget.deploymentId,
-      physicalEpoch,
-      connectionGeneration,
-    };
-    const receipt: NanoHostJournalResult = {
-      kind: 'retirement-inspection-result',
-      receipt: RetirementInspectionReceiptSchema.parse({
-        requestId,
-        observer: { ...observer, receiptStoreId },
-        result: resultBody,
-      }),
-    };
-    try {
-      const accepted = await receiveEffectResult(
-        physicalConnection,
-        sessionAuthority,
-        receipt,
-        () => {
-          signal?.throwIfAborted();
-          assertResultReadiness();
-          verifyOccurrence();
-        },
-        signal
-      );
-      if (!accepted && pending?.retirementInspection)
-        throw effectTransportError(503, 'NanoHost effect receipt occurrence is unavailable.');
-      if (!accepted) journalResultKind = undefined;
-      return accepted;
-    } catch (error) {
-      if (
-        error instanceof ControlStoreWorkerError &&
-        ['busy', 'unavailable', 'owner-recovery-required', 'owner-missing', 'not-open'].includes(
-          error.code
-        )
-      )
-        throw new NanoHostAcknowledgementUnavailable(error);
-      throw error;
-    }
-  };
   const seenOnConnection = getConnectionDeliveryReceipt(
     seenConnectionDeliveries,
     physicalConnection,
     key
   );
-  if (journalResultKind && isExactEffectFailure && seenOnConnection !== undefined)
-    throw effectTransportError(
-      409,
-      'NanoHost settled effect failure cannot repeat on one generation.'
-    );
-  const retirementResult = journalResultKind === 'retirement-inspection-result';
-  if (retirementResult && pending && !pending.accepted)
-    throw effectTransportError(409, 'NanoHost inspection result is not yet admitted.');
-  if (retirementResult && (await admitJournalResult(() => {}))) {
-    if (pending && pendingEffects.get(key) === pending && pending.settleWriterHold) {
-      assertResultReadiness();
-      await pending.settleWriterHold(resultBody);
-      assertResultReadiness();
-    }
-    recordConnectionDeliveryReceipt(seenConnectionDeliveries, physicalConnection, key, {
-      resultJson,
-    });
-    if (pending && pendingEffects.get(key) === pending) {
-      removePendingEffectGroup(pendingEffects, operation, pending);
-      if (isExactEffectFailure)
-        pending.reject(effectTransportError(500, 'NanoHost effect failed: effect_failed.'));
-      else pending.resolve(resultBody);
-    }
-    return;
-  }
   if (!pending) {
-    if (sessionCoreDb) {
-      const retained = sessionCoreDb.sqlite
-        .prepare(`SELECT execution_id, step_id
-        FROM control_execution_steps
-        WHERE json_extract(control_json, '$.definitionVersion') = ?
-          AND json_extract(invocation_json, '$.carriage.operation') = ?
-          AND json_extract(invocation_json, '$.carriage.requestId') = ?
-          AND json_extract(control_json, '$.kind') <> 'consume-receipt'`)
-        .all(CORE_IDLE_CLEANUP_EXECUTION_DEFINITION, operation, requestId) as {
-        execution_id: string;
-        step_id: string;
-      }[];
-      if (retained.length > 0) {
-        if (retained.length !== 1)
-          throw effectTransportError(409, 'NanoHost idle cleanup receipt identity conflicts.');
-        const selected = retained[0]!;
-        const ref = { owner: { kind: 'server' as const }, executionId: selected.execution_id };
-        const reader = createExecutionStepJournalReader(sessionCoreDb, ref.owner);
-        const original = await reader.readInvocation({
-          execution: ref,
-          stepId: selected.step_id,
-        });
-        const linked = await reader.readLinkedInspections({
-          execution: ref,
-          stepId: selected.step_id,
-        });
-        requireAuthoritativeSession(sessionAuthority, physicalConnection);
-        const readiness = readyPhysicalConnections.get(physicalConnection);
-        const epoch = readiness ? requireCurrentReadiness(readiness) : null;
-        const fingerprint = commandInputHash(resultBody);
-        if (
-          !readiness ||
-          epoch === null ||
-          original.control.target?.targetId !== readiness.runtimeTarget.targetId ||
-          !original.control.physicalFenceRefs.includes(epoch) ||
-          !['completed', 'failed', 'unknown'].includes(original.state) ||
-          (original.state !== 'unknown' &&
-            (original.control.outputRefs.length !== 1 ||
-              original.control.outputRefs[0] !== fingerprint)) ||
-          !linked.some(
-            ({ inspection: step }) =>
-              step.control.kind === 'consume-receipt' &&
-              step.state === 'completed' &&
-              step.control.operationId === requestId &&
-              step.control.outputRefs.length === 1 &&
-              step.control.outputRefs[0] === fingerprint
-          )
-        )
-          throw effectTransportError(409, 'NanoHost idle cleanup retained consumption conflicts.');
-        return;
-      }
-    }
     if (seenOnConnection && seenOnConnection.resultJson === resultJson) {
       assertResultReadiness();
       if (isExactEffectFailure || isExactFileAbsence) {
@@ -2521,23 +2434,12 @@ async function settleNanoHostCorrelatedResult(
     if (original.key !== receipt)
       throw effectTransportError(409, 'NanoHost result conflicts with its in-progress receipt.');
     await original.done;
-    if (
-      journalResultKind &&
-      isExactEffectFailure &&
-      getConnectionDeliveryReceipt(seenConnectionDeliveries, physicalConnection, key) !== undefined
-    )
-      throw effectTransportError(
-        409,
-        'NanoHost settled effect failure cannot repeat on one generation.'
-      );
     assertReadiness();
     return;
   }
   const done = Promise.resolve().then(async () => {
     assertOccurrence();
     if (isExactEffectFailure) {
-      await admitJournalResult(assertOccurrence);
-      assertOccurrence();
       await pending.consumeResult?.(resultBody);
       assertOccurrence();
       removePendingEffectGroup(pendingEffects, operation, pending);
@@ -2564,12 +2466,6 @@ async function settleNanoHostCorrelatedResult(
     }
     const callerResult =
       resourceSummary === undefined ? resultBody : { ...resultBody, resourceSummary };
-    await admitJournalResult(assertOccurrence);
-    assertOccurrence();
-    if (pending.settleWriterHold) {
-      await pending.settleWriterHold(resultBody);
-      assertOccurrence();
-    }
     await pending.consumeResult?.(callerResult);
     assertOccurrence();
     removePendingEffectGroup(pendingEffects, operation, pending);
@@ -2595,13 +2491,9 @@ async function settleNanoHostCorrelatedResult(
   recordNanoHostEffectAcceptance(telemetryHeaders);
 }
 
-/** Identifies effects without successor replay; purge remains fenced by its Core purge-pending owner. */
+/** Identifies effects without successor replay. */
 function isConnectionEphemeralEffect(operation: NanoHostEffectOperation): boolean {
-  return (
-    operation === 'workspace.collect' ||
-    operation === 'storage.inspect' ||
-    operation === 'storage.purge'
-  );
+  return operation === 'workspace.collect';
 }
 
 /** Arms the existing collection cancellation timer; delivery gets one absolute allowance without renewal. */
@@ -3654,25 +3546,6 @@ function requireFileExportCommand(
   return { ...value, requestId };
 }
 
-/** Validates one exact retained-storage inspection or purge command. */
-function requireStorageCommand(
-  value: Readonly<Record<string, unknown>>,
-  requestId: string
-): Readonly<Record<string, unknown>> {
-  if (
-    Object.keys(value).sort().join(',') !== 'attachmentGeneration,storageRef' ||
-    !Number.isSafeInteger(value.attachmentGeneration) ||
-    (value.attachmentGeneration as number) < 1
-  ) {
-    throw effectTransportError(400, 'NanoHost storage command is invalid.');
-  }
-  return {
-    attachmentGeneration: value.attachmentGeneration,
-    storageRef: readBoundedIdentity(value.storageRef, 'Worker storage'),
-    requestId,
-  };
-}
-
 /** Parses one already-bounded private JSON object. */
 function parseJsonObject(body: Uint8Array, message: string): Record<string, unknown> {
   try {
@@ -4684,35 +4557,6 @@ function readNanoHostEffectResult(
       ]);
     case 'file.export':
       return resultFields(result, ['requestId', 'state', 'reasonCode']);
-    case 'storage.purge':
-      return resultFields(result, ['requestId', 'state', 'storageRef']);
-    case 'storage.inspect': {
-      const core = resultFields(result, [
-        'requestId',
-        'attachment',
-        'capacity',
-        'layoutDigest',
-        'scopeDigest',
-        'state',
-        'storageRef',
-        'targets',
-      ]);
-      if (core.attachment !== null && core.attachment !== undefined) {
-        const attachment = resultFields(core.attachment, ['generation', 'sandboxId']);
-        if (!isEntityId('sbxi', attachment.sandboxId))
-          throw effectTransportError(
-            409,
-            'NanoHost storage attachment has an invalid Sandbox identity.'
-          );
-        core.attachment = attachment;
-      }
-      core.capacity = resultFields(core.capacity, ['availableBytes', 'totalBytes']);
-      if (Array.isArray(core.targets))
-        core.targets = core.targets.map((target) =>
-          resultFields(target, ['initialized', 'target', 'volumeRef'])
-        );
-      return core;
-    }
     case 'workspace.collect':
       // Its existing wire reader already admitted the collection core above.
       return { ...result };

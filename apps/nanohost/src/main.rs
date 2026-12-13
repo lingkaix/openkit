@@ -335,8 +335,10 @@ fn execute_effect_command(
         | RuntimeEffectKind::CloseBridge
         | RuntimeEffectKind::AcquireImage
         | RuntimeEffectKind::BuildImage
-        | RuntimeEffectKind::InspectImage => {
-            Err("image and sandbox operations migrated to object exchange")
+        | RuntimeEffectKind::InspectImage
+        | RuntimeEffectKind::InspectStorage
+        | RuntimeEffectKind::PurgeStorage => {
+            Err("image, sandbox, and storage operations migrated to object exchange")
         }
         RuntimeEffectKind::ExportFile => {
             let max_byte_length = command
@@ -473,32 +475,6 @@ fn execute_effect_command(
                     ExecutedEffectResult::Json(result)
                 })
             }
-        }
-        RuntimeEffectKind::InspectStorage => {
-            let generation = command
-                .input
-                .get("attachmentGeneration")
-                .and_then(serde_json::Value::as_u64)
-                .filter(|generation| *generation > 0 && *generation <= 9_007_199_254_740_991)
-                .ok_or("storage.inspect attachment generation invalid")?;
-            let mut inspection = coordinator.inspect_storage(string("storageRef")?, generation);
-            if let Some(name) = inspection["attachment"]["sandboxId"].as_str() {
-                let id = coordinator.incarnation_id_for_name(name)
-                    .ok_or("storage attachment identity unproved")?;
-                inspection["attachment"]["sandboxId"] = serde_json::json!(id);
-            }
-            Ok(ExecutedEffectResult::Json(inspection))
-        }
-        RuntimeEffectKind::PurgeStorage => {
-            let generation = command
-                .input
-                .get("attachmentGeneration")
-                .and_then(serde_json::Value::as_u64)
-                .filter(|generation| *generation > 0 && *generation <= 9_007_199_254_740_991)
-                .ok_or("storage.purge attachment generation invalid")?;
-            Ok(ExecutedEffectResult::Json(
-                coordinator.purge_storage(string("storageRef")?, generation),
-            ))
         }
         RuntimeEffectKind::CollectWorkspace => {
             // Drop runtime-env values before any failure return. The collector keeps them in memory only for the scan.
@@ -1439,13 +1415,7 @@ async fn run_sessions(
                                 })?;
                             let result = match executed {
                                 Ok(result) => result,
-                                Err(_error)
-                                    if is_definite_import_failure(&command, _error)
-                                        || matches!(
-                                            command.kind,
-                                            RuntimeEffectKind::InspectStorage
-                                        ) =>
-                                {
+                                Err(_error) if is_definite_import_failure(&command, _error) => {
                                     let operation = OuterSessionOperation::from(command.kind);
                                     let _ = writeln!(
                                         std::io::stderr().lock(),
@@ -1491,12 +1461,7 @@ async fn run_sessions(
                                     );
                                     let delivery_uncertain = submission_failure.disposition()
                                         == OuterSessionDisposition::Reconnect;
-                                    if delivery_uncertain
-                                        && !matches!(
-                                            command.kind,
-                                            RuntimeEffectKind::InspectStorage
-                                        )
-                                    {
+                                    if delivery_uncertain {
                                         *pending_result = Some((
                                             command,
                                             ExecutedEffectResult::Json(failure_result),

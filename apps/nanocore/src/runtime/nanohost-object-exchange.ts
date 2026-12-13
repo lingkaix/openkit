@@ -1,4 +1,4 @@
-import { canonicalJsonText } from '@openkit/protocol';
+import { canonicalJsonText, isEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
   type HostDesiredObject,
@@ -12,6 +12,8 @@ import {
   type HostObjectWant,
   type HostSandboxObjectSpec,
   HostSandboxObjectSpecSchema,
+  type HostStorageObjectSpec,
+  HostStorageObjectSpecSchema,
   NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
 } from '@openkit/worker-protocol';
 import {
@@ -20,7 +22,10 @@ import {
   readNanoHostDesiredSet,
   type StoredNanoHostDesiredObject,
 } from '../storage/nanohost-desired-objects-native.js';
-import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
+import type {
+  AdmittedNanoHostTransportStorage,
+  RetirementInspectionIntent,
+} from '../storage/nanohost-transport-owner.js';
 
 /** Typed HTTP/transport error emitted by the NanoHost object exchange boundary. */
 export class NanoHostObjectExchangeError extends Error {
@@ -143,6 +148,29 @@ export interface HostSandboxRecoveryRequest {
   readonly signal?: AbortSignal | undefined;
 }
 
+/** Exact authenticated Host target pin required for volume erasure (`storage.purge`). */
+export interface HostStorageVolumeTarget {
+  readonly targetId: string;
+  readonly identityId: string;
+  readonly deploymentId: string;
+  readonly connectionGeneration: number;
+  readonly physicalEpoch: string;
+  readonly hostStoreId: string;
+}
+
+/** Storage operation (`storage.inspect` or `storage.purge`) executed over durable storage objects. */
+export interface HostStorageRunRequest {
+  readonly objectId: string;
+  readonly operation: 'storage.inspect' | 'storage.purge';
+  readonly spec: HostStorageObjectSpec;
+  readonly authorize?: (() => void) | undefined;
+  readonly beforeDelivery?: (() => void | (() => void)) | undefined;
+  readonly retirementInspection?: RetirementInspectionIntent | undefined;
+  readonly volumeTarget?: HostStorageVolumeTarget | undefined;
+  readonly deliveryDeadlineUnixMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
 /** Domain status observer registered by each kind owner (image, sandbox, storage, transfer). */
 export type HostObjectStatusConsumer = (
   record: StoredNanoHostDesiredObject,
@@ -213,6 +241,24 @@ export interface CreateNanoHostObjectExchangeInput {
     readonly result: Record<string, unknown>;
     readonly idleDeleteReceiptRequired?: true | undefined;
   }) => Promise<boolean>;
+  /** Validates pre-admission pins (`volumeTarget`, `retirementInspection`) and captures held writers. */
+  readonly verifyStorageAdmission?: (input: {
+    readonly readiness: NanoHostExchangeReadiness;
+    readonly operation: 'storage.inspect' | 'storage.purge';
+    readonly objectId: string;
+    readonly spec: HostStorageObjectSpec;
+    readonly retirementInspection?: RetirementInspectionIntent | undefined;
+    readonly volumeTarget?: HostStorageVolumeTarget | undefined;
+  }) => { readonly settleWriterHold?: ((result: unknown) => Promise<void>) | undefined };
+  /** Durably records a `retirement-inspection-result` receipt before forgetting the storage object. */
+  readonly settleRetirementInspection?: (input: {
+    readonly physicalConnection: object;
+    readonly readiness: NanoHostExchangeReadiness;
+    readonly requestId: string;
+    readonly result: Record<string, unknown>;
+    readonly required: boolean;
+    readonly signal?: AbortSignal | undefined;
+  }) => Promise<boolean>;
   /** Throws the exact pre-admission not-enqueued error expected by existing callers. */
   readonly createNotEnqueuedError: (operation: string, objectId: string, message: string) => Error;
   /** Optional clock override for deterministic tests. */
@@ -277,6 +323,8 @@ export interface NanoHostObjectExchange {
   stopSandboxObject(request: HostSandboxStopRequest): Promise<Record<string, unknown>>;
   /** Recovers Sandbox cleanup outcome from durable object status without result-only maps. */
   recoverSandboxObject(request: HostSandboxRecoveryRequest): Promise<Record<string, unknown>>;
+  /** Executes one storage operation (`storage.inspect` or `storage.purge`) over storage objects. */
+  runStorageObject(request: HostStorageRunRequest): Promise<Record<string, unknown>>;
   /** Returns a backend-neutral node driver backed by this exchange store (R11). */
   createNodeDriver(targetId: string): HostObjectNodeDriver;
 }
@@ -294,8 +342,27 @@ export function createNanoHostObjectExchange(
   const imageOriginalExecutions = new Map<string, unknown>();
   /** Tracks live stop waiters so the durable status consumer distinguishes live vs result-only stops. */
   const liveSandboxStopWaiters = new Set<string>();
+  /** Tracks live storage runs (retirement inspection & writer-hold settlement) across Sync arrival. */
+  const liveStorageRuns = new Map<
+    string,
+    {
+      readonly retirementInspection?: RetirementInspectionIntent | undefined;
+      readonly settleWriterHold?: ((result: unknown) => Promise<void>) | undefined;
+      readonly signal?: AbortSignal | undefined;
+    }
+  >();
 
   const waiterKey = (targetId: string, objectId: string) => `${targetId}\u0000${objectId}`;
+  /** Serializes desired-object writes against the single-writer NanoHost SQLite scope. */
+  let mutationChain: Promise<unknown> = Promise.resolve();
+  function runSerializedMutation<T>(fn: () => Promise<T>): Promise<T> {
+    const next = mutationChain.then(fn, fn);
+    mutationChain = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
 
   function wakeWaiters(targetId: string, objectId: string): void {
     const callbacks = waiters.get(waiterKey(targetId, objectId));
@@ -359,13 +426,15 @@ export function createNanoHostObjectExchange(
   ): Promise<number> {
     const storage = requireStorage();
     try {
-      const result = await storage.owner.desiredObjects!.mutate({
-        kind: 'upsert',
-        targetId,
-        object,
-        settlementMeta,
-        observedAt: now(),
-      });
+      const result = await runSerializedMutation(() =>
+        storage.owner.desiredObjects!.mutate({
+          kind: 'upsert',
+          targetId,
+          object,
+          settlementMeta,
+          observedAt: now(),
+        })
+      );
       return result.revision;
     } catch (error) {
       translateRefusal(error);
@@ -380,14 +449,16 @@ export function createNanoHostObjectExchange(
   ): Promise<number> {
     const storage = requireStorage();
     try {
-      const result = await storage.owner.desiredObjects!.mutate({
-        kind: 'advance-want',
-        targetId,
-        objectId,
-        want,
-        ...(settledAt ? { settledAt } : {}),
-        observedAt: now(),
-      });
+      const result = await runSerializedMutation(() =>
+        storage.owner.desiredObjects!.mutate({
+          kind: 'advance-want',
+          targetId,
+          objectId,
+          want,
+          ...(settledAt ? { settledAt } : {}),
+          observedAt: now(),
+        })
+      );
       return result.revision;
     } catch (error) {
       translateRefusal(error);
@@ -624,6 +695,50 @@ export function createNanoHostObjectExchange(
     }
   });
 
+  // Built-in durable status consumer for storage objects (`storage.inspect`, `storage.purge`).
+  registerStatusConsumer('storage', async (record, status, readiness, _observedAt, connection) => {
+    const parsedSpec = HostStorageObjectSpecSchema.safeParse(record.spec);
+    if (!parsedSpec.success) return;
+    const spec = parsedSpec.data;
+    const live = liveStorageRuns.get(record.objectId);
+
+    if (status.phase === 'succeeded') {
+      const sanitized = sanitizeStorageObjectResult(spec.operation, status.result);
+      if (spec.operation === 'inspect') {
+        if (live?.retirementInspection || !live) {
+          await deps.settleRetirementInspection?.({
+            physicalConnection: connection,
+            readiness,
+            requestId: record.objectId,
+            result: sanitized,
+            required: Boolean(live?.retirementInspection),
+            signal: live?.signal,
+          });
+        }
+        await live?.settleWriterHold?.(sanitized);
+      }
+      return { markSettledAndForget: true };
+    }
+
+    if (status.phase === 'failed') {
+      if (spec.operation === 'inspect' && (live?.retirementInspection || !live)) {
+        await deps.settleRetirementInspection?.({
+          physicalConnection: connection,
+          readiness,
+          requestId: record.objectId,
+          result: { failureCode: 'effect_failed' },
+          required: Boolean(live?.retirementInspection),
+          signal: live?.signal,
+        });
+      }
+      return { markSettledAndForget: true };
+    }
+
+    if (status.phase === 'unknown' || status.phase === 'absent') {
+      return { markSettledAndForget: true };
+    }
+  });
+
   async function exchange(physicalConnection: object, body: Uint8Array): Promise<HostDesiredSet> {
     if (body.byteLength > NANOHOST_OBJECT_EXCHANGE_MAX_BYTES) {
       throw new NanoHostObjectExchangeError(
@@ -666,14 +781,14 @@ export function createNanoHostObjectExchange(
 
     const storage = requireStorage(readiness);
     const observedAt = now();
-    const syncResult = await storage.owner
-      .desiredObjects!.mutate({
+    const syncResult = await runSerializedMutation(() =>
+      storage.owner.desiredObjects!.mutate({
         kind: 'apply-sync',
         targetId: readiness.targetId,
         inventory,
         observedAt,
       })
-      .catch((error) => translateRefusal(error));
+    ).catch((error) => translateRefusal(error));
 
     // R2 + R7: Only a kernel-attested healthy Sync renews the H1 lease.
     if (inventory.health.status === 'healthy') {
@@ -1275,6 +1390,133 @@ export function createNanoHostObjectExchange(
     return result;
   }
 
+  async function runStorageObject(
+    request: HostStorageRunRequest
+  ): Promise<Record<string, unknown>> {
+    const readiness = deps.readCurrentReadiness();
+    if (!readiness) {
+      throw deps.createNotEnqueuedError(
+        request.operation,
+        request.objectId,
+        'NanoHost object exchange has no ready physical Epoch.'
+      );
+    }
+    const spec = HostStorageObjectSpecSchema.parse(request.spec);
+    const expectedOp = request.operation === 'storage.inspect' ? 'inspect' : 'purge';
+    if (spec.operation !== expectedOp) {
+      throw deps.createNotEnqueuedError(
+        request.operation,
+        request.objectId,
+        `Storage spec operation ${spec.operation} does not match ${request.operation}.`
+      );
+    }
+    if (
+      request.signal?.aborted ||
+      (request.deliveryDeadlineUnixMs !== undefined && request.deliveryDeadlineUnixMs <= Date.now())
+    ) {
+      throw deps.createNotEnqueuedError(
+        request.operation,
+        request.objectId,
+        'NanoHost storage operation allowance ended before admission.'
+      );
+    }
+    request.authorize?.();
+    const recheckAfter = request.beforeDelivery?.();
+    const admission = deps.verifyStorageAdmission?.({
+      readiness,
+      operation: request.operation,
+      objectId: request.objectId,
+      spec,
+      retirementInspection: request.retirementInspection,
+      volumeTarget: request.volumeTarget,
+    });
+    if (typeof recheckAfter === 'function') recheckAfter();
+
+    const existing = readDesiredObject(readiness.targetId, request.objectId);
+    if (existing?.lastStatus) {
+      if (existing.lastStatus.phase === 'succeeded') {
+        return sanitizeStorageObjectResult(spec.operation, existing.lastStatus.result);
+      }
+      if (existing.lastStatus.phase === 'failed') {
+        throw new NanoHostObjectExchangeError(
+          500,
+          'effect_failed',
+          `NanoHost effect failed: ${existing.lastStatus.cause}.`
+        );
+      }
+    }
+
+    const combinedController =
+      request.deliveryDeadlineUnixMs !== undefined ? new AbortController() : null;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    const onExternalAbort = () => combinedController?.abort(request.signal?.reason);
+    if (combinedController) {
+      if (request.signal) {
+        request.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+      const remainingMs = Math.max(0, request.deliveryDeadlineUnixMs! - Date.now());
+      deadlineTimer = setTimeout(() => combinedController.abort(), remainingMs);
+      deadlineTimer.unref?.();
+    }
+    const effectiveSignal = combinedController?.signal ?? request.signal;
+
+    liveStorageRuns.set(request.objectId, {
+      retirementInspection: request.retirementInspection,
+      settleWriterHold: admission?.settleWriterHold,
+      signal: effectiveSignal,
+    });
+
+    try {
+      await upsertDesiredObject(readiness.targetId, {
+        id: request.objectId,
+        kind: 'storage',
+        want: 'run',
+        spec,
+      });
+      const status = await waitForObjectStatus(
+        readiness.targetId,
+        request.objectId,
+        (observed) =>
+          observed.phase === 'succeeded' ||
+          observed.phase === 'failed' ||
+          observed.phase === 'unknown' ||
+          observed.phase === 'absent',
+        effectiveSignal
+      );
+      if (status.phase === 'succeeded') {
+        return sanitizeStorageObjectResult(spec.operation, status.result);
+      }
+      if (status.phase === 'failed') {
+        throw new NanoHostObjectExchangeError(
+          500,
+          'effect_failed',
+          `NanoHost effect failed: ${status.cause}.`
+        );
+      }
+      throw new NanoHostObjectExchangeError(
+        503,
+        'nanohost_object_unknown',
+        `NanoHost storage operation outcome is unknown (${status.phase}).`
+      );
+    } catch (error) {
+      if (effectiveSignal?.aborted) {
+        if (!request.retirementInspection) {
+          void advanceDesiredWant(readiness.targetId, request.objectId, 'absent').catch(
+            () => undefined
+          );
+        }
+        throw new Error('NanoHost original effect allowance ended; outcome requires inspection.');
+      }
+      throw error;
+    } finally {
+      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+      if (combinedController && request.signal) {
+        request.signal.removeEventListener('abort', onExternalAbort);
+      }
+      liveStorageRuns.delete(request.objectId);
+    }
+  }
+
   function createNodeDriver(targetId: string): HostObjectNodeDriver {
     return {
       nodeId: targetId,
@@ -1304,8 +1546,56 @@ export function createNanoHostObjectExchange(
     closeSandboxBridge,
     stopSandboxObject,
     recoverSandboxObject,
+    runStorageObject,
     createNodeDriver,
   };
+}
+
+function pickObjectFields(value: unknown, fields: readonly string[]): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new NanoHostObjectExchangeError(
+      409,
+      'nanohost_object_protocol_fault',
+      'Host storage object result is invalid.'
+    );
+  }
+  return Object.fromEntries(Object.entries(value).filter(([name]) => fields.includes(name)));
+}
+
+function sanitizeStorageObjectResult(
+  operation: HostStorageObjectSpec['operation'],
+  raw: Record<string, unknown>
+): Record<string, unknown> {
+  if (operation === 'purge') {
+    return pickObjectFields(raw, ['state', 'storageRef']);
+  }
+  const core = pickObjectFields(raw, [
+    'attachment',
+    'capacity',
+    'layoutDigest',
+    'scopeDigest',
+    'state',
+    'storageRef',
+    'targets',
+  ]);
+  if (core.attachment !== null && core.attachment !== undefined) {
+    const attachment = pickObjectFields(core.attachment, ['generation', 'sandboxId']);
+    if (!isEntityId('sbxi', attachment.sandboxId)) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_object_protocol_fault',
+        'NanoHost storage attachment has an invalid Sandbox identity.'
+      );
+    }
+    core.attachment = attachment;
+  }
+  core.capacity = pickObjectFields(core.capacity, ['availableBytes', 'totalBytes']);
+  if (Array.isArray(core.targets)) {
+    core.targets = core.targets.map((target) =>
+      pickObjectFields(target, ['initialized', 'target', 'volumeRef'])
+    );
+  }
+  return core;
 }
 
 function projectSandboxStopStatus(

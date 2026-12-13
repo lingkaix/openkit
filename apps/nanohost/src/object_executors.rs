@@ -13,7 +13,8 @@ use crate::image_acquisition::BuildDefinition;
 use crate::nanocore_session;
 use crate::object_contract::{
     FailureResidue, HostImageObjectSpec, HostObjectAbsenceProof, HostObjectKind,
-    HostSandboxObjectSpec, parse_image_spec, parse_sandbox_spec,
+    HostSandboxObjectSpec, HostStorageOperation, parse_image_spec, parse_sandbox_spec,
+    parse_storage_spec,
 };
 use crate::openshell_address;
 use crate::openshell_client::{LifecycleEffectKind, LifecycleEffectRequest, WorkerBootstrapRequest};
@@ -121,7 +122,10 @@ impl ObjectExecutorRuntime {
                     HostObjectKind::Sandbox => {
                         self.spawn_sandbox_start(id, spec, attempt, cancelled);
                     }
-                    HostObjectKind::Storage | HostObjectKind::Transfer => {
+                    HostObjectKind::Storage => {
+                        self.spawn_storage_object(id, spec, attempt, cancelled);
+                    }
+                    HostObjectKind::Transfer => {
                         let tx = self.event_tx.clone();
                         let _ = tx.send(KernelEvent::ExecutorFinished {
                             id,
@@ -233,6 +237,66 @@ impl ObjectExecutorRuntime {
                 }
                 Ok(HostImageObjectSpec::Inspect { image_digest }) => {
                     run_image_inspect(handle, &image_digest, cancelled).await
+                }
+            };
+            let _ = tx.send(KernelEvent::ExecutorFinished {
+                id,
+                attempt,
+                outcome,
+            });
+        });
+    }
+
+    fn spawn_storage_object(
+        &self,
+        id: String,
+        raw_spec: Value,
+        attempt: u64,
+        cancelled: Arc<AtomicBool>,
+    ) {
+        let tx = self.event_tx.clone();
+        let coordinator = Arc::clone(&self.coordinator);
+        tokio::task::spawn_blocking(move || {
+            let outcome = match parse_storage_spec(&raw_spec) {
+                Err(reason) => ExecutorOutcome::Failed {
+                    cause: reason.to_string(),
+                    residue: FailureResidue::None,
+                    detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
+                },
+                Ok(_) if cancelled.load(Ordering::SeqCst) => ExecutorOutcome::Absent {
+                    proof: HostObjectAbsenceProof::NeverStarted,
+                },
+                Ok(spec) => {
+                    let mut coordinator = coordinator.blocking_lock();
+                    match spec.operation {
+                        HostStorageOperation::Inspect => {
+                            let mut inspection = coordinator
+                                .inspect_storage(&spec.storage_ref, spec.attachment_generation);
+                            if let Some(name) = inspection["attachment"]["sandboxId"].as_str() {
+                                match coordinator.incarnation_id_for_name(name) {
+                                    Some(incarnation_id) => {
+                                        inspection["attachment"]["sandboxId"] =
+                                            serde_json::json!(incarnation_id);
+                                        ExecutorOutcome::Succeeded { result: inspection }
+                                    }
+                                    None => ExecutorOutcome::Failed {
+                                        cause: "storage attachment identity unproved".to_string(),
+                                        residue: FailureResidue::None,
+                                        detail: Some(serde_json::json!({
+                                            "failureCode": "effect_failed"
+                                        })),
+                                    },
+                                }
+                            } else {
+                                ExecutorOutcome::Succeeded { result: inspection }
+                            }
+                        }
+                        HostStorageOperation::Purge => {
+                            let result = coordinator
+                                .purge_storage(&spec.storage_ref, spec.attachment_generation);
+                            ExecutorOutcome::Succeeded { result }
+                        }
+                    }
                 }
             };
             let _ = tx.send(KernelEvent::ExecutorFinished {

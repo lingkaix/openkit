@@ -4349,10 +4349,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             stop.result.incarnationId,
             'storage.inspect'
           );
-          if (inspection)
-            await this.sessionDispatch.effect({
-              kind: 'storage.inspect',
-              requestId: storageInspectionRequestId,
+          if (inspection) {
+            if (!this.sessionDispatch.objectExchange) throw new NanoHostCleanupFencePendingError();
+            await this.sessionDispatch.objectExchange.runStorageObject({
+              operation: 'storage.inspect',
+              objectId: storageInspectionRequestId,
               retirementInspection: inspection,
               beforeDelivery: () => () => {
                 const current = this.readNanoHost((owner) =>
@@ -4369,11 +4370,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 )
                   throw new NanoHostCleanupFencePendingError();
               },
-              input: {
+              spec: {
+                operation: 'inspect',
                 storageRef: inspection.storageRef,
                 attachmentGeneration: inspection.attachmentGeneration,
               },
             });
+          }
         }
         const release = await removeNanoHostSandboxRuntimeByBinding(
           this.harnessWriter(),
@@ -6047,11 +6050,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           timestamp: new Date().toISOString(),
         });
         if (retirementInspection) {
-          await this.sessionDispatch.effect({
-            kind: 'storage.inspect',
-            requestId: storageInspectionRequestId,
+          if (!this.sessionDispatch.objectExchange) throw new NanoHostCleanupFencePendingError();
+          await this.sessionDispatch.objectExchange.runStorageObject({
+            operation: 'storage.inspect',
+            objectId: storageInspectionRequestId,
             retirementInspection,
-            input: {
+            spec: {
+              operation: 'inspect',
               storageRef: retirementInspection.storageRef,
               attachmentGeneration: retirementInspection.attachmentGeneration,
             },

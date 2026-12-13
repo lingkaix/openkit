@@ -207,6 +207,23 @@ pub struct HostSandboxObjectSpec {
     pub create_input: Option<Value>,
 }
 
+/// Closed operation set for `kind == "storage"`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostStorageOperation {
+    Inspect,
+    Purge,
+}
+
+/// Strictly typed immutable specification for `kind == "storage"`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostStorageObjectSpec {
+    pub operation: HostStorageOperation,
+    pub storage_ref: String,
+    pub attachment_generation: u64,
+}
+
 /// Kernel-attested health reported on every `Sync` (only `healthy` renews H1 lease).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -458,6 +475,22 @@ pub fn parse_sandbox_spec(value: &Value) -> Result<HostSandboxObjectSpec, &'stat
         || spec.storage.targets.is_empty()
     {
         return Err("sandbox object spec fields invalid");
+    }
+    Ok(spec)
+}
+
+/// Validates and decodes a storage operation spec strictly against the closed storage contract.
+pub fn parse_storage_spec(value: &Value) -> Result<HostStorageObjectSpec, &'static str> {
+    let spec: HostStorageObjectSpec =
+        serde_json::from_value(value.clone()).map_err(|_| "storage object spec invalid")?;
+    let bounded = !spec.storage_ref.is_empty()
+        && spec.storage_ref.len() <= 4096
+        && !spec.storage_ref.contains(['\r', '\n', '\0']);
+    if !bounded
+        || spec.attachment_generation == 0
+        || spec.attachment_generation > 9_007_199_254_740_991
+    {
+        return Err("storage object spec fields invalid");
     }
     Ok(spec)
 }

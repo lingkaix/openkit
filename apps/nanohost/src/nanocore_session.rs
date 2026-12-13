@@ -465,7 +465,7 @@ pub struct RawImportEntry {
 
 /// The remaining legacy command/result pairs carried on the authoritative connection
 /// (image and sandbox operations migrated to `POST /api/nanohost/transport/objects/exchange`).
-const EFFECT_PATHS: [(&str, &str, RuntimeEffectKind); 5] = [
+const EFFECT_PATHS: [(&str, &str, RuntimeEffectKind); 3] = [
     (
         "/api/nanohost/transport/effects/file.export",
         "/api/nanohost/transport/effects/file.export/result",
@@ -475,16 +475,6 @@ const EFFECT_PATHS: [(&str, &str, RuntimeEffectKind); 5] = [
         "/api/nanohost/transport/effects/reference.import",
         "/api/nanohost/transport/effects/reference.import/result",
         RuntimeEffectKind::ImportReference,
-    ),
-    (
-        "/api/nanohost/transport/effects/storage.inspect",
-        "/api/nanohost/transport/effects/storage.inspect/result",
-        RuntimeEffectKind::InspectStorage,
-    ),
-    (
-        "/api/nanohost/transport/effects/storage.purge",
-        "/api/nanohost/transport/effects/storage.purge/result",
-        RuntimeEffectKind::PurgeStorage,
     ),
     (
         "/api/nanohost/transport/effects/workspace.collect",
@@ -2287,16 +2277,15 @@ async fn poll_effect_command_once(
                 "turnId",
                 "launchId",
             ],
-            RuntimeEffectKind::InspectStorage | RuntimeEffectKind::PurgeStorage => {
-                &["attachmentGeneration", "requestId", "storageRef"]
-            }
             RuntimeEffectKind::AcquireImage
             | RuntimeEffectKind::BuildImage
             | RuntimeEffectKind::InspectImage
             | RuntimeEffectKind::CreateSandbox
             | RuntimeEffectKind::DeleteSandbox
             | RuntimeEffectKind::OpenBridge
-            | RuntimeEffectKind::CloseBridge => {
+            | RuntimeEffectKind::CloseBridge
+            | RuntimeEffectKind::InspectStorage
+            | RuntimeEffectKind::PurgeStorage => {
                 unreachable!("migrated to /objects/exchange")
             }
             RuntimeEffectKind::ImportReference | RuntimeEffectKind::CollectWorkspace => {

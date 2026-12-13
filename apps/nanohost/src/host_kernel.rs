@@ -9,7 +9,8 @@ use crate::object_contract::{
     HostDesiredSet, HostHealth, HostHealthStatus, HostInventorySession, HostObjectAbsenceProof,
     HostObjectInventory, HostObjectKind, HostObjectStatus, HostObjectWant, MAX_OBJECTS,
     OBJECT_SCHEMA_VERSION, OWNER_REVIEW_MAX_INTERVAL_MS, canonical_json_string, class_deadline_ms,
-    parse_image_spec, parse_sandbox_spec, required_pools_for_object, spec_operation_tag,
+    parse_image_spec, parse_sandbox_spec, parse_storage_spec, required_pools_for_object,
+    spec_operation_tag,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -562,6 +563,7 @@ impl HostKernel {
                 }
             } else if (entry.kind == HostObjectKind::Image && parse_image_spec(&entry.spec).is_err())
                 || (entry.kind == HostObjectKind::Sandbox && parse_sandbox_spec(&entry.spec).is_err())
+                || (entry.kind == HostObjectKind::Storage && parse_storage_spec(&entry.spec).is_err())
             {
                 return;
             }
@@ -1636,5 +1638,135 @@ mod tests {
         assert!(stop_actions
             .iter()
             .any(|a| matches!(a, KernelAction::StopObject { id, .. } if id == "sbxi_2")));
+    }
+
+    fn storage_obj(
+        id: &str,
+        operation: &str,
+        storage_ref: &str,
+        want: HostObjectWant,
+    ) -> HostDesiredObject {
+        HostDesiredObject {
+            id: id.to_string(),
+            kind: HostObjectKind::Storage,
+            want,
+            spec: serde_json::json!({
+                "operation": operation,
+                "storageRef": storage_ref,
+                "attachmentGeneration": 1,
+            }),
+        }
+    }
+
+    #[test]
+    fn storage_inspect_runs_concurrently_while_purge_waits_for_sandbox_volume() {
+        let mut kernel = connected_kernel(0);
+        // Start a Sandbox holding vol:wst_shared, alongside a read-only storage.inspect and a storage.purge.
+        let actions = kernel.decide(
+            desired_event(
+                1,
+                vec![
+                    sandbox_obj("sbxi_vol", "wst_shared", HostObjectWant::Run),
+                    storage_obj("inspect-1", "inspect", "wst_shared", HostObjectWant::Run),
+                    storage_obj("purge-1", "purge", "wst_shared", HostObjectWant::Run),
+                ],
+            ),
+            10,
+        );
+        // Sandbox and read-only storage.inspect both start immediately (R7).
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbxi_vol")));
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "inspect-1")));
+        // storage.purge must wait for vol:wst_shared.
+        assert!(!actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "purge-1")));
+
+        // Complete storage.inspect and forget it while Sandbox is still running.
+        kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "inspect-1".to_string(),
+                attempt: 1,
+                outcome: ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({ "state": "attached", "storageRef": "wst_shared" }),
+                },
+            },
+            15,
+        );
+        kernel.decide(
+            KernelEvent::ExecutorRunning {
+                id: "sbxi_vol".to_string(),
+                attempt: 1,
+                facts: serde_json::json!({ "bridgeOpen": true }),
+            },
+            20,
+        );
+
+        // Stop Sandbox and forget inspect-1; purge-1 must still wait until ExactStop releases vol:wst_shared.
+        let stop_actions = kernel.decide(
+            desired_event(
+                2,
+                vec![
+                    sandbox_obj("sbxi_vol", "wst_shared", HostObjectWant::Absent),
+                    storage_obj("inspect-1", "inspect", "wst_shared", HostObjectWant::Forget),
+                    storage_obj("purge-1", "purge", "wst_shared", HostObjectWant::Run),
+                ],
+            ),
+            25,
+        );
+        assert!(stop_actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::StopObject { id, .. } if id == "sbxi_vol")));
+        assert!(!stop_actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "purge-1")));
+
+        // Once Sandbox reaches Absent(ExactStop), vol:wst_shared is released and purge-1 starts immediately.
+        let after_stop = kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "sbxi_vol".to_string(),
+                attempt: 1,
+                outcome: ExecutorOutcome::Absent {
+                    proof: HostObjectAbsenceProof::ExactStop {
+                        incarnation_id: "sbxi_vol".to_string(),
+                        sandbox_id: "sbxi_vol".to_string(),
+                        origin_physical_epoch: "epoch-1".to_string(),
+                        observing_physical_epoch: "epoch-1".to_string(),
+                        writer_observation: serde_json::json!({ "state": "detached" }),
+                        resource_summary: None,
+                    },
+                },
+            },
+            30,
+        );
+        assert!(after_stop
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "purge-1")));
+
+        // Complete purge-1 and forget both objects.
+        kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "purge-1".to_string(),
+                attempt: 1,
+                outcome: ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({ "state": "purged", "storageRef": "wst_shared" }),
+                },
+            },
+            35,
+        );
+        kernel.decide(
+            desired_event(
+                3,
+                vec![
+                    sandbox_obj("sbxi_vol", "wst_shared", HostObjectWant::Forget),
+                    storage_obj("purge-1", "purge", "wst_shared", HostObjectWant::Forget),
+                ],
+            ),
+            40,
+        );
+        assert!(!kernel.has_objects());
     }
 }

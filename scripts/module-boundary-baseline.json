@@ -3425,9 +3425,7 @@
       "apps/nanocore/src/operation-error.ts|OperationError": 1,
       "apps/nanocore/src/operation-error.ts|WorkerControlGatewayError": 1,
       "apps/nanocore/src/runtime/core-journal-owner.ts|publishCoreJournal": 1,
-      "apps/nanocore/src/runtime/execution-journal.ts|CORE_IDLE_CLEANUP_EXECUTION_DEFINITION": 1,
       "apps/nanocore/src/runtime/execution-journal.ts|CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION": 1,
-      "apps/nanocore/src/runtime/execution-journal.ts|createExecutionStepJournalReader": 1,
       "apps/nanocore/src/runtime/execution-journal.ts|decodeExecutionJournalInvocation": 1,
       "apps/nanocore/src/runtime/execution-journal.ts|encodeExecutionJournalValue": 1,
       "apps/nanocore/src/runtime/execution-journal.ts|executionJournalProcessWitness": 1,
@@ -4059,7 +4057,6 @@
     "apps/nanocore/src/runtime/worker-environment-runtime-effects.ts": {
       "apps/nanocore/src/runtime/nanohost-session-dispatch.ts|NanoHostEffectNotEnqueuedError": 1,
       "apps/nanocore/src/runtime/nanohost-session-dispatch.ts|NanoHostSessionDispatch": 1,
-      "apps/nanocore/src/runtime/nanohost-session-dispatch.ts|NanoHostSessionEffectRequest": 1,
       "apps/nanocore/src/worker-environments/worker-environment-operations.ts|WorkerEnvironmentOperationError": 1
     },
     "apps/nanocore/src/runtime/worker-governance-backend.ts": {

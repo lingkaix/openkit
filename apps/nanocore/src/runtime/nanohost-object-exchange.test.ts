@@ -554,4 +554,139 @@ describe('nanohost desired objects store and exchange', () => {
       coreDb.sqlite.close();
     }
   });
+
+  it('executes storage.inspect (with writer-hold settlement) and storage.purge end to end', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const targetId = 'host-1';
+      const physicalConnection = {};
+      const settledHolds: string[] = [];
+      const readiness = {
+        targetId,
+        identityId: 'host-1',
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        nativeStorage: storage,
+      };
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: (conn) => {
+          if (conn !== physicalConnection) throw new Error('wrong connection');
+          return readiness;
+        },
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        verifyStorageAdmission: ({ operation, objectId, spec, volumeTarget }) => {
+          if (volumeTarget && volumeTarget.hostStoreId !== readiness.receiptStoreId) {
+            throw new Error(`not enqueued: ${operation}:${objectId}`);
+          }
+          return operation === 'storage.inspect'
+            ? {
+                settleWriterHold: async () => {
+                  settledHolds.push(spec.storageRef);
+                },
+              }
+            : {};
+        },
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+
+      const inspectId = '5'.repeat(64);
+      const inspectPromise = exchange.runStorageObject({
+        operation: 'storage.inspect',
+        objectId: inspectId,
+        spec: { operation: 'inspect', storageRef: 'wst_1', attachmentGeneration: 1 },
+      });
+      const purgeId = '6'.repeat(64);
+      const purgePromise = exchange.runStorageObject({
+        operation: 'storage.purge',
+        objectId: purgeId,
+        spec: { operation: 'purge', storageRef: 'wst_2', attachmentGeneration: 2 },
+        volumeTarget: {
+          targetId,
+          identityId: 'host-1',
+          deploymentId,
+          connectionGeneration: 1,
+          physicalEpoch: TEST_EPOCH,
+          hostStoreId: TEST_STORE,
+        },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      const sync1 = await exchange.exchange(
+        physicalConnection,
+        new TextEncoder().encode(
+          JSON.stringify({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: TEST_EPOCH,
+              connectionGeneration: 1,
+              receiptStoreId: TEST_STORE,
+            },
+            seq: 1,
+            appliedRevision: 0,
+            health: { status: 'healthy', ownerReviewLagMs: 10 },
+            objects: [],
+          })
+        )
+      );
+      expect(sync1.objects).toHaveLength(2);
+      expect(sync1.objects.map((o) => `${o.kind}:${o.id}:${o.want}`)).toEqual([
+        `storage:${inspectId}:run`,
+        `storage:${purgeId}:run`,
+      ]);
+
+      const sync2 = await exchange.exchange(
+        physicalConnection,
+        new TextEncoder().encode(
+          JSON.stringify({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: TEST_EPOCH,
+              connectionGeneration: 1,
+              receiptStoreId: TEST_STORE,
+            },
+            seq: 2,
+            appliedRevision: sync1.revision,
+            health: { status: 'healthy', ownerReviewLagMs: 10 },
+            objects: [
+              {
+                id: inspectId,
+                kind: 'storage',
+                phase: 'succeeded',
+                attempt: 1,
+                result: {
+                  storageRef: 'wst_1',
+                  state: 'available',
+                  layoutDigest: TEST_DIGEST,
+                  scopeDigest: TEST_DIGEST,
+                  attachment: null,
+                  capacity: { availableBytes: 1000, totalBytes: 2000 },
+                  targets: [{ target: '/openkit/threads', volumeRef: 'vol_1', initialized: true }],
+                },
+              },
+              {
+                id: purgeId,
+                kind: 'storage',
+                phase: 'succeeded',
+                attempt: 1,
+                result: { state: 'purged', storageRef: 'wst_2' },
+              },
+            ],
+          })
+        )
+      );
+      expect(settledHolds).toEqual(['wst_1']);
+      expect(sync2.objects.every((o) => o.want === 'forget')).toBe(true);
+      expect(await inspectPromise).toMatchObject({ storageRef: 'wst_1', state: 'available' });
+      expect(await purgePromise).toEqual({ state: 'purged', storageRef: 'wst_2' });
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
 });

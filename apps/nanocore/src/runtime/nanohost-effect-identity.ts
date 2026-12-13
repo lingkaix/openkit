@@ -32,7 +32,9 @@ export type NanoHostEffectIdentityOperation =
   | 'sandbox.create'
   | 'sandbox.delete'
   | 'bridge.open'
-  | 'bridge.close';
+  | 'bridge.close'
+  | 'storage.inspect'
+  | 'storage.purge';
 
 /** Deterministic derived identity and canonical input for one NanoHost operation. */
 export interface DerivedNanoHostEffectRequest<
