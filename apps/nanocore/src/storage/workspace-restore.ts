@@ -207,6 +207,7 @@ export function readVerifiedRestoreReceipt(
     decoded.report.disposition !== 'restored' ||
     decoded.report.workspaceId !== owner.workspaceId ||
     !decoded.report.capture?.backupId ||
+    decoded.report.capture.workspaceId !== owner.workspaceId ||
     (input.backupId !== undefined && decoded.report.capture.backupId !== input.backupId)
   )
     refuseRecovery('request-conflict');
@@ -249,6 +250,7 @@ function readVerifiedMoveInReceipt(
     decoded.report.command !== 'move-in' ||
     decoded.report.disposition !== 'imported' ||
     decoded.report.workspaceId !== owner.workspaceId ||
+    decoded.report.capture?.workspaceId !== owner.workspaceId ||
     decoded.report.capture?.backupId !== input.backupId ||
     decoded.report.capture.manifestDigest !== input.manifestDigest
   )
@@ -261,6 +263,7 @@ function readVerifiedAdmissionReceipt(
   owner: Pick<Parameters<typeof readWorkspaceLifecycleReceipt>[0], 'coreDb' | 'workspaceId'>,
   requestId: string
 ): WorkspaceSnapshotReport | undefined {
+  if (requestId === owner.workspaceId) refuseRecovery('request-conflict');
   const raw = readWorkspaceRecoveryLifecycleReceipt(owner, 'workspace.backup-restore', requestId);
   if (!raw) return undefined;
   const decoded = decodeBackupRestoreReceipt(raw);
@@ -269,6 +272,7 @@ function readVerifiedAdmissionReceipt(
     decoded.kind !== 'report' ||
     decoded.report.workspaceId !== owner.workspaceId ||
     !decoded.report.capture ||
+    decoded.report.capture.workspaceId !== owner.workspaceId ||
     !(
       (decoded.report.command === 'restore' && decoded.report.disposition === 'restored') ||
       (decoded.report.command === 'move-in' && decoded.report.disposition === 'imported')
@@ -303,7 +307,8 @@ export async function readSignedMoveW1Receipt(
       decoded.report.command !== 'move-in' ||
       decoded.report.disposition !== 'imported' ||
       !decoded.report.capture ||
-      decoded.report.workspaceId !== workspaceId
+      decoded.report.workspaceId !== workspaceId ||
+      decoded.report.capture.workspaceId !== workspaceId
     )
       refuseRecovery('request-conflict');
     return signMoveW1Receipt(
