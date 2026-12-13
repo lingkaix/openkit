@@ -220,11 +220,13 @@ describe('B5 attributed Boot recovery', () => {
       // Stopped retained state: each Worker outcome Turn ended before its delivery was recorded.
       if (requesterKind === 'worker')
         await withSeedStore(root, async (store) => {
-          for (const entry of seeded)
+          for (const entry of seeded) {
+            await store.updateTurn(entry.deliveryTurnId, { status: 'running' });
             await store.updateTurn(entry.deliveryTurnId, {
               status: 'completed',
               completedAt: COMPLETED_AT,
             });
+          }
         });
       // Stopped retained-row fault: A's second batch row no longer decodes; the walk skips it.
       const repair = writePendingHeldResult(root.dataRoot, held, seeded[1]!.requestIds[1]!, '{');
