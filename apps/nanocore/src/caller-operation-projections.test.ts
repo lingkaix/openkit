@@ -25,7 +25,6 @@ import { recordWorkspaceOwnerMembership } from './test-support/workspace-members
 import {
   admitPlacementTestMember,
   removePlacementTestMember,
-  runPlacementMembershipSql,
 } from './test-support/workspace-membership-location.js';
 
 const fixtures: Array<{ coreDb: ReturnType<typeof openCoreDb>; dataRoot: string }> = [];
@@ -527,17 +526,11 @@ describe('caller operation projections', () => {
       membershipStatus: 'active',
       accessCause: 'administrator',
     });
-    admitPlacementTestMember(f.coreDb, f.foreign.id, f.userId, new Date(timestamp));
-    for (const membershipStatus of ['active', 'removed', null]) {
+    for (const membershipStatus of [null, 'active', 'removed'] as const) {
+      if (membershipStatus === 'active')
+        admitPlacementTestMember(f.coreDb, f.foreign.id, f.userId, new Date(timestamp));
       if (membershipStatus === 'removed')
         removePlacementTestMember(f.coreDb, f.foreign.id, f.userId, new Date(timestamp));
-      if (membershipStatus === null)
-        runPlacementMembershipSql(f.coreDb, f.foreign.id, (db) => {
-          db.prepare('DELETE FROM workspace_members WHERE workspace_id=? AND user_id=?').run(
-            f.foreign.id,
-            f.userId
-          );
-        });
       const response = await f.post('caller.read', { workspaceId: f.foreign.id }, headers);
       expect(response.status).toBe(403);
       expect(await response.text()).not.toContain('"counts"');
@@ -560,7 +553,7 @@ describe('caller operation projections', () => {
         accessCause: 'administrator',
         isOwner: false,
         membershipRevision:
-          membershipStatus === 'active' ? 1 : membershipStatus === 'removed' ? 7 : null,
+          membershipStatus === 'active' ? 1 : membershipStatus === 'removed' ? 2 : null,
       });
     }
     const foreign = await f.post('workspace.read', { workspaceId: f.foreign.id }, headers);
@@ -568,7 +561,7 @@ describe('caller operation projections', () => {
     expect(await foreign.json()).toMatchObject({
       id: f.foreign.id,
       ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-      membershipStatus: null,
+      membershipStatus: 'removed',
       accessCause: 'administrator',
     });
   });
