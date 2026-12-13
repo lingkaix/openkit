@@ -686,7 +686,6 @@ interface WriterHost {
 /** The existing transport gets a fresh capability only when its admitted opening resumes. */
 interface NanoHostJournalReceiverBinding {
   readonly native: Opening;
-  readonly inspections: WeakMap<RetirementInspectionIntent, string>;
   readonly receive: import('./nanohost-transport-owner.js').ReceiveNanoHostEffectResult | undefined;
   suspend(): void;
   resume(): void;
@@ -792,7 +791,6 @@ export interface NanoHostOwnerBinding
   readonly receiveEffectResult?:
     | import('./nanohost-transport-owner.js').ReceiveNanoHostEffectResult
     | undefined;
-  takeRetirementInspectionCarriage(intent: RetirementInspectionIntent): boolean;
   admitRetirementInspection(
     input: Omit<ControlCoreRetirementInspectionIntent, 'kind' | 'openingRequestId'>
   ): Promise<RetirementInspectionIntent | null>;
@@ -3893,15 +3891,6 @@ class ControlStoreWorkerClient {
           }
         });
 
-      const takeRetirementInspectionCarriage: NanoHostOwnerBinding['takeRetirementInspectionCarriage'] =
-        (input) => {
-          assertCurrent(true);
-          const grants = journalReceiver?.inspections;
-          if (this.backupHold || !grants || grants.get(input) !== commandInputHash(input))
-            return false;
-          return grants.delete(input);
-        };
-
       const admitRetirementInspection: NanoHostOwnerBinding['admitRetirementInspection'] = (
         input
       ) =>
@@ -3948,9 +3937,7 @@ class ControlStoreWorkerClient {
             if (reply.operation !== 'core-journal')
               throw new ControlStoreWorkerError('integrity', 'unknown');
             if (reply.result === null) return null;
-            const intent = RetirementInspectionIntentSchema.parse(JSON.parse(reply.result));
-            journalReceiver.inspections.set(intent, commandInputHash(intent));
-            return intent;
+            return RetirementInspectionIntentSchema.parse(JSON.parse(reply.result));
           } finally {
             if (core.host.failed) await core.host.exited.promise;
             release();
@@ -5043,7 +5030,6 @@ class ControlStoreWorkerClient {
           get receiveEffectResult() {
             return journalReceiver?.receive;
           },
-          takeRetirementInspectionCarriage,
           admitRetirementInspection,
           readRuntimeTarget,
           readIngressSealed: (incarnationId) => {
@@ -9402,7 +9388,6 @@ class ControlStoreWorkerClient {
     let receive: NanoHostJournalReceiverBinding['receive'];
     const binding: NanoHostJournalReceiverBinding = {
       native,
-      inspections: new WeakMap(),
       get receive() {
         return receive;
       },

@@ -219,11 +219,13 @@ import {
 } from './db.js';
 import { ExecutionAttemptRefusal } from './execution-attempt-codecs.js';
 import type { ControlHarnessLifecycleInput } from './harness-lifecycle-codecs.js';
-import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 import {
-  applyHostDesiredObjectsWorkerMutation,
-  applyNanoHostDesiredObjectsMutation,
-} from './nanohost-desired-objects-native.js';
+  commitRetirementInspectionSettlementInDb,
+  createCoreHostObligationHooks,
+  withdrawCancelledImageDesiredObject,
+} from './host-desired-obligations.js';
+import { createNanoHostCoreReads } from './nanohost-core-reads.js';
+import { applyNanoHostDesiredObjectsMutation } from './nanohost-desired-objects-native.js';
 import {
   NanoHostWorkerRetirementCoveredSchema,
   nanoHostPhysicalCleanupFenceRef,
@@ -4303,7 +4305,7 @@ export function reserveCoreIdleCleanupInDb(
 
   const written = writeExecutionJournalIntent(db, intent, input.processWitness);
   if (cleanup) {
-    applyNanoHostDesiredObjectsMutation(db.sqlite, {
+    const withdrawn = applyNanoHostDesiredObjectsMutation(db.sqlite, {
       kind: 'advance-want',
       targetId: target.targetId,
       objectId: sandboxId,
@@ -4314,6 +4316,11 @@ export function reserveCoreIdleCleanupInDb(
           : { stopMode: 'idle' },
       observedAt: new Date().toISOString(),
     });
+    if (withdrawn.kind === 'advance-want' && withdrawn.record === null) {
+      throw new CoreJournalRefusal(
+        'Core idle cleanup has no durable Host desired Sandbox object to withdraw.'
+      );
+    }
   }
   return encodeExecutionJournalValue(written);
 }
@@ -5027,10 +5034,25 @@ export function applyControlCoreJournal(
     return applyContainmentJournal(db, input, publication, nanoHost);
   }
   if (input.kind === 'host-desired-objects') {
-    return JSON.stringify(applyHostDesiredObjectsWorkerMutation(db.sqlite, input.mutation));
+    return JSON.stringify(
+      applyNanoHostDesiredObjectsMutation(
+        db.sqlite,
+        input.mutation,
+        createCoreHostObligationHooks(db, {
+          settleIdleDelete: settleCoreIdleDeleteReceipt,
+          writeInspectionStep: writeRetirementInspectionStep,
+          settleInspectionResult: settleRetirementInspectionResult,
+          writeAllocationStep: writeExecutionJournalIntent,
+          readWorkspaceLifecycle,
+        })
+      )
+    );
   }
   if (input.kind === 'image-abandon') {
     abandonCoreImageJournal(db, input.ref, input.accepted);
+    if (!input.accepted) {
+      withdrawCancelledImageDesiredObject(db, input.ref);
+    }
     return null;
   }
   const intent = decodeExecutionJournalIntent(input.intentJson);
@@ -5067,6 +5089,8 @@ export function applyControlCoreJournal(
       intent.execution.definitionVersion !== CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION ||
       intent.control.kind !== 'resolve-setup' ||
       intent.carriage.operation !== 'image.acquire' ||
+      typeof intent.carriage.imageReference !== 'string' ||
+      intent.carriage.imageReference.length === 0 ||
       intent.carriage.bindingRef !== imageTargetBinding(input.target) ||
       intent.control.target?.targetId !== input.target.targetId ||
       intent.control.authorityRefs.some((value) => value.startsWith(imageTargetAuthorityPrefix))
@@ -5087,33 +5111,28 @@ export function applyControlCoreJournal(
       },
       input.processWitness
     );
-    if (
-      typeof intent.carriage.imageReference === 'string' &&
-      intent.carriage.imageReference.length > 0
-    ) {
-      const originalExecutionRef = {
-        executionId: written.ref.execution.executionId,
-        stepId: written.ref.stepId,
-      };
-      applyNanoHostDesiredObjectsMutation(db.sqlite, {
-        kind: 'upsert',
-        targetId: input.target.targetId,
-        originEpochId: input.target.physicalEpoch,
-        object: {
-          id: intent.carriage.requestId,
-          kind: 'image',
-          want: 'run',
-          spec: {
-            operation: 'acquire',
-            imageReference: intent.carriage.imageReference,
-          },
+    const originalExecutionRef = {
+      executionId: written.ref.execution.executionId,
+      stepId: written.ref.stepId,
+    };
+    applyNanoHostDesiredObjectsMutation(db.sqlite, {
+      kind: 'upsert',
+      targetId: input.target.targetId,
+      originEpochId: input.target.physicalEpoch,
+      object: {
+        id: intent.carriage.requestId,
+        kind: 'image',
+        want: 'run',
+        spec: {
+          operation: 'acquire',
+          imageReference: intent.carriage.imageReference,
         },
-        settlementMeta: input.settlementMeta
-          ? { ...input.settlementMeta, originalExecutionRef }
-          : { originalExecutionRef },
-        observedAt: new Date().toISOString(),
-      });
-    }
+      },
+      settlementMeta: input.settlementMeta
+        ? { ...input.settlementMeta, originalExecutionRef }
+        : { originalExecutionRef },
+      observedAt: new Date().toISOString(),
+    });
     return encodeExecutionJournalValue(written);
   }
   if (input.kind === 'idle-intent') return reserveCoreIdleCleanupInDb(db, input, idleCleanupNative);
@@ -6690,54 +6709,9 @@ export function receiveRetirementInspectionInDb(
   }
   if (step.state !== 'intent' || root.phase === 'closed')
     throw new CoreJournalRefusal('NanoHost retirement inspection is no longer open.');
-  const { span } = readRetainedExecutionJournalIntent(core, step.ref);
-  const end = BigInt(Date.now()) * 1_000_000n;
-  const resultDigest = commandInputHash(receipt.result);
-  const failed = 'failureCode' in receipt.result;
-  const timestamp = new Date().toISOString();
-  const consumption = localCoreJournalIntent({
-    definitionVersion: CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION,
-    executionId: step.ref.execution.executionId,
-    stepId: `${step.ref.stepId}:consume`,
-    workId: receipt.requestId,
-    fingerprint: commandInputHash(receipt),
-    kind: 'consume-receipt',
-    actorId: 'system:nanohost-storage-inspect',
-    inputRefs: [resultDigest],
-    authorityRefs: step.control.authorityRefs,
-    carriage: step.carriage,
-    timestamp,
-    root,
-    inspected: { ref: step.ref, span },
-  });
-  settleRetirementInspectionResult(core, {
-    ref: step.ref,
-    expectedExecutionRevision: root.revision,
-    state: failed ? 'failed' : 'completed',
-    outputRefs: [resultDigest],
-    span: {
-      ...span,
-      endTimeUnixNano: end < span.startTimeUnixNano ? span.startTimeUnixNano : end,
-      status: { code: failed ? 'ERROR' : 'OK' },
-    },
-    nextPhase: 'open',
-    terminalCause: null,
-    exclusionRefs: [],
-  });
-  const consumed = writeRetirementInspectionStep(core, consumption);
-  settleRetirementInspectionResult(core, {
-    ref: consumed.ref,
-    expectedExecutionRevision: readExecutionJournalRoot(core, step.ref.execution).revision,
-    state: 'completed',
-    outputRefs: [canonicalJsonText(receipt)],
-    span: {
-      ...consumption.span,
-      endTimeUnixNano: consumption.span.startTimeUnixNano,
-      status: { code: 'OK' },
-    },
-    nextPhase: 'closed',
-    terminalCause: null,
-    exclusionRefs: [],
+  commitRetirementInspectionSettlementInDb(core, original, receipt, {
+    writeInspectionStep: writeRetirementInspectionStep,
+    settleInspectionResult: settleRetirementInspectionResult,
   });
   return 'consumed';
 }

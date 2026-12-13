@@ -267,7 +267,6 @@ export function createRealBackedModeledNanoHostExchange(
     }
     const readyStorage = await storageInit;
     const resolvedTarget = targetId ?? activeTargetId;
-    if (targetId) activeTargetId = targetId;
     if (!allocatedTargets.has(resolvedTarget)) {
       const allocated = await transitionAdmittedNanoHostRuntimeTarget(readyStorage, {
         kind: 'allocate',
@@ -281,6 +280,7 @@ export function createRealBackedModeledNanoHostExchange(
       }
       allocatedTargets.add(resolvedTarget);
     }
+    if (targetId) activeTargetId = targetId;
     return readyStorage;
   };
 

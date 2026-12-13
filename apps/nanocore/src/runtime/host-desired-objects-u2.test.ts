@@ -10,7 +10,6 @@ import { openCoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations, applyNativeScopeMigrations } from '../storage/migrate.js';
 import {
-  applyNanoHostDesiredObjectsMutation,
   ControlNanoHostDesiredObjectsInputSchema,
   readNanoHostDesiredObject,
   readNanoHostDesiredSet,
@@ -412,16 +411,54 @@ describe('W1-U2 deciding invariants: one store + one coverage path', () => {
           targets: [{ target: '/openkit/threads', volumeRef: 'vol-1' }],
         },
       };
-      expect(() =>
-        coreDb.sqlite.transaction(() =>
-          applyNanoHostDesiredObjectsMutation(coreDb.sqlite, {
+      await publishCoreJournal(coreDb, {
+        kind: 'host-desired-objects',
+        mutation: {
+          kind: 'upsert',
+          targetId,
+          originEpochId: TEST_EPOCH,
+          object: { id: spec.incarnationId, kind: 'sandbox', want: 'run', spec },
+          observedAt: now,
+        },
+      });
+      await expect(
+        publishCoreJournal(coreDb, {
+          kind: 'host-desired-objects',
+          mutation: {
             kind: 'upsert',
             targetId,
             object: { id: spec.incarnationId, kind: 'sandbox', want: 'forget', spec } as never,
             observedAt: now,
-          })
-        )()
-      ).toThrow();
+          },
+        })
+      ).rejects.toThrow();
+      await expect(
+        publishCoreJournal(coreDb, {
+          kind: 'host-desired-objects',
+          mutation: {
+            kind: 'advance-want',
+            targetId,
+            objectId: spec.incarnationId,
+            want: 'forget',
+            observedAt: now,
+          } as never,
+        })
+      ).rejects.toThrow();
+      await expect(
+        publishCoreJournal(coreDb, {
+          kind: 'host-desired-objects',
+          mutation: {
+            kind: 'internal-discharge-forget',
+            targetId,
+            objectId: spec.incarnationId,
+            observedAt: now,
+          } as never,
+        })
+      ).rejects.toThrow();
+      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, spec.incarnationId)).toMatchObject({
+        want: 'run',
+        settledAt: null,
+      });
     } finally {
       coreDb.sqlite.close();
     }

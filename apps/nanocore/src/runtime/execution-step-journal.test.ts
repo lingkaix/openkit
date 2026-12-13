@@ -68,7 +68,6 @@ import {
   releaseCoreNanoHostRecoveryInDb,
   releaseCoreNanoHostTerminalInDb,
   requireCoreNanoHostMaterializationPreparation,
-  reserveCoreIdleCleanupInDb,
   verifyNanoHostCleanupSubmitPlacement,
 } from '../storage/core-journal-native.js';
 import {
@@ -106,6 +105,7 @@ import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
+  reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environment.js';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -128,7 +128,6 @@ import {
   readCoreHarnessConsumption,
   recordCoreHarnessConsumption,
   recordCoreIdleHarnessConsumptionInDb,
-  settleCoreIdleJournal,
 } from './core-journal-records.js';
 import {
   acceptSchedulerExecutionObservation,
@@ -2664,9 +2663,10 @@ describe('persisted execution journal contracts', () => {
     expect(readExecutionJournalInvocation(db, delayed.ref).state).toBe('intent');
   });
 
-  function idleCleanupFixture() {
+  async function idleCleanupFixture() {
     const f = journalFixture();
-    const native = openNanoHostTestOwner();
+    const unadmitted = journalFixture();
+    let admitted = await openAdmittedTestNanoHost(f.db);
     const workspaceId = testEntityId('ws', 'idle-reservation');
     const threadId = testEntityId('th', 'idle-reservation');
     const turnId = f.execution.workId;
@@ -2686,24 +2686,21 @@ describe('persisted execution journal contracts', () => {
     });
     const sandboxBindingRef = 'idle-sandbox-binding';
     const packageSnapshotId = 'idle-original-package';
-    const attempt = submitTestNanoHostWorkerLease(
-      f.db,
-      entry,
-      sandboxBindingRef,
-      {
-        launchId,
-        packageSnapshotId,
-        workerControlTokenHash: 'a'.repeat(64),
-        workerInferenceTokenHash: 'b'.repeat(64),
-        workerCapabilityTokenHash: 'c'.repeat(64),
-      },
-      { nativePath: native.sqlite.name }
-    );
+    const attempt = submitTestNanoHostWorkerLease(f.db, entry, sandboxBindingRef, {
+      launchId,
+      packageSnapshotId,
+      workerControlTokenHash: 'a'.repeat(64),
+      workerInferenceTokenHash: 'b'.repeat(64),
+      workerCapabilityTokenHash: 'c'.repeat(64),
+    });
     const { attemptId, createdAt } = attempt;
     const sandboxKey = '8'.repeat(64);
     const incarnationId = testEntityId('sbxi', 'idle-reservation');
     const sandboxId = nanoHostSandboxId(incarnationId);
-    const target = getNanoHostRuntimeTarget(native, `test-target-${turnId}`)!;
+    const target = readAdmittedTestNanoHost(
+      f.db,
+      (sqlite) => getNanoHostRuntimeTarget({ sqlite }, `test-target-${turnId}`)!
+    );
     const originPhysicalEpoch = target.physicalEpoch!;
     const identity = {
       launchId,
@@ -2715,7 +2712,9 @@ describe('persisted execution journal contracts', () => {
       stagingDirectoryRef: `fixture-staging-${attemptId}`,
       transientProviderInstanceId: null,
     };
-    native.setup((sqlite) => {
+    const nativeSetup = (fn: (sqlite: Database.Database) => void) =>
+      mutateAdmittedTestNanoHost(f.db, fn);
+    nativeSetup((sqlite) => {
       sqlite
         .prepare('UPDATE worker_backend_sessions SET backend_session_id = ? WHERE attempt_id = ?')
         .run(identity.backendSessionId, attemptId);
@@ -2746,6 +2745,42 @@ describe('persisted execution journal contracts', () => {
         'adapter', 'version', 1, '[]', 2, 1, 0, 0, 'open', 'draining', 1, 'idle', ?, ?)`)
         .run(incarnationId, createdAt, createdAt);
     });
+    await publishCoreJournal(f.db, {
+      kind: 'host-desired-objects',
+      mutation: {
+        kind: 'upsert',
+        targetId: target.targetId,
+        originEpochId: originPhysicalEpoch,
+        object: {
+          id: incarnationId,
+          kind: 'sandbox',
+          want: 'run',
+          spec: {
+            incarnationId,
+            sandboxId: incarnationId,
+            attemptId,
+            leaseId: attemptId,
+            packageSnapshotId,
+            backendSessionId: incarnationId,
+            originPhysicalEpoch,
+            createRequestId: '1'.repeat(64),
+            deleteRequestId: '2'.repeat(64),
+            imageDigest: `sha256:${'a'.repeat(64)}`,
+            sandboxBindingRef,
+            sandboxIntegrationBindingRef: 'idle-integration',
+            policyIntent: {},
+            storage: {
+              attachmentGeneration: 1,
+              layoutDigest: `sha256:${'b'.repeat(64)}`,
+              scopeDigest: `sha256:${'c'.repeat(64)}`,
+              storageRef: 'wst_idle_cleanup_fixture',
+              targets: [{ target: '/openkit/threads', volumeRef: 'vol_idle_cleanup_fixture' }],
+            },
+          },
+        },
+        observedAt: createdAt,
+      },
+    });
     const closing = markSchedulerExecutionAttemptClosing(f.db, {
       attemptId,
       cause: 'turn-completed',
@@ -2764,8 +2799,12 @@ describe('persisted execution journal contracts', () => {
     });
     const effect = (operation: 'bridge.close' | 'sandbox.delete') => {
       const effectInput = { attemptId, sandboxId };
-      const requestId = createNanoHostEffectRequest(identity, attemptId, operation, effectInput)
-        .requestId!;
+      const requestId = createNanoHostEffectRequest(
+        { ...identity, attemptId },
+        attemptId,
+        operation,
+        effectInput
+      ).requestId!;
       const draft = f.intent(operation === 'bridge.close' ? 72 : 74);
       const fingerprint = commandInputHash({
         definition: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
@@ -2840,27 +2879,29 @@ describe('persisted execution journal contracts', () => {
       };
       return { intent, input, ref: { execution: intent.execution.ref, stepId: intent.stepId } };
     };
-    const reserve = (
+    const reserve = async (
       input: ReturnType<typeof effect>['input'] & {
         predecessor?: { ref: ReturnType<typeof effect>['ref']; revision: number };
       },
       available = true
-    ) =>
-      f.db.sqlite
-        .transaction(() =>
-          native.sqlite
-            .transaction(() =>
-              reserveCoreIdleCleanupInDb(f.db, input, available ? native.sqlite : undefined)
-            )
-            .deferred()
-        )
-        .immediate();
-    const settle = (intent: ExecutionJournalIntent, digest: string) =>
-      f.db.sqlite
-        .transaction(() =>
-          settleCoreIdleJournal(f.db, intent, 'completed', digest, executionJournalProcessWitness())
-        )
-        .immediate();
+    ) => publishCoreJournal(available ? f.db : unadmitted.db, input);
+    const settle = async (intent: ExecutionJournalIntent, digest: string) =>
+      publishCoreJournal(f.db, {
+        kind: 'idle-settle',
+        intentJson: encodeExecutionJournalValue(intent),
+        state: 'completed',
+        resultFingerprint: digest,
+        processWitness: executionJournalProcessWitness(),
+      });
+    const native = {
+      setup: nativeSetup,
+      get storage() {
+        return admitted.value;
+      },
+      reopen: async () => {
+        admitted = await reopenAdmittedTestNanoHost(f.db);
+      },
+    };
     return {
       f,
       native,
@@ -2874,19 +2915,20 @@ describe('persisted execution journal contracts', () => {
     };
   }
 
-  it('reserves the exact draining Core idle scope only with admitted vacant Native placement', () => {
+  it('reserves the exact draining Core idle scope only with admitted vacant Native placement', async () => {
     const { f, native, effect, reserve, sandboxBindingRef, originPhysicalEpoch, incarnationId } =
-      idleCleanupFixture();
+      await idleCleanupFixture();
     const bridge = effect('bridge.close');
-    expect(() => reserve(bridge.input, false)).toThrow(
-      'Idle cleanup requires an original Core scope reservation.'
-    );
+    await expect(reserve(bridge.input, false)).rejects.toMatchObject({
+      code: 'owner-recovery-required',
+      commit: 'not-committed',
+    });
     native.setup((sqlite) =>
       sqlite
         .prepare("UPDATE sandbox_runtime_records SET sandbox_binding_ref = 'different-resident'")
         .run()
     );
-    expect(() => reserve(bridge.input)).toThrow(
+    await expect(reserve(bridge.input)).rejects.toThrow(
       'Core idle cleanup resident is stale or has live work.'
     );
     native.setup((sqlite) =>
@@ -2896,7 +2938,7 @@ describe('persisted execution journal contracts', () => {
         )
         .run(sandboxBindingRef, 'hepoch_019af584-0001-7abc-8123-456789abcdef')
     );
-    expect(() => reserve(bridge.input)).toThrow(
+    await expect(reserve(bridge.input)).rejects.toThrow(
       'Core idle cleanup resident is stale or has live work.'
     );
     native.setup((sqlite) => {
@@ -2905,7 +2947,7 @@ describe('persisted execution journal contracts', () => {
         .run(originPhysicalEpoch);
       sqlite.prepare('UPDATE harness_instance_records SET active_turn_count = 1').run();
     });
-    expect(() => reserve(bridge.input)).toThrow(
+    await expect(reserve(bridge.input)).rejects.toThrow(
       'Core idle cleanup resident is stale or has live work.'
     );
     expect(
@@ -2969,7 +3011,7 @@ describe('persisted execution journal contracts', () => {
         { attempt: prepared, owner: { sqlite } }
       )
     );
-    expect(() => reserve(bridge.input)).toThrow(
+    await expect(reserve(bridge.input)).rejects.toThrow(
       'Core idle cleanup resident is stale or has live work.'
     );
     native.setup((sqlite) =>
@@ -2981,7 +3023,7 @@ describe('persisted execution journal contracts', () => {
         )
     );
 
-    reserve(bridge.input);
+    await reserve(bridge.input);
     const root = readExecutionJournalRoot(f.db, bridge.ref.execution);
     expect(root).toMatchObject({
       phase: 'open',
@@ -2995,11 +3037,11 @@ describe('persisted execution journal contracts', () => {
   });
 
   it('recovers an idle ACK result-only and admits delete only after the exact consumed bridge result', async () => {
-    const { f, native, effect, reserve, settle } = idleCleanupFixture();
+    const { f, native, effect, reserve, settle } = await idleCleanupFixture();
     const bridge = effect('bridge.close');
     const deletion = effect('sandbox.delete');
-    reserve(bridge.input);
-    expect(() => reserve(bridge.input)).toThrow(
+    await reserve(bridge.input);
+    await expect(reserve(bridge.input)).rejects.toThrow(
       expect.objectContaining({ reasonCode: 'idle_cleanup_result_only' })
     );
     const advance = vi.fn<
@@ -3019,39 +3061,48 @@ describe('persisted execution journal contracts', () => {
     );
     const revision = () => readExecutionJournalRoot(f.db, bridge.ref.execution).revision;
     const pending = { ref: bridge.ref, revision: revision() };
-    expect(() => reserve({ ...deletion.input, predecessor: pending })).toThrow(
+    await expect(reserve({ ...deletion.input, predecessor: pending })).rejects.toThrow(
       'Idle cleanup predecessor changed before delete admission.'
     );
     const result = commandInputHash({
       requestId: bridge.intent.carriage.requestId,
       disposition: 'accepted',
     });
-    settle(bridge.intent, result);
+    await settle(bridge.intent, result);
     const consumed = { ref: bridge.ref, revision: revision() };
     advance.mockClear();
     await reconciler.runOnce();
     expect(advance).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ action: 'delete', candidate: consumed })
     );
-    const restoreConsumption = new Error('Restore the original consumption fixture.');
-    expect(() =>
-      f.db.sqlite.transaction(() => {
-        f.db.sqlite
-          .prepare('DELETE FROM control_execution_steps WHERE execution_id=? AND step_id=?')
-          .run(bridge.ref.execution.executionId, `${bridge.ref.stepId}:consume`);
-        expect(() => reserve({ ...deletion.input, predecessor: consumed })).toThrow(
-          'Idle cleanup predecessor changed before delete admission.'
-        );
-        throw restoreConsumption;
-      })()
-    ).toThrow(restoreConsumption);
-    expect(() => reserve(deletion.input)).toThrow(
+    const consumeRow = f.db.sqlite
+      .prepare('SELECT * FROM control_execution_steps WHERE execution_id=? AND step_id=?')
+      .get(bridge.ref.execution.executionId, `${bridge.ref.stepId}:consume`) as Record<
+      string,
+      unknown
+    >;
+    f.db.sqlite
+      .prepare('DELETE FROM control_execution_steps WHERE execution_id=? AND step_id=?')
+      .run(bridge.ref.execution.executionId, `${bridge.ref.stepId}:consume`);
+    try {
+      await expect(reserve({ ...deletion.input, predecessor: consumed })).rejects.toThrow(
+        'Idle cleanup predecessor changed before delete admission.'
+      );
+    } finally {
+      const cols = Object.keys(consumeRow);
+      f.db.sqlite
+        .prepare(
+          `INSERT INTO control_execution_steps (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`
+        )
+        .run(...cols.map((col) => consumeRow[col]));
+    }
+    await expect(reserve(deletion.input)).rejects.toThrow(
       'Idle cleanup predecessor changed before delete admission.'
     );
-    expect(() => reserve({ ...deletion.input, predecessor: pending })).toThrow(
+    await expect(reserve({ ...deletion.input, predecessor: pending })).rejects.toThrow(
       'Idle cleanup predecessor changed before delete admission.'
     );
-    expect(() =>
+    await expect(
       reserve({
         ...deletion.input,
         predecessor: {
@@ -3059,17 +3110,17 @@ describe('persisted execution journal contracts', () => {
           ref: { ...bridge.ref, stepId: `${bridge.ref.stepId}:consume` },
         },
       })
-    ).toThrow('Idle cleanup predecessor changed before delete admission.');
+    ).rejects.toThrow('Idle cleanup predecessor changed before delete admission.');
     f.reopen();
     await native.reopen();
-    settle(bridge.intent, result);
+    await settle(bridge.intent, result);
     expect(revision()).toBe(consumed.revision);
-    reserve({ ...deletion.input, predecessor: consumed });
+    await reserve({ ...deletion.input, predecessor: consumed });
     expect(readExecutionJournalInvocation(f.db, deletion.ref)).toMatchObject({
       state: 'intent',
       carriage: deletion.intent.carriage,
     });
-    expect(() => reserve({ ...deletion.input, predecessor: consumed })).toThrow(
+    await expect(reserve({ ...deletion.input, predecessor: consumed })).rejects.toThrow(
       expect.objectContaining({ reasonCode: 'idle_cleanup_result_only' })
     );
     expect(revision()).toBe(consumed.revision);

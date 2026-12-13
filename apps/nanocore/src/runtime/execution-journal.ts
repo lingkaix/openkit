@@ -87,6 +87,9 @@ import type { WorkerBackendSessionRecord } from './worker-backend-session-record
 /** Release-authored interpretation for the first existing administrative image-acquisition invocation. */
 export const CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION = 'core-image-acquire/v1';
 
+/** Core Sandbox allocation authorization committed atomically with its durable Host desired Run. */
+export const CORE_SANDBOX_ALLOCATION_EXECUTION_DEFINITION = 'core-sandbox-allocation/v1';
+
 /** COORD 23:5x idle physical cleanup; each keyed operation has its own existing Core root. */
 export const CORE_IDLE_CLEANUP_EXECUTION_DEFINITION = 'core-idle-cleanup/v1';
 /** Exact predecessor retirement decision before a bound release refusal can be acknowledged. */
@@ -407,6 +410,7 @@ const refSchema = z.object({ owner: ownerSchema, executionId: text });
 const stepRefSchema = z.object({ execution: refSchema, stepId: text });
 const definition = z.enum([
   CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
+  CORE_SANDBOX_ALLOCATION_EXECUTION_DEFINITION,
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
   CORE_HARNESS_CONSUME_EXECUTION_DEFINITION,
@@ -985,6 +989,7 @@ function requireDefinition(db: CoreDb | WorkspaceDb, value: string): void {
   const admitted =
     db.scope === 'core'
       ? value === CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION ||
+        value === CORE_SANDBOX_ALLOCATION_EXECUTION_DEFINITION ||
         value === CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
         value === CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION ||
         value === CORE_HARNESS_CONSUME_EXECUTION_DEFINITION ||

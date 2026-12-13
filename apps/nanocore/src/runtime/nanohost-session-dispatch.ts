@@ -44,6 +44,7 @@ import type { FileStorageAdmission } from '../storage/artifacts/file-admission.j
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import type { CoreDb } from '../storage/db.js';
 import { readDurableOriginalCommitByRequestId } from '../storage/lifecycle-commit-p03.js';
+import { readNanoHostDesiredObject } from '../storage/nanohost-desired-objects-native.js';
 import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
 import {
   type AdmittedNanoHostTransportStorage,
@@ -1012,15 +1013,28 @@ export function createNanoHostSessionDispatch(
             'NanoHost retirement inspection pin does not match current authenticated readiness.'
           );
         }
-        const admitted =
-          physicalReadiness.runtimeTarget.nativeStorage?.owner.takeRetirementInspectionCarriage?.(
-            retirementInspection
-          );
-        if (admitted === false) {
+        const durableInspection = input.coreDb
+          ? readNanoHostDesiredObject(
+              input.coreDb.sqlite,
+              physicalReadiness.runtimeTarget.targetId,
+              retirementInspection.requestId
+            )
+          : null;
+        if (
+          input.coreDb &&
+          (!durableInspection ||
+            durableInspection.kind !== 'storage' ||
+            durableInspection.settlementMeta?.retirementInspection !== true ||
+            durableInspection.spec.operation !== 'inspect' ||
+            durableInspection.spec.storageRef !== retirementInspection.storageRef ||
+            durableInspection.spec.attachmentGeneration !==
+              retirementInspection.attachmentGeneration ||
+            durableInspection.originEpochId !== physicalReadiness.physicalEpoch)
+        ) {
           throw new NanoHostEffectNotEnqueuedError(
             operation,
             objectId,
-            'NanoHost retirement inspection carriage is unavailable.'
+            'NanoHost retirement inspection is not durably admitted in Core.'
           );
         }
       } else {

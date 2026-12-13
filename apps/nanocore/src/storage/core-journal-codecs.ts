@@ -20,7 +20,7 @@ import {
   SelectedKernelInputSchema,
 } from './control-kernel-proof-codecs.js';
 import { SchedulerExecutionAttemptSchema } from './execution-attempt-codecs.js';
-import { ControlHostDesiredObjectsWorkerInputSchema } from './nanohost-desired-objects-native.js';
+import { ControlNanoHostDesiredObjectsInputSchema } from './nanohost-desired-objects-native.js';
 import {
   ControlWorkerFinalStatusInputSchema,
   ControlWorkerFinalStatusPayloadSchema,
@@ -531,7 +531,7 @@ export const ControlCoreJournalInputSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('host-desired-objects'),
-      mutation: ControlHostDesiredObjectsWorkerInputSchema,
+      mutation: ControlNanoHostDesiredObjectsInputSchema,
     })
     .strict(),
   z.object({ kind: z.literal('image-abandon'), ref: stepRef, accepted: z.boolean() }).strict(),

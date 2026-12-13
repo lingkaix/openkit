@@ -550,10 +550,7 @@ describe('Worker environment App composition', () => {
           workspaceId,
           requestId: request.requestId,
         }).slice('sha256:'.length);
-        const desired = () =>
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
-            readNanoHostDesiredObject(sqlite, 'target_local', objectId)
-          );
+        const desired = () => readNanoHostDesiredObject(coreDb.sqlite, 'target_local', objectId);
         const atExpiry = () => {
           const db = openWorkspaceReadDb(dataRoot, workspaceId);
           try {

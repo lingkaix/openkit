@@ -74,6 +74,45 @@ export const StoredNanoHostDesiredObjectSchema = z
   .strict();
 export type StoredNanoHostDesiredObject = z.infer<typeof StoredNanoHostDesiredObjectSchema>;
 
+const ControlHostSyncObserverSchema = z
+  .object({
+    identityId: z.string().min(1),
+    deploymentId: z.string().min(1),
+    receiptStoreId: z.string().min(1),
+  })
+  .strict();
+
+/** Authenticated Host observer context forwarded into in-transaction Core obligation checks. */
+export interface HostDesiredSyncObserver {
+  readonly targetId: string;
+  readonly identityId: string;
+  readonly deploymentId: string;
+  readonly physicalEpoch: string;
+  readonly connectionGeneration: number;
+  readonly receiptStoreId: string;
+}
+
+/** Synchronous in-transaction Core obligation re-read and receipt settlement hooks for `apply-sync`. */
+export interface HostDesiredSyncObligationHooks {
+  hasOpenIdleDeleteObligation(deleteRequestId: string): boolean;
+  prepareIdleDeleteSettlement(input: {
+    readonly deleteRequestId: string;
+    readonly receiptResult: Record<string, unknown>;
+    readonly observer: HostDesiredSyncObserver | null;
+  }): (() => boolean) | null;
+  hasOpenRetirementInspectionObligation(requestId: string): boolean;
+  prepareRetirementInspectionSettlement(input: {
+    readonly requestId: string;
+    readonly result: Record<string, unknown>;
+    readonly observer: HostDesiredSyncObserver | null;
+  }): (() => boolean) | null;
+  admitSandboxAllocation?(input: {
+    readonly targetId: string;
+    readonly spec: z.output<typeof HostSandboxObjectSpecSchema>;
+    readonly observedAt: string;
+  }): { readonly executionId: string; readonly stepId: string };
+}
+
 /** Closed external mutation union for the durable Core desired-object store (no public forget or settledAt). */
 export const ControlNanoHostDesiredObjectsInputSchema = z.discriminatedUnion('kind', [
   z
@@ -99,40 +138,25 @@ export const ControlNanoHostDesiredObjectsInputSchema = z.discriminatedUnion('ki
     .strict(),
   z
     .object({
+      kind: z.literal('admit-sandbox-allocation'),
+      targetId: z.string().min(1),
+      spec: HostSandboxObjectSpecSchema,
+      observedAt: z.string().min(1),
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal('apply-sync'),
       targetId: z.string().min(1),
       inventory: HostObjectInventorySchema,
+      observer: ControlHostSyncObserverSchema.optional(),
+      hasStopReceiptReceiver: z.boolean().optional(),
       observedAt: z.string().min(1),
     })
     .strict(),
 ]);
 export type ControlNanoHostDesiredObjectsInput = z.infer<
   typeof ControlNanoHostDesiredObjectsInputSchema
->;
-
-/**
- * Internal-only post-consumer discharge input (U3-REPLACE: single internal call site that U3 folds
- * directly into the apply-sync transaction). Never exposed on public schemas or node drivers.
- */
-export const InternalHostDesiredObjectsDischargeInputSchema = z
-  .object({
-    kind: z.literal('internal-discharge-forget'),
-    targetId: z.string().min(1),
-    objectIds: z.array(z.string().min(1)).min(1),
-    observedAt: z.string().min(1),
-  })
-  .strict();
-export type InternalHostDesiredObjectsDischargeInput = z.infer<
-  typeof InternalHostDesiredObjectsDischargeInputSchema
->;
-
-/** Closed worker-wire mutation union (external inputs plus the single U3-REPLACE internal discharge). */
-export const ControlHostDesiredObjectsWorkerInputSchema = z.union([
-  ControlNanoHostDesiredObjectsInputSchema,
-  InternalHostDesiredObjectsDischargeInputSchema,
-]);
-export type ControlHostDesiredObjectsWorkerInput = z.infer<
-  typeof ControlHostDesiredObjectsWorkerInputSchema
 >;
 
 /** Closed result union for durable Core desired-object mutations. */
@@ -153,6 +177,15 @@ export const ControlNanoHostDesiredObjectsResultSchema = z.discriminatedUnion('k
     .strict(),
   z
     .object({
+      kind: z.literal('admit-sandbox-allocation'),
+      revision: z.number().int().nonnegative(),
+      record: StoredNanoHostDesiredObjectSchema,
+      executionId: z.string().min(1),
+      stepId: z.string().min(1),
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal('apply-sync'),
       revision: z.number().int().nonnegative(),
       objects: z.array(HostDesiredObjectSchema),
@@ -162,17 +195,12 @@ export const ControlNanoHostDesiredObjectsResultSchema = z.discriminatedUnion('k
           .object({
             record: StoredNanoHostDesiredObjectSchema,
             status: HostObjectStatusSchema,
+            wasSettled: z.boolean(),
           })
           .strict()
       ),
       untrackedObjects: z.array(HostObjectStatusSchema),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('internal-discharge-forget'),
-      revision: z.number().int().nonnegative(),
-      dischargedCount: z.number().int().nonnegative(),
+      coreSettledObjectIds: z.array(z.string().min(1)),
     })
     .strict(),
 ]);
@@ -277,7 +305,7 @@ function assertBoundedDesiredSnapshot(objects: readonly HostDesiredObject[]): vo
   }
 }
 
-/** Reads the durable active desired set for one target from `core.sqlite`. */
+/** Reads the durable active desired set for one target from `core.sqlite` in one atomic SQL query. */
 export function readNanoHostDesiredSet(
   sqlite: Database.Database,
   targetId: string
@@ -287,21 +315,27 @@ export function readNanoHostDesiredSet(
   readonly records: readonly StoredNanoHostDesiredObject[];
 } {
   const orm = drizzle(sqlite);
-  const revRow = orm
-    .select()
-    .from(hostDesiredRevisions)
-    .where(eq(hostDesiredRevisions.targetId, targetId))
-    .get();
   const rows = orm
-    .select()
-    .from(hostDesiredObjects)
-    .where(and(eq(hostDesiredObjects.targetId, targetId), isNull(hostDesiredObjects.forgottenAt)))
+    .select({
+      revision: hostDesiredRevisions.revision,
+      object: hostDesiredObjects,
+    })
+    .from(hostDesiredRevisions)
+    .leftJoin(
+      hostDesiredObjects,
+      and(
+        eq(hostDesiredObjects.targetId, hostDesiredRevisions.targetId),
+        isNull(hostDesiredObjects.forgottenAt)
+      )
+    )
+    .where(eq(hostDesiredRevisions.targetId, targetId))
     .all();
+  const revision = rows[0]?.revision ?? 0;
   const records = rows
-    .map(decodeStoredRow)
+    .flatMap((entry) => (entry.object ? [decodeStoredRow(entry.object)] : []))
     .sort((left, right) => compareCodeUnits(left.objectId, right.objectId));
   return {
-    revision: revRow?.revision ?? 0,
+    revision,
     objects: records.map(toDesiredObject),
     records,
   };
@@ -342,12 +376,45 @@ export function readNanoHostObjectBlob(
   return { digest: row.digest, byteLength: row.byteLength, body };
 }
 
+const IMMUTABLE_SETTLEMENT_META_KEYS = [
+  'originalExecutionRef',
+  'operation',
+  'authoredArtifactId',
+  'authoredArtifactVersion',
+  'authoredContentDigest',
+  'inputDigest',
+] as const;
+
 function mergeSettlementMeta(
   existingJson: string | null,
   patch: Record<string, unknown> | null | undefined
 ): string | null {
   if (!patch) return existingJson;
   const base = existingJson ? (JSON.parse(existingJson) as Record<string, unknown>) : {};
+  for (const key of IMMUTABLE_SETTLEMENT_META_KEYS) {
+    if (
+      base[key] !== undefined &&
+      patch[key] !== undefined &&
+      canonicalJsonText(base[key]) !== canonicalJsonText(patch[key])
+    ) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_spec_conflict',
+        `Desired object original operation identity (${key}) is immutable and cannot be rewritten.`
+      );
+    }
+  }
+  if (base.idleDeleteReceiptRequired === true && patch.idleDeleteReceiptRequired === false) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_spec_conflict',
+      'Desired object idleDeleteReceiptRequired obligation cannot be cleared.'
+    );
+  }
+  if (base.retirementInspection === true && patch.retirementInspection === false) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_spec_conflict',
+      'Desired object retirementInspection obligation cannot be cleared.'
+    );
+  }
   return canonicalJsonText({ ...base, ...patch });
 }
 
@@ -468,94 +535,187 @@ function statusIndicatesContact(status: HostObjectStatus): boolean {
   return true;
 }
 
-/**
- * Applies the single internal post-consumer `forget` discharge inside the `core.sqlite` writer
- * transaction. U3-REPLACE: U3 folds proof validation and discharge directly into `apply-sync`.
- */
-export function applyHostDesiredObjectsInternalDischarge(
-  sqlite: Database.Database,
-  rawInput: InternalHostDesiredObjectsDischargeInput
-): Extract<ControlNanoHostDesiredObjectsResult, { kind: 'internal-discharge-forget' }> {
-  assertControlProductWriter(sqlite);
-  const input = InternalHostDesiredObjectsDischargeInputSchema.parse(rawInput);
-  const orm = drizzle(sqlite);
-  const revRow = ensureRevisionRow(orm, input.targetId, input.observedAt);
+function pickPlainFields(value: unknown, fields: readonly string[]): Record<string, unknown> {
+  if (!isPlainRecord(value)) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      'Host storage object result is invalid.'
+    );
+  }
+  return Object.fromEntries(Object.entries(value).filter(([name]) => fields.includes(name)));
+}
 
-  const uniqueIds = [...new Set(input.objectIds)].sort(compareCodeUnits);
-  const rowsToForget: Array<typeof hostDesiredObjects.$inferSelect> = [];
-  for (const objectId of uniqueIds) {
-    const existing = orm
-      .select()
-      .from(hostDesiredObjects)
-      .where(
-        and(
-          eq(hostDesiredObjects.targetId, input.targetId),
-          eq(hostDesiredObjects.objectId, objectId)
-        )
-      )
-      .get();
-    if (!existing || existing.forgottenAt !== null || existing.want === 'forget') continue;
-    rowsToForget.push(existing);
-  }
-  if (rowsToForget.length === 0) {
-    return {
-      kind: 'internal-discharge-forget',
-      revision: revRow.revision,
-      dischargedCount: 0,
-    };
-  }
-  const nextRevision = revRow.revision + 1;
-  orm
-    .update(hostDesiredRevisions)
-    .set({ revision: nextRevision, updatedAt: input.observedAt })
-    .where(eq(hostDesiredRevisions.targetId, input.targetId))
-    .run();
-  for (const existing of rowsToForget) {
-    orm
-      .update(hostDesiredObjects)
-      .set({
-        want: 'forget',
-        desiredRevision: nextRevision,
-        settledAt: existing.settledAt ?? input.observedAt,
-        updatedAt: input.observedAt,
+const StorageInspectResultSchema = z
+  .object({
+    storageRef: z.string().min(1),
+    state: z.enum([
+      'missing',
+      'initializing',
+      'available',
+      'attached',
+      'incomplete',
+      'unknown',
+      'conflicted',
+    ]),
+    layoutDigest: z.string().min(1).nullable(),
+    scopeDigest: z.string().min(1).nullable(),
+    attachment: z
+      .object({
+        generation: z.number().int().positive().safe(),
+        sandboxId: z.string().refine((value) => isEntityId('sbxi', value)),
       })
-      .where(
-        and(
-          eq(hostDesiredObjects.targetId, input.targetId),
-          eq(hostDesiredObjects.objectId, existing.objectId)
-        )
-      )
-      .run();
+      .nullable(),
+    capacity: z
+      .object({
+        availableBytes: z.number().int().nonnegative().safe(),
+        totalBytes: z.number().int().nonnegative().safe(),
+      })
+      .refine(({ availableBytes, totalBytes }) => availableBytes <= totalBytes),
+    targets: z.array(
+      z.object({
+        target: z.string().min(1),
+        volumeRef: z.string().min(1),
+        initialized: z.boolean(),
+      })
+    ),
+  })
+  .strict();
+
+function isValidCreateStorageEvidence(value: unknown): boolean {
+  const validKinds = new Set(['not_touched', 'prior_available', 'detached_available', 'unusable']);
+  if (typeof value === 'string') return validKinds.has(value);
+  return isPlainRecord(value) && typeof value.kind === 'string' && validKinds.has(value.kind);
+}
+
+function assertSandboxObjectIdentity(
+  objectId: string,
+  spec: {
+    readonly incarnationId: string;
+    readonly sandboxId: string;
+    readonly backendSessionId: string;
   }
-  return {
-    kind: 'internal-discharge-forget',
-    revision: nextRevision,
-    dischargedCount: rowsToForget.length,
-  };
+): void {
+  if (
+    !isEntityId('sbxi', objectId) ||
+    objectId !== spec.incarnationId ||
+    objectId !== spec.sandboxId ||
+    objectId !== spec.backendSessionId
+  ) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      `Sandbox desired object ${objectId} must be a valid sbxi entity matching spec incarnationId, sandboxId, and backendSessionId.`
+    );
+  }
+}
+
+function sanitizeStorageInspectResult(raw: Record<string, unknown>): Record<string, unknown> {
+  const core = pickPlainFields(raw, [
+    'attachment',
+    'capacity',
+    'layoutDigest',
+    'scopeDigest',
+    'state',
+    'storageRef',
+    'targets',
+  ]);
+  if (core.attachment !== null && core.attachment !== undefined) {
+    const attachment = pickPlainFields(core.attachment, ['generation', 'sandboxId']);
+    if (!isEntityId('sbxi', attachment.sandboxId)) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        'NanoHost storage attachment has an invalid Sandbox identity.'
+      );
+    }
+    core.attachment = attachment;
+  }
+  core.capacity = pickPlainFields(core.capacity, ['availableBytes', 'totalBytes']);
+  if (Array.isArray(core.targets)) {
+    core.targets = core.targets.map((target) =>
+      pickPlainFields(target, ['initialized', 'target', 'volumeRef'])
+    );
+  }
+  const parsed = StorageInspectResultSchema.safeParse(core);
+  if (!parsed.success) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      'Host storage inspect result failed schema or capacity validation.'
+    );
+  }
+  return parsed.data;
 }
 
 /** Applies one atomic durable mutation to Core's desired-object set inside the `core.sqlite` writer transaction. */
 export function applyNanoHostDesiredObjectsMutation(
   sqlite: Database.Database,
-  rawInput: ControlNanoHostDesiredObjectsInput
+  rawInput: ControlNanoHostDesiredObjectsInput,
+  obligationHooks?: HostDesiredSyncObligationHooks
 ): ControlNanoHostDesiredObjectsResult {
   assertControlProductWriter(sqlite);
   const input = ControlNanoHostDesiredObjectsInputSchema.parse(rawInput);
   const orm = drizzle(sqlite);
 
+  if (input.kind === 'admit-sandbox-allocation') {
+    assertSandboxObjectIdentity(input.spec.incarnationId, input.spec);
+    if (!obligationHooks?.admitSandboxAllocation) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        'Core Sandbox allocation admission requires its owning Core journal context.'
+      );
+    }
+    const admitted = obligationHooks.admitSandboxAllocation({
+      targetId: input.targetId,
+      spec: input.spec,
+      observedAt: input.observedAt,
+    });
+    const upserted = applyNanoHostDesiredObjectsMutation(
+      sqlite,
+      {
+        kind: 'upsert',
+        targetId: input.targetId,
+        originEpochId: input.spec.originPhysicalEpoch,
+        object: {
+          id: input.spec.incarnationId,
+          kind: 'sandbox',
+          want: 'run',
+          spec: input.spec,
+        },
+        settlementMeta: {
+          originalExecutionRef: {
+            executionId: admitted.executionId,
+            stepId: admitted.stepId,
+          },
+          attemptId: input.spec.attemptId,
+          createRequestId: input.spec.createRequestId,
+        },
+        observedAt: input.observedAt,
+      },
+      obligationHooks
+    );
+    if (upserted.kind !== 'upsert') {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        'Unexpected desired-object upsert result during Sandbox allocation.'
+      );
+    }
+    return {
+      kind: 'admit-sandbox-allocation',
+      revision: upserted.revision,
+      record: upserted.record,
+      executionId: admitted.executionId,
+      stepId: admitted.stepId,
+    };
+  }
+
   if (input.kind === 'upsert') {
     if (input.object.kind === 'sandbox') {
       const parsedSandboxSpec = HostSandboxObjectSpecSchema.safeParse(input.object.spec);
-      if (
-        !parsedSandboxSpec.success ||
-        input.object.id !== parsedSandboxSpec.data.incarnationId ||
-        input.object.id !== parsedSandboxSpec.data.sandboxId
-      ) {
+      if (!parsedSandboxSpec.success) {
         throw new NanoHostDesiredObjectsRefusal(
           'nanohost_object_protocol_fault',
-          `Sandbox desired object ${input.object.id} must match spec.incarnationId and spec.sandboxId.`
+          `Sandbox desired object ${input.object.id} has an invalid Sandbox spec.`
         );
       }
+      assertSandboxObjectIdentity(input.object.id, parsedSandboxSpec.data);
     }
     const resolvedOriginEpochId =
       input.originEpochId !== undefined
@@ -797,8 +957,29 @@ export function applyNanoHostDesiredObjectsMutation(
     }
   }
 
-  // Validate all reported statuses against durable Core specs before any write so a rejected
-  // Sync commits zero partial `last_status_json`, revision, or sequence changes.
+  if (input.observer && input.observer.receiptStoreId !== inventory.session.receiptStoreId) {
+    throw new NanoHostDesiredObjectsRefusal(
+      'nanohost_object_protocol_fault',
+      'Host inventory receiptStoreId conflicts with the authenticated observer.'
+    );
+  }
+  const observer: HostDesiredSyncObserver | null = input.observer
+    ? {
+        targetId: input.targetId,
+        identityId: input.observer.identityId,
+        deploymentId: input.observer.deploymentId,
+        physicalEpoch: inventory.session.physicalEpoch,
+        connectionGeneration: inventory.session.connectionGeneration,
+        receiptStoreId: input.observer.receiptStoreId,
+      }
+    : null;
+
+  // Validate all reported statuses, re-read open Core obligations, and prepare Core receipt
+  // settlements BEFORE any SQLite write so a rejected Sync leaves zero durable trace.
+  const dischargedIds = new Set<string>();
+  const preparedSettlements: Array<{ readonly objectId: string; readonly commit: () => boolean }> =
+    [];
+
   for (const status of inventory.objects) {
     const row = activeById.get(status.id);
     if (!row) continue;
@@ -808,157 +989,289 @@ export function applyNanoHostDesiredObjectsMutation(
         `Host inventory kind ${status.kind} disagrees with Core desired object ${status.id} (${row.kind}).`
       );
     }
-    if (row.kind === 'sandbox' && status.phase === 'absent' && status.proof.kind === 'exact_stop') {
+    if (status.phase === 'absent') {
+      if (row.want === 'run') {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_protocol_fault',
+          `Host reported absent for desired object ${row.objectId} whose want is still run.`
+        );
+      }
+      if (status.proof.kind === 'never_started') {
+        if (row.everContacted === 1) {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            `Host cannot report never_started for object ${row.objectId} after contact was observed.`
+          );
+        }
+        if (row.originEpochId !== null && row.originEpochId !== inventory.session.physicalEpoch) {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            `Host on Epoch ${inventory.session.physicalEpoch} cannot prove never_started for prior-Epoch object ${row.objectId}.`
+          );
+        }
+      }
+    }
+
+    const meta = row.settlementMetaJson
+      ? (JSON.parse(row.settlementMetaJson) as Record<string, unknown>)
+      : null;
+
+    if (row.kind === 'sandbox') {
       const spec = JSON.parse(row.specJson) as {
         readonly incarnationId?: unknown;
         readonly sandboxId?: unknown;
         readonly originPhysicalEpoch?: unknown;
         readonly deleteRequestId?: unknown;
       };
-      const meta = row.settlementMetaJson
-        ? (JSON.parse(row.settlementMetaJson) as Record<string, unknown>)
-        : null;
-      if (
-        status.proof.incarnationId !== row.objectId ||
-        status.proof.incarnationId !== spec.incarnationId ||
-        status.proof.sandboxId !== spec.sandboxId ||
-        status.proof.observingPhysicalEpoch !== inventory.session.physicalEpoch ||
-        status.proof.originPhysicalEpoch !== spec.originPhysicalEpoch ||
-        status.proof.originPhysicalEpoch !== inventory.session.physicalEpoch
-      ) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          'Host Sandbox absence proof conflicts with its original incarnation or authenticated readiness.'
-        );
-      }
-      const hasWriterObservation = Object.keys(status.proof.writerObservation).length > 0;
-      if (
-        hasWriterObservation &&
-        !SandboxStoppedWriterObservationSchema.safeParse(status.proof.writerObservation).success
-      ) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          'Host Sandbox absence proof carries an incomplete or invalid writerObservation.'
-        );
-      }
-      if (meta?.idleDeleteReceiptRequired === true) {
-        const parsedReceipt = IdleDeleteExactStopResultSchema.safeParse({
-          requestId: spec.deleteRequestId,
-          state: 'deleted',
-          proofKind: 'exact',
-          sandboxId: status.proof.sandboxId,
-          incarnationId: status.proof.incarnationId,
-          originPhysicalEpoch: status.proof.originPhysicalEpoch,
-          observingPhysicalEpoch: status.proof.observingPhysicalEpoch,
-          ...(hasWriterObservation ? { writerObservation: status.proof.writerObservation } : {}),
-        });
-        if (!parsedReceipt.success) {
-          throw new NanoHostDesiredObjectsRefusal(
-            'nanohost_object_protocol_fault',
-            'Host Sandbox idle delete proof failed receipt schema validation.'
-          );
-        }
-      }
-    }
-    if (row.kind === 'image' && status.phase === 'succeeded' && row.settledAt === null) {
-      const meta = row.settlementMetaJson
-        ? (JSON.parse(row.settlementMetaJson) as Record<string, unknown>)
-        : null;
-      if (
-        hasPreparedImageSettlementMeta(meta) &&
-        (typeof status.result.digest !== 'string' || !SHA256_DIGEST_RE.test(status.result.digest))
-      ) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          'Host object status is missing a valid image digest.'
-        );
-      }
-    }
-    if (row.kind === 'storage' && status.phase === 'succeeded') {
-      const spec = JSON.parse(row.specJson) as { readonly operation?: unknown };
-      if (spec.operation === 'inspect') {
-        const attachment = status.result.attachment;
-        if (attachment !== null && attachment !== undefined) {
-          if (!isPlainRecord(attachment) || !isEntityId('sbxi', attachment.sandboxId)) {
+      const deleteRequestId =
+        typeof spec.deleteRequestId === 'string' ? spec.deleteRequestId : null;
+      const hasOpenIdleDelete = Boolean(
+        deleteRequestId && obligationHooks?.hasOpenIdleDeleteObligation(deleteRequestId)
+      );
+      const idleDeleteRequired = meta?.idleDeleteReceiptRequired === true || hasOpenIdleDelete;
+
+      if (status.phase === 'absent') {
+        if (status.proof.kind === 'never_started') {
+          if (idleDeleteRequired) {
             throw new NanoHostDesiredObjectsRefusal(
               'nanohost_object_protocol_fault',
-              'NanoHost storage attachment has an invalid Sandbox identity.'
+              `Host Sandbox ${row.objectId} with an open idle-delete stop obligation cannot discharge with never_started.`
             );
           }
+          dischargedIds.add(row.objectId);
+        } else if (status.proof.kind === 'exact_stop') {
+          if (
+            status.proof.incarnationId !== row.objectId ||
+            status.proof.incarnationId !== spec.incarnationId ||
+            status.proof.sandboxId !== spec.sandboxId ||
+            status.proof.observingPhysicalEpoch !== inventory.session.physicalEpoch ||
+            status.proof.originPhysicalEpoch !== spec.originPhysicalEpoch ||
+            (row.originEpochId !== null &&
+              status.proof.originPhysicalEpoch !== row.originEpochId) ||
+            status.proof.originPhysicalEpoch !== inventory.session.physicalEpoch
+          ) {
+            throw new NanoHostDesiredObjectsRefusal(
+              'nanohost_object_protocol_fault',
+              'Host Sandbox absence proof conflicts with its original incarnation or authenticated readiness.'
+            );
+          }
+          const hasWriterObservation = Object.keys(status.proof.writerObservation).length > 0;
+          if (
+            hasWriterObservation &&
+            !SandboxStoppedWriterObservationSchema.safeParse(status.proof.writerObservation).success
+          ) {
+            throw new NanoHostDesiredObjectsRefusal(
+              'nanohost_object_protocol_fault',
+              'Host Sandbox absence proof carries an incomplete or invalid writerObservation.'
+            );
+          }
+          const receiptResult = {
+            requestId: spec.deleteRequestId,
+            state: 'deleted',
+            proofKind: 'exact',
+            sandboxId: status.proof.sandboxId,
+            incarnationId: status.proof.incarnationId,
+            originPhysicalEpoch: status.proof.originPhysicalEpoch,
+            observingPhysicalEpoch: status.proof.observingPhysicalEpoch,
+            ...(hasWriterObservation ? { writerObservation: status.proof.writerObservation } : {}),
+          };
+          if (idleDeleteRequired || input.hasStopReceiptReceiver === true) {
+            const parsedReceipt = IdleDeleteExactStopResultSchema.safeParse(receiptResult);
+            if (!parsedReceipt.success) {
+              throw new NanoHostDesiredObjectsRefusal(
+                'nanohost_object_protocol_fault',
+                'Host Sandbox stop proof failed receipt schema validation.'
+              );
+            }
+            if (hasOpenIdleDelete && deleteRequestId && obligationHooks) {
+              const commit = obligationHooks.prepareIdleDeleteSettlement({
+                deleteRequestId,
+                receiptResult: parsedReceipt.data,
+                observer,
+              });
+              if (commit) {
+                preparedSettlements.push({ objectId: row.objectId, commit });
+              }
+            }
+          }
+          dischargedIds.add(row.objectId);
         }
-        if (!isPlainRecord(status.result.capacity)) {
-          throw new NanoHostDesiredObjectsRefusal(
-            'nanohost_object_protocol_fault',
-            'Host storage object result is invalid.'
-          );
-        }
+      } else if (status.phase === 'failed') {
+        const detail = status.detail ?? {};
         if (
-          Array.isArray(status.result.targets) &&
-          status.result.targets.some((target) => !isPlainRecord(target))
+          detail.failureCode === 'effect_failed' &&
+          typeof detail.outcomeDigest === 'string' &&
+          detail.storageEvidence !== undefined &&
+          !isValidCreateStorageEvidence(detail.storageEvidence)
         ) {
           throw new NanoHostDesiredObjectsRefusal(
             'nanohost_object_protocol_fault',
-            'Host storage object result is invalid.'
+            'NanoHost Create failure storage evidence is invalid.'
+          );
+        }
+        if (status.residue === 'none' && !idleDeleteRequired) {
+          dischargedIds.add(row.objectId);
+        }
+      }
+      continue;
+    }
+
+    if (row.kind === 'image') {
+      if (status.phase === 'succeeded' && row.settledAt === null) {
+        if (
+          hasPreparedImageSettlementMeta(meta) &&
+          (typeof status.result.digest !== 'string' || !SHA256_DIGEST_RE.test(status.result.digest))
+        ) {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            'Host object status is missing a valid image digest.'
           );
         }
       }
+      if (
+        status.phase === 'succeeded' ||
+        status.phase === 'failed' ||
+        status.phase === 'unknown' ||
+        status.phase === 'absent'
+      ) {
+        dischargedIds.add(row.objectId);
+      }
+      continue;
     }
-    if (row.kind === 'transfer' && status.phase === 'succeeded') {
+
+    if (row.kind === 'storage') {
+      const spec = JSON.parse(row.specJson) as { readonly operation?: unknown };
+      const hasOpenRetirement = Boolean(
+        spec.operation === 'inspect' &&
+          obligationHooks?.hasOpenRetirementInspectionObligation(row.objectId)
+      );
+      if (status.phase === 'succeeded') {
+        if (spec.operation === 'inspect') {
+          const sanitized = sanitizeStorageInspectResult(status.result);
+          if (hasOpenRetirement && obligationHooks) {
+            const commit = obligationHooks.prepareRetirementInspectionSettlement({
+              requestId: row.objectId,
+              result: sanitized,
+              observer,
+            });
+            if (commit) {
+              preparedSettlements.push({ objectId: row.objectId, commit });
+            }
+          }
+        }
+        dischargedIds.add(row.objectId);
+      } else if (status.phase === 'failed') {
+        if (spec.operation === 'inspect' && hasOpenRetirement && obligationHooks) {
+          const commit = obligationHooks.prepareRetirementInspectionSettlement({
+            requestId: row.objectId,
+            result: { failureCode: 'effect_failed' },
+            observer,
+          });
+          if (commit) {
+            preparedSettlements.push({ objectId: row.objectId, commit });
+          }
+        }
+        dischargedIds.add(row.objectId);
+      } else if (status.phase === 'unknown' || status.phase === 'absent') {
+        dischargedIds.add(row.objectId);
+      }
+      continue;
+    }
+
+    if (row.kind === 'transfer') {
       const spec = JSON.parse(row.specJson) as {
         readonly operation?: unknown;
         readonly relativePath?: unknown;
         readonly slot?: unknown;
       };
-      const meta = row.settlementMetaJson
-        ? (JSON.parse(row.settlementMetaJson) as Record<string, unknown>)
-        : null;
-      if (spec.operation === 'export' && status.result.state === 'exported') {
-        const staged = meta?.stagedExport as
-          | {
-              readonly stagingPath?: string;
-              readonly byteLength?: number;
-              readonly sha256?: string;
-              readonly relativePath?: string;
-              readonly slot?: string;
-            }
-          | undefined;
-        if (
-          !staged?.stagingPath ||
-          staged.byteLength !== status.result.byteLength ||
-          staged.sha256 !== status.result.sha256 ||
-          staged.relativePath !== spec.relativePath ||
-          staged.slot !== spec.slot
-        ) {
-          throw new NanoHostDesiredObjectsRefusal(
-            'nanohost_object_protocol_fault',
-            `Transfer export ${row.objectId} claimed exported without matching staged bytes.`
-          );
+      if (status.phase === 'succeeded') {
+        if (spec.operation === 'export' && status.result.state === 'exported') {
+          const staged = meta?.stagedExport as
+            | {
+                readonly stagingPath?: string;
+                readonly byteLength?: number;
+                readonly sha256?: string;
+                readonly relativePath?: string;
+                readonly slot?: string;
+              }
+            | undefined;
+          if (
+            !staged?.stagingPath ||
+            staged.byteLength !== status.result.byteLength ||
+            staged.sha256 !== status.result.sha256 ||
+            staged.relativePath !== spec.relativePath ||
+            staged.slot !== spec.slot
+          ) {
+            throw new NanoHostDesiredObjectsRefusal(
+              'nanohost_object_protocol_fault',
+              `Transfer export ${row.objectId} claimed exported without matching staged bytes.`
+            );
+          }
+        } else if (spec.operation === 'collect' && status.result.outcome === 'candidate') {
+          const staged = meta?.stagedCollect as
+            | {
+                readonly stagingPath?: string;
+                readonly byteLength?: number;
+                readonly sha256?: string;
+              }
+            | undefined;
+          if (
+            !staged?.stagingPath ||
+            staged.byteLength !== status.result.byteLength ||
+            staged.sha256 !== status.result.sha256
+          ) {
+            throw new NanoHostDesiredObjectsRefusal(
+              'nanohost_object_protocol_fault',
+              `Transfer collect ${row.objectId} claimed candidate without matching staged archive.`
+            );
+          }
         }
-      } else if (spec.operation === 'collect' && status.result.outcome === 'candidate') {
-        const staged = meta?.stagedCollect as
-          | {
-              readonly stagingPath?: string;
-              readonly byteLength?: number;
-              readonly sha256?: string;
-            }
-          | undefined;
-        if (
-          !staged?.stagingPath ||
-          staged.byteLength !== status.result.byteLength ||
-          staged.sha256 !== status.result.sha256
-        ) {
-          throw new NanoHostDesiredObjectsRefusal(
-            'nanohost_object_protocol_fault',
-            `Transfer collect ${row.objectId} claimed candidate without matching staged archive.`
-          );
-        }
+        dischargedIds.add(row.objectId);
+      } else if (
+        status.phase === 'failed' ||
+        status.phase === 'unknown' ||
+        status.phase === 'absent'
+      ) {
+        dischargedIds.add(row.objectId);
       }
+    }
+  }
+
+  // Determine newly discharged objects and tombstones to close so all membership/want changes
+  // coalesce into ONE revision bump inside this single core.sqlite transaction.
+  const newlyDischargedIds = new Set<string>();
+  for (const objectId of dischargedIds) {
+    const row = activeById.get(objectId);
+    if (row && row.want !== 'forget') {
+      newlyDischargedIds.add(objectId);
+    }
+  }
+  const tombstonesToClose: Array<typeof hostDesiredObjects.$inferSelect> = [];
+  for (const row of activeRows) {
+    if (
+      row.want === 'forget' &&
+      row.desiredRevision <= inventory.appliedRevision &&
+      !reportedById.has(row.objectId)
+    ) {
+      tombstonesToClose.push(row);
+    }
+  }
+  const nextRevision =
+    newlyDischargedIds.size > 0 || tombstonesToClose.length > 0
+      ? revRow.revision + 1
+      : revRow.revision;
+
+  const coreSettledObjectIds: string[] = [];
+  for (const prepared of preparedSettlements) {
+    if (prepared.commit()) {
+      coreSettledObjectIds.push(prepared.objectId);
     }
   }
 
   const observedUpdates: Array<{
     readonly record: StoredNanoHostDesiredObject;
     readonly status: HostObjectStatus;
+    readonly wasSettled: boolean;
   }> = [];
   const untrackedObjects: HostObjectStatus[] = [];
 
@@ -972,20 +1285,32 @@ export function applyNanoHostDesiredObjectsMutation(
     const statusJson = canonicalJsonText(status);
     const attempt = attemptOfStatus(status);
     const nextEverContacted = row.everContacted === 1 || statusIndicatesContact(status) ? 1 : 0;
+    const isNewlyDischarged = newlyDischargedIds.has(status.id);
+    const isDischarged = dischargedIds.has(status.id);
+    const nextWant = isNewlyDischarged ? 'forget' : row.want;
+    const nextDesiredRevision = isNewlyDischarged ? nextRevision : row.desiredRevision;
+    const nextSettledAt = isDischarged ? (row.settledAt ?? input.observedAt) : row.settledAt;
+    const wasSettled = row.settledAt !== null;
     const changed =
       row.lastStatusJson !== statusJson ||
       row.lastObservedEpoch !== inventory.session.physicalEpoch ||
       row.lastObservedAttempt !== attempt ||
-      row.everContacted !== nextEverContacted;
+      row.everContacted !== nextEverContacted ||
+      nextWant !== row.want ||
+      nextDesiredRevision !== row.desiredRevision ||
+      nextSettledAt !== row.settledAt;
     if (changed) {
       orm
         .update(hostDesiredObjects)
         .set({
+          want: nextWant,
+          desiredRevision: nextDesiredRevision,
           everContacted: nextEverContacted,
           lastObservedEpoch: inventory.session.physicalEpoch,
           lastObservedSeq: inventory.seq,
           lastObservedAttempt: attempt,
           lastStatusJson: statusJson,
+          settledAt: nextSettledAt,
           updatedAt: input.observedAt,
         })
         .where(
@@ -997,38 +1322,27 @@ export function applyNanoHostDesiredObjectsMutation(
         .run();
     }
     const updatedRecord = readNanoHostDesiredObject(sqlite, input.targetId, status.id)!;
-    if (changed || updatedRecord.settledAt === null) {
-      observedUpdates.push({ record: updatedRecord, status });
+    if (changed || !wasSettled) {
+      observedUpdates.push({ record: updatedRecord, status, wasSettled });
     }
   }
 
-  // Once Host has applied the forget revision and omitted the object from Sync, close the tombstone.
-  // Removing forgotten objects changes visible desired-set membership, so bump revision in the same tx.
-  let closedAnyTombstone = false;
-  for (const row of activeRows) {
-    if (
-      row.want === 'forget' &&
-      row.desiredRevision <= inventory.appliedRevision &&
-      !reportedById.has(row.objectId)
-    ) {
-      orm
-        .update(hostDesiredObjects)
-        .set({ forgottenAt: input.observedAt, updatedAt: input.observedAt })
-        .where(
-          and(
-            eq(hostDesiredObjects.targetId, input.targetId),
-            eq(hostDesiredObjects.objectId, row.objectId)
-          )
+  for (const row of tombstonesToClose) {
+    orm
+      .update(hostDesiredObjects)
+      .set({ forgottenAt: input.observedAt, updatedAt: input.observedAt })
+      .where(
+        and(
+          eq(hostDesiredObjects.targetId, input.targetId),
+          eq(hostDesiredObjects.objectId, row.objectId)
         )
-        .run();
-      closedAnyTombstone = true;
-    }
+      )
+      .run();
   }
-  if (closedAnyTombstone) {
+  if (tombstonesToClose.length > 0) {
     pruneUnreferencedObjectBlobs(orm);
   }
 
-  const nextRevision = closedAnyTombstone ? revRow.revision + 1 : revRow.revision;
   orm
     .update(hostDesiredRevisions)
     .set({
@@ -1051,17 +1365,6 @@ export function applyNanoHostDesiredObjectsMutation(
     records: [...projected.records],
     observedUpdates,
     untrackedObjects,
+    coreSettledObjectIds,
   };
-}
-
-/** Worker dispatcher entry accepting external mutations plus the single U3-REPLACE internal discharge. */
-export function applyHostDesiredObjectsWorkerMutation(
-  sqlite: Database.Database,
-  rawInput: ControlHostDesiredObjectsWorkerInput
-): ControlNanoHostDesiredObjectsResult {
-  const input = ControlHostDesiredObjectsWorkerInputSchema.parse(rawInput);
-  if (input.kind === 'internal-discharge-forget') {
-    return applyHostDesiredObjectsInternalDischarge(sqlite, input);
-  }
-  return applyNanoHostDesiredObjectsMutation(sqlite, input);
 }

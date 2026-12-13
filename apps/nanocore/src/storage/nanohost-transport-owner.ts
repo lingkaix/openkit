@@ -66,8 +66,6 @@ export interface AdmittedNanoHostTransportStorage {
   readonly owner: {
     /** Opening-bound Core receipt entry for the authenticated transport. */
     readonly receiveEffectResult?: ReceiveNanoHostEffectResult | undefined;
-    /** Takes the original D09 grant once at the read-only carriage on this opening. */
-    takeRetirementInspectionCarriage?(intent: RetirementInspectionIntent): boolean;
     /** Allocates a transport generation and returns its single original disconnected close. */
     allocateTransportConnection?(
       kernel: NanoHostRuntimeTargetEpochKernel,

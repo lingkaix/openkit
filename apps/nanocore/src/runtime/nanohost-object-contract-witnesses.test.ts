@@ -1008,7 +1008,8 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       expect(before?.want).toBe('run');
 
       // The separate rebuild path (`reconcileDurableDesiredObjects`) is deleted: unavailable
-      // native reads cannot trigger any census-based withdrawal of a live Sandbox in core.sqlite.
+      // native reads cannot trigger any census-based withdrawal of a live Sandbox in core.sqlite,
+      // including across a live `/exchange` round.
       activeStorage = {
         ...storage,
         owner: {
@@ -1021,6 +1022,9 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         },
       };
       expect('reconcileDurableDesiredObjects' in exchange).toBe(false);
+      const afterExchange = await exchange.exchange(physicalConnection, makeSync(1, 0, []));
+      expect(afterExchange.revision).toBe(before?.revision ?? 1);
+      expect(afterExchange.objects.find((entry) => entry.id === incarnationId)?.want).toBe('run');
       expect(exchange.readDesiredObject('host-1', incarnationId)?.want).toBe('run');
     } finally {
       coreDb.sqlite.close();

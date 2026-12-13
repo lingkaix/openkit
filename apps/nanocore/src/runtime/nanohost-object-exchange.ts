@@ -20,7 +20,7 @@ import {
 } from '@openkit/worker-protocol';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import {
-  type ControlHostDesiredObjectsWorkerInput,
+  type ControlNanoHostDesiredObjectsInput,
   type ControlNanoHostDesiredObjectsResult,
   ControlNanoHostDesiredObjectsResultSchema,
   type HostExternalDesiredWant,
@@ -157,6 +157,8 @@ export interface HostImageRecoveryRequest {
 export interface HostSandboxAdmitRequest {
   readonly spec: HostSandboxObjectSpec;
   readonly targetId?: string | undefined;
+  /** When true, commits the Core Sandbox allocation decision and desired Run in one core.sqlite transaction. */
+  readonly commitAllocationDecision?: boolean | undefined;
   readonly authorize?: (() => void | Promise<void>) | undefined;
 }
 
@@ -302,14 +304,14 @@ export interface HostTransferAdmitRequest {
 /** Synchronous helper composing `admitTransferObject` + status wait (never withdraws on wait failure). */
 export type HostTransferRunRequest = HostTransferAdmitRequest;
 
-/** Domain status observer registered by each kind owner (image, sandbox, storage, transfer). */
+/** Domain status observer registered by each kind owner (post-commit only; cannot trigger discharge). */
 export type HostObjectStatusConsumer = (
   record: StoredNanoHostDesiredObject,
   status: HostObjectStatus,
   readiness: NanoHostExchangeReadiness,
   observedAt: string,
   physicalConnection: object
-) => Promise<{ readonly markSettledAndForget?: boolean } | void>;
+) => Promise<void>;
 
 /** Dependencies injected into the object exchange engine from Hosts/Execution composition. */
 export interface CreateNanoHostObjectExchangeInput {
@@ -622,7 +624,7 @@ export function createNanoHostObjectExchange(
 
   async function mutateHostDesiredObjects(
     coreDb: CoreDb,
-    mutation: ControlHostDesiredObjectsWorkerInput
+    mutation: ControlNanoHostDesiredObjectsInput
   ): Promise<ControlNanoHostDesiredObjectsResult> {
     const serverRoot = join(coreDb.dataRoot, 'server');
     const path = join(serverRoot, 'db', 'core.sqlite');
@@ -696,6 +698,17 @@ export function createNanoHostObjectExchange(
         'nanohost_object_protocol_fault',
         'Public desired-object upsert cannot set want to forget.'
       );
+    }
+    if (object.kind === 'sandbox') {
+      const parsedSpec = HostSandboxObjectSpecSchema.safeParse(object.spec);
+      if (!parsedSpec.success) {
+        throw new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_protocol_fault',
+          `Sandbox desired object ${object.id} has an invalid Sandbox spec.`
+        );
+      }
+      deps.validateSandboxSpec?.(parsedSpec.data);
     }
     const coreDb = requireCoreDb();
     try {
@@ -805,160 +818,101 @@ export function createNanoHostObjectExchange(
     consumers.set(kind, list);
   }
 
-  // Built-in durable image status consumer: settles worker_image_settlements + Core journal
-  // idempotently by object ID before advancing want -> forget (R4, compare.md Smallest first unit).
-  registerStatusConsumer('image', async (record, status, readiness) => {
-    if (
-      status.phase !== 'succeeded' &&
-      status.phase !== 'failed' &&
-      status.phase !== 'unknown' &&
-      status.phase !== 'absent'
-    ) {
-      return;
-    }
-    if (status.phase === 'succeeded' || status.phase === 'failed') {
-      const meta = parseImageSettlementMeta(record.settlementMeta);
-      if (meta && record.settledAt === null) {
-        const outcome =
-          status.phase === 'succeeded'
-            ? {
-                kind: 'success' as const,
-                imageDigest: requireSha256Field(status.result.digest, 'image digest'),
-              }
-            : { kind: 'failure' as const, failureCode: 'effect_failed' as const };
-        const originalExecutionRef = parseExecutionStepRefMeta(
-          record.settlementMeta?.originalExecutionRef
-        );
-        await deps.settlePreparedImage({
-          objectId: record.objectId,
-          meta,
-          outcome,
-          readiness,
-          ...(originalExecutionRef ? { originalExecutionRef } : {}),
-        });
+  // Post-commit kind observers for extension-DB side effects and live stream cleanup.
+  // Proof validation, Core receipt settlement, and `want -> forget` discharge already committed
+  // atomically inside `apply-sync`.
+  async function runBuiltinStatusObserver(
+    record: StoredNanoHostDesiredObject,
+    status: HostObjectStatus,
+    readiness: NanoHostExchangeReadiness,
+    _observedAt: string,
+    connection: object,
+    context: { readonly wasSettled: boolean; readonly coreSettled: boolean }
+  ): Promise<void> {
+    if (record.kind === 'image') {
+      if (status.phase === 'succeeded' || status.phase === 'failed') {
+        const meta = parseImageSettlementMeta(record.settlementMeta);
+        if (meta && !context.wasSettled) {
+          const outcome =
+            status.phase === 'succeeded'
+              ? {
+                  kind: 'success' as const,
+                  imageDigest: requireSha256Field(status.result.digest, 'image digest'),
+                }
+              : { kind: 'failure' as const, failureCode: 'effect_failed' as const };
+          const originalExecutionRef = parseExecutionStepRefMeta(
+            record.settlementMeta?.originalExecutionRef
+          );
+          await deps.settlePreparedImage({
+            objectId: record.objectId,
+            meta,
+            outcome,
+            readiness,
+            ...(originalExecutionRef ? { originalExecutionRef } : {}),
+          });
+        }
       }
-    }
-    return { markSettledAndForget: true };
-  });
-
-  // Built-in durable sandbox status consumer: settles Create and Stop receipts idempotently
-  // from HostObjectInventory without separate receipt poll/report routes (compare.md Correction 1, R5, R6).
-  registerStatusConsumer('sandbox', async (record, status, readiness, _observedAt, connection) => {
-    const parsedSpec = HostSandboxObjectSpecSchema.safeParse(record.spec);
-    if (!parsedSpec.success) return;
-    const spec = parsedSpec.data;
-
-    if (
-      status.phase === 'attempting' &&
-      status.facts?.state === 'created' &&
-      typeof status.facts.outcomeDigest === 'string'
-    ) {
-      await deps.settleSandboxCreateReceipt?.({
-        physicalConnection: connection,
-        readiness,
-        spec,
-        outcome: { kind: 'created', outcomeDigest: status.facts.outcomeDigest },
-      });
       return;
     }
 
-    if (status.phase === 'running' && typeof status.facts.outcomeDigest === 'string') {
-      await deps.settleSandboxCreateReceipt?.({
-        physicalConnection: connection,
-        readiness,
-        spec,
-        outcome: { kind: 'created', outcomeDigest: status.facts.outcomeDigest },
-      });
-      return;
-    }
+    if (record.kind === 'sandbox') {
+      const parsedSpec = HostSandboxObjectSpecSchema.safeParse(record.spec);
+      if (!parsedSpec.success) return;
+      const spec = parsedSpec.data;
 
-    if (status.phase === 'failed') {
-      const detail = status.detail ?? {};
-      if (detail.state === 'created' && typeof detail.outcomeDigest === 'string') {
-        await deps.settleSandboxCreateReceipt?.({
-          physicalConnection: connection,
-          readiness,
-          spec,
-          outcome: { kind: 'created', outcomeDigest: detail.outcomeDigest },
-        });
-      } else if (
-        detail.failureCode === 'effect_failed' &&
-        typeof detail.outcomeDigest === 'string' &&
-        detail.storageEvidence !== undefined
+      if (
+        status.phase === 'attempting' &&
+        status.facts?.state === 'created' &&
+        typeof status.facts.outcomeDigest === 'string'
       ) {
         await deps.settleSandboxCreateReceipt?.({
           physicalConnection: connection,
           readiness,
           spec,
-          outcome: {
-            kind: 'effect_failed',
-            outcomeDigest: detail.outcomeDigest,
-            storageEvidence: detail.storageEvidence,
-          },
+          outcome: { kind: 'created', outcomeDigest: status.facts.outcomeDigest },
         });
-      } else if (status.cause === 'prior_epoch_receipt') {
-        const receiptStatus = detail.receiptStatus;
-        const receiptRecord = detail.receiptRecord as
-          | { readonly outcome?: Record<string, unknown> | null }
-          | null
-          | undefined;
-        const outcome = receiptRecord?.outcome;
-        if (
-          receiptStatus === 'settled' &&
-          outcome &&
-          typeof outcome.outcomeDigest === 'string' &&
-          (outcome.kind === 'created' ||
-            (outcome.kind === 'effect_failed' && outcome.storageEvidence !== undefined))
-        ) {
+        return;
+      }
+
+      if (status.phase === 'running' && typeof status.facts.outcomeDigest === 'string') {
+        await deps.settleSandboxCreateReceipt?.({
+          physicalConnection: connection,
+          readiness,
+          spec,
+          outcome: { kind: 'created', outcomeDigest: status.facts.outcomeDigest },
+        });
+        return;
+      }
+
+      if (status.phase === 'failed') {
+        const detail = status.detail ?? {};
+        if (detail.state === 'created' && typeof detail.outcomeDigest === 'string') {
           await deps.settleSandboxCreateReceipt?.({
             physicalConnection: connection,
             readiness,
             spec,
-            outcome:
-              outcome.kind === 'created'
-                ? { kind: 'created', outcomeDigest: outcome.outcomeDigest }
-                : {
-                    kind: 'effect_failed',
-                    outcomeDigest: outcome.outcomeDigest,
-                    storageEvidence: outcome.storageEvidence,
-                  },
+            outcome: { kind: 'created', outcomeDigest: detail.outcomeDigest },
           });
         } else if (
-          receiptStatus === 'admitted' ||
-          receiptStatus === 'absent' ||
-          receiptStatus === 'retired' ||
-          receiptStatus === 'unknown'
+          detail.failureCode === 'effect_failed' &&
+          typeof detail.outcomeDigest === 'string' &&
+          detail.storageEvidence !== undefined
         ) {
           await deps.settleSandboxCreateReceipt?.({
             physicalConnection: connection,
             readiness,
             spec,
-            unprovedStatus: receiptStatus,
+            outcome: {
+              kind: 'effect_failed',
+              outcomeDigest: detail.outcomeDigest,
+              storageEvidence: detail.storageEvidence,
+            },
           });
         }
+        return;
       }
-      if (status.residue === 'none') {
-        return { markSettledAndForget: true };
-      }
-      return;
-    }
 
-    if (status.phase === 'absent') {
-      if (status.proof.kind === 'exact_stop') {
-        if (
-          status.proof.incarnationId !== record.objectId ||
-          status.proof.incarnationId !== spec.incarnationId ||
-          status.proof.sandboxId !== spec.sandboxId ||
-          status.proof.observingPhysicalEpoch !== readiness.physicalEpoch ||
-          status.proof.originPhysicalEpoch !== spec.originPhysicalEpoch ||
-          status.proof.originPhysicalEpoch !== readiness.physicalEpoch
-        ) {
-          throw new NanoHostObjectExchangeError(
-            409,
-            'nanohost_object_protocol_fault',
-            'Host Sandbox absence proof conflicts with its original incarnation or authenticated readiness.'
-          );
-        }
+      if (status.phase === 'absent' && status.proof.kind === 'exact_stop' && !context.coreSettled) {
         const resultOnly = false;
         const idleDeleteReceiptRequired =
           record.settlementMeta?.idleDeleteReceiptRequired === true ? true : undefined;
@@ -981,23 +935,19 @@ export function createNanoHostObjectExchange(
           },
         });
       }
-      return { markSettledAndForget: true };
+      return;
     }
-  });
 
-  // Built-in durable status consumer for storage objects (`storage.inspect`, `storage.purge`).
-  // Reads all retirement-inspection and writer-hold facts solely from durable `settlementMeta` (R4).
-  registerStatusConsumer('storage', async (record, status, readiness, _observedAt, connection) => {
-    const parsedSpec = HostStorageObjectSpecSchema.safeParse(record.spec);
-    if (!parsedSpec.success) return;
-    const spec = parsedSpec.data;
-    const isRetirementInspection = record.settlementMeta?.retirementInspection === true;
-    const writerHold = parseDurableWriterHold(record.settlementMeta?.writerHold);
+    if (record.kind === 'storage') {
+      const parsedSpec = HostStorageObjectSpecSchema.safeParse(record.spec);
+      if (!parsedSpec.success) return;
+      const spec = parsedSpec.data;
+      const isRetirementInspection = record.settlementMeta?.retirementInspection === true;
+      const writerHold = parseDurableWriterHold(record.settlementMeta?.writerHold);
 
-    if (status.phase === 'succeeded') {
-      const sanitized = sanitizeStorageObjectResult(spec.operation, status.result);
-      if (spec.operation === 'inspect') {
-        if (isRetirementInspection || record.settlementMeta === null) {
+      if (status.phase === 'succeeded' && spec.operation === 'inspect') {
+        const sanitized = sanitizeStorageObjectResult(spec.operation, status.result);
+        if (!context.coreSettled && (isRetirementInspection || record.settlementMeta === null)) {
           await deps.settleRetirementInspection?.({
             physicalConnection: connection,
             readiness,
@@ -1013,13 +963,13 @@ export function createNanoHostObjectExchange(
             observed: sanitized,
           });
         }
+        return;
       }
-      return { markSettledAndForget: true };
-    }
 
-    if (status.phase === 'failed') {
       if (
+        status.phase === 'failed' &&
         spec.operation === 'inspect' &&
+        !context.coreSettled &&
         (isRetirementInspection || record.settlementMeta === null)
       ) {
         await deps.settleRetirementInspection?.({
@@ -1030,71 +980,20 @@ export function createNanoHostObjectExchange(
           required: isRetirementInspection,
         });
       }
-      return { markSettledAndForget: true };
+      return;
     }
 
-    if (status.phase === 'unknown' || status.phase === 'absent') {
-      return { markSettledAndForget: true };
-    }
-  });
-
-  // Built-in durable status consumer for transfer objects (`reference.import`, `file.export`, `workspace.collect`).
-  registerStatusConsumer('transfer', async (record, status) => {
-    const parsedSpec = HostTransferObjectSpecSchema.safeParse(record.spec);
-    if (!parsedSpec.success) return;
-    const spec = parsedSpec.data;
-    if (status.phase === 'succeeded') {
-      if (spec.operation === 'export' && status.result.state === 'exported') {
-        const staged = record.settlementMeta?.stagedExport as
-          | {
-              readonly stagingPath?: string;
-              readonly byteLength?: number;
-              readonly sha256?: string;
-              readonly relativePath?: string;
-              readonly slot?: string;
-            }
-          | undefined;
-        if (
-          !staged?.stagingPath ||
-          staged.byteLength !== status.result.byteLength ||
-          staged.sha256 !== status.result.sha256 ||
-          staged.relativePath !== spec.relativePath ||
-          staged.slot !== spec.slot
-        ) {
-          throw new NanoHostObjectExchangeError(
-            409,
-            'nanohost_object_protocol_fault',
-            `Transfer export ${record.objectId} claimed exported without matching staged bytes.`
-          );
-        }
-      } else if (spec.operation === 'collect' && status.result.outcome === 'candidate') {
-        const staged = record.settlementMeta?.stagedCollect as
-          | {
-              readonly stagingPath?: string;
-              readonly byteLength?: number;
-              readonly sha256?: string;
-            }
-          | undefined;
-        if (
-          !staged?.stagingPath ||
-          staged.byteLength !== status.result.byteLength ||
-          staged.sha256 !== status.result.sha256
-        ) {
-          throw new NanoHostObjectExchangeError(
-            409,
-            'nanohost_object_protocol_fault',
-            `Transfer collect ${record.objectId} claimed candidate without matching staged archive.`
-          );
-        }
+    if (record.kind === 'transfer') {
+      if (
+        status.phase === 'succeeded' ||
+        status.phase === 'failed' ||
+        status.phase === 'unknown' ||
+        status.phase === 'absent'
+      ) {
+        releaseEphemeralTransferStream(record.objectId);
       }
-      releaseEphemeralTransferStream(record.objectId);
-      return { markSettledAndForget: true };
     }
-    if (status.phase === 'failed' || status.phase === 'unknown' || status.phase === 'absent') {
-      releaseEphemeralTransferStream(record.objectId);
-      return { markSettledAndForget: true };
-    }
-  });
+  }
 
   async function exchange(physicalConnection: object, body: Uint8Array): Promise<HostDesiredSet> {
     if (body.byteLength > NANOHOST_OBJECT_EXCHANGE_MAX_BYTES) {
@@ -1143,6 +1042,12 @@ export function createNanoHostObjectExchange(
         kind: 'apply-sync',
         targetId: readiness.targetId,
         inventory,
+        observer: {
+          identityId: readiness.identityId,
+          deploymentId: readiness.deploymentId,
+          receiptStoreId: readiness.receiptStoreId,
+        },
+        hasStopReceiptReceiver: Boolean(deps.settleSandboxStopReceipt),
         observedAt,
       });
       if (reply.kind !== 'apply-sync') {
@@ -1155,54 +1060,42 @@ export function createNanoHostObjectExchange(
       return reply;
     }).catch((error) => translateRefusal(error));
 
-    // R2 + R7: Only a kernel-attested healthy Sync renews the H1 lease.
+    const coreSettledIds = new Set(syncResult.coreSettledObjectIds);
+    for (const update of syncResult.observedUpdates) {
+      await runBuiltinStatusObserver(
+        update.record,
+        update.status,
+        readiness,
+        observedAt,
+        physicalConnection,
+        {
+          wasSettled: update.wasSettled,
+          coreSettled: coreSettledIds.has(update.record.objectId),
+        }
+      );
+      const kindConsumers = consumers.get(update.record.kind) ?? [];
+      for (const consumer of kindConsumers) {
+        await consumer(update.record, update.status, readiness, observedAt, physicalConnection);
+      }
+    }
+
+    // R2 + R7: Only an accepted kernel-attested healthy Sync renews the H1 lease.
     if (inventory.health.status === 'healthy') {
       deps.onHealthySync(readiness, observedAt);
     }
 
-    // Consume reported statuses idempotently through registered kind owners before projecting Desired.
-    const forgetIds: string[] = [];
-    for (const update of syncResult.observedUpdates) {
-      const kindConsumers = consumers.get(update.record.kind) ?? [];
-      let shouldForget = false;
-      for (const consumer of kindConsumers) {
-        const decision = await consumer(
-          update.record,
-          update.status,
-          readiness,
-          observedAt,
-          physicalConnection
-        );
-        if (decision?.markSettledAndForget) shouldForget = true;
-      }
-      if (shouldForget && update.record.want !== 'forget') {
-        forgetIds.push(update.record.objectId);
-      }
-    }
-    // U3-REPLACE: single internal discharge call site (U3 folds proof validation + discharge into apply-sync).
-    if (forgetIds.length > 0) {
-      await runSerializedMutation(() =>
-        mutateHostDesiredObjects(coreDb, {
-          kind: 'internal-discharge-forget',
-          targetId: readiness.targetId,
-          objectIds: forgetIds,
-          observedAt,
-        })
-      ).catch((error) => translateRefusal(error));
-    }
     for (const update of syncResult.observedUpdates) {
       wakeWaiters(readiness.targetId, update.record.objectId);
     }
 
-    const latest = readDesiredSet(readiness.targetId);
     const desired: HostDesiredSet = HostDesiredSetSchema.parse({
       schemaVersion: 1,
       session: {
         physicalEpoch: readiness.physicalEpoch,
         connectionGeneration: readiness.connectionGeneration,
       },
-      revision: latest.revision,
-      objects: latest.objects,
+      revision: syncResult.revision,
+      objects: syncResult.objects,
     });
     const encodedBytes = Buffer.byteLength(canonicalJsonText(desired), 'utf8');
     if (encodedBytes > NANOHOST_OBJECT_EXCHANGE_MAX_BYTES) {
@@ -1810,12 +1703,38 @@ export function createNanoHostObjectExchange(
       await request.authorize();
     }
     try {
-      const revision = await upsertDesiredObject(targetId, {
-        id: spec.incarnationId,
-        kind: 'sandbox',
-        want: 'run',
-        spec,
-      });
+      let revision: number;
+      if (request.commitAllocationDecision) {
+        const coreDb = requireCoreDb();
+        let result: Awaited<ReturnType<typeof mutateHostDesiredObjects>>;
+        try {
+          result = await runSerializedMutation(() =>
+            mutateHostDesiredObjects(coreDb, {
+              kind: 'admit-sandbox-allocation',
+              targetId,
+              spec,
+              observedAt: now(),
+            })
+          );
+        } catch (error) {
+          translateRefusal(error);
+        }
+        if (result.kind !== 'admit-sandbox-allocation') {
+          throw new NanoHostObjectExchangeError(
+            500,
+            'nanohost_object_store_unavailable',
+            'Unexpected Core Sandbox allocation admission result.'
+          );
+        }
+        revision = result.revision;
+      } else {
+        revision = await upsertDesiredObject(targetId, {
+          id: spec.incarnationId,
+          kind: 'sandbox',
+          want: 'run',
+          spec,
+        });
+      }
       const record = readDesiredObject(targetId, spec.incarnationId);
       return {
         targetId,
@@ -1824,7 +1743,12 @@ export function createNanoHostObjectExchange(
         status: record?.lastStatus ?? null,
       };
     } catch (error) {
-      if (error instanceof NanoHostObjectExchangeError && error.status === 503) {
+      if (
+        (error instanceof NanoHostObjectExchangeError && error.status === 503) ||
+        (request.commitAllocationDecision &&
+          error instanceof NanoHostObjectExchangeError &&
+          error.status === 409)
+      ) {
         throw deps.createNotEnqueuedError('sandbox.create', spec.createRequestId, error.message);
       }
       throw error;
@@ -1856,6 +1780,22 @@ export function createNanoHostObjectExchange(
     if (request.authorize) {
       await request.authorize();
     }
+    if (request.spec) {
+      const parsed = HostSandboxObjectSpecSchema.safeParse(request.spec);
+      if (
+        !parsed.success ||
+        !isEntityId('sbxi', request.incarnationId) ||
+        parsed.data.incarnationId !== request.incarnationId ||
+        parsed.data.sandboxId !== request.incarnationId ||
+        parsed.data.backendSessionId !== request.incarnationId
+      ) {
+        throw new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_protocol_fault',
+          `Sandbox withdrawal incarnation ${request.incarnationId} conflicts with the provided Sandbox spec.`
+        );
+      }
+    }
     const metaPatch: Record<string, unknown> = {
       stopMode: request.stopMode ?? 'live',
       ...(request.idleDeleteReceiptRequired ? { idleDeleteReceiptRequired: true } : {}),
@@ -1873,14 +1813,14 @@ export function createNanoHostObjectExchange(
       const revision = await upsertDesiredObject(
         targetId,
         {
-          id: parsed.incarnationId,
+          id: request.incarnationId,
           kind: 'sandbox',
           want: 'absent',
           spec: parsed,
         },
         metaPatch
       );
-      return { targetId, objectId: parsed.incarnationId, revision };
+      return { targetId, objectId: request.incarnationId, revision };
     }
     if (durable.kind !== 'sandbox') {
       throw deps.createNotEnqueuedError(

@@ -6806,23 +6806,50 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         );
         throw error;
       }
-      const sandboxResult = await this.effect(identity, attemptId, 'sandbox.create', createInput, {
-        journal: outbox,
-        createBinding: {
-          sandboxBindingRef,
-          sandboxIntegrationBindingRef: `integration-binding-${createHash('sha256')
-            .update(`${incarnationId}\0${attemptId}`)
-            .digest('hex')
-            .slice(0, 24)}`,
-        },
-        attachment: () =>
-          this.storageAttachmentAdmission(
-            identity,
-            attemptId,
-            originPhysicalEpoch,
-            authorizeContributor
-          ),
-      });
+      let sandboxResult: Record<string, unknown>;
+      try {
+        sandboxResult = await this.effect(identity, attemptId, 'sandbox.create', createInput, {
+          journal: outbox,
+          createBinding: {
+            sandboxBindingRef,
+            sandboxIntegrationBindingRef: `integration-binding-${createHash('sha256')
+              .update(`${incarnationId}\0${attemptId}`)
+              .digest('hex')
+              .slice(0, 24)}`,
+          },
+          attachment: () =>
+            this.storageAttachmentAdmission(
+              identity,
+              attemptId,
+              originPhysicalEpoch,
+              authorizeContributor
+            ),
+        });
+      } catch (error) {
+        if (
+          error instanceof NanoHostEffectNotEnqueuedError &&
+          error.operation === 'sandbox.create' &&
+          error.requestId === requestId &&
+          !this.sessionDispatch?.objectExchange.readDesiredObject(target.targetId, incarnationId)
+        ) {
+          this.failedPreSandboxPreparations.add(identity.packageSnapshotId);
+          await releaseWorkerStorageAttachment(
+            this.coreDb,
+            {
+              attachmentGeneration: storageBinding.attachmentGeneration,
+              cleanupProved: true,
+              createOriginPhysicalEpoch: originPhysicalEpoch,
+              expectedRevision: storageBinding.revision,
+              proofKind: 'stopped_ack',
+              sandboxBindingRef: storageBinding.currentSandboxBindingRef,
+              storageRef: storageBinding.storageRef,
+              workspaceCleanupReadbackVerified: true,
+            },
+            this.storageTransitionWriter()
+          );
+        }
+        throw error;
+      }
       const attachedStorage = this.readNanoHost((owner) =>
         getWorkerStorageBinding(owner, { storageRef: storageBinding.storageRef })
       );
