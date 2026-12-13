@@ -207,7 +207,7 @@ it('keeps timeline and dashboard windows bounded as native history and unrelated
     const sqlite = new Database(scope.path, { fileMustExist: true });
     try {
       const insert = sqlite.prepare(
-        'INSERT INTO control_turns(id,thread_id,launch_id,status,schema_version,revision,record_json,admission_order) VALUES(?,?,NULL,?,1,1,?,?)'
+        'INSERT INTO control_turns(id,thread_id,status,schema_version,revision,record_json,admission_order) VALUES(?,?,?,1,1,?,?)'
       );
       sqlite.transaction(() => {
         for (let index = 1; index < 4_999; index++) {
@@ -332,7 +332,7 @@ it('keeps timeline and dashboard windows bounded as native history and unrelated
       const growthDb = new Database(scope.path, { fileMustExist: true });
       try {
         const insert = growthDb.prepare(
-          'INSERT INTO control_turns(id,thread_id,launch_id,status,schema_version,revision,record_json,admission_order) VALUES(?,?,NULL,?,1,1,?,?)'
+          'INSERT INTO control_turns(id,thread_id,status,schema_version,revision,record_json,admission_order) VALUES(?,?,?,1,1,?,?)'
         );
         growthDb.transaction(() => {
           // A metadata-only read-boundary fixture, never qualification of Turn execution or terminal receipts.

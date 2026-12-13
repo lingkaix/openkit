@@ -156,7 +156,6 @@ function fixture() {
     id: turnId,
     owner,
     threadId,
-    launchId: null,
     triggerActor: { kind: 'system', id: 'terminal-test', responsibleUserId: null },
     error: null,
     configVersion: null,

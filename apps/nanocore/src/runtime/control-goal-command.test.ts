@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -71,7 +71,7 @@ async function fixture() {
       const at = new Date().toISOString();
       db.sqlite.transaction(() => products.applyControlProducts(db.sqlite, owner, [{
         kind: 'workspace', expectedRevision: 0,
-        record: { schemaVersion: 1, id: workerData.workspaceId, kind: 'general', status: 'active', createdAt: at, updatedAt: at },
+        record: { schemaVersion: 1, id: workerData.workspaceId, kind: 'general', createdAt: at, updatedAt: at },
       }], []))();
       parentPort.on('message', async ({ id, command, input }) => {
         try {

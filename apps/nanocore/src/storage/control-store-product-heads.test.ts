@@ -710,6 +710,9 @@ describe('prepared native Turn history read set', () => {
             ...before.turn.record,
             triggerActor: { kind: 'user', id: allocateEntityId('usr') },
           };
+          delete record.status;
+          delete record.lifecycleState;
+          delete record.launchId;
           expect(
             db.sqlite
               .prepare('UPDATE control_turns SET record_json=? WHERE id=?')

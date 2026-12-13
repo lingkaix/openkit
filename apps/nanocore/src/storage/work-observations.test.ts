@@ -1199,7 +1199,6 @@ process.kill(process.pid, 'SIGKILL');`
       .get(f.owner.turnId) as {
       id: string;
       thread_id: string;
-      launch_id: string | null;
       status: string;
       schema_version: number;
       revision: number;
@@ -1226,7 +1225,7 @@ process.kill(process.pid, 'SIGKILL');`
     await shutdownControlStoreWorkerClient();
     f.db.sqlite
       .prepare(
-        'INSERT INTO control_turns (id,thread_id,launch_id,status,schema_version,revision,record_json) VALUES (@id,@thread_id,@launch_id,@status,@schema_version,@revision,@record_json)'
+        'INSERT INTO control_turns (id,thread_id,status,schema_version,revision,record_json) VALUES (@id,@thread_id,@status,@schema_version,@revision,@record_json)'
       )
       .run(originalTurnRow);
     expect((await appendWorkObservation(f.db, input)).disposition).toBe('duplicate');

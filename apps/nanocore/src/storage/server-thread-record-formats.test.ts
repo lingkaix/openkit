@@ -310,7 +310,7 @@ describe('native retained Server work formats', () => {
         ],
       };
       const core = structuredClone(original);
-      if (family === 'Server Turn') core.status = 'future-status';
+      if (family === 'Server Turn') core.triggerSource = { kind: 'future-trigger', summary: null };
       else if (family === 'Server Item') core.type = 'future-item';
       else {
         core.event = 'future.event';
