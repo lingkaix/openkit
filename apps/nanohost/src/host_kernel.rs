@@ -1490,6 +1490,59 @@ mod tests {
         assert_eq!(starts(&released), ["e"]);
     }
 
+    // R7 slots + 2, T04/T08/T15 and stop_first_then_fifo: a Stop is an
+    // executor too, even though its Sandbox already holds a standing slot.
+    #[test]
+    fn stage3_a2_full_executor_pool_defers_stop_then_prefers_it_to_inspection() {
+        use HostObjectWant::{Absent, Run};
+        let mut kernel = connected_kernel(0);
+        let sandbox = sandbox_obj("S", "volume", Run);
+        let mut work = vec![sandbox.clone()];
+        work.extend(["a", "b", "c", "d"].map(|id| image_inspect_obj(id, Run)));
+        let admitted = work_actions(kernel.decide(desired_event(1, work.clone()), 1));
+        assert_eq!(starts(&admitted), ["S", "a", "b", "c"]);
+        assert_eq!(admitted.len(), 4);
+        let running = work_actions(kernel.decide(
+            KernelEvent::ExecutorRunning {
+                id: sandbox.id.clone(),
+                attempt: 1,
+                facts: serde_json::json!({"bridgeOpen":true}),
+            },
+            2,
+        ));
+        assert_eq!(starts(&running), ["d"]);
+        assert_eq!(running.len(), 1);
+
+        // S is standing. All four inspect executors are still in flight.
+        work[0].want = Absent;
+        let full = work_actions(kernel.decide(desired_event(2, work.clone()), 3));
+        work.push(image_inspect_obj("e", Run));
+        let queued = work_actions(kernel.decide(desired_event(3, work), 4));
+
+        let completed = |id: &str| KernelEvent::ExecutorFinished {
+            id: id.into(),
+            attempt: 1,
+            outcome: ExecutorOutcome::Succeeded {
+                result: serde_json::json!({"present":true}),
+            },
+        };
+        let first = work_actions(kernel.decide(completed("a"), 5));
+        assert!(
+            full.is_empty(),
+            "A2: four active inspections; a fifth executor exceeds slots + 2: {full:?}"
+        );
+        assert!(queued.is_empty(), "no place for Stop or e: {queued:?}");
+        assert!(
+            matches!(first.as_slice(), [KernelAction::StopObject {
+                id, kind: HostObjectKind::Sandbox, spec, attempt: 1, ..
+            }] if id == &sandbox.id && spec == &sandbox.spec),
+            "first free executor belongs to the exact Stop, not e: {first:?}"
+        );
+        let second = work_actions(kernel.decide(completed("b"), 6));
+        assert_eq!(starts(&second), ["e"]);
+        assert_eq!(second.len(), 1);
+    }
+
     #[test]
     fn r7_t04_stop_first_fifo_and_no_partial_volume_waiter_claims() {
         use HostObjectWant::{Absent, Run};
