@@ -1544,4 +1544,426 @@ describe('nanohost desired objects store and exchange', () => {
       coreDb.sqlite.close();
     }
   });
+
+  it('A3-a: rejects upsert whose outer sandbox id disagrees with spec incarnationId/sandboxId', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const targetId = 'host-1';
+      const readiness = {
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        nativeStorage: storage,
+      };
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: () => readiness,
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+
+      const s1 = 'sbxi_01950000-0000-7000-8000-0000000000b1';
+      const s2 = 'sbxi_01950000-0000-7000-8000-0000000000b2';
+      await expect(
+        exchange.upsertDesiredObject(targetId, {
+          id: s1,
+          kind: 'sandbox',
+          want: 'absent',
+          spec: {
+            incarnationId: s2,
+            sandboxId: s2,
+            attemptId: 'attempt-a3a',
+            leaseId: 'attempt-a3a',
+            packageSnapshotId: 'pkg-a3a',
+            backendSessionId: s2,
+            originPhysicalEpoch: TEST_EPOCH,
+            createRequestId: 'create-a3a',
+            deleteRequestId: 'd'.repeat(64),
+            imageDigest: TEST_DIGEST,
+            sandboxBindingRef: 'bind-a3a',
+            sandboxIntegrationBindingRef: 'int-a3a',
+            policyIntent: {},
+            storage: {
+              attachmentGeneration: 1,
+              layoutDigest: TEST_DIGEST,
+              scopeDigest: TEST_DIGEST,
+              storageRef: 'storage-a3a',
+              targets: [{ target: '/openkit/threads', volumeRef: 'vol-a3a' }],
+            },
+          },
+        })
+      ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
+      expect(exchange.readDesiredObject(targetId, s1)).toBeNull();
+      expect(exchange.readDesiredSet(targetId).revision).toBe(0);
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('A3-b: rejects exact_stop proof whose originPhysicalEpoch differs from admitted spec and session Epoch', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const targetId = 'host-1';
+      const physicalConnection = {};
+      let leaseRenewals = 0;
+      const readiness = {
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        nativeStorage: storage,
+      };
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: () => readiness,
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {
+          leaseRenewals += 1;
+        },
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+
+      const s1 = 'sbxi_01950000-0000-7000-8000-0000000000b3';
+      const otherEpoch = 'hepoch_01950000-0000-7000-8000-000000000099';
+      await exchange.admitSandboxObject({
+        spec: {
+          incarnationId: s1,
+          sandboxId: s1,
+          attemptId: 'attempt-a3b',
+          leaseId: 'attempt-a3b',
+          packageSnapshotId: 'pkg-a3b',
+          backendSessionId: s1,
+          originPhysicalEpoch: TEST_EPOCH,
+          createRequestId: 'create-a3b',
+          deleteRequestId: 'e'.repeat(64),
+          imageDigest: TEST_DIGEST,
+          sandboxBindingRef: 'bind-a3b',
+          sandboxIntegrationBindingRef: 'int-a3b',
+          policyIntent: {},
+          storage: {
+            attachmentGeneration: 1,
+            layoutDigest: TEST_DIGEST,
+            scopeDigest: TEST_DIGEST,
+            storageRef: 'storage-a3b',
+            targets: [{ target: '/openkit/threads', volumeRef: 'vol-a3b' }],
+          },
+        },
+      });
+      await exchange.withdrawSandboxObject({
+        incarnationId: s1,
+        deleteRequestId: 'e'.repeat(64),
+      });
+
+      await expect(
+        exchange.exchange(
+          physicalConnection,
+          new TextEncoder().encode(
+            JSON.stringify({
+              schemaVersion: 1,
+              session: {
+                physicalEpoch: TEST_EPOCH,
+                connectionGeneration: 1,
+                receiptStoreId: TEST_STORE,
+              },
+              seq: 1,
+              appliedRevision: 2,
+              health: { status: 'healthy', ownerReviewLagMs: 0 },
+              objects: [
+                {
+                  id: s1,
+                  kind: 'sandbox',
+                  phase: 'absent',
+                  proof: {
+                    kind: 'exact_stop',
+                    incarnationId: s1,
+                    sandboxId: s1,
+                    originPhysicalEpoch: otherEpoch,
+                    observingPhysicalEpoch: TEST_EPOCH,
+                    writerObservation: {},
+                  },
+                },
+              ],
+            })
+          )
+        )
+      ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
+
+      const after = exchange.readDesiredObject(targetId, s1);
+      expect(after?.lastStatus).toBeNull();
+      expect(after?.want).toBe('absent');
+      expect(after?.settledAt).toBeNull();
+      expect(after?.lastObservedSeq).toBeNull();
+      expect(exchange.readDesiredSet(targetId).revision).toBe(2);
+      expect(leaseRenewals).toBe(0);
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('A9-a: rejects image.acquire succeeded status with invalid digest atomically without leaving lastStatus, seq, or health callback', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const targetId = 'host-1';
+      const physicalConnection = {};
+      let leaseRenewals = 0;
+      const readiness = {
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        nativeStorage: storage,
+      };
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: () => readiness,
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {
+          leaseRenewals += 1;
+        },
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+
+      const objectId = 'img-a9a';
+      await exchange.admitImageObject({
+        objectId,
+        operation: 'image.acquire',
+        spec: { operation: 'acquire', imageReference: `ghcr.io/openkit/worker@${TEST_DIGEST}` },
+        settlementMeta: {
+          operation: 'image.acquire',
+          authoredArtifactId: 'art-a9a',
+          authoredArtifactVersion: 1,
+          authoredContentDigest: TEST_DIGEST,
+          inputDigest: TEST_DIGEST,
+        },
+      });
+
+      await expect(
+        exchange.exchange(
+          physicalConnection,
+          new TextEncoder().encode(
+            JSON.stringify({
+              schemaVersion: 1,
+              session: {
+                physicalEpoch: TEST_EPOCH,
+                connectionGeneration: 1,
+                receiptStoreId: TEST_STORE,
+              },
+              seq: 1,
+              appliedRevision: 1,
+              health: { status: 'healthy', ownerReviewLagMs: 0 },
+              objects: [
+                {
+                  id: objectId,
+                  kind: 'image',
+                  phase: 'succeeded',
+                  attempt: 1,
+                  result: { digest: 'not-a-digest' },
+                },
+              ],
+            })
+          )
+        )
+      ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
+
+      const afterBad = exchange.readDesiredObject(targetId, objectId);
+      expect(afterBad?.lastStatus).toBeNull();
+      expect(afterBad?.lastObservedSeq).toBeNull();
+      expect(afterBad?.want).toBe('run');
+      expect(leaseRenewals).toBe(0);
+
+      // A corrected resend with the same seq=1 must succeed because the rejected Sync left no seq trace.
+      const corrected = await exchange.exchange(
+        physicalConnection,
+        new TextEncoder().encode(
+          JSON.stringify({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: TEST_EPOCH,
+              connectionGeneration: 1,
+              receiptStoreId: TEST_STORE,
+            },
+            seq: 1,
+            appliedRevision: 1,
+            health: { status: 'healthy', ownerReviewLagMs: 0 },
+            objects: [
+              {
+                id: objectId,
+                kind: 'image',
+                phase: 'succeeded',
+                attempt: 1,
+                result: { digest: TEST_DIGEST },
+              },
+            ],
+          })
+        )
+      );
+      expect(corrected.objects[0]?.want).toBe('forget');
+      expect(leaseRenewals).toBe(1);
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('A9-b: rejects idle Delete exact_stop with incomplete writerObservation atomically without leaving lastStatus, seq, or health callback', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const targetId = 'host-1';
+      const physicalConnection = {};
+      let leaseRenewals = 0;
+      const readiness = {
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        nativeStorage: storage,
+      };
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: () => readiness,
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {
+          leaseRenewals += 1;
+        },
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+
+      const s1 = 'sbxi_01950000-0000-7000-8000-0000000000b4';
+      const deleteReqId = 'f'.repeat(64);
+      await exchange.admitSandboxObject({
+        spec: {
+          incarnationId: s1,
+          sandboxId: s1,
+          attemptId: 'attempt-a9b',
+          leaseId: 'attempt-a9b',
+          packageSnapshotId: 'pkg-a9b',
+          backendSessionId: s1,
+          originPhysicalEpoch: TEST_EPOCH,
+          createRequestId: 'create-a9b',
+          deleteRequestId: deleteReqId,
+          imageDigest: TEST_DIGEST,
+          sandboxBindingRef: 'bind-a9b',
+          sandboxIntegrationBindingRef: 'int-a9b',
+          policyIntent: {},
+          storage: {
+            attachmentGeneration: 1,
+            layoutDigest: TEST_DIGEST,
+            scopeDigest: TEST_DIGEST,
+            storageRef: 'storage-a9b',
+            targets: [{ target: '/openkit/threads', volumeRef: 'vol-a9b' }],
+          },
+        },
+      });
+      await exchange.withdrawSandboxObject({
+        incarnationId: s1,
+        deleteRequestId: deleteReqId,
+        idleDeleteReceiptRequired: true,
+      });
+
+      await expect(
+        exchange.exchange(
+          physicalConnection,
+          new TextEncoder().encode(
+            JSON.stringify({
+              schemaVersion: 1,
+              session: {
+                physicalEpoch: TEST_EPOCH,
+                connectionGeneration: 1,
+                receiptStoreId: TEST_STORE,
+              },
+              seq: 1,
+              appliedRevision: 2,
+              health: { status: 'healthy', ownerReviewLagMs: 0 },
+              objects: [
+                {
+                  id: s1,
+                  kind: 'sandbox',
+                  phase: 'absent',
+                  proof: {
+                    kind: 'exact_stop',
+                    incarnationId: s1,
+                    sandboxId: s1,
+                    originPhysicalEpoch: TEST_EPOCH,
+                    observingPhysicalEpoch: TEST_EPOCH,
+                    writerObservation: { state: 'detached' },
+                  },
+                },
+              ],
+            })
+          )
+        )
+      ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
+
+      const afterBad = exchange.readDesiredObject(targetId, s1);
+      expect(afterBad?.lastStatus).toBeNull();
+      expect(afterBad?.want).toBe('absent');
+      expect(afterBad?.settledAt).toBeNull();
+      expect(afterBad?.lastObservedSeq).toBeNull();
+      expect(exchange.readDesiredSet(targetId).revision).toBe(2);
+      expect(leaseRenewals).toBe(0);
+
+      // A corrected resend with the same seq=1 and complete writerObservation must succeed.
+      const corrected = await exchange.exchange(
+        physicalConnection,
+        new TextEncoder().encode(
+          JSON.stringify({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: TEST_EPOCH,
+              connectionGeneration: 1,
+              receiptStoreId: TEST_STORE,
+            },
+            seq: 1,
+            appliedRevision: 2,
+            health: { status: 'healthy', ownerReviewLagMs: 0 },
+            objects: [
+              {
+                id: s1,
+                kind: 'sandbox',
+                phase: 'absent',
+                proof: {
+                  kind: 'exact_stop',
+                  incarnationId: s1,
+                  sandboxId: s1,
+                  originPhysicalEpoch: TEST_EPOCH,
+                  observingPhysicalEpoch: TEST_EPOCH,
+                  writerObservation: {
+                    state: 'detached',
+                    storageRef: 'storage-a9b',
+                    scopeDigest: TEST_DIGEST,
+                    attachmentGeneration: 1,
+                  },
+                },
+              },
+            ],
+          })
+        )
+      );
+      expect(corrected.objects[0]?.want).toBe('forget');
+      expect(leaseRenewals).toBe(1);
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
 });

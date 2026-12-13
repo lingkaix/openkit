@@ -1,4 +1,10 @@
-import { canonicalJsonText, compareCodeUnits } from '@openkit/protocol';
+import {
+  canonicalJsonText,
+  compareCodeUnits,
+  isEntityId,
+  SandboxPhysicalStopResultSchema,
+  SandboxStoppedWriterObservationSchema,
+} from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import {
   HOST_OBJECT_WANT_ORDER,
@@ -8,6 +14,7 @@ import {
   type HostObjectStatus,
   HostObjectStatusSchema,
   HostObjectWantSchema,
+  HostSandboxObjectSpecSchema,
   NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
   NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS,
 } from '@openkit/worker-protocol';
@@ -471,6 +478,27 @@ function ensureRevisionRow(
   };
 }
 
+const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+
+const IdleDeleteExactStopResultSchema = SandboxPhysicalStopResultSchema.options[1].extend({
+  proofKind: z.literal('exact'),
+});
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasPreparedImageSettlementMeta(value: Record<string, unknown> | null): boolean {
+  if (!value) return false;
+  return (
+    (value.operation === 'image.acquire' || value.operation === 'image.build') &&
+    typeof value.authoredArtifactId === 'string' &&
+    value.authoredArtifactVersion === 1 &&
+    typeof value.authoredContentDigest === 'string' &&
+    typeof value.inputDigest === 'string'
+  );
+}
+
 function attemptOfStatus(status: HostObjectStatus): number | null {
   return 'attempt' in status ? status.attempt : null;
 }
@@ -485,6 +513,19 @@ export function applyNanoHostDesiredObjectsMutation(
   const orm = drizzle(sqlite);
 
   if (input.kind === 'upsert') {
+    if (input.object.kind === 'sandbox') {
+      const parsedSandboxSpec = HostSandboxObjectSpecSchema.safeParse(input.object.spec);
+      if (
+        !parsedSandboxSpec.success ||
+        input.object.id !== parsedSandboxSpec.data.incarnationId ||
+        input.object.id !== parsedSandboxSpec.data.sandboxId
+      ) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_protocol_fault',
+          `Sandbox desired object ${input.object.id} must match spec.incarnationId and spec.sandboxId.`
+        );
+      }
+    }
     const revRow = ensureRevisionRow(orm, input.targetId, input.observedAt);
     const specJson = canonicalJsonText(input.object.spec);
     const specDigest = sha256CanonicalJson(input.object.spec);
@@ -731,16 +772,95 @@ export function applyNanoHostDesiredObjectsMutation(
       const spec = JSON.parse(row.specJson) as {
         readonly incarnationId?: unknown;
         readonly sandboxId?: unknown;
+        readonly originPhysicalEpoch?: unknown;
+        readonly deleteRequestId?: unknown;
       };
+      const meta = row.settlementMetaJson
+        ? (JSON.parse(row.settlementMetaJson) as Record<string, unknown>)
+        : null;
       if (
-        status.proof.observingPhysicalEpoch !== inventory.session.physicalEpoch ||
+        status.proof.incarnationId !== row.objectId ||
         status.proof.incarnationId !== spec.incarnationId ||
-        status.proof.sandboxId !== spec.sandboxId
+        status.proof.sandboxId !== spec.sandboxId ||
+        status.proof.observingPhysicalEpoch !== inventory.session.physicalEpoch ||
+        status.proof.originPhysicalEpoch !== spec.originPhysicalEpoch ||
+        status.proof.originPhysicalEpoch !== inventory.session.physicalEpoch
       ) {
         throw new NanoHostDesiredObjectsRefusal(
           'nanohost_object_protocol_fault',
           'Host Sandbox absence proof conflicts with its original incarnation or authenticated readiness.'
         );
+      }
+      const hasWriterObservation = Object.keys(status.proof.writerObservation).length > 0;
+      if (
+        hasWriterObservation &&
+        !SandboxStoppedWriterObservationSchema.safeParse(status.proof.writerObservation).success
+      ) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_protocol_fault',
+          'Host Sandbox absence proof carries an incomplete or invalid writerObservation.'
+        );
+      }
+      if (meta?.idleDeleteReceiptRequired === true) {
+        const parsedReceipt = IdleDeleteExactStopResultSchema.safeParse({
+          requestId: spec.deleteRequestId,
+          state: 'deleted',
+          proofKind: 'exact',
+          sandboxId: status.proof.sandboxId,
+          incarnationId: status.proof.incarnationId,
+          originPhysicalEpoch: status.proof.originPhysicalEpoch,
+          observingPhysicalEpoch: status.proof.observingPhysicalEpoch,
+          ...(hasWriterObservation ? { writerObservation: status.proof.writerObservation } : {}),
+        });
+        if (!parsedReceipt.success) {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            'Host Sandbox idle delete proof failed receipt schema validation.'
+          );
+        }
+      }
+    }
+    if (row.kind === 'image' && status.phase === 'succeeded' && row.settledAt === null) {
+      const meta = row.settlementMetaJson
+        ? (JSON.parse(row.settlementMetaJson) as Record<string, unknown>)
+        : null;
+      if (
+        hasPreparedImageSettlementMeta(meta) &&
+        (typeof status.result.digest !== 'string' || !SHA256_DIGEST_RE.test(status.result.digest))
+      ) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_protocol_fault',
+          'Host object status is missing a valid image digest.'
+        );
+      }
+    }
+    if (row.kind === 'storage' && status.phase === 'succeeded') {
+      const spec = JSON.parse(row.specJson) as { readonly operation?: unknown };
+      if (spec.operation === 'inspect') {
+        const attachment = status.result.attachment;
+        if (attachment !== null && attachment !== undefined) {
+          if (!isPlainRecord(attachment) || !isEntityId('sbxi', attachment.sandboxId)) {
+            throw new NanoHostDesiredObjectsRefusal(
+              'nanohost_object_protocol_fault',
+              'NanoHost storage attachment has an invalid Sandbox identity.'
+            );
+          }
+        }
+        if (!isPlainRecord(status.result.capacity)) {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            'Host storage object result is invalid.'
+          );
+        }
+        if (
+          Array.isArray(status.result.targets) &&
+          status.result.targets.some((target) => !isPlainRecord(target))
+        ) {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_protocol_fault',
+            'Host storage object result is invalid.'
+          );
+        }
       }
     }
     if (row.kind === 'transfer' && status.phase === 'succeeded') {

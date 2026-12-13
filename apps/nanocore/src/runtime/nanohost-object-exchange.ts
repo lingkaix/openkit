@@ -1085,9 +1085,12 @@ export function createNanoHostObjectExchange(
     if (status.phase === 'absent') {
       if (status.proof.kind === 'exact_stop') {
         if (
-          status.proof.observingPhysicalEpoch !== readiness.physicalEpoch ||
+          status.proof.incarnationId !== record.objectId ||
           status.proof.incarnationId !== spec.incarnationId ||
-          status.proof.sandboxId !== spec.sandboxId
+          status.proof.sandboxId !== spec.sandboxId ||
+          status.proof.observingPhysicalEpoch !== readiness.physicalEpoch ||
+          status.proof.originPhysicalEpoch !== spec.originPhysicalEpoch ||
+          status.proof.originPhysicalEpoch !== readiness.physicalEpoch
         ) {
           throw new NanoHostObjectExchangeError(
             409,
