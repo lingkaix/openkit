@@ -162,6 +162,7 @@ import {
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
   releaseWorkerStorageAttachment,
+  WorkerStorageBindingError,
 } from '../runtime/worker-storage-binding-records.js';
 import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
 import {
@@ -2456,11 +2457,26 @@ function provesSelectedVolumeRelease(
       (cover.disposition === 'idle' || cover.disposition === 'detached-unknown')
     );
   }
-  const storage = getWorkerStorageBinding({ sqlite: native }, { storageRef });
+  let storage: ReturnType<typeof getWorkerStorageBinding>;
+  try {
+    storage = getWorkerStorageBinding({ sqlite: native }, { storageRef });
+  } catch (error) {
+    if (error instanceof WorkerStorageBindingError) return false;
+    throw error;
+  }
   const responsibleUserId =
     admission.triggerActor.kind === 'user'
       ? admission.triggerActor.id
       : admission.triggerActor.responsibleUserId;
+  let sandboxBinding: ReturnType<typeof getWorkerStorageBindingForSandbox> | undefined;
+  if (storage && storage.state === 'idle' && storage.currentSandboxBindingRef === null) {
+    try {
+      sandboxBinding = getWorkerStorageBindingForSandbox({ sqlite: native }, session);
+    } catch (error) {
+      if (error instanceof WorkerStorageBindingError) return false;
+      throw error;
+    }
+  }
   return (
     !!storage &&
     storage.workspaceId === attempt.workspaceId &&
@@ -2480,9 +2496,7 @@ function provesSelectedVolumeRelease(
     ) &&
     (storage.state === 'attached'
       ? provesCurrentVolumeAttachment(native, lease, session, storage.currentSandboxBindingRef)
-      : storage.state === 'idle' &&
-        storage.currentSandboxBindingRef === null &&
-        !getWorkerStorageBindingForSandbox({ sqlite: native }, session))
+      : storage.state === 'idle' && storage.currentSandboxBindingRef === null && !sandboxBinding)
   );
 }
 

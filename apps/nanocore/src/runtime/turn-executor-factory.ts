@@ -5235,6 +5235,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       );
       if (sandboxOriginPhysicalEpoch === 'pre-witness') continue;
       const priorEpoch = sandboxOriginPhysicalEpoch !== currentPhysicalEpoch;
+      if (
+        priorEpoch &&
+        !this.readNanoHost((owner) => getNanoHostRuntimeTarget(owner, runtimeTargetId))?.freshEmpty
+      ) {
+        continue;
+      }
       const localSandbox = this.sharedSandboxes.get(sandbox.sandboxCompatibilityKey);
       // An older-origin resident is decided by its qualified replacement, not by a local entry.
       if (
@@ -5410,7 +5416,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             binding.currentTurnId !== null ||
             binding.currentAttemptId !== null ||
             (!priorEpoch &&
-              (binding.participantState !== 'claimed' ||
+              ((binding.participantState !== 'claimed' &&
+                !(
+                  binding.participantState === 'closing' &&
+                  harnesses.some(
+                    (harness) =>
+                      harness.harnessInstanceId === binding.harnessInstanceId &&
+                      harness.warmCloseCleanup
+                  )
+                )) ||
                 binding.cleanupState !== 'clean' ||
                 this.harnessHandleCloseOwners.has(binding.harnessHandleId)))
         )
@@ -6797,6 +6811,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             createOriginPhysicalEpoch: originPhysicalEpoch,
             expectedRevision: storageBinding.revision,
             sandboxBindingRef: storageBinding.currentSandboxBindingRef,
+            sandboxStopPending: true,
             storageRef: storageBinding.storageRef,
           },
           this.storageTransitionWriter()
@@ -8554,7 +8569,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       session.environmentPackage.scope.launchId
     )?.nativeHandleDigest;
     // A warm handle before T1 belongs to the preceding run. BIND reports it after admission.
-    if (digest && (session.turnStarted || session.runAdmission)) {
+    if (
+      digest &&
+      (session.turnStarted || session.runAdmission || session.acceptedProofUnrecorded)
+    ) {
       await this.recordAcceptedNativeHandleDigest(session, digest);
     }
   }

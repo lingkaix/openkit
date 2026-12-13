@@ -519,6 +519,8 @@ function claimIdleSandboxDrain(
     nativeHandleState: string;
     nativeHandleDigest: string | null;
   }>;
+  const harnesses = records.readIdleSandboxHarnesses(owner, input.sandboxRuntimeId);
+  const warmClose = harnesses.find((harness) => harness.warmCloseCleanup)?.harnessInstanceId;
   if (
     bindings.length !== input.bindings.length ||
     new Set(input.bindings.map((b) => b.harnessHandleId)).size !== bindings.length
@@ -538,7 +540,9 @@ function claimIdleSandboxDrain(
       binding.currentTurnId !== null ||
       binding.currentAttemptId !== null ||
       (!input.physicalAbsent &&
-        (binding.participantState !== 'claimed' || binding.cleanupState !== 'clean'))
+        ((binding.participantState !== 'claimed' &&
+          !(binding.participantState === 'closing' && binding.harnessInstanceId === warmClose)) ||
+          binding.cleanupState !== 'clean'))
     )
       refuse();
     if (
@@ -559,8 +563,6 @@ function claimIdleSandboxDrain(
     )
       refuse();
   }
-  const harnesses = records.readIdleSandboxHarnesses(owner, input.sandboxRuntimeId);
-  const warmClose = harnesses.find((harness) => harness.warmCloseCleanup)?.harnessInstanceId;
   const alreadyDraining = sandbox.drainState === 'draining';
   if (
     (!input.physicalAbsent && harnesses.length === 0) ||
