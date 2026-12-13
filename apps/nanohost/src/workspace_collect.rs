@@ -5763,13 +5763,16 @@ mod tests {
         assert!(!records.iter().any(|(path, _)| path == b"gone"));
         let apply_root = fixture.root.join("apply");
         fs::create_dir_all(apply_root.join("dir")).unwrap();
-        fs::write(apply_root.join("gone"), b"gone").unwrap();
-        fs::write(apply_root.join("dir/bin"), b"hi\0there").unwrap();
-        fs::write(apply_root.join("plain"), b"plain").unwrap();
-        fs::write(apply_root.join("a b\nc"), b"lf").unwrap();
+        write_file(&apply_root.join("gone"), b"gone", 0o644);
+        write_file(&apply_root.join("dir/bin"), b"hi\0there", 0o644);
+        write_file(&apply_root.join("plain"), b"plain", 0o644);
+        write_file(&apply_root.join("a b\nc"), b"lf", 0o644);
         let patch = apply_root.join("candidate.diff");
         fs::write(&patch, diff).unwrap();
-        let applied = Command::new("/usr/bin/git")
+        // `git apply` masks 0755 file creation by process umask; pin child umask to 0022
+        // without mutating the test process's global umask across threads.
+        let mut apply_cmd = Command::new("/usr/bin/git");
+        apply_cmd
             .current_dir(&apply_root)
             .env_clear()
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -5779,9 +5782,14 @@ mod tests {
                 "--binary",
                 "--whitespace=nowarn",
                 patch.to_str().unwrap(),
-            ])
-            .status()
-            .unwrap();
+            ]);
+        unsafe {
+            apply_cmd.pre_exec(|| {
+                libc::umask(0o022);
+                Ok(())
+            });
+        }
+        let applied = apply_cmd.status().unwrap();
         assert!(applied.success(), "candidate diff did not apply");
         assert!(!apply_root.join("gone").exists());
         assert_eq!(fs::read(apply_root.join("dir/bin")).unwrap(), b"hi\0there!");
