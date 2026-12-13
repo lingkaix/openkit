@@ -341,7 +341,12 @@ export function currentWorkspaceAuthority(
           actor.kind === 'user' &&
           currentServerPolicyAuthorEligibility(coreDb, actor.id)
         );
-    const membership = resolveWorkspaceMembershipRelation(coreDb, workspaceId, responsibleUserId);
+    const membership = resolveWorkspaceMembershipRelation(
+      coreDb,
+      workspaceId,
+      responsibleUserId,
+      options?.dependencyFailure
+    );
     const activeUser = isCanonicalUserActive(coreDb, responsibleUserId);
     const activeWorkspace = isActiveRegisteredWorkspace(coreDb, workspaceId);
     const credentialCurrent =

@@ -169,7 +169,8 @@ export function readWorkspaceMembershipSnapshotInWorker(
   dataRoot: string,
   workspaceId: string,
   generation: number,
-  selection?: WorkspaceMembershipSelection
+  selection?: WorkspaceMembershipSelection,
+  dependencyFailure?: 'throw'
 ): WorkspaceMembershipSnapshot | null {
   try {
     const sqlite = getOrOpenWorkerReadHandle(dataRoot, workspaceId, generation);
@@ -203,6 +204,11 @@ export function readWorkspaceMembershipSnapshotInWorker(
   } catch (error) {
     if (selection === undefined) closeWorkspaceMembershipReaderHandle(dataRoot, workspaceId);
     if (error instanceof WorkspaceMembershipListLimit) throw error;
+    if (dependencyFailure === 'throw') {
+      throw new Error(`Workspace membership authority is unavailable for ${workspaceId}.`, {
+        cause: error,
+      });
+    }
     return null;
   } finally {
     // A keyed query returns copied facts. Its reader must not hold the WAL open past the writer.

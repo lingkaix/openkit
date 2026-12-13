@@ -948,7 +948,8 @@ export type WorkspaceMembershipRelation = 'owner' | 'member';
 export function resolveWorkspaceMembershipRelation(
   coreDb: CoreDb,
   workspaceId: string,
-  userId: string
+  userId: string,
+  dependencyFailure?: 'throw'
 ): WorkspaceMembershipRelation | null {
   if (!isCanonicalUserActive(coreDb, userId)) {
     return null;
@@ -958,10 +959,18 @@ export function resolveWorkspaceMembershipRelation(
     return null;
   }
   const generation = resolveVisibleGeneration(coreDb, workspaceId);
-  const snapshot = resolveWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId, generation, {
-    memberUserIds: [userId, registry.ownerUserId],
-  });
+  const snapshot = resolveWorkspaceMembershipSnapshot(
+    coreDb.dataRoot,
+    workspaceId,
+    generation,
+    { memberUserIds: [userId, registry.ownerUserId] },
+    dependencyFailure
+  );
   if (!snapshot) {
+    // A selected generation needs a successful read, even to prove nonmembership.
+    if (generation !== null && dependencyFailure === 'throw') {
+      throw new Error(`Workspace membership authority is unavailable for ${workspaceId}.`);
+    }
     return null;
   }
   const member = snapshot.members.find((m) => m.user_id === userId);

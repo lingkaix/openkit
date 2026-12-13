@@ -67,7 +67,8 @@ export interface WorkspaceMembershipSyncReader {
     dataRoot: string,
     workspaceId: string,
     generation: number,
-    selection?: WorkspaceMembershipSelection
+    selection?: WorkspaceMembershipSelection,
+    dependencyFailure?: 'throw'
   ): WorkspaceMembershipSnapshot | null;
   closeHandle(dataRoot: string, workspaceId?: string): void;
 }
@@ -274,7 +275,8 @@ export function resolveWorkspaceMembershipSnapshot(
   dataRoot: string,
   workspaceId: string,
   generation: number | null,
-  selection?: WorkspaceMembershipSelection
+  selection?: WorkspaceMembershipSelection,
+  dependencyFailure?: 'throw'
 ): WorkspaceMembershipSnapshot | null {
   if (generation === null || !Number.isSafeInteger(generation) || generation < 1) {
     return null;
@@ -294,7 +296,13 @@ export function resolveWorkspaceMembershipSnapshot(
     return fromRequest?.generation === generation ? fromRequest : null;
   }
   return (
-    registeredReader?.readWorkspaceSnapshot(dataRoot, workspaceId, generation, selection) ?? null
+    registeredReader?.readWorkspaceSnapshot(
+      dataRoot,
+      workspaceId,
+      generation,
+      selection,
+      dependencyFailure
+    ) ?? null
   );
 }
 

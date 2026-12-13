@@ -11,6 +11,7 @@ import {
 import { createCoreClient } from '@openkit/core-client';
 import * as policyKernel from '@openkit/policy-kernel';
 import { ApiErrorSchema, PROTOCOL_VERSION } from '@openkit/protocol';
+import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import {
   afterAll,
@@ -92,6 +93,7 @@ import {
   type WorkspaceAuthorityOptions,
 } from './operation-authorizer.js';
 import { disableCanonicalUser } from './user-lifecycle.js';
+import { runWithWorkspaceMembershipContext } from './workspace-membership-context.js';
 
 // Clone the immutable projection only in this test module so a definition fixture can replace its matching access row.
 vi.mock('./operation-access.js', async (importOriginal) => {
@@ -1143,6 +1145,66 @@ describe('central Workspace operation authorizer', () => {
     expect(deleting.status).toBe('deleting');
     expect(evaluate(registry.ownerUserId)).toBeNull();
     expect(capture).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes unreadable Workspace membership from a proved missing member', async () => {
+    const { coreDb, workspace, dataRoot } = fixture;
+    const viewer = 'usr_00000000-0000-7b43-8df8-fd24a5ccdbe8';
+    const missing = 'usr_00000000-0000-7241-80d8-0d46cb74b40d';
+    const strict = { dependencyFailure: 'throw' } as const;
+    const check = (id: string, options?: WorkspaceAuthorityOptions) =>
+      currentWorkspaceAuthority(
+        coreDb,
+        workspace.id,
+        { kind: 'user', id },
+        'tool.use',
+        true,
+        undefined,
+        options
+      );
+    expect(check(missing, strict)).toBeNull();
+    expect(check(viewer, strict)).toBe('member');
+    const prepare = Database.prototype.prepare;
+    const readError = new Error('Injected SQL failure');
+    let hits = 0;
+    const fault = vi.spyOn(Database.prototype, 'prepare').mockImplementation(function (
+      this: Database.Database,
+      sql: string
+    ) {
+      if (
+        this.name.includes(join('workspaces', workspace.id, 'db')) &&
+        sql.includes('workspace_members')
+      ) {
+        hits++;
+        throw readError;
+      }
+      return prepare.call(this, sql);
+    });
+    try {
+      expect(check(viewer)).toBeNull();
+      expect(hits).toBeGreaterThan(0);
+      expect(() => check(viewer, strict)).toThrow(
+        expect.objectContaining({
+          message: `Workspace membership authority is unavailable for ${workspace.id}.`,
+          cause: readError,
+        })
+      );
+    } finally {
+      fault.mockRestore();
+    }
+    // A failed Worker read can also arrive as no snapshot for the selected generation.
+    await runWithWorkspaceMembershipContext(
+      dataRoot,
+      workspace.id,
+      async () => [],
+      () => {
+        expect(check(viewer)).toBeNull();
+        expect(() => check(viewer, strict)).toThrow(
+          `Workspace membership authority is unavailable for ${workspace.id}.`
+        );
+      }
+    );
+    expect(check(viewer, strict)).toBe('member');
   });
 
   it.each(['member', 'administrator'] as const)(
