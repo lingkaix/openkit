@@ -680,6 +680,21 @@ export function applyNanoHostRuntimeTargetMutation(
       fence?.generation === String(facts.closedGeneration)
     ) {
       closedPlacement = fence;
+    } else if (
+      !target.ready &&
+      target.physicalEpoch !== null &&
+      target.lifecycleState === 'Online' &&
+      target.reattachPending === 1 &&
+      facts.closedGeneration < target.generation &&
+      (facts.authoritativeGeneration === target.generation ||
+        facts.authoritativeGeneration === null)
+    ) {
+      closedPlacement = {
+        deploymentId: target.deploymentId,
+        runtimeTargetId: target.targetId,
+        physicalEpoch: target.physicalEpoch,
+        generation: String(facts.closedGeneration),
+      };
     }
   }
   let preRetiredEpoch: string | null = null;
