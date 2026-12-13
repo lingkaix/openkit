@@ -56,7 +56,6 @@ import { readArtifactVersionCommit } from '../storage/control-store-product-reco
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
-import { NanoHostObjectExchangeError } from './nanohost-object-exchange.js';
 
 import {
   OPENKIT_WORK_TOOL_DEFINITIONS,
@@ -834,33 +833,14 @@ async function submitArtifact(
   const failures: unknown[] = [];
   let response: ReturnType<typeof artifactResult> | undefined;
   try {
-    try {
-      captured = await input.captureArtifact({
-        workspaceDb,
-        packageSnapshotId: environmentPackage.snapshotId,
-        requestId: metadata.requestId,
-        path: metadata.path,
-        maxByteLength: MAX_ARTIFACT_FILE_BYTES + 1,
-        ...(input.signal ? { signal: input.signal } : {}),
-      });
-    } catch (error) {
-      if (
-        !input.signal?.aborted &&
-        ((error instanceof NanoHostObjectExchangeError &&
-          error.code === 'nanohost_object_unknown') ||
-          (error instanceof Error &&
-            error.message ===
-              'NanoHost original effect allowance ended; outcome requires inspection.'))
-      ) {
-        throw new OperationError(
-          'recovery_required',
-          'Worker file capture outcome is unknown.',
-          409,
-          { cause: error }
-        );
-      }
-      throw error;
-    }
+    captured = await input.captureArtifact({
+      workspaceDb,
+      packageSnapshotId: environmentPackage.snapshotId,
+      requestId: metadata.requestId,
+      path: metadata.path,
+      maxByteLength: MAX_ARTIFACT_FILE_BYTES + 1,
+      ...(input.signal ? { signal: input.signal } : {}),
+    });
     await afterAcknowledgement(requireLive);
     if (captured.byteLength > MAX_ARTIFACT_FILE_BYTES)
       throw new FileAdmissionError('file_too_large');
