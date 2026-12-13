@@ -82,6 +82,63 @@ RELEASE_SOURCE = {
 }
 HTTPS_SAMPLE = "https://openrouter.ai/api/v1"
 
+DOCKER_ENV_FILE_MAX_RECORD_BYTES = 65535
+GO_KVFILE_WHITESPACE = "\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+
+
+def scan_docker_env_file_lines(data: bytes) -> List[bytes]:
+    """Model Go bufio.ScanLines line framing and its scanner byte ceiling."""
+    lines = []
+    start = 0
+    while True:
+        newline = data.find(b"\n", start)
+        if newline < 0:
+            if start < len(data):
+                token = data[start:]
+                if len(token) > 65536:
+                    raise ValueError("bufio.Scanner: token too long")
+                if token.endswith(b"\r"):
+                    token = token[:-1]
+                lines.append(token)
+            return lines
+        if newline - start + 1 > 65536:
+            raise ValueError("bufio.Scanner: token too long")
+        token = data[start:newline]
+        if token.endswith(b"\r"):
+            token = token[:-1]
+        lines.append(token)
+        start = newline + 1
+
+
+def parse_docker_kvfile(data: bytes, lookup: Optional[Dict[str, str]] = None) -> List[str]:
+    """Model docker/cli kvfile.ParseFromReader closely enough for this boundary.
+
+    The oracle handles strict UTF-8, first-line BOM removal, Go unicode.IsSpace
+    left-trimming and key rejection, empty/# line skipping, the first '=' cut,
+    and the Docker non-empty-key validation. Bare keys resolve only through the
+    explicit lookup mapping, matching the CLI's host-environment lookup shape.
+    """
+    lookup = lookup or {}
+    entries = []
+    for line_number, raw in enumerate(scan_docker_env_file_lines(data)):
+        if line_number == 0:
+            raw = raw.removeprefix(b"\xef\xbb\xbf")
+        try:
+            decoded = raw.decode("utf-8", "strict")
+        except UnicodeDecodeError as error:
+            raise ValueError("env file contains invalid utf8 bytes") from error
+        line = decoded.lstrip(GO_KVFILE_WHITESPACE)
+        if not line or line.startswith("#"):
+            continue
+        key, separator, value = line.partition("=")
+        if not key or "\0" in key or any(char in GO_KVFILE_WHITESPACE for char in key):
+            raise ValueError("invalid environment variable")
+        if separator:
+            entries.append(line)
+        elif key in lookup:
+            entries.append(key + "=" + lookup[key])
+    return entries
+
 
 def token_record(**overrides) -> dict:
     record = {
@@ -180,7 +237,7 @@ class RecordingEffects:
 
     def __init__(self) -> None:
         self.calls: List[List[str]] = []
-        self.env_calls: List[Optional[Dict[str, str]]] = []
+        self.env_calls: List[Dict[str, str]] = []
         self.env_file_calls: List[Dict[str, Any]] = []
         self.http_calls: List[str] = []
         self.active_units: Dict[str, str] = {}
@@ -218,6 +275,7 @@ class RecordingEffects:
         self.devices: List[dict] = []
         self.extract_empty = False
         self.fail_candidate_run = False
+        self.candidate_run_stderr = "candidate run failed before container creation"
         self.containers: Set[str] = {CONTAINER}
         self.running: Set[str] = {CONTAINER}
         self.root: Optional[Path] = None
@@ -402,9 +460,9 @@ class RecordingEffects:
             "sourceCommit": RELEASE_SOURCE["sourceCommit"],
         }
 
-    def _record_command(self, argv: List[str], env: Optional[Dict[str, str]]) -> None:
+    def _record_command(self, argv: List[str]) -> None:
         self.calls.append(list(argv))
-        self.env_calls.append(None if env is None else dict(env))
+        self.env_calls.append(dict(os.environ))
         call_index = len(self.calls) - 1
         for index, arg in enumerate(argv[:-1]):
             if arg == "--env-file":
@@ -416,7 +474,7 @@ class RecordingEffects:
                         "callIndex": call_index,
                         "path": env_file,
                         "directory": os.path.dirname(env_file),
-                        "text": Path(env_file).read_text(encoding="utf-8"),
+                        "data": Path(env_file).read_bytes(),
                         "mode": metadata.st_mode & 0o777,
                         "directoryMode": directory_metadata.st_mode & 0o777,
                     }
@@ -424,9 +482,9 @@ class RecordingEffects:
                 break
 
     def run(
-        self, argv: List[str], timeout: Optional[float] = None, env: Optional[Dict[str, str]] = None
+        self, argv: List[str], timeout: Optional[float] = None
     ) -> Tuple[int, str, str]:
-        self._record_command(argv, env)
+        self._record_command(argv)
         if argv and argv[0] in self.fail_commands:
             return self.fail_commands[argv[0]], "", "failed"
         joined = " ".join(argv)
@@ -549,7 +607,7 @@ class RecordingEffects:
             return 0, "", ""
         if argv[:2] == ["docker", "run"] and "--detach" in argv:
             if self.fail_candidate_run:
-                return 1, "", "candidate run failed before container creation"
+                return 1, "", self.candidate_run_stderr
             self.replaced = True
             self.containers.add(CONTAINER)
             self.running.add(CONTAINER)
@@ -985,10 +1043,10 @@ class StageTargetTests(unittest.TestCase):
 
             run = effects.run
 
-            def assert_pull(argv, timeout=None, env=None):
+            def assert_pull(argv, timeout=None):
                 if list(argv)[:2] == ["docker", "pull"]:
                     self.assertEqual(observed, [root, root / "receipts"])
-                return run(argv, timeout, env)
+                return run(argv, timeout)
 
             effects.run = assert_pull
             with patch.object(module.os, "statvfs", side_effect=statvfs):
@@ -1033,12 +1091,11 @@ class ReleaseOnlyRegressionTests(unittest.TestCase):
                 config_path, effects, _, prepared = _prepare(module, root)
                 docker_root = str(root / "docker-data")
                 original_run = effects.run
-                def run(argv, timeout=None, env=None):
+                def run(argv, timeout=None):
                     if list(argv)[:2] == ["docker", "info"]:
-                        effects.calls.append(list(argv))
-                        effects.env_calls.append(None if env is None else dict(env))
+                        effects._record_command(list(argv))
                         return 0, docker_root + "\n", ""
-                    return original_run(argv, timeout, env)
+                    return original_run(argv, timeout)
                 effects.run = run
                 observed = []
                 def statvfs(path):
@@ -1069,10 +1126,10 @@ class ReleaseOnlyRegressionTests(unittest.TestCase):
                 observed.append(str(path))
                 return SimpleNamespace(f_bavail=3 * 1024 ** 3 // 4096, f_frsize=4096)
             run = effects.run
-            def assert_pull(argv, timeout=None, env=None):
+            def assert_pull(argv, timeout=None):
                 if list(argv)[:2] == ["docker", "pull"]:
                     self.assertEqual(observed, [str(root), str(root / "receipts")])
-                return run(argv, timeout, env)
+                return run(argv, timeout)
             effects.run = assert_pull
             with patch.object(module.os, "statvfs", side_effect=statvfs):
                 _, body = invoke(module, {}, config_path, effects=effects,
@@ -1306,8 +1363,8 @@ class RC6RegressionTests(unittest.TestCase):
             entries_before = {str(p.relative_to(web)) for p in web.rglob("*")}
             current_before = os.readlink(web / "current")
             original = effects.run
-            def run(argv, timeout=None, env=None):
-                result = original(argv, timeout, env)
+            def run(argv, timeout=None):
+                result = original(argv, timeout)
                 if argv[:2] == ["docker", "cp"] and argv[2].endswith(":/srv/web/."):
                     effects.preflight = idle_preflight()
                     effects.preflight["counts"]["inFlightCommands"] = 1
@@ -1524,11 +1581,10 @@ console.log(JSON.stringify({ push: workflow.on.push, aggregate, shard, plan: sha
                 image["Config"]["Env"] = ["PATH=/old/image/bin", "RELEASE_DEFAULT=old", "OVERRIDE=image"]
                 return image
             effects._image_payload = image_payload
-            helper = module.AppUpdateHelper(module.load_config(str(path)), effects, lambda: 1_000_000.0, environ={})
-            with helper._replacement_execution(payload, "candidate", COMMIT) as (argv, child_env):
-                self.assertEqual(child_env, {})
+            helper = module.AppUpdateHelper(module.load_config(str(path)), effects, lambda: 1_000_000.0)
+            with helper._replacement_execution(payload, "candidate", COMMIT) as argv:
                 env_file = argv[argv.index("--env-file") + 1]
-                lines = Path(env_file).read_text(encoding="utf-8").splitlines()
+                lines = parse_docker_kvfile(Path(env_file).read_bytes())
                 self.assertNotIn("PATH=/old/image/bin", lines)
                 self.assertNotIn("RELEASE_DEFAULT=old", lines)
                 self.assertIn("OVERRIDE=operator", lines)
@@ -1550,12 +1606,12 @@ console.log(JSON.stringify({ push: workflow.on.push, aggregate, shard, plan: sha
                 "APP_UPDATE_EMPTY=",
                 "APP_UPDATE_REMOVED",
             ]
-            _path, effects, prepared, body = _start_apply(
-                module,
-                root,
-                effects=effects,
-                environ=helper_env,
-            )
+            with patch.dict(os.environ, helper_env, clear=True):
+                _path, effects, prepared, body = _start_apply(
+                    module,
+                    root,
+                    effects=effects,
+                )
             self.assertEqual(prepared["stage"], "prepared", prepared)
             self.assertEqual(body["stage"], "succeeded", body)
             self.assertFalse(
@@ -1571,7 +1627,7 @@ console.log(JSON.stringify({ push: workflow.on.push, aggregate, shard, plan: sha
             self.assertEqual(captured["mode"], 0o600)
             self.assertEqual(captured["directoryMode"], 0o700)
             self.assertEqual(
-                captured["text"].splitlines(),
+                parse_docker_kvfile(captured["data"]),
                 ["APP_UPDATE_SECRET=" + marker, "APP_UPDATE_EMPTY="],
             )
             self.assertFalse(os.path.lexists(captured["path"]))
@@ -1593,12 +1649,12 @@ console.log(JSON.stringify({ push: workflow.on.push, aggregate, shard, plan: sha
                 "LD_PRELOAD=/container-only/inject.so",
                 "APP_UPDATE_EQUALS=a=b",
             ]
-            _path, effects, prepared, body = _start_apply(
-                module,
-                root,
-                effects=effects,
-                environ=helper_env,
-            )
+            with patch.dict(os.environ, helper_env, clear=True):
+                _path, effects, prepared, body = _start_apply(
+                    module,
+                    root,
+                    effects=effects,
+                )
             self.assertEqual(prepared["stage"], "prepared", prepared)
             self.assertEqual(body["stage"], "succeeded", body)
             run_index = self._replacement_run_index(effects)
@@ -1607,7 +1663,7 @@ console.log(JSON.stringify({ push: workflow.on.push, aggregate, shard, plan: sha
             self.assertEqual(effects.env_calls[run_index], helper_env)
             env_args = [run_argv[i + 1] for i, arg in enumerate(run_argv[:-1]) if arg == "--env"]
             self.assertEqual(env_args, [])
-            lines = self._captured_env_file(effects, run_index)["text"].splitlines()
+            lines = parse_docker_kvfile(self._captured_env_file(effects, run_index)["data"])
             self.assertIn("PATH=/container-only/bin", lines)
             self.assertIn("LD_PRELOAD=/container-only/inject.so", lines)
             self.assertIn("APP_UPDATE_EQUALS=a=b", lines)
@@ -1630,6 +1686,105 @@ console.log(JSON.stringify({ push: workflow.on.push, aggregate, shard, plan: sha
             self.assertFalse(
                 any(call[:2] == ["docker", "run"] and "--detach" in call for call in effects.calls)
             )
+
+    def test_env_file_preserves_parser_boundary_entries_through_update(self) -> None:
+        module = load_helper()
+        for bom_entry in ("\ufeffKEY=bom-prefixed", "\ufeff=bom-only"):
+            with self.subTest(bom_entry=bom_entry), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                effects = RecordingEffects()
+                effects.image_env = list(effects._container_payload()["Config"]["Env"])
+                entries = [
+                    bom_entry,
+                    "\ufeff#BOM_HASH=kept",
+                    "EMPTY=",
+                    "EQUALS=a=b=c \"'$PATH #not-a-comment  \t",
+                    "UNIT\x1cSEP=ascii-us",
+                    "MAX=" + ("x" * (DOCKER_ENV_FILE_MAX_RECORD_BYTES - len("MAX="))),
+                ]
+                effects.container_env_extra = list(entries)
+                _path, effects, prepared, body = _start_apply(module, root, effects=effects)
+                self.assertEqual(prepared["stage"], "prepared", prepared)
+                self.assertEqual(body["stage"], "succeeded", body)
+                run_index = self._replacement_run_index(effects)
+                captured = self._captured_env_file(effects, run_index)
+                self.assertTrue(captured["data"].startswith(b"#\n"))
+                self.assertEqual(parse_docker_kvfile(captured["data"]), entries)
+
+    def test_env_file_parser_rejects_boundary_entries_before_update_interruption(self) -> None:
+        module = load_helper()
+        oversized = "OVER=" + ("a" * (DOCKER_ENV_FILE_MAX_RECORD_BYTES + 1 - len("OVER=")))
+        long_key = "LONGK" * 20
+        cases = [
+            ("unicode-space", "\u2028KEY=unicode-space-marker", "\\u2028KEY"),
+            ("oversized-record", oversized, "OVER"),
+            ("bounded-key", long_key + "=bounded-secret\nnext", long_key[:64]),
+        ]
+        for label, entry, expected_key in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                effects = RecordingEffects()
+                effects.image_env = list(effects._container_payload()["Config"]["Env"])
+                effects.container_env_extra = [entry]
+                _path, effects, prepared, body = _start_apply(module, root, effects=effects)
+                self.assertEqual(prepared["stage"], "prepared", prepared)
+                self.assertEqual(body["stage"], "failed", body)
+                self.assertEqual(body["errorCode"], "app_update_invalid_request", body)
+                self.assertIn(expected_key, body["error"])
+                self.assertNotIn("unicode-space-marker", json.dumps(body))
+                self.assertNotIn("bounded-secret", json.dumps(body))
+                if label == "bounded-key":
+                    self.assertNotIn(long_key, body["error"])
+                    self.assertIn("length 100", body["error"])
+                self.assertFalse(effects.env_file_calls)
+                self.assertFalse(any(call[:2] in (["docker", "stop"], ["docker", "rename"]) for call in effects.calls))
+                self.assertFalse(any(call[:2] == ["docker", "run"] and "--detach" in call for call in effects.calls))
+
+    def test_update_run_failure_never_persists_cli_stderr_values(self) -> None:
+        module = load_helper()
+        marker = "plain-secret-value-9c41e8"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            effects = RecordingEffects()
+            effects.image_env = list(effects._container_payload()["Config"]["Env"])
+            effects.container_env_extra = ["CUSTOM_SECRET=" + marker]
+            effects.fail_candidate_run = True
+            effects.candidate_run_stderr = "docker: invalid environment variable: CUSTOM_SECRET=" + marker
+            _path, effects, prepared, body = _start_apply(module, root, effects=effects)
+            self.assertEqual(prepared["stage"], "prepared", prepared)
+            self.assertEqual(body["stage"], "failed", body)
+            self.assertNotIn(marker, json.dumps(body))
+            self.assertNotIn(marker, json.dumps(effects.calls))
+            persisted = "\n".join(path.read_text(encoding="utf-8", errors="replace") for path in root.rglob("*.json"))
+            self.assertNotIn(marker, persisted)
+            self.assertIn("exit code 1", body["error"])
+
+    def test_every_update_docker_call_uses_the_helper_environment(self) -> None:
+        module = load_helper()
+        helper_env = {
+            "PATH": "/usr/bin",
+            "HOME": "/home/helper",
+            "DOCKER_HOST": "unix:///helper-docker.sock",
+            "LD_PRELOAD": "/helper/preload.so",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            effects = RecordingEffects()
+            effects.image_env = list(effects._container_payload()["Config"]["Env"])
+            effects.container_env_extra = [
+                "PATH=/container-only/bin",
+                "HOME=/container-only/home",
+                "DOCKER_HOST=tcp://127.0.0.1:9",
+                "LD_PRELOAD=/container-only/preload.so",
+            ]
+            with patch.dict(os.environ, helper_env, clear=True):
+                _path, effects, prepared, body = _start_apply(module, root, effects=effects)
+            self.assertEqual(prepared["stage"], "prepared", prepared)
+            self.assertEqual(body["stage"], "succeeded", body)
+            docker_indexes = [index for index, call in enumerate(effects.calls) if call[:1] == ["docker"]]
+            self.assertTrue(docker_indexes)
+            for index in docker_indexes:
+                self.assertEqual(effects.env_calls[index], helper_env, effects.calls[index])
 
     def test_update_env_file_is_removed_after_success_and_failed_run(self) -> None:
         module = load_helper()
@@ -2163,8 +2318,8 @@ class MigrationJournalTests(unittest.TestCase):
             effects = RecordingEffects()
             run = effects.run
 
-            def reformat_target_journal(argv, timeout=None, env=None):
-                result = run(argv, timeout, env)
+            def reformat_target_journal(argv, timeout=None):
+                result = run(argv, timeout)
                 if (
                     argv[:2] == ["docker", "cp"]
                     and argv[2].startswith(JOURNAL_CONTAINER_ID + ":")
@@ -2929,14 +3084,14 @@ class ReceiptLifecycleTests(unittest.TestCase):
             clock["t"] += 599
             run = effects.run
 
-            def slow_journal_reads(argv, timeout=None, env=None):
+            def slow_journal_reads(argv, timeout=None):
                 if (
                     argv[:2] == ["docker", "cp"]
                     and argv[2].startswith(JOURNAL_CONTAINER_ID + ":")
                     and argv[2].endswith("/meta/_journal.json")
                 ):
                     clock["t"] += 1
-                return run(argv, timeout, env)
+                return run(argv, timeout)
 
             effects.run = slow_journal_reads
             _, started = invoke(
@@ -3217,7 +3372,7 @@ class ApplyJobTests(unittest.TestCase):
             _config_path, effects, prepared, body = _start_apply(module, root, effects=effects)
             self.assertEqual(body["stage"], "failed", body)
             self.assertTrue(body["previousAppRestored"])
-            self.assertRegex(body["error"], "candidate run failed before container creation")
+            self.assertRegex(body["error"], "Candidate App failed to start: container runtime exit code 1\\.")
             self.assertEqual(effects.containers, {CONTAINER})
             self.assertEqual(effects.running, {CONTAINER})
             self.assertFalse(effects.replaced)
@@ -3273,8 +3428,8 @@ class ApplyJobTests(unittest.TestCase):
                     original_run = effects.run
                     inspected_writers = []
 
-                    def run(argv, timeout=None, env=None):
-                        result = original_run(argv, timeout=timeout, env=env)
+                    def run(argv, timeout=None):
+                        result = original_run(argv, timeout=timeout)
                         if argv[:2] == ["docker", "run"] and "--detach" in argv:
                             effects.containers.add("another-writer")
                             effects.running.add("another-writer")
@@ -3287,7 +3442,7 @@ class ApplyJobTests(unittest.TestCase):
                     _config_path, effects, _prepared, body = _start_apply(module, root, effects=effects)
                     self.assertEqual(body["stage"], "recovery_required", body)
                     self.assertFalse(body["previousAppRestored"])
-                    self.assertRegex(body["error"], "candidate run failed before container creation")
+                    self.assertRegex(body["error"], "Candidate App failed to start: container runtime exit code 1\\.")
                     self.assertEqual(inspected_writers, ["another-writer"])
                     self.assertEqual(effects.running, {"another-writer"})
                     self.assertEqual(effects.containers, {PREVIOUS, "another-writer"})
@@ -3306,9 +3461,9 @@ class ApplyJobTests(unittest.TestCase):
                     scanning_writers = False
                     inspected_writers = []
 
-                    def run(argv, timeout=None, env=None):
+                    def run(argv, timeout=None):
                         nonlocal scanning_writers
-                        result = original_run(argv, timeout=timeout, env=env)
+                        result = original_run(argv, timeout=timeout)
                         if argv[:2] == ["docker", "ps"] and "status=running" in argv:
                             scanning_writers = True
                         if scanning_writers and argv == ["docker", "inspect", "--format", "{{json .}}", CONTAINER]:
@@ -3337,8 +3492,8 @@ class ApplyJobTests(unittest.TestCase):
             original_run = effects.run
             failed_probes = []
 
-            def run(argv, timeout=None, env=None):
-                result = original_run(argv, timeout=timeout, env=env)
+            def run(argv, timeout=None):
+                result = original_run(argv, timeout=timeout)
                 if argv[:2] == ["docker", "run"] and "--detach" in argv:
                     effects.running.discard(CONTAINER)
                 # Inject the same one-shot operational error at the old or revised existence probe.
@@ -4036,7 +4191,7 @@ class ApplyJobTests(unittest.TestCase):
             self.assertFalse(any(call[:2] == ["docker", "stop"] for call in effects.calls))
 
 
-def _start_apply(module, root: Path, source=None, effects=None, after_prepare=None, environ=None, **config):
+def _start_apply(module, root: Path, source=None, effects=None, after_prepare=None, **config):
     config_path, effects, _code, prepared = _prepare(module, root, source=source, effects=effects, **config)
     if after_prepare is not None:
         after_prepare(effects)
@@ -4049,7 +4204,6 @@ def _start_apply(module, root: Path, source=None, effects=None, after_prepare=No
         },
         config_path,
         effects=effects,
-        environ=environ,
     )
     effects.status_probe = {"requestId": prepared["requestId"]}
     body = invoke(
@@ -4059,7 +4213,6 @@ def _start_apply(module, root: Path, source=None, effects=None, after_prepare=No
         effects=effects,
         extra_argv=["--apply", prepared["requestId"]],
         stdin_bytes=b"",
-        environ=environ,
     )[1]
     return config_path, effects, prepared, body
 
@@ -4854,9 +5007,9 @@ class GettingStartedBindingTests(unittest.TestCase):
             )
             self.assertNotIn("OPENKIT_TLS_CERT_FILE", replacement)
             self.assertNotIn("OPENKIT_TLS_KEY_FILE", replacement)
-            self.assertEqual(replacement_env, {})
+            self.assertEqual(replacement_env, dict(os.environ))
             captured = next(item for item in effects.env_file_calls if item["callIndex"] == replacement_index)
-            lines = captured["text"].splitlines()
+            lines = parse_docker_kvfile(captured["data"])
             self.assertIn("OPENKIT_TLS_CERT_FILE=/run/openkit-secrets/native.crt", lines)
             self.assertIn("OPENKIT_TLS_KEY_FILE=/run/openkit-secrets/native.key", lines)
             self.assertFalse(any(call[:2] == ["docker", "cp"] and call[2].endswith(":/srv/web/.") for call in effects.calls))
@@ -4890,15 +5043,16 @@ class GettingStartedConversionTests(unittest.TestCase):
             self.corrupt_copy = corrupt_copy
             self.stop_timeout = stop_timeout
             self.restart_exits = restart_exits
+            self.create_error: Optional[str] = None
             self.names = {GettingStartedConversionTests.ORIGINAL_ID: CONTAINER}
             self.old_backup = root / "layer-backup"
             self.old_backup.write_bytes(b"existing backup bytes")
             self.backup_copy = root / "data.backups" / GettingStartedConversionTests.BACKUP_ID / "data.txt"
 
-        def run(self, argv, timeout=None, env=None):
+        def run(self, argv, timeout=None):
             case = GettingStartedConversionTests
             if argv[:2] == ["docker", "inspect"]:
-                self._record_command(argv, env)
+                self._record_command(argv)
                 name = self.names.get(argv[-1], argv[-1])
                 container_id = next((key for key, value in self.names.items() if value == name), None)
                 if container_id is None:
@@ -4914,11 +5068,11 @@ class GettingStartedConversionTests(unittest.TestCase):
                     payload["HostConfig"]["LogConfig"]["Config"] = {}
                 return 0, json.dumps(payload), ""
             if argv[:2] == ["docker", "exec"]:
-                self._record_command(argv, env)
+                self._record_command(argv)
                 backup = self.old_backup if case.ORIGINAL_ID in argv else self.backup_copy
                 return 0, hashlib.sha256(backup.read_bytes()).hexdigest(), ""
             if argv[:3] == ["docker", "cp", "--archive"]:
-                self._record_command(argv, env)
+                self._record_command(argv)
                 self.backup_copy.parent.mkdir()
                 if self.copy_error:
                     self.backup_copy.write_bytes(b"partial")
@@ -4926,7 +5080,9 @@ class GettingStartedConversionTests(unittest.TestCase):
                 self.backup_copy.write_bytes(b"damaged" if self.corrupt_copy else self.old_backup.read_bytes())
                 return 0, "", ""
             if argv[:2] == ["docker", "create"] and "--pull" not in argv:
-                self._record_command(argv, env)
+                self._record_command(argv)
+                if self.create_error is not None:
+                    return 1, "", self.create_error
                 self.names[case.REPLACEMENT_ID] = CONTAINER
                 self.containers.add(CONTAINER)
                 return 0, case.REPLACEMENT_ID + "\n", ""
@@ -4934,7 +5090,7 @@ class GettingStartedConversionTests(unittest.TestCase):
                 rewritten = [*argv[:-1], self.names.get(argv[-1], argv[-1])]
                 if argv[:2] == ["docker", "start"] and argv[-1] == case.REPLACEMENT_ID:
                     self.replaced = True
-                result = super().run(rewritten, timeout, env)
+                result = super().run(rewritten, timeout)
                 self.calls[-1] = list(argv)
                 if argv[-1] == case.ORIGINAL_ID and result[0] == 0:
                     if argv[1] == "stop" and self.stop_timeout:
@@ -4946,18 +5102,22 @@ class GettingStartedConversionTests(unittest.TestCase):
                 return result
             if argv[:2] == ["docker", "rename"]:
                 container_id = argv[2]
-                result = super().run([*argv[:2], self.names[container_id], argv[3]], timeout, env)
+                result = super().run([*argv[:2], self.names[container_id], argv[3]], timeout)
                 if result[0] == 0:
                     self.names[container_id] = argv[3]
                 return result
-            return super().run(argv, timeout, env)
+            return super().run(argv, timeout)
 
     def convert(
         self, module, root: Path, *, copy_error: bool = False, corrupt_copy: bool = False,
-        stop_timeout: bool = False, restart_exits: bool = False, container_env_extra=(),
+        stop_timeout: bool = False, restart_exits: bool = False, container_env_extra=(), create_error: Optional[str] = None,
+        image_env: Optional[List[str]] = None,
     ):
         effects = self.LegacyBridgeEffects(root, copy_error, corrupt_copy, stop_timeout, restart_exits)
         effects.container_env_extra = list(container_env_extra)
+        if image_env is not None:
+            effects.image_env = list(image_env)
+        effects.create_error = create_error
         config = write_config(
             root,
             appSecretsDirectory=str(root / "app-secrets"),
@@ -4968,7 +5128,7 @@ class GettingStartedConversionTests(unittest.TestCase):
         with patch.object(module, "PRODUCTION_CONFIG_PATH", str(config)):
             code = module.main(
                 argv=[str(HELPER_PATH), "--convert-getting-started", effects.ssh_identity, effects.ssh_known_hosts],
-                stdin=io.BytesIO(b""), stdout=stdout, effects=effects, now=lambda: 1_000_000.0, environ={},
+                stdin=io.BytesIO(b""), stdout=stdout, effects=effects, now=lambda: 1_000_000.0,
             )
         return config, effects, code, json.loads(stdout.getvalue())
 
@@ -4983,9 +5143,9 @@ class GettingStartedConversionTests(unittest.TestCase):
             self.assertEqual(effects.backup_copy.read_bytes(), effects.old_backup.read_bytes())
             self.assertFalse(any(call[:2] in (["docker", "pull"], ["docker", "rm"]) for call in effects.calls))
             create_index = next(index for index, call in enumerate(effects.calls) if call[:2] == ["docker", "create"])
-            self.assertEqual(effects.env_calls[create_index], {})
+            self.assertEqual(effects.env_calls[create_index], dict(os.environ))
             captured = next(item for item in effects.env_file_calls if item["callIndex"] == create_index)
-            lines = captured["text"].splitlines()
+            lines = parse_docker_kvfile(captured["data"])
             self.assertIn("OPENKIT_TLS_CERT_FILE=/run/openkit-secrets/native.crt", lines)
             self.assertIn("OPENKIT_TLS_KEY_FILE=/run/openkit-secrets/native.key", lines)
             self.assertFalse(os.path.lexists(captured["path"]))
@@ -4993,6 +5153,87 @@ class GettingStartedConversionTests(unittest.TestCase):
             self.assertEqual(len([call for call in effects.calls if call[:2] == ["docker", "exec"]]), 2)
             _, prepared = invoke(module, {"expectedCurrentImageId": DIGEST, "op": "prepare", "source": RELEASE_SOURCE}, config, effects)
             self.assertEqual(prepared.get("stage"), "prepared", prepared)
+
+    def test_env_file_preserves_parser_boundary_entries_through_conversion(self) -> None:
+        module = load_helper()
+        for bom_entry in ("\ufeffKEY=bom-prefixed", "\ufeff=bom-only"):
+            with self.subTest(bom_entry=bom_entry), tempfile.TemporaryDirectory() as tmp:
+                entries = [
+                    bom_entry,
+                    "\ufeff#BOM_HASH=kept",
+                    "EMPTY=",
+                    "EQUALS=a=b=c \"'$PATH #not-a-comment  \t",
+                    "UNIT\x1cSEP=ascii-us",
+                    "MAX=" + ("x" * (DOCKER_ENV_FILE_MAX_RECORD_BYTES - len("MAX="))),
+                ]
+                image_env = list(RecordingEffects()._container_payload()["Config"]["Env"])
+                _config, effects, code, result = self.convert(
+                    module, Path(tmp), container_env_extra=entries, image_env=image_env
+                )
+                self.assertEqual(code, 0, result)
+                create_index = next(index for index, call in enumerate(effects.calls) if call[:2] == ["docker", "create"])
+                captured = next(item for item in effects.env_file_calls if item["callIndex"] == create_index)
+                self.assertTrue(captured["data"].startswith(b"#\n"))
+                parsed = parse_docker_kvfile(captured["data"])
+                self.assertEqual(parsed[-len(entries):], entries)
+
+    def test_env_file_parser_rejects_boundary_entries_before_conversion_interruption(self) -> None:
+        module = load_helper()
+        oversized = "OVER=" + ("a" * (DOCKER_ENV_FILE_MAX_RECORD_BYTES + 1 - len("OVER=")))
+        cases = [
+            ("unicode-space", "\u2028KEY=unicode-space-marker", "\\u2028KEY"),
+            ("oversized-record", oversized, "OVER"),
+        ]
+        for label, entry, expected_key in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                _config, effects, code, result = self.convert(module, Path(tmp), container_env_extra=[entry])
+                self.assertEqual(code, 1, result)
+                self.assertEqual(result["error"]["code"], "app_update_invalid_request", result)
+                self.assertIn(expected_key, result["error"]["message"])
+                self.assertNotIn("unicode-space-marker", json.dumps(result))
+                self.assertFalse(effects.env_file_calls)
+                self.assertFalse(any(call[:2] in (["docker", "stop"], ["docker", "rename"], ["docker", "cp"], ["docker", "create"]) for call in effects.calls))
+                self.assertEqual(effects.names, {self.ORIGINAL_ID: CONTAINER})
+                self.assertEqual(effects.running, {CONTAINER})
+
+    def test_conversion_create_failure_never_persists_cli_stderr_values(self) -> None:
+        module = load_helper()
+        marker = "plain-secret-value-9c41e8"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _config, effects, code, result = self.convert(
+                module,
+                root,
+                container_env_extra=["CUSTOM_SECRET=" + marker],
+                create_error="docker: invalid environment variable: CUSTOM_SECRET=" + marker,
+            )
+            self.assertEqual(code, 1, result)
+            self.assertNotIn(marker, json.dumps(result))
+            self.assertNotIn(marker, json.dumps(effects.calls))
+            persisted = "\n".join(path.read_text(encoding="utf-8", errors="replace") for path in root.rglob("*.json"))
+            self.assertNotIn(marker, persisted)
+
+    def test_every_conversion_docker_call_uses_the_helper_environment(self) -> None:
+        module = load_helper()
+        helper_env = {
+            "PATH": "/usr/bin",
+            "HOME": "/home/helper",
+            "DOCKER_HOST": "unix:///helper-docker.sock",
+            "LD_PRELOAD": "/helper/preload.so",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, helper_env, clear=True):
+                _config, effects, code, result = self.convert(module, Path(tmp), container_env_extra=[
+                    "PATH=/container-only/bin",
+                    "HOME=/container-only/home",
+                    "DOCKER_HOST=tcp://127.0.0.1:9",
+                    "LD_PRELOAD=/container-only/preload.so",
+                ])
+            self.assertEqual(code, 0, result)
+            docker_indexes = [index for index, call in enumerate(effects.calls) if call[:1] == ["docker"]]
+            self.assertTrue(docker_indexes)
+            for index in docker_indexes:
+                self.assertEqual(effects.env_calls[index], helper_env, effects.calls[index])
 
     def test_multiline_env_refuses_before_conversion_effects(self) -> None:
         module = load_helper()

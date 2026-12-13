@@ -30,9 +30,9 @@ def load(path, name):
     return module
 
 
-def docker(*args, env=None):
+def docker(*args):
     """Require one bounded real Docker observation or fixture effect."""
-    result = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=120, check=True, env=env)
+    result = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=120, check=True)
     return result.stdout
 
 
@@ -67,8 +67,8 @@ class CandidateEnvironmentHostTests(unittest.TestCase):
                 inspection["Config"]["Env"] = actual["Config"]["Env"]
                 instance = helper.AppUpdateHelper(helper.load_config(str(path)), helper.CommandEffects(), lambda: 0)
                 # Creation uses exactly the helper's replacement options and unchanged helper environment without starting any process.
-                with instance._replacement_execution(inspection, candidate, "a" * 40, create_only=True) as (argv, invocation_env):
-                    candidate_id = docker(*argv[1:], env=invocation_env).strip()
+                with instance._replacement_execution(inspection, candidate, "a" * 40, create_only=True) as argv:
+                    candidate_id = docker(*argv[1:]).strip()
                 created.append(candidate_id)
                 environment = json.loads(docker("inspect", candidate_id))[0]["Config"]["Env"]
                 self.assertIn("RELEASE_DEFAULT=candidate", environment)
