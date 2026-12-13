@@ -5304,6 +5304,10 @@ fn terminate_children(children: &mut [Child]) {
 }
 
 #[cfg(test)]
+#[path = "transfer_export_tests.rs"]
+mod transfer_export_tests;
+
+#[cfg(test)]
 mod tests {
     #[tokio::test]
     async fn unwinding_a_create_keeps_the_other_incarnations_original() {

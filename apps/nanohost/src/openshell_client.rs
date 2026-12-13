@@ -2482,6 +2482,35 @@ pub(crate) mod tests {
                                 .map(|(incarnation, epoch)| (incarnation.as_str(), epoch.as_str()));
                             let mut body = request.into_body();
                             let mut bytes = Vec::new();
+                            // Interactive execution keeps stdin open until the exit event.
+                            // Read its initial gRPC frame, not EOF, before supplying file bytes.
+                            if method == "ExecSandboxInteractive" && case == "ready-export" {
+                                while bytes.len() < 5 || bytes.len() < 5 + u32::from_be_bytes(
+                                    bytes[1..5].try_into().unwrap()
+                                ) as usize {
+                                    let chunk = body.data().await.unwrap().unwrap();
+                                    body.flow_control().release_capacity(chunk.len()).unwrap();
+                                    bytes.extend_from_slice(&chunk);
+                                }
+                                assert!(bytes.windows(sandbox.len()).any(|v| v == sandbox.as_bytes()));
+                                observed.lock().unwrap().push((method, bytes));
+                                let mut output = respond.send_response(
+                                    http::Response::builder().status(200)
+                                        .header("content-type", "application/grpc").body(()).unwrap(),
+                                    false,
+                                ).unwrap();
+                                // ExecSandboxEvent: stdout.data, then exit with status 0.
+                                for event in [field(0x0a, &field(0x0a, b"proof\n")), field(0x1a, &[])] {
+                                    let mut frame = vec![0];
+                                    frame.extend_from_slice(&(event.len() as u32).to_be_bytes());
+                                    frame.extend_from_slice(&event);
+                                    output.send_data(bytes::Bytes::from(frame), false).unwrap();
+                                }
+                                let mut trailers = http::HeaderMap::new();
+                                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                                output.send_trailers(trailers).unwrap();
+                                return;
+                            }
                             while let Some(chunk) = body.data().await {
                                 let chunk = chunk.unwrap();
                                 body.flow_control().release_capacity(chunk.len()).unwrap();
@@ -2555,7 +2584,7 @@ pub(crate) mod tests {
                                     "wrong-error-id" => ("0", sandbox_response("other-id", sandbox, 3, identity)),
                                     "wrong-pending-name" => ("0", sandbox_response("native-id", "other-name", 1, identity)),
                                     "timeout" => ("0", sandbox_response("native-id", sandbox, 1, identity)),
-                                    "foreign-delete-completed" | "foreign-delete-accepted" | "ready-collection" => ("0", sandbox_response("native-id", sandbox, 2, identity)),
+                                    "foreign-delete-completed" | "foreign-delete-accepted" | "ready-collection" | "ready-export" => ("0", sandbox_response("native-id", sandbox, 2, identity)),
                                     _ => ("0", sandbox_response("native-id", sandbox, 3, identity)),
                                 },
                                 "DeleteSandbox" => {
