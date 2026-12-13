@@ -155,7 +155,6 @@ export function nanoHostObjectExchangeFromEffects(
     },
     recoverSandboxObject: async ({
       consumeResult,
-      deleteRequestId,
       incarnationId,
       operation,
     }: {
@@ -164,19 +163,16 @@ export function nanoHostObjectExchangeFromEffects(
       incarnationId?: string;
       operation: 'bridge.close' | 'sandbox.delete';
     }) => {
-      // The modeled Native performed the teardown when the original object call was
-      // answered; recovery returns that same durably-cached outcome without replaying.
-      // Production keys recovery by the durable object; the adapter keys by the original
-      // request id (sandbox.delete) with the operation/incarnation key as the bridge.close
-      // fallback. The raw outcome is returned exactly once-wrapped by the production
-      // boundary (nanohost-sandbox-objects.ts), never double-wrapped here.
-      const fallbackKey = incarnationId ? `${operation}:${incarnationId}` : undefined;
-      const key = resultsByRequestId.has(deleteRequestId)
-        ? deleteRequestId
-        : fallbackKey && resultsByRequestId.has(fallbackKey)
-          ? fallbackKey
-          : undefined;
-      if (!key) throw new Error(`NanoHost original ${operation} outcome needs evidence.`);
+      // Evidence keyed by the original object AND operation, matching production
+      // (nanohost-object-exchange.ts recoverSandboxObject reads the durable object by
+      // incarnation and projects per operation; deleteRequestId is never a lookup key).
+      // A result recorded for another object or another operation is never evidence:
+      // wrong-keyed recovery refuses rather than leaking it (fault-tolerance.md 32/164).
+      // The raw outcome is returned exactly once-wrapped by the production boundary
+      // (nanohost-sandbox-objects.ts), never double-wrapped here.
+      const key = `${operation}:${incarnationId}`;
+      if (!incarnationId || !resultsByRequestId.has(key))
+        throw new Error(`NanoHost original ${operation} outcome needs evidence.`);
       const cached = resultsByRequestId.get(key);
       if (consumeResult) await consumeResult(cached as Record<string, unknown>);
       return cached as Record<string, unknown>;
@@ -364,7 +360,7 @@ export function nanoHostObjectExchangeFromEffects(
       if (deleteRequestId) request.requestId = deleteRequestId;
       if (signal) request.signal = signal;
       const result = await invoke(request as unknown as NanoHostSessionEffectRequest);
-      if (deleteRequestId) resultsByRequestId.set(`sandbox.delete:${incarnationId}`, result);
+      resultsByRequestId.set(`sandbox.delete:${incarnationId}`, result);
       return result;
     },
     upsertDesiredObject: unimplemented('upsertDesiredObject'),

@@ -280,6 +280,13 @@ export function createModeledNanoHostObjectExchange(input: {
   ) => Promise<Record<string, unknown>>;
 }): NanoHostObjectExchange {
   const sandboxSpecs = new Map<string, HostSandboxObjectSpec>();
+  /**
+   * Settled teardown outcomes keyed by `operation:incarnationId`. Recovery consumes this
+   * evidence exactly the way production reads durable object state: it never re-executes
+   * the operation, and an outcome recorded for one object or operation is never evidence
+   * for another (fault-tolerance.md 32/164, TA-4).
+   */
+  const teardownOutcomes = new Map<string, Record<string, unknown>>();
   const objects = new Map<
     string,
     {
@@ -568,7 +575,7 @@ export function createModeledNanoHostObjectExchange(input: {
     async closeSandboxBridge(request) {
       if (request.authorize) await request.authorize();
       const spec = sandboxSpecs.get(request.incarnationId);
-      return (await input.effect({
+      const result = (await input.effect({
         kind: 'bridge.close',
         requestId: spec?.bridgeCloseRequestId ?? request.incarnationId,
         input: {
@@ -583,32 +590,42 @@ export function createModeledNanoHostObjectExchange(input: {
         },
         ...(request.signal ? { signal: request.signal } : {}),
       })) as Record<string, unknown>;
+      teardownOutcomes.set(`bridge.close:${request.incarnationId}`, result);
+      return result;
     },
     async stopSandboxObject(request) {
-      if (input.stopSandbox) return input.stopSandbox(request);
+      const record = (result: Record<string, unknown>) => {
+        teardownOutcomes.set(`sandbox.delete:${request.incarnationId}`, result);
+        return result;
+      };
+      if (input.stopSandbox) return record(await input.stopSandbox(request));
       if (request.authorize) await request.authorize();
-      return (await input.effect({
-        kind: 'sandbox.delete',
-        requestId: request.deleteRequestId,
-        input: {
-          sandboxId: request.sandboxId,
-          incarnationId: request.incarnationId,
-          originPhysicalEpoch: request.originPhysicalEpoch,
-        },
-        ...(request.signal ? { signal: request.signal } : {}),
-      })) as Record<string, unknown>;
+      return record(
+        (await input.effect({
+          kind: 'sandbox.delete',
+          requestId: request.deleteRequestId,
+          input: {
+            sandboxId: request.sandboxId,
+            incarnationId: request.incarnationId,
+            originPhysicalEpoch: request.originPhysicalEpoch,
+          },
+          ...(request.signal ? { signal: request.signal } : {}),
+        })) as Record<string, unknown>
+      );
     },
     async recoverSandboxObject(request) {
-      const result = (await input.effect({
-        kind: request.operation,
-        requestId: request.deleteRequestId,
-        input: {
-          sandboxId: request.sandboxId,
-          incarnationId: request.incarnationId,
-          originPhysicalEpoch: request.originPhysicalEpoch,
-        },
-        ...(request.signal ? { signal: request.signal } : {}),
-      })) as Record<string, unknown>;
+      // Evidence-only recovery (fault-tolerance.md 32/164): the outcome of the original
+      // operation is consumed from what this Host already settled for this exact object
+      // and operation. Recovery never re-executes the effect, never synthesizes a proof
+      // from the current Epoch, and never serves another object's outcome.
+      const result = teardownOutcomes.get(`${request.operation}:${request.incarnationId}`);
+      if (!result) {
+        throw new NanoHostObjectExchangeError(
+          409,
+          'recovery_required',
+          `Modeled NanoHost Sandbox ${request.operation} for ${request.incarnationId} has no settled outcome.`
+        );
+      }
       await request.consumeResult?.(result);
       return result;
     },

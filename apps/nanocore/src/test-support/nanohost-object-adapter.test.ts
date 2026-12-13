@@ -214,6 +214,75 @@ describe('nanoHostObjectExchangeFromEffects callback fidelity', () => {
     expect(handler).toHaveBeenCalledTimes(1);
   });
 
+  it('recovery keyed to another object refuses even when the request id matches a settled delete', async () => {
+    // R3 probe matrix: S1's settled Delete is never evidence for S2, even when recovery
+    // presents S1's deleteRequestId (fault-tolerance.md 32/164).
+    const proof = {
+      state: 'deleted',
+      proofKind: 'exact',
+      incarnationId: 'sbxi_01950000-0000-7000-8000-0000000000e1',
+    };
+    const handler = vi.fn(async () => proof);
+    const exchange = nanoHostObjectExchangeFromEffects(handler);
+    const s1 = 'sbxi_01950000-0000-7000-8000-0000000000e1';
+    const s2 = 'sbxi_01950000-0000-7000-8000-0000000000e2';
+    const deleteRequestId = '3c'.repeat(32);
+    await exchange.stopSandboxObject({
+      incarnationId: s1,
+      sandboxId: s1,
+      deleteRequestId,
+      operationLabel: 'sandbox.delete',
+      authorize: () => {},
+    } as never);
+    for (const operation of ['sandbox.delete', 'bridge.close'] as const) {
+      const consumer = vi.fn();
+      await expect(
+        exchange.recoverSandboxObject({
+          incarnationId: s2,
+          sandboxId: s2,
+          operation,
+          deleteRequestId,
+          consumeResult: consumer,
+        } as never)
+      ).rejects.toThrow(/needs evidence/);
+      expect(consumer).not.toHaveBeenCalled();
+    }
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('close recovery projects the close outcome even when the delete request id is presented', async () => {
+    // R3 probe matrix: with both operations settled on S1, recovering S1's Close while
+    // presenting S1's deleteRequestId must answer `closed`, never the delete's `deleted`.
+    const s1 = 'sbxi_01950000-0000-7000-8000-0000000000f1';
+    const handler = vi.fn(async (request: { kind: string }) =>
+      request.kind === 'bridge.close'
+        ? { sandboxId: s1, state: 'closed' }
+        : { state: 'deleted', proofKind: 'exact', incarnationId: s1 }
+    );
+    const exchange = nanoHostObjectExchangeFromEffects(handler);
+    const deleteRequestId = '4d'.repeat(32);
+    await exchange.stopSandboxObject({
+      incarnationId: s1,
+      sandboxId: s1,
+      deleteRequestId,
+      operationLabel: 'sandbox.delete',
+      authorize: () => {},
+    } as never);
+    await exchange.closeSandboxBridge({
+      incarnationId: s1,
+      sandboxId: s1,
+      authorize: () => {},
+    } as never);
+    const recovered = (await exchange.recoverSandboxObject({
+      incarnationId: s1,
+      sandboxId: s1,
+      operation: 'bridge.close',
+      deleteRequestId,
+    } as never)) as Record<string, unknown>;
+    expect(recovered.state).toBe('closed');
+    expect(handler).toHaveBeenCalledTimes(2);
+  });
+
   it('recovery without cached evidence refuses rather than inventing an outcome', async () => {
     const handler = vi.fn(async () => ({}));
     const exchange = nanoHostObjectExchangeFromEffects(handler);
