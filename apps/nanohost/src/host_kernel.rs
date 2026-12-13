@@ -68,6 +68,15 @@ pub enum KernelEvent {
         attempt: u64,
         outcome: ExecutorOutcome,
     },
+    /// T16: standing Sandbox health loss observed while Running, fenced by the Running `exec_id`.
+    #[allow(dead_code)]
+    StandingHealthLost {
+        id: String,
+        attempt: u64,
+        what: String,
+        inspection: String,
+        detail: Option<Value>,
+    },
 }
 
 /// Side-effect commands returned by `HostKernel::decide` for the imperative shell to perform.
@@ -106,6 +115,14 @@ pub enum KernelAction {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ExecPhase {
     Attempt,
+    Release,
+}
+
+/// Internal result of the single I9 `exec_id` fence across active executions and standing Running state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MatchedExec {
+    Attempt,
+    Running,
     Release,
 }
 
@@ -177,8 +194,12 @@ enum ObjectPhaseState {
         progress: Option<Value>,
         facts: Option<Value>,
     },
-    /// S4: standing Sandbox live (0 active executors, standing_pools retained).
-    Running { attempt: u64, facts: Value },
+    /// S4: standing Sandbox live (0 active executors, standing_pools retained; keeps real `exec_id` for I9).
+    Running {
+        attempt: u64,
+        exec_id: u64,
+        facts: Value,
+    },
     /// S7..S10b: wire `phase = "releasing"`.
     Releasing {
         attempt: u64,
@@ -254,7 +275,7 @@ impl ManagedObject {
                 progress: progress.clone(),
                 facts: facts.clone(),
             },
-            ObjectPhaseState::Running { attempt, facts } => HostObjectStatus::Running {
+            ObjectPhaseState::Running { attempt, facts, .. } => HostObjectStatus::Running {
                 id: self.id.clone(),
                 kind: self.kind,
                 attempt: *attempt,
@@ -482,7 +503,10 @@ impl HostKernel {
                 self.exchange_in_flight = false;
                 self.last_review_at_ms = now_ms;
                 self.handle_desired(desired, now_ms, &mut actions);
-                self.schedule(now_ms, &mut actions);
+                self.advance_schedule(now_ms, &mut actions);
+                if self.generation_ended {
+                    return actions;
+                }
                 if self.dirty && self.connected && !self.exchange_in_flight {
                     actions.push(KernelAction::SendExchange);
                 }
@@ -494,11 +518,10 @@ impl HostKernel {
                     return actions;
                 }
                 self.last_review_at_ms = now_ms;
-                self.check_deadlines(now_ms, &mut actions);
+                self.advance_schedule(now_ms, &mut actions);
                 if self.generation_ended {
                     return actions;
                 }
-                self.schedule(now_ms, &mut actions);
                 if self.connected
                     && !self.exchange_in_flight
                     && (self.dirty
@@ -517,7 +540,7 @@ impl HostKernel {
             } => {
                 if let Some(obj) = self.objects.get_mut(&id) {
                     match Self::verify_matching_exec(obj, attempt) {
-                        Some(ExecPhase::Attempt) => {
+                        Some(MatchedExec::Attempt) => {
                             if let ObjectPhaseState::Attempting {
                                 step: stored_step,
                                 progress: stored_progress,
@@ -537,7 +560,7 @@ impl HostKernel {
                                 self.dirty = true;
                             }
                         }
-                        Some(ExecPhase::Release) => {
+                        Some(MatchedExec::Release) => {
                             if let ObjectPhaseState::Releasing {
                                 step: stored_step,
                                 state: ReleasingState::StopRunning { .. },
@@ -549,14 +572,17 @@ impl HostKernel {
                                 self.dirty = true;
                             }
                         }
-                        None => {}
+                        Some(MatchedExec::Running) | None => {}
                     }
                 }
             }
             KernelEvent::ExecutorRunning { id, attempt, facts } => {
                 self.handle_executor_running(&id, attempt, facts, now_ms);
-                // T08/T19: release transient executor concurrency and schedule queued work.
-                self.schedule(now_ms, &mut actions);
+                // T08/T19: release transient executor concurrency, process expiry, and schedule queued work.
+                self.advance_schedule(now_ms, &mut actions);
+                if self.generation_ended {
+                    return actions;
+                }
                 if self.dirty && self.connected && !self.exchange_in_flight {
                     actions.push(KernelAction::SendExchange);
                 }
@@ -567,7 +593,22 @@ impl HostKernel {
                 outcome,
             } => {
                 self.handle_executor_finished(&id, attempt, outcome, now_ms, &mut actions);
-                self.schedule(now_ms, &mut actions);
+                self.advance_schedule(now_ms, &mut actions);
+                if self.generation_ended {
+                    return actions;
+                }
+                if self.dirty && self.connected && !self.exchange_in_flight {
+                    actions.push(KernelAction::SendExchange);
+                }
+            }
+            KernelEvent::StandingHealthLost {
+                id,
+                attempt,
+                what,
+                inspection,
+                detail,
+            } => {
+                self.handle_standing_health_lost(&id, attempt, what, inspection, detail);
                 if self.dirty && self.connected && !self.exchange_in_flight {
                     actions.push(KernelAction::SendExchange);
                 }
@@ -576,9 +617,9 @@ impl HostKernel {
         actions
     }
 
-    /// Single enforcement point for I9: verifies that an executor event's `exec_id`
-    /// matches the active execution ID of the current state before mutating state or pools.
-    fn verify_matching_exec(obj: &ManagedObject, exec_id: u64) -> Option<ExecPhase> {
+    /// Single enforcement point for I9: verifies that an executor or standing-health event's
+    /// `exec_id` matches the active execution ID of the current state before mutating state or pools.
+    fn verify_matching_exec(obj: &ManagedObject, exec_id: u64) -> Option<MatchedExec> {
         match &obj.phase {
             ObjectPhaseState::Attempting {
                 exec_id: active, ..
@@ -589,7 +630,10 @@ impl HostKernel {
                         exec_id: active, ..
                     },
                 ..
-            } if *active == exec_id => Some(ExecPhase::Attempt),
+            } if *active == exec_id => Some(MatchedExec::Attempt),
+            ObjectPhaseState::Running {
+                exec_id: active, ..
+            } if *active == exec_id => Some(MatchedExec::Running),
             ObjectPhaseState::Releasing {
                 state:
                     ReleasingState::StopRunning {
@@ -599,7 +643,7 @@ impl HostKernel {
                         exec_id: active, ..
                     },
                 ..
-            } if *active == exec_id => Some(ExecPhase::Release),
+            } if *active == exec_id => Some(MatchedExec::Release),
             _ => None,
         }
     }
@@ -1036,7 +1080,7 @@ impl HostKernel {
     fn handle_executor_running(&mut self, id: &str, exec_id: u64, facts: Value, now_ms: u64) {
         let matched = self.objects.get(id).and_then(|obj| {
             if obj.kind != HostObjectKind::Sandbox
-                || Self::verify_matching_exec(obj, exec_id) != Some(ExecPhase::Attempt)
+                || Self::verify_matching_exec(obj, exec_id) != Some(MatchedExec::Attempt)
             {
                 return None;
             }
@@ -1062,7 +1106,35 @@ impl HostKernel {
         } else if let Some(obj) = self.objects.get_mut(id) {
             obj.phase = ObjectPhaseState::Running {
                 attempt: wire_attempt,
+                exec_id,
                 facts,
+            };
+            self.dirty = true;
+        }
+    }
+
+    /// T16: standing Sandbox health loss while Running, fenced through the single I9 `exec_id` check.
+    fn handle_standing_health_lost(
+        &mut self,
+        id: &str,
+        exec_id: u64,
+        what: String,
+        inspection: String,
+        detail: Option<Value>,
+    ) {
+        if let Some(obj) = self.objects.get_mut(id)
+            && obj.kind == HostObjectKind::Sandbox
+            && Self::verify_matching_exec(obj, exec_id) == Some(MatchedExec::Running)
+            && let ObjectPhaseState::Running {
+                attempt: wire_attempt,
+                ..
+            } = obj.phase
+        {
+            obj.phase = ObjectPhaseState::UnknownPreRelease {
+                attempt: wire_attempt,
+                what,
+                inspection,
+                detail,
             };
             self.dirty = true;
         }
@@ -1076,31 +1148,14 @@ impl HostKernel {
         now_ms: u64,
         actions: &mut Vec<KernelAction>,
     ) {
-        // T16: standing Sandbox health loss while Running (only Unknown is valid; other outcomes are stale).
-        if let Some(obj) = self.objects.get_mut(id)
-            && obj.kind == HostObjectKind::Sandbox
-            && matches!(obj.phase, ObjectPhaseState::Running { attempt: current, .. } if current == exec_id)
-        {
-            if let ExecutorOutcome::Unknown {
-                what,
-                inspection,
-                detail,
-            } = outcome
-            {
-                obj.phase = ObjectPhaseState::UnknownPreRelease {
-                    attempt: exec_id,
-                    what,
-                    inspection,
-                    detail,
-                };
-                self.dirty = true;
-            }
-            return;
-        }
-
         let Some((exec_phase, wire_attempt, was_cancelling_attempt, kind, want)) =
             self.objects.get(id).and_then(|obj| {
-                let phase = Self::verify_matching_exec(obj, exec_id)?;
+                let phase = match Self::verify_matching_exec(obj, exec_id)? {
+                    MatchedExec::Attempt => ExecPhase::Attempt,
+                    MatchedExec::Release => ExecPhase::Release,
+                    // Running has no active executor; late Create completions cannot mutate Running (I9).
+                    MatchedExec::Running => return None,
+                };
                 let (wire_attempt, cancelling) = match obj.phase {
                     ObjectPhaseState::Attempting { attempt, .. } => (attempt, false),
                     ObjectPhaseState::Releasing { attempt, state, .. } => (
@@ -1409,6 +1464,15 @@ impl HostKernel {
         }
     }
 
+    /// Single dispatch gate: escalates any expired deadlines before reserving capacity (I6, I7).
+    fn advance_schedule(&mut self, now_ms: u64, actions: &mut Vec<KernelAction>) {
+        self.check_deadlines(now_ms, actions);
+        if self.generation_ended {
+            return;
+        }
+        self.schedule(now_ms, actions);
+    }
+
     /// Stop-first, then FIFO scheduling with atomic all-or-nothing pool acquisition (I4, I5, I7).
     fn schedule(&mut self, now_ms: u64, actions: &mut Vec<KernelAction>) {
         let aggregate_limit = self.max_concurrent_executors();
@@ -1444,7 +1508,7 @@ impl HostKernel {
                             ..
                         },
                     ..
-                }) => *release_deadline_ms,
+                }) if now_ms < *release_deadline_ms => *release_deadline_ms,
                 _ => continue,
             };
             let exec_id = self.allocate_exec_id(&id);

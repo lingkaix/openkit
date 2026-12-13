@@ -13,8 +13,8 @@ use crate::host_kernel::{ExecPhase, ExecutorOutcome, KernelAction, KernelEvent};
 use crate::image_acquisition::BuildDefinition;
 use crate::nanocore_session;
 use crate::object_contract::{
-    FailureResidue, HostImageObjectSpec, HostObjectAbsenceProof, HostObjectKind,
-    HostSandboxObjectSpec, HostStorageOperation, HostTransferCollectMode,
+    DEADLINE_SANDBOX_RELEASE_MS, FailureResidue, HostImageObjectSpec, HostObjectAbsenceProof,
+    HostObjectKind, HostSandboxObjectSpec, HostStorageOperation, HostTransferCollectMode,
     HostTransferExportPresence, HostTransferExportPurpose, HostTransferObjectSpec,
     parse_image_spec, parse_sandbox_spec, parse_storage_spec, parse_transfer_spec,
     spec_operation_tag,
@@ -204,10 +204,13 @@ impl ObjectExecutorRuntime {
                 }
                 if kind == HostObjectKind::Sandbox {
                     let (cancelled, notify) = self.register_cancel(&id, ExecPhase::Release);
-                    let now_ms = self.origin.elapsed().as_millis() as u64;
-                    let remaining_budget = Duration::from_secs(90)
-                        .min(Duration::from_millis(deadline_ms.saturating_sub(now_ms)));
-                    self.spawn_sandbox_stop(id, spec, attempt, cancelled, notify, remaining_budget);
+                    let now = Instant::now();
+                    let max_deadline = now + Duration::from_millis(DEADLINE_SANDBOX_RELEASE_MS);
+                    let stop_deadline = self
+                        .origin
+                        .checked_add(Duration::from_millis(deadline_ms))
+                        .map_or(max_deadline, |abs| abs.min(max_deadline));
+                    self.spawn_sandbox_stop(id, spec, attempt, cancelled, notify, stop_deadline);
                 }
             }
             KernelAction::RetireSandboxReceipts {
@@ -481,7 +484,7 @@ impl ObjectExecutorRuntime {
         attempt: u64,
         cancelled: Arc<AtomicBool>,
         notify: Arc<Notify>,
-        remaining_budget: Duration,
+        stop_deadline: Instant,
     ) {
         let coordinator = Arc::clone(&self.coordinator);
         let receipt_store = Arc::clone(&self.receipt_store);
@@ -504,7 +507,7 @@ impl ObjectExecutorRuntime {
                         receipt_store,
                         cancelled,
                         notify,
-                        remaining_budget,
+                        stop_deadline,
                     )
                     .await
                 }
@@ -835,10 +838,15 @@ async fn run_sandbox_stop(
     receipt_store: Arc<Mutex<ReceiptStore>>,
     cancelled: Arc<AtomicBool>,
     notify: Arc<Notify>,
-    remaining_budget: Duration,
+    stop_deadline: Instant,
 ) -> ExecutorOutcome {
     let cancelled_outcome = || ExecutorOutcome::Unknown {
         what: "sandbox_stop_cancelled".to_string(),
+        inspection: "epoch_replacement_required".to_string(),
+        detail: None,
+    };
+    let deadline_exceeded_outcome = || ExecutorOutcome::Unknown {
+        what: "sandbox_stop_pending_deadline".to_string(),
         inspection: "epoch_replacement_required".to_string(),
         detail: None,
     };
@@ -867,8 +875,51 @@ async fn run_sandbox_stop(
         };
     };
 
+    // AS-13: Accept an already-settled Stop proof even at/after deadline or cancel.
+    {
+        let spec_clone = spec.clone();
+        let epoch_clone = physical_epoch.clone();
+        let store = Arc::clone(&receipt_store);
+        let settled = tokio::task::spawn_blocking(move || {
+            let store_guard = store.blocking_lock();
+            store_guard.lookup_stop_replay(
+                &spec_clone.delete_request_id,
+                &epoch_clone,
+                &spec_clone.sandbox_id,
+                &spec_clone.incarnation_id,
+            )
+        })
+        .await;
+        if let Ok(Ok(Some(StopAdmission::Replay {
+            storage_ref,
+            scope_digest,
+            attachment_generation,
+            outcome_digest,
+        }))) = settled
+            && !outcome_digest.is_empty()
+        {
+            return ExecutorOutcome::Absent {
+                proof: HostObjectAbsenceProof::ExactStop {
+                    incarnation_id: spec.incarnation_id,
+                    sandbox_id: spec.sandbox_id,
+                    origin_physical_epoch: physical_epoch.clone(),
+                    observing_physical_epoch: physical_epoch,
+                    writer_observation: stopped_writer_projection(
+                        &storage_ref,
+                        &scope_digest,
+                        attachment_generation,
+                    ),
+                    resource_summary: None,
+                },
+            };
+        }
+    }
+
     if cancelled.load(Ordering::SeqCst) {
         return cancelled_outcome();
+    }
+    if Instant::now() >= stop_deadline {
+        return deadline_exceeded_outcome();
     }
 
     // Step 1: Close Worker Shim bridge if open (folded into Sandbox teardown, compare.md Correction 1).
@@ -1019,11 +1070,13 @@ async fn run_sandbox_stop(
         return cancelled_outcome();
     }
 
-    // Step 3: Execute physical stop bounded by remaining release deadline and interruptible via Notify (I7, I8).
-    let deadline = Instant::now() + remaining_budget;
+    // Step 3: Execute physical stop bounded by the original absolute release deadline and interruptible via Notify (I7, I8).
     loop {
         if cancelled.load(Ordering::SeqCst) {
             return cancelled_outcome();
+        }
+        if Instant::now() >= stop_deadline {
+            return deadline_exceeded_outcome();
         }
         let spec_clone = spec.clone();
         let epoch_clone = physical_epoch.clone();
@@ -1176,14 +1229,11 @@ async fn run_sandbox_stop(
                     return cancelled_outcome();
                 }
                 let now = Instant::now();
-                if now >= deadline {
-                    return ExecutorOutcome::Unknown {
-                        what: "sandbox_stop_pending_deadline".to_string(),
-                        inspection: "epoch_replacement_required".to_string(),
-                        detail: None,
-                    };
+                if now >= stop_deadline {
+                    return deadline_exceeded_outcome();
                 }
-                let wait = Duration::from_millis(250).min(deadline.saturating_duration_since(now));
+                let wait =
+                    Duration::from_millis(250).min(stop_deadline.saturating_duration_since(now));
                 tokio::select! {
                     biased;
                     () = &mut notified => {
