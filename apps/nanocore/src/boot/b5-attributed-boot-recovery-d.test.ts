@@ -2,7 +2,6 @@ import { chmodSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PENDING_PROJECTION_ROLES, pendingRequestItemId } from '../runtime/pending-requests.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import type { BootWalkFault } from '../test-support/b5-boot-recovery.js';
 import {
   ACTIVE_TURN_SQL,
@@ -31,6 +30,7 @@ import {
   withSeedStore,
 } from '../test-support/b5-boot-recovery.js';
 import { readPendingRow, workspaceEvidence } from '../test-support/boot-walk-evidence.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 
 describe('B5 attributed Boot recovery', () => {
   afterEach(cleanupB5BootRecovery);

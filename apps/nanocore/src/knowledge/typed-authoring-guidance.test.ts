@@ -23,8 +23,8 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 // This L2 runner double proves native assembly and notebook effects, not model comprehension.
 import { createTestServerWorkStore } from '../test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
-import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { runKnowledgeMaintenanceCommand } from './knowledge-maintenance-command.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { NOTEBOOK_EDITING_LIMITS } from './notebook-agent-editing.js';

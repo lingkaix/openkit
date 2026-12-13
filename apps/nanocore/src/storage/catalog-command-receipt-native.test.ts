@@ -20,8 +20,8 @@ import { commandInputHash } from '../runtime/idempotent-command.js';
 import { createAppWithLocalIdentity } from '../test-support/app.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
-import { createThread } from '../thread-routes.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { createThread } from '../thread-routes.js';
 import {
   getCommandRequestRecordFromDb,
   readCommandRequestRecordsFromSqlite,

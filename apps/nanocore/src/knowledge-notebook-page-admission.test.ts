@@ -14,8 +14,8 @@ import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { createApp } from './test-support/app.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
-import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
 
 const fixtures: Array<Awaited<ReturnType<typeof fixture>>> = [];
 

@@ -16,8 +16,8 @@ import { testGoalDomainProposal } from '../test-support/goal-domain.js';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
-import { recordTestWorkspaceReviewMaterialization } from '../test-support/workspace-sync.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { recordTestWorkspaceReviewMaterialization } from '../test-support/workspace-sync.js';
 import { openWorkspaceDb } from './db.js';
 
 const cleanups: Array<() => Promise<void>> = [];

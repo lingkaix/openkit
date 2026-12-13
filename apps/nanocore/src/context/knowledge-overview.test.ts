@@ -12,9 +12,9 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { createTestServerWorkStore } from '../test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { publishTestWorkspaceNotebook } from '../test-support/workspace-notebook-publication.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   assertPortableKnowledgeOverview,
   KNOWLEDGE_OVERVIEW_BYTES,

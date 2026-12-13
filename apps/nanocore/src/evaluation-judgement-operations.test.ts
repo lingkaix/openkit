@@ -14,12 +14,12 @@ import { openCoreDb, openWorkspaceDb } from './storage/db.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { createTestStore, disposeTestStore } from './test-support/store.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import {
   createWorkspaceMaterial,
   getWorkspaceMaterialRevision,
   saveWorkspaceMaterialRevision,
 } from './workspace-materials.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 it('joins exact human annotations and corrections to ordinary transactional command replay', async () => {
   const root = mkdtempSync(join(tmpdir(), 'evaluation-judgement-api-'));
