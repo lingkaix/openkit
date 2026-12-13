@@ -1225,6 +1225,8 @@ describe('native Workspace absence classification', () => {
         ).toEqual([]);
         expect(readOwnerMembershipRows(coreDb, absentId)).toEqual([]);
       }
+      const afterFaultServerAuthority = serverRows();
+      expect(afterFaultServerAuthority.registry).toEqual(serverAuthority.registry);
       expect(existsSync(canonicalRoot)).toBe(false);
       const retainedFiles = () =>
         existsSync(retainedRoot)
@@ -1266,7 +1268,8 @@ describe('native Workspace absence classification', () => {
       expect(reopened.getWorkspace(healthy.id)).toEqual(healthyBefore);
       expect(reopened.getThread(healthy.id, healthyThread.id)).toEqual(healthyThread);
       expect(existsSync(canonicalRoot)).toBe(false);
-      expect(serverRows()).toEqual(serverAuthority);
+      expect(serverRows()).toEqual(afterFaultServerAuthority);
+      expect(serverRows().registry).toEqual(serverAuthority.registry);
       expect(healthyRows()).toEqual(healthyAuthority);
       expect(retainedFiles()).toEqual(retainedBytes);
       expect(readdirSync(f.dataRoot, { recursive: true }).sort()).toEqual(entries);

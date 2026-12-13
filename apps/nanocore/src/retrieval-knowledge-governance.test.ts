@@ -106,7 +106,11 @@ describe('canonical local retrieval identity', () => {
       } catch (error) {
         observed = error;
       }
-      expect(reader).toHaveBeenCalledWith(f.access.coreDb, f.workspaceId, f.userId);
+      if (actorInput === 'native ActorRef') {
+        expect(reader).toHaveBeenCalledWith(f.access.coreDb, f.workspaceId, f.userId, 'throw');
+      } else {
+        expect(reader).toHaveBeenCalledWith(f.access.coreDb, f.workspaceId, f.userId);
+      }
       expect(observed).toBe(failure);
     }
   );

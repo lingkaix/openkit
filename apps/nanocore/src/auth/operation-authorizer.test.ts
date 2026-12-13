@@ -1425,14 +1425,33 @@ describe('central Workspace operation authorizer', () => {
       capture.mockClear();
       const table = token ? 'openkit_access_tokens' : 'workspace_members';
       const readError = new Error(`Authority read unavailable: ${table}`);
-      const prepare = fixture.coreDb.sqlite.prepare.bind(fixture.coreDb.sqlite);
-      const unavailable = vi.spyOn(fixture.coreDb.sqlite, 'prepare').mockImplementation((sql) => {
-        if (sql.includes(table)) throw readError;
-        return prepare(sql);
+      const prepare = Database.prototype.prepare;
+      let hits = 0;
+      const unavailable = vi.spyOn(Database.prototype, 'prepare').mockImplementation(function (
+        this: Database.Database,
+        sql: string
+      ) {
+        const matchesOwner = token
+          ? this === fixture.coreDb.sqlite
+          : this.name.includes(join('workspaces', entry.workspaceId, 'db'));
+        if (matchesOwner && sql.includes(table)) {
+          hits++;
+          throw readError;
+        }
+        return prepare.call(this, sql);
       });
       try {
         for (const check of evaluate()) expect(check()).toBeNull();
-        for (const check of evaluate(strict)) expect(check).toThrow(readError);
+        expect(hits).toBeGreaterThan(0);
+        for (const check of evaluate(strict))
+          expect(check).toThrow(
+            token
+              ? readError
+              : expect.objectContaining({
+                  message: `Workspace membership authority is unavailable for ${entry.workspaceId}.`,
+                  cause: readError,
+                })
+          );
       } finally {
         unavailable.mockRestore();
       }
