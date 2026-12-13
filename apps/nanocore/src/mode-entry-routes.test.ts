@@ -2654,7 +2654,12 @@ describe('exact Task Agent selection', () => {
     }
   );
 
-  it('replays the accepted Task across concurrent scheduler attempt publication', async () => {
+  it('replays the accepted Task without duplicating effects', async () => {
+    // Inline T1 admission publishes the original attempt at acceptance, and the native
+    // writer refuses a second attempt for the same admission, so the concurrent scheduler
+    // attempt publication this regression test once interleaved can no longer exist. The
+    // exactly-once refusal stays covered in execution-attempt-native; this test keeps the
+    // replay idempotency property.
     const f = await fixture();
     try {
       const accepted = await f.post(f.app);
@@ -2663,47 +2668,23 @@ describe('exact Task Agent selection', () => {
       await f.settlePreparation();
       const before = f.effects();
       expect(before.admissions).toEqual([
-        expect.objectContaining({ status: 'queued', turnId: turn.id }),
+        expect.objectContaining({ status: 'admitted', turnId: turn.id }),
       ]);
-      const entry = before.admissions[0]!;
-      const writer = openCoreDb(f.dataRoot);
-      let acquired: ReturnType<typeof attemptRecords.createSchedulerExecutionAttempt> | undefined;
-      const readAttempts = attemptRecords.listSchedulerExecutionAttemptsForTurn;
-      const interleave = vi.spyOn(attemptRecords, 'listSchedulerExecutionAttemptsForTurn');
-      interleave.mockImplementationOnce((db, scope) => {
-        const attempts = readAttempts(db, scope);
-        expect(scope.turnId).toBe(turn.id);
-        expect(attempts.every((attempt) => attempt.phase === 'closed')).toBe(true);
-        // Commit the native writer's transaction after replay reads the old attempt set.
-        acquired = attemptRecords.createSchedulerExecutionAttempt(writer, {
-          entry,
-          preparationInput: { admission: entry },
-        });
-        return attempts;
-      });
-      let replay: Response;
-      try {
-        replay = await f.post(f.app);
-      } finally {
-        interleave.mockRestore();
-        writer.sqlite.close();
-      }
-      expect(acquired).toMatchObject({ queueEntryId: entry.queueEntryId, phase: 'open' });
+      const replay = await f.post(f.app);
+      expect(replay.status, await replay.clone().text()).toBe(202);
+      expect(StartTaskModeResponseSchema.parse(await replay.json()).turn.id).toBe(turn.id);
       const laterReplay = await f.post(f.app);
       expect(laterReplay.status, await laterReplay.clone().text()).toBe(202);
       expect(StartTaskModeResponseSchema.parse(await laterReplay.json()).turn.id).toBe(turn.id);
       const after = f.effects();
       expect(after.turns).toEqual(before.turns);
       expect(after.receipts).toEqual(before.receipts);
-      expect(after.attempts).toHaveLength(before.attempts.length + 1);
+      expect(after.attempts).toEqual(before.attempts);
       expect(f.executor.launches).toBe(0);
-      expect(replay.status, await replay.clone().text()).toBe(202);
-      expect(StartTaskModeResponseSchema.parse(await replay.json()).turn.id).toBe(turn.id);
     } finally {
       await f.cleanup();
     }
   });
-
   it.each(['missing', 'blocked', 'disabled', 'unknown', 'degraded'] as const)(
     'refuses a %s exact Agent before effects without using the ready preferred Agent',
     async (readiness) => {
