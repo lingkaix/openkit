@@ -212,6 +212,7 @@ import { hasExecutionRoot } from './control-execution-presence.js';
 import {
   ControlStoreBusyError,
   ControlStoreNoSpaceError,
+  controlStoreDriverFailure,
   controlStoreFor,
 } from './control-store.js';
 import {
@@ -1498,50 +1499,36 @@ function failureCode(error: unknown, ids: readonly number[] = []): ControlWorker
         return `owner-${error.reason}`;
     }
   }
-  if (refusalObservation.hasSubscribers && ids.length) {
-    const cause =
-      error instanceof OperationError && error.code === 'usage_record_failed' ? error.cause : error;
-    if (cause instanceof ControlStoreBusyError) observeRefusal(ids, 'checkpoint-pressure');
-    else if (
-      cause !== null &&
-      typeof cause === 'object' &&
-      'code' in cause &&
-      typeof cause.code === 'string' &&
-      /^(SQLITE_BUSY|SQLITE_LOCKED)(_|$)/.test(cause.code)
-    )
-      observeRefusal(ids, 'sqlite-lock');
-  }
   if (
     error instanceof PreconditionError ||
     error instanceof ControlProductPreconditionError ||
     error instanceof WorkerRawOutputAuthorityError
   )
     return 'precondition';
-  if (error instanceof ControlStoreBusyError) return 'busy';
-  if (error instanceof ControlStoreNoSpaceError) return 'no-space';
-  // The usage owner preserves its original SQLite cause; corruption still poisons this handle.
-  const failure =
-    error instanceof OperationError &&
-    error.code === 'usage_record_failed' &&
-    error.cause instanceof Database.SqliteError
-      ? error.cause
-      : error;
-  const code =
-    failure !== null && typeof failure === 'object' && 'code' in failure ? failure.code : null;
-  if (code === 'ENOSPC' || code === 'SQLITE_FULL') return 'no-space';
+  const original =
+    error !== null && typeof error === 'object' && 'code' in error ? error.code : null;
   if (
-    code === 'migration_missing' ||
-    code === 'migration_failed' ||
-    code === 'migration_unsupported_core' ||
-    code === 'migration_unsupported_user' ||
-    code === 'migration_unsupported_workspace' ||
-    code === 'migration_unsupported_app'
+    original === 'migration_missing' ||
+    original === 'migration_failed' ||
+    original === 'migration_unsupported_core' ||
+    original === 'migration_unsupported_user' ||
+    original === 'migration_unsupported_workspace' ||
+    original === 'migration_unsupported_app'
   )
-    return code;
-  if (code === 'SQLITE_NOTADB' || (typeof code === 'string' && code.startsWith('SQLITE_CORRUPT')))
-    return 'integrity';
-  if (typeof code === 'string' && code.startsWith('SQLITE_CONSTRAINT')) return 'constraint';
-  if (typeof code === 'string' && /^(SQLITE_BUSY|SQLITE_LOCKED)(_|$)/.test(code)) return 'busy';
+    return original;
+  const code = controlStoreDriverFailure(error);
+  if (code instanceof ControlStoreBusyError) {
+    if (ids.length) observeRefusal(ids, 'checkpoint-pressure');
+    return 'busy';
+  }
+  if (code instanceof ControlStoreNoSpaceError || code === 'ENOSPC' || code === 'SQLITE_FULL')
+    return 'no-space';
+  if (code === 'SQLITE_NOTADB' || code?.startsWith('SQLITE_CORRUPT')) return 'integrity';
+  if (code?.startsWith('SQLITE_CONSTRAINT')) return 'constraint';
+  if (code && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(code)) {
+    if (ids.length) observeRefusal(ids, 'sqlite-lock');
+    return 'busy';
+  }
   return 'sql-failed';
 }
 

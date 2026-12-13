@@ -307,6 +307,11 @@
           "id": "P72",
           "path": "apps/nanocore/src/storage/nanohost-desired-objects-owner.ts",
           "exports": ["NanoHostDesiredObjectsOwner", "bindNanoHostDesiredObjects"]
+        },
+        {
+          "id": "P77",
+          "path": "apps/nanocore/src/storage/control-store.ts",
+          "exports": ["controlStoreDriverFailure"]
         }
       ]
     },

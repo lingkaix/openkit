@@ -24,6 +24,7 @@ import {
   verifyWorkspaceCaptureAtGateInDb,
 } from '../runtime/workspace-reconciliation-read.js';
 
+import { controlStoreDriverFailure } from './control-store.js';
 import { presentControlFacts } from './control-store-input.js';
 import {
   ControlProductPreconditionError,
@@ -369,6 +370,7 @@ function refuseHarnessLifecycle(error: unknown): never {
   if (
     error instanceof Error &&
     !(error instanceof ControlProductPreconditionError) &&
+    controlStoreDriverFailure(error) === undefined &&
     (!('code' in error) ||
       error.name === 'TurnStartValidationError' ||
       error.name === 'ExecutionAttemptRefusal')

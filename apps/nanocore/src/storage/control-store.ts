@@ -37,6 +37,24 @@ export class ControlStoreNoSpaceError extends Error {
   }
 }
 
+/** Keep driver failures out of domain refusals. A wrapper's own application code
+ * cannot hide the first SQLite code, including an unrecognized extended code. */
+export function controlStoreDriverFailure(
+  error: unknown
+): ControlStoreBusyError | ControlStoreNoSpaceError | string | undefined {
+  const seen = new Set<object>();
+  let cause = error;
+  while (cause !== null && typeof cause === 'object' && seen.size < 8 && !seen.has(cause)) {
+    seen.add(cause);
+    if (cause instanceof ControlStoreBusyError || cause instanceof ControlStoreNoSpaceError)
+      return cause;
+    const code = 'code' in cause ? cause.code : undefined;
+    if (typeof code === 'string' && (code.startsWith('SQLITE_') || code === 'ENOSPC')) return code;
+    cause = 'cause' in cause ? cause.cause : undefined;
+  }
+  return undefined;
+}
+
 /** Recognizes only actual filesystem or SQLite capacity failures, without causal inference. */
 function isNoSpace(error: unknown): boolean {
   return (
