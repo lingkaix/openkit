@@ -60,8 +60,9 @@ use credential_slots::{CredentialSelectionContext, SlotPairPaths};
 #[cfg(test)]
 use epoch_coordinator::RuntimeEffectKind;
 use epoch_coordinator::{
-    DockerImageBackend, EpochCoordinator, EpochFault, EpochPlan, MemberFailureSignal,
-    RuntimeBackend, STARTUP_READINESS_HARD_LIMIT, configured_backend, resolve_epoch_nameservers,
+    DockerImageBackend, EpochCoordinator, EpochFault, EpochPlan, HostStateHandle,
+    HostStateRequest, MemberFailureSignal, RuntimeBackend, STARTUP_READINESS_HARD_LIMIT,
+    configured_backend, resolve_epoch_nameservers,
 };
 use epoch_evidence::{REBUILD_HARD_LIMIT, measure_fence_to_ready};
 use host_kernel::{HostKernel, KernelAction, KernelEvent};
@@ -79,8 +80,8 @@ use object_executors::{
 };
 use openshell_client::NanoHostOpenShellClient;
 use persistent_volume::PersistentVolumeStore;
-use receipt_store::ReceiptStore;
-use tokio::sync::Mutex;
+use receipt_store::{ReceiptStore, ReceiptWriterHandle};
+use tokio::sync::{Mutex, mpsc};
 
 /// The original attachment could not be selected. No resident received the body.
 #[cfg(test)]
@@ -685,13 +686,14 @@ fn drain_object_events(
 }
 
 /// Runs one `POST /api/nanohost/transport/objects/exchange` round-trip and feeds the resulting
-/// `HostDesiredSet` back into `HostKernel`. Never locks `EpochCoordinator` on the hot path.
+/// `HostDesiredSet` back into `HostKernel`, while serving pure in-memory `HostStateRequest`s on the owner loop.
 #[allow(clippy::too_many_arguments)]
 async fn run_object_exchange(
     kernel: &mut HostKernel,
     object_runtime: &mut ObjectExecutorRuntime,
     kernel_origin: tokio::time::Instant,
     coordinator: &Arc<Mutex<EpochCoordinator>>,
+    state_rx: &mut mpsc::UnboundedReceiver<HostStateRequest>,
     member_failure: &MemberFailureSignal,
     authority: &str,
     sender: &mut h2::client::SendRequest<bytes::Bytes>,
@@ -702,21 +704,30 @@ async fn run_object_exchange(
         return Ok(false);
     };
     kernel.note_exchange_sent(now_ms);
-    let exchanged = tokio::select! {
-        biased;
-        () = member_failure.cancelled() => {
-            let fault = coordinator.lock().await.wait().await;
-            return Err(attach_member_failure(
-                OuterSessionFailure::terminal(
-                    OuterSessionStage::Poll,
-                    OuterSessionOperation::None,
-                    None,
-                    "nanohost epoch member failed",
-                ),
-                fault,
-            ));
+    let exchanged = {
+        let exchange_fut = nanocore_session::exchange_objects(authority, sender, &inventory);
+        tokio::pin!(exchange_fut);
+        loop {
+            tokio::select! {
+                biased;
+                () = member_failure.cancelled() => {
+                    let fault = coordinator.lock().await.wait().await;
+                    return Err(attach_member_failure(
+                        OuterSessionFailure::terminal(
+                            OuterSessionStage::Poll,
+                            OuterSessionOperation::None,
+                            None,
+                            "nanohost epoch member failed",
+                        ),
+                        fault,
+                    ));
+                }
+                Some(req) = state_rx.recv() => {
+                    coordinator.lock().await.handle_state_request(req);
+                }
+                res = &mut exchange_fut => break res,
+            }
         }
-        res = nanocore_session::exchange_objects(authority, sender, &inventory) => res,
     };
     match exchanged {
         Ok((desired, canonical_bytes)) => {
@@ -758,18 +769,24 @@ async fn run_sessions(
     let image_handle = coordinator.image_executor_handle();
     let route_projection = coordinator.outer_route_projection();
     let member_failure = coordinator.member_failure_signal();
+    let startup_context = coordinator.startup_context().clone();
     let inspection_state = coordinator.inspection_state();
     let file_staging_root = coordinator.file_staging_root().to_path_buf();
+    // Coordinator stays exclusively owned by this owner loop; executors communicate only via `state_handle` (C7).
     let coordinator = Arc::new(Mutex::new(coordinator));
+    let (state_handle, mut state_rx) = HostStateHandle::channel();
     #[cfg(test)]
     let reconnect_gate = receipt_store.reconnect_gate.clone();
-    let receipt_store = Arc::new(Mutex::new(receipt_store));
+    // Dedicated single-writer receipt actor thread off the control loop (zero `Mutex<ReceiptStore>`, C7).
+    let receipt_writer = ReceiptWriterHandle::spawn(receipt_store);
     let kernel_origin = tokio::time::Instant::now();
     let mut kernel = HostKernel::new(2, 0);
-    let mut object_runtime = ObjectExecutorRuntime::with_origin(
+    let mut object_runtime = ObjectExecutorRuntime::with_handles(
         image_handle,
-        Arc::clone(&coordinator),
-        Arc::clone(&receipt_store),
+        state_handle,
+        receipt_writer.clone(),
+        member_failure.clone(),
+        startup_context,
         physical_epoch.clone(),
         file_staging_root,
         kernel_origin.into_std(),
@@ -806,17 +823,22 @@ async fn run_sessions(
                 startup_deadline,
             );
             tokio::pin!(connect_fut);
-            let connected = tokio::select! {
-                biased;
-                () = member_failure.cancelled() => {
-                    let fault = coordinator.lock().await.wait().await;
-                    return Err(attach_member_failure(
-                        terminal_connect("nanohost epoch member failed"),
-                        fault,
-                    )
-                    .into());
+            let connected = loop {
+                tokio::select! {
+                    biased;
+                    () = member_failure.cancelled() => {
+                        let fault = coordinator.lock().await.wait().await;
+                        return Err(attach_member_failure(
+                            terminal_connect("nanohost epoch member failed"),
+                            fault,
+                        )
+                        .into());
+                    }
+                    Some(req) = state_rx.recv() => {
+                        coordinator.lock().await.handle_state_request(req);
+                    }
+                    connected = &mut connect_fut => break connected,
                 }
-                connected = &mut connect_fut => connected,
             };
             match connected {
                 Ok(io) => break (io, startup_deadline),
@@ -846,17 +868,24 @@ async fn run_sessions(
                     } else {
                         retry_deadline
                     };
-                    tokio::select! {
-                        biased;
-                        () = member_failure.cancelled() => {
-                            let fault = coordinator.lock().await.wait().await;
-                            return Err(attach_member_failure(
-                                terminal_connect("nanohost epoch member failed"),
-                                fault,
-                            )
-                            .into());
+                    let retry_sleep = tokio::time::sleep_until(retry_deadline);
+                    tokio::pin!(retry_sleep);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            () = member_failure.cancelled() => {
+                                let fault = coordinator.lock().await.wait().await;
+                                return Err(attach_member_failure(
+                                    terminal_connect("nanohost epoch member failed"),
+                                    fault,
+                                )
+                                .into());
+                            }
+                            Some(req) = state_rx.recv() => {
+                                coordinator.lock().await.handle_state_request(req);
+                            }
+                            () = &mut retry_sleep => break,
                         }
-                        () = tokio::time::sleep_until(retry_deadline) => {}
                     }
                 }
                 Err(reason) => {
@@ -873,8 +902,12 @@ async fn run_sessions(
             if reconnect_after.is_some() && let Some(gate) = &reconnect_gate {
                 gate.successor();
             }
-            if let Err(reason) =
-                EpochCoordinator::capture_readiness_inventory(&coordinator, &receipt_store).await
+            if let Err(reason) = EpochCoordinator::capture_readiness_inventory_with_handles(
+                &coordinator,
+                &mut state_rx,
+                &receipt_writer,
+            )
+            .await
             {
                 // Do not advertise placement for an unreadable or unassigned footprint.
                 // On a live Epoch the existing reconnect wait preserves its original claims.
@@ -930,7 +963,8 @@ async fn run_sessions(
             ),
             |generation, mut sender| {
                 let coordinator = Arc::clone(&coordinator);
-                let receipt_store = Arc::clone(&receipt_store);
+                let receipt_writer = receipt_writer.clone();
+                let state_rx = &mut state_rx;
                 let member_failure = member_failure.clone();
                 let kernel = &mut kernel;
                 let object_runtime = &mut object_runtime;
@@ -942,9 +976,10 @@ async fn run_sessions(
                 let connected_physical_epoch = physical_epoch.clone();
                 let connected_store_id = receipt_store_id.clone();
                 async move {
-                    {
-                        let mut store_guard = receipt_store.lock().await;
-                        store_guard.record_readiness(generation).map_err(|_| {
+                    receipt_writer
+                        .record_readiness(generation)
+                        .await
+                        .map_err(|_| {
                             OuterSessionFailure::terminal(
                                 OuterSessionStage::Readiness,
                                 OuterSessionOperation::CreateSandbox,
@@ -952,7 +987,6 @@ async fn run_sessions(
                                 "receipt readiness commit unavailable",
                             )
                         })?;
-                    }
                     {
                         let mut coord_guard = coordinator.lock().await;
                         commit_acknowledged_readiness(
@@ -986,6 +1020,7 @@ async fn run_sessions(
                             object_runtime,
                             kernel_origin,
                             &coordinator,
+                            state_rx,
                             &member_failure,
                             authority,
                             &mut sender,
@@ -1000,6 +1035,9 @@ async fn run_sessions(
                     let mut review_tick = tokio::time::interval(OBJECT_EXCHANGE_TICK_INTERVAL);
                     review_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
+                        while let Ok(req) = state_rx.try_recv() {
+                            coordinator.lock().await.handle_state_request(req);
+                        }
                         if drain_object_events(
                             kernel,
                             object_runtime,
@@ -1020,6 +1058,7 @@ async fn run_sessions(
                                 object_runtime,
                                 kernel_origin,
                                 &coordinator,
+                                state_rx,
                                 &member_failure,
                                 authority,
                                 &mut sender,
@@ -1033,6 +1072,7 @@ async fn run_sessions(
                                     object_runtime,
                                     kernel_origin,
                                     &coordinator,
+                                    state_rx,
                                     &member_failure,
                                     authority,
                                     &mut sender,
@@ -1055,6 +1095,9 @@ async fn run_sessions(
                                     ),
                                     fault,
                                 ));
+                            }
+                            Some(req) = state_rx.recv() => {
+                                coordinator.lock().await.handle_state_request(req);
                             }
                             Some(event) = object_runtime.recv() => {
                                 let event_ms = kernel_origin.elapsed().as_millis() as u64;
@@ -1112,19 +1155,26 @@ async fn run_sessions(
                     let _ = writeln!(std::io::stderr().lock(), "{failure}");
                     reconnect_after = failure.reconnect_after();
                     note_outer_session_reconnect_delay();
-                    tokio::select! {
-                        biased;
-                        () = member_failure.cancelled() => {
-                            return Err(OuterSessionFailure::terminal(
-                                OuterSessionStage::Connect,
-                                OuterSessionOperation::None,
-                                None,
-                                "nanohost epoch member failed",
-                            )
-                            .with_reconnect_after(reconnect_after)
-                            .into());
+                    let reconnect_sleep = tokio::time::sleep(OUTER_SESSION_RECONNECT_DELAY);
+                    tokio::pin!(reconnect_sleep);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            () = member_failure.cancelled() => {
+                                return Err(OuterSessionFailure::terminal(
+                                    OuterSessionStage::Connect,
+                                    OuterSessionOperation::None,
+                                    None,
+                                    "nanohost epoch member failed",
+                                )
+                                .with_reconnect_after(reconnect_after)
+                                .into());
+                            }
+                            Some(req) = state_rx.recv() => {
+                                coordinator.lock().await.handle_state_request(req);
+                            }
+                            () = &mut reconnect_sleep => break,
                         }
-                        () = tokio::time::sleep(OUTER_SESSION_RECONNECT_DELAY) => {}
                     }
                 }
                 OuterSessionDisposition::Terminal => {

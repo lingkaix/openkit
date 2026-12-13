@@ -792,11 +792,20 @@ pub fn required_pools_for_object(id: &str, kind: HostObjectKind, spec: &Value) -
             }
         }
         HostObjectKind::Storage => {
-            if spec.get("operation").and_then(Value::as_str) == Some("purge") {
-                pools.push("exec:storage".to_string());
-                if let Some(storage_ref) = spec.get("storageRef").and_then(Value::as_str) {
-                    pools.push(format!("vol:{storage_ref}"));
+            match spec.get("operation").and_then(Value::as_str) {
+                Some("purge") => {
+                    pools.push("exec:storage".to_string());
+                    if let Some(storage_ref) = spec.get("storageRef").and_then(Value::as_str) {
+                        pools.push(format!("vol:{storage_ref}"));
+                        pools.push(format!("vol-purge:{storage_ref}"));
+                    }
                 }
+                Some("inspect") => {
+                    if let Some(storage_ref) = spec.get("storageRef").and_then(Value::as_str) {
+                        pools.push(format!("vol-read:{storage_ref}"));
+                    }
+                }
+                _ => {}
             }
         }
         HostObjectKind::Transfer => {

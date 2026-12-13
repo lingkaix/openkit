@@ -500,6 +500,18 @@ impl CredentialCarrier {
         self.projection = Some((path, first));
     }
 
+    /// Returns an immutable, lock-free snapshot of carrier mount metadata for readiness checks (C7, A11).
+    pub(crate) fn mount_view(&self) -> CredentialMountView {
+        CredentialMountView {
+            mounts: self
+                .bindings
+                .iter()
+                .map(|(_, mount, _, _)| mount.clone())
+                .collect(),
+            projection: self.projection.clone(),
+        }
+    }
+
     /// Withdraws the original carrier files before kill without releasing backing Volumes.
     pub(crate) fn withdraw_sources(&self) -> Result<(), &'static str> {
         in_mount_namespace(self.namespace.as_ref(), || {
@@ -539,6 +551,52 @@ impl CredentialCarrier {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(_) => Err(INVALID),
         }
+    }
+}
+
+/// Immutable read-only view of a Sandbox's admitted credential mounts for lock-free readiness checks (C7, A11).
+#[derive(Clone, Default)]
+pub(crate) struct CredentialMountView {
+    mounts: Vec<CredentialMount>,
+    projection: Option<(PathBuf, usize)>,
+}
+
+impl CredentialMountView {
+    pub(crate) fn len(&self) -> usize {
+        self.mounts.len()
+    }
+
+    pub(crate) fn verify_mounts(&self, observations: &Value) -> Result<(), &'static str> {
+        let rows = observations.as_array().ok_or(INVALID)?;
+        for (index, mount) in self.mounts.iter().enumerate() {
+            let original = mount.source()?;
+            let projection = self
+                .projection
+                .as_ref()
+                .map(|(root, offset)| root.join((offset + index).to_string()));
+            let source = projection
+                .as_deref()
+                .unwrap_or(original)
+                .to_str()
+                .ok_or(INVALID)?;
+            let matches = rows
+                .iter()
+                .filter(|row| {
+                    row.get("Destination").and_then(Value::as_str) == Some(mount.target())
+                })
+                .collect::<Vec<_>>();
+            if matches.len() != 1 {
+                return Err(INVALID);
+            }
+            let row = matches[0];
+            if row.get("Source").and_then(Value::as_str) != Some(source)
+                || row.get("RW").and_then(Value::as_bool) != Some(false)
+                || row.get("Type").and_then(Value::as_str) != Some("bind")
+            {
+                return Err(INVALID);
+            }
+        }
+        Ok(())
     }
 }
 

@@ -1685,11 +1685,28 @@ impl HostKernel {
                 (obj.kind, obj.spec.clone())
             };
             let pools = required_pools_for_object(&id, kind, &spec);
-            let mut busy: Vec<String> = pools
-                .iter()
-                .filter(|pool| self.pool_used(pool) >= self.pool_capacity(pool))
-                .cloned()
-                .collect();
+            let mut busy: Vec<String> = Vec::new();
+            for pool in &pools {
+                if self.pool_used(pool) >= self.pool_capacity(pool) {
+                    busy.push(pool.clone());
+                } else if let Some(vol) = pool.strip_prefix("vol-read:") {
+                    // C7 A13: shared inspect readers wait when a purge holds the same volume.
+                    if self.pool_used(&format!("vol-purge:{vol}")) > 0 {
+                        let vol_key = format!("vol:{vol}");
+                        if !busy.contains(&vol_key) {
+                            busy.push(vol_key);
+                        }
+                    }
+                } else if let Some(vol) = pool.strip_prefix("vol-purge:") {
+                    // C7 A13: exclusive purge waits for any active inspect readers on the same volume.
+                    if self.pool_used(&format!("vol-read:{vol}")) > 0 {
+                        let vol_key = format!("vol:{vol}");
+                        if !busy.contains(&vol_key) {
+                            busy.push(vol_key);
+                        }
+                    }
+                }
+            }
             // R7: enforce aggregate concurrent executor cap (configured Sandbox slots + 2),
             // including read-only image and storage inspections.
             if active_executors >= aggregate_limit {
@@ -1772,6 +1789,8 @@ impl HostKernel {
             self.max_sandbox_slots
         } else if pool == "exec:transfer" {
             2
+        } else if pool.starts_with("vol-read:") {
+            usize::MAX
         } else {
             1
         }
@@ -3519,5 +3538,99 @@ mod tests {
         assert!(stop_actions
             .iter()
             .any(|a| matches!(a, KernelAction::StopObject { id, .. } if id == "sbxi_a")));
+    }
+
+    #[test]
+    fn c7_a13_storage_inspect_and_purge_are_mutually_exclusive_per_volume() {
+        let mut kernel = connected_kernel(2);
+        let inspect_a = HostDesiredObject {
+            id: "inspect-a".to_string(),
+            kind: HostObjectKind::Storage,
+            want: HostObjectWant::Run,
+            spec: serde_json::json!({
+                "operation": "inspect",
+                "storageRef": "vol-1",
+                "attachmentGeneration": 1,
+            }),
+        };
+        let inspect_b = HostDesiredObject {
+            id: "inspect-b".to_string(),
+            kind: HostObjectKind::Storage,
+            want: HostObjectWant::Run,
+            spec: serde_json::json!({
+                "operation": "inspect",
+                "storageRef": "vol-1",
+                "attachmentGeneration": 1,
+            }),
+        };
+        let purge_1 = HostDesiredObject {
+            id: "purge-1".to_string(),
+            kind: HostObjectKind::Storage,
+            want: HostObjectWant::Run,
+            spec: serde_json::json!({
+                "operation": "purge",
+                "storageRef": "vol-1",
+                "attachmentGeneration": 1,
+            }),
+        };
+        // Two concurrent inspects on vol-1 can share the reader token, while purge waits.
+        let actions = kernel.decide(
+            desired_event(1, vec![inspect_a.clone(), inspect_b.clone(), purge_1.clone()]),
+            10,
+        );
+        let started: Vec<&str> = actions
+            .iter()
+            .filter_map(|a| match a {
+                KernelAction::StartObject { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, vec!["inspect-a", "inspect-b"]);
+        let exec_a = actions
+            .iter()
+            .find_map(|a| match a {
+                KernelAction::StartObject { id, attempt, .. } if id == "inspect-a" => {
+                    Some(*attempt)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let exec_b = actions
+            .iter()
+            .find_map(|a| match a {
+                KernelAction::StartObject { id, attempt, .. } if id == "inspect-b" => {
+                    Some(*attempt)
+                }
+                _ => None,
+            })
+            .unwrap();
+        // Finishing only inspect-a still holds vol-read:vol-1 -> purge still waits.
+        let after_a = kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "inspect-a".to_string(),
+                attempt: exec_a,
+                outcome: ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({ "storageRef": "vol-1", "state": "available" }),
+                },
+            },
+            20,
+        );
+        assert!(!after_a
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "purge-1")));
+        // Finishing inspect-b releases vol-read:vol-1 -> purge dispatches immediately.
+        let after_b = kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "inspect-b".to_string(),
+                attempt: exec_b,
+                outcome: ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({ "storageRef": "vol-1", "state": "available" }),
+                },
+            },
+            30,
+        );
+        assert!(after_b
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "purge-1")));
     }
 }

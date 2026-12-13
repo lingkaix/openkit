@@ -502,15 +502,17 @@ pub fn execute_collect(
     collector.collect(&command)
 }
 
-/// Runs the production collection scan completely off-lock using a by-value `CollectPlan` snapshot (C6).
+/// Runs the production collection scan completely off-lock using a by-value `CollectPlan` and `ExecutionContext` (C7, A10).
 pub(crate) fn execute_collect_with_plan(
     plan: &crate::epoch_coordinator::CollectPlan,
     request_id: &str,
     input: &serde_json::Value,
-    deadline: Instant,
-    cancel: Option<(&std::sync::atomic::AtomicBool, &tokio::sync::Notify)>,
+    ctx: &crate::epoch_coordinator::ExecutionContext,
 ) -> WorkspaceCollectDelivery {
     let started = Instant::now();
+    if ctx.check_gate().is_err() {
+        return effect_failed(request_id);
+    }
     let mut command = match validate_collect_value(input) {
         Ok(command) if command.request_id == request_id => command,
         _ => return effect_failed(request_id),
@@ -519,17 +521,13 @@ pub(crate) fn execute_collect_with_plan(
         return effect_failed(request_id);
     };
     command.sandbox_id = name;
-    if !plan
-        .prove
-        .prove_before(deadline, cancel)
-        .is_ok_and(|sandbox| sandbox.name == command.sandbox_id)
-    {
-        return effect_failed(request_id);
-    }
     let resolved = match plan.persistent_volumes.resolve_collection(&command) {
         Ok(resolved) => resolved,
         Err(_) => return effect_failed(request_id),
     };
+    if ctx.check_gate().is_err() {
+        return effect_failed(request_id);
+    }
     command.native_provider_values = plan.native_provider_values.clone();
     let git_bin = match pinned_git() {
         Ok(path) => path,
@@ -541,11 +539,12 @@ pub(crate) fn execute_collect_with_plan(
         &resolved.volume_ref,
         &command.work_slot,
     );
-    let mut collector = match WorkspaceCollector::open_with_fd_started(
+    let mut collector = match WorkspaceCollector::open_with_fd_started_ctx(
         &git_bin,
         &store,
         resolved.worktree,
         started,
+        Some(ctx.clone()),
     ) {
         Ok(collector) => collector,
         Err(()) => return effect_failed(request_id),
@@ -782,6 +781,7 @@ struct GitStore {
     home: PathBuf,
     template: PathBuf,
     attempt: PathBuf,
+    ctx: Option<crate::epoch_coordinator::ExecutionContext>,
 }
 
 struct TreeObject {
@@ -867,11 +867,22 @@ impl WorkspaceCollector {
         Self::open_with_fd_started(git_bin, store, worktree_fd, Instant::now())
     }
 
+    #[cfg(test)]
     fn open_with_fd_started(
         git_bin: &Path,
         store: &Path,
         worktree_fd: OwnedFd,
         started: Instant,
+    ) -> Result<Self, ()> {
+        Self::open_with_fd_started_ctx(git_bin, store, worktree_fd, started, None)
+    }
+
+    fn open_with_fd_started_ctx(
+        git_bin: &Path,
+        store: &Path,
+        worktree_fd: OwnedFd,
+        started: Instant,
+        ctx: Option<crate::epoch_coordinator::ExecutionContext>,
     ) -> Result<Self, ()> {
         let mut collector = Self {
             git: GitStore {
@@ -882,6 +893,7 @@ impl WorkspaceCollector {
                 home: store.join("home"),
                 template: store.join("template"),
                 attempt: store.join("attempt"),
+                ctx,
             },
             store: store.to_path_buf(),
             worktree_fd,
@@ -1385,13 +1397,14 @@ impl WorkspaceCollector {
                 .env("GIT_WORK_TREE", &mirror)
                 .current_dir(&mirror)
                 .args(["check-ignore", "--no-index", "-z", "--stdin"]);
-            let outcome = capture(
+            let outcome = capture_with_ctx(
                 &mut command,
                 StdinSource::Bytes(input),
                 true,
                 65536,
                 65536,
                 self.deadline_at(),
+                self.git.ctx.as_ref(),
                 None,
             )?;
             if outcome.code != 0 && outcome.code != 1 {
@@ -1517,13 +1530,14 @@ impl WorkspaceCollector {
         let mut command = self.git.command(self.attempt);
         command.args(["cat-file", "blob", oid]);
         let cap = usize::try_from(self.limits.store_bytes).unwrap_or(usize::MAX);
-        capture(
+        capture_with_ctx(
             &mut command,
             StdinSource::None,
             false,
             cap.saturating_add(1),
             u64::MAX,
             self.deadline_at(),
+            self.git.ctx.as_ref(),
             Some(&mut |chunk| {
                 checker.push(chunk);
                 if checker.hit { Ok(false) } else { Ok(true) }
@@ -1573,13 +1587,14 @@ impl WorkspaceCollector {
             &base.tree,
             &head.tree,
         ]);
-        let outcome = capture(
+        let outcome = capture_with_ctx(
             &mut command,
             StdinSource::None,
             true,
             COLLECT_CANDIDATE_MAX_BYTES as usize,
             0,
             self.deadline_at(),
+            self.git.ctx.as_ref(),
             Some(&mut |chunk| {
                 file.write_all(chunk)?;
                 digest.update(chunk);
@@ -1968,13 +1983,14 @@ impl WorkspaceCollector {
         self.check_capacity(size.saturating_add(65536), 2)?;
         let mut command = self.git.command(self.attempt);
         command.args(["hash-object", "-w", "--no-filters", "--stdin"]);
-        let outcome = capture(
+        let outcome = capture_with_ctx(
             &mut command,
             StdinSource::File(fd),
             false,
             128,
             size,
             self.deadline_at(),
+            self.git.ctx.as_ref(),
             None,
         )?;
         let oid = parse_oid(&outcome.stdout)?;
@@ -2131,9 +2147,15 @@ impl WorkspaceCollector {
     }
 
     fn deadline_at(&self) -> Instant {
-        self.started
-            .checked_add(self.limits.deadline)
-            .unwrap_or(self.started)
+        self.git
+            .ctx
+            .as_ref()
+            .map(|ctx| ctx.deadline_at)
+            .unwrap_or_else(|| {
+                self.started
+                    .checked_add(self.limits.deadline)
+                    .unwrap_or(self.started)
+            })
     }
 
     fn before_file(&mut self) {
@@ -2296,7 +2318,16 @@ impl GitStore {
         }
         let mut command = self.command(attempt);
         command.args(args);
-        let outcome = capture(&mut command, stdin, true, max, u64::MAX, deadline, None)?;
+        let outcome = capture_with_ctx(
+            &mut command,
+            stdin,
+            true,
+            max,
+            u64::MAX,
+            deadline,
+            self.ctx.as_ref(),
+            None,
+        )?;
         Ok((outcome.code, outcome.stdout))
     }
 }
@@ -2311,13 +2342,14 @@ fn git_bare_init(git: &GitStore, deadline: Instant) -> Result<(), ScanFault> {
         .arg("--template")
         .arg(&git.template)
         .arg(&git.dir);
-    let outcome = capture(
+    let outcome = capture_with_ctx(
         &mut command,
         StdinSource::None,
         false,
         1024,
         u64::MAX,
         deadline,
+        git.ctx.as_ref(),
         None,
     )?;
     if outcome.code == 0 {
@@ -2381,9 +2413,32 @@ fn capture(
     max_stdout: usize,
     max_stdin: u64,
     deadline: Instant,
+    on_chunk: Option<&mut ChunkObserver<'_>>,
+) -> Result<CaptureOutcome, ScanFault> {
+    capture_with_ctx(
+        command,
+        stdin,
+        allow_nonzero,
+        max_stdout,
+        max_stdin,
+        deadline,
+        None,
+        on_chunk,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_with_ctx(
+    command: &mut Command,
+    stdin: StdinSource,
+    allow_nonzero: bool,
+    max_stdout: usize,
+    max_stdin: u64,
+    deadline: Instant,
+    ctx: Option<&crate::epoch_coordinator::ExecutionContext>,
     mut on_chunk: Option<&mut ChunkObserver<'_>>,
 ) -> Result<CaptureOutcome, ScanFault> {
-    if std::time::Instant::now() >= deadline {
+    if std::time::Instant::now() >= deadline || ctx.is_some_and(|c| c.check_gate().is_err()) {
         return Err(ScanFault::Failed);
     }
     let has_stdin = !matches!(stdin, StdinSource::None);
@@ -2406,7 +2461,7 @@ fn capture(
         }
     };
     let read_result = match child.stdout.take() {
-        Some(stdout) => read_stdout(stdout, pid, max_stdout, deadline, &mut on_chunk),
+        Some(stdout) => read_stdout(stdout, pid, max_stdout, deadline, ctx, &mut on_chunk),
         None => Err(ScanFault::Failed),
     };
     if read_result.is_err() {
@@ -2417,7 +2472,11 @@ fn capture(
             Ok(Some(status)) if writer.as_ref().is_none_or(|writer| writer.is_finished()) => {
                 break status;
             }
-            Ok(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(1)),
+            Ok(_)
+                if Instant::now() < deadline && ctx.is_none_or(|c| c.check_gate().is_ok()) =>
+            {
+                thread::sleep(Duration::from_millis(1))
+            }
             _ => {
                 kill_group(pid);
                 let _ = child.wait();
@@ -2500,6 +2559,7 @@ fn read_stdout(
     pid: u32,
     max_stdout: usize,
     deadline: Instant,
+    ctx: Option<&crate::epoch_coordinator::ExecutionContext>,
     on_chunk: &mut Option<&mut ChunkObserver<'_>>,
 ) -> Result<ReadOutcome, ScanFault> {
     set_nonblocking(stdout.as_raw_fd()).map_err(|_| ScanFault::Failed)?;
@@ -2507,7 +2567,7 @@ fn read_stdout(
     let mut total = 0usize;
     let mut chunk = [0u8; 65_536];
     loop {
-        if std::time::Instant::now() >= deadline {
+        if std::time::Instant::now() >= deadline || ctx.is_some_and(|c| c.check_gate().is_err()) {
             kill_group(pid);
             return Err(ScanFault::Failed);
         }
@@ -2515,6 +2575,7 @@ fn read_stdout(
             kill_group(pid);
             return Err(ScanFault::Failed);
         };
+        let timeout = if ctx.is_some() { timeout.min(25) } else { timeout };
         let mut polled = libc::pollfd {
             fd: stdout.as_raw_fd(),
             events: libc::POLLIN,

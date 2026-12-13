@@ -1644,6 +1644,214 @@ impl BuildPlan {
         Ok(result.digest)
     }
 
+    /// Executes and atomically admits one verified attempt image under a single propagated
+    /// `ExecutionContext`, setting `mutated = true` only at the first call that can write (C7, A9, A10).
+    pub(crate) fn execute_and_admit_cancellable<F>(
+        &self,
+        store: &ImageStore,
+        acquired_at: u64,
+        ctx: &crate::epoch_coordinator::ExecutionContext,
+        mutated: &std::sync::atomic::AtomicBool,
+        mut bind_retained_parent: F,
+    ) -> Result<String, AcquisitionError>
+    where
+        F: FnMut(
+            &str,
+            &str,
+            File,
+            &crate::epoch_coordinator::ExecutionContext,
+            &std::sync::atomic::AtomicBool,
+        ) -> Result<(), AcquisitionError>,
+    {
+        let result = self.execute_cancellable(store, ctx, mutated, &mut bind_retained_parent)?;
+        ctx.check_gate().map_err(|_| AcquisitionError::Backend)?;
+        mutated.store(true, std::sync::atomic::Ordering::SeqCst);
+        store
+            .admit_oci_file(
+                &result.digest,
+                result.archive,
+                StoreLineage::Build(self.lineage()),
+                acquired_at,
+            )
+            .map_err(|_| AcquisitionError::InvalidOciResult)?;
+        Ok(result.digest)
+    }
+
+    fn execute_cancellable<F>(
+        &self,
+        store: &ImageStore,
+        ctx: &crate::epoch_coordinator::ExecutionContext,
+        mutated: &std::sync::atomic::AtomicBool,
+        bind_retained_parent: &mut F,
+    ) -> Result<VerifiedOciImage, AcquisitionError>
+    where
+        F: FnMut(
+            &str,
+            &str,
+            File,
+            &crate::epoch_coordinator::ExecutionContext,
+            &std::sync::atomic::AtomicBool,
+        ) -> Result<(), AcquisitionError>,
+    {
+        let mut owns_build_root = false;
+        let result = (|| {
+            ctx.check_gate().map_err(|_| AcquisitionError::Backend)?;
+            create_private_dir(&self.build_root)?;
+            owns_build_root = true;
+            let context_root = self.build_root.join("context");
+            create_private_dir(&context_root)?;
+            if fs::read_dir(&context_root)?.next().transpose()?.is_some() {
+                return Err(AcquisitionError::InvalidBuildDefinition);
+            }
+            ctx.check_gate().map_err(|_| AcquisitionError::Backend)?;
+            probe_build_capabilities_cancellable(&self.docker_socket, &self.build_root, ctx)?;
+            ctx.check_gate().map_err(|_| AcquisitionError::Backend)?;
+            let args = self.prepare_build_args_cancellable(
+                store,
+                IMAGE_ARCHIVE_MAX_BYTES,
+                ctx,
+                mutated,
+                bind_retained_parent,
+            )?;
+            ctx.check_gate().map_err(|_| AcquisitionError::Backend)?;
+            write_private_file(
+                &self.build_root.join("Dockerfile"),
+                self.definition.dockerfile.as_bytes(),
+            )?;
+            write_private_file(
+                &self.build_root.join("policy.rego"),
+                self.policy_contents.as_bytes(),
+            )?;
+            // Contact point right before spawning the mutating buildx process (G2, A9, A10).
+            ctx.check_gate().map_err(|_| AcquisitionError::Backend)?;
+            let mut child = Command::new(&self.program)
+                .args(&args)
+                .envs(self.env.iter().cloned())
+                .env_remove("BUILDX_BUILDER")
+                .current_dir(&self.build_root)
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .map_err(|_| AcquisitionError::Backend)?;
+            // Only after spawn succeeded can buildx write to Docker/buildkit state (A9).
+            mutated.store(true, std::sync::atomic::Ordering::SeqCst);
+            if !wait_for_child_cancellable(&mut child, ctx)? {
+                return Err(AcquisitionError::Backend);
+            }
+            ctx.check_gate().map_err(|_| AcquisitionError::Backend)?;
+            verify_oci_result_cancellable(
+                &self.build_root.join("result.oci.tar"),
+                &self.build_root.join("metadata.json"),
+                self.definition.output_limit_bytes,
+                self.definition.layer_limit,
+                ctx,
+            )
+        })();
+        if owns_build_root {
+            match fs::remove_dir_all(&self.build_root) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(AcquisitionError::io_at(ImageIoStage::Cleanup, error)),
+            }
+        }
+        result
+    }
+
+    fn prepare_build_args_cancellable<F>(
+        &self,
+        store: &ImageStore,
+        max_bytes: u64,
+        ctx: &crate::epoch_coordinator::ExecutionContext,
+        mutated: &std::sync::atomic::AtomicBool,
+        bind_retained_parent: &mut F,
+    ) -> Result<Vec<String>, AcquisitionError>
+    where
+        F: FnMut(
+            &str,
+            &str,
+            File,
+            &crate::epoch_coordinator::ExecutionContext,
+            &std::sync::atomic::AtomicBool,
+        ) -> Result<(), AcquisitionError>,
+    {
+        if max_bytes > IMAGE_ARCHIVE_MAX_BYTES {
+            return Err(AcquisitionError::InvalidBuildDefinition);
+        }
+        let deadline = ctx.deadline_at;
+        let mut retained_archives = BTreeMap::<String, Option<File>>::new();
+        let mut retained_archive_bytes = 0_u64;
+        for reference in &self.from_references {
+            if retained_archives.contains_key(&reference.digest) {
+                continue;
+            }
+            ctx.check_gate().map_err(|_| AcquisitionError::Backend)?;
+            match store.read_verified_before(&reference.digest, deadline) {
+                Ok(archive) => {
+                    retained_archive_bytes = retained_archive_bytes
+                        .checked_add(archive.metadata()?.len())
+                        .filter(|total| *total <= max_bytes)
+                        .ok_or(AcquisitionError::InvalidOciResult)?;
+                    retained_archives.insert(reference.digest.clone(), Some(archive));
+                }
+                Err(StoreError::Missing) => {
+                    retained_archives.insert(reference.digest.clone(), None);
+                }
+                Err(_) => return Err(AcquisitionError::InvalidOciResult),
+            }
+        }
+
+        let mut retained = BTreeMap::<String, Option<String>>::new();
+        let mut projected_bytes = 0_u64;
+        for (digest, archive) in retained_archives {
+            ctx.check_gate().map_err(|_| AcquisitionError::Backend)?;
+            match archive {
+                Some(mut archive) => {
+                    ctx.check_gate().map_err(|_| AcquisitionError::Backend)?;
+                    let parents_root = self.build_root.join("parents");
+                    if !parents_root.exists() {
+                        create_private_dir(&parents_root)?;
+                    }
+                    let archive_path =
+                        parents_root.join(format!("{}.oci.tar", digest_hex(&digest)?));
+                    let normalized = create_naming_neutral_oci_archive(
+                        &mut archive,
+                        &digest,
+                        &archive_path,
+                        &mut projected_bytes,
+                        max_bytes,
+                        deadline,
+                    )?;
+                    let alias = retained_parent_alias(&digest)?;
+                    ctx.check_gate().map_err(|_| AcquisitionError::Backend)?;
+                    bind_retained_parent(&digest, &alias, normalized, ctx, mutated)?;
+                    retained.insert(digest, Some(alias));
+                }
+                None => {
+                    retained.insert(digest, None);
+                }
+            }
+        }
+
+        let context = self
+            .args
+            .last()
+            .cloned()
+            .ok_or(AcquisitionError::InvalidBuildDefinition)?;
+        let mut args = self.args[..self.args.len() - 1].to_vec();
+        for reference in &self.from_references {
+            if let Some(alias) = retained
+                .get(&reference.digest)
+                .ok_or(AcquisitionError::InvalidOciResult)?
+            {
+                args.push("--build-context".into());
+                args.push(format!("{}=docker-image://{}", reference.authored, alias));
+            }
+        }
+        args.push(context);
+        Ok(args)
+    }
+
     /// Returns the direct Docker executable.
     pub fn program(&self) -> &Path {
         &self.program
@@ -2187,6 +2395,131 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), AcquisitionErr
     file.write_all(contents)?;
     file.sync_all()?;
     Ok(())
+}
+
+/// Runs Buildx capability probing bounded by `ExecutionContext` (C7, A10).
+fn probe_build_capabilities_cancellable(
+    docker_socket: &Path,
+    build_root: &Path,
+    ctx: &crate::epoch_coordinator::ExecutionContext,
+) -> Result<BuildCapabilities, AcquisitionError> {
+    validate_owned_path(docker_socket)?;
+    let mut buildx = Command::new("/usr/bin/docker");
+    buildx
+        .args(["buildx", "version"])
+        .env("DOCKER_HOST", format!("unix://{}", docker_socket.display()))
+        .env_remove("BUILDX_BUILDER");
+    let buildx_output = bounded_command_output_cancellable(
+        &mut buildx,
+        &build_root.join("buildx-version.txt"),
+        ctx,
+    )?;
+    let buildx_version =
+        first_semver(&buildx_output).ok_or(AcquisitionError::UnsupportedBuildCapability)?;
+
+    let mut inspect = Command::new("/usr/bin/docker");
+    inspect
+        .args(["buildx", "inspect", "--bootstrap"])
+        .env("DOCKER_HOST", format!("unix://{}", docker_socket.display()))
+        .env_remove("BUILDX_BUILDER");
+    let inspect_output = bounded_command_output_cancellable(
+        &mut inspect,
+        &build_root.join("buildx-inspect.txt"),
+        ctx,
+    )?;
+    let buildkit_version = inspect_output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("BuildKit version:").map(str::trim))
+        .and_then(first_semver)
+        .or_else(|| {
+            inspect_output
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("Version:").map(str::trim))
+                .and_then(first_semver)
+        })
+        .ok_or(AcquisitionError::UnsupportedBuildCapability)?;
+
+    let capabilities = BuildCapabilities {
+        exec_proxy: version_at_least(&buildkit_version, (0, 31, 0)),
+        buildx_version,
+        buildkit_version,
+    };
+    capabilities.preflight()?;
+    Ok(capabilities)
+}
+
+fn bounded_command_output_cancellable(
+    command: &mut Command,
+    output_path: &Path,
+    ctx: &crate::epoch_coordinator::ExecutionContext,
+) -> Result<String, AcquisitionError> {
+    ctx.check_gate()
+        .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
+    let output = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(output_path)?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(output))
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
+    if !wait_for_child_cancellable(&mut child, ctx)
+        .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?
+    {
+        return Err(AcquisitionError::UnsupportedBuildCapability);
+    }
+    ctx.check_gate()
+        .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
+    let output = read_bounded_regular_utf8(output_path, OCI_DOCUMENT_MAX_BYTES)
+        .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
+    ctx.check_gate()
+        .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
+    Ok(output)
+}
+
+fn wait_for_child_cancellable(
+    child: &mut Child,
+    ctx: &crate::epoch_coordinator::ExecutionContext,
+) -> Result<bool, AcquisitionError> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.success()),
+            Ok(None) => {
+                if ctx.check_gate().is_err() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(AcquisitionError::Backend);
+                }
+                let rem = ctx.remaining();
+                if rem.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(AcquisitionError::Backend);
+                }
+                thread::sleep(rem.min(Duration::from_millis(50)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AcquisitionError::Backend);
+            }
+        }
+    }
+}
+
+fn verify_oci_result_cancellable(
+    archive_path: &Path,
+    metadata_path: &Path,
+    output_limit: u64,
+    layer_limit: u32,
+    ctx: &crate::epoch_coordinator::ExecutionContext,
+) -> Result<VerifiedOciImage, AcquisitionError> {
+    ctx.check_gate().map_err(|_| AcquisitionError::Backend)?;
+    verify_oci_result(archive_path, metadata_path, output_limit, layer_limit, ctx.deadline_at)
 }
 
 /// Runs one fixed Docker capability command inside the whole-build deadline.
