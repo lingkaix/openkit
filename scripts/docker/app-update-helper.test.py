@@ -180,6 +180,7 @@ class RecordingEffects:
 
     def __init__(self) -> None:
         self.calls: List[List[str]] = []
+        self.env_calls: List[Optional[Dict[str, str]]] = []
         self.http_calls: List[str] = []
         self.active_units: Dict[str, str] = {}
         self.image_id = DIGEST
@@ -400,8 +401,11 @@ class RecordingEffects:
             "sourceCommit": RELEASE_SOURCE["sourceCommit"],
         }
 
-    def run(self, argv: List[str], timeout: Optional[float] = None) -> Tuple[int, str, str]:
+    def run(
+        self, argv: List[str], timeout: Optional[float] = None, env: Optional[Dict[str, str]] = None
+    ) -> Tuple[int, str, str]:
         self.calls.append(list(argv))
+        self.env_calls.append(None if env is None else dict(env))
         if argv and argv[0] in self.fail_commands:
             return self.fail_commands[argv[0]], "", "failed"
         joined = " ".join(argv)
@@ -960,10 +964,10 @@ class StageTargetTests(unittest.TestCase):
 
             run = effects.run
 
-            def assert_pull(argv, timeout=None):
+            def assert_pull(argv, timeout=None, env=None):
                 if list(argv)[:2] == ["docker", "pull"]:
                     self.assertEqual(observed, [root, root / "receipts"])
-                return run(argv, timeout)
+                return run(argv, timeout, env)
 
             effects.run = assert_pull
             with patch.object(module.os, "statvfs", side_effect=statvfs):
@@ -1008,11 +1012,12 @@ class ReleaseOnlyRegressionTests(unittest.TestCase):
                 config_path, effects, _, prepared = _prepare(module, root)
                 docker_root = str(root / "docker-data")
                 original_run = effects.run
-                def run(argv, timeout=None):
+                def run(argv, timeout=None, env=None):
                     if list(argv)[:2] == ["docker", "info"]:
                         effects.calls.append(list(argv))
+                        effects.env_calls.append(None if env is None else dict(env))
                         return 0, docker_root + "\n", ""
-                    return original_run(argv, timeout)
+                    return original_run(argv, timeout, env)
                 effects.run = run
                 observed = []
                 def statvfs(path):
@@ -1043,10 +1048,10 @@ class ReleaseOnlyRegressionTests(unittest.TestCase):
                 observed.append(str(path))
                 return SimpleNamespace(f_bavail=3 * 1024 ** 3 // 4096, f_frsize=4096)
             run = effects.run
-            def assert_pull(argv, timeout=None):
+            def assert_pull(argv, timeout=None, env=None):
                 if list(argv)[:2] == ["docker", "pull"]:
                     self.assertEqual(observed, [str(root), str(root / "receipts")])
-                return run(argv, timeout)
+                return run(argv, timeout, env)
             effects.run = assert_pull
             with patch.object(module.os, "statvfs", side_effect=statvfs):
                 _, body = invoke(module, {}, config_path, effects=effects,
@@ -1092,8 +1097,8 @@ class ReleaseOnlyRegressionTests(unittest.TestCase):
                     raise module.HelperError(code, "Original %s failure okt_FAKE_noleak" % cause)
                 if cause == "pull":
                     effects.pull_error = "Original pull failure okt_FAKE_noleak"
-                target = "_replacement_argv"
-                replacement = fail if cause == "apply" else module.AppUpdateHelper._replacement_argv
+                target = "_replacement_command"
+                replacement = fail if cause == "apply" else module.AppUpdateHelper._replacement_command
                 with patch.object(module.AppUpdateHelper, "_write_receipt", write), patch.object(module.AppUpdateHelper, target, replacement):
                     _, body = invoke(module, {}, config_path, effects=effects,
                                      extra_argv=["--apply", prepared["requestId"]])
@@ -1280,8 +1285,8 @@ class RC6RegressionTests(unittest.TestCase):
             entries_before = {str(p.relative_to(web)) for p in web.rglob("*")}
             current_before = os.readlink(web / "current")
             original = effects.run
-            def run(argv, timeout=None):
-                result = original(argv, timeout)
+            def run(argv, timeout=None, env=None):
+                result = original(argv, timeout, env)
                 if argv[:2] == ["docker", "cp"] and argv[2].endswith(":/srv/web/."):
                     effects.preflight = idle_preflight()
                     effects.preflight["counts"]["inFlightCommands"] = 1
@@ -1485,13 +1490,62 @@ console.log(JSON.stringify({ push: workflow.on.push, aggregate, shard, plan: sha
                 image["Config"]["Env"] = ["PATH=/old/image/bin", "RELEASE_DEFAULT=old", "OVERRIDE=image"]
                 return image
             effects._image_payload = image_payload
-            helper = module.AppUpdateHelper(module.load_config(str(path)), effects, lambda: 1_000_000.0)
-            argv = helper._replacement_argv(payload, "candidate", COMMIT)
+            helper = module.AppUpdateHelper(module.load_config(str(path)), effects, lambda: 1_000_000.0, environ={})
+            argv, child_env = helper._replacement_command(payload, "candidate", COMMIT)
             env = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "--env"]
-            self.assertNotIn("PATH=/old/image/bin", env)
-            self.assertNotIn("RELEASE_DEFAULT=old", env)
-            self.assertIn("OVERRIDE=operator", env)
-            self.assertIn("NEW_SETTING=authored", env)
+            self.assertNotIn("PATH", env)
+            self.assertNotIn("RELEASE_DEFAULT", env)
+            self.assertIn("OVERRIDE", env)
+            self.assertIn("NEW_SETTING", env)
+            self.assertEqual(child_env["OVERRIDE"], "operator")
+            self.assertEqual(child_env["NEW_SETTING"], "authored")
+
+    def test_update_run_passes_env_values_only_through_child_environment(self) -> None:
+        module = load_helper()
+        marker = "app-update-env-marker-7f3a9c"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            effects = RecordingEffects()
+            image_env = list(effects._container_payload()["Config"]["Env"])
+            effects.image_env = image_env
+            effects.container_env_extra = [
+                "APP_UPDATE_SECRET=" + marker,
+                "APP_UPDATE_EMPTY=",
+                "APP_UPDATE_REMOVED",
+            ]
+            _path, effects, prepared, body = _start_apply(
+                module,
+                root,
+                effects=effects,
+                environ={
+                    "PATH": "/usr/bin",
+                    "APP_UPDATE_SECRET": "inherited-wrong-value",
+                    "APP_UPDATE_EMPTY": "inherited-wrong-empty",
+                },
+            )
+            self.assertEqual(prepared["stage"], "prepared", prepared)
+            self.assertEqual(body["stage"], "succeeded", body)
+            self.assertFalse(
+                any(marker in arg for call in effects.calls for arg in call),
+                "environment value appeared in a process argument",
+            )
+            run_indexes = [
+                index for index, call in enumerate(effects.calls)
+                if call[:2] == ["docker", "run"] and "--detach" in call
+            ]
+            self.assertEqual(len(run_indexes), 1)
+            run_index = run_indexes[0]
+            run_argv = effects.calls[run_index]
+            child_env = effects.env_calls[run_index]
+            self.assertIsNotNone(child_env)
+            env_args = [run_argv[i + 1] for i, arg in enumerate(run_argv[:-1]) if arg == "--env"]
+            self.assertIn("APP_UPDATE_SECRET", env_args)
+            self.assertIn("APP_UPDATE_EMPTY", env_args)
+            self.assertIn("APP_UPDATE_REMOVED", env_args)
+            self.assertNotIn("APP_UPDATE_SECRET=" + marker, env_args)
+            self.assertEqual(child_env["APP_UPDATE_SECRET"], marker)
+            self.assertEqual(child_env["APP_UPDATE_EMPTY"], "")
+            self.assertNotIn("APP_UPDATE_REMOVED", child_env)
 
 
 class DoctorReadinessTests(unittest.TestCase):
@@ -2008,8 +2062,8 @@ class MigrationJournalTests(unittest.TestCase):
             effects = RecordingEffects()
             run = effects.run
 
-            def reformat_target_journal(argv, timeout=None):
-                result = run(argv, timeout)
+            def reformat_target_journal(argv, timeout=None, env=None):
+                result = run(argv, timeout, env)
                 if (
                     argv[:2] == ["docker", "cp"]
                     and argv[2].startswith(JOURNAL_CONTAINER_ID + ":")
@@ -2774,14 +2828,14 @@ class ReceiptLifecycleTests(unittest.TestCase):
             clock["t"] += 599
             run = effects.run
 
-            def slow_journal_reads(argv, timeout=None):
+            def slow_journal_reads(argv, timeout=None, env=None):
                 if (
                     argv[:2] == ["docker", "cp"]
                     and argv[2].startswith(JOURNAL_CONTAINER_ID + ":")
                     and argv[2].endswith("/meta/_journal.json")
                 ):
                     clock["t"] += 1
-                return run(argv, timeout)
+                return run(argv, timeout, env)
 
             effects.run = slow_journal_reads
             _, started = invoke(
@@ -3118,8 +3172,8 @@ class ApplyJobTests(unittest.TestCase):
                     original_run = effects.run
                     inspected_writers = []
 
-                    def run(argv, timeout=None):
-                        result = original_run(argv, timeout=timeout)
+                    def run(argv, timeout=None, env=None):
+                        result = original_run(argv, timeout=timeout, env=env)
                         if argv[:2] == ["docker", "run"] and "--detach" in argv:
                             effects.containers.add("another-writer")
                             effects.running.add("another-writer")
@@ -3151,9 +3205,9 @@ class ApplyJobTests(unittest.TestCase):
                     scanning_writers = False
                     inspected_writers = []
 
-                    def run(argv, timeout=None):
+                    def run(argv, timeout=None, env=None):
                         nonlocal scanning_writers
-                        result = original_run(argv, timeout=timeout)
+                        result = original_run(argv, timeout=timeout, env=env)
                         if argv[:2] == ["docker", "ps"] and "status=running" in argv:
                             scanning_writers = True
                         if scanning_writers and argv == ["docker", "inspect", "--format", "{{json .}}", CONTAINER]:
@@ -3182,8 +3236,8 @@ class ApplyJobTests(unittest.TestCase):
             original_run = effects.run
             failed_probes = []
 
-            def run(argv, timeout=None):
-                result = original_run(argv, timeout=timeout)
+            def run(argv, timeout=None, env=None):
+                result = original_run(argv, timeout=timeout, env=env)
                 if argv[:2] == ["docker", "run"] and "--detach" in argv:
                     effects.running.discard(CONTAINER)
                 # Inject the same one-shot operational error at the old or revised existence probe.
@@ -3881,7 +3935,7 @@ class ApplyJobTests(unittest.TestCase):
             self.assertFalse(any(call[:2] == ["docker", "stop"] for call in effects.calls))
 
 
-def _start_apply(module, root: Path, source=None, effects=None, after_prepare=None, **config):
+def _start_apply(module, root: Path, source=None, effects=None, after_prepare=None, environ=None, **config):
     config_path, effects, _code, prepared = _prepare(module, root, source=source, effects=effects, **config)
     if after_prepare is not None:
         after_prepare(effects)
@@ -3894,6 +3948,7 @@ def _start_apply(module, root: Path, source=None, effects=None, after_prepare=No
         },
         config_path,
         effects=effects,
+        environ=environ,
     )
     effects.status_probe = {"requestId": prepared["requestId"]}
     body = invoke(
@@ -3903,6 +3958,7 @@ def _start_apply(module, root: Path, source=None, effects=None, after_prepare=No
         effects=effects,
         extra_argv=["--apply", prepared["requestId"]],
         stdin_bytes=b"",
+        environ=environ,
     )[1]
     return config_path, effects, prepared, body
 
@@ -4673,7 +4729,11 @@ class GettingStartedBindingTests(unittest.TestCase):
             self.assertEqual(result["stage"], "succeeded", result)
             self.assertIsNone(result["predicates"]["webAssets"])
             self.assertTrue(result["predicates"]["nanohostReady"])
-            replacement = next(call for call in effects.calls if call[:3] == ["docker", "run", "--detach"])
+            replacement_index = next(
+                index for index, call in enumerate(effects.calls) if call[:3] == ["docker", "run", "--detach"]
+            )
+            replacement = effects.calls[replacement_index]
+            replacement_env = effects.env_calls[replacement_index]
             self.assertEqual(replacement[replacement.index("--network") + 1], "bridge")
             self.assertCountEqual(
                 [replacement[i + 1] for i, flag in enumerate(replacement) if flag == "--publish"],
@@ -4690,8 +4750,10 @@ class GettingStartedBindingTests(unittest.TestCase):
                     "type=bind,src=%s,dst=%s,readonly" % (effects.ssh_known_hosts, APP_UPDATE_KNOWN_HOSTS_DEST),
                 ],
             )
-            self.assertIn("OPENKIT_TLS_CERT_FILE=/run/openkit-secrets/native.crt", replacement)
-            self.assertIn("OPENKIT_TLS_KEY_FILE=/run/openkit-secrets/native.key", replacement)
+            self.assertIn("OPENKIT_TLS_CERT_FILE", replacement)
+            self.assertIn("OPENKIT_TLS_KEY_FILE", replacement)
+            self.assertEqual(replacement_env["OPENKIT_TLS_CERT_FILE"], "/run/openkit-secrets/native.crt")
+            self.assertEqual(replacement_env["OPENKIT_TLS_KEY_FILE"], "/run/openkit-secrets/native.key")
             self.assertFalse(any(call[:2] == ["docker", "cp"] and call[2].endswith(":/srv/web/.") for call in effects.calls))
 
     def test_bridge_rechecks_publication_before_interruption(self) -> None:
@@ -4728,10 +4790,11 @@ class GettingStartedConversionTests(unittest.TestCase):
             self.old_backup.write_bytes(b"existing backup bytes")
             self.backup_copy = root / "data.backups" / GettingStartedConversionTests.BACKUP_ID / "data.txt"
 
-        def run(self, argv, timeout=None):
+        def run(self, argv, timeout=None, env=None):
             case = GettingStartedConversionTests
             if argv[:2] == ["docker", "inspect"]:
                 self.calls.append(list(argv))
+                self.env_calls.append(None if env is None else dict(env))
                 name = self.names.get(argv[-1], argv[-1])
                 container_id = next((key for key, value in self.names.items() if value == name), None)
                 if container_id is None:
@@ -4748,10 +4811,12 @@ class GettingStartedConversionTests(unittest.TestCase):
                 return 0, json.dumps(payload), ""
             if argv[:2] == ["docker", "exec"]:
                 self.calls.append(list(argv))
+                self.env_calls.append(None if env is None else dict(env))
                 backup = self.old_backup if case.ORIGINAL_ID in argv else self.backup_copy
                 return 0, hashlib.sha256(backup.read_bytes()).hexdigest(), ""
             if argv[:3] == ["docker", "cp", "--archive"]:
                 self.calls.append(list(argv))
+                self.env_calls.append(None if env is None else dict(env))
                 self.backup_copy.parent.mkdir()
                 if self.copy_error:
                     self.backup_copy.write_bytes(b"partial")
@@ -4760,6 +4825,7 @@ class GettingStartedConversionTests(unittest.TestCase):
                 return 0, "", ""
             if argv[:2] == ["docker", "create"] and "--pull" not in argv:
                 self.calls.append(list(argv))
+                self.env_calls.append(None if env is None else dict(env))
                 self.names[case.REPLACEMENT_ID] = CONTAINER
                 self.containers.add(CONTAINER)
                 return 0, case.REPLACEMENT_ID + "\n", ""
@@ -4767,7 +4833,7 @@ class GettingStartedConversionTests(unittest.TestCase):
                 rewritten = [*argv[:-1], self.names.get(argv[-1], argv[-1])]
                 if argv[:2] == ["docker", "start"] and argv[-1] == case.REPLACEMENT_ID:
                     self.replaced = True
-                result = super().run(rewritten, timeout)
+                result = super().run(rewritten, timeout, env)
                 self.calls[-1] = list(argv)
                 if argv[-1] == case.ORIGINAL_ID and result[0] == 0:
                     if argv[1] == "stop" and self.stop_timeout:
@@ -4779,11 +4845,11 @@ class GettingStartedConversionTests(unittest.TestCase):
                 return result
             if argv[:2] == ["docker", "rename"]:
                 container_id = argv[2]
-                result = super().run([*argv[:2], self.names[container_id], argv[3]], timeout)
+                result = super().run([*argv[:2], self.names[container_id], argv[3]], timeout, env)
                 if result[0] == 0:
                     self.names[container_id] = argv[3]
                 return result
-            return super().run(argv, timeout)
+            return super().run(argv, timeout, env)
 
     def convert(
         self, module, root: Path, *, copy_error: bool = False, corrupt_copy: bool = False,
@@ -4800,7 +4866,7 @@ class GettingStartedConversionTests(unittest.TestCase):
         with patch.object(module, "PRODUCTION_CONFIG_PATH", str(config)):
             code = module.main(
                 argv=[str(HELPER_PATH), "--convert-getting-started", effects.ssh_identity, effects.ssh_known_hosts],
-                stdin=io.BytesIO(b""), stdout=stdout, effects=effects, now=lambda: 1_000_000.0,
+                stdin=io.BytesIO(b""), stdout=stdout, effects=effects, now=lambda: 1_000_000.0, environ={},
             )
         return config, effects, code, json.loads(stdout.getvalue())
 

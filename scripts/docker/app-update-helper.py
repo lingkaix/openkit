@@ -250,13 +250,16 @@ class HelperError(Exception):
 class CommandEffects:
     """Default host-command and HTTP seam."""
 
-    def run(self, argv: Sequence[str], timeout: Optional[float] = None) -> Tuple[int, str, str]:
+    def run(
+        self, argv: Sequence[str], timeout: Optional[float] = None, env: Optional[Mapping[str, str]] = None
+    ) -> Tuple[int, str, str]:
         completed = subprocess.run(
             list(argv),
             capture_output=True,
             text=True,
             timeout=timeout,
             check=False,
+            env=None if env is None else dict(env),
         )
         return completed.returncode, completed.stdout, completed.stderr
 
@@ -306,13 +309,13 @@ def main(
     now = time_now if now is None else now
     environ = os.environ if environ is None else environ
     if argv[1:2] == ["--convert-getting-started"]:
-        return convert_getting_started(argv[2:], stdout, effects, now)
+        return convert_getting_started(argv[2:], stdout, effects, now, environ)
     stage_target = argv[1:] == ["--stage-target"]
     try:
         if stage_target:
             # Local operator command. The restricted SSH protocol has no staging operation.
             config = load_config(PRODUCTION_CONFIG_PATH)
-            helper = AppUpdateHelper(config, effects, now)
+            helper = AppUpdateHelper(config, effects, now, environ=environ)
             candidate = helper._acquire_candidate(config["compatibility"]["candidate"])
             result = {"staged": True, "appDigest": candidate["published_digest"]}
         else:
@@ -320,7 +323,7 @@ def main(
             command = read_command(stdin, now) if apply_id is None else None
             status_only = command is not None and command["op"] == "status"
             config = load_config(config_path, require_compatibility=not status_only)
-            helper = AppUpdateHelper(config, effects, now, initialize_receipts=not status_only)
+            helper = AppUpdateHelper(config, effects, now, initialize_receipts=not status_only, environ=environ)
             if apply_id is not None:
                 result = helper.apply(apply_id)
             else:
@@ -334,12 +337,16 @@ def main(
     return 1 if stage_target and "error" in result else 0
 
 
-def convert_getting_started(paths: Sequence[str], stdout: Any, effects: Any, now: Callable[[], float]) -> int:
+def convert_getting_started(
+    paths: Sequence[str], stdout: Any, effects: Any, now: Callable[[], float], environ: Optional[Mapping[str, str]] = None
+) -> int:
     """Run the separately authorized local conversion outside the restricted stdin command set."""
     try:
         if len(paths) != len(APP_UPDATE_SSH_DESTS):
             raise HelperError("app_update_invalid_request", "Conversion requires the two protected SSH bind sources.")
-        helper = AppUpdateHelper(load_config(PRODUCTION_CONFIG_PATH, require_compatibility=False), effects, now)
+        helper = AppUpdateHelper(
+            load_config(PRODUCTION_CONFIG_PATH, require_compatibility=False), effects, now, environ=environ
+        )
         retained = helper.convert_getting_started(paths)
         result = {"converted": True, "retainedContainer": retained}
         exit_code = 0
@@ -740,11 +747,18 @@ class AppUpdateHelper:
     """Filesystem receipts plus mocked-or-real host effects."""
 
     def __init__(
-        self, config: Mapping[str, Any], effects: Any, now: Callable[[], float], *, initialize_receipts: bool = True
+        self,
+        config: Mapping[str, Any],
+        effects: Any,
+        now: Callable[[], float],
+        *,
+        initialize_receipts: bool = True,
+        environ: Optional[Mapping[str, str]] = None,
     ) -> None:
         self.config = dict(config)
         self.effects = effects
         self.now = now
+        self.environ = dict(os.environ if environ is None else environ)
         # A status probe must observe a missing receipt store, not initialize it.
         if initialize_receipts:
             self._ensure_receipt_directory()
@@ -838,7 +852,7 @@ class AppUpdateHelper:
                 "Mounts": [*previous["Mounts"], *ssh_binds],
             }
             # Create first so recovery can act on the exact candidate container ID after start fails.
-            create = self._replacement_argv(converted, image["id"], None, publications, create_only=True)
+            create, create_env = self._replacement_command(converted, image["id"], None, publications, create_only=True)
             before = self._observe_boot(image["id"], None)
             if before is None or before[0]["acceptingProductWork"] is not True:
                 raise HelperError("app_update_unavailable", "The original App boot is unavailable for conversion.")
@@ -859,7 +873,7 @@ class AppUpdateHelper:
                     "Could not copy the original App backups.", self.config["jobTimeoutSeconds"],
                 )
                 self._conversion_docker(["rename", original_id, retained], "Could not retain the original App.")
-                created = self._conversion_docker(create[1:], "Could not create the converted App.").strip()
+                created = self._conversion_docker(create[1:], "Could not create the converted App.", env=create_env).strip()
                 if not CONTAINER_ID_RE.fullmatch(created) or created == original_id:
                     raise HelperError("app_update_recovery_required", "The converted App container identity is unknown.")
                 candidate_id = created
@@ -882,9 +896,11 @@ class AppUpdateHelper:
                 raise HelperError("app_update_unavailable", message + " " + recovery) from error
             return retained
 
-    def _conversion_docker(self, args: Sequence[str], message: str, timeout: float = 120) -> str:
+    def _conversion_docker(
+        self, args: Sequence[str], message: str, timeout: float = 120, env: Optional[Mapping[str, str]] = None
+    ) -> str:
         """Observe Docker without publishing output that can contain protected bind paths."""
-        code, stdout, _ = self.effects.run(["docker", *args], timeout=timeout)
+        code, stdout, _ = self.effects.run(["docker", *args], timeout=timeout, env=env)
         if code != 0:
             raise HelperError("app_update_unavailable", message)
         return stdout
@@ -1258,8 +1274,8 @@ class AppUpdateHelper:
                 )
                 if web_plan is not None:
                     receipt["webLiveDigest"] = self._publish_web_assets(web_plan)
-                run_argv = self._replacement_argv(inspect, candidate["ref"], candidate["source_commit"], bridge_publications)
-                code, _, stderr = self.effects.run(run_argv, timeout=60)
+                run_argv, run_env = self._replacement_command(inspect, candidate["ref"], candidate["source_commit"], bridge_publications)
+                code, _, stderr = self.effects.run(run_argv, timeout=60, env=run_env)
                 if code != 0:
                     raise HelperError("app_update_unavailable", stderr or "Candidate App failed to start.")
                 set_stage(receipt, "verifying")
@@ -1757,6 +1773,13 @@ class AppUpdateHelper:
         bridge_publications: Sequence[str] = (), *, create_only: bool = False,
     ) -> List[str]:
         """Preserve validated bindings when starting the exact replacement image."""
+        return self._replacement_command(inspect, image_ref, source_commit, bridge_publications, create_only=create_only)[0]
+
+    def _replacement_command(
+        self, inspect: Mapping[str, Any], image_ref: str, source_commit: Optional[str],
+        bridge_publications: Sequence[str] = (), *, create_only: bool = False,
+    ) -> Tuple[List[str], Dict[str, str]]:
+        """Build replacement arguments and the environment needed by their container runtime."""
         host = inspect.get("HostConfig") or {}
         config = inspect.get("Config") or {}
         log_cfg = (host.get("LogConfig") or {}).get("Config") or {}
@@ -1824,11 +1847,15 @@ class AppUpdateHelper:
         # Docker merges image defaults into container Config.Env. Replay only differences.
         previous_image = self._image_identity(str(inspect.get("Image") or ""))
         defaults = set(previous_image["env"])
+        child_env = dict(self.environ)
         for env in config.get("Env") or []:
             if env not in defaults:
-                argv.extend(["--env", str(env)])
+                key, separator, value = str(env).partition("=")
+                argv.extend(["--env", key])
+                if separator:
+                    child_env[key] = value
         argv.append(image_ref)
-        return argv
+        return argv, child_env
 
     def _smoke(self, image_ref: str) -> None:
         code, _, stderr = self.effects.run(
