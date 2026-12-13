@@ -154,4 +154,77 @@ describe('nanoHostObjectExchangeFromEffects callback fidelity', () => {
     } as never);
     expect(consumed).toHaveLength(1);
   });
+  it('sandbox.delete recovery returns the raw outcome once-wrapped at the boundary, with the consumer fed and zero replay', async () => {
+    const proof = {
+      state: 'deleted',
+      proofKind: 'exact',
+      incarnationId: 'sbxi_01950000-0000-7000-8000-0000000000b1',
+    };
+    const handler = vi.fn(async () => proof);
+    const exchange = nanoHostObjectExchangeFromEffects(handler);
+    const deleteRequestId = '2b'.repeat(32);
+    const incarnationId = 'sbxi_01950000-0000-7000-8000-0000000000b1';
+    await exchange.stopSandboxObject({
+      incarnationId,
+      sandboxId: incarnationId,
+      deleteRequestId,
+      operationLabel: 'sandbox.delete',
+      authorize: () => {},
+    } as never);
+    expect(handler).toHaveBeenCalledTimes(1);
+
+    // Recovery through the production boundary shape: the adapter returns the raw
+    // outcome (outer state = deleted), and nanohost-sandbox-objects wraps it once.
+    const consumed: unknown[] = [];
+    const recovered = (await exchange.recoverSandboxObject({
+      incarnationId,
+      sandboxId: incarnationId,
+      operation: 'sandbox.delete',
+      deleteRequestId,
+      consumeResult: async (value) => {
+        consumed.push(value);
+      },
+    } as never)) as Record<string, unknown>;
+    expect(recovered.state).toBe('deleted');
+    expect((recovered as { result?: unknown }).result).toBeUndefined();
+    expect(consumed).toHaveLength(1);
+    expect((consumed[0] as Record<string, unknown>).state).toBe('deleted');
+    // Zero replay: recovery never re-invokes the handler.
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('bridge.close recovery answers the cached close outcome by operation and incarnation without replay', async () => {
+    const closed = { sandboxId: 'sbxi_01950000-0000-7000-8000-0000000000c1', state: 'closed' };
+    const handler = vi.fn(async () => closed);
+    const exchange = nanoHostObjectExchangeFromEffects(handler);
+    const incarnationId = 'sbxi_01950000-0000-7000-8000-0000000000c1';
+    await exchange.closeSandboxBridge({
+      incarnationId,
+      sandboxId: incarnationId,
+      authorize: () => {},
+    } as never);
+    expect(handler).toHaveBeenCalledTimes(1);
+    const recovered = (await exchange.recoverSandboxObject({
+      incarnationId,
+      sandboxId: incarnationId,
+      operation: 'bridge.close',
+      deleteRequestId: 'unrelated-carriage-request-id',
+    } as never)) as Record<string, unknown>;
+    expect(recovered.state).toBe('closed');
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovery without cached evidence refuses rather than inventing an outcome', async () => {
+    const handler = vi.fn(async () => ({}));
+    const exchange = nanoHostObjectExchangeFromEffects(handler);
+    await expect(
+      exchange.recoverSandboxObject({
+        incarnationId: 'sbxi_01950000-0000-7000-8000-0000000000d1',
+        sandboxId: 'sbxi_01950000-0000-7000-8000-0000000000d1',
+        operation: 'sandbox.delete',
+        deleteRequestId: 'never-seen',
+      } as never)
+    ).rejects.toThrow(/needs evidence/);
+    expect(handler).not.toHaveBeenCalled();
+  });
 });
