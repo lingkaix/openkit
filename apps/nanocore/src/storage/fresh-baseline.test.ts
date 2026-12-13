@@ -49,7 +49,10 @@ const k8Tables = {
     'harness_handles',
     'harness_instance_records',
     'lifecycle_original_commits', // P03: original intent, committed state, and receipt readback.
+    'nanohost_desired_objects', // FORMAT-02: durable desired-object rows (20261213 object exchange).
+    'nanohost_desired_revisions', // FORMAT-01: durable desired-set revisions (20261213 object exchange).
     'nanohost_integration_identities',
+    'nanohost_object_blobs', // FORMAT-03: non-secret build-input bytes (20261213 object exchange).
     'nanohost_physical_epochs',
     'nanohost_runtime_targets',
     'nanohost_transport_tokens',
@@ -164,9 +167,9 @@ function expectK8AttemptSchema(sqlite: Database.Database): void {
   ]);
 }
 
-// NanoHost baseline reviewed against P03/P2/L0 and the frozen V7/V8 Host-store pin; harness_handles cut per SUP-AS-REVIEW-1212 F3.
+// NanoHost baseline reviewed against P03/P2/L0 and the frozen V7/V8 Host-store pin; harness_handles cut per SUP-AS-REVIEW-1212 F3. Re-signed for transport revision 5: the object-exchange decision record (docs/decisions/20261213-nanohost_object_exchange.md) names FORMAT-01/02/03 as deliberate fresh-install v0.2.0 formats.
 const signedNanoHostBaselineHash =
-  '5b6380522aea8e9133799245a90dcd94cf04c2aaa24f168f67c94c388259ede0';
+  'b9cc69088b2cef44ce7dec6121a1d81aaa72542ad1a8a2f0a886538fd62ec6b4';
 
 describe('K8 exact Core and NanoHost schema', () => {
   it.each(['core', 'extensions/nanohost'] as const)('applies the signed %s journal', (scope) => {
