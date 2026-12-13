@@ -1987,9 +1987,10 @@ describe('D0-2 same-deployment restore', () => {
     const before = sha(readFileSync(originalPath));
     const safety = rows(originalPath, 'evidence_bundles');
     const configPath = join(f.dataRoot, 'workspaces', workspaceId, 'config/workspace.jsonc');
+    const savedConfig = readFileSync(configPath);
     // Current safety is readable; only the subsequent current-file copy is unavailable.
     rmSync(configPath);
-    await expect(runCli([...f.argv, '--acknowledge-lost-safety'], () => {}, f)).rejects.toThrow();
+    await refuses(f, 'recovery-required', [...f.argv, '--acknowledge-lost-safety']);
     expect(statSync(originalPath).ino).toBe(original.ino);
     expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(originalPath);
     expect(sha(readFileSync(originalPath))).toBe(before);
@@ -2002,6 +2003,14 @@ describe('D0-2 same-deployment restore', () => {
       }),
     ]);
     expect(existsSync(configPath)).toBe(false);
+    // Prove the missing config was the deciding fault: restoring only that file lets a fresh request succeed.
+    writeFileSync(configPath, savedConfig, { mode: 0o600 });
+    const freshArgv = f.argv.map((value, index, all) =>
+      index > 0 && all[index - 1] === '--request-id' ? randomUUID() : value
+    );
+    await expect(
+      runCli([...freshArgv, '--acknowledge-lost-safety'], () => {}, f)
+    ).resolves.toMatchObject({ command: 'restore', disposition: 'restored', workspaceId });
   }, 120_000);
 
   it('WM restore preparation: a refused recovery Audit publishes no replacement or success', async () => {
@@ -2855,6 +2864,54 @@ describe('D0-2 same-deployment restore', () => {
     const before = rows(workspaceDbPath(f.dataRoot, workspaceId), 'control_workspaces');
     await expect(runCli(f.argv, () => {}, f)).resolves.toEqual(committed);
     expect(rows(workspaceDbPath(f.dataRoot, workspaceId), 'control_workspaces')).toEqual(before);
+    // A1: a damaged manifest must never bypass restore command identity when flags change.
+    await refuses(f, 'request-conflict', [...f.argv, '--acknowledge-lost-safety']);
+    expect(rows(workspaceDbPath(f.dataRoot, workspaceId), 'control_workspaces')).toEqual(before);
+  }, 120_000);
+
+  it('WM 389 / command identity: damaged manifest refuses restore replay of a move-in receipt', async () => {
+    const f = await fixture();
+    const targetRoot = join(f.root, 'move-in-target');
+    const targetCore = createTestCoreDb(targetRoot);
+    let targetOwnerId: string;
+    try {
+      ensureLocalUser(targetCore);
+      targetOwnerId = createPlacementTestAccount(targetCore).userId;
+      await openAdmittedTestNanoHost(targetCore);
+    } finally {
+      await shutdownControlStoreWorkerClient();
+      targetCore.sqlite.close();
+    }
+    f.writeManifest({ ...f.manifest, purpose: 'move' });
+    await expect(
+      runCli(
+        [
+          'move-in',
+          '--data-root',
+          targetRoot,
+          '--bundle-root',
+          f.bundleRoot,
+          '--request-id',
+          f.requestId,
+          '--target-owner-id',
+          targetOwnerId,
+        ],
+        () => {},
+        f
+      )
+    ).resolves.toMatchObject({ command: 'move-in', disposition: 'imported', workspaceId });
+    writeFileSync(join(f.bundleRoot, 'manifest.json'), 'AFTER-MOVE-IN-DAMAGE');
+    await refuses(f, 'request-conflict', [
+      'restore',
+      '--data-root',
+      targetRoot,
+      '--workspace-id',
+      workspaceId,
+      '--bundle-root',
+      f.bundleRoot,
+      '--request-id',
+      f.requestId,
+    ]);
   }, 120_000);
 
   it('WM 389 / command identity: changed backup under the same request refuses request-conflict', async () => {

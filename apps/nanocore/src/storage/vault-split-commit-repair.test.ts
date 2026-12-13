@@ -41,13 +41,15 @@ vi.mock('node:worker_threads', async (load) => {
           const gate = workerData.crashGate;
           Database.prototype.prepare = function(sql) {
             const mode = Atomics.exchange(gate, 0, 0);
-            if (mode !== 0 &&
-                !/^UPDATE vault_injection_plans SET status = 'revoked' WHERE grant_id =/.test(sql))
+            const target = mode === 3
+              ? /^UPDATE vault_grants SET status = 'revoked' WHERE grant_id =/
+              : /^UPDATE vault_injection_plans SET status = 'revoked' WHERE grant_id =/;
+            if (mode !== 0 && !target.test(sql))
               Atomics.compareExchange(gate, 0, 0, mode);
             else if (mode !== 0) {
               Atomics.add(gate, 1, 1);
               if (mode === 1) process.exit(70);
-              throw new Error('Injected Core failure after the Workspace grant commit.');
+              throw new Error('Injected failure after earlier Vault commit.');
             }
             return prepare.call(this, sql);
           };
@@ -222,6 +224,110 @@ describe('Vault revocation split commit crash and supply repair', () => {
         expect(getVaultReference(coreDb, referenceId)?.status).toBe(
           target === 'reference' ? 'revoked' : 'active'
         );
+      } finally {
+        Atomics.store(gate, 0, 0);
+        await shutdownControlStoreWorkerClient();
+        if (coreDb.sqlite.open) coreDb.sqlite.close();
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it.each(['readable-excluded-owner', 'excluded-reference-home'] as const)(
+    'A6: supply-repair skips excluded %s across reads and writes, then repairs after readmission',
+    async (scenario) => {
+      const gate = new Int32Array(crash.gate);
+      const root = mkdtempSync(join(tmpdir(), 'openkit-vault-excluded-'));
+      let coreDb = openCoreDb(root);
+      const excludedWorkspaceId = 'ws_00000000-0000-73c3-900f-8d310e4ba202';
+      const grantWorkspaceId =
+        scenario === 'readable-excluded-owner' ? excludedWorkspaceId : workspaceId;
+      try {
+        applyMigrations(coreDb);
+        provisionVaultWorkspace(coreDb, excludedWorkspaceId);
+        if (grantWorkspaceId !== excludedWorkspaceId) {
+          provisionVaultWorkspace(coreDb, grantWorkspaceId);
+        }
+        await createVaultReference(coreDb, {
+          backendKind: 'encrypted-file',
+          displayName: 'Workspace secret',
+          ownerScope: 'workspace',
+          referenceId,
+          secretKind: 'repository-token',
+          workspaceId: excludedWorkspaceId,
+        });
+        await createVaultGrant(coreDb, {
+          allowedInjectionPaths: ['runtime-file'],
+          grantId,
+          lifetime: 'turn',
+          ownerScope: 'workspace',
+          vaultReferenceId: referenceId,
+          workspaceId: grantWorkspaceId,
+        });
+        await createVaultInjectionPlan(coreDb, {
+          backendCapabilityRequirement: 'encrypted-file:resolve',
+          expirationBehavior: 'delete-on-turn-end',
+          grantId,
+          injectionVisibility: 'runtime-file',
+          planId,
+          redactionRule: 'path-only',
+          revocationBehavior: 'mark-session-stale',
+          targetPath: '/openkit/secrets/ws-token',
+        });
+        await createVaultInjectionReceipt(coreDb, {
+          launchId: 'session_1',
+          backendSummary: `encrypted-file:${referenceId}:v1`,
+          grantId,
+          injectedAt: '2026-07-05T00:10:00.000Z',
+          planId,
+          receiptId,
+          revocationStatus: 'active',
+        });
+
+        const initialGrant = getVaultGrant(coreDb, grantId)!;
+        const initialPlan = getVaultInjectionPlan(coreDb, planId)!;
+        const initialReceipt = getVaultInjectionReceipt(coreDb, receiptId)!;
+        expect(initialGrant).toMatchObject({ status: 'active' });
+
+        // Crash after committing the reference revocation on excludedWorkspaceId, before cascading the grant UPDATE.
+        Atomics.store(gate, 1, 0);
+        Atomics.store(gate, 0, 3);
+        const outcome = await revokeVaultReference(coreDb, {
+          now: () => '2026-07-23T00:30:00.000Z',
+          referenceId,
+        }).then(
+          () => 'resolved',
+          (error: unknown) => error
+        );
+        expect(Atomics.load(gate, 1)).toBe(1);
+        expect(outcome).toBeInstanceOf(Error);
+
+        coreDb = await restart(coreDb);
+        expect(getVaultReference(coreDb, referenceId)?.status).toBe('revoked');
+        expect(getVaultGrant(coreDb, grantId)).toEqual(initialGrant);
+        expect(getVaultInjectionPlan(coreDb, planId)).toEqual(initialPlan);
+        expect(getVaultInjectionReceipt(coreDb, receiptId)).toEqual(initialReceipt);
+
+        // While excludedWorkspaceId is held for recovery, supply-repair must neither mutate it nor cascade from it.
+        const unavailable = await getControlStoreWorkerClient().vault(coreDb, 'supply-repair', {
+          excludedWorkspaceIds: [excludedWorkspaceId],
+        });
+        expect(unavailable).toEqual([]);
+        expect(getVaultGrant(coreDb, grantId)).toEqual(initialGrant);
+        expect(getVaultInjectionPlan(coreDb, planId)).toEqual(initialPlan);
+        expect(getVaultInjectionReceipt(coreDb, receiptId)).toEqual(initialReceipt);
+
+        // Once readmitted (no longer excluded), supply-repair completes the grant and Core cascade.
+        await getControlStoreWorkerClient().vault(coreDb, 'supply-repair', {});
+        expect(getVaultGrant(coreDb, grantId)).toEqual({ ...initialGrant, status: 'revoked' });
+        expect(getVaultInjectionPlan(coreDb, planId)).toEqual({
+          ...initialPlan,
+          status: 'revoked',
+        });
+        expect(getVaultInjectionReceipt(coreDb, receiptId)).toEqual({
+          ...initialReceipt,
+          revocationStatus: 'stale-session',
+        });
       } finally {
         Atomics.store(gate, 0, 0);
         await shutdownControlStoreWorkerClient();
