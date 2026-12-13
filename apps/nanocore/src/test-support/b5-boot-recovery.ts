@@ -77,7 +77,7 @@ export interface BootWalkFault {
 }
 
 /** Statement text that the Assistant walk's active-Turn navigation read issues. */
-export const ACTIVE_TURN_SQL = "status IN ('pending','running') LIMIT 1";
+export const ACTIVE_TURN_SQL = "status IN ('Queued', 'Running', 'Waiting', 'Cancelling') LIMIT 1";
 /** Statement text of one Turn's Item or event page read, such as its transcript. */
 export const TURN_ENTRIES_SQL =
   'FROM control_product_entries WHERE kind=? AND turn_id=? AND sequence>?';
