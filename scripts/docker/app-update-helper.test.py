@@ -5163,19 +5163,41 @@ class GettingStartedConversionTests(unittest.TestCase):
                     "\ufeff#BOM_HASH=kept",
                     "EMPTY=",
                     "EQUALS=a=b=c \"'$PATH #not-a-comment  \t",
-                    "UNIT\x1cSEP=ascii-us",
                     "MAX=" + ("x" * (DOCKER_ENV_FILE_MAX_RECORD_BYTES - len("MAX="))),
                 ]
-                image_env = list(RecordingEffects()._container_payload()["Config"]["Env"])
+                image_env = [
+                    "OPENKIT_CORE_MODE=server",
+                    "OPENKIT_BIND_HOST=127.0.0.1",
+                    "OPENKIT_TLS_CERT_FILE=/run/openkit-secrets/native.crt",
+                    "OPENKIT_TLS_KEY_FILE=/run/openkit-secrets/native.key",
+                ]
                 _config, effects, code, result = self.convert(
                     module, Path(tmp), container_env_extra=entries, image_env=image_env
                 )
                 self.assertEqual(code, 0, result)
                 create_index = next(index for index, call in enumerate(effects.calls) if call[:2] == ["docker", "create"])
                 captured = next(item for item in effects.env_file_calls if item["callIndex"] == create_index)
-                self.assertTrue(captured["data"].startswith(b"#\n"))
                 parsed = parse_docker_kvfile(captured["data"])
-                self.assertEqual(parsed[-len(entries):], entries)
+                self.assertEqual(parsed, entries)
+                self.assertTrue(captured["data"].startswith(b"#\n"))
+
+    def test_env_file_preserves_unit_separator_key_through_conversion(self) -> None:
+        module = load_helper()
+        with tempfile.TemporaryDirectory() as tmp:
+            entries = ["UNIT\x1cSEP=ascii-us"]
+            image_env = [
+                "OPENKIT_CORE_MODE=server",
+                "OPENKIT_BIND_HOST=127.0.0.1",
+                "OPENKIT_TLS_CERT_FILE=/run/openkit-secrets/native.crt",
+                "OPENKIT_TLS_KEY_FILE=/run/openkit-secrets/native.key",
+            ]
+            _config, effects, code, result = self.convert(
+                module, Path(tmp), container_env_extra=entries, image_env=image_env
+            )
+            self.assertEqual(code, 0, result)
+            create_index = next(index for index, call in enumerate(effects.calls) if call[:2] == ["docker", "create"])
+            captured = next(item for item in effects.env_file_calls if item["callIndex"] == create_index)
+            self.assertEqual(parse_docker_kvfile(captured["data"]), entries)
 
     def test_env_file_parser_rejects_boundary_entries_before_conversion_interruption(self) -> None:
         module = load_helper()
