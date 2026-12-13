@@ -1401,6 +1401,157 @@ fn w2_lifecycle_receiver_open_poll_close_and_lineage_guards() {
     });
 }
 
+/// R2/R7 scenario 4: a healthy Host continues reviewing and can both start
+/// and release an unrelated Sandbox during a real registry wait. The peer is
+/// an exchange observer; only the separate App test exercises Core's lease.
+#[cfg(target_os = "linux")]
+#[test]
+fn r7_h1_slow_pull_allows_independent_create_and_exact_stop() {
+    on_create_fixture_stack(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(slow_pull_overlap());
+    });
+}
+
+#[cfg(target_os = "linux")]
+async fn slow_pull_overlap() {
+    use crate::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
+    use tokio::time::Instant;
+    let delay = match std::env::var("OPENKIT_SLOW_PULL") {
+        Err(std::env::VarError::NotPresent) => Duration::ZERO,
+        Ok(value) if value == "1" => Duration::from_secs(75),
+        _ => panic!("set OPENKIT_SLOW_PULL=1 for H1 qualification"),
+    };
+    let root = S6Root::new("pull-overlap");
+    let (mut coordinator, mut gateway, _) =
+        physical_order_coordinator(&root, None, "pull-overlap").await;
+    let (entered, mut manifest) = tokio::sync::oneshot::channel();
+    let (digest, _registry_lock, _registry) =
+        crate::image_acquisition::session_registry(delay, entered).await;
+    let image_probe = root.0.join("image-probe");
+    fs::write(
+        &image_probe,
+        format!("#!/bin/sh\nprintf '%s\\n' '{digest}'\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&image_probe, fs::Permissions::from_mode(0o700)).unwrap();
+    coordinator.fixture_image_probe(image_probe);
+    let create = create_command_for(&coordinator, VECTOR_SBXI, VECTOR_SBXI, 1, "storage-one", 2);
+    let sandbox = standing(create, coordinator.physical_epoch());
+    let pull_id = "f1".repeat(32);
+    let pull = json!({
+        "kind":"image","id":pull_id,"want":"run",
+        "spec":{"operation":"acquire","imageReference":format!("ghcr.io/openkit/worker@{digest}")},
+    });
+    let elapsed = Arc::new(Mutex::new(Vec::new()));
+    let mut peer = CorePeer::start({
+        let elapsed = elapsed.clone();
+        let mut revision = 1;
+        move |seen, prior| {
+            if seen.path == "/worker-control/harness/poll" {
+                return Reply::Status(204);
+            }
+            elapsed.lock().unwrap().push(Instant::now());
+            if revision == 1 && manifest.try_recv().is_ok() {
+                revision = 2;
+            }
+            if revision == 2
+                && status(seen, VECTOR_SBXI).is_some_and(|s| s["phase"] == "running")
+                && prior
+                    .iter()
+                    .any(|s| s.path == "/worker-control/harness/poll")
+            {
+                revision = 3;
+            }
+            let mut objects = vec![pull.clone()];
+            if revision >= 2 {
+                objects.push(if revision == 2 {
+                    sandbox.clone()
+                } else {
+                    absent(sandbox.clone())
+                });
+            }
+            exchange(seen, revision, &objects)
+        }
+    })
+    .await;
+    let inputs = crate::tests::loopback_session_inputs(&root.0, &peer.url);
+    let start = Instant::now();
+    let host = crate::run_sessions_fixture(
+        inputs,
+        coordinator,
+        None,
+        start + crate::STARTUP_READINESS_HARD_LIMIT,
+    );
+    tokio::pin!(host);
+    let complete = tokio::time::timeout(delay + Duration::from_secs(20), async {
+        loop {
+            peer.version.changed().await.unwrap();
+            let log = peer.seen();
+            if log.iter().any(|seen| {
+                status(seen, &pull_id).is_some_and(|s| s["phase"] == "succeeded")
+                    && status(seen, VECTOR_SBXI).is_some_and(|s| s["proof"]["kind"] == "exact_stop")
+            }) {
+                return log;
+            }
+        }
+    });
+    let log = tokio::select! {
+        end = &mut host => panic!("Host ended during acquisition: {}", end.unwrap_err()),
+        outcome = complete => outcome.expect("pull and exact Stop must both settle"),
+    };
+    assert!(start.elapsed() >= delay);
+    assert!(log.iter().all(|seen| seen.connection == 0));
+    let inventories: Vec<_> = log
+        .iter()
+        .filter(|s| s.path.ends_with("/exchange"))
+        .collect();
+    for seen in &inventories {
+        assert_eq!(seen.body["health"]["status"], "healthy");
+        assert!(seen.body["health"]["ownerReviewLagMs"].as_u64().unwrap() <= 5000);
+        if let Some(image) = status(seen, &pull_id) {
+            assert_eq!(image["attempt"], 1);
+            if image["phase"] == "succeeded" {
+                assert_eq!(image["result"]["digest"], digest);
+            }
+        }
+    }
+    assert_eq!(
+        gateway
+            .calls()
+            .iter()
+            .filter(|(op, _, _)| op == "CreateSandbox")
+            .count(),
+        1
+    );
+    if !delay.is_zero() {
+        for phase in ["running", "absent"] {
+            assert!(
+                inventories.iter().any(|s| {
+                    status(s, VECTOR_SBXI).is_some_and(|v| v["phase"] == phase)
+                        && status(s, &pull_id).is_some_and(|v| v["phase"] == "attempting")
+                }),
+                "Sandbox did not reach {phase} during the registry wait"
+            );
+        }
+    }
+    let times = elapsed.lock().unwrap();
+    let max_gap = times
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .max()
+        .unwrap();
+    assert!(max_gap <= Duration::from_secs(10));
+    eprintln!(
+        "H1 overlap: delay={delay:?} inventories={} max_gap={max_gap:?}",
+        inventories.len()
+    );
+}
+
 enum PhysicalOrderGateway {
     Scripted(StockGatewayPeer),
     Stock(tokio::sync::mpsc::UnboundedReceiver<String>),
