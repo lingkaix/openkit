@@ -2427,6 +2427,25 @@ export async function executeGoalOperation<K extends GoalOperationId>(
       );
     }
   }
-  await services.wake?.(input.workspaceId, goalId);
+  try {
+    await services.wake?.(input.workspaceId, goalId);
+  } catch (error) {
+    const threadBusy =
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      (error as { readonly code?: unknown }).code === 'thread_busy';
+    if (!threadBusy) {
+      if (error instanceof Error && error.name === 'ControlStoreWorkerShutdownError')
+        console.warn(
+          'Goal Coordinator work refused during shutdown; inspect retained Turn on restart.'
+        );
+      else
+        console.error(
+          'Goal Coordinator background execution failed; inspect retained Turn.',
+          error
+        );
+    }
+  }
   return result;
 }
