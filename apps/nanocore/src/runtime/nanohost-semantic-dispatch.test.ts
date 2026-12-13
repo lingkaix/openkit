@@ -270,6 +270,41 @@ describe('authoritative NanoHost session dispatch', () => {
       await f.close();
     }
   });
+
+  it('rejects caller-created connection identities before readiness or route dispatch', async () => {
+    const authority = createNanoHostTransportSessionAuthority();
+    const routeHandler = vi.fn(async () => ({ status: 200 }));
+    const dispatch = createNanoHostSessionDispatch({
+      routeHandler,
+      sessionAuthority: authority,
+    } as Parameters<typeof createNanoHostSessionDispatch>[0]);
+    // A real admission exists, so the refusal is selective rather than vacuous; the
+    // caller-created identity below is a different object never bound through the listener.
+    authority.admit({
+      connectionGeneration: 1,
+      identityId: 'nanohost-dispatch',
+      physicalConnection: {},
+    });
+    const callerCreated = {};
+    const readiness = dispatch as unknown as {
+      readiness(physicalConnection: object, body: Uint8Array): Promise<void>;
+    };
+    await expect(
+      readiness.readiness(
+        callerCreated,
+        new TextEncoder().encode(JSON.stringify(testNanoHostReadiness(EPOCH_A, 1, 'b'.repeat(64))))
+      )
+    ).rejects.toThrow(/native|connection|authoritative|fenc/i);
+    await expect(
+      dispatch.route(callerCreated as never, {
+        body: new Uint8Array(),
+        credentialClass: 'worker-control',
+        family: 'worker-control',
+        path: '/worker-control/heartbeat',
+      })
+    ).rejects.toThrow(/connection|authoritative|fenc/i);
+    expect(routeHandler).not.toHaveBeenCalled();
+  });
 });
 
 describe('private native Login dispatch plumbing, not Core permission', () => {
