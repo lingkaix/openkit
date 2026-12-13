@@ -1,9 +1,13 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import Database from 'better-sqlite3';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { expect, it, vi } from 'vitest';
 import {
   getCommandRequestRecordFromDb,
@@ -11,7 +15,7 @@ import {
   readCommandRequestRecordsFromSqlite,
   vaultEpochFenceOccurrence,
 } from './command-request-records.js';
-import { openCoreDb } from './db.js';
+import { openCoreDb, serverStoragePath } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import type { NanoHostEpochInvalidation } from './nanohost-port.js';
@@ -32,6 +36,54 @@ vi.mock('node:worker_threads', async (load) => ({
   isMainThread: false,
 }));
 
+/** Opens the NanoHost native extension store for the Data Root and seeds the exact live target
+ * state that writer admission requires, mirroring what the admitted owner would have written. */
+function openSeededNanoHostPeer(
+  dataRoot: string,
+  target: {
+    readonly runtimeTargetId: string;
+    readonly deploymentId: string;
+    readonly physicalEpoch: string;
+    readonly generation: number;
+  }
+): Database.Database {
+  const path = serverStoragePath(dataRoot, 'nanohost');
+  mkdirSync(dirname(path), { recursive: true });
+  const sqlite = new Database(path);
+  sqlite.pragma('journal_mode = WAL');
+  sqlite.pragma('foreign_keys = ON');
+  migrate(drizzle(sqlite), {
+    migrationsFolder: fileURLToPath(new URL('../../drizzle/extensions/nanohost/', import.meta.url)),
+  });
+  seedLiveTarget(sqlite, target);
+  return sqlite;
+}
+
+/** Writes the exact current target row and its physical Epoch history entry. */
+function seedLiveTarget(
+  sqlite: Database.Database,
+  target: {
+    readonly runtimeTargetId: string;
+    readonly deploymentId: string;
+    readonly physicalEpoch: string;
+    readonly generation: number;
+  }
+): void {
+  sqlite
+    .prepare(
+      `INSERT OR REPLACE INTO nanohost_runtime_targets
+        (target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
+          ready, fresh_empty, physical_epoch, observed_at, slot_count, lifecycle_state)
+        VALUES (?, 'fixture-identity', ?, ?, 1, 1, 1, ?, '2026-11-20T00:00:00.000Z', 1, 'Online')`
+    )
+    .run(target.runtimeTargetId, target.deploymentId, target.generation, target.physicalEpoch);
+  sqlite
+    .prepare(
+      'INSERT OR IGNORE INTO nanohost_physical_epochs (deployment_id,runtime_target_id,physical_epoch) VALUES (?,?,?)'
+    )
+    .run(target.deploymentId, target.runtimeTargetId, target.physicalEpoch);
+}
+
 it('holds the exact no-Turn epoch census across immutable staging and opens only a disjoint writer', () => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-vault-epoch-'));
   let db = openCoreDb(root);
@@ -41,8 +93,10 @@ it('holds the exact no-Turn epoch census across immutable staging and opens only
       deploymentId: readDataRootLayoutMarker(root).deploymentId,
       runtimeTargetId: 'original-target',
       physicalEpoch: 'original-physical-epoch',
-      generation: 'original-connection-generation',
+      generation: '8',
     };
+    const nanoHost = openSeededNanoHostPeer(root, { ...placement, generation: 8 });
+    const nativeRead = { nanoHost: { core: db, native: nanoHost } };
     const createReference = () => {
       const referenceId = allocateEntityId('vault');
       db.sqlite.transaction(() =>
@@ -65,17 +119,21 @@ it('holds the exact no-Turn epoch census across immutable staging and opens only
       writerPlacement: typeof placement | null = placement
     ) =>
       db.sqlite.transaction(() =>
-        applyControlVault(db, {
-          kind: 'reference-writer',
-          record: {
-            action: 'delegate',
-            referenceId,
-            receiptId,
-            expectedVersion: 1,
-            expectedGeneration: 0,
-            ...(writerPlacement && { placement: writerPlacement }),
+        applyControlVault(
+          db,
+          {
+            kind: 'reference-writer',
+            record: {
+              action: 'delegate',
+              referenceId,
+              receiptId,
+              expectedVersion: 1,
+              expectedGeneration: 0,
+              ...(writerPlacement && { placement: writerPlacement }),
+            },
           },
-        })
+          nativeRead
+        )
       )();
     const abandon = (referenceId: string, receiptId: string) =>
       db.sqlite.transaction(() =>
@@ -149,15 +207,24 @@ it('holds the exact no-Turn epoch census across immutable staging and opens only
     expect(inspectNanoHostEpochFenceReceipt(db, complete, true)).toEqual({ state: 'absent' });
     expect(inspectNanoHostEpochFenceReceipt(db, stale, true)).toEqual({ state: 'conflict' });
     expect(fence(complete)).toEqual({ state: 'unknown' });
+    // The retired Epoch keeps refusing late writers while the target still carries it.
     expect(() => reserve(late, 'late-old-writer')).toThrow('Credential family is busy.');
     expect(() => reserve(late, 'unscoped-writer', null)).toThrow('Credential family is busy.');
-    expect(() =>
-      reserve(late, 'reconnected-writer', { ...placement, generation: 'new-generation' })
-    ).toThrow('Credential family is busy.');
+    // Once the successor Epoch boots, the admitted target carries it: same-Epoch claims and
+    // reconnected claims mismatch the live row, while the disjoint successor writer opens.
+    seedLiveTarget(nanoHost, {
+      runtimeTargetId: placement.runtimeTargetId,
+      deploymentId: placement.deploymentId,
+      physicalEpoch: 'new-physical-epoch',
+      generation: 9,
+    });
+    expect(() => reserve(late, 'reconnected-writer', { ...placement, generation: '9' })).toThrow(
+      'Credential family is busy.'
+    );
     expect(() =>
       reserve(successor, 'disjoint-writer', {
         ...placement,
-        generation: 'new-generation',
+        generation: '9',
         physicalEpoch: 'new-physical-epoch',
       })
     ).not.toThrow();
@@ -292,6 +359,8 @@ it('S4P W7 — revoking one Vault grant leaves an unrelated active grant unchang
     };
     const refOld = allocateEntityId('vault');
     const refNew = allocateEntityId('vault');
+    const nanoHost = openSeededNanoHostPeer(root, { ...placementOld, generation: 1 });
+    const nativeRead = { nanoHost: { core: db, native: nanoHost } };
     db.sqlite.transaction(() => {
       for (const id of [refOld, refNew]) {
         applyControlVault(db, {
@@ -305,28 +374,39 @@ it('S4P W7 — revoking one Vault grant leaves an unrelated active grant unchang
           },
         });
       }
-      applyControlVault(db, {
-        kind: 'reference-writer',
-        record: {
-          action: 'delegate',
-          referenceId: refOld,
-          receiptId: 'holder-old-epoch',
-          expectedVersion: 1,
-          expectedGeneration: 0,
-          placement: placementOld,
+      // The old-Epoch writer delegates while its physical Epoch is the live target row.
+      applyControlVault(
+        db,
+        {
+          kind: 'reference-writer',
+          record: {
+            action: 'delegate',
+            referenceId: refOld,
+            receiptId: 'holder-old-epoch',
+            expectedVersion: 1,
+            expectedGeneration: 0,
+            placement: placementOld,
+          },
         },
-      });
-      applyControlVault(db, {
-        kind: 'reference-writer',
-        record: {
-          action: 'delegate',
-          referenceId: refNew,
-          receiptId: 'holder-new-epoch',
-          expectedVersion: 1,
-          expectedGeneration: 0,
-          placement: placementNew,
+        nativeRead
+      );
+      // The successor Epoch boots before its writer delegates, exactly as the admitted owner advances.
+      seedLiveTarget(nanoHost, { ...placementNew, generation: 2 });
+      applyControlVault(
+        db,
+        {
+          kind: 'reference-writer',
+          record: {
+            action: 'delegate',
+            referenceId: refNew,
+            receiptId: 'holder-new-epoch',
+            expectedVersion: 1,
+            expectedGeneration: 0,
+            placement: placementNew,
+          },
         },
-      });
+        nativeRead
+      );
     })();
     const reserved = db.sqlite.transaction(() =>
       reserveVaultEpochFenceInDb(db, placementOld, true, () => true)
