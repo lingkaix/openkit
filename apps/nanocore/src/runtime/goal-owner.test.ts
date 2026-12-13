@@ -11,6 +11,7 @@ import {
 import { FsStore } from '../lib/store.js';
 import { createConversationService } from '../mode-entry-routes.js';
 import { createOperationInvocation } from '../operation-composition.js';
+import { OperationError } from '../operation-error.js';
 import { admitOperation } from '../operation-resolvers.js';
 import { createPendingRequestOperationImplementations } from '../pending-request-operations.js';
 import { closeRetrievalServices } from '../retrieval-service.js';
@@ -2428,6 +2429,108 @@ describe('Proposed Plan eligibility', () => {
       }
     }
   );
+
+  it('returns a committed Plan approval when post-commit wake loses the Turn race', async () => {
+    const f = await fixture();
+    try {
+      const plan = await f.propose();
+      const input = {
+        ...f.scope,
+        requestId: f.requestId(),
+        pendingRequestId: plan.pendingRequestId,
+        decision: 'granted' as const,
+      };
+      let wakeCalls = 0;
+      const approved = await executeGoalOperation(
+        'goal.plan.approve',
+        input,
+        f.human,
+        f.store,
+        f.db,
+        {
+          wake: async () => {
+            wakeCalls += 1;
+            throw new OperationError(
+              'thread_busy',
+              'Thread already has a nonterminal Turn. Wait for it to finish or interrupt it before submitting again.',
+              409
+            );
+          },
+        }
+      );
+      expect(wakeCalls).toBe(1);
+      expect(
+        approved.requests.find((request) => request.requestId === plan.pendingRequestId)
+      ).toMatchObject({
+        resolution: 'granted',
+        claim: 'unclaimed',
+        disposition: null,
+      });
+      const committed = await executeGoalOperation('goal.read', f.scope, f.human, f.store, f.db);
+      expect(approved).toEqual(committed);
+      const replay = await executeGoalOperation('goal.plan.approve', input, f.human, f.store, f.db);
+      expect(replay).toEqual(approved);
+    } finally {
+      f.db.sqlite.close();
+    }
+  });
+
+  it('wakes once for the committed grant after the busy Turn ends', async () => {
+    const f = await fixture();
+    try {
+      const plan = await f.propose();
+      const input = {
+        ...f.scope,
+        requestId: f.requestId(),
+        pendingRequestId: plan.pendingRequestId,
+        decision: 'granted' as const,
+      };
+      let wakeCalls = 0;
+      const wake = async () => {
+        wakeCalls += 1;
+        if (wakeCalls === 1)
+          throw new OperationError(
+            'thread_busy',
+            'Thread already has a nonterminal Turn. Wait for it to finish or interrupt it before submitting again.',
+            409
+          );
+        await considerGoal(f.store, f.db, f.scope.goalId);
+      };
+      f.store.startPendingRequestDelivery({
+        openWorkspace: (workspaceId) => openWorkspaceDb(f.root, workspaceId),
+        goalTerminal: async (turn) => {
+          if (turn.threadId === f.scope.threadId) await wake();
+        },
+      });
+      await executeGoalOperation('goal.plan.approve', input, f.human, f.store, f.db, {
+        wake,
+      }).catch((error: unknown) => {
+        if (!(error instanceof OperationError) || error.code !== 'thread_busy') throw error;
+      });
+      expect(wakeCalls).toBe(1);
+      const turnsBeforeTerminal = new Set(
+        f.store.listThreadTurns(f.scope.workspaceId, f.scope.threadId).map((turn) => turn.id)
+      );
+      await f.store.updateTurn(f.coordinator.coordinatorTurnId, {
+        status: 'completed',
+        completedAt: new Date().toISOString(),
+      });
+      expect(wakeCalls).toBe(2);
+      const admitted = f.store
+        .listThreadTurns(f.scope.workspaceId, f.scope.threadId)
+        .filter((turn) => !turnsBeforeTerminal.has(turn.id));
+      expect(admitted).toHaveLength(1);
+      expect(admitted[0]).toMatchObject({ agentId: 'goal-coordinator' });
+      expect(readPendingRequest(f.db.sqlite, plan.pendingRequestId)).toMatchObject({
+        resolution: 'granted',
+        claim: 'unclaimed',
+        delivery: 'frozen',
+        deliveryTurnId: admitted[0]!.id,
+      });
+    } finally {
+      f.db.sqlite.close();
+    }
+  });
 });
 
 describe('Public Goal command publication', () => {
