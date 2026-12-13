@@ -445,7 +445,10 @@ export function applyControlCoreSharing(
       invitations: [...snapshot.invitations],
     });
     if (input.mode === 'workspace' && input.targetWorkspaceId) {
-      const lifecycle = readWorkspaceLifecycle(db.sqlite, input.targetWorkspaceId);
+      const registry = getWorkspaceRegistryFact(db, input.targetWorkspaceId);
+      const lifecycle = registry
+        ? readWorkspaceLifecycle(db.sqlite, input.targetWorkspaceId)
+        : undefined;
       const snapshot =
         lifecycle &&
         (lifecycle.state === 'active' ||

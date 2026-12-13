@@ -3,6 +3,7 @@ import { setImmediate } from 'node:timers/promises';
 import { isMainThread } from 'node:worker_threads';
 import { compareCodeUnits, isEntityId } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
+import { eq } from 'drizzle-orm';
 import { ControlProductPreconditionError } from './control-product-writer.js';
 import {
   type CoreDb,
@@ -13,6 +14,7 @@ import {
   readWorkspaceLifecycle,
 } from './db.js';
 import { userDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { workspaceRegistry } from './schema/workspace-membership.js';
 import { releaseVaultReader, vaultHomeReader } from './vault-home-readers.js';
 
 export type { CoreDb };
@@ -32,7 +34,17 @@ export function vaultOrigin(core: CoreDb, owner: VaultOwner): VaultOrigin {
     return { scope, id: owner.userId, generation: 1 };
   if (scope === 'workspace' && isEntityId('ws', owner.workspaceId)) {
     const selected = readWorkspaceLifecycle(core.sqlite, owner.workspaceId);
-    if (selected && (selected.state !== 'active' || !selected.generation))
+    const registryStatus = selected
+      ? core.db
+          .select({ status: workspaceRegistry.status })
+          .from(workspaceRegistry)
+          .where(eq(workspaceRegistry.workspaceId, owner.workspaceId))
+          .get()?.status
+      : undefined;
+    if (
+      selected &&
+      (registryStatus !== 'active' || selected.state !== 'active' || !selected.generation)
+    )
       throw new ControlProductPreconditionError();
     return { scope, id: owner.workspaceId, generation: selected?.generation ?? 1 };
   }
@@ -100,8 +112,15 @@ function* vaultHomes(core: CoreDb): Generator<VaultOrigin> {
       continue;
     }
     const selected = readWorkspaceLifecycle(core.sqlite, id);
-    if (selected?.state === 'deleted') known.delete(id);
-    if (!selected || selected.state === 'active') {
+    const registryStatus = selected
+      ? core.db
+          .select({ status: workspaceRegistry.status })
+          .from(workspaceRegistry)
+          .where(eq(workspaceRegistry.workspaceId, id))
+          .get()?.status
+      : undefined;
+    if (selected?.state === 'deleted' || registryStatus === 'retired') known.delete(id);
+    if (!selected || (registryStatus === 'active' && selected.state === 'active')) {
       if (selected && !selected.generation) throw new ControlProductPreconditionError();
       count++;
       yield { scope: 'workspace', id, generation: selected?.generation ?? 1 };
