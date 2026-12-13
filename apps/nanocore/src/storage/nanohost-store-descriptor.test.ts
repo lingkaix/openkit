@@ -108,7 +108,7 @@ describe('NanoHost extension baseline', () => {
         const indexes = reader
           .prepare("SELECT name, sql FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL")
           .all() as Array<{ name: string; sql: string }>;
-        expect(indexes).toHaveLength(31);
+        expect(indexes).toHaveLength(30);
         expect(indexes).toContainEqual(
           expect.objectContaining({
             name: 'worker_retirement_coverage_original',

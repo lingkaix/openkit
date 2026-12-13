@@ -140,6 +140,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => targetId,
         readNativeStorage: () => storage,
+        readCoreDb: () => coreDb,
         onHealthySync: () => {},
         readSettledPreparedImage: async () => null,
         settlePreparedImage: async () => {},
@@ -209,22 +210,14 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       expect(sync3.objects).toHaveLength(1);
       expect(sync3.objects[0]).toMatchObject({ id: objectId, want: 'run' });
 
-      const stored = storage.owner.read((sqlite) =>
-        readNanoHostDesiredObject(sqlite, targetId, objectId)
-      );
-      expect(stored.state).toBe('ready');
-      if (stored.state === 'ready') {
-        expect(stored.value?.desiredRevision).toBe(firstRevision);
-        expect(stored.value?.lastStatus?.phase).toBe('attempting');
-        expect(stored.value?.lastStatus?.attempt).toBe(1);
-      }
+      const stored = readNanoHostDesiredObject(coreDb.sqlite, targetId, objectId);
+      expect(stored?.desiredRevision).toBe(firstRevision);
+      expect(stored?.lastStatus?.phase).toBe('attempting');
+      expect(stored?.lastStatus?.attempt).toBe(1);
 
       // Build input blob survived and matches the admitted bytes exactly once (FORMAT-03).
-      const blob = storage.owner.read((sqlite) => readNanoHostObjectBlob(sqlite, dockerfileDigest));
-      expect(blob.state).toBe('ready');
-      if (blob.state === 'ready') {
-        expect(blob.value).not.toBeNull();
-      }
+      const blob = readNanoHostObjectBlob(coreDb.sqlite, dockerfileDigest);
+      expect(blob).not.toBeNull();
     } finally {
       coreDb.sqlite.close();
     }
@@ -244,6 +237,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => targetId,
         readNativeStorage: () => storage,
+        readCoreDb: () => coreDb,
         onHealthySync: () => {},
         readSettledPreparedImage: async () => null,
         settlePreparedImage: async () => {},
@@ -287,6 +281,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => targetId,
         readNativeStorage: () => storage,
+        readCoreDb: () => coreDb,
         onHealthySync: () => {},
         readSettledPreparedImage: async () => null,
         settlePreparedImage: async () => {},
@@ -320,24 +315,16 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         dockerfileDigest,
       });
 
-      // Build input bytes survive the restart in durable nanohost_object_blobs.
-      const blob = storage.owner.read((sqlite) => readNanoHostObjectBlob(sqlite, dockerfileDigest));
-      expect(blob.state).toBe('ready');
-      if (blob.state === 'ready') {
-        expect(blob.value).not.toBeNull();
-      }
+      // Build input bytes survive the restart in durable host_object_blobs.
+      const blob = readNanoHostObjectBlob(coreDb.sqlite, dockerfileDigest);
+      expect(blob).not.toBeNull();
 
       // No repeated non-idempotent effect: the durable record still tracks the original attempt,
       // and the restarted Core never re-issues the object with a fresh revision.
-      const stored = storage.owner.read((sqlite) =>
-        readNanoHostDesiredObject(sqlite, targetId, objectId)
-      );
-      expect(stored.state).toBe('ready');
-      if (stored.state === 'ready') {
-        expect(stored.value?.desiredRevision).toBe(1);
-        expect(stored.value?.lastStatus?.attempt).toBe(1);
-        expect(stored.value?.settledAt).toBeNull();
-      }
+      const stored = readNanoHostDesiredObject(coreDb.sqlite, targetId, objectId);
+      expect(stored?.desiredRevision).toBe(1);
+      expect(stored?.lastStatus?.attempt).toBe(1);
+      expect(stored?.settledAt).toBeNull();
     } finally {
       coreDb.sqlite.close();
     }
@@ -357,6 +344,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => readiness.targetId,
         readNativeStorage: () => storage,
+        readCoreDb: () => coreDb,
         onHealthySync: () => {},
         readSettledPreparedImage: async () => null,
         settlePreparedImage: async () => {},
@@ -459,15 +447,14 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         exchange.exchange(physicalConnection, makeSync(4, staleSync.revision, []))
       ).rejects.toThrow(/omitted desired object/);
       expect(stopReceipts).toEqual([]);
-      const afterOmission = storage.owner.read((sqlite) =>
-        readNanoHostDesiredObject(sqlite, readiness.targetId, incarnationId)
+      const afterOmission = readNanoHostDesiredObject(
+        coreDb.sqlite,
+        readiness.targetId,
+        incarnationId
       );
-      expect(afterOmission.state).toBe('ready');
-      if (afterOmission.state === 'ready') {
-        expect(afterOmission.value?.want).toBe('absent');
-        expect(afterOmission.value?.settledAt).toBeNull();
-        expect(afterOmission.value?.forgottenAt).toBeNull();
-      }
+      expect(afterOmission?.want).toBe('absent');
+      expect(afterOmission?.settledAt).toBeNull();
+      expect(afterOmission?.forgottenAt).toBeNull();
 
       // Exact absence proof: only now the stop settles and want advances to forget.
       const proofSync = await exchange.exchange(
@@ -515,6 +502,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => readiness.targetId,
         readNativeStorage: () => storage,
+        readCoreDb: () => coreDb,
         onHealthySync: () => {
           leaseRenewals += 1;
         },
@@ -576,14 +564,9 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
 
       // No terminal status was ever reported, and the durable record shows no settlement:
       // the slow pull simply continues, with the lease alive.
-      const stored = storage.owner.read((sqlite) =>
-        readNanoHostDesiredObject(sqlite, readiness.targetId, objectId)
-      );
-      expect(stored.state).toBe('ready');
-      if (stored.state === 'ready') {
-        expect(stored.value?.settledAt).toBeNull();
-        expect(stored.value?.lastStatus?.phase).toBe('attempting');
-      }
+      const stored = readNanoHostDesiredObject(coreDb.sqlite, readiness.targetId, objectId);
+      expect(stored?.settledAt).toBeNull();
+      expect(stored?.lastStatus?.phase).toBe('attempting');
     } finally {
       coreDb.sqlite.close();
     }
@@ -603,6 +586,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => readiness.targetId,
         readNativeStorage: () => storage,
+        readCoreDb: () => coreDb,
         onHealthySync: () => {},
         readSettledPreparedImage: async () => null,
         settlePreparedImage: async () => {},
@@ -718,6 +702,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => readiness.targetId,
         readNativeStorage: () => storage,
+        readCoreDb: () => coreDb,
         onHealthySync: () => {},
         readSettledPreparedImage: async () => null,
         settlePreparedImage: async () => {},
@@ -776,14 +761,9 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       ).rejects.toThrow(/unavailable/);
 
       // No re-admit and no re-run: exactly one durable object exists, still the original spec.
-      const stored = storage.owner.read((sqlite) =>
-        readNanoHostDesiredObject(sqlite, readiness.targetId, objectId)
-      );
-      expect(stored.state).toBe('ready');
-      if (stored.state === 'ready') {
-        expect(stored.value?.want).toBe('run');
-        expect(stored.value?.settledAt).toBeNull();
-      }
+      const stored = readNanoHostDesiredObject(coreDb.sqlite, readiness.targetId, objectId);
+      expect(stored?.want).toBe('run');
+      expect(stored?.settledAt).toBeNull();
 
       // The Host cannot complete the import without bytes and reports an explicit failure.
       // Core consumes it to an explicit terminal state — never a success.
@@ -802,15 +782,10 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       );
       expect(sync1.objects[0]).toMatchObject({ id: objectId });
 
-      const terminal = storage.owner.read((sqlite) =>
-        readNanoHostDesiredObject(sqlite, readiness.targetId, objectId)
-      );
-      expect(terminal.state).toBe('ready');
-      if (terminal.state === 'ready') {
-        // Explicit terminal: settled with the failed status — never reported success.
-        expect(terminal.value?.settledAt).not.toBeNull();
-        expect(terminal.value?.lastStatus?.phase).toBe('failed');
-      }
+      const terminal = readNanoHostDesiredObject(coreDb.sqlite, readiness.targetId, objectId);
+      // Explicit terminal: settled with the failed status — never reported success.
+      expect(terminal?.settledAt).not.toBeNull();
+      expect(terminal?.lastStatus?.phase).toBe('failed');
     } finally {
       coreDb.sqlite.close();
     }
@@ -829,6 +804,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => readiness.targetId,
         readNativeStorage: () => storage,
+        readCoreDb: () => coreDb,
         onHealthySync: () => {},
         readSettledPreparedImage: async () => null,
         settlePreparedImage: async () => {},
@@ -925,6 +901,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => readiness.targetId,
         readNativeStorage: () => storage,
+        readCoreDb: () => coreDb,
         onHealthySync: () => {},
         readSettledPreparedImage: async () => null,
         settlePreparedImage: async () => {},
@@ -996,6 +973,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => readiness.targetId,
         readNativeStorage: () => activeStorage as typeof storage,
+        readCoreDb: () => coreDb,
         onHealthySync: () => {},
         readSettledPreparedImage: async () => null,
         settlePreparedImage: async () => {},
@@ -1029,22 +1007,20 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       const before = exchange.readDesiredObject('host-1', incarnationId);
       expect(before?.want).toBe('run');
 
-      // The native census read becomes UNAVAILABLE (not empty): the read cannot say
-      // anything about which Sandboxes are live.
-      const realRead = storage.owner.read.bind(storage.owner);
+      // The separate rebuild path (`reconcileDurableDesiredObjects`) is deleted: unavailable
+      // native reads cannot trigger any census-based withdrawal of a live Sandbox in core.sqlite.
       activeStorage = {
         ...storage,
         owner: {
           ...storage.owner,
-          read: (fn: (sqlite: unknown) => unknown) =>
-            String(fn).includes('DurableReconcileSnapshot')
-              ? { state: 'unavailable', owner: 'nanohost', reason: 'test-injected read failure' }
-              : realRead(fn as never),
+          read: () => ({
+            state: 'unavailable',
+            owner: 'nanohost',
+            reason: 'test-injected read failure',
+          }),
         },
       };
-      const reconciled = await exchange.reconcileDurableDesiredObjects('host-1');
-      // Contract: reconciliation must fail closed — an unknown census withdraws nothing.
-      expect(reconciled.withdrawn).toBe(0);
+      expect('reconcileDurableDesiredObjects' in exchange).toBe(false);
       expect(exchange.readDesiredObject('host-1', incarnationId)?.want).toBe('run');
     } finally {
       coreDb.sqlite.close();
@@ -1064,6 +1040,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => readiness.targetId,
         readNativeStorage: () => storage,
+        readCoreDb: () => coreDb,
         onHealthySync: () => {},
         readSettledPreparedImage: async () => null,
         settlePreparedImage: async () => {},
@@ -1142,6 +1119,7 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => readiness.targetId,
         readNativeStorage: () => storage,
+        readCoreDb: () => coreDb,
         onHealthySync: () => {},
         readSettledPreparedImage: async () => null,
         settlePreparedImage: async () => {},

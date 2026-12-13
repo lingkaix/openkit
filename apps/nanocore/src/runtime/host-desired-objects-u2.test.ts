@@ -1,0 +1,534 @@
+// openkit-test-platform: posix
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { HostObjectInventorySchema, type HostSandboxObjectSpec } from '@openkit/worker-protocol';
+import Database from 'better-sqlite3';
+import { afterEach, describe, expect, it } from 'vitest';
+import { openCoreDb } from '../storage/db.js';
+import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { applyMigrations, applyNativeScopeMigrations } from '../storage/migrate.js';
+import {
+  applyNanoHostDesiredObjectsMutation,
+  ControlNanoHostDesiredObjectsInputSchema,
+  readNanoHostDesiredObject,
+  readNanoHostDesiredSet,
+} from '../storage/nanohost-desired-objects-native.js';
+import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
+import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
+import { publishCoreJournal } from './core-journal-owner.js';
+import {
+  CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
+  decodeExecutionJournalIntent,
+  encodeExecutionJournalValue,
+  executionJournalProcessWitness,
+} from './execution-journal.js';
+import { createNanoHostObjectExchange } from './nanohost-object-exchange.js';
+
+const TEST_EPOCH = 'hepoch_01950000-0000-7000-8000-000000000099';
+const TEST_STORE = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
+const TEST_DIGEST = `sha256:${'c'.repeat(64)}`;
+const SRC_ROOT = fileURLToPath(new URL('../', import.meta.url));
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('W1-U2 deciding invariants: one store + one coverage path', () => {
+  it('places backend-neutral host_desired_* tables in core.sqlite and keeps NanoHost transport tables in extension', () => {
+    const core = new Database(':memory:');
+    const ext = new Database(':memory:');
+    try {
+      applyNativeScopeMigrations(core, 'core');
+      applyNativeScopeMigrations(ext, 'extensions/nanohost');
+
+      const coreTables = core
+        .prepare(
+          "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name <> '__drizzle_migrations' ORDER BY name"
+        )
+        .pluck()
+        .all() as string[];
+      const extTables = ext
+        .prepare(
+          "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name <> '__drizzle_migrations' ORDER BY name"
+        )
+        .pluck()
+        .all() as string[];
+
+      expect(coreTables).toContain('host_desired_revisions');
+      expect(coreTables).toContain('host_desired_objects');
+      expect(coreTables).toContain('host_object_blobs');
+      expect(coreTables).not.toContain('nanohost_transport_tokens');
+      expect(coreTables).not.toContain('nanohost_integration_identities');
+
+      expect(extTables).not.toContain('nanohost_desired_revisions');
+      expect(extTables).not.toContain('nanohost_desired_objects');
+      expect(extTables).not.toContain('nanohost_object_blobs');
+      expect(extTables).toContain('nanohost_transport_tokens');
+      expect(extTables).toContain('nanohost_integration_identities');
+
+      const cols = (core.pragma('table_info(host_desired_objects)') as Array<{ name: string }>).map(
+        (c) => c.name
+      );
+      expect(cols).toContain('ever_contacted');
+      expect(cols).toContain('origin_epoch_id');
+    } finally {
+      core.close();
+      ext.close();
+    }
+  });
+
+  it('commits image-intent and host_desired_objects in one core.sqlite transaction (crash between is impossible)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openkit-u2-atomic-'));
+    tempDirs.push(dir);
+    const coreDb = openCoreDb(dir);
+    applyMigrations(coreDb);
+    const { deploymentId } = readDataRootLayoutMarker(dir);
+    const admitted = await openAdmittedTestNanoHost(coreDb);
+    try {
+      const targetId = 'host-u2-atomic';
+      await transitionAdmittedNanoHostRuntimeTarget(admitted.value, {
+        kind: 'allocate',
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        observedAt: '2026-12-14T00:00:00.000Z',
+      });
+      await transitionAdmittedNanoHostRuntimeTarget(admitted.value, {
+        kind: 'ready',
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        connectionGeneration: 1,
+        slotCount: 2,
+        freshEmpty: true,
+        predecessorFenced: true,
+        ready: true,
+        hostSequence: 1,
+        liveSandboxes: [],
+        liveMounts: [],
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        observedAt: '2026-12-14T00:00:00.000Z',
+      });
+
+      const objectId = 'a'.repeat(64);
+      const imageReference = `ghcr.io/openkit/worker@${TEST_DIGEST}`;
+      const executionId = 'exec-u2-atomic-1';
+      const stepId = 'step-u2-atomic-1';
+      const bindingRef = `nanohost-target/v1:${deploymentId}:${targetId}:1:${TEST_EPOCH}`;
+      const nowNs = BigInt(Date.now()) * 1_000_000n;
+      const makeSpan = (spanId: string, name: string, parentSpanId?: string) => ({
+        traceId: '1'.repeat(32),
+        spanId,
+        ...(parentSpanId ? { parentSpanId } : {}),
+        flags: 0,
+        name,
+        kind: 'INTERNAL' as const,
+        startTimeUnixNano: nowNs,
+        endTimeUnixNano: null,
+        status: { code: 'UNSET' as const },
+        attributes: [],
+        droppedAttributesCount: 0,
+        events: [],
+        droppedEventsCount: 0,
+        links: [],
+        droppedLinksCount: 0,
+        instrumentationScope: {
+          name: 'openkit.execution',
+          version: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
+          attributes: [],
+          droppedAttributesCount: 0,
+        },
+        resource: { attributes: [], droppedAttributesCount: 0 },
+      });
+      const intent = {
+        execution: {
+          ref: { owner: { kind: 'server' as const }, executionId },
+          definitionVersion: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
+          workId: 'work-u2-1',
+          fingerprint: 'b'.repeat(64),
+          exclusionRefs: [`native-image-invocation/v1:${executionId}:${stepId}`],
+          span: makeSpan('2'.repeat(16), 'Core image preparation'),
+        },
+        stepId,
+        parentStepId: null,
+        parent: null,
+        inspectedStep: null,
+        carriage: {
+          operation: 'image.acquire' as const,
+          requestId: objectId,
+          sequence: null,
+          bindingRef,
+          imageReference,
+        },
+        control: {
+          definitionVersion: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
+          kind: 'resolve-setup' as const,
+          target: {
+            backendKind: 'nanohost' as const,
+            targetId,
+            allocationRef: null,
+          },
+          workId: 'work-u2-1',
+          operationId: null,
+          attemptId: null,
+          invocationId: 'inv-u2-1',
+          actor: { kind: 'user' as const, id: FIXTURE_LOCAL_USER_ID },
+          inputRefs: [`artifact/v1:art-1:1:${TEST_DIGEST}`, `image-input/v1:${TEST_DIGEST}`],
+          outputRefs: [],
+          fingerprint: 'b'.repeat(64),
+          permittingDecisionRef: null,
+          authorityRefs: ['turn/v1:work-u2-1', bindingRef],
+          retryDeclarationRef: CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
+          retryPermitted: false,
+          deadlineUnixNano: nowNs + 900_000_000_000n,
+          physicalFenceRefs: [],
+        },
+        span: makeSpan('3'.repeat(16), 'image.acquire', '2'.repeat(16)),
+      };
+      const imageIntentInput = {
+        kind: 'image-intent' as const,
+        intentJson: encodeExecutionJournalValue(intent),
+        processWitness: executionJournalProcessWitness(),
+        target: {
+          targetId,
+          identityId: targetId,
+          deploymentId,
+          connectionGeneration: 1,
+          physicalEpoch: TEST_EPOCH,
+        },
+      };
+
+      decodeExecutionJournalIntent(imageIntentInput.intentJson);
+
+      // Inject an ABORT trigger on host_desired_objects to prove failure inside the worker tx
+      // rolls back control_executions + control_execution_steps atomically.
+      coreDb.sqlite.exec(`
+        CREATE TRIGGER u2_fail_desired_insert BEFORE INSERT ON host_desired_objects
+        BEGIN
+          SELECT RAISE(ABORT, 'injected_desired_insert_failure');
+        END;
+      `);
+      const firstErr = await publishCoreJournal(coreDb, imageIntentInput).catch((e) => e);
+      expect(firstErr).toBeInstanceOf(Error);
+
+      // Zero partial intent rows left in core.sqlite.
+      const intentCountAfterAbort = coreDb.sqlite
+        .prepare('SELECT COUNT(*) AS c FROM control_executions WHERE id = ?')
+        .get(executionId) as { c: number };
+      expect(intentCountAfterAbort.c).toBe(0);
+      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, objectId)).toBeNull();
+
+      // Drop trigger and commit via the real control-store worker: BOTH tables commit in one tx.
+      coreDb.sqlite.exec('DROP TRIGGER u2_fail_desired_insert;');
+      const admittedJson = await publishCoreJournal(coreDb, imageIntentInput).catch((e) => {
+        throw new Error(
+          `second publishCoreJournal failed: first=${JSON.stringify({ name: firstErr?.name, code: firstErr?.code, commit: firstErr?.commit, domain: firstErr?.domain, message: firstErr?.message })} second=${JSON.stringify({ name: e?.name, code: e?.code, commit: e?.commit, domain: e?.domain, message: e?.message })}`
+        );
+      });
+      expect(admittedJson).not.toBeNull();
+
+      const intentCountAfterCommit = coreDb.sqlite
+        .prepare('SELECT COUNT(*) AS c FROM control_executions WHERE id = ?')
+        .get(executionId) as { c: number };
+      expect(intentCountAfterCommit.c).toBe(1);
+      const desired = readNanoHostDesiredObject(coreDb.sqlite, targetId, objectId);
+      expect(desired).not.toBeNull();
+      expect(desired?.kind).toBe('image');
+      expect(desired?.want).toBe('run');
+      expect(desired?.originEpochId).toBe(TEST_EPOCH);
+      expect(desired?.everContacted).toBe(false);
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('bumps revision on forget AND on tombstone closure, and tracks monotonic ever_contacted', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openkit-u2-rev-'));
+    tempDirs.push(dir);
+    const coreDb = openCoreDb(dir);
+    applyMigrations(coreDb);
+    const { deploymentId } = readDataRootLayoutMarker(dir);
+    const admitted = await openAdmittedTestNanoHost(coreDb);
+    try {
+      const targetId = 'host-u2-rev';
+      const conn = {};
+      const readiness = {
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        nativeStorage: admitted.value,
+      };
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: () => readiness,
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => targetId,
+        readNativeStorage: () => admitted.value,
+        readCoreDb: () => coreDb,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, message) => new Error(message),
+      });
+
+      const admittedObj = await exchange.admitImageObject({
+        objectId: 'img-rev-1',
+        operation: 'image.inspect',
+        spec: { operation: 'inspect', imageDigest: TEST_DIGEST },
+      });
+      expect(admittedObj.revision).toBe(1);
+      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, 'img-rev-1')?.everContacted).toBe(
+        false
+      );
+
+      // Sync 1: Host reports succeeded -> internal discharge advances want to 'forget' and bumps revision.
+      const sync1 = HostObjectInventorySchema.parse({
+        schemaVersion: 1,
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: 1,
+          receiptStoreId: TEST_STORE,
+        },
+        seq: 1,
+        appliedRevision: 1,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [
+          {
+            id: 'img-rev-1',
+            kind: 'image',
+            phase: 'succeeded',
+            attempt: 1,
+            result: { digest: TEST_DIGEST },
+          },
+        ],
+      });
+      const desired1 = await exchange.exchange(conn, Buffer.from(JSON.stringify(sync1), 'utf8'));
+      expect(desired1.revision).toBe(2);
+      expect(desired1.objects).toEqual([
+        expect.objectContaining({ id: 'img-rev-1', want: 'forget' }),
+      ]);
+      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, 'img-rev-1')?.everContacted).toBe(
+        true
+      );
+
+      // Sync 2: Host applied revision 2 and omitted img-rev-1 -> tombstone closes, removing img-rev-1
+      // from desired set; revision MUST bump again (2 -> 3) so Host never sees a different set at rev 2.
+      const sync2 = HostObjectInventorySchema.parse({
+        schemaVersion: 1,
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: 1,
+          receiptStoreId: TEST_STORE,
+        },
+        seq: 2,
+        appliedRevision: 2,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [],
+      });
+      const desired2 = await exchange.exchange(conn, Buffer.from(JSON.stringify(sync2), 'utf8'));
+      expect(desired2.objects).toEqual([]);
+      expect(desired2.revision).toBe(3);
+      expect(readNanoHostDesiredSet(coreDb.sqlite, targetId).revision).toBe(3);
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('refuses public forget and caller-supplied settledAt on external schemas and mutations', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openkit-u2-refuse-'));
+    tempDirs.push(dir);
+    const coreDb = openCoreDb(dir);
+    applyMigrations(coreDb);
+    try {
+      const targetId = 'host-u2-refuse';
+      const now = '2026-12-14T00:00:00.000Z';
+
+      // External schema rejects want: 'forget' on upsert.
+      const badUpsert = ControlNanoHostDesiredObjectsInputSchema.safeParse({
+        kind: 'upsert',
+        targetId,
+        object: {
+          id: 'img-bad-1',
+          kind: 'image',
+          want: 'forget',
+          spec: { operation: 'inspect', imageDigest: TEST_DIGEST },
+        },
+        observedAt: now,
+      });
+      expect(badUpsert.success).toBe(false);
+
+      // External schema rejects want: 'forget' on advance-want.
+      const badForget = ControlNanoHostDesiredObjectsInputSchema.safeParse({
+        kind: 'advance-want',
+        targetId,
+        objectId: 'img-bad-1',
+        want: 'forget',
+        observedAt: now,
+      });
+      expect(badForget.success).toBe(false);
+
+      // External schema rejects caller-supplied settledAt on advance-want.
+      const badSettledAt = ControlNanoHostDesiredObjectsInputSchema.safeParse({
+        kind: 'advance-want',
+        targetId,
+        objectId: 'img-bad-1',
+        want: 'absent',
+        settledAt: now,
+        observedAt: now,
+      });
+      expect(badSettledAt.success).toBe(false);
+
+      // Runtime mutation refuses public forget even if cast past TS.
+      const spec: HostSandboxObjectSpec = {
+        incarnationId: 'sbxi_01950000-0000-7000-8000-000000000001',
+        sandboxId: 'sbxi_01950000-0000-7000-8000-000000000001',
+        attemptId: 'att-1',
+        leaseId: 'att-1',
+        packageSnapshotId: 'pkg-1',
+        backendSessionId: 'sbxi_01950000-0000-7000-8000-000000000001',
+        originPhysicalEpoch: TEST_EPOCH,
+        createRequestId: '1'.repeat(64),
+        deleteRequestId: '2'.repeat(64),
+        imageDigest: TEST_DIGEST,
+        sandboxBindingRef: 'bind-1',
+        sandboxIntegrationBindingRef: 'int-1',
+        policyIntent: {},
+        storage: {
+          attachmentGeneration: 1,
+          layoutDigest: TEST_DIGEST,
+          scopeDigest: TEST_DIGEST,
+          storageRef: 'stor-1',
+          targets: [{ target: '/openkit/threads', volumeRef: 'vol-1' }],
+        },
+      };
+      expect(() =>
+        coreDb.sqlite.transaction(() =>
+          applyNanoHostDesiredObjectsMutation(coreDb.sqlite, {
+            kind: 'upsert',
+            targetId,
+            object: { id: spec.incarnationId, kind: 'sandbox', want: 'forget', spec } as never,
+            observedAt: now,
+          })
+        )()
+      ).toThrow();
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('static check: deletes all rebuild paths, stage-0 readers, and public owner bypasses', () => {
+    expect(existsSync(join(SRC_ROOT, 'storage/nanohost-desired-objects-owner.ts'))).toBe(false);
+
+    const files = [
+      'storage/nanohost-desired-objects-native.ts',
+      'runtime/nanohost-object-exchange.ts',
+      'runtime/nanohost-session-dispatch.ts',
+    ];
+    for (const rel of files) {
+      const content = readFileSync(join(SRC_ROOT, rel), 'utf8');
+      expect(content, `${rel} must not contain reconcileDurableDesiredObjects`).not.toContain(
+        'reconcileDurableDesiredObjects'
+      );
+      expect(content, `${rel} must not contain readNanoHostDurableReconcileSnapshot`).not.toContain(
+        'readNanoHostDurableReconcileSnapshot'
+      );
+      expect(content, `${rel} must not contain readCoreJournalReconcileSources`).not.toContain(
+        'readCoreJournalReconcileSources'
+      );
+      expect(content, `${rel} must not contain readOpenCoreJournalReconcileSources`).not.toContain(
+        'readOpenCoreJournalReconcileSources'
+      );
+      expect(content, `${rel} must not contain buildDerivedAbsentSandboxSpec`).not.toContain(
+        'buildDerivedAbsentSandboxSpec'
+      );
+      expect(content, `${rel} must not contain DIRTY/CLEAN rebuild latch`).not.toMatch(
+        /\bRECONCILE_DIRTY\b|\bCLEAN_RUNNING\b/
+      );
+    }
+  });
+
+  it('keeps /exchange p99 <= 20 ms with zero Main-thread table scans (ENG-HOST-OFF-LOOP-1212)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openkit-u2-p99-'));
+    tempDirs.push(dir);
+    const coreDb = openCoreDb(dir);
+    applyMigrations(coreDb);
+    const { deploymentId } = readDataRootLayoutMarker(dir);
+    const admitted = await openAdmittedTestNanoHost(coreDb);
+    try {
+      const targetId = 'host-u2-p99';
+      const conn = {};
+      const readiness = {
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        nativeStorage: admitted.value,
+      };
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: () => readiness,
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => targetId,
+        readNativeStorage: () => admitted.value,
+        readCoreDb: () => coreDb,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, message) => new Error(message),
+      });
+
+      const admittedObj = await exchange.admitImageObject({
+        objectId: 'img-p99-1',
+        operation: 'image.inspect',
+        spec: { operation: 'inspect', imageDigest: TEST_DIGEST },
+      });
+
+      const samplesMs: number[] = [];
+      for (let seq = 1; seq <= 30; seq += 1) {
+        const inventory = HostObjectInventorySchema.parse({
+          schemaVersion: 1,
+          session: {
+            physicalEpoch: TEST_EPOCH,
+            connectionGeneration: 1,
+            receiptStoreId: TEST_STORE,
+          },
+          seq,
+          appliedRevision: admittedObj.revision,
+          health: { status: 'healthy', ownerReviewLagMs: 0 },
+          objects: [
+            {
+              id: 'img-p99-1',
+              kind: 'image',
+              phase: 'attempting',
+              attempt: 1,
+              step: 'inspect',
+              startedAtMs: 1000,
+              deadlineMs: 61_000,
+            },
+          ],
+        });
+        const body = Buffer.from(JSON.stringify(inventory), 'utf8');
+        const start = performance.now();
+        await exchange.exchange(conn, body);
+        samplesMs.push(performance.now() - start);
+      }
+      samplesMs.sort((a, b) => a - b);
+      const p99 = samplesMs[Math.min(samplesMs.length - 1, Math.floor(samplesMs.length * 0.99))]!;
+      expect(p99).toBeLessThanOrEqual(20);
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+});

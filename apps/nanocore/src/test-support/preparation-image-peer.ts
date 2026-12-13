@@ -174,6 +174,7 @@ export function preparationImagePeer(
     readFallbackTargetId: () => targetId,
     onHealthySync() {},
     readNativeStorage: storage,
+    readCoreDb: () => core,
     createNotEnqueuedError: (_op, _id, message) => new Error(message),
     async admitCoreImageJournal({ objectId }) {
       return {

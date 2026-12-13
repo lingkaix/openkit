@@ -18,7 +18,7 @@ import {
   type NanoHostObjectExchange,
 } from '../runtime/nanohost-object-exchange.js';
 import type { NanoHostSessionEffectRequest } from '../runtime/nanohost-session-dispatch.js';
-import { openCoreDb } from '../storage/db.js';
+import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
 import {
@@ -31,13 +31,22 @@ const MODELED_RECEIPT_STORE_ID = 'b'.repeat(64);
 const DEFAULT_MODELED_PHYSICAL_EPOCH = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
 
 const tempRoots: string[] = [];
+const openCoreDbs: CoreDb[] = [];
 let exitCleanupRegistered = false;
 
-function registerTempRootCleanup(dir: string): void {
+function registerTempRootCleanup(dir: string, coreDb?: CoreDb): void {
   tempRoots.push(dir);
+  if (coreDb) openCoreDbs.push(coreDb);
   if (exitCleanupRegistered) return;
   exitCleanupRegistered = true;
   process.once('exit', () => {
+    for (const db of openCoreDbs) {
+      try {
+        db.sqlite.close();
+      } catch {
+        // Best-effort cleanup of test-support SQLite handles on process exit.
+      }
+    }
     for (const root of tempRoots) {
       try {
         rmSync(root, { recursive: true, force: true });
@@ -213,6 +222,7 @@ export function createRealBackedModeledNanoHostExchange(
   const allocatedTargets = new Set<string>();
 
   let storage: AdmittedNanoHostTransportStorage | undefined;
+  let coreDb: CoreDb | undefined;
   let deploymentId = 'modeled-deployment';
   let storageInit: Promise<AdmittedNanoHostTransportStorage> | undefined;
 
@@ -245,12 +255,12 @@ export function createRealBackedModeledNanoHostExchange(
     if (!storageInit) {
       storageInit = (async () => {
         const dir = mkdtempSync(join(tmpdir(), 'openkit-modeled-nh-'));
-        registerTempRootCleanup(dir);
-        const coreDb = openCoreDb(dir);
-        applyMigrations(coreDb);
+        const openedCore = openCoreDb(dir);
+        registerTempRootCleanup(dir, openedCore);
+        applyMigrations(openedCore);
         deploymentId = readDataRootLayoutMarker(dir).deploymentId;
-        const admitted = await openAdmittedTestNanoHost(coreDb);
-        coreDb.sqlite.close();
+        const admitted = await openAdmittedTestNanoHost(openedCore);
+        coreDb = openedCore;
         storage = admitted.value;
         return storage;
       })();
@@ -279,6 +289,7 @@ export function createRealBackedModeledNanoHostExchange(
     readCurrentReadiness: () => currentReadiness(),
     readFallbackTargetId: () => activeTargetId,
     readNativeStorage: () => storage,
+    readCoreDb: () => coreDb,
     onHealthySync: () => {},
     readSettledPreparedImage: async () => null,
     settlePreparedImage: async () => {},
@@ -371,15 +382,9 @@ export function createRealBackedModeledNanoHostExchange(
       await ensureStorage(targetId);
       return realExchange.upsertDesiredObject(targetId, object, settlementMeta, blob);
     },
-    async advanceDesiredWant(targetId, objectId, want, settledAt, settlementMetaPatch) {
+    async advanceDesiredWant(targetId, objectId, want, settlementMetaPatch) {
       await ensureStorage(targetId);
-      return realExchange.advanceDesiredWant(
-        targetId,
-        objectId,
-        want,
-        settledAt,
-        settlementMetaPatch
-      );
+      return realExchange.advanceDesiredWant(targetId, objectId, want, settlementMetaPatch);
     },
     readDesiredObject(targetId, objectId) {
       if (!storage) return null;
@@ -388,10 +393,6 @@ export function createRealBackedModeledNanoHostExchange(
     readDesiredSet(targetId) {
       if (!storage) return { revision: 0, objects: [] };
       return realExchange.readDesiredSet(targetId);
-    },
-    async reconcileDurableDesiredObjects(targetId) {
-      await ensureStorage(targetId);
-      return realExchange.reconcileDurableDesiredObjects(targetId);
     },
     async waitForObjectStatus(targetId, objectId, predicate, signal) {
       await ensureStorage(targetId);

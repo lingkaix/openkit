@@ -493,30 +493,26 @@ export function nextStockExchangeSeq(
     readonly connectionGeneration: number;
   }
 ): number {
-  const lastSeq = readAdmittedTestNanoHost(coreDb, (sqlite) => {
-    const row = sqlite
-      .prepare(
-        `SELECT last_sync_seq AS lastSyncSeq, last_sync_epoch AS lastSyncEpoch, last_sync_generation AS lastSyncGeneration
-         FROM nanohost_desired_revisions
-         WHERE target_id = ?`
-      )
-      .get(target.targetId) as
-      | {
-          lastSyncSeq: number | null;
-          lastSyncEpoch: string | null;
-          lastSyncGeneration: number | null;
-        }
-      | undefined;
-    if (
-      row &&
-      row.lastSyncEpoch === target.physicalEpoch &&
-      row.lastSyncGeneration === target.connectionGeneration &&
-      typeof row.lastSyncSeq === 'number'
-    ) {
-      return row.lastSyncSeq;
-    }
-    return 0;
-  });
+  const row = coreDb.sqlite
+    .prepare(
+      `SELECT last_sync_seq AS lastSyncSeq, last_sync_epoch AS lastSyncEpoch, last_sync_generation AS lastSyncGeneration
+       FROM host_desired_revisions
+       WHERE target_id = ?`
+    )
+    .get(target.targetId) as
+    | {
+        lastSyncSeq: number | null;
+        lastSyncEpoch: string | null;
+        lastSyncGeneration: number | null;
+      }
+    | undefined;
+  const lastSeq =
+    row &&
+    row.lastSyncEpoch === target.physicalEpoch &&
+    row.lastSyncGeneration === target.connectionGeneration &&
+    typeof row.lastSyncSeq === 'number'
+      ? row.lastSyncSeq
+      : 0;
   return lastSeq + 1;
 }
 
