@@ -211,13 +211,17 @@ export interface RebindWorkspaceVaultReferenceInput {
  *
  * @param coreDb Open Core database handle.
  * @param referenceId Vault reference id.
+ * @param only Restrict the read to a known owner. Without one, absence requires a complete search.
  * @returns Vault reference record, or null.
  */
 export function getVaultReference(
   coreDb: CoreDb,
-  referenceId: string
+  referenceId: string,
+  only?: VaultOwner
 ): VaultReferenceRecord | null {
-  const row = vaultRow(coreDb, referenceById, referenceId);
+  const row = only
+    ? vaultRows(coreDb, referenceById, [referenceId], only)[0]
+    : vaultRow(coreDb, referenceById, referenceId);
   return row ? mapVaultReferenceRow(row as unknown as VaultReferenceRow) : null;
 }
 

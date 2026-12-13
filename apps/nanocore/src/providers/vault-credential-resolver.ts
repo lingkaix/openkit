@@ -79,7 +79,7 @@ export function createVaultProviderCredentialResolver(
  * Creates the live credential-presence predicate without resolving Vault material or recording use.
  *
  * @param input Dispatch's same non-Vault fallback and optional Core reference authority.
- * @returns Whether an explicit reference has a usable fallback value or active Vault metadata.
+ * @returns Whether an explicit reference has a usable fallback value or active server Vault metadata.
  */
 export function createProviderCredentialConfigured(input: {
   readonly coreDb?: CoreDb;
@@ -93,7 +93,7 @@ export function createProviderCredentialConfigured(input: {
     return Boolean(
       referenceId &&
         input.coreDb &&
-        getVaultReference(input.coreDb, referenceId)?.status === 'active'
+        getVaultReference(input.coreDb, referenceId, { ownerScope: 'server' })?.status === 'active'
     );
   };
 }

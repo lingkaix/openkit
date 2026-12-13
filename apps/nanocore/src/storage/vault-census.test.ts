@@ -10,6 +10,7 @@ import { expect, it, onTestFinished } from 'vitest';
 import { refuseScope } from '../bootstrap/readiness.js';
 import { SimulatedTurnExecutor } from '../lib/simulator.js';
 import { OperationError } from '../operation-error-core.js';
+import { createProviderCredentialConfigured } from '../providers/vault-credential-resolver.js';
 import {
   openAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
@@ -237,6 +238,25 @@ it('relocates a warm reference without transferring its grant or falling back to
     referenceId: ref.referenceId,
   });
   expect(() => getVaultReference(core, ref.referenceId)).toThrow(ControlProductPreconditionError);
+});
+
+it('checks Provider presence only in the server Vault while a Workspace is held', async () => {
+  const core = fixture(a, b);
+  const server = await createVaultReference(core, {
+    ...metadata,
+    ownerScope: 'server',
+    referenceId: allocateEntityId('vault'),
+  });
+  const tenant = await publish(core, a);
+  await warm(core);
+  refuseScope(core.dataRoot, { scope: 'workspace', id: b, check: 'database' });
+  const absent = allocateEntityId('vault');
+  const configured = createProviderCredentialConfigured({ coreDb: core, fallback: () => null });
+  expect(() => getVaultReference(core, absent)).toThrow(unavailable);
+  expect(() => listVaultReferences(core)).toThrow(unavailable);
+  expect(configured(`vault://${server.referenceId}`)).toBe(true);
+  expect(configured(`vault://${tenant.referenceId}`)).toBe(false);
+  expect(configured(`vault://${absent}`)).toBe(false);
 });
 
 it('refuses a cold ambiguous reference instead of choosing the first available owner', async () => {
