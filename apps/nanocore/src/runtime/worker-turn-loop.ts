@@ -40,7 +40,6 @@ import {
   type WorkerCheckpointRecord,
 } from './worker-checkpoints.js';
 import { workerTurnStageForStopReason } from './worker-stage.js';
-import { acceptedWorkerFinalCloseoutHold } from './worker-turn-failure.js';
 
 /** Materializes one acknowledged checkpoint on a scoped read-only handle before the next effect or await. */
 function readWorkerCheckpoint(
@@ -289,7 +288,6 @@ export async function runWorkerTurnLoop(
   let admissionObserved = false;
   let closeoutFailed = false;
   let closeoutFailure: unknown;
-  let heldTurn: WorkerTurnLoopAwaitWorkerResult | undefined;
 
   try {
     const started = await Promise.resolve()
@@ -367,41 +365,24 @@ export async function runWorkerTurnLoop(
       )
       .catch((error: unknown) => {
         if (!admissionObserved) throw error;
-        // A lost release reply can leave the Task Stopping after its Turn was sealed.
+        // Finish the checkpoint only when the original Task already committed success.
         const task = readWorkspaceTaskForTurn(
           input.workspaceDb.dataRoot,
           input.workspaceId,
           turn.turnId
         );
-        const launchId =
-          readWorkerCheckpoint(input.workspaceDb, input.workspaceId, input.threadId, turn.turnId)
-            ?.workerSessionId ?? null;
-        if (task?.state === 'Stopping' && acceptedWorkerFinalCloseoutHold(error)) {
-          const sealed = input.store.getTurn(input.workspaceId, input.threadId, turn.turnId);
-          if (
-            task.target_terminal !== 'Completed' ||
-            task.terminalReason !== 'completed' ||
-            !launchId ||
-            sealed.status !== 'completed' ||
-            input.store.getTurnLineage(sealed)?.launchId !== launchId
-          )
-            throw error;
-          // Save only Turn evidence. The original error still owns release and prevents collection.
-          heldTurn = {
-            stopReason: 'completed',
-            itemIds: sealed.items.map((item) => item.id),
-            artifactIds: sealed.items.flatMap((item) =>
-              item.type === 'artifact-reference' ? [item.artifactId] : []
-            ),
-          };
-        } else if (
+        if (
           task?.state !== 'Completed' ||
           task.terminalReceiptKey !== `task-terminal:${task.taskId}`
         )
           throw error;
         closeoutFailed = true;
         closeoutFailure = error;
-        return { workerSessionId: launchId };
+        return {
+          workerSessionId:
+            readWorkerCheckpoint(input.workspaceDb, input.workspaceId, input.threadId, turn.turnId)
+              ?.workerSessionId ?? null,
+        };
       });
     workerSessionId =
       readWorkerCheckpoint(input.workspaceDb, input.workspaceId, input.threadId, turn.turnId)
@@ -414,13 +395,11 @@ export async function runWorkerTurnLoop(
       );
     }
 
-    const worker =
-      heldTurn ??
-      (await input.awaitWorker({
-        turnId: turn.turnId,
-        prepared,
-        workerSessionId,
-      }));
+    const worker = await input.awaitWorker({
+      turnId: turn.turnId,
+      prepared,
+      workerSessionId,
+    });
     if (closeoutFailed && workerTurnStageForStopReason(worker.stopReason) !== 'completed')
       throw closeoutFailure;
     const stopDecision = shouldStopAfterTurn({
