@@ -1826,7 +1826,10 @@ mod tests {
         );
         let inv2 = kernel.snapshot_inventory(130).unwrap();
         assert_eq!(inv2.health.status, HostHealthStatus::Ending);
-        assert_eq!(inv2.health.cause.as_deref(), Some("desired_revision_conflict"));
+        assert_eq!(
+            inv2.health.cause.as_deref(),
+            Some("desired_revision_conflict")
+        );
     }
 
     #[test]
