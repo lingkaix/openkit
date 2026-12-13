@@ -1748,6 +1748,26 @@ mod tests {
         assert_eq!(starts(&resumed), ["next"]);
     }
 
+    fn start_exec_id(actions: &[KernelAction], object: &str) -> u64 {
+        actions
+            .iter()
+            .find_map(|action| match action {
+                KernelAction::StartObject { id, attempt, .. } if id == object => Some(*attempt),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing Start for {object}: {actions:?}"))
+    }
+
+    fn stop_exec_id(actions: &[KernelAction], object: &str) -> u64 {
+        actions
+            .iter()
+            .find_map(|action| match action {
+                KernelAction::StopObject { id, attempt, .. } if id == object => Some(*attempt),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing Stop for {object}: {actions:?}"))
+    }
+
     // Keep the public work and termination decisions, ignoring only Sync notifications.
     fn work_actions(mut actions: Vec<KernelAction>) -> Vec<KernelAction> {
         actions.retain(|action| !matches!(action, KernelAction::SendExchange));
@@ -1798,9 +1818,10 @@ mod tests {
             ]
         };
         let absent = desired_event(2, withdraw());
+        let create_id = start_exec_id(&start, &original.id);
         let finish = KernelEvent::ExecutorFinished {
             id: original.id.clone(),
-            attempt: 1,
+            attempt: create_id,
             outcome,
         };
         let (first, second) = if absent_first {
@@ -1822,18 +1843,19 @@ mod tests {
         }
         assert!(
             matches!(actions.as_slice(), [KernelAction::StopObject {
-                id, kind: HostObjectKind::Sandbox, spec, attempt: 1, ..
-            }] if id == &original.id && spec == &original.spec),
+                id, kind: HostObjectKind::Sandbox, spec, attempt, ..
+            }] if id == &original.id && spec == &original.spec && *attempt > create_id),
             "A1: expected one exact Stop or Epoch end after Create cancellation, got {actions:?}"
         );
 
         // A real Stop with an unknown result still owns its slot and volume.
         // The successor must wait even with a free slot; of two independent
         // writers only one can start. Repeating Absent must not send Stop twice.
+        let stop_id = stop_exec_id(&actions, &original.id);
         let stopped = kernel.decide(
             KernelEvent::ExecutorFinished {
                 id: original.id,
-                attempt: 1,
+                attempt: stop_id,
                 outcome: uncertain_effect("sandbox.delete"),
             },
             300_004,
@@ -2008,10 +2030,11 @@ mod tests {
             "A2: four active inspections; a fifth executor exceeds slots + 2: {full:?}"
         );
         assert!(queued.is_empty(), "no place for Stop or e: {queued:?}");
+        let create_id = start_exec_id(&admitted, &sandbox.id);
         assert!(
             matches!(first.as_slice(), [KernelAction::StopObject {
-                id, kind: HostObjectKind::Sandbox, spec, attempt: 1, ..
-            }] if id == &sandbox.id && spec == &sandbox.spec),
+                id, kind: HostObjectKind::Sandbox, spec, attempt, ..
+            }] if id == &sandbox.id && spec == &sandbox.spec && *attempt > create_id),
             "first free executor belongs to the exact Stop, not e: {first:?}"
         );
         let second = work_actions(kernel.decide(completed("b"), 6));
@@ -2092,11 +2115,13 @@ mod tests {
                 },
             },
         };
-        // Neither the stale run nor another attempt's completion releases the writer.
+        let create_id = start_exec_id(&admitted, &running.id);
+        let stop_id = stop_exec_id(&stopping, &running.id);
+        // Neither the stale run nor the earlier Create's completion releases the writer.
         assert!(starts(&kernel.decide(desired_event(1, vec![running.clone()]), 4)).is_empty());
-        assert!(starts(&kernel.decide(proof(2), 5)).is_empty());
+        assert!(starts(&kernel.decide(proof(create_id), 5)).is_empty());
         // Admission order, not object name or order in the latest snapshot.
-        assert_eq!(starts(&kernel.decide(proof(1), 6)), ["z-first"]);
+        assert_eq!(starts(&kernel.decide(proof(stop_id), 6)), ["z-first"]);
     }
 
     #[test]
@@ -2146,14 +2171,11 @@ mod tests {
             desired_event(3, vec![sandbox_obj("live", "held", Absent), next]),
             4,
         );
-        assert!(
-            stop.iter()
-                .any(|a| matches!(a, KernelAction::StopObject { id, .. } if id == "live"))
-        );
+        let stop_id = stop_exec_id(&stop, "live");
         let uncertain = kernel.decide(
             KernelEvent::ExecutorFinished {
                 id: "live".into(),
-                attempt: 1,
+                attempt: stop_id,
                 outcome: ExecutorOutcome::Unknown {
                     what: "stop".into(),
                     inspection: "required".into(),
@@ -2816,14 +2838,11 @@ mod tests {
             ),
             50,
         );
-        assert!(stop_actions.iter().any(
-            |a| matches!(a, KernelAction::StopObject { id, attempt: 1, .. } if id == "sbxi_1")
-        ));
-
+        let stop_id = stop_exec_id(&stop_actions, "sbxi_1");
         kernel.decide(
             KernelEvent::ExecutorFinished {
                 id: "sbxi_1".to_string(),
-                attempt: 1,
+                attempt: stop_id,
                 outcome: ExecutorOutcome::Absent {
                     proof: HostObjectAbsenceProof::ExactStop {
                         incarnation_id: "sbxi_1".to_string(),
@@ -2987,9 +3006,7 @@ mod tests {
             ),
             25,
         );
-        assert!(stop_actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::StopObject { id, .. } if id == "sbxi_vol")));
+        let stop_id = stop_exec_id(&stop_actions, "sbxi_vol");
         assert!(!stop_actions
             .iter()
             .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "purge-1")));
@@ -2998,7 +3015,7 @@ mod tests {
         let after_stop = kernel.decide(
             KernelEvent::ExecutorFinished {
                 id: "sbxi_vol".to_string(),
-                attempt: 1,
+                attempt: stop_id,
                 outcome: ExecutorOutcome::Absent {
                     proof: HostObjectAbsenceProof::ExactStop {
                         incarnation_id: "sbxi_vol".to_string(),
