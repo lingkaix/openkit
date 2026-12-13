@@ -23,9 +23,7 @@ import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import type { NanoHostHarnessResult } from './nanohost-harness.js';
 import type { AllocateNanoHostRuntimeTargetConnectionGenerationInput } from './nanohost-runtime-target.js';
 import {
-  type CreateNanoHostSessionDispatchInput,
   createNanoHostSessionDispatch,
-  type NanoHostSessionEffectRequest,
   registerNanoHostSessionEffectRoutes,
   registerNanoHostSessionSemanticRoutes,
 } from './nanohost-session-dispatch.js';
@@ -45,27 +43,6 @@ function allocateDispatchTarget(
   return fixture.transition({ kind: 'allocate', targetId, identityId, deploymentId, observedAt });
 }
 
-function createFixtureDispatch(input: CreateNanoHostSessionDispatchInput) {
-  const dispatch = createNanoHostSessionDispatch(input);
-  const effect = dispatch.effect;
-  dispatch.effect = (
-    request: object | NanoHostSessionEffectRequest,
-    carried?: NanoHostSessionEffectRequest
-  ) => {
-    if (carried) return effect(request, carried);
-    const original = request as NanoHostSessionEffectRequest;
-    return effect({
-      ...original,
-      beforeDelivery:
-        original.beforeDelivery ??
-        (() => () => {
-          original.signal?.throwIfAborted();
-        }),
-    });
-  };
-  return dispatch;
-}
-
 async function privateLoginDispatchFixture(
   options: Pick<
     Parameters<typeof registerNanoHostSessionSemanticRoutes>[0],
@@ -81,7 +58,7 @@ async function privateLoginDispatchFixture(
   const coreDb = openCoreDb(root);
   const nativeStorage = options.withNativeStorage?.(nanoHost.storage) ?? nanoHost.storage;
   const authority = createNanoHostTransportSessionAuthority();
-  const dispatch = createFixtureDispatch({ coreDb, sessionAuthority: authority });
+  const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
   const target = {
     deploymentId: 'private-login',
     identityId: 'private-login',
