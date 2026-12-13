@@ -1116,6 +1116,7 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
 
                 let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
                 coordinator.fixture_invalidation_reports(&root.0);
+                coordinator.fixture_empty_stop_daemon(&root.0);
                 coordinator.fixture_image_probe(docker_stub);
                 let mut w1_layout = stored_layout();
                 w1_layout.targets = vec![
@@ -1126,7 +1127,10 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
                 let w1_uid = w1_layout.uid;
                 let w1_gid = w1_layout.gid;
                 coordinator.fixture_storage_layout = Some(w1_layout);
-                let (sdk, gateway) = start_stock_gateway_peer(GatewayFaultConfig::default()).await;
+                let (sdk, gateway) = start_stock_gateway_peer(GatewayFaultConfig {
+                    drive_initial_shim_poll: true,
+                    ..Default::default()
+                }).await;
                 coordinator.fixture_gateway(sdk);
                 let host_epoch = coordinator.physical_epoch().to_owned();
 
@@ -1165,13 +1169,11 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
                 let volumes_root = root.0.join("volumes");
                 let observed: Value = loop {
                     let next_line = tokio::select! {
-                        _res = &mut host => {
-                            tokio::time::timeout(Duration::from_secs(15), lines.next_line())
-                                .await
-                                .expect("timed out waiting for Core sandbox.create observation after host decode")
-                                .unwrap()
-                                .expect("Core observation JSON line")
-                        }
+                        // W1 HOST-SYNC-BUSY: overlapping Native writes are not a terminal
+                        // refusal. Observe the actual Host disposition before the peer times out.
+                        res = &mut host => panic!(
+                            "W1: Host ended before Core observation: {}", res.unwrap_err()
+                        ),
                         line = tokio::time::timeout(Duration::from_secs(20), lines.next_line()) => {
                             line.expect("timed out waiting for Core sandbox.create observation")
                                 .unwrap()
@@ -1241,15 +1243,12 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
                     break msg;
                 };
                 drop(child);
+                assert_eq!(observed["event"], "create-observed");
                 let wire_create = &observed["wireCreatePayload"];
-                let wire_sbxi = wire_create
-                    .get("incarnationId")
-                    .or_else(|| wire_create.get("sandboxIncarnationId"))
-                    .or_else(|| wire_create.get("sbxi"))
-                    .and_then(Value::as_str);
+                let wire_sbxi = wire_create.get("incarnationId").and_then(Value::as_str);
                 assert!(
                     wire_sbxi.is_some_and(|v| v.starts_with("sbxi_") && v.len() == 41),
-                    "S6 W1: real Core sandbox.create must carry canonical sbxi_<uuidv7> before provider contact, got payload={wire_create}"
+                    "S6 W1: real Core sandbox.create must carry canonical sbxi_<uuidv7> before provider contact"
                 );
                 assert!(
                     host_epoch.starts_with("hepoch_"),
