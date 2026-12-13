@@ -4041,7 +4041,7 @@ export function createConversationService({
           );
         } else if (acceptedTarget.kind === 'running-worker') {
           const session = listResidentWorkers(coreDb!, workspaceId)
-            .filter((row) => row.occupied && row.state === 'claimed')
+            .filter((row) => row.state === 'claimed')
             .find(
               (candidate) =>
                 candidate.threadId &&

@@ -1566,8 +1566,8 @@ export function queueNanoHostHarnessOperation(
         original.bindingId !== command.body.harnessHandleId ||
         input.operation !== (original.kind === 'join' ? 'session.open' : 'session.inspect') ||
         (original.kind === 'join' &&
-          original.requestedSession !== null &&
-          (!resume?.digest || original.requestedSession !== `sha256:${resume.digest}`)) ||
+          resume != null &&
+          (!resume.digest || original.requestedSession !== `sha256:${resume.digest}`)) ||
         !input.participantClaim ||
         input.participantClaim.attemptId !== original.attemptId ||
         commandInputHash({ body: command.body, participantClaim: input.participantClaim }) !==

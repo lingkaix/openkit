@@ -6,7 +6,7 @@ import {
 } from '../storage/control-store-checkpoints.js';
 import { workspaceDbPath } from '../storage/fs-layout.js';
 import { readSingleFileSnapshot } from '../storage/lifecycle-commit-p03.js';
-import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
+import { readMaterializationLaunch, readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import { readPublishedTurnRun } from '../storage/work-turn-admission-read.js';
 
 export type { InterruptedWorkerRetryDecision } from '../storage/control-store-checkpoints.js';
@@ -634,6 +634,11 @@ export function recoverWorkerCheckpointStopReason(
       (!run || attempt.attemptId === run.reservation.attemptId)
   );
   const attempt = attempts[0];
+  const selfCheckFallback =
+    process.env.OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR === '1' &&
+    attempt !== undefined &&
+    attempt.bindingRef === `attempt-binding:${attempt.attemptId}` &&
+    readMaterializationLaunch(workspaceDb.sqlite, checkpoint.turnId) === checkpoint.workerSessionId;
   if (
     attempts.length !== 1 ||
     !attempt ||
@@ -642,7 +647,10 @@ export function recoverWorkerCheckpointStopReason(
       (run.reservation.attemptId !== attempt.attemptId ||
         run.launch.packageSnapshotId !== attempt.inputRef ||
         run.launch.launchId !== checkpoint.workerSessionId)) ||
-    (!run && attempt.backendId === 'nanohost' && attempt.disposition === 'accepted')
+    (!run &&
+      !selfCheckFallback &&
+      attempt.backendId === 'nanohost' &&
+      attempt.disposition === 'accepted')
   ) {
     throw workerCheckpointProofRefusal('Worker checkpoint has no exact execution attempt.');
   }

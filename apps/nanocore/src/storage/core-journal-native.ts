@@ -136,6 +136,7 @@ import {
 import {
   getWorkerBackendSession,
   getWorkerBackendSessionByPackage,
+  listWorkerBackendSessions,
   markWorkerBackendWorkspaceHandoffComplete,
   readNanoHostCreatorForSession,
   readNanoHostOriginalPlacement,
@@ -6380,10 +6381,18 @@ function readRetirementInspectionStop(
   releaseAttemptId: string | undefined
 ) {
   if (!releaseAttemptId) {
-    const attempt = requireSchedulerExecutionAttempt(core, creator.attemptId);
-    if (attempt.phase !== 'closed' || attempt.bindingRef !== creator.sandboxBindingRef) return null;
-    const retained = readConsumedIdleDelete(core, creator, creator);
-    return retained && { stop: retained.result, observer: retained.observer };
+    for (const candidate of listWorkerBackendSessions(owner)) {
+      if (
+        candidate.sandboxBindingRef !== creator.sandboxBindingRef ||
+        readNanoHostCreatorForSession(owner, candidate)?.attemptId !== creator.attemptId
+      )
+        continue;
+      const attempt = requireSchedulerExecutionAttempt(core, candidate.attemptId);
+      if (attempt.phase !== 'closed' || attempt.bindingRef !== creator.sandboxBindingRef) continue;
+      const retained = readConsumedIdleDelete(core, candidate, creator);
+      if (retained) return { stop: retained.result, observer: retained.observer };
+    }
+    return null;
   }
 
   const member = getWorkerBackendSession(owner, releaseAttemptId);
