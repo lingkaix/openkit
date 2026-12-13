@@ -16,7 +16,6 @@ pub const OBJECT_SCHEMA_VERSION: u32 = 1;
 pub const MAX_SNAPSHOT_BYTES: usize = 524_288;
 pub const MAX_OBJECTS: usize = 64;
 pub const EXCHANGE_INTERVAL_MS: u64 = 5_000;
-pub const OWNER_REVIEW_MAX_INTERVAL_MS: u64 = 5_000;
 pub const CANCEL_JOIN_GRACE_MS: u64 = 15_000;
 
 /// Class deadlines in milliseconds (must match `docs/core/nanohost-object-contract.json`).

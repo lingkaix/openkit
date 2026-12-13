@@ -8,9 +8,9 @@ use crate::object_contract::{
     CANCEL_JOIN_GRACE_MS, DEADLINE_SANDBOX_RELEASE_MS, EXCHANGE_INTERVAL_MS, FailureResidue,
     HostDesiredSet, HostHealth, HostHealthStatus, HostInventorySession, HostObjectAbsenceProof,
     HostObjectInventory, HostObjectKind, HostObjectStatus, HostObjectWant, MAX_OBJECTS,
-    OBJECT_SCHEMA_VERSION, OWNER_REVIEW_MAX_INTERVAL_MS, canonical_json_string, class_deadline_ms,
-    parse_image_spec, parse_sandbox_spec, parse_storage_spec, parse_transfer_spec,
-    required_pools_for_object, spec_operation_tag,
+    OBJECT_SCHEMA_VERSION, canonical_json_string, class_deadline_ms, parse_image_spec,
+    parse_sandbox_spec, parse_storage_spec, parse_transfer_spec, required_pools_for_object,
+    spec_operation_tag,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -106,6 +106,7 @@ pub enum KernelAction {
         create_request_id: String,
         delete_request_id: String,
     },
+    #[allow(dead_code)]
     EndGeneration {
         reason: &'static str,
     },
@@ -133,6 +134,7 @@ enum ReleasingState {
     CancellingAttempt {
         exec_id: u64,
         grace_deadline_ms: u64,
+        unjoined: bool,
     },
     /// S8 (T15/T17/T19): Sandbox Stop queued in Stop-first FIFO waiting for slots + 2 capacity.
     StopQueued {
@@ -148,9 +150,13 @@ enum ReleasingState {
     CancellingStopRunning {
         exec_id: u64,
         grace_deadline_ms: u64,
+        unjoined: bool,
     },
     /// S10b (T22 from S8): queued Sandbox Stop passed release_deadline_ms; dequeued, waiting grace.
-    CancellingStopQueued { grace_deadline_ms: u64 },
+    CancellingStopQueued {
+        grace_deadline_ms: u64,
+        unjoined: bool,
+    },
 }
 
 impl ReleasingState {
@@ -162,7 +168,9 @@ impl ReleasingState {
             | Self::CancellingStopRunning {
                 grace_deadline_ms, ..
             }
-            | Self::CancellingStopQueued { grace_deadline_ms } => grace_deadline_ms,
+            | Self::CancellingStopQueued {
+                grace_deadline_ms, ..
+            } => grace_deadline_ms,
             Self::StopQueued {
                 release_deadline_ms,
                 ..
@@ -219,6 +227,15 @@ enum ObjectPhaseState {
     /// S6a (T11/T16/T25): ambiguous primary/runtime state before any Stop has settled (Sandbox standing_pools held, I2/I3).
     UnknownPreRelease {
         attempt: u64,
+        what: String,
+        inspection: String,
+        detail: Option<Value>,
+    },
+    /// T14: cancelled attempt did not join within cancelJoinGraceMs; surfaces wire `unknown`
+    /// while keeping all resource claims and `exec_id` pinned until the task exits.
+    UnknownCancelUnjoined {
+        attempt: u64,
+        exec_id: u64,
         what: String,
         inspection: String,
         detail: Option<Value>,
@@ -324,6 +341,13 @@ impl ManagedObject {
                 inspection,
                 detail,
             }
+            | ObjectPhaseState::UnknownCancelUnjoined {
+                attempt,
+                what,
+                inspection,
+                detail,
+                ..
+            }
             | ObjectPhaseState::UnknownReleaseFailed {
                 attempt,
                 what,
@@ -420,11 +444,6 @@ impl HostKernel {
         let lag_ms = now_ms.saturating_sub(self.last_review_at_ms);
         let (status, cause) = if let Some(ending) = self.ending_cause {
             (HostHealthStatus::Ending, Some(ending.to_string()))
-        } else if lag_ms > OWNER_REVIEW_MAX_INTERVAL_MS {
-            (
-                HostHealthStatus::Ending,
-                Some("owner_review_missed".to_string()),
-            )
         } else {
             (HostHealthStatus::Healthy, None)
         };
@@ -516,17 +535,10 @@ impl HostKernel {
                 }
             }
             KernelEvent::Tick => {
-                // Missed owner review (> 5 s) ends the Host generation (R7).
-                if now_ms.saturating_sub(self.last_review_at_ms) > OWNER_REVIEW_MAX_INTERVAL_MS {
-                    self.end_generation("owner_review_missed", &mut actions);
-                    return actions;
-                }
+                // Late ticks process overdue deadlines without ending the Host generation.
                 self.last_review_at_ms = now_ms;
                 // G6: T12/T14/T22/T23 deadline sweeps run exclusively on Tick.
                 self.check_deadlines(now_ms, &mut actions);
-                if self.generation_ended {
-                    return actions;
-                }
                 self.schedule(now_ms, &mut actions);
                 if self.connected
                     && !self.exchange_in_flight
@@ -656,6 +668,9 @@ impl HostKernel {
     fn verify_matching_exec(obj: &ManagedObject, exec_id: u64) -> Option<MatchedExec> {
         match &obj.phase {
             ObjectPhaseState::Attempting {
+                exec_id: active, ..
+            }
+            | ObjectPhaseState::UnknownCancelUnjoined {
                 exec_id: active, ..
             }
             | ObjectPhaseState::Releasing {
@@ -963,6 +978,7 @@ impl HostKernel {
                 exec_id: u64,
                 grace_deadline_ms: u64,
                 emit_cancel: bool,
+                unjoined: bool,
             },
             EnqueueSandboxStop {
                 attempt: u64,
@@ -993,8 +1009,22 @@ impl HostKernel {
                         exec_id: *exec_id,
                         grace_deadline_ms,
                         emit_cancel,
+                        unjoined: false,
                     }
                 }
+                (
+                    kind,
+                    ObjectPhaseState::UnknownCancelUnjoined {
+                        attempt, exec_id, ..
+                    },
+                ) => WithdrawalPlan::CancelAttempt {
+                    kind,
+                    attempt: *attempt,
+                    exec_id: *exec_id,
+                    grace_deadline_ms: now_ms,
+                    emit_cancel: false,
+                    unjoined: true,
+                },
                 // I3: Every Sandbox that left Queued (Running, Failed with ANY residue including
                 // FailureResidue::None, or UnknownPreRelease) unconditionally enqueues Stop.
                 (
@@ -1047,15 +1077,21 @@ impl HostKernel {
                 exec_id,
                 grace_deadline_ms,
                 emit_cancel,
+                unjoined,
             } => {
                 if let Some(obj) = self.objects.get_mut(id) {
                     obj.phase = ObjectPhaseState::Releasing {
                         attempt,
-                        step: "cancel_attempt".to_string(),
+                        step: if unjoined {
+                            "cancel_unjoined".to_string()
+                        } else {
+                            "cancel_attempt".to_string()
+                        },
                         started_at_ms: now_ms,
                         state: ReleasingState::CancellingAttempt {
                             exec_id,
                             grace_deadline_ms,
+                            unjoined,
                         },
                     };
                     if emit_cancel {
@@ -1124,7 +1160,8 @@ impl HostKernel {
                 return None;
             }
             let (wire_attempt, was_cancelling) = match obj.phase {
-                ObjectPhaseState::Attempting { attempt, .. } => (attempt, false),
+                ObjectPhaseState::Attempting { attempt, .. }
+                | ObjectPhaseState::UnknownCancelUnjoined { attempt, .. } => (attempt, false),
                 ObjectPhaseState::Releasing {
                     attempt,
                     state: ReleasingState::CancellingAttempt { .. },
@@ -1196,7 +1233,8 @@ impl HostKernel {
                     MatchedExec::Running => return None,
                 };
                 let (wire_attempt, cancelling) = match obj.phase {
-                    ObjectPhaseState::Attempting { attempt, .. } => (attempt, false),
+                    ObjectPhaseState::Attempting { attempt, .. }
+                    | ObjectPhaseState::UnknownCancelUnjoined { attempt, .. } => (attempt, false),
                     ObjectPhaseState::Releasing { attempt, state, .. } => (
                         attempt,
                         matches!(state, ReleasingState::CancellingAttempt { .. }),
@@ -1401,7 +1439,8 @@ impl HostKernel {
     fn check_deadlines(&mut self, now_ms: u64, actions: &mut Vec<KernelAction>) {
         let mut attempt_deadlines = Vec::new();
         let mut release_deadlines = Vec::new();
-        let mut grace_exceeded = Vec::new();
+        let mut attempt_grace_exceeded = Vec::new();
+        let mut release_grace_exceeded = Vec::new();
 
         for (id, obj) in &self.objects {
             match &obj.phase {
@@ -1415,11 +1454,12 @@ impl HostKernel {
                 }
                 ObjectPhaseState::Attempting {
                     attempt,
+                    exec_id,
                     cancelling_grace_ms: Some(grace_deadline_ms),
                     ..
                 } if now_ms >= *grace_deadline_ms => {
-                    // T14 (S3 -> S13): cancelled attempt did not join within cancelJoinGraceMs.
-                    grace_exceeded.push((id.clone(), *attempt, false));
+                    // T14: cancelled attempt did not join within grace -> unknown while pinning all claims until exit.
+                    attempt_grace_exceeded.push((id.clone(), *attempt, *exec_id));
                 }
                 ObjectPhaseState::Releasing {
                     state:
@@ -1444,27 +1484,25 @@ impl HostKernel {
                     release_deadlines.push((id.clone(), obj.kind, None));
                 }
                 ObjectPhaseState::Releasing {
-                    attempt,
                     state:
                         ReleasingState::CancellingAttempt {
-                            grace_deadline_ms, ..
-                        }
-                        | ReleasingState::CancellingStopRunning {
-                            grace_deadline_ms, ..
-                        }
-                        | ReleasingState::CancellingStopQueued { grace_deadline_ms },
-                    ..
-                } if now_ms >= *grace_deadline_ms => {
-                    // T23 (S7/S10a/S10b -> S13): cancel join grace exceeded -> EndGeneration.
-                    let is_release_stage = matches!(
-                        obj.phase,
-                        ObjectPhaseState::Releasing {
-                            state: ReleasingState::CancellingStopRunning { .. }
-                                | ReleasingState::CancellingStopQueued { .. },
+                            grace_deadline_ms,
+                            unjoined: false,
                             ..
                         }
-                    );
-                    grace_exceeded.push((id.clone(), *attempt, is_release_stage));
+                        | ReleasingState::CancellingStopRunning {
+                            grace_deadline_ms,
+                            unjoined: false,
+                            ..
+                        }
+                        | ReleasingState::CancellingStopQueued {
+                            grace_deadline_ms,
+                            unjoined: false,
+                        },
+                    ..
+                } if now_ms >= *grace_deadline_ms => {
+                    // T23: releasing cancel did not join within grace -> stay releasing with cancel_unjoined diagnostic.
+                    release_grace_exceeded.push(id.clone());
                 }
                 _ => {}
             }
@@ -1487,7 +1525,7 @@ impl HostKernel {
             }
         }
 
-        // T22: cancel running or queued Stop and arm cancelJoinGraceMs; never EndGeneration on this tick.
+        // T22: cancel running or queued Stop and arm cancelJoinGraceMs.
         for (id, kind, running_exec_id) in release_deadlines {
             if let Some(obj) = self.objects.get_mut(&id)
                 && let ObjectPhaseState::Releasing { step, state, .. } = &mut obj.phase
@@ -1498,36 +1536,48 @@ impl HostKernel {
                     Some(exec_id) => ReleasingState::CancellingStopRunning {
                         exec_id,
                         grace_deadline_ms,
+                        unjoined: false,
                     },
-                    None => ReleasingState::CancellingStopQueued { grace_deadline_ms },
+                    None => ReleasingState::CancellingStopQueued {
+                        grace_deadline_ms,
+                        unjoined: false,
+                    },
                 };
                 actions.push(KernelAction::CancelAttempt { id, kind });
                 self.dirty = true;
             }
         }
 
-        // T14 / T23: worker failed to join within cancelJoinGraceMs -> Unknown + EndGeneration.
-        if !grace_exceeded.is_empty() {
-            for (id, attempt, is_release_stage) in grace_exceeded {
-                if let Some(obj) = self.objects.get_mut(&id) {
-                    obj.phase = if is_release_stage {
-                        ObjectPhaseState::UnknownReleaseFailed {
-                            attempt,
-                            what: "stop_join_timed_out".to_string(),
-                            inspection: "epoch_replacement_required".to_string(),
-                            detail: None,
-                        }
-                    } else {
-                        ObjectPhaseState::UnknownPreRelease {
-                            attempt,
-                            what: "stop_join_timed_out".to_string(),
-                            inspection: "epoch_replacement_required".to_string(),
-                            detail: None,
-                        }
-                    };
-                }
+        // T14: unjoined cancelled attempt surfaces wire `unknown` (`cancel_unjoined`) while keeping all claims pinned until join.
+        for (id, attempt, exec_id) in attempt_grace_exceeded {
+            if let Some(obj) = self.objects.get_mut(&id) {
+                obj.phase = ObjectPhaseState::UnknownCancelUnjoined {
+                    attempt,
+                    exec_id,
+                    what: "cancel_unjoined".to_string(),
+                    inspection: "awaiting_executor_join".to_string(),
+                    detail: None,
+                };
+                self.dirty = true;
             }
-            self.end_generation("stop_join_timed_out", actions);
+        }
+
+        // T23: unjoined releasing cancel stays `releasing` with `step = "cancel_unjoined"` while keeping all claims pinned until join.
+        for id in release_grace_exceeded {
+            if let Some(obj) = self.objects.get_mut(&id)
+                && let ObjectPhaseState::Releasing { step, state, .. } = &mut obj.phase
+            {
+                *step = "cancel_unjoined".to_string();
+                match state {
+                    ReleasingState::CancellingAttempt { unjoined, .. }
+                    | ReleasingState::CancellingStopRunning { unjoined, .. }
+                    | ReleasingState::CancellingStopQueued { unjoined, .. } => {
+                        *unjoined = true;
+                    }
+                    _ => {}
+                }
+                self.dirty = true;
+            }
         }
     }
 
@@ -1691,6 +1741,7 @@ impl HostKernel {
                 matches!(
                     obj.phase,
                     ObjectPhaseState::Attempting { .. }
+                        | ObjectPhaseState::UnknownCancelUnjoined { .. }
                         | ObjectPhaseState::Releasing {
                             state: ReleasingState::CancellingAttempt { .. }
                                 | ReleasingState::StopRunning { .. }
@@ -1749,13 +1800,6 @@ impl HostKernel {
             .map(|obj| std::mem::take(&mut obj.standing_pools))
             .unwrap_or_default();
         self.decrement_pools(pools);
-    }
-
-    fn end_generation(&mut self, reason: &'static str, actions: &mut Vec<KernelAction>) {
-        self.ending_cause = Some(reason);
-        self.generation_ended = true;
-        self.dirty = true;
-        actions.push(KernelAction::EndGeneration { reason });
     }
 }
 
@@ -2500,7 +2544,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_r7_t24_review_and_sync_continue_past_h1_during_a_pull() {
+    fn r2_r7_late_review_and_sync_continue_past_h1_during_a_pull() {
         let mut kernel = connected_kernel(0);
         let desired = desired_event(1, vec![image_acquire_obj("slow", HostObjectWant::Run)]);
         assert_eq!(starts(&kernel.decide(desired.clone(), 0)), ["slow"]);
@@ -2520,14 +2564,19 @@ mod tests {
             kernel.note_exchange_sent(now);
             assert!(starts(&kernel.decide(desired.clone(), now)).is_empty());
         }
-        assert!(matches!(
-            kernel.decide(KernelEvent::Tick, 70_001).as_slice(),
-            [KernelAction::EndGeneration { .. }]
-        ));
+        // SUP-HOST-X2-1213: one late review does not end unrelated work.
         assert_eq!(
-            kernel.snapshot_inventory(70_001).unwrap().health.status,
-            HostHealthStatus::Ending
+            kernel.decide(KernelEvent::Tick, 70_001),
+            [KernelAction::SendExchange]
         );
+        let inventory = kernel.snapshot_inventory(70_001).unwrap();
+        assert_eq!(inventory.health.status, HostHealthStatus::Healthy);
+        assert!(matches!(
+            inventory.objects.as_slice(),
+            [HostObjectStatus::Attempting { id, attempt: 1, .. }] if id == "slow"
+        ));
+        kernel.note_exchange_sent(70_001);
+        assert!(work_actions(kernel.decide(desired, 70_001)).is_empty());
     }
 
     #[test]
@@ -2545,10 +2594,12 @@ mod tests {
             contract["bounds"]["exchangeIntervalMs"].as_u64(),
             Some(EXCHANGE_INTERVAL_MS)
         );
-        assert_eq!(
-            contract["bounds"]["ownerReviewMaxIntervalMs"].as_u64(),
-            Some(OWNER_REVIEW_MAX_INTERVAL_MS)
-        );
+        assert!(contract["bounds"].get("ownerReviewMaxIntervalMs").is_none());
+        assert!(!contract["transitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == "T24" || row["event"] == "tick_owner_review_missed"));
         assert_eq!(
             contract["bounds"]["cancelJoinGraceMs"].as_u64(),
             Some(CANCEL_JOIN_GRACE_MS)
@@ -2777,9 +2828,9 @@ mod tests {
     }
 
     #[test]
-    fn deadlines_and_owner_review_end_generation_only_on_local_fault() {
+    fn c5_t14_offline_unjoined_attempt_is_unknown_and_keeps_capacity_until_exit() {
         let mut kernel = connected_kernel(0);
-        kernel.decide(
+        let launch = kernel.decide(
             desired_event(1, vec![image_inspect_obj("insp-1", HostObjectWant::Run)]),
             0,
         );
@@ -2804,19 +2855,104 @@ mod tests {
             assert!(kernel.decide(KernelEvent::Tick, t).is_empty());
             t += 2_000;
         }
-        let fatal = kernel.decide(KernelEvent::Tick, 75_000);
-        assert!(fatal.contains(&KernelAction::EndGeneration {
-            reason: "stop_join_timed_out",
-        }));
+        assert!(work_actions(kernel.decide(KernelEvent::Tick, 75_000)).is_empty());
+        let inventory = kernel.snapshot_inventory(75_000).unwrap();
+        assert_eq!(inventory.health.status, HostHealthStatus::Healthy);
+        assert!(matches!(
+            inventory.objects.as_slice(),
+            [HostObjectStatus::Unknown { id, .. }] if id == "insp-1"
+        ));
 
-        let mut kernel2 = connected_kernel(1_000);
-        let missed = kernel2.decide(KernelEvent::Tick, 6_500);
+        // Two Sandbox slots give four aggregate places. Reconnection cannot
+        // replay the inspection or give its place away before the real join.
         assert_eq!(
-            missed,
-            vec![KernelAction::EndGeneration {
-                reason: "owner_review_missed"
+            kernel.decide(successor_connected(TEST_EPOCH), 75_001),
+            [KernelAction::SendExchange]
+        );
+        kernel.note_exchange_sent(75_001);
+        let objects = ["insp-1", "a", "b", "c", "d"]
+            .map(|id| image_inspect_obj(id, HostObjectWant::Run));
+        let next = successor_snapshot(TEST_EPOCH, 2, objects.to_vec());
+        assert_eq!(starts(&kernel.decide(next, 75_002)), ["a", "b", "c"]);
+        let joined = KernelEvent::ExecutorFinished {
+            id: "insp-1".into(),
+            attempt: start_exec_id(&launch, "insp-1"),
+            outcome: ExecutorOutcome::Failed {
+                cause: "cancelled".into(),
+                residue: FailureResidue::None,
+                detail: None,
+            },
+        };
+        assert_eq!(starts(&kernel.decide(joined, 75_003)), ["d"]);
+    }
+
+    #[test]
+    fn c5_t23_unjoined_stop_keeps_slot_and_volume_while_sibling_starts() {
+        use HostObjectWant::{Absent, Run};
+        let mut kernel = unknown_sandbox();
+        let old = sandbox_obj("old", "volume", Absent);
+        let release = kernel.decide(desired_event(2, vec![old.clone()]), 3);
+        let stop = stop_exec_id(&release, "old");
+        for now in (5_003..120_003).step_by(5_000) {
+            assert!(work_actions(kernel.decide(KernelEvent::Tick, now)).is_empty());
+        }
+        assert_eq!(
+            work_actions(kernel.decide(KernelEvent::Tick, 120_003)),
+            [KernelAction::CancelAttempt {
+                id: "old".into(),
+                kind: HostObjectKind::Sandbox,
             }]
         );
+        for now in [125_003, 130_003, 135_003] {
+            assert!(work_actions(kernel.decide(KernelEvent::Tick, now)).is_empty());
+        }
+        let inventory = kernel.snapshot_inventory(135_003).unwrap();
+        assert_eq!(inventory.health.status, HostHealthStatus::Healthy);
+        assert!(matches!(
+            inventory.objects.as_slice(),
+            [HostObjectStatus::Releasing { id, step, .. }]
+                if id == "old" && step == "cancel_unjoined"
+        ));
+        let contenders = vec![
+            old,
+            sandbox_obj("next", "volume", Run),
+            sandbox_obj("free", "other", Run),
+            sandbox_obj("extra", "third", Run),
+        ];
+        let grants = kernel.decide(desired_event(3, contenders), 135_004);
+        assert_eq!(starts(&grants), ["free"]);
+        let joined = KernelEvent::ExecutorFinished {
+            id: "old".into(),
+            attempt: stop,
+            outcome: ExecutorOutcome::Absent {
+                proof: HostObjectAbsenceProof::ExactStop {
+                    incarnation_id: "old".into(),
+                    sandbox_id: "old".into(),
+                    origin_physical_epoch: TEST_EPOCH.into(),
+                    observing_physical_epoch: TEST_EPOCH.into(),
+                    writer_observation: serde_json::json!({"state":"detached"}),
+                    resource_summary: None,
+                },
+            },
+        };
+        assert_eq!(starts(&kernel.decide(joined, 135_005)), ["next"]);
+    }
+
+    #[test]
+    fn c5_late_tick_still_cancels_an_overdue_attempt_without_ending_the_generation() {
+        let mut kernel = connected_kernel(1_000);
+        let inspect = image_inspect_obj("late", HostObjectWant::Run);
+        let launch = kernel.decide(desired_event(1, vec![inspect]), 1_000);
+        assert_eq!(starts(&launch), ["late"]);
+        assert_eq!(
+            work_actions(kernel.decide(KernelEvent::Tick, 61_001)),
+            [KernelAction::CancelAttempt {
+                id: "late".into(),
+                kind: HostObjectKind::Image,
+            }]
+        );
+        let inventory = kernel.snapshot_inventory(61_001).unwrap();
+        assert_eq!(inventory.health.status, HostHealthStatus::Healthy);
     }
 
     #[test]

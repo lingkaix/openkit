@@ -14,7 +14,6 @@
     "maxSnapshotBytes": 524288,
     "maxObjects": 64,
     "exchangeIntervalMs": 5000,
-    "ownerReviewMaxIntervalMs": 5000,
     "leaseTtlMs": 60000,
     "cancelJoinGraceMs": 15000
   },
@@ -185,8 +184,8 @@
       "from": "attempting",
       "event": "tick_grace_exceeded",
       "guard": "cancelling_not_joined",
-      "to": "generation_end",
-      "actions": ["end_generation"]
+      "to": "unknown",
+      "actions": ["retain_all_claims_until_join", "record_cancel_unjoined", "send_sync"]
     },
     {
       "id": "T15",
@@ -283,16 +282,8 @@
       "from": "releasing",
       "event": "tick_grace_exceeded",
       "guard": "cancelling_not_joined",
-      "to": "generation_end",
-      "actions": ["end_generation"]
-    },
-    {
-      "id": "T24",
-      "from": "*",
-      "event": "tick_owner_review_missed",
-      "guard": "elapsed_exceeds_owner_review_bound",
-      "to": "generation_end",
-      "actions": ["end_generation"]
+      "to": "releasing",
+      "actions": ["retain_all_claims_until_join", "record_cancel_unjoined", "send_sync"]
     },
     {
       "id": "T25",
