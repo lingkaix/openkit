@@ -33,7 +33,7 @@ import {
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
 import type { CoreDb } from './storage/db.js';
-import { openCoreDb, workspaceDbPath } from './storage/db.js';
+import { openCoreDb, openWorkspaceReadDb, workspaceDbPath } from './storage/db.js';
 import { applyMigrations } from './storage/migrate.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import type { MembershipMainRequest } from './test-support/membership-main-peer.js';
@@ -58,6 +58,14 @@ import {
 import { readAuthorizedWorkspaces } from './workspace-sharing-operations.js';
 
 const openDatabases: CoreDb[] = [];
+function readWorkspaceTestReceipts(dataRoot: string, workspaceId: string) {
+  const wsDb = openWorkspaceReadDb(dataRoot, workspaceId);
+  try {
+    return wsDb.sqlite.prepare('SELECT * FROM idempotency_requests ORDER BY rowid').all();
+  } finally {
+    wsDb.sqlite.close();
+  }
+}
 const SHARING_OPERATION_IDS = [
   'workspace.member-list',
   'workspace.invitation-list',
@@ -848,8 +856,9 @@ describe('Workspace sharing routes', () => {
       subjectJson: JSON.stringify({ kind: 'user', id: 'usr_00000000-0000-7a9e-8345-2bce44a3dce0' }),
       workspaceId: fixture.workspaceId,
     });
-    expect(readCoreTestReceipts(fixture.coreDb)).toEqual([
-      ...fixture.initialReceipts,
+    // Workspace sharing receipts live in the owning Workspace DB; Core retains only its own W1 receipts.
+    expect(readCoreTestReceipts(fixture.coreDb)).toEqual(fixture.initialReceipts);
+    expect(readWorkspaceTestReceipts(fixture.coreDb.dataRoot, fixture.workspaceId)).toEqual([
       expect.objectContaining({ request_id: requestId }),
     ]);
   });
@@ -1251,8 +1260,9 @@ describe('Workspace sharing routes', () => {
       { action: 'workspace.invitation.accept' },
       { action: 'workspace.invitation.create' },
     ]);
-    expect(readCoreTestReceipts(fixture.coreDb)).toEqual([
-      ...fixture.initialReceipts,
+    // Workspace sharing receipts live in the owning Workspace DB; Core retains only its own W1 receipts.
+    expect(readCoreTestReceipts(fixture.coreDb)).toEqual(fixture.initialReceipts);
+    expect(readWorkspaceTestReceipts(fixture.coreDb.dataRoot, fixture.workspaceId)).toEqual([
       expect.objectContaining({ request_id: '00000000-0000-4000-8000-000000120001' }),
       expect.objectContaining({ request_id: '00000000-0000-4000-8000-000000120002' }),
     ]);

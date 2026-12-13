@@ -993,7 +993,9 @@ describe('Workspace sharing lifecycle', () => {
   });
 
   it('S4P W8 — arbitrates registration, restored member remap and owner transfer on exact Workspace revision while keeping sibling Workspace untouched', async () => {
-    const { recordWorkspaceOwnerMembership } = await import('./workspace-membership.js');
+    const { recordWorkspaceOwnerMembership } = await import(
+      './test-support/workspace-membership.js'
+    );
     const coreDb = openTestDb();
     const ownerA = 'usr_00000000-0000-7011-88df-c2b1e8466b6f';
     const memberA = 'usr_00000000-0000-7b43-8df8-fd24a5ccdbe8';
@@ -1021,18 +1023,22 @@ describe('Workspace sharing lifecycle', () => {
     });
     const siblingBefore = snapshotWs(wsB);
     const now = new Date('2026-10-20T00:00:00.000Z');
+    const initialRevision = (snapshotWs(wsA).registry as { revision: number }).revision;
 
     // Duplicate registration of wsA must not reset owner or clobber membership.
     recordWorkspaceOwnerMembership({ coreDb, workspaceId: wsA, ownerUserId: ownerA });
-    expect(snapshotWs(wsA).registry).toMatchObject({ owner_user_id: ownerA, revision: 1 });
+    expect(snapshotWs(wsA).registry).toMatchObject({
+      owner_user_id: ownerA,
+      revision: initialRevision,
+    });
 
-    // Owner transfer advances wsA revision 1 -> 2.
+    // Owner transfer advances wsA revision by 1.
     const transferred = mutate(coreDb, () =>
       transferWorkspaceOwnership({
         authorization: workspaceMembershipDecisionFixture(coreDb, ownerA, wsA),
         coreDb,
         actorUserId: ownerA,
-        expectedRegistryRevision: 1,
+        expectedRegistryRevision: initialRevision,
         now,
         targetUserId: memberA,
         workspaceId: wsA,
@@ -1040,24 +1046,28 @@ describe('Workspace sharing lifecycle', () => {
     );
     expect(transferred).toEqual({
       kind: 'transferred',
-      registry: { ownerUserId: memberA, registryRevision: 2, workspaceId: wsA },
+      registry: {
+        ownerUserId: memberA,
+        registryRevision: initialRevision + 1,
+        workspaceId: wsA,
+      },
     });
 
-    // Racing stale restored/recovery remap against revision 1 refuses with revision_conflict without mutating wsA.
+    // Racing stale restored/recovery remap against the prior revision refuses with revision_conflict without mutating wsA.
     const wsAAfterTransfer = snapshotWs(wsA);
     const staleRemap = mutate(coreDb, () =>
       recoverWorkspaceAccess({
         action: 'transfer-ownership-to-self',
         administratorUserId: adminUser,
         coreDb,
-        expectedRegistryRevision: 1,
+        expectedRegistryRevision: initialRevision,
         now,
         workspaceId: wsA,
       })
     );
     expect(staleRemap).toMatchObject({
       kind: 'revision_conflict',
-      recovery: { registryRevision: 2 },
+      recovery: { registryRevision: initialRevision + 1 },
     });
     expect(snapshotWs(wsA)).toEqual(wsAAfterTransfer);
     expect(snapshotWs(wsB)).toEqual(siblingBefore);
