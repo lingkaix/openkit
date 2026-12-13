@@ -69,7 +69,6 @@ import { recordWorkspaceOwnerMembership } from '../test-support/workspace-member
 import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
 import * as preparationOwner from './worker-environment-preparation.js';
 
-const OWNER_SESSION_HEADER = 'x-openkit-worker-environment-owner-session';
 const AGENT_ID = 'agent_codex_host';
 const CONFIGURATION_FILE_ID = 'agents/codex.agent.jsonc';
 const IMAGE_DIGEST = `sha256:${'d'.repeat(64)}`;
@@ -94,19 +93,6 @@ const IMAGE_INSPECTION = {
 function noSessionAuth(): BetterAuthServer {
   return {
     api: { getSession: async () => null },
-    handler: async () => new Response(null, { status: 404 }),
-  };
-}
-
-/** Returns the current-user session used to intersect Workspace and deployment-admin authority. */
-function ownerSessionAuth(userId: string): BetterAuthServer {
-  return {
-    api: {
-      getSession: async ({ headers }) =>
-        headers.get(OWNER_SESSION_HEADER) === '1'
-          ? { session: { id: 'session_worker_environment_owner' }, user: { id: userId } }
-          : null,
-    },
     handler: async () => new Response(null, { status: 404 }),
   };
 }
@@ -318,7 +304,26 @@ describe('Worker environment App composition', () => {
         expect(recovered).toEqual([{ ...handle, threadId }]);
         const objects = host.dispatch.objectExchange;
         const readmission = vi.spyOn(objects, 'admitImageObject');
-        app = compose(host, new AbortController().signal, recovered);
+        let resumed: Promise<void> | undefined;
+        const createPreparation = preparationOwner.createWorkerEnvironmentPreparation;
+        const preparationSpy = vi
+          .spyOn(preparationOwner, 'createWorkerEnvironmentPreparation')
+          .mockImplementation((input) => {
+            const service = createPreparation(input);
+            const resume = service.resume.bind(service);
+            return {
+              ...service,
+              resume: (admission) => {
+                resumed = resume(admission);
+                return resumed;
+              },
+            };
+          });
+        try {
+          app = compose(host, new AbortController().signal, recovered);
+        } finally {
+          preparationSpy.mockRestore();
+        }
         await host.ready();
         expect(read()).toEqual(pending);
         if (operation === 'build') {
@@ -358,9 +363,8 @@ describe('Worker environment App composition', () => {
           attempt: 1,
           result: { ...IMAGE_INSPECTION, releaseIdentity: TEST_WORKER_RELEASE_IDENTITY },
         });
-        await vi.waitFor(() =>
-          expect(store.getTurn(workspaceId, threadId, handle.turnId).status).toBe('completed')
-        );
+        await resumed;
+        expect(store.getTurn(workspaceId, threadId, handle.turnId).status).toBe('completed');
         expect(await (await invoke('turn.read', { ...handle, threadId })).json()).toMatchObject({
           preparation: { state: 'resolved', result: { requestId } },
         });
@@ -1238,7 +1242,17 @@ describe('Worker environment App composition', () => {
 
     try {
       applyMigrations(coreDb);
-      const USER_ID = await createCanonicalUser(coreDb);
+      const auth = createBetterAuth(coreDb, { env: {} });
+      const signup = await auth.api.signUpEmail({
+        asResponse: true,
+        body: {
+          name: 'Owner',
+          email: `${randomUUID()}@example.invalid`,
+          password: randomUUID(),
+        },
+      });
+      const sessionCookie = signup.headers.get('set-cookie')?.split(';')[0] ?? '';
+      const USER_ID = ((await signup.json()) as { user: { id: string } }).user.id;
       const store = await createDemoStore({ dataRoot }, USER_ID);
       await ensureUserQuickChatWorkspace({ coreDb, store, userId: USER_ID });
       const privateWorkspace = await store.ensureQuickChatWorkspace(USER_ID);
@@ -1268,7 +1282,7 @@ describe('Worker environment App composition', () => {
         workspaceIds: [],
       });
       writeReloadableModelCatalog(dataRoot);
-      const sessionHeaders = { [OWNER_SESSION_HEADER]: '1' };
+      const sessionHeaders = { cookie: sessionCookie };
       const agentPath = join(dataRoot, 'config', CONFIGURATION_FILE_ID);
       const nanoHostEffect = vi.fn(async (request: FixtureEffect) => {
         if (request.kind === 'image.acquire') return { digest: IMAGE_DIGEST };
@@ -1332,7 +1346,7 @@ describe('Worker environment App composition', () => {
         nanoHostStorage,
         releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         agentManifests: [agentSetup.manifest],
-        auth: ownerSessionAuth(USER_ID),
+        auth,
         runtimeConfigManager,
         fileAdmission: native.fileAdmission,
         workerControlGateway: native.workerControlGateway,
@@ -1377,18 +1391,15 @@ describe('Worker environment App composition', () => {
       };
       expect(predecessorResponse.status, JSON.stringify(predecessor)).toBe(202);
       await native.executionFor(predecessor.id).launched.promise;
-      await vi.waitFor(() =>
-        expect(store.getTurnById(predecessor.id)).toMatchObject({
-          launchId: expect.any(String),
-          status: 'running',
-        })
-      );
-      const storedPredecessor = store.getTurnById(predecessor.id);
-      expect(storedPredecessor).toMatchObject({
-        launchId: expect.any(String),
-        status: 'running',
+      await vi.waitFor(() => {
+        const stored = store.getTurnById(predecessor.id);
+        expect(stored.status).toBe('running');
+        expect(store.getTurnLineage(stored)?.launchId).toEqual(expect.any(String));
       });
-      if (!storedPredecessor.launchId) throw new Error('Predecessor AgentSession is absent.');
+      const storedPredecessor = store.getTurnById(predecessor.id);
+      expect(storedPredecessor.status).toBe('running');
+      if (!store.getTurnLineage(storedPredecessor)?.launchId)
+        throw new Error('Predecessor AgentSession is absent.');
       const predecessorLease = listSchedulerExecutionAttemptsForTurn(coreDb, {
         threadId: productThread.id,
         turnId: predecessor.id,
@@ -1428,8 +1439,35 @@ describe('Worker environment App composition', () => {
           }
         )
       );
-      const prepared = (await preparedResponse.json()) as PrepareWorkerEnvironmentResponse;
-      expect(preparedResponse.status).toBe(200);
+      expect(preparedResponse.status, await preparedResponse.clone().text()).toBe(202);
+      const handle = (await preparedResponse.json()) as { turnId: string; workspaceId: string };
+      let prepared!: PrepareWorkerEnvironmentResponse;
+      await vi.waitFor(
+        async () => {
+          const view = (await (
+            await app.request(
+              ...operationRequest(
+                'turn.read',
+                {},
+                {
+                  method: 'POST',
+                  headers: { ...sessionHeaders, 'content-type': 'application/json' },
+                  body: JSON.stringify({
+                    threadId: administrationThread.id,
+                    turnId: handle.turnId,
+                    workspaceId: handle.workspaceId,
+                  }),
+                }
+              )
+            )
+          ).json()) as {
+            preparation?: { result?: PrepareWorkerEnvironmentResponse; state: string };
+          };
+          expect(view.preparation?.state).toBe('resolved');
+          prepared = view.preparation!.result!;
+        },
+        { timeout: 5000 }
+      );
       expect(prepared.affectedStorage).toEqual([
         { expectedRevision: attached.revision, storageRef: attached.storageRef },
       ]);

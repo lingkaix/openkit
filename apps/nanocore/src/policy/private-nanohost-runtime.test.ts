@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { connect as connectHttp2, createServer as createHttp2Server } from 'node:http2';
@@ -31,10 +31,7 @@ import { createAdministrationConfiguration } from '../config/administration-conf
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { readAdmittedPolicyDocument } from '../policy/configuration.js';
-import {
-  createNanoHostSessionDispatch,
-  NANO_HOST_EFFECT_OPERATIONS,
-} from '../runtime/nanohost-session-dispatch.js';
+import { createNanoHostSessionDispatch } from '../runtime/nanohost-session-dispatch.js';
 import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
@@ -504,7 +501,7 @@ it('holds SDK administrator issuance before writing a second NanoHost Token or s
 });
 
 it('closes native NanoHost effect delivery after real Token verification and physical H2 session admission', async () => {
-  const { f, config, authority, dispatch, storage, seedToken } = await nanoHostFixture();
+  const { f, config, authority, storage, seedToken } = await nanoHostFixture();
   const g = f.graph();
   const token = await seedToken();
   const nativeHeaders = {
@@ -579,11 +576,18 @@ it('closes native NanoHost effect delivery after real Token verification and phy
   });
   expect(authority.authoritativeGeneration(config.identityId)).toBe(1);
   const physicalEpoch = allocateEntityId('hepoch');
+  const receiptStoreId = 'b'.repeat(64);
   expect(
     (
       await post('/api/nanohost/transport/session/readiness', {
         physicalEpoch,
-        receiptStoreId: 'b'.repeat(64),
+        receiptStoreId,
+        freshEmpty: true,
+        predecessorFenced: true,
+        ready: true,
+        hostSequence: 1,
+        liveSandboxes: [],
+        liveMounts: [],
       })
     ).status
   ).toBe(204);
@@ -591,28 +595,28 @@ it('closes native NanoHost effect delivery after real Token verification and phy
     state: 'ready',
     value: { connectionGeneration: 1, physicalEpoch, ready: true },
   });
-  const requestId = randomBytes(32).toString('hex');
-  // An inspection target identifier only: no image existence or Native inspection result is claimed.
-  const imageDigest = `sha256:${randomBytes(32).toString('hex')}`;
-  expect(NANO_HOST_EFFECT_OPERATIONS).toContain('image.inspect');
-  const effect = dispatch.effect({
-    beforeDelivery: () => () => abort.signal.throwIfAborted(),
-    kind: 'image.inspect',
-    requestId,
-    // The actual owner accepts exactly this one input field and adds requestId itself.
-    input: { imageDigest },
-    signal: abort.signal,
+  const path = '/api/nanohost/transport/objects/exchange';
+  const inventory = (seq: number) => ({
+    schemaVersion: 1,
+    session: {
+      physicalEpoch,
+      connectionGeneration: 1,
+      receiptStoreId,
+    },
+    seq,
+    appliedRevision: 0,
+    health: { status: 'healthy', ownerReviewLagMs: 0 },
+    objects: [],
   });
-  // A real queued supported Core command; original cancellation is joined without a host result.
-  f.pending.push(effect.catch((error) => error));
-  const path = '/api/nanohost/transport/effects/image.inspect';
-  const delivery = await post(path, {});
+  const delivery = await post(path, inventory(1));
   expect(delivery.status).toBe(200);
-  expect(JSON.parse(delivery.body)).toEqual({ imageDigest, requestId });
+  expect(JSON.parse(delivery.body)).toMatchObject({
+    schemaVersion: 1,
+    objects: [],
+  });
   const group = sourceGroup(`POST ${path}`);
   await f.change(document(control(f.first.userId, 'active', group)));
-  // Staged B2 OLD has metadata/common enforcement but this original private effect join is still old.
-  expect((await post(path, {})).status).toBe(403);
+  expect((await post(path, inventory(2))).status).toBe(403);
   expect(
     (
       await g.app.request('/api/auth/get-session', {
@@ -625,6 +629,6 @@ it('closes native NanoHost effect delivery after real Token verification and phy
   await authority.closeAllPhysicalConnections();
   expect(createNanoHostCoreReads(storage.value.owner).readTarget(config.identityId)).toMatchObject({
     state: 'ready',
-    value: { connectionGeneration: 1, physicalEpoch: null, ready: false },
+    value: { connectionGeneration: 1, physicalEpoch, ready: false },
   });
 });

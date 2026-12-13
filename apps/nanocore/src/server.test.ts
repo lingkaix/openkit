@@ -192,7 +192,10 @@ import {
 } from './scheduler-records.js';
 import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import { readAppliedNanoHostPhysicalEpochFence } from './storage/command-request-records.js';
-import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from './storage/control-store-worker-client.js';
 import { createDataRootAdminOperationImplementations } from './storage/data-root-admin-operations.js';
 import {
   type CoreDb,
@@ -208,6 +211,7 @@ import { readNanoHostRecoveryLease } from './storage/nanohost-recovery-native.js
 import { readRetainedNanoHostSubmission } from './storage/nanohost-submitted-lease.js';
 import { StoredProductRetrievalTraceV1Schema } from './storage/retrieval-trace-retained-v1.js';
 import { verifyWorkspaceExportTree } from './storage/workspace-export.js';
+import { hintTaskRetirement } from './storage/workspace-task-native.js';
 import {
   currentAdmittedTestNanoHostOwner,
   openAdmittedTestNanoHost,
@@ -236,7 +240,6 @@ import { notebookImportFixture } from './test-support/notebook-import.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { asPiAiGatewayClientDouble } from './test-support/pi-ai-gateway-client-double.js';
 import { resolveAgentEnvironmentPackage } from './test-support/prepared-agent-environment.js';
-import { fixtureSandboxIdentity as nanoHostSandboxId } from './test-support/sandbox-identity.js';
 import {
   createTestQueueEntry,
   schedulerFixtureInput,
@@ -1270,7 +1273,7 @@ class FakeTurnExecutor implements TurnExecutor {
     const turn = store.getTurnById(turnId);
     const db = openWorkspaceDb(coreDb.dataRoot, workspaceIdForOwner(turn.owner));
     try {
-      bindWorkerCheckpointToPreparedSession({
+      await bindWorkerCheckpointToPreparedSession({
         coreDb,
         workspaceDb: db,
         store,
@@ -1516,6 +1519,11 @@ class FakeTurnExecutor implements TurnExecutor {
     } finally {
       db.sqlite.close();
     }
+    await hintTaskRetirement(
+      coreDb.dataRoot,
+      store.getTurnById(attempt.turnId),
+      (dataRoot, input) => getControlStoreWorkerClient().journal({ dataRoot }, input)
+    );
     this.completedExecutions += 1;
   }
 
@@ -11583,12 +11591,10 @@ describe('nanocore server', () => {
       responsibleServerAdminActorId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
     });
     const routeHandler = vi.fn(async () => ({ status: 200 }));
-    const effectHandler = vi.fn(async () => ({ status: 'succeeded' }));
     const fileAdmission = new FileStorageAdmission(coreDb.dataRoot, () => 0n);
     const dispatch = createNanoHostSessionDispatch({
       coreDb,
       fileAdmission,
-      effectHandler,
       routeHandler,
       nativeStorage: nanoHostStorage,
       sessionAuthority: authority,
@@ -11655,14 +11661,7 @@ describe('nanocore server', () => {
       };
     };
 
-    /** Pins the fixture owner's original accepted connection through the write. */
-    const fixtureProof = () => {
-      const original = acceptedSessions.find((session) => authority.mayCarryWork(session));
-      if (!original) throw new Error('Missing authoritative fixture connection.');
-      return () => () => expect(authority.mayCarryWork(original)).toBe(true);
-    };
-
-    /** Sends one private effect poll or result over the already-admitted connection. */
+    /** Sends one private transport request over the already-admitted connection. */
     const postEffect = async (
       client: ClientHttp2Session,
       path: string,
@@ -11735,9 +11734,31 @@ describe('nanocore server', () => {
         predecessorFenced: false,
         ready: false,
       });
+      const receiptStoreId = 'b'.repeat(64);
+      const readinessPayload = (physicalEpoch: string, hostSequence = 1) =>
+        JSON.stringify({
+          physicalEpoch,
+          receiptStoreId,
+          freshEmpty: true,
+          predecessorFenced: true,
+          ready: true,
+          hostSequence,
+          liveSandboxes: [],
+          liveMounts: [],
+        });
+      const exchangePayload = (physicalEpoch: string, connectionGeneration: number, seq: number) =>
+        JSON.stringify({
+          schemaVersion: 1,
+          session: { physicalEpoch, connectionGeneration, receiptStoreId },
+          seq,
+          appliedRevision: 0,
+          health: { status: 'healthy', ownerReviewLagMs: 0 },
+          objects: [],
+        });
       const preReadyPoll = await postEffect(
         firstClient,
-        '/api/nanohost/transport/effects/sandbox.create'
+        '/api/nanohost/transport/objects/exchange',
+        exchangePayload('hepoch_019af584-0000-7abc-8123-456789abcdef', 1, 1)
       );
       expect(Math.floor(preReadyPoll.status / 100)).not.toBe(2);
       const syntheticReadiness = await app.request('/api/nanohost/transport/session/readiness', {
@@ -11756,10 +11777,7 @@ describe('nanocore server', () => {
         postEffect(
           firstClient,
           '/api/nanohost/transport/session/readiness',
-          JSON.stringify({
-            physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
-            receiptStoreId: 'b'.repeat(64),
-          })
+          readinessPayload('hepoch_019af584-0000-7abc-8123-456789abcdef')
         )
       ).resolves.toMatchObject({ body: '', status: 204 });
       expect(await readTarget()).toMatchObject({
@@ -11769,227 +11787,19 @@ describe('nanocore server', () => {
         predecessorFenced: true,
         ready: true,
       });
-      const dockerfile = 'é'.repeat(965_971);
-      const buildRequestId = 'f'.repeat(64);
-      const dockerfileDigest = `sha256:${createHash('sha256').update(dockerfile).digest('hex')}`;
-      const unavailableBuildInput = await postEffect(
+      const firstExchange = await postEffect(
         firstClient,
-        '/api/nanohost/transport/effects/image.build/input',
-        '{}',
-        { 'x-openkit-request-id': buildRequestId }
+        '/api/nanohost/transport/objects/exchange',
+        exchangePayload('hepoch_019af584-0000-7abc-8123-456789abcdef', 1, 1)
       );
-      expect(unavailableBuildInput.status).toBe(409);
-      const buildEffect = dispatch.effect({
-        beforeDelivery: fixtureProof(),
-        input: {
-          arguments: { NODE_VERSION: '24.16.0' },
-          argumentsDigest: `sha256:${'1'.repeat(64)}`,
-          contextDigest: 'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-          contextRef: 'build-context://empty/v1',
-          dockerfile,
-          dockerfileDigest,
-          egress: [{ host: 'registry.npmjs.org', port: 443 }],
-          layerLimit: 128,
-          outputLimitBytes: 21_474_836_480,
-          timeLimitSeconds: 1800,
-        },
-        kind: 'image.build',
-        requestId: buildRequestId,
+      expect(firstExchange.status).toBe(200);
+      expect(JSON.parse(firstExchange.body)).toMatchObject({
+        schemaVersion: 1,
+        objects: [],
       });
-      const buildPoll = await postEffect(
-        firstClient,
-        '/api/nanohost/transport/effects/image.build'
-      );
-      expect(buildPoll.status).toBe(200);
-      expect(JSON.parse(buildPoll.body)).toMatchObject({
-        dockerfileByteLength: 1_931_942,
-        dockerfileDigest,
-        requestId: buildRequestId,
-      });
-      expect(JSON.parse(buildPoll.body)).not.toHaveProperty('dockerfile');
-      expect(buildPoll.bodyBytes.byteLength).toBeLessThanOrEqual(512 * 1024);
-      const wrongBuildInput = await postEffect(
-        firstClient,
-        '/api/nanohost/transport/effects/image.build/input',
-        '{}',
-        { 'x-openkit-request-id': '0'.repeat(64) }
-      );
-      expect(wrongBuildInput.status).toBe(409);
-      const buildInput = await postEffect(
-        firstClient,
-        '/api/nanohost/transport/effects/image.build/input',
-        '{}',
-        { 'x-openkit-request-id': buildRequestId }
-      );
-      expect(buildInput.status).toBe(200);
-      expect(buildInput.headers).toEqual(
-        expect.objectContaining({
-          'content-length': '1931942',
-          'content-type': 'application/octet-stream',
-          'x-openkit-byte-length': '1931942',
-          'x-openkit-request-id': buildRequestId,
-          'x-openkit-sha256': dockerfileDigest,
-        })
-      );
-      expect(buildInput.bodyBytes.equals(Buffer.from(dockerfile))).toBe(true);
-      expect(buildInput.chunkLengths.every((length) => length <= 65_536)).toBe(true);
-      await expect(
-        postEffect(firstClient, '/api/nanohost/transport/effects/image.build/input', '{}', {
-          'x-openkit-request-id': buildRequestId,
-        })
-      ).resolves.toMatchObject({ status: 409 });
-      await expect(
-        postEffect(
-          firstClient,
-          '/api/nanohost/transport/effects/image.build/result',
-          JSON.stringify({ failureCode: 'effect_failed', requestId: buildRequestId })
-        )
-      ).resolves.toMatchObject({ body: '', status: 204 });
-      await expect(buildEffect).rejects.toThrow(/effect_failed|effect failed/i);
-      await expect(
-        postEffect(firstClient, '/api/nanohost/transport/effects/sandbox.create')
-      ).resolves.toMatchObject({ body: '', status: 204 });
-      const importBytes = Buffer.from('context-data');
-      const importRequestId = 'a'.repeat(64);
-      const importIncarnation = testEntityId('sbxi', 'server-reference-import');
-      const importSandbox = nanoHostSandboxId(importIncarnation);
-      const importedReference = `sandbox://${importSandbox}/turn-inputs/context.json`;
-      const importSha256 = `sha256:${createHash('sha256').update(importBytes).digest('hex')}`;
-      let importSettled = false;
-      const importEffect = dispatch
-        .effect({
-          beforeDelivery: fixtureProof(),
-          input: {
-            attachmentGeneration: 1,
-            body: importBytes,
-            byteLength: importBytes.byteLength,
-            entryKind: 'file',
-            executable: false,
-            incarnationId: importIncarnation,
-            relativePath: 'context.json',
-            sandboxId: importSandbox,
-            sha256: importSha256,
-            slot: 'turn-inputs',
-          },
-          kind: 'reference.import',
-          requestId: importRequestId,
-        })
-        .finally(() => {
-          importSettled = true;
-        });
-      await Promise.resolve();
-      expect(importSettled).toBe(false);
-      const importPoll = await postEffect(
-        firstClient,
-        '/api/nanohost/transport/effects/reference.import'
-      );
-      expect(importPoll.status).toBe(200);
-      expect(importPoll.bodyBytes).toEqual(importBytes);
-      expect(importPoll.headers).toMatchObject({
-        'content-length': String(importBytes.byteLength),
-        'content-type': 'application/octet-stream',
-        'x-openkit-attachment-generation': '1',
-        'x-openkit-entry-kind': 'file',
-        'x-openkit-executable': 'false',
-        'x-openkit-incarnation-id': importIncarnation,
-        'x-openkit-byte-length': String(importBytes.byteLength),
-        'x-openkit-relative-path': 'context.json',
-        'x-openkit-request-id': importRequestId,
-        'x-openkit-sha256': importSha256,
-        'x-openkit-slot': 'turn-inputs',
-      });
-      expect(importSettled).toBe(false);
-      const wrongImportResult = await postEffect(
-        firstClient,
-        '/api/nanohost/transport/effects/reference.import/result',
-        JSON.stringify({ requestId: 'b'.repeat(64) })
-      );
-      expect(Math.floor(wrongImportResult.status / 100)).not.toBe(2);
-      expect(importSettled).toBe(false);
-      await expect(
-        postEffect(firstClient, '/api/nanohost/transport/effects/sandbox.create')
-      ).resolves.toMatchObject({ body: '', status: 204 });
-      await expect(
-        postEffect(
-          firstClient,
-          '/api/nanohost/transport/effects/reference.import/result',
-          JSON.stringify({
-            byteLength: importBytes.byteLength,
-            reference: importedReference,
-            requestId: importRequestId,
-          })
-        )
-      ).resolves.toMatchObject({ body: '', status: 204 });
-      await expect(importEffect).resolves.toEqual({
-        byteLength: importBytes.byteLength,
-        reference: importedReference,
-      });
-      const exportBytes = Buffer.from('worker-output');
-      const exportRequestId = 'c'.repeat(64);
-      const exportSha256 = `sha256:${createHash('sha256').update(exportBytes).digest('hex')}`;
-      const exportEffect = dispatch.effect({
-        beforeDelivery: fixtureProof(),
-        input: {
-          maxByteLength: 268_435_456,
-          presence: 'required',
-          relativePath: 'report.md',
-          sandboxId: 'sandbox-session-main',
-          slot: 'turn-outputs',
-          terminalBarrierProved: true,
-        },
-        kind: 'file.export',
-        requestId: exportRequestId,
-      });
-      const exportPoll = await postEffect(
-        firstClient,
-        '/api/nanohost/transport/effects/file.export'
-      );
-      expect(exportPoll.status).toBe(200);
-      expect(JSON.parse(exportPoll.body)).toEqual({
-        maxByteLength: 268_435_456,
-        presence: 'required',
-        relativePath: 'report.md',
-        requestId: exportRequestId,
-        sandboxId: 'sandbox-session-main',
-        slot: 'turn-outputs',
-        terminalBarrierProved: true,
-      });
-      const exportHeaders = {
-        'content-length': String(exportBytes.byteLength),
-        'content-type': 'application/octet-stream',
-        'x-openkit-byte-length': String(exportBytes.byteLength),
-        'x-openkit-relative-path': 'report.md',
-        'x-openkit-request-id': exportRequestId,
-        'x-openkit-sha256': exportSha256,
-        'x-openkit-slot': 'turn-outputs',
-      };
-      await expect(
-        postEffect(firstClient, '/api/nanohost/transport/effects/file.export/result', exportBytes, {
-          ...exportHeaders,
-          'x-openkit-sha256': `sha256:${'d'.repeat(64)}`,
-        })
-      ).resolves.toMatchObject({ status: 409 });
-      await expect(
-        postEffect(
-          firstClient,
-          '/api/nanohost/transport/effects/file.export/result',
-          exportBytes,
-          exportHeaders
-        )
-      ).resolves.toMatchObject({ body: '', status: 204 });
-      await expect(exportEffect).resolves.toMatchObject({
-        byteLength: exportBytes.byteLength,
-        sha256: exportSha256,
-      });
-      const unknownResult = await postEffect(
-        firstClient,
-        '/api/nanohost/transport/effects/sandbox.create/result',
-        JSON.stringify({ requestId: 'unknown-request' })
-      );
-      expect(Math.floor(unknownResult.status / 100)).not.toBe(2);
       await expect(
         postEffect(firstClient, '/api/nanohost/transport/effects/attempt-session.cleanup')
-      ).resolves.toMatchObject({ status: 404 });
+      ).resolves.toMatchObject({ status: 401 });
       secondClient = connectHttp2(origin);
       await once(secondClient, 'connect');
       await expect(admit(secondClient)).resolves.toEqual({
@@ -12009,18 +11819,16 @@ describe('nanocore server', () => {
       }
       expect(authority.mayCarryWork(firstServerSession)).toBe(true);
       expect(authority.mayCarryWork(secondServerSession)).toBe(false);
-      const candidatePoll = await postEffect(
+      const candidateExchange = await postEffect(
         secondClient,
-        '/api/nanohost/transport/effects/sandbox.create'
+        '/api/nanohost/transport/objects/exchange',
+        exchangePayload('hepoch_019af584-0001-7abc-8123-456789abcdef', 2, 1)
       );
-      expect(Math.floor(candidatePoll.status / 100)).not.toBe(2);
+      expect(Math.floor(candidateExchange.status / 100)).not.toBe(2);
       const candidateReadiness = await postEffect(
         secondClient,
         '/api/nanohost/transport/session/readiness',
-        JSON.stringify({
-          physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
-          receiptStoreId: 'b'.repeat(64),
-        })
+        readinessPayload('hepoch_019af584-0001-7abc-8123-456789abcdef')
       );
       expect(Math.floor(candidateReadiness.status / 100)).not.toBe(2);
       await expect(
@@ -12040,32 +11848,14 @@ describe('nanocore server', () => {
         })
       ).resolves.toEqual({ status: 200 });
       await expect(
-        dispatch.effect(firstServerSession, {
-          input: {
-            backendSessionId: 'sandbox-session-main',
-            requestId: 'request-sandbox-create-main',
-            policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
-          },
-          kind: 'sandbox.create',
-        })
-      ).resolves.toEqual({ status: 'succeeded' });
-      await expect(
-        dispatch.effect(secondServerSession, {
-          input: {
-            backendSessionId: 'sandbox-session-candidate',
-            requestId: 'request-sandbox-create-candidate',
-          },
-          kind: 'sandbox.create',
+        dispatch.route(secondServerSession, {
+          body: new Uint8Array(),
+          credentialClass: 'capability',
+          family: 'capability',
+          path: '/capabilities/mcp/echo',
         })
       ).rejects.toThrow(/connection|authoritative|fenc/i);
-      await expect(
-        dispatch.effect(firstServerSession, {
-          input: { requestId: 'request-retired-cleanup' },
-          kind: 'attempt-session.cleanup',
-        })
-      ).rejects.toThrow(/effect|operation|enabled/i);
       expect(routeHandler).toHaveBeenCalledTimes(2);
-      expect(effectHandler).toHaveBeenCalledTimes(1);
 
       const observedCandidateClose = new Promise<void>((resolve) => {
         secondServerSession.prependOnceListener('close', () => resolve());
@@ -12117,10 +11907,7 @@ describe('nanocore server', () => {
         postEffect(
           thirdClient,
           '/api/nanohost/transport/session/readiness',
-          JSON.stringify({
-            physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
-            receiptStoreId: 'b'.repeat(64),
-          })
+          readinessPayload('hepoch_019af584-0001-7abc-8123-456789abcdef', 2)
         )
       ).resolves.toMatchObject({ body: '', status: 204 });
       expect(await readTarget()).toMatchObject({
@@ -12140,7 +11927,7 @@ describe('nanocore server', () => {
       expect(applied).toMatchObject({
         coveredGeneration: 1,
         fencedByEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
-        receipt: { receiptDigest: expect.stringMatching(/^[0-9a-f]{64}$/) },
+        receipt: { receiptDigest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/) },
       });
       expect(
         readAppliedNanoHostPhysicalEpochFence(coreDb, originalFence, applied!.receipt.receiptDigest)
@@ -12158,99 +11945,10 @@ describe('nanocore server', () => {
       await expect(
         postEffect(
           thirdClient,
-          '/api/nanohost/transport/effects/file.export/result',
-          exportBytes,
-          exportHeaders
+          '/api/nanohost/transport/objects/exchange',
+          exchangePayload('hepoch_019af584-0001-7abc-8123-456789abcdef', 3, 1)
         )
-      ).resolves.toMatchObject({ body: '', status: 204 });
-      await expect(
-        postEffect(
-          thirdClient,
-          '/api/nanohost/transport/effects/file.export/result',
-          Buffer.from('changed-bytes'),
-          exportHeaders
-        )
-      ).resolves.toMatchObject({ status: 409 });
-
-      const requiredRequestId = '8'.repeat(64);
-      const requiredBytes = Buffer.from('required-output');
-      const requiredSha256 = `sha256:${createHash('sha256').update(requiredBytes).digest('hex')}`;
-      const requiredEffect = dispatch.effect({
-        beforeDelivery: fixtureProof(),
-        input: {
-          maxByteLength: 268_435_456,
-          presence: 'required',
-          relativePath: 'required.md',
-          sandboxId: 'sandbox-session-main',
-          slot: 'turn-outputs',
-          terminalBarrierProved: true,
-        },
-        kind: 'file.export',
-        requestId: requiredRequestId,
-      });
-      await expect(
-        postEffect(thirdClient, '/api/nanohost/transport/effects/file.export')
       ).resolves.toMatchObject({ status: 200 });
-      await expect(
-        postEffect(
-          thirdClient,
-          '/api/nanohost/transport/effects/file.export/result',
-          JSON.stringify({ requestId: requiredRequestId, state: 'absent' })
-        )
-      ).resolves.toMatchObject({ status: 409 });
-      await expect(
-        postEffect(
-          thirdClient,
-          '/api/nanohost/transport/effects/file.export/result',
-          requiredBytes,
-          {
-            'content-length': String(requiredBytes.byteLength),
-            'content-type': 'application/octet-stream',
-            'x-openkit-byte-length': String(requiredBytes.byteLength),
-            'x-openkit-relative-path': 'required.md',
-            'x-openkit-request-id': requiredRequestId,
-            'x-openkit-sha256': requiredSha256,
-            'x-openkit-slot': 'turn-outputs',
-          }
-        )
-      ).resolves.toMatchObject({ body: '', status: 204 });
-      await expect(requiredEffect).resolves.toMatchObject({ sha256: requiredSha256 });
-
-      const optionalRequestId = '7'.repeat(64);
-      const optionalEffect = dispatch.effect({
-        beforeDelivery: fixtureProof(),
-        input: {
-          maxByteLength: 268_435_456,
-          presence: 'optional',
-          relativePath: 'optional.md',
-          sandboxId: 'sandbox-session-main',
-          slot: 'turn-outputs',
-          terminalBarrierProved: true,
-        },
-        kind: 'file.export',
-        requestId: optionalRequestId,
-      });
-      const optionalPoll = await postEffect(
-        thirdClient,
-        '/api/nanohost/transport/effects/file.export'
-      );
-      expect(JSON.parse(optionalPoll.body)).toMatchObject({
-        presence: 'optional',
-        requestId: optionalRequestId,
-      });
-      const absenceBody = JSON.stringify({ requestId: optionalRequestId, state: 'absent' });
-      await expect(
-        postEffect(thirdClient, '/api/nanohost/transport/effects/file.export/result', absenceBody, {
-          'x-openkit-slot': 'turn-outputs',
-        })
-      ).resolves.toMatchObject({ status: 400 });
-      await expect(
-        postEffect(thirdClient, '/api/nanohost/transport/effects/file.export/result', absenceBody)
-      ).resolves.toMatchObject({ body: '', status: 204 });
-      await expect(optionalEffect).resolves.toEqual({ state: 'absent' });
-      await expect(
-        postEffect(thirdClient, '/api/nanohost/transport/effects/file.export/result', absenceBody)
-      ).resolves.toMatchObject({ status: 409 });
 
       fourthClient = connectHttp2(origin);
       await once(fourthClient, 'connect');
@@ -12278,18 +11976,16 @@ describe('nanocore server', () => {
         postEffect(
           fourthClient,
           '/api/nanohost/transport/session/readiness',
-          JSON.stringify({
-            physicalEpoch: 'hepoch_019af584-0002-7abc-8123-456789abcdef',
-            receiptStoreId: 'b'.repeat(64),
-          })
+          readinessPayload('hepoch_019af584-0002-7abc-8123-456789abcdef')
         )
       ).resolves.toMatchObject({ body: '', status: 204 });
       await expect(
-        postEffect(fourthClient, '/api/nanohost/transport/effects/file.export/result', absenceBody)
-      ).resolves.toMatchObject({ body: '', status: 204 });
-      await expect(
-        postEffect(fourthClient, '/api/nanohost/transport/effects/file.export/result', absenceBody)
-      ).resolves.toMatchObject({ status: 409 });
+        postEffect(
+          fourthClient,
+          '/api/nanohost/transport/objects/exchange',
+          exchangePayload('hepoch_019af584-0002-7abc-8123-456789abcdef', 4, 1)
+        )
+      ).resolves.toMatchObject({ status: 200 });
 
       // Await the repeated close so its rejection cannot escape the non-throw oracle.
       await expect(
