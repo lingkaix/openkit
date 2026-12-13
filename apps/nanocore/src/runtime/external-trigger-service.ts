@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { type ActorRef, allocateEntityId, SubmitTurnInputRequestSchema } from '@openkit/protocol';
 import { z } from 'zod';
 
-import type { AutomationStore } from '../lib/automation-store.js';
+import { AutomationRecordNotFoundError, type AutomationStore } from '../lib/automation-store.js';
 import {
   findSchedulerAdmissionForStart,
   findSchedulerAdmissionForTurn,
@@ -18,8 +18,17 @@ import {
   resolveAgentForProductTurn,
   type startProductTurn,
 } from './product-turn-start.js';
-import { publishOccurrence, validatePollSource } from './recurring-schedule-service.js';
-import { recurringCanonicalTurnPublicationIssue } from './recurring-turn-publication.js';
+import {
+  deniedPoll,
+  externalTriggerRecoveryRequired,
+  publishOccurrence,
+  readOriginalEventPoll,
+  validatePollSource,
+} from './recurring-schedule-service.js';
+import {
+  readScheduledTurn,
+  recurringCanonicalTurnPublicationIssue,
+} from './recurring-turn-publication.js';
 
 /** Authenticated package lineage; none of these fields may come from model arguments. */
 export interface ExternalTriggerPollContext extends SchedulerExecutionLineage {
@@ -50,42 +59,49 @@ export async function admitExternalTriggerEvent(input: ExternalTriggerServiceInp
   const coreDb = input.schedules.coreDb;
   const client = getControlStoreWorkerClient();
   const owner = { dataRoot: realpathSync(coreDb.dataRoot), workspaceId: input.source.workspaceId };
-  const release = getControlStoreWorkerClient().enterWorkspaceMutation(
-    input.schedules.coreDb.dataRoot,
-    input.source.workspaceId
-  );
-  if (!release) throw denied();
+  const release = client.enterWorkspaceMutation(coreDb.dataRoot, input.source.workspaceId);
+  if (!release) throw deniedPoll();
   try {
     const eventKey = z.string().min(1).max(1024).safeParse(input.eventKey);
     const brief = SubmitTurnInputRequestSchema.shape.input.safeParse(input.input);
     if (!eventKey.success || !brief.success)
       throw new TurnStartValidationError('invalid_request', 'Invalid external event input.', 400);
     const source = input.source;
-    if (source.triggerActor.kind !== 'automation') throw denied();
-    const schedule = await input.schedules.getAutomation(
-      source.triggerActor.id,
-      source.workspaceId
-    );
     const entry = findSchedulerAdmissionForTurn(coreDb, source);
-    if (!entry) throw denied();
+    if (
+      source.triggerActor.kind !== 'automation' ||
+      !entry ||
+      !isDeepStrictEqual(entry.triggerActor, source.triggerActor)
+    )
+      throw deniedPoll();
     const occurrence = await input.schedules.occurrence(source.workspaceId, {
       queueEntryId: entry.queueEntryId,
     });
     if (
       occurrence?.outcome?.kind !== 'accepted' ||
       occurrence.source.kind !== 'slot' ||
-      !matchesOccurrence(occurrence, entry) ||
-      schedule.revision !== occurrence.definitionRevision ||
-      schedule.authorization?.userId !== occurrence.initiatedBy
+      !matchesOccurrence(occurrence, entry)
     )
-      throw denied();
-    if (
-      schedule.status !== 'active' ||
-      schedule.workspaceId !== source.workspaceId ||
-      occurrence.scheduleId !== schedule.id ||
-      !isDeepStrictEqual(schedule.actor, source.triggerActor)
-    )
-      throw denied();
+      throw deniedPoll();
+    const currentSchedule = async () => {
+      const schedule = await input.schedules
+        .getAutomation(occurrence.scheduleId, source.workspaceId)
+        .catch((error) => {
+          if (error instanceof AutomationRecordNotFoundError) throw deniedPoll();
+          throw error;
+        });
+      if (
+        schedule.status !== 'active' ||
+        schedule.workspaceId !== source.workspaceId ||
+        schedule.id !== occurrence.scheduleId ||
+        schedule.revision !== occurrence.definitionRevision ||
+        schedule.authorization?.userId !== occurrence.initiatedBy ||
+        !isDeepStrictEqual(schedule.actor, source.triggerActor)
+      )
+        throw deniedPoll();
+      return schedule;
+    };
+    const schedule = await currentSchedule();
     validatePollSource(input, source, entry, occurrence);
     const key = { scheduleId: schedule.id, eventKey: eventKey.data };
     let record = await input.schedules.occurrence(source.workspaceId, key);
@@ -127,7 +143,23 @@ export async function admitExternalTriggerEvent(input: ExternalTriggerServiceInp
         { ...owner, turnId: event.turnId }
       );
     }
-    if (record.outcome?.kind === 'refused') throw denied();
+    if (record.outcome?.kind === 'refused') throw deniedPoll();
+    if (duplicate) {
+      // Admission already authorized the original commit. Replay is a new disclosure:
+      // prove the historical slot, then recheck the caller after all publication waits.
+      const original = await readOriginalEventPoll(input.schedules, record);
+      await currentSchedule();
+      validatePollSource(input, source, entry, occurrence);
+      if (
+        !original ||
+        (original.pollEntry.turnId !== source.turnId &&
+          recurringCanonicalTurnPublicationIssue(
+            original.pollEntry,
+            readScheduledTurn(input.store, original.pollEntry)
+          ))
+      )
+        throw externalTriggerRecoveryRequired();
+    }
     const accepted = findSchedulerAdmissionForStart(coreDb, record);
     if (
       !accepted ||
@@ -136,8 +168,8 @@ export async function admitExternalTriggerEvent(input: ExternalTriggerServiceInp
       record.source.kind !== 'event'
     )
       throw externalTriggerRecoveryRequired();
-    const turn = input.store.getTurn(accepted.workspaceId, accepted.threadId, accepted.turnId);
-    if (recurringCanonicalTurnPublicationIssue(accepted, turn))
+    const turn = readScheduledTurn(input.store, accepted);
+    if (!turn || recurringCanonicalTurnPublicationIssue(accepted, turn))
       throw externalTriggerRecoveryRequired();
     return {
       admission: {
@@ -152,19 +184,4 @@ export async function admitExternalTriggerEvent(input: ExternalTriggerServiceInp
   } finally {
     release();
   }
-}
-function externalTriggerRecoveryRequired() {
-  return new TurnStartValidationError(
-    'recovery_required',
-    'Accepted external event work requires inspection.',
-    409
-  );
-}
-/** Fixed authority refusal before any accepted event effect. */
-function denied(): TurnStartValidationError {
-  return new TurnStartValidationError(
-    'external_event_denied',
-    'Scheduled poll admission was denied.',
-    403
-  );
 }

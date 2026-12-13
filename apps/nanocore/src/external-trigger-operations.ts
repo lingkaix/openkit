@@ -62,7 +62,14 @@ export function createExternalTriggerOperationImplementations(
             ? { subscriptionAccounts: services.subscriptionAccounts }
             : {}),
           workerPlacement: services.workerPlacement,
-          source: { ...lineage, triggerActor: context.actorRef },
+          source: {
+            workspaceId: lineage.workspaceId,
+            threadId: lineage.threadId,
+            turnId: lineage.turnId,
+            launchId: lineage.launchId,
+            packageSnapshotId: lineage.packageSnapshotId,
+            triggerActor: context.actorRef,
+          },
           eventKey: input.eventKey,
           input: input.input,
         });

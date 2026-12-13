@@ -138,7 +138,7 @@ export function startRecurringScheduleService(
 type PollSource = NonNullable<Start['externalAdmission']>['source'];
 type Publication = Dependencies & Pick<Start, 'snapshot'> & { pollSource?: PollSource };
 
-function deniedPoll() {
+export function deniedPoll() {
   return new TurnStartValidationError(
     'external_event_denied',
     'Scheduled poll admission was denied.',
@@ -169,6 +169,42 @@ export function validatePollSource(
     !canPublishScheduledEvent(coreDb, input.store, source)
   )
     throw deniedPoll();
+}
+
+export function externalTriggerRecoveryRequired() {
+  return new TurnStartValidationError(
+    'recovery_required',
+    'Accepted external event work requires inspection.',
+    409
+  );
+}
+
+/** The event belongs to the slot that first published it, not necessarily today's live poll. */
+export async function readOriginalEventPoll(
+  schedules: AutomationStore,
+  event: RecurringOccurrence
+) {
+  if (event.source.kind !== 'event') throw externalTriggerRecoveryRequired();
+  const pollEntry = findSchedulerAdmissionForStart(schedules.coreDb, {
+    turnId: event.source.sourceTurnId,
+  });
+  if (pollEntry?.workspaceId !== event.workspaceId) return null;
+  const poll = await schedules.occurrence(event.workspaceId, {
+    queueEntryId: pollEntry.queueEntryId,
+  });
+  if (
+    !poll ||
+    poll.source.kind !== 'slot' ||
+    poll.outcome?.kind !== 'accepted' ||
+    !matchesOccurrence(poll, pollEntry) ||
+    poll.generation !== event.generation ||
+    poll.scheduleId !== event.scheduleId ||
+    poll.definitionRevision !== event.definitionRevision ||
+    poll.initiatedBy !== event.initiatedBy ||
+    !isDeepStrictEqual(poll.snapshot.actor, event.snapshot.actor)
+  )
+    throw externalTriggerRecoveryRequired();
+  return { pollEntry, poll };
 }
 
 // A scan and the live poll can reach the same committed event concurrently.
@@ -243,23 +279,9 @@ async function publishOriginal(input: Publication, r: RecurringOccurrence, now: 
     const latest = await schedules.occurrence(workspaceId, { queueEntryId: r.queueEntryId });
     if (!latest || !isDeepStrictEqual({ ...latest, outcome: null }, r)) throw hold();
     if (latest.outcome) return latest;
-    const pollEntry = findSchedulerAdmissionForStart(db, { turnId: r.source.sourceTurnId });
-    if (pollEntry?.workspaceId === workspaceId) {
-      const poll = await schedules.occurrence(workspaceId, {
-        queueEntryId: pollEntry.queueEntryId,
-      });
-      if (
-        !poll ||
-        poll.source.kind !== 'slot' ||
-        poll.outcome?.kind !== 'accepted' ||
-        !matchesOccurrence(poll, pollEntry) ||
-        poll.generation !== r.generation ||
-        poll.scheduleId !== r.scheduleId ||
-        poll.definitionRevision !== r.definitionRevision ||
-        poll.initiatedBy !== r.initiatedBy ||
-        !isDeepStrictEqual(poll.snapshot.actor, actor)
-      )
-        throw hold();
+    const originalPoll = await readOriginalEventPoll(schedules, r);
+    if (originalPoll) {
+      const { pollEntry, poll } = originalPoll;
       const resident = input.pollSource ? null : readOccupiedWorker(db, pollEntry);
       const source =
         input.pollSource ??
