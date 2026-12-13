@@ -2982,7 +2982,7 @@ describe('D0-2 same-deployment restore', () => {
   }, 120_000);
 
   it('WM 389 / command identity: MOVE W1 signing requires a matching input hash with no optional bypass', async () => {
-    const { input, targetRoot } = await freshMove();
+    const { f, input, targetRoot } = await freshMove();
     const imported = await moveInWorkspaceBackup(input);
     expect(imported).toMatchObject({ command: 'move-in', disposition: 'imported', workspaceId });
     const expectedMoveHash = moveInRequestHash({
@@ -3013,31 +3013,9 @@ describe('D0-2 same-deployment restore', () => {
       backupId: imported.capture!.backupId,
       acknowledgeLostSafety: false,
     });
-    const db = openCoreDb(targetRoot);
-    try {
-      expect(
-        db.sqlite
-          .prepare(
-            "UPDATE idempotency_requests SET input_hash = ? WHERE request_key = ? AND input_hash = ? AND response_kind = 'storage-receipt'"
-          )
-          .run(
-            restoreHash,
-            JSON.stringify(['workspace.backup-restore', workspaceId, input.requestId]),
-            expectedMoveHash
-          ).changes
-      ).toBe(1);
-    } finally {
-      db.sqlite.close();
-    }
-    await expect(moveInWorkspaceBackup(input)).rejects.toMatchObject({ code: 'request-conflict' });
+    // Caller-supplied mismatched or missing digest must conflict without signing.
     await expect(
-      readSignedMoveW1Receipt(
-        targetRoot,
-        workspaceId,
-        input.requestId,
-        signingKey,
-        expectedMoveHash
-      )
+      readSignedMoveW1Receipt(targetRoot, workspaceId, input.requestId, signingKey, restoreHash)
     ).rejects.toMatchObject({ code: 'request-conflict' });
     await expect(
       readSignedMoveW1Receipt(
@@ -3048,6 +3026,34 @@ describe('D0-2 same-deployment restore', () => {
         undefined as unknown as string
       )
     ).rejects.toMatchObject({ code: 'request-conflict' });
+    await expect(
+      readSignedMoveW1Receipt(targetRoot, workspaceId, input.requestId, signingKey, 'not-a-digest')
+    ).rejects.toMatchObject({ code: 'request-conflict' });
+    // Selection-only admission finish replays the exact committed workspace+request and refuses another workspace.
+    await expect(
+      runCli(
+        [
+          'finish',
+          '--data-root',
+          targetRoot,
+          '--workspace-id',
+          workspaceId,
+          '--request-id',
+          input.requestId,
+        ],
+        () => {},
+        f
+      )
+    ).resolves.toMatchObject({ command: 'finish', disposition: 'imported', workspaceId });
+    await refuses(f, 'recovery-required', [
+      'finish',
+      '--data-root',
+      targetRoot,
+      '--workspace-id',
+      allocateEntityId('ws'),
+      '--request-id',
+      input.requestId,
+    ]);
   }, 120_000);
 
   it('WM 389 / shared lifecycle-delete key: ordinary workspace.delete refuses to replay a MOVE-out retirement receipt', async () => {
