@@ -5,7 +5,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { readGoalState } from '../runtime/goal-native.js';
 import { getWorkspaceProductReadHandle } from './control-store-product-records.js';
 import type { WorkspaceDb } from './lifecycle-commit-p03.js';
-import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
+import { readDurableOriginalCommitByKey, readSingleFileSnapshot } from './lifecycle-commit-p03.js';
 import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';
 import { controlThreads, controlTurns } from './schema/work-product.js';
 import { readOriginalTurnRun, readTurnSandboxRun } from './turn-launch-records.js';
@@ -29,41 +29,47 @@ function resumeProofSqlite(
 }
 
 /** Reads the reference selection and revisions to reserve for the existing Queued Turn. */
-export function readQueuedSandboxTurn(
+export function readQueuedSandboxTurn<T = undefined>(
   sqlite: Database.Database,
-  address: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string }
+  address: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string },
+  observe?: () => T
 ) {
-  const db = drizzle(sqlite);
-  const turn = db
-    .select({ revision: controlTurns.revision })
-    .from(controlTurns)
-    .where(
-      and(
-        eq(controlTurns.id, address.turnId),
-        eq(controlTurns.threadId, address.threadId),
-        eq(controlTurns.status, 'Queued')
+  const read = () => {
+    const observed = observe?.();
+    const db = drizzle(sqlite);
+    const turn = db
+      .select({ revision: controlTurns.revision })
+      .from(controlTurns)
+      .where(
+        and(
+          eq(controlTurns.id, address.turnId),
+          eq(controlTurns.threadId, address.threadId),
+          eq(controlTurns.status, 'Queued')
+        )
       )
-    )
-    .get();
-  const thread = db
-    .select()
-    .from(controlThreads)
-    .where(
-      and(
-        eq(controlThreads.id, address.threadId),
-        eq(controlThreads.workspaceId, address.workspaceId)
+      .get();
+    const thread = db
+      .select()
+      .from(controlThreads)
+      .where(
+        and(
+          eq(controlThreads.id, address.threadId),
+          eq(controlThreads.workspaceId, address.workspaceId)
+        )
       )
-    )
-    .get();
-  if (!turn || !thread) return null;
-  const binding = parseRecordObject(thread.recordJson).threadBinding as
-    | ThreadBindingFact
-    | undefined;
-  return {
-    requestedSession: binding?.sessionRef ?? null,
-    expectedThreadRevision: thread.revision,
-    expectedTurnRevision: turn.revision,
+      .get();
+    if (!turn || !thread) return null;
+    const binding = parseRecordObject(thread.recordJson).threadBinding as
+      | ThreadBindingFact
+      | undefined;
+    return {
+      requestedSession: binding?.sessionRef ?? null,
+      expectedThreadRevision: thread.revision,
+      expectedTurnRevision: turn.revision,
+      ...(observe ? { observed: observed as T } : {}),
+    };
   };
+  return observe ? readSingleFileSnapshot(sqlite, read) : read();
 }
 
 /** Uses the Turn reader already admitted before dispatch. */

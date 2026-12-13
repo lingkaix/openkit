@@ -3865,7 +3865,14 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         );
       }
       let nativeResume: WorkerGovernanceNativeResume | null;
-      let sourceStorage: { storageRef: string; workSlotRef: string } | null | undefined;
+      let sourceStorage:
+        | {
+            readonly storageRef: string;
+            readonly workSlotRef: string;
+            readonly attachmentGeneration?: number | undefined;
+          }
+        | null
+        | undefined;
       try {
         const source = selectThreadNativeResumeSource(
           turn.threadId,
@@ -4047,6 +4054,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
               ? { workerStorageChoice: context.workerStorageChoice }
               : {}),
             nativeResume,
+            nativeResumeStorage: sourceStorage ?? null,
             ...(context.harnessLoginSelection
               ? { harnessLoginSelection: context.harnessLoginSelection }
               : {}),

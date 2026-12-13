@@ -381,6 +381,12 @@ export interface WorkerGovernanceMaterializationContext {
    * A Turn that reuses an open binding ignores it.
    */
   nativeResume?: WorkerGovernanceNativeResume | null;
+  /** Selected predecessor storage bound to nativeResume during preparation, verified at JOIN. */
+  nativeResumeStorage?: {
+    readonly storageRef: string;
+    readonly workSlotRef: string;
+    readonly attachmentGeneration?: number | undefined;
+  } | null;
   /** Frozen original Login choice, confined to this live Turn's existing session. */
   harnessLoginSelection?: import('./harness-login-selection.js').PreparedHarnessLoginSelection;
   /** Host-side workspace roots available to NanoCore but not uploaded in raw form to workers. */

@@ -913,6 +913,12 @@ interface NanoHostBackendTurnSession {
   }> | null;
   /** Predecessor resume pair for a new binding; null starts a new native conversation. */
   readonly nativeResume: WorkerGovernanceNativeResume | null;
+  /** Selected predecessor storage bound to nativeResume during preparation, verified at JOIN. */
+  readonly nativeResumeStorage: {
+    readonly storageRef: string;
+    readonly workSlotRef: string;
+    readonly attachmentGeneration?: number | undefined;
+  } | null;
   /** Original composition fact for this exact package; never restored or shared across Turns. */
   readonly harnessLoginSelection: PreparedHarnessLoginSelection | null;
   /** AgentSession owner bound by the executor; receives each accepted ready proof at once. */
@@ -2724,6 +2730,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       identity,
       attemptId: attemptId,
       nativeResume: null,
+      nativeResumeStorage: null,
       harnessLoginSelection: null,
       nativeSessionReusable: false,
       recordNativeHandleDigest: null,
@@ -6953,6 +6960,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       identity,
       attemptId: attemptId,
       nativeResume: context.nativeResume ?? null,
+      nativeResumeStorage: context.nativeResumeStorage ?? null,
       harnessLoginSelection: context.harnessLoginSelection
         ? structuredClone(context.harnessLoginSelection)
         : null,
@@ -11769,29 +11777,38 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         };
         let original: SandboxTurnAdmission | undefined;
         if (beforeRun) {
+          const snapshot = readQueuedSandboxTurn(beforeRun.workspaceDb.sqlite, attempt, () =>
+            operation === 'session.open'
+              ? selectThreadNativeResumeSource(
+                  attempt.threadId,
+                  session.environmentPackage.scope.launchId,
+                  {
+                    agentId: session.environmentPackage.agent.agentId,
+                    runtimeKind: session.environmentPackage.agent.runtimeKind,
+                    adapter: session.sharedHarness.adapterId,
+                  },
+                  beforeRun.workspaceDb
+                )
+              : undefined
+          );
+          const workspace = readWorkspaceLifecycle(this.coreDb.sqlite, attempt.workspaceId);
+          if (!snapshot || workspace?.state !== 'active' || workspace.generation === null)
+            throw new Error('Sandbox run reservation requires its original Queued Turn.');
+          const { observed: expectedResume, ...selection } = snapshot;
           if (operation === 'session.open') {
-            const expectedResume = selectThreadNativeResumeSource(
-              attempt.threadId,
-              session.environmentPackage.scope.launchId,
-              {
-                agentId: session.environmentPackage.agent.agentId,
-                runtimeKind: session.environmentPackage.agent.runtimeKind,
-                adapter: session.sharedHarness.adapterId,
-              },
-              beforeRun.workspaceDb
-            );
-            if (
-              (expectedResume?.nativeHandleDigest ?? null) !==
-              (session.nativeResume?.digest ?? null)
-            )
+            const matchesPreparedResume =
+              expectedResume == null
+                ? session.nativeResume === null && session.nativeResumeStorage === null
+                : session.nativeResume !== null &&
+                  expectedResume.id === session.nativeResume.locator &&
+                  expectedResume.nativeHandleDigest === session.nativeResume.digest &&
+                  isDeepStrictEqual(expectedResume.retainedStorage, session.nativeResumeStorage) &&
+                  selection.requestedSession === `sha256:${expectedResume.nativeHandleDigest}`;
+            if (!matchesPreparedResume)
               throw new Error(
                 'Sandbox run reservation resume selection changed after preparation.'
               );
           }
-          const selection = readQueuedSandboxTurn(beforeRun.workspaceDb.sqlite, attempt);
-          const workspace = readWorkspaceLifecycle(this.coreDb.sqlite, attempt.workspaceId);
-          if (!selection || workspace?.state !== 'active' || workspace.generation === null)
-            throw new Error('Sandbox run reservation requires its original Queued Turn.');
           original = {
             ...selection,
             workspaceId: attempt.workspaceId,
