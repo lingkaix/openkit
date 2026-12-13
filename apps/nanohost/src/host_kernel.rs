@@ -136,6 +136,7 @@ enum ObjectPhaseState {
         cause: String,
         residue: FailureResidue,
         detail: Option<Value>,
+        release_attempted: bool,
     },
     Absent {
         proof: HostObjectAbsenceProof,
@@ -145,6 +146,7 @@ enum ObjectPhaseState {
         what: String,
         inspection: String,
         detail: Option<Value>,
+        release_attempted: bool,
     },
 }
 
@@ -228,6 +230,7 @@ impl ManagedObject {
                 cause,
                 residue,
                 detail,
+                ..
             } => HostObjectStatus::Failed {
                 id: self.id.clone(),
                 kind: self.kind,
@@ -246,6 +249,7 @@ impl ManagedObject {
                 what,
                 inspection,
                 detail,
+                ..
             } => HostObjectStatus::Unknown {
                 id: self.id.clone(),
                 kind: self.kind,
@@ -707,10 +711,21 @@ impl HostKernel {
                             ObjectPhaseState::Running { .. } => {
                                 to_release_running.push(entry.id.clone());
                             }
-                            ObjectPhaseState::Failed { residue, .. }
-                                if existing.kind == HostObjectKind::Sandbox
-                                    && *residue != FailureResidue::None =>
+                            ObjectPhaseState::Failed {
+                                residue,
+                                release_attempted,
+                                ..
+                            } if existing.kind == HostObjectKind::Sandbox
+                                && *residue != FailureResidue::None
+                                && !*release_attempted =>
                             {
+                                to_release_running.push(entry.id.clone());
+                            }
+                            // T17 + R6: an unknown Sandbox still holds standing claims and requires
+                            // exact release before capacity or writer ownership can return.
+                            ObjectPhaseState::Unknown {
+                                release_attempted, ..
+                            } if existing.kind == HostObjectKind::Sandbox && !*release_attempted => {
                                 to_release_running.push(entry.id.clone());
                             }
                             ObjectPhaseState::Releasing { .. }
@@ -720,20 +735,30 @@ impl HostKernel {
                             | ObjectPhaseState::Unknown { .. } => {}
                         },
                         HostObjectWant::Forget => {
-                            let has_sandbox_residue = existing.kind == HostObjectKind::Sandbox
+                            let sandbox_needs_release = existing.kind == HostObjectKind::Sandbox
                                 && matches!(
                                     existing.phase,
-                                    ObjectPhaseState::Failed {
-                                        residue: FailureResidue::Present | FailureResidue::Unknown,
-                                        ..
-                                    }
+                                    ObjectPhaseState::Running { .. }
+                                        | ObjectPhaseState::Failed {
+                                            residue: FailureResidue::Present
+                                                | FailureResidue::Unknown,
+                                            release_attempted: false,
+                                            ..
+                                        }
+                                        | ObjectPhaseState::Unknown {
+                                            release_attempted: false,
+                                            ..
+                                        }
                                 );
-                            if has_sandbox_residue
-                                || matches!(existing.phase, ObjectPhaseState::Running { .. })
-                            {
+                            // T18 + T21 + R6: forget never releases held standing Sandbox claims
+                            // without exact absence proof.
+                            let no_held_standing_claims = existing.kind != HostObjectKind::Sandbox
+                                || existing.held_pools.is_empty();
+                            if sandbox_needs_release {
                                 to_release_running.push(entry.id.clone());
-                            } else if existing.phase.is_terminal()
-                                || matches!(existing.phase, ObjectPhaseState::Queued { .. })
+                            } else if no_held_standing_claims
+                                && (existing.phase.is_terminal()
+                                    || matches!(existing.phase, ObjectPhaseState::Queued { .. }))
                             {
                                 to_forget.push(entry.id.clone());
                             } else if let ObjectPhaseState::Attempting { attempt, .. } =
@@ -819,16 +844,17 @@ impl HostKernel {
         now_ms: u64,
         actions: &mut Vec<KernelAction>,
     ) {
-        let Some((existing_attempt, was_cancel_attempt, kind, want)) =
+        let Some((existing_attempt, was_cancel_attempt, was_stop_attempt, kind, want)) =
             self.objects.get(id).and_then(|obj| match &obj.phase {
                 ObjectPhaseState::Attempting { attempt, .. } => {
-                    Some((*attempt, false, obj.kind, obj.want))
+                    Some((*attempt, false, false, obj.kind, obj.want))
                 }
                 ObjectPhaseState::Running { attempt, .. } => {
-                    Some((*attempt, false, obj.kind, obj.want))
+                    Some((*attempt, false, false, obj.kind, obj.want))
                 }
                 ObjectPhaseState::Releasing { attempt, step, .. } => {
-                    Some((*attempt, step == "cancel_attempt", obj.kind, obj.want))
+                    let is_cancel = step == "cancel_attempt";
+                    Some((*attempt, is_cancel, !is_cancel, obj.kind, obj.want))
                 }
                 _ => None,
             })
@@ -855,6 +881,7 @@ impl HostKernel {
                     cause: "cancelled_with_residue".to_string(),
                     residue: FailureResidue::Present,
                     detail: None,
+                    release_attempted: false,
                 };
             }
             self.begin_release_for_sandbox(id, now_ms, "stop_sandbox", actions);
@@ -882,6 +909,7 @@ impl HostKernel {
                 cause,
                 residue,
                 detail,
+                release_attempted: was_stop_attempt,
             },
             ExecutorOutcome::Absent { proof } => ObjectPhaseState::Absent { proof },
             ExecutorOutcome::Unknown {
@@ -893,6 +921,7 @@ impl HostKernel {
                 what,
                 inspection,
                 detail,
+                release_attempted: was_stop_attempt,
             },
         };
         if obj.want == HostObjectWant::Forget && release_all {
@@ -955,6 +984,7 @@ impl HostKernel {
                         what: "stop_join_timed_out".to_string(),
                         inspection: "epoch_replacement_required".to_string(),
                         detail: None,
+                        release_attempted: true,
                     };
                 }
             }
