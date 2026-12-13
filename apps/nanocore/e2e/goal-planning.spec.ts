@@ -175,7 +175,39 @@ describe('Goal atomic cutover e2e', () => {
       expectedRevision: granted.goal!.changeRevision,
       reason: 'Person stops the outcome',
     });
-    expect(ended.goal!.disposition?.kind).toBe('cancelled');
+    expect(
+      ended.goal!.disposition?.kind === 'cancelled' ||
+        ended.goal!.stopping?.target_terminal === 'Cancelled'
+    ).toBe(true);
+    let observed = ended;
+    while (!observed.goal!.disposition) {
+      const stoppingDashboard = await operation<ThreadDashboardResponse>(
+        'thread.dashboard',
+        selector
+      );
+      const blocking = stoppingDashboard.turns.find((turn) => !isSealedTurnTerminal(turn.status));
+      if (!blocking) {
+        const latest = await operation('goal.read', scope);
+        expect(latest.goal!.disposition?.kind).toBe('cancelled');
+        observed = latest;
+        break;
+      }
+      expect(blocking).toMatchObject({ agentId: 'goal-coordinator', threadId: scope.threadId });
+      const events = await readTurnEventsUntil(
+        harness.baseUrl,
+        scope.workspaceId,
+        scope.threadId,
+        blocking.id,
+        (event) => event.event === 'turn.completed'
+      );
+      expect(events.at(-1)).toMatchObject({
+        event: 'turn.completed',
+        threadId: scope.threadId,
+        turnId: blocking.id,
+      });
+      observed = await operation('goal.read', scope);
+    }
+    expect(observed.goal!.disposition?.kind).toBe('cancelled');
     expect((await operation('goal.read', scope)).goal!.intentHistory).toHaveLength(2);
     const retired = await fetch(
       `${harness.baseUrl}/api/app/workspaces/ws_00000000-0000-7000-8000-000000000001/threads/${scope.threadId}/goal/step`,
