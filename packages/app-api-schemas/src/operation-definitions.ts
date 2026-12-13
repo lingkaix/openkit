@@ -402,60 +402,15 @@ export const NON_API_EXPOSURE_DEFINITIONS = {
   'ALL /api/worker-capabilities/*': sourceExposure('auth'),
   'POST /api/worker-capabilities/mcp/_list-servers': sourceExposure('mcp', 'worker-mcp'),
   'POST /api/worker-capabilities/mcp/:serverId': sourceExposure('mcp', 'worker-mcp'),
-  'POST /api/nanohost/transport/receipts/poll': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/receipts/report': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/effects/image.build/input': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/effects/sandbox.create': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/effects/sandbox.create/result': sourceExposure(
+  'POST /api/nanohost/transport/objects/exchange': sourceExposure('nanohost', 'nanohost'),
+  'POST /api/nanohost/transport/objects/bytes/build-input': sourceExposure('nanohost', 'nanohost'),
+  'POST /api/nanohost/transport/objects/bytes/import': sourceExposure('nanohost', 'nanohost'),
+  'POST /api/nanohost/transport/objects/bytes/export': sourceExposure('nanohost', 'nanohost'),
+  'POST /api/nanohost/transport/objects/bytes/collect-checks': sourceExposure(
     'nanohost',
     'nanohost'
   ),
-  'POST /api/nanohost/transport/effects/sandbox.delete': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/effects/sandbox.delete/result': sourceExposure(
-    'nanohost',
-    'nanohost'
-  ),
-  'POST /api/nanohost/transport/effects/bridge.open': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/effects/bridge.open/result': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/effects/bridge.close': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/effects/bridge.close/result': sourceExposure(
-    'nanohost',
-    'nanohost'
-  ),
-  'POST /api/nanohost/transport/effects/image.acquire': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/effects/image.acquire/result': sourceExposure(
-    'nanohost',
-    'nanohost'
-  ),
-  'POST /api/nanohost/transport/effects/image.build': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/effects/image.build/result': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/effects/image.inspect': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/effects/image.inspect/result': sourceExposure(
-    'nanohost',
-    'nanohost'
-  ),
-  'POST /api/nanohost/transport/effects/storage.inspect': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/effects/storage.inspect/result': sourceExposure(
-    'nanohost',
-    'nanohost'
-  ),
-  'POST /api/nanohost/transport/effects/storage.purge': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/effects/storage.purge/result': sourceExposure(
-    'nanohost',
-    'nanohost'
-  ),
-  'POST /api/nanohost/transport/effects/file.export': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/effects/file.export/result': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/effects/reference.import': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/effects/reference.import/result': sourceExposure(
-    'nanohost',
-    'nanohost'
-  ),
-  'POST /api/nanohost/transport/effects/workspace.collect': sourceExposure('nanohost', 'nanohost'),
-  'POST /api/nanohost/transport/effects/workspace.collect/result': sourceExposure(
-    'nanohost',
-    'nanohost'
-  ),
+  'POST /api/nanohost/transport/objects/bytes/collect': sourceExposure('nanohost', 'nanohost'),
 } as const;
 
 /** Existing API projections are selected from the single composed registry. */
