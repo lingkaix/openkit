@@ -2401,16 +2401,14 @@ export function expireNanoHostHarnessQueuedOperation(
     }
     const fencedPriorEpoch =
       !expected &&
-      !!owner.sqlite
-        .prepare(
-          `SELECT 1 FROM sandbox_runtime_records s
-           JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id
-           WHERE s.sandbox_runtime_id = ?
-             AND t.ready = 1 AND t.fresh_empty = 1 AND t.predecessor_fenced = 1
-             AND t.physical_epoch IS NOT NULL AND t.physical_epoch <> s.origin_physical_epoch
-           LIMIT 1`
-        )
-        .get(harness.sandbox_runtime_id);
+      !!drizzle(owner.sqlite).get(
+        sql`SELECT 1 FROM sandbox_runtime_records s
+            JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id
+            WHERE s.sandbox_runtime_id = ${harness.sandbox_runtime_id}
+              AND t.ready = 1 AND t.fresh_empty = 1 AND t.predecessor_fenced = 1
+              AND t.physical_epoch IS NOT NULL AND t.physical_epoch <> s.origin_physical_epoch
+            LIMIT 1`
+      );
     if (
       !fencedPriorEpoch &&
       isRc2SandboxIngressSealed(owner, harness.sandbox_runtime_id) &&
