@@ -3,7 +3,6 @@ import { setImmediate } from 'node:timers/promises';
 import { isMainThread } from 'node:worker_threads';
 import { compareCodeUnits, isEntityId } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import { eq } from 'drizzle-orm';
 import { ControlProductPreconditionError } from './control-product-writer.js';
 import {
   type CoreDb,
@@ -12,9 +11,9 @@ import {
   listWorkspaceDirectories,
   openSupportedScopeReadOnlySqlite,
   readWorkspaceLifecycle,
+  readWorkspaceRegistryStatus,
 } from './db.js';
 import { userDbPath, workspaceGenerationPath } from './fs-layout.js';
-import { workspaceRegistry } from './schema/workspace-membership.js';
 import { releaseVaultReader, vaultHomeReader } from './vault-home-readers.js';
 
 export type { CoreDb };
@@ -35,11 +34,7 @@ export function vaultOrigin(core: CoreDb, owner: VaultOwner): VaultOrigin {
   if (scope === 'workspace' && isEntityId('ws', owner.workspaceId)) {
     const selected = readWorkspaceLifecycle(core.sqlite, owner.workspaceId);
     const registryStatus = selected
-      ? core.db
-          .select({ status: workspaceRegistry.status })
-          .from(workspaceRegistry)
-          .where(eq(workspaceRegistry.workspaceId, owner.workspaceId))
-          .get()?.status
+      ? readWorkspaceRegistryStatus(core, owner.workspaceId)
       : undefined;
     if (
       selected &&
@@ -112,13 +107,7 @@ function* vaultHomes(core: CoreDb): Generator<VaultOrigin> {
       continue;
     }
     const selected = readWorkspaceLifecycle(core.sqlite, id);
-    const registryStatus = selected
-      ? core.db
-          .select({ status: workspaceRegistry.status })
-          .from(workspaceRegistry)
-          .where(eq(workspaceRegistry.workspaceId, id))
-          .get()?.status
-      : undefined;
+    const registryStatus = selected ? readWorkspaceRegistryStatus(core, id) : undefined;
     if (selected?.state === 'deleted' || registryStatus === 'retired') known.delete(id);
     if (!selected || (registryStatus === 'active' && selected.state === 'active')) {
       if (selected && !selected.generation) throw new ControlProductPreconditionError();
@@ -204,7 +193,13 @@ function probe<T>(
 
 export function vaultRows(
   core: CoreDb,
-  query: string | { kind: 'repair-writers'; unavailableWorkspaceIds: string[] },
+  query:
+    | string
+    | {
+        kind: 'repair-writers';
+        unavailableWorkspaceIds: string[];
+        excludedWorkspaceIds?: readonly string[];
+      },
   params: readonly string[] = [],
   only?: VaultOwner,
   visit?: Visit
@@ -215,8 +210,13 @@ export function vaultRows(
     typeof query === 'string'
       ? query
       : 'SELECT credential_writer_json AS writer FROM vault_references WHERE credential_writer_json IS NOT NULL';
+  const excluded =
+    typeof query !== 'string' && query.excludedWorkspaceIds?.length
+      ? new Set(query.excludedWorkspaceIds)
+      : undefined;
   const rows: QueryRow[] = [];
   for (const origin of only ? [vaultOrigin(core, only)] : vaultHomes(core)) {
+    if (excluded && origin.scope === 'workspace' && excluded.has(origin.id)) continue;
     const found = probe(core, origin, (sqlite) => {
       visit?.(origin, (query, id) => {
         if (!sqlite.open) return undefined;

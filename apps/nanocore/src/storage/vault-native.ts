@@ -1411,7 +1411,10 @@ export function applyControlVault(
         result = { kind: request.kind, value: createVaultGrant(db, withClock(request.record)) };
         break;
       case 'supply-repair':
-        result = { kind: request.kind, value: repairVaultSupply(db, cascadeGrantRevocation) };
+        result = {
+          kind: request.kind,
+          value: repairVaultSupply(db, cascadeGrantRevocation, request.record.excludedWorkspaceIds),
+        };
         break;
       case 'grant-revoke':
         result = { kind: request.kind, value: revokeVaultGrant(db, withClock(request.record)) };

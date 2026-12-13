@@ -47,7 +47,11 @@ export function holdsGrant(db: CoreDb, holder: string, grantId: string, origin: 
 
 /** Each branch starts at remaining work, not at all historical plans. A holder
  * may still need a fence after its plan and receipt have both been revoked. */
-export function repairVaultSupply(db: CoreDb, cascade: (core: CoreDb, grantId: string) => void) {
+export function repairVaultSupply(
+  db: CoreDb,
+  cascade: (core: CoreDb, grantId: string) => void,
+  excludedWorkspaceIds?: readonly string[]
+) {
   const open = db.sqlite
     .prepare(`
     SELECT grant_id AS grantId,grant_scope AS scope,grant_owner_id AS id,grant_generation AS generation
@@ -57,7 +61,11 @@ export function repairVaultSupply(db: CoreDb, cascade: (core: CoreDb, grantId: s
     UNION SELECT p.grant_id,p.grant_scope,p.grant_owner_id,p.grant_generation ${liveTokens}`)
     .all() as Derived[];
   const unavailableWorkspaceIds: string[] = [];
-  for (const row of vaultRows(db, { kind: 'repair-writers', unavailableWorkspaceIds })) {
+  for (const row of vaultRows(db, {
+    kind: 'repair-writers',
+    unavailableWorkspaceIds,
+    ...(excludedWorkspaceIds?.length ? { excludedWorkspaceIds } : {}),
+  })) {
     const writer = decodeVaultCredentialWriterJson(row.writer as string);
     if (writer.mode !== 'gateway' || writer.state === 'fenced') continue;
     const origin = receiptOrigin(db, writer.holder);
