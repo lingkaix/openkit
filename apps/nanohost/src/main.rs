@@ -1764,6 +1764,62 @@ mod tests {
         request_id
     }
 
+    fn create_fixture() -> serde_json::Value {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("core-effect-command-fixture.json")).unwrap();
+        fixture
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["kind"] == "sandbox.create")
+            .unwrap()["command"]
+            .clone()
+    }
+
+    // R2/R6: require the Host to report the same attempt after the next
+    // accepted snapshot. A lost ACK cannot turn uncertainty into failure.
+    async fn create_peer(
+        mut input: serde_json::Value,
+        epoch: &str,
+    ) -> (
+        crate::create_receipt_witness_tests::CorePeer,
+        tokio::sync::oneshot::Receiver<serde_json::Value>,
+    ) {
+        use crate::create_receipt_witness_tests::{CorePeer, exchange, sandbox_object, status};
+        let q = stamp_fixture_create(&mut input);
+        let object = sandbox_object(input, epoch);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut notify = Some(tx);
+        let mut previous = None;
+        let peer = CorePeer::start(move |seen, _| {
+            if let Some(entry) = status(seen, object["id"].as_str().unwrap())
+                && matches!(entry["phase"].as_str(), Some("failed" | "unknown"))
+            {
+                assert_eq!(entry["attempt"], 1);
+                if entry["phase"] == "failed" {
+                    assert_eq!(entry["detail"]["createRequestId"], q);
+                    assert_eq!(entry["detail"]["failureCode"], "effect_failed");
+                    assert!(
+                        entry["detail"]["outcomeDigest"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("sha256:")
+                    );
+                }
+                if let Some(first) = previous.as_ref() {
+                    assert_eq!(entry, first);
+                    if let Some(tx) = notify.take() {
+                        tx.send(entry.clone()).unwrap();
+                    }
+                }
+                previous = Some(entry.clone());
+            }
+            exchange(seen, 1, std::slice::from_ref(&object))
+        })
+        .await;
+        (peer, rx)
+    }
+
     #[test]
     fn create_failure_keeps_session_only_after_proved_cleanup() {
         crate::openshell_client::tests::on_create_fixture_stack(|| {
@@ -1780,10 +1836,7 @@ mod tests {
                     const SANDBOX: &str = INCARNATION;
                     const LOCATOR: &str = "nh-asjzlhxwhcrey2dr";
                     const EPOCH: &str = "hepoch_019af584-0000-7abc-8123-456789abcdef";
-                    use std::task::Poll;
-                    use tokio::net::TcpListener;
-
-                    for case in [
+            for case in [
                         "error-phase",
                         "invalid-argument",
                         "invalid-argument-delete-not-found",
@@ -1815,12 +1868,7 @@ mod tests {
                             std::process::id()
                         ));
                         std::fs::create_dir_all(&root).unwrap();
-                        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                        let inputs = loopback_session_inputs(
-                            &root,
-                            &format!("http://{}", listener.local_addr().unwrap()),
-                        );
-                        let (client, gateway) =
+                let (client, gateway) =
                             create_gateway_fixture_for(case, LOCATOR, Some((INCARNATION, EPOCH))).await;
                         let (mut coordinator, worktree) =
                             EpochCoordinator::collection_fixture_for(&root, LOCATOR);
@@ -1833,135 +1881,16 @@ mod tests {
                         coordinator.fixture_invalidation_reports(&root);
                         let members = coordinator.fixture_invalidation_requester();
                         std::fs::write(worktree.join("retained"), b"retained Worker bytes").unwrap();
-                        let (continued_tx, continued_rx) = tokio::sync::oneshot::channel();
-                        let observed_key = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-                        let peer_key = observed_key.clone();
-                        let mut peer = tokio::spawn(async move {
-                            let (socket, _) = listener.accept().await.unwrap();
-                            let mut connection = h2::server::handshake(socket).await.unwrap();
-                            let mut command_issued = false;
-                            let mut create_key = String::new();
-                            let mut result_seen = false;
-                            let mut followup_create_poll = false;
-                            let mut continued = Some(continued_tx);
-                            'requests: while let Some(request) = connection.accept().await {
-                                let (request, mut respond) = request.expect("Core peer accept");
-                                let path = request.uri().path().to_string();
-                                let is_create_result = path.ends_with("/sandbox.create/result");
-                                if is_create_result {
-                                    assert!(
-                                        clean,
-                                        "uncertain create cannot publish a definite result: {case}"
-                                    );
-                                    assert!(!result_seen, "exactly one failed-create result");
-                                }
-                                // The test can inject the member fault once it has the continuation.
-                                // That fault can cancel a later poll without a response.
-                                let is_trailing_effect_poll = continued.is_none()
-                                    && request.method() == http::Method::POST
-                                    && path.strip_prefix("/api/nanohost/transport/effects/")
-                                        .is_some_and(|effect| !effect.is_empty() && !effect.contains('/'));
-                                let mut body = request.into_body();
-                                let mut bytes = Vec::new();
-                                // Drive incoming frames while leaving new requests for accept().
-                                loop {
-                                    let read = std::future::poll_fn(|cx| {
-                                        if let Poll::Ready(chunk) = body.poll_data(cx) {
-                                            return Poll::Ready(Some(chunk));
-                                        }
-                                        match connection.poll_closed(cx) {
-                                            Poll::Pending => body.poll_data(cx).map(Some),
-                                            Poll::Ready(result) => {
-                                                result.expect("Core peer connection");
-                                                Poll::Ready(None)
-                                            }
-                                        }
-                                    })
-                                    .await;
-                                    let Some(read) = read else {
-                                        break 'requests;
-                                    };
-                                    match read {
-                                        Some(Ok(chunk)) => {
-                                            body.flow_control().release_capacity(chunk.len()).unwrap();
-                                            bytes.extend_from_slice(&chunk);
-                                        }
-                                        Some(Err(error))
-                                            if is_trailing_effect_poll
-                                                && error.is_reset()
-                                                && error.is_remote()
-                                                && error.reason() == Some(h2::Reason::CANCEL) =>
-                                        {
-                                            continue 'requests;
-                                        }
-                                        Some(Err(error)) => panic!("Core peer body for {path}: {error}"),
-                                        None => break,
-                                    }
-                                }
-                                let payload = if path.ends_with("/session/admit") {
-                                    Some(
-                                        serde_json::json!({"connectionGeneration": 1, "deploymentId": "deployment-main",
-                                        "identityId": "integration_nanohost_main", "mayCarryWork": true, "role": "authoritative"}),
-                                    )
-                                } else if is_create_result {
-                                    let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                        assert_eq!(result["requestId"], create_key);
-                        assert_eq!(result["failureCode"], "effect_failed");
-                        assert!(result["outcomeDigest"].as_str().unwrap().starts_with("sha256:"));
-                                    result_seen = true;
-                                    None
-                                } else if path.ends_with("/sandbox.create") && !command_issued {
-                                    command_issued = true;
-                                    let fixture: serde_json::Value =
-                                        serde_json::from_str(include_str!("core-effect-command-fixture.json"))
-                                            .unwrap();
-                                    let mut command = fixture
-                                        .as_array()
-                                        .unwrap()
-                                        .iter()
-                                        .find(|entry| entry["kind"] == "sandbox.create")
-                                        .unwrap()["command"]
-                                        .clone();
-                                    assert_eq!(command["sandboxId"], SANDBOX);
-                                    assert_eq!(command["incarnationId"], INCARNATION);
-                                    command["storage"] = serde_json::json!({"storageRef": "storage-one",
-                                        "scopeDigest": storage["scopeDigest"], "attachmentGeneration": 1,
-                                        "layoutDigest": layout.layout_digest(),
-                                        "targets": [{"target": "/workspace", "volumeRef": "storage-one-volume"}]});
-                                    create_key = stamp_fixture_create(&mut command);
-                                    *peer_key.lock().unwrap() = create_key.clone();
-                                    Some(command)
-                                } else {
-                                    if result_seen && path.ends_with("/sandbox.create") {
-                                        followup_create_poll = true;
-                                    } else if result_seen
-                                        && followup_create_poll
-                                        && let Some(tx) = continued.take()
-                                    {
-                                        let _ = tx.send(());
-                                    }
-                                    None
-                                };
-                                let response = http::Response::builder()
-                                    .status(if payload.is_some() { 200 } else { 204 })
-                                    .header("x-openkit-origin-physical-epoch", EPOCH)
-                                    .header(
-                                        crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
-                                        crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
-                                    )
-                                    .body(())
-                                    .unwrap();
-                                let mut stream = respond.send_response(response, payload.is_none()).unwrap();
-                                if let Some(payload) = payload {
-                                    stream
-                                        .send_data(
-                                            bytes::Bytes::from(serde_json::to_vec(&payload).unwrap()),
-                                            true,
-                                        )
-                                        .unwrap();
-                                }
-                            }
-                        });
+                let mut command = create_fixture();
+                assert_eq!(command["sandboxId"], SANDBOX);
+                assert_eq!(command["incarnationId"], INCARNATION);
+                command["storage"] = serde_json::json!({
+                    "storageRef": "storage-one", "scopeDigest": storage["scopeDigest"],
+                    "attachmentGeneration": 1, "layoutDigest": layout.layout_digest(),
+                    "targets": [{"target": "/workspace", "volumeRef": "storage-one-volume"}]
+                });
+                let (peer, continued_rx) = create_peer(command, EPOCH).await;
+                let inputs = loopback_session_inputs(&root, &peer.url);
                         let host = super::run_sessions_fixture(
                             inputs,
                             coordinator,
@@ -1972,12 +1901,10 @@ mod tests {
                         if clean {
                             tokio::select! {
                                 biased;
-                                result = &mut peer => { result.expect("Core peer assertions"); panic!("Core peer ended"); }
-                                result = &mut host => {
-                                    let failure = result.unwrap_err();
-                                    panic!("proved-clean create ended Host for {case}: {failure}");
-                                },
-                                continued = tokio::time::timeout(Duration::from_secs(5), continued_rx) => continued.expect("continued poll").unwrap(),
+                        result = &mut host => panic!("proved-clean Create ended Host for {case}: {}", result.unwrap_err()),
+                        continued = tokio::time::timeout(Duration::from_secs(5), continued_rx) => {
+                            assert_eq!(continued.expect("continued inventory").unwrap()["phase"], "failed");
+                        }
                             }
                             assert!(!root.join("fence-started").exists());
                             // This is the real retained store after detach, not the create return value.
@@ -1991,10 +1918,13 @@ mod tests {
                             .await
                             .unwrap()
                             .unwrap_err();
-                        peer.abort();
-                        if let Err(error) = peer.await {
-                            assert!(error.is_cancelled(), "Core peer assertions: {error}");
-                        }
+                if !clean {
+                    assert!(peer.seen().iter().all(|s| {
+                        crate::create_receipt_witness_tests::status(s, INCARNATION)
+                            .is_none_or(|entry| entry["phase"] != "failed")
+                    }), "{case}: uncertain Create cannot report definite failure");
+                }
+                drop(peer);
                         gateway.peer.abort();
                         if let Err(error) = gateway.peer.await {
                             assert!(error.is_cancelled(), "Gateway peer assertions: {error}");
@@ -2045,11 +1975,10 @@ mod tests {
         });
     }
 
-    /// A clean seed refusal settles once and continues; cleanup uncertainty still fences the Host.
+    /// R6: only proved cleanup permits failure settlement. Uncertainty
+    /// retains an admitted, unsettled receipt and cannot start again.
     #[tokio::test]
     async fn seed_refusal_keeps_the_session_only_after_proved_cleanup() {
-        use tokio::net::TcpListener;
-
         for (clean, storage_error) in [
             (true, crate::persistent_volume::IMAGE_SEED_REJECTED),
             (true, "private Docker seed copy failed"),
@@ -2061,104 +1990,15 @@ mod tests {
                 std::process::id()
             ));
             std::fs::create_dir_all(&root).unwrap();
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let inputs = loopback_session_inputs(
-                &root,
-                &format!("http://{}", listener.local_addr().unwrap()),
-            );
             let (mut coordinator, _) =
                 crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root);
             coordinator.fixture_storage_failure = Some(storage_error);
             coordinator.fixture_invalidation_reports(&root);
             let members = coordinator.fixture_invalidation_requester();
-            let (continued_tx, continued_rx) = tokio::sync::oneshot::channel();
-            let mut peer = tokio::spawn(async move {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut connection = h2::server::handshake(socket).await.unwrap();
-                let mut command_issued = false;
-                let mut create_key = String::new();
-                let mut result_seen = false;
-                let mut followup_create_poll = false;
-                let mut continued = Some(continued_tx);
-                while let Some(request) = connection.accept().await {
-                    let (request, mut respond) = request.unwrap();
-                    let path = request.uri().path().to_string();
-                    let mut body = request.into_body();
-                    let mut bytes = Vec::new();
-                    while let Some(chunk) = body.data().await {
-                        let chunk = chunk.unwrap();
-                        body.flow_control().release_capacity(chunk.len()).unwrap();
-                        bytes.extend_from_slice(&chunk);
-                    }
-                    let payload = if path.ends_with("/session/admit") {
-                        Some(serde_json::json!({
-                            "connectionGeneration": 1, "deploymentId": "deployment-main",
-                            "identityId": "integration_nanohost_main", "mayCarryWork": true, "role": "authoritative"
-                        }))
-                    } else if path.ends_with("/sandbox.create/result") {
-                        assert!(clean, "uncertain cleanup cannot publish a definite result");
-                        assert!(!result_seen, "exactly one failed-create result");
-                        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                        assert_eq!(result["requestId"], create_key);
-                        assert_eq!(result["failureCode"], "effect_failed");
-                        assert!(
-                            result["outcomeDigest"]
-                                .as_str()
-                                .unwrap()
-                                .starts_with("sha256:")
-                        );
-                        result_seen = true;
-                        None
-                    } else if path.ends_with("/sandbox.create") && !command_issued {
-                        command_issued = true;
-                        let fixture: serde_json::Value =
-                            serde_json::from_str(include_str!("core-effect-command-fixture.json"))
-                                .unwrap();
-                        let mut command = fixture
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .find(|entry| entry["kind"] == "sandbox.create")
-                            .unwrap()["command"]
-                            .clone();
-                        create_key = stamp_fixture_create(&mut command);
-                        Some(command)
-                    } else {
-                        if result_seen && path.ends_with("/sandbox.create") {
-                            // Empty polling is allowed; it never reissues the accepted command.
-                            followup_create_poll = true;
-                        } else if result_seen
-                            && followup_create_poll
-                            && let Some(tx) = continued.take()
-                        {
-                            // A further request proves the Host consumed the empty create response.
-                            let _ = tx.send(());
-                        }
-                        None
-                    };
-                    let response = http::Response::builder()
-                        .status(if payload.is_some() { 200 } else { 204 })
-                        .header(
-                            "x-openkit-origin-physical-epoch",
-                            "hepoch_019af584-0000-7abc-8123-456789abcdef",
-                        )
-                        .header(
-                            crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
-                            crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
-                        )
-                        .body(())
-                        .unwrap();
-                    let mut stream = respond.send_response(response, payload.is_none()).unwrap();
-                    if let Some(payload) = payload {
-                        stream
-                            .send_data(
-                                bytes::Bytes::from(serde_json::to_vec(&payload).unwrap()),
-                                true,
-                            )
-                            .unwrap();
-                    }
-                }
-            });
+            let mut input = create_fixture();
+            let q = stamp_fixture_create(&mut input);
+            let (peer, continued_rx) = create_peer(input, coordinator.physical_epoch()).await;
+            let inputs = loopback_session_inputs(&root, &peer.url);
             let host = super::run_sessions_fixture(
                 inputs,
                 coordinator,
@@ -2166,30 +2006,30 @@ mod tests {
                 tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
             );
             tokio::pin!(host);
+            let observed = tokio::select! {
+                result = &mut host => panic!("seed Create unexpectedly ended the Host: {}", result.unwrap_err()),
+                continued = tokio::time::timeout(Duration::from_secs(5), continued_rx) =>
+                    continued.expect("continued inventory").unwrap(),
+            };
             if clean {
-                tokio::select! {
-                    biased;
-                    result = &mut peer => {
-                        result.expect("seed peer assertions must propagate");
-                        panic!("seed peer ended before healthy continued polling");
-                    }
-                    result = &mut host => panic!("clean seed refusal ended the Host: {}", result.unwrap_err()),
-                    continued = tokio::time::timeout(Duration::from_secs(5), continued_rx) => continued.expect("continued poll").unwrap(),
-                }
-                assert!(!root.join("fence-started").exists());
-                members
-                    .send(Some(crate::epoch_coordinator::EpochFault::MemberExited(
-                        None,
-                    )))
-                    .unwrap();
+                assert_eq!(observed["phase"], "failed");
+            } else {
+                assert_eq!(observed["phase"], "unknown");
+                assert_eq!(observed["what"], storage_error);
+                assert!(observed["detail"].is_null());
+                let receipt = root.join("nanohost-receipts").join(format!("{q}.json"));
+                let record: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(receipt).unwrap()).unwrap();
+                assert!(record["outcome"].is_null());
             }
+            assert!(!root.join("fence-started").exists());
+            members
+                .send(Some(crate::epoch_coordinator::EpochFault::MemberExited(
+                    None,
+                )))
+                .unwrap();
             let outcome = tokio::time::timeout(Duration::from_secs(5), &mut host).await;
-            peer.abort();
-            match peer.await {
-                Ok(()) => {}
-                Err(error) if error.is_cancelled() => {}
-                Err(error) => panic!("seed peer assertion failed: {error}"),
-            }
+            drop(peer);
             let failure = outcome.unwrap().unwrap_err();
             let super::NanoHostRunFailure::OuterSession(failure) = failure else {
                 panic!("outer failure expected")
@@ -2198,14 +2038,7 @@ mod tests {
                 failure.disposition(),
                 crate::nanocore_session::OuterSessionDisposition::Terminal
             );
-            assert_eq!(
-                failure.reason(),
-                if clean {
-                    "nanohost epoch member failed"
-                } else {
-                    "persistent storage seed cleanup uncertain"
-                }
-            );
+            assert_eq!(failure.reason(), "nanohost epoch member failed");
             assert!(root.join("fence-started").exists());
             std::fs::remove_dir_all(root).unwrap();
         }
@@ -2390,12 +2223,17 @@ mod tests {
                 let (request, mut respond) = request.unwrap();
                 let path = request.uri().path().to_string();
                 let mut body = request.into_body();
-                let mut bytes = Vec::new();
-                while let Some(chunk) = body.data().await {
-                    let chunk = chunk.unwrap();
-                    body.flow_control().release_capacity(chunk.len()).unwrap();
-                    bytes.extend_from_slice(&chunk);
-                }
+                let trailing = ready_reported && path == "/api/nanohost/transport/objects/exchange";
+                let Some(bytes) = crate::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                    &mut connection,
+                    &mut body,
+                    trailing,
+                )
+                .await
+                .unwrap() else {
+                    assert!(trailing);
+                    return;
+                };
                 if path == "/api/nanohost/transport/session/admit" {
                     assert!(!admitted, "exactly one admission per physical connection");
                     admitted = true;
@@ -2445,19 +2283,31 @@ mod tests {
                             })
                         );
                         epoch = Some(physical_epoch.to_string());
-                    } else if !path.ends_with("/receipts/poll") {
-                        // No command or result is supplied: reconnect must not create a Sandbox or launch a worker.
-                        assert!(
-                            path.starts_with("/api/nanohost/transport/effects/")
-                                && !path.ends_with("/result"),
-                            "unexpected effect: {path}"
-                        );
+                    } else {
+                        assert_eq!(path, "/api/nanohost/transport/objects/exchange");
+                        let inventory: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        let physical = epoch.as_ref().expect("readiness before work");
+                        assert_eq!(inventory["session"]["physicalEpoch"], *physical);
+                        assert_eq!(inventory["session"]["connectionGeneration"], generation);
+                        assert_eq!(inventory["objects"], serde_json::json!([]));
+                        let desired = serde_json::json!({
+                            "schemaVersion": 1, "revision": 1, "objects": [],
+                            "session": {"physicalEpoch": physical, "connectionGeneration": generation}
+                        });
+                        let mut stream = respond
+                            .send_response(
+                                http::Response::builder().status(200).body(()).unwrap(),
+                                false,
+                            )
+                            .unwrap();
+                        stream
+                            .send_data(bytes::Bytes::from(desired.to_string()), true)
+                            .unwrap();
                         if !ready_reported {
-                            observations
-                                .send((generation, epoch.clone().expect("readiness before work")))
-                                .unwrap();
+                            observations.send((generation, physical.clone())).unwrap();
                             ready_reported = true;
                         }
+                        continue;
                     }
                     respond
                         .send_response(
@@ -2547,11 +2397,13 @@ mod tests {
         assert_eq!(terminal.disposition(), OuterSessionDisposition::Terminal);
         assert_eq!(terminal.reason(), "nanohost epoch member failed");
         peer.abort();
-        assert!(peer.await.unwrap_err().is_cancelled());
+        if let Err(join) = peer.await {
+            assert!(join.is_cancelled(), "successor peer assertions: {join}");
+        }
     }
 
     #[tokio::test]
-    async fn ready_epoch_terminal_poll_exports_terminal_session_failure() {
+    async fn ready_epoch_terminal_exchange_exports_terminal_session_failure() {
         use tokio::net::{TcpListener, TcpStream};
 
         struct FixtureRoot(std::path::PathBuf);
@@ -2585,12 +2437,14 @@ mod tests {
                 let (request, mut respond) = request.unwrap();
                 let path = request.uri().path().to_string();
                 let mut body = request.into_body();
-                let mut bytes = Vec::new();
-                while let Some(chunk) = body.data().await {
-                    let chunk = chunk.unwrap();
-                    body.flow_control().release_capacity(chunk.len()).unwrap();
-                    bytes.extend_from_slice(&chunk);
-                }
+                let bytes = crate::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                    &mut connection,
+                    &mut body,
+                    false,
+                )
+                .await
+                .unwrap()
+                .expect("complete request");
                 if path == "/api/nanohost/transport/session/admit" {
                     assert!(!admitted);
                     admitted = true;
@@ -2629,17 +2483,11 @@ mod tests {
                         )
                         .unwrap();
                 } else {
-                    assert!(ready, "poll follows readiness");
+                    assert!(ready, "exchange follows readiness");
+                    assert_eq!(path, "/api/nanohost/transport/objects/exchange");
                     respond
                         .send_response(
-                            http::Response::builder()
-                                .status(if path.ends_with("/receipts/poll") {
-                                    204
-                                } else {
-                                    400
-                                })
-                                .body(())
-                                .unwrap(),
+                            http::Response::builder().status(400).body(()).unwrap(),
                             true,
                         )
                         .unwrap();
@@ -2661,8 +2509,8 @@ mod tests {
         let peer = tokio::spawn(core_peer(socket));
         let terminal = tokio::time::timeout(Duration::from_secs(5), &mut host)
             .await
-            .expect("terminal poll")
-            .expect_err("poll rejection is terminal");
+            .expect("terminal exchange")
+            .expect_err("exchange rejection is terminal");
         assert_eq!(terminal.process_exit_status(), 1);
         let super::NanoHostRunFailure::OuterSession(failure) = terminal else {
             panic!("expected the original outer-session failure");
@@ -2671,10 +2519,10 @@ mod tests {
             failure.disposition(),
             crate::nanocore_session::OuterSessionDisposition::Terminal
         );
-        assert_eq!(failure.reason(), "effect command poll rejected");
+        assert_eq!(failure.reason(), "object exchange rejected");
         assert_eq!(failure.status(), Some(400));
         let rendered = super::NanoHostRunFailure::OuterSession(failure).to_string();
-        assert!(rendered.contains("effect command poll rejected"));
+        assert!(rendered.contains("object exchange rejected"));
         assert!(
             marker.is_file(),
             "terminal session failure preserves a fence marker"
@@ -2683,134 +2531,12 @@ mod tests {
         let _ = peer.await;
     }
 
-    /// Chooses the scripted Core action from the connection index, request path and nth hit on that path.
-    type CoreScript = std::sync::Arc<dyn Fn(usize, &str, usize) -> CoreAction + Send + Sync>;
-
-    type CoreLog = std::sync::Arc<Mutex<Vec<(usize, String, Vec<u8>, u16)>>>;
-
-    /// What the scripted Core does with one request on one physical connection.
-    enum CoreAction {
-        Status(u16),
-        Command(Vec<u8>),
-        Close,
-    }
-
     const B3_REQUEST_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const B3_ACQUIRE_POLL: &str = "/api/nanohost/transport/effects/image.acquire";
-    const B3_ACQUIRE_RESULT: &str = "/api/nanohost/transport/effects/image.acquire/result";
 
-    /// One acquire command whose local digest is absent from the store, so execution fails definitively.
-    fn b3_failing_acquire_command() -> Vec<u8> {
-        serde_json::to_vec(&serde_json::json!({
-            "requestId": B3_REQUEST_ID,
-            "backendSessionId": "sbxi_019af584-1234-7abc-8abc-aabbccddeeff",
-            "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
-            "packageSnapshotId": "snapshot_producer_pin",
-            "imageReference": format!("sha256:{}", "c".repeat(64)),
-        }))
-        .unwrap()
-    }
-
-    /// Serves the real admission and readiness routes, then lets the script decide every other request.
-    async fn b3_core_peer(
-        socket: tokio::net::TcpStream,
-        connection_index: usize,
-        log: CoreLog,
-        script: CoreScript,
-    ) {
-        let mut connection = h2::server::handshake(socket).await.unwrap();
-        let mut seen_on_path = BTreeMap::<String, usize>::new();
-        while let Some(request) = connection.accept().await {
-            let (request, mut respond) = request.unwrap();
-            let path = request.uri().path().to_string();
-            let mut body = request.into_body();
-            let mut bytes = Vec::new();
-            while let Some(chunk) = body.data().await {
-                let chunk = chunk.unwrap();
-                body.flow_control().release_capacity(chunk.len()).unwrap();
-                bytes.extend_from_slice(&chunk);
-            }
-            let respond_with = |respond: &mut h2::server::SendResponse<bytes::Bytes>,
-                                status: u16,
-                                payload: Option<Vec<u8>>| {
-                let mut response = http::Response::builder().status(status);
-                if path == "/api/nanohost/transport/session/admit" {
-                    response = response.header(
-                        crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
-                        crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
-                    );
-                }
-                let end = payload.is_none();
-                let mut stream = respond
-                    .send_response(response.body(()).unwrap(), end)
-                    .unwrap();
-                if let Some(payload) = payload {
-                    stream.send_data(bytes::Bytes::from(payload), true).unwrap();
-                }
-            };
-            if path == "/api/nanohost/transport/session/admit" {
-                let payload = serde_json::json!({
-                    "connectionGeneration": connection_index + 1,
-                    "deploymentId": "deployment-main",
-                    "identityId": "integration_nanohost_main",
-                    "mayCarryWork": true,
-                    "role": "authoritative"
-                });
-                log.lock()
-                    .unwrap()
-                    .push((connection_index, path.clone(), bytes, 200));
-                respond_with(
-                    &mut respond,
-                    200,
-                    Some(serde_json::to_vec(&payload).unwrap()),
-                );
-                continue;
-            }
-            if path == "/api/nanohost/transport/session/readiness" {
-                log.lock()
-                    .unwrap()
-                    .push((connection_index, path.clone(), bytes, 204));
-                respond_with(&mut respond, 204, None);
-                continue;
-            }
-            let nth = {
-                let count = seen_on_path.entry(path.clone()).or_default();
-                *count += 1;
-                *count
-            };
-            match script(connection_index, &path, nth) {
-                CoreAction::Close => {
-                    log.lock().unwrap().push((connection_index, path, bytes, 0));
-                    return;
-                }
-                CoreAction::Status(status) => {
-                    log.lock()
-                        .unwrap()
-                        .push((connection_index, path.clone(), bytes, status));
-                    respond_with(&mut respond, status, None);
-                }
-                CoreAction::Command(payload) => {
-                    log.lock()
-                        .unwrap()
-                        .push((connection_index, path.clone(), bytes, 200));
-                    respond_with(&mut respond, 200, Some(payload));
-                }
-            }
-        }
-    }
-
-    /// Accepts every physical connection the production loop opens and numbers them.
-    fn b3_accept_loop(
-        listener: tokio::net::TcpListener,
-        log: CoreLog,
-        script: CoreScript,
-    ) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(async move {
-            let mut index = 0;
-            while let Ok((socket, _)) = listener.accept().await {
-                tokio::spawn(b3_core_peer(socket, index, log.clone(), script.clone()));
-                index += 1;
-            }
+    fn b3_acquire() -> serde_json::Value {
+        serde_json::json!({
+            "id": B3_REQUEST_ID, "kind": "image", "want": "run",
+            "spec": {"operation":"acquire", "imageReference": format!("sha256:{}", "c".repeat(64))}
         })
     }
 
@@ -2834,73 +2560,38 @@ mod tests {
         B3Root(root)
     }
 
-    /// Waits until the scripted Core has logged `done`, failing at that assertion instead of hanging.
-    async fn b3_wait_for(
-        host: &mut (impl std::future::Future<Output = Result<(), super::NanoHostRunFailure>> + Unpin),
-        log: &CoreLog,
-        what: &str,
-        done: impl Fn(&[(usize, String, Vec<u8>, u16)]) -> bool,
-    ) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            if done(&log.lock().unwrap()) {
-                return;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for {what}; log: {:?}",
-                log.lock()
-                    .unwrap()
-                    .iter()
-                    .map(|e| (e.0, e.1.clone(), e.3))
-                    .collect::<Vec<_>>()
-            );
-            tokio::select! {
-                result = &mut *host => panic!("the host ended while waiting for {what}: {:?}", result.err().map(|e| e.to_string())),
-                () = tokio::time::sleep(Duration::from_millis(20)) => {}
-            }
-        }
-    }
-
-    fn b3_result_entries(
-        log: &[(usize, String, Vec<u8>, u16)],
-    ) -> Vec<&(usize, String, Vec<u8>, u16)> {
-        log.iter()
-            .filter(|entry| entry.1 == B3_ACQUIRE_RESULT)
-            .collect()
-    }
-
-    fn b3_is_effect_poll(entry: &(usize, String, Vec<u8>, u16)) -> bool {
-        entry.1.starts_with("/api/nanohost/transport/effects/") && !entry.1.ends_with("/result")
-    }
-
-    /// B3: the production `run_sessions` loop keeps one image result across repeated empty `503`
-    /// while a resident Worker stream keeps moving, and polls again only after the `204`, on the
-    /// same connection.
+    /// R2 / B3: the first report of a definite image failure is unacknowledged.
+    /// The real Worker stream still moves; a second exchange may not overlap it.
     #[tokio::test]
-    async fn run_sessions_defers_image_result_on_503_while_worker_stream_moves_then_polls() {
-        let root = b3_root("deferral-loop");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
+    async fn run_sessions_worker_stream_progresses_during_unacknowledged_inventory() {
+        use crate::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
+        let root = b3_root("inventory-ack");
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let mut gate = Some(gate);
+        let mut peer = CorePeer::start(move |seen, _| {
+            if seen.path == "/worker-control/heartbeat" {
+                return Reply::Status(204);
+            }
+            if status(seen, B3_REQUEST_ID).is_some_and(|entry| entry["phase"] == "failed") {
+                let mut forget = b3_acquire();
+                forget["want"] = serde_json::json!("forget");
+                let Reply::Json(desired) = exchange(seen, 2, &[forget]) else {
+                    unreachable!()
+                };
+                return Reply::Held(gate.take().expect("one outstanding report"), desired);
+            }
+            if seen.body["appliedRevision"] == 2 {
+                return exchange(seen, 3, &[]);
+            }
+            exchange(seen, 1, &[b3_acquire()])
+        })
+        .await;
+        let inputs = loopback_session_inputs(&root.0, &peer.url);
         let (mut coordinator, _) =
             crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
         coordinator.fixture_invalidation_reports(&root.0);
         let projection = coordinator.outer_route_projection();
-        let log: CoreLog = Default::default();
-        // Acceptance is withheld (empty 503) until the test releases it, after the nested Worker
-        // heartbeat has been acknowledged inside that window.
-        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let release_in_script = release.clone();
-        let script: CoreScript = std::sync::Arc::new(move |_, path, nth| match path {
-            B3_ACQUIRE_POLL if nth == 1 => CoreAction::Command(b3_failing_acquire_command()),
-            B3_ACQUIRE_RESULT if !release_in_script.load(std::sync::atomic::Ordering::SeqCst) => {
-                CoreAction::Status(503)
-            }
-            B3_ACQUIRE_RESULT => CoreAction::Status(204),
-            _ => CoreAction::Status(204),
-        });
-        let accept = b3_accept_loop(listener, log.clone(), script);
+
         let host = super::run_sessions_fixture(
             inputs,
             coordinator,
@@ -2932,21 +2623,15 @@ mod tests {
         let (worker, nested_connection) = h2::client::handshake(nested_client_io).await.unwrap();
         let nested_driver = tokio::spawn(nested_connection);
 
-        b3_wait_for(&mut host, &log, "the first deferred result", |entries| {
-            b3_result_entries(entries)
-                .iter()
-                .any(|entry| entry.3 == 503)
-        })
-        .await;
-        // The stream must move, with its ACK, while acceptance is still withheld: every ACK is
-        // checked against the Core log of that same moment (no 204, no lifecycle poll yet).
-        let mut moved = 0;
-        let stream_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        while b3_result_entries(&log.lock().unwrap()).len() < 4 || moved < 3 {
-            assert!(
-                tokio::time::Instant::now() < stream_deadline,
-                "the deferral window did not reach three answers in 20 s"
-            );
+        tokio::select! {
+            result = &mut host => panic!("Host ended: {}", result.unwrap_err()),
+            observed = tokio::time::timeout(Duration::from_secs(20), async {
+                while !peer.seen().iter().any(|s| status(s, B3_REQUEST_ID).is_some_and(|entry| entry["phase"] == "failed")) {
+                    peer.version.changed().await.unwrap();
+                }
+            }) => observed.expect("first failed inventory"),
+        }
+        for _ in 0..3 {
             let request = http::Request::builder()
                 .method(http::Method::POST)
                 .uri("/worker-control/heartbeat")
@@ -2961,11 +2646,9 @@ mod tests {
                 .send_request(request, true)
                 .unwrap();
             let status = tokio::select! {
-                response = tokio::time::timeout(Duration::from_secs(5), response) => response
-                    .unwrap_or_else(|_| panic!("the Worker stream stalled during the deferral; Core saw {:?}", log.lock().unwrap().iter().map(|e| (e.0, e.1.clone(), e.3)).collect::<Vec<_>>()))
-                    .expect("Worker stream response")
-                    .status(),
-                result = &mut host => panic!("the host ended during the deferral: {:?}", result.err().map(|e| e.to_string())),
+                response = tokio::time::timeout(Duration::from_secs(5), response) =>
+                    response.expect("Worker heartbeat bound").expect("Worker stream response").status(),
+                result = &mut host => panic!("Host ended with unacknowledged inventory: {}", result.unwrap_err()),
             };
             let acked_in = sent.elapsed();
             assert_eq!(
@@ -2973,120 +2656,70 @@ mod tests {
                 http::StatusCode::NO_CONTENT,
                 "the Worker stream must progress during the deferral"
             );
-            {
-                let entries = log.lock().unwrap();
-                let results = b3_result_entries(&entries);
-                assert!(
-                    !results.is_empty() && results.iter().all(|entry| entry.3 == 503),
-                    "the Worker ACK must arrive while acceptance is still withheld: {:?}",
-                    results.iter().map(|entry| entry.3).collect::<Vec<_>>()
-                );
-                let first = entries
+            let log = peer.seen();
+            let first = log
+                .iter()
+                .position(|s| {
+                    crate::create_receipt_witness_tests::status(s, B3_REQUEST_ID)
+                        .is_some_and(|e| e["phase"] == "failed")
+                })
+                .unwrap();
+            assert!(
+                log[first + 1..]
                     .iter()
-                    .position(|entry| entry.1 == B3_ACQUIRE_RESULT)
-                    .unwrap();
-                assert!(
-                    !entries[first..].iter().any(b3_is_effect_poll),
-                    "no lifecycle poll inside the recorded deferral window"
-                );
-            }
+                    .all(|s| s.path == "/worker-control/heartbeat" && s.connection == 0)
+            );
+            assert_eq!(
+                crate::create_receipt_witness_tests::status(&log[first], B3_REQUEST_ID).unwrap()["attempt"],
+                1
+            );
             assert!(
                 acked_in < Duration::from_secs(2),
                 "the Worker ACK took {acked_in:?}: carriage waited on the deferral"
             );
-            moved += 1;
-            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        release.store(true, std::sync::atomic::Ordering::SeqCst);
-        b3_wait_for(&mut host, &log, "the poll after the 204", |entries| {
-            let results = b3_result_entries(entries);
-            results.last().is_some_and(|last| last.3 == 204)
-                && entries
-                    .iter()
-                    .rev()
-                    .take_while(|entry| entry.1 != B3_ACQUIRE_RESULT)
-                    .any(b3_is_effect_poll)
-        })
-        .await;
-        let entries = log.lock().unwrap().clone();
-        let results = b3_result_entries(&entries);
+        release.send(()).unwrap();
+        tokio::select! {
+            result = &mut host => panic!("Host ended: {}", result.unwrap_err()),
+            observed = tokio::time::timeout(Duration::from_secs(5), async {
+                while !peer.seen().iter().any(|s| s.body["appliedRevision"] == 2 && s.body["objects"] == serde_json::json!([])) {
+                    peer.version.changed().await.unwrap();
+                }
+            }) => observed.expect("forget after the ACK"),
+        }
+        let log = peer.seen();
+        assert!(log.iter().all(|s| s.connection == 0));
         assert_eq!(
-            results.iter().map(|entry| entry.3).collect::<Vec<_>>(),
-            std::iter::repeat_n(503, results.len() - 1)
-                .chain([204])
-                .collect::<Vec<_>>(),
-            "only empty 503 answers while withheld, then one acceptance"
-        );
-        assert!(
-            results.len() >= 4,
-            "at least three deferrals before acceptance"
-        );
-        assert!(
-            results
-                .windows(2)
-                .all(|pair| pair[0].2 == pair[1].2 && pair[0].0 == pair[1].0),
-            "the identical result bytes are redelivered on one connection"
-        );
-        let first = entries
-            .iter()
-            .position(|entry| entry.1 == B3_ACQUIRE_RESULT)
-            .unwrap();
-        let last = entries
-            .iter()
-            .rposition(|entry| entry.1 == B3_ACQUIRE_RESULT)
-            .unwrap();
-        assert!(
-            !entries[first..=last].iter().any(b3_is_effect_poll),
-            "no lifecycle poll while the result is deferred"
-        );
-        let poll_after = entries[last + 1..]
-            .iter()
-            .find(|entry| b3_is_effect_poll(entry))
-            .expect("poll after 204");
-        assert_eq!(
-            poll_after.0, results[0].0,
-            "polling resumes on the same connection"
-        );
-        assert_eq!(
-            entries
-                .iter()
-                .filter(|entry| entry.1 == B3_ACQUIRE_POLL && entry.3 == 200)
+            log.iter()
+                .filter(|s| s.path == "/worker-control/heartbeat")
                 .count(),
-            1,
-            "the command was delivered once and never re-executed"
+            3
         );
-        accept.abort();
         nested_driver.abort();
         nested_server.abort();
     }
 
-    /// B3: an operator close during the deferral ends the wait through the existing physical-close
-    /// path; each successor resends the exact original request and result from the real pending
-    /// slot before its first poll, and the command is never executed again.
+    /// R2/R6: 503 now reconnects instead of parking a reply. A lost response
+    /// and two refusals must not cause a second attempt or lose status.
     #[tokio::test]
-    async fn run_sessions_resends_retained_image_result_before_first_poll_on_each_successor() {
-        let root = b3_root("operator-exit");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
+    async fn run_sessions_first_successor_inventory_preserves_image_after_close_and_503() {
+        use crate::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
+        let root = b3_root("successor-inventory");
         let (mut coordinator, _) =
             crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
         coordinator.fixture_invalidation_reports(&root.0);
-        let log: CoreLog = Default::default();
-        let script: CoreScript =
-            std::sync::Arc::new(|connection, path, nth| match (connection, path) {
-                // The first connection loses its result: delivery is unknown.
-                (0, B3_ACQUIRE_POLL) if nth == 1 => {
-                    CoreAction::Command(b3_failing_acquire_command())
+        let mut peer = CorePeer::start(|s, _| {
+            if status(s, B3_REQUEST_ID).is_some_and(|entry| entry["phase"] == "failed") {
+                match s.connection {
+                    0 => return Reply::Close,
+                    1 | 2 => return Reply::Status(503),
+                    _ => {}
                 }
-                (0, B3_ACQUIRE_RESULT) => CoreAction::Close,
-                // The successor defers once, then the operator closes the connection during the deferral.
-                (1, B3_ACQUIRE_RESULT) if nth == 1 => CoreAction::Status(503),
-                (1, B3_ACQUIRE_RESULT) => CoreAction::Close,
-                (2, B3_ACQUIRE_RESULT) => CoreAction::Status(204),
-                _ => CoreAction::Status(204),
-            });
-        let accept = b3_accept_loop(listener, log.clone(), script);
+            }
+            exchange(s, 1, &[b3_acquire()])
+        })
+        .await;
+        let inputs = loopback_session_inputs(&root.0, &peer.url);
         let host = super::run_sessions_fixture(
             inputs,
             coordinator,
@@ -3094,54 +2727,32 @@ mod tests {
             tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
         );
         tokio::pin!(host);
-        b3_wait_for(
-            &mut host,
-            &log,
-            "the second successor's first poll",
-            |entries| {
-                entries
-                    .iter()
-                    .any(|entry| entry.0 == 2 && b3_is_effect_poll(entry))
-            },
-        )
-        .await;
-        let entries = log.lock().unwrap().clone();
-        let results = b3_result_entries(&entries);
-        assert_eq!(
-            results
+        tokio::select! {
+            result = &mut host => panic!("Host ended: {}", result.unwrap_err()),
+            observed = tokio::time::timeout(Duration::from_secs(20), async {
+                while !peer.seen().iter().any(|s| s.connection == 3 && s.path.ends_with("/objects/exchange")) {
+                    peer.version.changed().await.unwrap();
+                }
+            }) => observed.expect("third successor"),
+        }
+        let log = peer.seen();
+        let original = log
+            .iter()
+            .filter_map(|s| status(s, B3_REQUEST_ID))
+            .find(|s| s["phase"] == "failed")
+            .unwrap();
+        assert_eq!(original["attempt"], 1);
+        for generation in 1..=3 {
+            let first = log
                 .iter()
-                .map(|entry| (entry.0, entry.3))
-                .collect::<Vec<_>>(),
-            vec![(0, 0), (1, 503), (1, 0), (2, 204)],
-            "the result is resent to each successor"
-        );
-        assert!(
-            results.windows(2).all(|pair| pair[0].2 == pair[1].2),
-            "every resend carries the exact original bytes"
-        );
-        for connection in [1, 2] {
-            let own = entries
-                .iter()
-                .filter(|entry| entry.0 == connection)
-                .collect::<Vec<_>>();
-            let first_work = own
-                .iter()
-                .find(|entry| !entry.1.starts_with("/api/nanohost/transport/session/"))
-                .expect("work on the successor");
+                .find(|s| s.connection == generation && s.path.ends_with("/objects/exchange"))
+                .unwrap();
+            assert_eq!(status(first, B3_REQUEST_ID), Some(original));
             assert_eq!(
-                first_work.1, B3_ACQUIRE_RESULT,
-                "the pending slot resends before the first poll on connection {connection}"
+                first.body["session"]["connectionGeneration"],
+                generation + 1
             );
         }
-        assert_eq!(
-            entries
-                .iter()
-                .filter(|entry| entry.1 == B3_ACQUIRE_POLL && entry.3 == 200)
-                .count(),
-            1,
-            "zero re-execution: the command was delivered once"
-        );
-        accept.abort();
     }
 
     #[tokio::test]
@@ -3462,7 +3073,7 @@ mod tests {
         assert!(parse_nanohost_session_inputs(&retired_required_images).is_err());
 
         let production = include_str!("main.rs")
-            .split("#[cfg(test)]")
+            .split("\n#[cfg(test)]\nasync fn run_sessions_fixture(")
             .next()
             .expect("main production section");
         let rebuild = production
@@ -3524,7 +3135,7 @@ mod tests {
         assert!(start < session_activation);
 
         let (session_call, after_session_call) = run[session_activation..]
-            .split_once("\n        .await;\n        match session_result")
+            .split_once("match session_result")
             .expect("awaited outer-session runner");
         for required_input in [
             "session_inputs.rendezvous_url",
@@ -3539,22 +3150,22 @@ mod tests {
         }
         assert!(!session_call.contains("|_generation, _sender|"));
         assert!(!session_call.contains("std::future::pending"));
-        assert!(session_call.contains("coordinator.wait()"));
-        assert!(session_call.contains("poll_effect_command("));
-        assert!(session_call.contains("route_projection"));
-        let effect_owner = production
-            .split_once("RuntimeEffectKind::ExportFile =>")
-            .expect("terminal export")
-            .1
-            .split_once("RuntimeEffectKind::ImportReference =>")
-            .expect("end of terminal export")
-            .0;
-        let barrier = effect_owner.find("let terminal_barrier_proved").unwrap();
-        let final_status = effect_owner.find("let final_status").unwrap();
-        let export = effect_owner
-            .find("export_file(&request, terminal_barrier_proved, final_status)")
-            .expect("both proofs reach the export owner");
-        assert!(barrier < export && final_status < export);
+        assert!(session_call.contains("coordinator.lock().await.wait().await"));
+        assert!(session_call.contains("run_object_exchange("));
+        assert!(session_call.contains("route_projection.bind("));
+        let executors = include_str!("object_executors.rs");
+        let transfer = executors
+            .split_once("async fn run_transfer_object(")
+            .unwrap()
+            .1;
+        let export = transfer.split_once("coordinator.export_file(").unwrap().1;
+        let arguments = export.split_once(") {").unwrap().0;
+        for required in [
+            "terminal_barrier_proved.unwrap_or(false)",
+            "final_status_accepted.unwrap_or(false)",
+        ] {
+            assert!(arguments.contains(required), "export bypassed {required}");
+        }
         assert!(!production.contains("process_group_absent"));
         let epoch_source = include_str!("epoch_coordinator.rs");
         let export_owner = epoch_source
@@ -3568,59 +3179,29 @@ mod tests {
             !export_owner.contains("monitor_exit"),
             "per-Turn export must not consume the Harness-lifetime monitor exit"
         );
-        let bridge_owner = production
-            .split_once("RuntimeEffectKind::OpenBridge =>")
-            .expect("static Harness bridge owner")
+        let bridge_owner = executors
+            .split_once("async fn run_sandbox_start(")
+            .unwrap()
             .1
-            .split_once("RuntimeEffectKind::CloseBridge =>")
-            .expect("end of static Harness bridge owner")
+            .split_once("async fn run_sandbox_stop(")
+            .unwrap()
             .0;
-        assert!(bridge_owner.contains("string(\"sandboxIntegrationBindingRef\")"));
         assert!(bridge_owner.contains("WorkerBootstrapRequest"));
         assert!(bridge_owner.contains("sandbox_integration_binding_ref"));
         assert!(!session_call.contains("workerControlToken"));
         assert!(!session_call.contains("workerInferenceToken"));
-        assert!(!run.contains("spawn_blocking(move ||"));
+        assert!(!session_call.contains("spawn_blocking(move ||"));
         assert!(!after_session_call.contains("coordinator.wait()"));
-
-        let build_command = production
-            .split_once("RuntimeEffectKind::BuildImage =>")
-            .expect("image.build command owner")
-            .1
-            .split_once("RuntimeEffectKind::ExportFile")
-            .expect("end of image.build command owner")
-            .0;
-        let context_ref_parse = build_command
-            .find("string(\"contextRef\")")
-            .expect("resolved empty-context reference parse");
-        let definition = build_command
-            .find("let definition = BuildDefinition")
-            .expect("build definition construction");
-        let coordinator = build_command
-            .find("coordinator.execute_image_build")
-            .expect("attempt-local build dispatch");
-        assert!(context_ref_parse < definition);
-        assert!(definition < coordinator);
-
-        let file_effects = production
-            .split_once("RuntimeEffectKind::ExportFile")
-            .expect("directional file-effect parsing")
-            .1
-            .split_once("Ok(serde_json::json!")
-            .expect("file-effect result projection")
-            .0;
-        assert!(!file_effects.starts_with(" | RuntimeEffectKind::ImportReference"));
-        for field in [
-            "maxByteLength",
-            "terminalBarrierProved",
-            "content-length",
-            "x-openkit-request-id",
-            "x-openkit-relative-path",
-        ] {
-            assert!(
-                file_effects.contains(field),
-                "missing directional field {field}"
-            );
+        assert!(transfer.contains("fetch_transfer_import_bytes("));
+        assert!(export.contains("upload_transfer_export_bytes("));
+        assert!(export.contains("max_byte_length"));
+        let session = include_str!("nanocore_session.rs");
+        let upload = session
+            .split_once("async fn upload_transfer_export_bytes(")
+            .unwrap()
+            .1;
+        for field in ["content-length", "x-openkit-object-id", "RELATIVE_PATH"] {
+            assert!(upload.contains(field), "missing directional field {field}");
         }
 
         let unit = include_str!("../deploy/openkit-nanohost.service");
@@ -3631,7 +3212,7 @@ mod tests {
     #[test]
     fn nhc_imp_5o_resolves_the_fixed_nameserver_source_before_epoch_planning() {
         let production = include_str!("main.rs")
-            .split_once("#[cfg(test)]")
+            .split_once("\n#[cfg(test)]\nasync fn run_sessions_fixture(")
             .expect("main production section")
             .0;
         let run = production
@@ -3703,7 +3284,7 @@ mod tests {
     #[test]
     fn wp5_f6_returns_the_bounded_session_error_after_coordinator_teardown() {
         let production = include_str!("main.rs")
-            .split_once("#[cfg(test)]")
+            .split_once("\n#[cfg(test)]\nasync fn run_sessions_fixture(")
             .expect("main production section")
             .0;
         let run = production
@@ -3734,7 +3315,8 @@ mod tests {
         assert!(classified <= reconnect && reconnect < terminal);
         assert!(run[reconnect..terminal].contains("reconnect_after = failure.reconnect_after();"));
         let terminal_path = &run[terminal..];
-        assert!(terminal_path.contains("coordinator.invalidate_startup();"));
+        assert!(terminal_path.contains("coordinator.lock().await.invalidate_startup();"));
+        assert!(terminal_path.contains("coordinator.lock().await.invalidate_terminal_session();"));
         assert!(terminal_path.contains("return Err(failure.into());"));
         assert!(!run[reconnect..terminal].contains("eprintln!"));
         assert!(!run.contains("nanohost outer session failed"));
@@ -3766,61 +3348,26 @@ mod tests {
 
     #[test]
     fn wp5_r8_orders_verified_image_input_before_build_and_retains_only_results() {
-        let production = include_str!("main.rs")
-            .split_once("#[cfg(test)]")
-            .expect("main production section")
-            .0;
-        let build = production
-            .split_once("RuntimeEffectKind::BuildImage =>")
-            .expect("image.build owner")
+        let executors = include_str!("object_executors.rs");
+        let build = executors
+            .split_once("async fn run_image_build(")
+            .unwrap()
             .1
-            .split_once("RuntimeEffectKind::ExportFile =>")
-            .expect("end of image.build owner")
+            .split_once("async fn run_image_inspect(")
+            .unwrap()
             .0;
-        let definition = build
-            .find("let definition = BuildDefinition")
-            .expect("verified build definition");
-        let execution = build
-            .find("coordinator.execute_image_build(")
-            .expect("existing image build owner");
-        assert!(definition < execution);
-        assert!(
-            !build.contains("string(\"dockerfile\")"),
-            "generic control JSON must not be Dockerfile byte authority"
-        );
-        assert!(!build.contains("dockerfileByteLength"));
-
-        let run = production
-            .split_once("async fn run()")
-            .expect("NanoHost run path")
-            .1
-            .split_once("\nfn main()")
-            .expect("end of NanoHost run path")
-            .0;
-        let poll = run
-            .find("poll_effect_command(")
-            .expect("accepted metadata and input poll");
-        let accepted = run.find("if let Some(mut command) = command").unwrap();
-        let completion = run.find("let result = match executed").unwrap();
-        assert!(poll < accepted && accepted < completion);
-        assert!(
-            run.contains("empty_effect_polls == nanocore_session::EFFECT_OPERATION_COUNT")
-                && run.contains("tokio::time::sleep(EFFECT_POLL_IDLE_DELAY).await"),
-            "one fully empty fair poll cycle must yield before polling again"
-        );
-        let definite_failure = &run[completion..];
-        assert!(definite_failure.contains("RuntimeEffectKind::BuildImage"));
-        assert!(definite_failure.contains("\"failureCode\": \"effect_failed\""));
-        assert!(definite_failure.contains("continue;"));
-        let retained = definite_failure
-            .split_once("pending_result = Some((")
-            .expect("successor-only retained result")
-            .1
-            .split_once("return Err(submission_failure")
-            .expect("result-only reconnect return")
-            .0;
-        assert!(retained.contains("failure_result"));
-        assert!(!retained.contains("dockerfile"));
+        let fetch = build.find("fetch_object_build_input(").unwrap();
+        let definition = build.find("let definition = BuildDefinition").unwrap();
+        let execute = build.find("handle.build_image_blocking(").unwrap();
+        assert!(fetch < definition && definition < execute);
+        assert!(build[definition..execute].contains("context_ref"));
+        assert!(build[definition..execute].contains("dockerfile,"));
+        assert!(!build.contains("string(\"dockerfile\")"));
+        let result = build[execute..].split_once("match result").unwrap().1;
+        assert!(result.contains("ExecutorOutcome::Succeeded"));
+        assert!(result.contains("ExecutorOutcome::Failed"));
+        assert!(result.contains("ExecutorOutcome::Unknown"));
+        assert!(!result.contains("dockerfile"));
     }
 
     #[test]
@@ -3898,7 +3445,7 @@ mod tests {
     #[test]
     fn wp5_r7_reports_definite_effect_failure_once_and_keeps_reconnect_silent() {
         let production = include_str!("main.rs")
-            .split_once("#[cfg(test)]")
+            .split_once("\n#[cfg(test)]\nasync fn run_sessions_fixture(")
             .expect("main production section")
             .0;
         let run = production
@@ -3932,7 +3479,11 @@ mod tests {
             .0;
         assert!(connect.contains("connect_verified_session_transport("));
         assert!(
-            connect.contains("if reconnect_after.is_some()")
+            connect
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .contains("if reconnect_after.is_some()")
                 && connect.contains("|| (initial_startup_deadline.is_some()")
                 && connect.contains("\"nanohost NanoCore rendezvous failed\"")
                 && connect.contains("| \"nanohost NanoCore TLS transport failed\"")
@@ -3949,34 +3500,21 @@ mod tests {
         assert!(connect.contains("reason"));
         assert!(connect.contains(".into()"));
         assert!(!connect.contains(".await?;"));
-        let typed_failure = run
-            .find("\"failureCode\": \"effect_failed\"")
-            .expect("exact ordinary typed-failure result");
-        let failure_branch = run
-            .split_once("Err(_error)")
-            .unwrap()
-            .1
-            .split_once("let failure_result")
-            .unwrap()
-            .0;
-        assert!(failure_branch.contains("is_definite_import_failure(&command, _error)"));
-        let failure_path = &run[typed_failure.saturating_sub(600)..];
-        assert!(failure_path.contains("command.request_id"));
-        assert!(failure_path.contains("submit_effect_result("));
-        assert!(failure_path.contains("continue;"));
-        assert!(
-            !failure_path[..failure_path.find("continue;").expect("continued polling")]
-                .contains("pending_result = Some")
-        );
-        for special in [
-            "RuntimeEffectKind::OpenBridge",
-            "RuntimeEffectKind::CreateSandbox",
-            "RuntimeEffectKind::DeleteSandbox",
-            "RuntimeEffectKind::ImportReference",
-            "RuntimeEffectKind::ExportFile",
+        let executors = include_str!("object_executors.rs");
+        for owner in [
+            "run_sandbox_start(",
+            "run_sandbox_stop(",
+            "execute_incarnation_bridge(",
+            "fetch_transfer_import_bytes(",
+            "upload_transfer_export_bytes(",
         ] {
-            assert!(run.contains(special), "missing special path {special}");
+            assert!(executors.contains(owner), "missing special path {owner}");
         }
+        let session = run.split_once("async fn run_sessions(").unwrap().1;
+        assert!(session.contains("KernelEvent::SessionDisconnected"));
+        assert!(session.contains("drain_object_events("));
+        assert!(!session.contains("pending_result"));
+        assert!(!session.contains("submit_effect_result("));
 
         let reconnect = run
             .find("OuterSessionDisposition::Reconnect")
@@ -4055,7 +3593,7 @@ mod tests {
     #[test]
     fn wp3a_u3a1_wires_typed_lifecycle_and_dependency_gates_into_the_epoch() {
         let main_source = include_str!("main.rs")
-            .split("#[cfg(test)]")
+            .split("\n#[cfg(test)]\nasync fn run_sessions_fixture(")
             .next()
             .expect("main production section");
         let client_source = include_str!("openshell_client.rs")
@@ -4109,7 +3647,7 @@ mod tests {
     #[test]
     fn readiness_accepts_an_empty_image_store_without_acquisition() {
         let main_source = include_str!("main.rs")
-            .split("#[cfg(test)]")
+            .split("\n#[cfg(test)]\nasync fn run_sessions_fixture(")
             .next()
             .expect("main production section");
         let coordinator_source = include_str!("epoch_coordinator.rs")
@@ -4188,7 +3726,7 @@ mod tests {
     #[test]
     fn wp3b_main_installs_one_ring_provider_before_runtime_entry() {
         let production = include_str!("main.rs")
-            .split("#[cfg(test)]")
+            .split("\n#[cfg(test)]\nasync fn run_sessions_fixture(")
             .next()
             .expect("main production section");
         let main_body = production
