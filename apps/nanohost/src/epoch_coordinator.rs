@@ -965,11 +965,20 @@ pub trait ImageBackend {
 /// Output is nonblocking and capped, so an unavailable daemon or malformed reply
 /// cannot hold the lifecycle owner indefinitely or allocate an unbounded buffer.
 fn run_image_metadata_command(
-    mut command: Command,
+    command: Command,
     deadline: Instant,
 ) -> Result<String, ImageImportError> {
+    run_image_metadata_command_cancellable(command, deadline, None)
+}
+
+/// Captures one small Docker metadata reply, killing and reaping the child immediately on cancel or deadline (G8).
+fn run_image_metadata_command_cancellable(
+    mut command: Command,
+    deadline: Instant,
+    cancelled: Option<&AtomicBool>,
+) -> Result<String, ImageImportError> {
     let deadline = deadline.min(Instant::now() + IMAGE_METADATA_TIMEOUT);
-    if Instant::now() >= deadline {
+    if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) || Instant::now() >= deadline {
         return Err(ImageImportError::Inspect);
     }
     let (mut stdout, writer) = UnixStream::pair().map_err(|_| ImageImportError::Inspect)?;
@@ -988,6 +997,9 @@ fn run_image_metadata_command(
         let mut buffer = [0_u8; 1024];
         let mut eof = false;
         loop {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Err(ImageImportError::Inspect);
+            }
             loop {
                 match stdout.read(&mut buffer) {
                     Ok(0) => {
@@ -1005,7 +1017,9 @@ fn run_image_metadata_command(
                     Err(_) => return Err(ImageImportError::Inspect),
                 }
             }
-            if Instant::now() >= deadline {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst))
+                || Instant::now() >= deadline
+            {
                 return Err(ImageImportError::Inspect);
             }
             match child.try_wait() {
@@ -1027,8 +1041,17 @@ fn run_image_metadata_command(
 }
 
 /// Waits for one presence probe, keeps its stderr in the service journal, and kills it at the deadline.
-fn run_bounded_probe(mut command: Command, deadline: Instant) -> Result<bool, ImageImportError> {
-    if Instant::now() >= deadline {
+fn run_bounded_probe(command: Command, deadline: Instant) -> Result<bool, ImageImportError> {
+    run_bounded_probe_cancellable(command, deadline, None)
+}
+
+/// Waits for one presence probe, actively killing and reaping the child on cancel or deadline (G8).
+fn run_bounded_probe_cancellable(
+    mut command: Command,
+    deadline: Instant,
+    cancelled: Option<&AtomicBool>,
+) -> Result<bool, ImageImportError> {
+    if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) || Instant::now() >= deadline {
         return Err(ImageImportError::Probe);
     }
     let mut child = command
@@ -1038,6 +1061,11 @@ fn run_bounded_probe(mut command: Command, deadline: Instant) -> Result<bool, Im
         .spawn()
         .map_err(|_| ImageImportError::Probe)?;
     loop {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ImageImportError::Probe);
+        }
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status.success()),
             Ok(None) if Instant::now() >= deadline => {
@@ -1121,6 +1149,15 @@ impl DockerImageBackend {
         reference: &str,
         deadline: Instant,
     ) -> Result<String, ImageImportError> {
+        self.inspect_manifest_cancellable(reference, deadline, None)
+    }
+
+    fn inspect_manifest_cancellable(
+        &self,
+        reference: &str,
+        deadline: Instant,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<String, ImageImportError> {
         let mut command = self.command();
         command.args([
             "image",
@@ -1129,7 +1166,7 @@ impl DockerImageBackend {
             "{{.Descriptor.digest}}",
             reference,
         ]);
-        let output = run_image_metadata_command(command, deadline)?;
+        let output = run_image_metadata_command_cancellable(command, deadline, cancelled)?;
         let digest = output.trim();
         if !is_canonical_local_digest(digest) {
             return Err(ImageImportError::DigestMismatch);
@@ -1283,11 +1320,12 @@ enum GatedLoadError {
 }
 
 impl DockerImageBackend {
-    /// Probes exact image presence without extending the caller's absolute deadline (G4).
+    /// Probes exact image presence without extending the caller's absolute deadline (G4, G8).
     fn contains_digest_before(
         &self,
         digest: &str,
         deadline: Instant,
+        cancelled: Option<&AtomicBool>,
     ) -> Result<bool, ImageImportError> {
         #[cfg(test)]
         let budget = self.probe_budget;
@@ -1296,17 +1334,19 @@ impl DockerImageBackend {
         let deadline = deadline.min(Instant::now() + budget);
         let mut command = self.command();
         command.args(["image", "inspect", digest]);
-        run_bounded_probe(command, deadline).map_err(|_| ImageImportError::Probe)
+        run_bounded_probe_cancellable(command, deadline, cancelled)
+            .map_err(|_| ImageImportError::Probe)
     }
 
-    /// Re-verifies the installed manifest digest without extending the caller's absolute deadline (G4).
+    /// Re-verifies the installed manifest digest without extending the caller's absolute deadline (G4, G8).
     fn inspect_digest_before(
         &self,
         digest: &str,
         deadline: Instant,
+        cancelled: Option<&AtomicBool>,
     ) -> Result<String, ImageImportError> {
         let deadline = deadline.min(Instant::now() + IMAGE_METADATA_TIMEOUT);
-        let actual = self.inspect_manifest(digest, deadline)?;
+        let actual = self.inspect_manifest_cancellable(digest, deadline, cancelled)?;
         if actual == digest {
             Ok(actual)
         } else {
@@ -1326,8 +1366,9 @@ impl DockerImageBackend {
             .map_err(|_| ImageImportError::Load)
     }
 
-    /// Enforces `ImageLoadGate` after local archive validation and flips `backend_contacted`
-    /// exclusively upon `Command::spawn` returning `Ok(child)` (G2, G3, G4, G8).
+    /// Enforces `ImageLoadGate` after local archive validation, flips `backend_contacted`
+    /// exclusively upon `Command::spawn` returning `Ok(child)`, and actively kills and reaps
+    /// the spawned child on `CancelAttempt` or `deadline` (G2, G3, G4, G8, SUP-STAGE3-G8-B6-1213).
     fn import_verified_gated(
         &self,
         mut content: File,
@@ -1375,7 +1416,11 @@ impl DockerImageBackend {
         if let Some(contacted) = backend_contacted {
             contacted.store(true, Ordering::SeqCst);
         }
-        if wait_for_child_success(&mut child, deadline) {
+        let ok = match cancelled {
+            Some(flag) => wait_for_child_success_cancellable(&mut child, deadline, flag),
+            None => wait_for_child_success(&mut child, deadline),
+        };
+        if ok {
             Ok(())
         } else {
             Err(GatedLoadError::FailedAfterContact)
@@ -1492,7 +1537,7 @@ fn import_attempt_image_tracked_before(
     if Instant::now() >= deadline {
         return Err(TrackedImportError::DeadlineBeforeContact);
     }
-    match backend.contains_digest_before(digest, deadline) {
+    match backend.contains_digest_before(digest, deadline, Some(cancelled)) {
         Ok(true) => {
             if cancelled.load(Ordering::SeqCst) {
                 return Err(TrackedImportError::CancelledBeforeContact);
@@ -1501,8 +1546,16 @@ fn import_attempt_image_tracked_before(
                 return Err(TrackedImportError::DeadlineBeforeContact);
             }
             if backend
-                .inspect_digest_before(digest, deadline)
-                .map_err(|_| TrackedImportError::FailedBeforeContact)?
+                .inspect_digest_before(digest, deadline, Some(cancelled))
+                .map_err(|_| {
+                    if cancelled.load(Ordering::SeqCst) {
+                        TrackedImportError::CancelledBeforeContact
+                    } else if Instant::now() >= deadline {
+                        TrackedImportError::DeadlineBeforeContact
+                    } else {
+                        TrackedImportError::FailedBeforeContact
+                    }
+                })?
                 != digest
             {
                 return Err(TrackedImportError::FailedBeforeContact);
@@ -1540,7 +1593,7 @@ fn import_attempt_image_tracked_before(
         return Err(TrackedImportError::ImportAfterContact);
     }
     if backend
-        .inspect_digest_before(digest, deadline)
+        .inspect_digest_before(digest, deadline, Some(cancelled))
         .map_err(|_| TrackedImportError::ImportAfterContact)?
         != digest
     {
@@ -3156,10 +3209,11 @@ impl EpochCoordinator {
             policy,
             mounts,
             Instant::now() + Duration::from_secs(120),
+            None,
         )
     }
 
-    /// Creates the exact original once bounded by the caller's absolute `deadline` (G4).
+    /// Creates the exact original once bounded by `deadline` and optional `cancel` (G4, G8).
     pub(crate) fn create_reserved_incarnation_before(
         &mut self,
         request: &LifecycleEffectRequest,
@@ -3167,6 +3221,7 @@ impl EpochCoordinator {
         policy: SandboxPolicy,
         mounts: &[StorageMount],
         deadline: Instant,
+        cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
     ) -> Result<ReservedCreate, &'static str> {
         use crate::openshell_address::BoundAddress;
 
@@ -3196,7 +3251,8 @@ impl EpochCoordinator {
         {
             carrier.record_projection(path.clone(), first);
         }
-        if Instant::now() >= deadline {
+        if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst)) || Instant::now() >= deadline
+        {
             return Err("sandbox Create deadline exceeded");
         }
         let started = Instant::now();
@@ -3210,16 +3266,20 @@ impl EpochCoordinator {
             let address = BoundAddress::from_rows(scope, &mut rows, &incarnation.id)
                 .map_err(|_| "sandbox Create original address conflicts")?;
             tokio::task::block_in_place(|| {
-                self.runtime
-                    .block_on(self.client.create_projected_incarnation(
+                self.runtime.block_on(race_cancel_deadline(
+                    self.client.create_projected_incarnation(
                         &address,
                         request.request_id(),
                         spec,
                         policy,
                         (mounts, projection.as_deref()),
                         tokio::time::Instant::from_std(create_deadline),
-                    ))
+                    ),
+                    create_deadline,
+                    cancel,
+                ))
             })
+            .map_err(|_| "sandbox Create interrupted after contact")?
         };
         let sandbox = match result {
             Ok(IncarnationCreate::Ready(sandbox)) => sandbox,
@@ -3239,7 +3299,7 @@ impl EpochCoordinator {
                         request.sandbox_id(),
                         absent,
                         deadline,
-                        None,
+                        cancel,
                     )
                     .map_err(|_| "sandbox Create rejected cleanup identity conflicts")?;
                 if stopped.state != "deleted" {
@@ -3308,19 +3368,26 @@ impl EpochCoordinator {
         id: &str,
         generation: Option<u64>,
     ) -> Result<&SandboxRef, crate::openshell_address::AddressError> {
-        self.prove_incarnation_before(id, generation, Instant::now() + Duration::from_secs(5))
+        self.prove_incarnation_before(
+            id,
+            generation,
+            Instant::now() + Duration::from_secs(5),
+            None,
+        )
     }
 
-    /// Selects the exact admitted row and inspects its provider bounded by `deadline` (G4).
+    /// Selects the exact admitted row and inspects its provider bounded by `deadline` and `cancel` (G4, G8).
     pub(crate) fn prove_incarnation_before(
         &self,
         id: &str,
         generation: Option<u64>,
         deadline: Instant,
+        cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
     ) -> Result<&SandboxRef, crate::openshell_address::AddressError> {
         use crate::openshell_address::{AddressError, BoundAddress};
 
-        if Instant::now() >= deadline {
+        if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst)) || Instant::now() >= deadline
+        {
             return Err(AddressError::Unknown);
         }
         let bindings = self.incarnation_bindings().ok_or(AddressError::Unknown)?;
@@ -3347,9 +3414,10 @@ impl EpochCoordinator {
         let effective = deadline.min(Instant::now() + Duration::from_secs(5));
         let observed = tokio::task::block_in_place(|| {
             self.runtime.block_on(async {
-                tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(effective),
+                race_cancel_deadline(
                     self.client.inspect_incarnation(&address),
+                    effective,
+                    cancel,
                 )
                 .await
                 .map_err(|_| AddressError::Unknown)?
@@ -3608,15 +3676,27 @@ impl EpochCoordinator {
             })
         })?;
         let resource_summary = native.and_then(|native| {
+            if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst)) {
+                return None;
+            }
             tokio::task::block_in_place(|| {
-                self.runtime.block_on(observe_sandbox_before_stop(
-                    crate::resource_summary::observe_before_delete(
-                        self.image_backend.docker_socket(),
-                        native,
-                        name,
-                    ),
-                    deadline.into(),
-                ))
+                self.runtime.block_on(async {
+                    race_cancel_deadline(
+                        observe_sandbox_before_stop(
+                            crate::resource_summary::observe_before_delete(
+                                self.image_backend.docker_socket(),
+                                native,
+                                name,
+                            ),
+                            deadline.into(),
+                        ),
+                        deadline,
+                        cancel,
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                })
             })
         });
         containers.freeze(deadline)?;
@@ -6001,6 +6081,32 @@ fn wait_for_child_success(child: &mut Child, deadline: Instant) -> bool {
                 deadline
                     .saturating_duration_since(Instant::now())
                     .min(Duration::from_millis(25)),
+            ),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
+
+/// Waits for a direct child and actively kills and reaps it on `cancelled` or `deadline` (G8, SUP-STAGE3-G8-B6-1213).
+fn wait_for_child_success_cancellable(
+    child: &mut Child,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> bool {
+    while std::time::Instant::now() < deadline && !cancelled.load(Ordering::SeqCst) {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return status.success()
+                    && Instant::now() < deadline
+                    && !cancelled.load(Ordering::SeqCst);
+            }
+            Ok(None) => thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(10)),
             ),
             Err(_) => break,
         }

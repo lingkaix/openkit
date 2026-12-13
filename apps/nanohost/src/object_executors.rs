@@ -843,6 +843,7 @@ async fn run_sandbox_start(
                         let spec_for_create = spec.clone();
                         let epoch_for_create = physical_epoch.clone();
                         let input_for_create = create_input.clone();
+                        let ctx_for_create = ctx.clone();
                         Some(
                             tokio::task::spawn_blocking(move || {
                                 execute_sandbox_create(
@@ -851,6 +852,7 @@ async fn run_sandbox_start(
                                     &input_for_create,
                                     &epoch_for_create,
                                     permit.deadline_at,
+                                    &ctx_for_create,
                                 )
                             })
                             .await,
@@ -1023,6 +1025,7 @@ async fn run_sandbox_start(
 
     // Fold Worker Shim bridge open into the standing Sandbox object (compare.md Corrections 1 & 4, R10).
     let spec_for_bridge = spec.clone();
+    let ctx_for_bridge = ctx.clone();
     let bridge_res = tokio::task::spawn_blocking(move || -> Result<bool, &'static str> {
         if coord_guard.has_live_incarnation_bridge(&spec_for_bridge.incarnation_id) {
             return Ok(true);
@@ -1035,6 +1038,7 @@ async fn run_sandbox_start(
                         &spec_for_bridge.incarnation_id,
                         Some(spec_for_bridge.storage.attachment_generation),
                         bridge_permit.deadline_at,
+                        Some((&ctx_for_bridge.cancelled, &ctx_for_bridge.notify)),
                     )
                     .ok()
             })
@@ -1201,12 +1205,14 @@ async fn run_sandbox_stop(
             };
             let spec_clone = spec.clone();
             let loc = locator.clone();
+            let ctx_for_close = ctx.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 if coord_guard
                     .prove_incarnation_before(
                         &spec_clone.incarnation_id,
                         Some(spec_clone.storage.attachment_generation),
                         permit.deadline_at,
+                        Some((&ctx_for_close.cancelled, &ctx_for_close.notify)),
                     )
                     .is_ok_and(|sandbox| sandbox.name == loc)
                 {
@@ -1766,6 +1772,7 @@ fn execute_sandbox_create(
     input: &Value,
     expected_epoch: &str,
     deadline: Instant,
+    ctx: &ExecCtx,
 ) -> Result<CreateOutcome, &'static str> {
     let parsed = (|| {
         let (_, name) = openshell_address::command_address(input).ok_or("sandbox address invalid")?;
@@ -1835,6 +1842,7 @@ fn execute_sandbox_create(
         policy,
         &mounts,
         deadline,
+        Some((&ctx.cancelled, &ctx.notify)),
     )? {
         return inspect_create_failure(coordinator, sandbox_id, &storage);
     }
@@ -2128,6 +2136,7 @@ async fn run_transfer_object(
                     &file_data.incarnation_id,
                     Some(file_data.attachment_generation),
                     ctx_for_import.deadline_at,
+                    Some((&ctx_for_import.cancelled, &ctx_for_import.notify)),
                 ) {
                     Ok(sandbox) => sandbox.clone(),
                     Err(_) => {
@@ -2306,6 +2315,7 @@ async fn run_transfer_object(
             let obj_id = object_id.to_string();
             let slot_clone = slot.clone();
             let rel_clone = relative_path.clone();
+            let ctx_for_export = ctx.clone();
             enum LocalExportOutcome {
                 Retained(crate::sandbox_bridge::RetainedExportResult),
                 Absent,
@@ -2313,7 +2323,12 @@ async fn run_transfer_object(
             }
             let exported = tokio::task::spawn_blocking(move || {
                 let proved = coordinator
-                    .prove_incarnation_before(&incarnation_id, None, permit.deadline_at)
+                    .prove_incarnation_before(
+                        &incarnation_id,
+                        None,
+                        permit.deadline_at,
+                        Some((&ctx_for_export.cancelled, &ctx_for_export.notify)),
+                    )
                     .is_ok_and(|sandbox| sandbox.name == native_name);
                 if !proved {
                     return Ok(LocalExportOutcome::Refused("binding_conflict"));
