@@ -73,6 +73,15 @@ export function readAdmittedTestNanoHost<Value>(
   return result.value;
 }
 
+/** Counts durable NanoHost object blobs through the admitted test-support seam. */
+export function countAdmittedTestNanoHostObjectBlobs(coreDb: CoreDb): number {
+  return readAdmittedTestNanoHost(
+    coreDb,
+    (sqlite) =>
+      (sqlite.prepare('SELECT COUNT(*) AS c FROM nanohost_object_blobs').get() as { c: number }).c
+  );
+}
+
 /**
  * Reads fixture evidence after any production NanoHost write in flight has been acknowledged.
  * A fixture Harness polls like the real Harness; the admitted reader refuses reads during a pending write.

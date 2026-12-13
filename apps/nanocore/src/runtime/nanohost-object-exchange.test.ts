@@ -8,9 +8,7 @@ import {
   NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS,
 } from '@openkit/worker-protocol';
 import { afterEach, describe, expect, it } from 'vitest';
-import { openCoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import { applyMigrations } from '../storage/migrate.js';
 import {
   NanoHostDesiredObjectsRefusal,
   readNanoHostDesiredObject,
@@ -18,7 +16,11 @@ import {
   readNanoHostObjectBlob,
 } from '../storage/nanohost-desired-objects-native.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  countAdmittedTestNanoHostObjectBlobs,
+  openAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
+import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
 import {
   createNanoHostObjectExchange,
   NanoHostObjectExchangeError,
@@ -33,8 +35,7 @@ const tempDirs: string[] = [];
 async function openTestStorage() {
   const dir = mkdtempSync(join(tmpdir(), 'openkit-desired-objects-'));
   tempDirs.push(dir);
-  const coreDb = openCoreDb(dir);
-  applyMigrations(coreDb);
+  const coreDb = createTestCoreDb(dir);
   const { deploymentId } = readDataRootLayoutMarker(dir);
   const nativeStorage = await openAdmittedTestNanoHost(coreDb);
   const allocated = await transitionAdmittedNanoHostRuntimeTarget(nativeStorage.value, {
@@ -176,7 +177,7 @@ describe('nanohost desired objects store and exchange', () => {
         expect(read.value.objects).toHaveLength(NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS);
       }
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -366,7 +367,7 @@ describe('nanohost desired objects store and exchange', () => {
         NanoHostObjectExchangeError
       );
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -552,7 +553,7 @@ describe('nanohost desired objects store and exchange', () => {
         sandboxId: incarnationId,
       });
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -700,7 +701,7 @@ describe('nanohost desired objects store and exchange', () => {
       expect(await inspectPromise).toMatchObject({ storageRef: 'wst_1', state: 'available' });
       expect(await purgePromise).toEqual({ state: 'purged', storageRef: 'wst_2' });
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -830,7 +831,7 @@ describe('nanohost desired objects store and exchange', () => {
       expect(afterPrune.state).toBe('ready');
       if (afterPrune.state === 'ready') expect(afterPrune.value).toBeNull();
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -893,7 +894,7 @@ describe('nanohost desired objects store and exchange', () => {
       await exchange.withdrawImageObject(objectId);
       expect(exchange.readImageObjectStatus(objectId)?.want).toBe('absent');
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -998,7 +999,7 @@ describe('nanohost desired objects store and exchange', () => {
         settlementMeta: { retirementInspection: true },
       });
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -1068,21 +1069,13 @@ describe('nanohost desired objects store and exchange', () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
 
       // Verify zero secrets, digests, or providerBinding entered SQLite desired objects or blobs (R6).
-      const dbAudit = storage.owner.read((sqlite) => {
-        const row = sqlite
-          .prepare(
-            'SELECT spec_json, settlement_meta_json FROM nanohost_desired_objects WHERE object_id = ?'
-          )
-          .get(objectId) as { spec_json: string; settlement_meta_json: string | null } | undefined;
-        const blobCount = (
-          sqlite.prepare('SELECT COUNT(*) AS c FROM nanohost_object_blobs').get() as { c: number }
-        ).c;
-        return { row, blobCount };
-      });
+      const dbAudit = storage.owner.read((sqlite) =>
+        readNanoHostDesiredObject(sqlite, targetId, objectId)
+      );
       expect(dbAudit.state).toBe('ready');
       if (dbAudit.state === 'ready') {
-        expect(dbAudit.value.blobCount).toBe(0);
-        const serialized = `${dbAudit.value.row?.spec_json ?? ''}${dbAudit.value.row?.settlement_meta_json ?? ''}`;
+        expect(countAdmittedTestNanoHostObjectBlobs(coreDb)).toBe(0);
+        const serialized = `${JSON.stringify(dbAudit.value?.spec ?? null)}${JSON.stringify(dbAudit.value?.settlementMeta ?? null)}`;
         expect(serialized).not.toContain(secretText);
         expect(serialized).not.toContain(secretDigest);
         expect(serialized).not.toContain('vault_secret_marker_xyz');
@@ -1153,7 +1146,7 @@ describe('nanohost desired objects store and exchange', () => {
       // Secret buffer must be zeroed after completion.
       expect(secretBody.every((byte) => byte === 0)).toBe(true);
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 
@@ -1255,15 +1248,12 @@ describe('nanohost desired objects store and exchange', () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
 
       // Verify collectChecks never entered durable SQLite spec_json (R6).
-      const collectRow = storage.owner.read(
-        (sqlite) =>
-          sqlite
-            .prepare('SELECT spec_json FROM nanohost_desired_objects WHERE object_id = ?')
-            .get(collectId) as { spec_json: string } | undefined
+      const collectRow = storage.owner.read((sqlite) =>
+        readNanoHostDesiredObject(sqlite, targetId, collectId)
       );
       expect(collectRow.state).toBe('ready');
       if (collectRow.state === 'ready') {
-        expect(collectRow.value?.spec_json ?? '').not.toContain(secretEnvValue);
+        expect(JSON.stringify(collectRow.value?.spec ?? null)).not.toContain(secretEnvValue);
       }
 
       // Host fetches ephemeral collect-checks, uploads export bytes and collect candidate archive.
@@ -1384,7 +1374,7 @@ describe('nanohost desired objects store and exchange', () => {
         )
       ).rejects.toMatchObject({ status: 409 });
     } finally {
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
     }
   });
 });
