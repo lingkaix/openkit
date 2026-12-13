@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import nodeFs, {
   chmodSync,
   cpSync,
@@ -21,7 +21,7 @@ import * as policyKernel from '@openkit/policy-kernel';
 import { ApiErrorSchema, allocateEntityId } from '@openkit/protocol';
 import * as durableBytes from '@openkit/storage';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { listServerAuditEvents, listWorkspaceAuditEvents } from './audit-events.js';
+import { listServerAuditEvents } from './audit-events.js';
 import * as accessTokens from './auth/access-token-store.js';
 import * as accessTokenVerification from './auth/access-token-verification.js';
 import { isScopeAdmitted } from './bootstrap/readiness.js';
@@ -38,24 +38,29 @@ import type {
   ControlWorkspaceRestorePublication,
 } from './storage/control-store-worker-protocol.js';
 import { openWorkspaceReadDb } from './storage/db.js';
-import { coreDbPath, workspaceDbPath, workspaceGenerationPath } from './storage/fs-layout.js';
+import {
+  coreDbPath,
+  readDataRootLayoutMarker,
+  workspaceDbPath,
+  workspaceGenerationPath,
+} from './storage/fs-layout.js';
 import * as captureProtection from './storage/workspace-capture-protection.js';
 import { nativeProductScope, readNativeProduct } from './storage/workspace-file-records.js';
-import { readWorkspaceLifecycleReceipt } from './storage/workspace-lifecycle.js';
+import {
+  readWorkspaceLifecycle,
+  readWorkspaceLifecycleReceipt,
+} from './storage/workspace-lifecycle.js';
+import { runWorkspaceRecoveryCli } from './storage/workspace-recovery-cli.js';
 import { readRecoveryExecution } from './storage/workspace-recovery-journal.js';
 import {
   openAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from './test-support/admitted-nanohost.js';
 import { type CreateAppOptions, createAppWithLocalIdentity } from './test-support/app.js';
+import { archiveTestWorkspaceForOfflineMove } from './test-support/archived-workspace.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from './test-support/demo-store.js';
 import { ensureLocalUser } from './test-support/local-user.js';
-import {
-  closeTestCoreDb,
-  createTestCoreDb,
-  createTestSqliteError,
-  setTestWorkspaceRevision,
-} from './test-support/store.js';
+import { closeTestCoreDb, createTestCoreDb, createTestSqliteError } from './test-support/store.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { getWorkspaceRegistryLifecycleFact, listWorkspaceMembers } from './workspace-sharing.js';
 
@@ -1133,7 +1138,7 @@ describe('C-a composed snapshot App API', () => {
       const finish = await request(f.app, 'workspace.recovery-finish', { workspaceId, selection });
       expect(finish.status, await finish.clone().text()).toBe(409);
       expect(ApiErrorSchema.parse(await finish.json())).toMatchObject({
-        code: 'recovery-required',
+        code: 'safety-unproved',
       });
       expect(existsSync(join(generation, 'seal.json'))).toBe(false);
       // Readmission must validate current authored config even after publication is abandoned.
@@ -1230,150 +1235,188 @@ describe('C-a composed snapshot App API', () => {
     }
   }, 120_000);
 
-  it('finishes one real prepared MOVE once and keeps its sealed source read-only', async () => {
+  it('refuses MOVE retirement through the app even with a signed target W1 receipt', async () => {
     const f = await fixture();
+    let restartedCore: ReturnType<typeof createTestCoreDb> | undefined;
     try {
-      const backupId = allocateEntityId('wsbak');
-      const captured = await request(f.app, 'workspace.backup-capture', {
+      // The offline MOVE rebuild admits capture only for a stopped Archived source: live
+      // backup-capture with purpose move refuses workspace-unavailable before any effect.
+      // W8 retirement authority is the offline root lock: the CLI finish path carries
+      // offlineMove (rootLockId/assertCurrent/readVolumeRefs) and the app path never can,
+      // so capture-selected finish fails closed with safety-unproved at the app boundary.
+      // The positive retirement path is covered offline in
+      // storage/workspace-restore.test.ts "retires an Archived MOVE only after signed target W1,
+      // then replays W8". This test proves the boundary holds at the exact point every offline
+      // precondition is legitimately met: a finished execution, a pinned target, and a valid
+      // signed target W1 receipt.
+      const liveCapture = await request(f.app, 'workspace.backup-capture', {
         workspaceId,
-        backupId,
+        backupId: allocateEntityId('wsbak'),
         purpose: 'move',
       });
-      expect(captured.status, await captured.clone().text()).toBe(200);
-      const prepared = WorkspaceSnapshotReportSchema.parse(await captured.json());
-      expect(prepared.disposition).toBe('prepared');
-      const generation = join(f.dataRoot, 'server/backups/workspaces', workspaceId, backupId);
-      expect(existsSync(join(generation, 'seal.json'))).toBe(false);
+      expect(liveCapture.status, await liveCapture.clone().text()).toBe(409);
+      await archiveTestWorkspaceForOfflineMove({
+        coreDb: f.coreDb,
+        store: f.store,
+        workspaceId,
+        ownerId: f.ownerId,
+      });
+      closeTestCoreDb(f.coreDb);
+      const releaseIdentityPath = join(f.dataRoot, '.test-release.json');
+      writeFileSync(
+        releaseIdentityPath,
+        JSON.stringify({ releaseTag: 'v0.1.0-rc.11', sourceCommit: '1'.repeat(40) })
+      );
+      const backupId = allocateEntityId('wsbak');
+      const probeBundle = mkdtempSync(join(tmpdir(), 'c-a-move-bundle-'));
+      roots.push(probeBundle);
+      const bundleRoot = join(probeBundle, 'bundle');
+      const capture = await runWorkspaceRecoveryCli(
+        [
+          'capture',
+          '--source-data-root',
+          f.dataRoot,
+          '--workspace-id',
+          workspaceId,
+          '--expected-source-deployment-id',
+          readDataRootLayoutMarker(f.dataRoot).deploymentId,
+          '--bundle-root',
+          bundleRoot,
+          '--backup-id',
+          backupId,
+          '--purpose',
+          'move',
+        ],
+        () => {},
+        { releaseIdentityPath }
+      );
+      expect(capture.disposition).toBe('prepared');
+      expect(existsSync(join(bundleRoot, 'seal.json'))).toBe(false);
+      const generation = bundleRoot;
+      const targetRoot = mkdtempSync(join(tmpdir(), 'c-a-move-target-'));
+      roots.push(targetRoot);
+      const targetCore = createTestCoreDb(targetRoot);
+      const targetOwnerId = ensureLocalUser(targetCore);
+      targetCore.sqlite.close();
+      expect(readDataRootLayoutMarker(targetRoot).deploymentId).not.toBe(
+        readDataRootLayoutMarker(f.dataRoot).deploymentId
+      );
+      const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+      const secretPath = join(f.dataRoot, '.test-target-private.pem');
+      const keyPath = join(f.dataRoot, '.test-target-public.pem');
+      writeFileSync(secretPath, privateKey.export({ format: 'pem', type: 'pkcs8' }), {
+        mode: 0o600,
+      });
+      writeFileSync(keyPath, publicKey.export({ format: 'pem', type: 'spki' }));
+      const targetRequestId = randomUUID();
+      const sealed = await runWorkspaceRecoveryCli(
+        [
+          'finish',
+          '--data-root',
+          f.dataRoot,
+          '--workspace-id',
+          workspaceId,
+          '--backup-id',
+          backupId,
+          '--target-deployment-id',
+          readDataRootLayoutMarker(targetRoot).deploymentId,
+          '--target-request-id',
+          targetRequestId,
+          '--target-public-key',
+          keyPath,
+        ],
+        () => {},
+        { releaseIdentityPath }
+      );
+      expect(sealed.disposition).toBe('sealed');
+      const prepared = sealed;
+      const moved = await runWorkspaceRecoveryCli(
+        [
+          'move-in',
+          '--data-root',
+          targetRoot,
+          '--bundle-root',
+          bundleRoot,
+          '--request-id',
+          targetRequestId,
+          '--target-owner-id',
+          targetOwnerId,
+          '--member-map',
+          `${f.ownerId}=${targetOwnerId}`,
+          '--receipt-signing-key',
+          secretPath,
+        ],
+        () => {},
+        { releaseIdentityPath }
+      );
+      expect(moved.disposition).toBe('imported');
+      const receipt = moved.targetW1Receipt!;
+      expect(receipt).toBeDefined();
+      // Restart the source owner on the same root; the sealed capture retention survives the
+      // stopped interval because it is durable, not in-memory.
+      restartedCore = createTestCoreDb(f.dataRoot);
+      const restarted = createAppWithLocalIdentity({
+        ...f.appOptions,
+        coreDb: restartedCore,
+        nanoHostStorage: await reopenAdmittedTestNanoHost(restartedCore),
+      });
       const selection = { kind: 'capture', backupId };
       const scope = nativeProductScope(f.dataRoot, { kind: 'workspace', workspaceId });
       const before = readNativeProduct(scope, 'workspace', workspaceId)!;
-      const response = await request(f.app, 'workspace.recovery-finish', {
-        workspaceId,
-        selection,
-      });
-      expect(response.status, await response.clone().text()).toBe(200);
-      const report = WorkspaceSnapshotReportSchema.parse(await response.json());
-      expect(report).toMatchObject({
-        command: 'finish',
-        disposition: 'moved-out',
-        workspaceId,
-        selection,
-        capture: { manifestDigest: prepared.capture!.manifestDigest },
-      });
-      // Source Seal 3–5 requires raw moved-out authority, one Audit and a durable marker.
-      const moved = readNativeProduct(scope, 'workspace', workspaceId)!;
-      expect(moved.revision).toBe(before.revision + 1);
-      expect(moved.record).toMatchObject({
-        movedOut: { backupId, manifestDigest: prepared.capture!.manifestDigest },
-      });
-      const db = openWorkspaceReadDb(f.dataRoot, workspaceId);
-      try {
-        expect(captureProtection.inspectCapture(db, workspaceId, backupId)?.state).toBe('finished');
-        expect(
-          listWorkspaceAuditEvents(db, workspaceId).filter(
-            (event) => event.action === 'workspace.move-out'
-          )
-        ).toHaveLength(1);
-      } finally {
-        closeTestCoreDb(db);
-      }
-      const seal = readFileSync(join(generation, 'seal.json'));
-      expect(JSON.parse(seal.toString())).toMatchObject({
+      // Everything offline is legitimately ready here: a finished execution, a pinned
+      // target, and a valid signed receipt. Only the offline root-lock authority is missing,
+      // so the app boundary must fail closed with zero effects.
+      const sealBefore = readFileSync(join(generation, 'seal.json'));
+      expect(JSON.parse(sealBefore.toString())).toMatchObject({
         backupId,
         purpose: 'move',
         manifestDigest: prepared.capture!.manifestDigest,
       });
-      const replay = await request(f.app, 'workspace.recovery-finish', { workspaceId, selection });
-      expect(replay.status, await replay.clone().text()).toBe(200);
-      expect(WorkspaceSnapshotReportSchema.parse(await replay.json())).toEqual(report);
-      expect(readNativeProduct(scope, 'workspace', workspaceId)).toEqual(moved);
-      expect(readFileSync(join(generation, 'seal.json'))).toEqual(seal);
-      const replayDb = openWorkspaceReadDb(f.dataRoot, workspaceId);
-      try {
-        expect(
-          listWorkspaceAuditEvents(replayDb, workspaceId).filter(
-            (event) => event.action === 'workspace.move-out'
-          )
-        ).toHaveLength(1);
-      } finally {
-        closeTestCoreDb(replayDb);
-      }
-      // Source Seal 4 requires the current moved-out revision, not only a matching historical seal.
-      try {
-        setTestWorkspaceRevision(f.dataRoot, workspaceId, moved.revision + 1);
-        const stale = await request(f.app, 'workspace.backup-download', { workspaceId, backupId });
-        await stale.arrayBuffer();
-        expect
-          .soft(stale.status, 'Download must refuse a stale current moved-out revision.')
-          .toBe(409);
-      } finally {
-        setTestWorkspaceRevision(f.dataRoot, workspaceId, moved.revision);
-      }
-      const manifestPath = join(generation, 'manifest.json');
-      const sealPath = join(generation, 'seal.json');
-      const manifestBytes = readFileSync(manifestPath);
-      const manifestMode = nodeFs.statSync(manifestPath).mode & 0o777;
-      const sealMode = nodeFs.statSync(sealPath).mode & 0o777;
-      try {
-        // Deliberate physical corruption keeps the bundle self-consistent, but cannot change Core or source proof.
-        const changed = Buffer.from(
-          JSON.stringify({
-            ...JSON.parse(manifestBytes.toString()),
-            downloadProofProbe: 'changed descriptive bytes',
-          })
-        );
-        const changedDigest = `sha256:${createHash('sha256').update(changed).digest('hex')}`;
-        chmodSync(manifestPath, 0o600);
-        chmodSync(sealPath, 0o600);
-        writeFileSync(manifestPath, changed);
-        writeFileSync(
-          sealPath,
-          JSON.stringify({ ...JSON.parse(seal.toString()), manifestDigest: changedDigest })
-        );
-        const rebound = await request(f.app, 'workspace.backup-download', {
-          workspaceId,
-          backupId,
-        });
-        await rebound.arrayBuffer();
-        expect
-          .soft(
-            rebound.status,
-            'Download must bind materialized bytes to the original Core and source digest.'
-          )
-          .toBe(409);
-      } finally {
-        writeFileSync(manifestPath, manifestBytes);
-        writeFileSync(sealPath, seal);
-        chmodSync(manifestPath, manifestMode);
-        chmodSync(sealPath, sealMode);
-      }
-      // Source Seal 5 returns the verified bundle while the moved-out source stays excluded.
-      const download = await request(f.app, 'workspace.backup-download', { workspaceId, backupId });
-      expect(download.status, await download.clone().text()).toBe(200);
-      const files = archiveFiles(Buffer.from(await download.arrayBuffer()));
-      expect(
-        `sha256:${createHash('sha256').update(files.get('manifest.json')!).digest('hex')}`
-      ).toBe(prepared.capture!.manifestDigest);
-      expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId)).toBe(
-        true
+      const closedBefore = getControlStoreWorkerClient().isWorkspaceMutationClosed(
+        f.dataRoot,
+        workspaceId
       );
-      const opposite = await request(f.app, 'workspace.recovery-abandon', {
+      const response = await request(restarted, 'workspace.recovery-finish', {
         workspaceId,
         selection,
+        targetW1Receipt: receipt,
       });
-      expect(opposite.status, await opposite.clone().text()).toBe(409);
-      const write = await request(f.app, 'thread.create', {
-        workspaceId,
-        name: 'Moved source must remain read-only',
-        visibility: 'workspace',
-        requestId: randomUUID(),
+      expect(response.status, await response.clone().text()).toBe(409);
+      expect(ApiErrorSchema.parse(await response.json())).toMatchObject({
+        code: 'safety-unproved',
       });
-      expect(write.status, await write.clone().text()).toBe(409);
+      // Zero effects: no revision and no moved-out marker, no Audit, the sealed execution
+      // is not consumed, the lifecycle stays Archived, and the seal bytes are untouched.
+      expect(readNativeProduct(scope, 'workspace', workspaceId)).toEqual(before);
+      expect(readWorkspaceLifecycle(restartedCore.sqlite, workspaceId)?.state).toBe('archived');
+      expect(
+        readWorkspaceLifecycleReceipt(
+          { coreDb: restartedCore, workspaceId },
+          'workspace.lifecycle-delete',
+          receipt.requestId
+        )
+      ).toBeUndefined();
+      expect(readRecoveryExecution(restartedCore, backupId)?.state).toBe('finished');
+      expect(readFileSync(join(generation, 'seal.json'))).toEqual(sealBefore);
       expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId)).toBe(
-        true
+        closedBefore
       );
+      // The refusal is stable: a replay carrying the same valid receipt fails closed again
+      // with the same zero effects.
+      const replay = await request(restarted, 'workspace.recovery-finish', {
+        workspaceId,
+        selection,
+        targetW1Receipt: receipt,
+      });
+      expect(replay.status, await replay.clone().text()).toBe(409);
+      expect(ApiErrorSchema.parse(await replay.json())).toMatchObject({
+        code: 'safety-unproved',
+      });
+      expect(readNativeProduct(scope, 'workspace', workspaceId)).toEqual(before);
+      expect(readFileSync(join(generation, 'seal.json'))).toEqual(sealBefore);
     } finally {
-      closeTestCoreDb(f.coreDb);
+      if (restartedCore) closeTestCoreDb(restartedCore);
+      else closeTestCoreDb(f.coreDb);
     }
   }, 120_000);
 
