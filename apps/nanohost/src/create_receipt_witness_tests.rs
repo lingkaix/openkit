@@ -1831,6 +1831,99 @@ async fn execute(
     outcome
 }
 
+/// B6 R7/T12: after cancellation exec:image stays occupied until Docker has
+/// actually stopped importing. Hold the real blocking backend inside image load.
+#[test]
+fn b6_r7_cancelled_acquire_joins_blocking_import_before_executor_finished() {
+    use std::fs;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::timeout;
+
+    witness(|| {
+        Box::pin(async {
+            let root = WitnessRoot::new("b6");
+            let run = root.run(1);
+            let receipts = receipt_root(&root.0);
+            let mut coordinator = witness_coordinator(&receipts, &run);
+            let archive = crate::image_acquisition::test_oci_archive(b"join-import");
+            let digest = crate::image_acquisition::oci_manifest_digest(&archive).unwrap();
+            let tar = run.join("image.tar");
+            fs::write(&tar, archive).unwrap();
+            coordinator
+                .image_executor_handle()
+                .image_store
+                .admit_local_archive(&digest, fs::File::open(tar).unwrap(), 1)
+                .unwrap();
+
+            let listener = tokio::net::UnixListener::bind(run.join("gate")).unwrap();
+            let program = run.join("docker");
+            fs::write(
+                &program,
+                r#"#!/usr/bin/python3
+import os, socket, sys
+if sys.argv[-2:] == ["image", "load"]:
+    assert sys.stdin.buffer.read()
+    with socket.socket(socket.AF_UNIX) as gate:
+        gate.settimeout(10)
+        gate.connect(os.path.join(os.path.dirname(__file__), "gate"))
+        gate.sendall(b"L")
+        assert gate.recv(1) == b"R"
+        gate.sendall(b"D")
+elif "--format" in sys.argv:
+    print(sys.argv[-1])
+else:
+    sys.exit(1)
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            coordinator.fixture_image_probe(program);
+            let mut runtime = executors(&run, &receipts, coordinator);
+            let id = "b6".repeat(32);
+            let kind = HostObjectKind::Image;
+            runtime.dispatch_action(
+                KernelAction::StartObject {
+                    id: id.clone(),
+                    kind,
+                    attempt: 1,
+                    deadline_ms: 900_000,
+                    spec: json!({"operation":"acquire", "imageReference":digest}),
+                },
+                None,
+                None,
+            );
+
+            let (mut gate, _) = tokio::select! {
+                event = runtime.recv() => panic!("import never started: {event:?}"),
+                accepted = timeout(Duration::from_secs(5), listener.accept()) => accepted.unwrap().unwrap(),
+            };
+            assert_eq!(gate.read_u8().await.unwrap(), b'L');
+            runtime.dispatch_action(
+                KernelAction::CancelAttempt {
+                    id: id.clone(),
+                    kind,
+                },
+                None,
+                None,
+            );
+            let early = timeout(Duration::from_secs(1), runtime.recv()).await;
+            gate.write_all(b"R").await.unwrap();
+            assert_eq!(gate.read_u8().await.unwrap(), b'D');
+            assert!(
+                early.is_err(),
+                "B6: image load still owned the backend at {early:?}"
+            );
+            let event = timeout(Duration::from_secs(5), runtime.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(event, KernelEvent::ExecutorFinished {
+            id: returned, attempt: 1, outcome: ExecutorOutcome::Failed { .. },
+        } if returned == id));
+        })
+    });
+}
+
 async fn rejected(runtime: &mut ObjectExecutorRuntime, object: &Value) {
     let outcome = execute(runtime, object, false).await;
     let ExecutorOutcome::Failed {
