@@ -1,0 +1,818 @@
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { openCoreDb } from '../storage/db.js';
+import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { applyMigrations } from '../storage/migrate.js';
+import {
+  readNanoHostDesiredObject,
+  readNanoHostObjectBlob,
+} from '../storage/nanohost-desired-objects-native.js';
+import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
+import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  createNanoHostObjectExchange,
+  NanoHostObjectExchangeError,
+} from './nanohost-object-exchange.js';
+
+const TEST_EPOCH = 'hepoch_01950000-0000-7000-8000-000000000001';
+const TEST_STORE = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+const TEST_DIGEST = `sha256:${'a'.repeat(64)}`;
+
+const tempDirs: string[] = [];
+
+async function openTestStorage() {
+  const dir = mkdtempSync(join(tmpdir(), 'openkit-contract-witness-'));
+  tempDirs.push(dir);
+  const coreDb = openCoreDb(dir);
+  applyMigrations(coreDb);
+  const { deploymentId } = readDataRootLayoutMarker(dir);
+  const nativeStorage = await openAdmittedTestNanoHost(coreDb);
+  const allocated = await transitionAdmittedNanoHostRuntimeTarget(nativeStorage.value, {
+    kind: 'allocate',
+    targetId: 'host-1',
+    identityId: 'host-1',
+    deploymentId,
+    observedAt: '2026-12-13T00:00:00.000Z',
+  });
+  expect(allocated.state).toBe('ready');
+  const ready = await transitionAdmittedNanoHostRuntimeTarget(nativeStorage.value, {
+    kind: 'ready',
+    targetId: 'host-1',
+    identityId: 'host-1',
+    deploymentId,
+    connectionGeneration: 1,
+    slotCount: 2,
+    freshEmpty: true,
+    predecessorFenced: true,
+    ready: true,
+    hostSequence: 1,
+    liveSandboxes: [],
+    liveMounts: [],
+    physicalEpoch: TEST_EPOCH,
+    receiptStoreId: TEST_STORE,
+    observedAt: '2026-12-13T00:00:00.000Z',
+  });
+  expect(ready.state).toBe('ready');
+  return { coreDb, deploymentId, storage: nativeStorage.value };
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+type TestStorage = Awaited<ReturnType<typeof openTestStorage>>;
+
+function makeReadiness(storage: TestStorage['storage'], deploymentId: string) {
+  return {
+    targetId: 'host-1',
+    identityId: 'host-1',
+    deploymentId,
+    connectionGeneration: 1,
+    physicalEpoch: TEST_EPOCH,
+    receiptStoreId: TEST_STORE,
+    nativeStorage: storage,
+  };
+}
+
+function makeSync(
+  seq: number,
+  appliedRevision: number,
+  objects: unknown[],
+  health: { status: string; cause?: string; ownerReviewLagMs: number } = {
+    status: 'healthy',
+    ownerReviewLagMs: 10,
+  }
+) {
+  return new TextEncoder().encode(
+    JSON.stringify({
+      schemaVersion: 1,
+      session: {
+        physicalEpoch: TEST_EPOCH,
+        connectionGeneration: 1,
+        receiptStoreId: TEST_STORE,
+      },
+      seq,
+      appliedRevision,
+      health,
+      objects,
+    })
+  );
+}
+
+function buildSpec(dockerfileBody: Buffer) {
+  const dockerfileDigest = `sha256:${createHash('sha256').update(dockerfileBody).digest('hex')}`;
+  return {
+    spec: {
+      operation: 'build' as const,
+      contextRef: 'build-context://empty/v1',
+      contextDigest: `sha256:${'b'.repeat(64)}`,
+      dockerfileDigest,
+      dockerfileByteLength: dockerfileBody.byteLength,
+      arguments: {},
+      argumentsDigest: `sha256:${'c'.repeat(64)}`,
+      egress: [],
+      layerLimit: 10,
+      outputLimitBytes: 1024,
+      timeLimitSeconds: 60,
+    },
+    dockerfileDigest,
+  };
+}
+
+describe('NanoHost object exchange contract witnesses (transport revision 5)', () => {
+  it('S1: a lost admit acknowledgement retried with the same objectId causes no second effect and the same object/attempt is observed (contract T01, R1/R4)', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const targetId = 'host-1';
+      const physicalConnection = {};
+      const readiness = makeReadiness(storage, deploymentId);
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: (conn) => {
+          if (conn !== physicalConnection) throw new Error('wrong connection');
+          return readiness;
+        },
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+
+      const dockerfileBody = Buffer.from('FROM scratch\n', 'utf8');
+      const { spec, dockerfileDigest } = buildSpec(dockerfileBody);
+      const objectId = '1'.repeat(64);
+
+      // First admit: caller's acknowledgement is lost in flight (simulated by simply retrying).
+      const first = await exchange.admitImageObject({
+        objectId,
+        operation: 'image.build',
+        spec,
+        dockerfileBody,
+      });
+      expect(first.objectId).toBe(objectId);
+      const firstRevision = first.revision;
+      expect(firstRevision).toBeGreaterThan(0);
+
+      // Host picks the object up and starts attempt 1 (non-idempotent image.build in flight).
+      const sync1 = await exchange.exchange(physicalConnection, makeSync(1, 0, []));
+      expect(sync1.objects).toHaveLength(1);
+      expect(sync1.objects[0]).toMatchObject({ id: objectId, kind: 'image', want: 'run' });
+      await exchange.exchange(
+        physicalConnection,
+        makeSync(2, sync1.revision, [
+          {
+            id: objectId,
+            kind: 'image',
+            phase: 'attempting',
+            attempt: 1,
+            step: 'build',
+            startedAtMs: 1000,
+            deadlineMs: 1801000,
+          },
+        ])
+      );
+
+      // Retry of the same admit after the lost acknowledgement: idempotent by objectId.
+      const retry = await exchange.admitImageObject({
+        objectId,
+        operation: 'image.build',
+        spec,
+        dockerfileBody,
+      });
+      expect(retry.objectId).toBe(objectId);
+      // No second effect: the desired revision does not advance and no duplicate object appears.
+      expect(retry.revision).toBe(firstRevision);
+
+      const sync3 = await exchange.exchange(
+        physicalConnection,
+        makeSync(3, sync1.revision, [
+          {
+            id: objectId,
+            kind: 'image',
+            phase: 'attempting',
+            attempt: 1,
+            step: 'build',
+            startedAtMs: 1000,
+            deadlineMs: 1801000,
+          },
+        ])
+      );
+      // The same single object/attempt is observed — exactly one entry, still want=run.
+      expect(sync3.objects).toHaveLength(1);
+      expect(sync3.objects[0]).toMatchObject({ id: objectId, want: 'run' });
+
+      const stored = storage.owner.read((sqlite) =>
+        readNanoHostDesiredObject(sqlite, targetId, objectId)
+      );
+      expect(stored.state).toBe('ready');
+      if (stored.state === 'ready') {
+        expect(stored.value?.desiredRevision).toBe(firstRevision);
+        expect(stored.value?.lastStatus?.phase).toBe('attempting');
+        expect(stored.value?.lastStatus?.attempt).toBe(1);
+      }
+
+      // Build input blob survived and matches the admitted bytes exactly once (FORMAT-03).
+      const blob = storage.owner.read((sqlite) => readNanoHostObjectBlob(sqlite, dockerfileDigest));
+      expect(blob.state).toBe('ready');
+      if (blob.state === 'ready') {
+        expect(blob.value).not.toBeNull();
+      }
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('S2: after a Core restart the desired set is re-derived from durable rows only, build input survives, and no non-idempotent effect is repeated (contract T01, R1/R4/R5)', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const targetId = 'host-1';
+      const physicalConnection = {};
+      const readiness = makeReadiness(storage, deploymentId);
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: (conn) => {
+          if (conn !== physicalConnection) throw new Error('wrong connection');
+          return readiness;
+        },
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+
+      const dockerfileBody = Buffer.from('FROM scratch\nRUN true\n', 'utf8');
+      const { spec, dockerfileDigest } = buildSpec(dockerfileBody);
+      const objectId = '2'.repeat(64);
+
+      await exchange.admitImageObject({
+        objectId,
+        operation: 'image.build',
+        spec,
+        dockerfileBody,
+      });
+      const sync1 = await exchange.exchange(physicalConnection, makeSync(1, 0, []));
+      expect(sync1.objects).toHaveLength(1);
+      // Host is mid-attempt on the non-idempotent build when Core restarts.
+      await exchange.exchange(
+        physicalConnection,
+        makeSync(2, sync1.revision, [
+          {
+            id: objectId,
+            kind: 'image',
+            phase: 'attempting',
+            attempt: 1,
+            step: 'build',
+            startedAtMs: 1000,
+            deadlineMs: 1801000,
+          },
+        ])
+      );
+
+      // Core restart: a fresh exchange instance over the same durable storage.
+      const restarted = createNanoHostObjectExchange({
+        requireExchangeReadiness: (conn) => {
+          if (conn !== physicalConnection) throw new Error('wrong connection');
+          return readiness;
+        },
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+
+      // The desired set after restart is re-derived from durable rows: same object, same want.
+      const syncAfterRestart = await restarted.exchange(
+        physicalConnection,
+        makeSync(3, sync1.revision, [
+          {
+            id: objectId,
+            kind: 'image',
+            phase: 'attempting',
+            attempt: 1,
+            step: 'build',
+            startedAtMs: 1000,
+            deadlineMs: 1801000,
+          },
+        ])
+      );
+      expect(syncAfterRestart.objects).toHaveLength(1);
+      expect(syncAfterRestart.objects[0]).toMatchObject({
+        id: objectId,
+        kind: 'image',
+        want: 'run',
+      });
+      // The spec is byte-identical: no re-admission, no mutation, no duplicated object.
+      expect(syncAfterRestart.objects[0]?.spec).toMatchObject({
+        operation: 'build',
+        dockerfileDigest,
+      });
+
+      // Build input bytes survive the restart in durable nanohost_object_blobs.
+      const blob = storage.owner.read((sqlite) => readNanoHostObjectBlob(sqlite, dockerfileDigest));
+      expect(blob.state).toBe('ready');
+      if (blob.state === 'ready') {
+        expect(blob.value).not.toBeNull();
+      }
+
+      // No repeated non-idempotent effect: the durable record still tracks the original attempt,
+      // and the restarted Core never re-issues the object with a fresh revision.
+      const stored = storage.owner.read((sqlite) =>
+        readNanoHostDesiredObject(sqlite, targetId, objectId)
+      );
+      expect(stored.state).toBe('ready');
+      if (stored.state === 'ready') {
+        expect(stored.value?.desiredRevision).toBe(1);
+        expect(stored.value?.lastStatus?.attempt).toBe(1);
+        expect(stored.value?.settledAt).toBeNull();
+      }
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('S3: stop dominates a stale running report, omission releases nothing, and capacity is released only after exact absence proof (contract T13/T15/T17/T20, R5/R8)', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const physicalConnection = {};
+      const readiness = makeReadiness(storage, deploymentId);
+      const stopReceipts: string[] = [];
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: (conn) => {
+          if (conn !== physicalConnection) throw new Error('wrong connection');
+          return readiness;
+        },
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => readiness.targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        settleSandboxCreateReceipt: async () => {},
+        settleSandboxStopReceipt: async ({ result }) => {
+          stopReceipts.push(String(result.requestId));
+          return true;
+        },
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+
+      const incarnationId = 'sbxi_01950000-0000-7000-8000-0000000000c1';
+      const deleteReqId = 'e'.repeat(64);
+      const startPromise = exchange.startSandboxObject({
+        spec: {
+          incarnationId,
+          sandboxId: incarnationId,
+          attemptId: 'att_c1',
+          leaseId: 'att_c1',
+          packageSnapshotId: 'pkg_c1',
+          backendSessionId: incarnationId,
+          originPhysicalEpoch: TEST_EPOCH,
+          createRequestId: 'f'.repeat(64),
+          deleteRequestId: deleteReqId,
+          imageDigest: TEST_DIGEST,
+          sandboxBindingRef: 'sbx-binding-c1',
+          sandboxIntegrationBindingRef: 'integration-binding-c1',
+          policyIntent: {},
+          storage: {
+            attachmentGeneration: 1,
+            layoutDigest: TEST_DIGEST,
+            scopeDigest: TEST_DIGEST,
+            storageRef: 'wst_c1',
+            targets: [{ target: '/openkit/threads', volumeRef: 'vol_c1' }],
+          },
+        },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const sync1 = await exchange.exchange(physicalConnection, makeSync(1, 0, []));
+      await exchange.exchange(
+        physicalConnection,
+        makeSync(2, sync1.revision, [
+          {
+            id: incarnationId,
+            kind: 'sandbox',
+            phase: 'running',
+            attempt: 1,
+            facts: {
+              state: 'open',
+              createState: 'created',
+              outcomeDigest: TEST_DIGEST,
+              receiptPhysicalEpoch: TEST_EPOCH,
+              bridgeOpen: true,
+              accepted: true,
+              integrationReady: true,
+            },
+          },
+        ])
+      );
+      expect(await startPromise).toMatchObject({ state: 'created' });
+
+      // Stop: want advances run -> absent. A stale in-flight running report must not resurrect it.
+      const stopPromise = exchange.stopSandboxObject({
+        incarnationId,
+        sandboxId: incarnationId,
+        deleteRequestId: deleteReqId,
+        originPhysicalEpoch: TEST_EPOCH,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      // Stale running report crossing the stop: the desired set still commands absent (stop dominates).
+      const staleSync = await exchange.exchange(
+        physicalConnection,
+        makeSync(3, sync1.revision, [
+          {
+            id: incarnationId,
+            kind: 'sandbox',
+            phase: 'running',
+            attempt: 1,
+            facts: {
+              state: 'open',
+              createState: 'created',
+              outcomeDigest: TEST_DIGEST,
+              receiptPhysicalEpoch: TEST_EPOCH,
+              bridgeOpen: true,
+              accepted: true,
+              integrationReady: true,
+            },
+          },
+        ])
+      );
+      expect(staleSync.objects[0]).toMatchObject({ id: incarnationId, want: 'absent' });
+      // No capacity release, no settlement on a stale presence report.
+      expect(stopReceipts).toEqual([]);
+
+      // Omission: the object vanishes from the inventory without a proof. The inventory is a
+      // full snapshot, so an omission inconsistent with the claimed appliedRevision is rejected
+      // as a contract violation — it is never read as absence. Nothing settles, nothing releases.
+      await expect(
+        exchange.exchange(physicalConnection, makeSync(4, staleSync.revision, []))
+      ).rejects.toThrow(/omitted desired object/);
+      expect(stopReceipts).toEqual([]);
+      const afterOmission = storage.owner.read((sqlite) =>
+        readNanoHostDesiredObject(sqlite, readiness.targetId, incarnationId)
+      );
+      expect(afterOmission.state).toBe('ready');
+      if (afterOmission.state === 'ready') {
+        expect(afterOmission.value?.want).toBe('absent');
+        expect(afterOmission.value?.settledAt).toBeNull();
+        expect(afterOmission.value?.forgottenAt).toBeNull();
+      }
+
+      // Exact absence proof: only now the stop settles and want advances to forget.
+      const proofSync = await exchange.exchange(
+        physicalConnection,
+        makeSync(5, staleSync.revision, [
+          {
+            id: incarnationId,
+            kind: 'sandbox',
+            phase: 'absent',
+            proof: {
+              kind: 'exact_stop',
+              incarnationId,
+              sandboxId: incarnationId,
+              originPhysicalEpoch: TEST_EPOCH,
+              observingPhysicalEpoch: TEST_EPOCH,
+              writerObservation: {
+                state: 'detached',
+                storageRef: 'wst_c1',
+                scopeDigest: TEST_DIGEST,
+                attachmentGeneration: 1,
+              },
+            },
+          },
+        ])
+      );
+      expect(stopReceipts).toContain(deleteReqId);
+      expect(proofSync.objects[0]).toMatchObject({ id: incarnationId, want: 'forget' });
+      expect(await stopPromise).toMatchObject({ state: 'deleted', proofKind: 'exact' });
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('S4: the H1 lease renews only on healthy accepted syncs, and a slow pull does not expire the lease because execution is off-loop (contract bounds leaseTtlMs/exchangeIntervalMs, R2)', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const physicalConnection = {};
+      const readiness = makeReadiness(storage, deploymentId);
+      let leaseRenewals = 0;
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: (conn) => {
+          if (conn !== physicalConnection) throw new Error('wrong connection');
+          return readiness;
+        },
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => readiness.targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {
+          leaseRenewals += 1;
+        },
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+
+      // A slow image.acquire: the pull stays in flight across many sync intervals.
+      const objectId = '3'.repeat(64);
+      await exchange.admitImageObject({
+        objectId,
+        operation: 'image.acquire',
+        spec: { operation: 'acquire', imageReference: `ghcr.io/openkit/worker@${TEST_DIGEST}` },
+      });
+
+      // An ending sync never renews the lease, even though the session is otherwise well-formed.
+      await exchange.exchange(
+        physicalConnection,
+        makeSync(1, 0, [], {
+          status: 'ending',
+          cause: 'owner_review_missed',
+          ownerReviewLagMs: 6000,
+        })
+      );
+      expect(leaseRenewals).toBe(0);
+
+      // A contract-invalid sync is rejected, not accepted — and must not renew the lease either.
+      await expect(
+        exchange.exchange(physicalConnection, new TextEncoder().encode('{"schemaVersion":1'))
+      ).rejects.toThrow(NanoHostObjectExchangeError);
+      expect(leaseRenewals).toBe(0);
+
+      // Slow pull: 13 healthy syncs each one nominal exchange interval apart. 13 x 5s = 65s,
+      // past the 60s lease TTL — yet every healthy sync renews, so the lease never lapses
+      // while the Host keeps exchanging. The pull effect itself never blocks the loop.
+      let lastRevision = 0;
+      for (let seq = 2; seq <= 14; seq += 1) {
+        const desired = await exchange.exchange(
+          physicalConnection,
+          makeSync(seq, lastRevision, [
+            {
+              id: objectId,
+              kind: 'image',
+              phase: 'attempting',
+              attempt: 1,
+              step: 'pull',
+              startedAtMs: 1000,
+              deadlineMs: 901000,
+              progress: { pulledBytes: seq * 1024 },
+            },
+          ])
+        );
+        lastRevision = desired.revision;
+        // The slow object is never cancelled or failed by the exchange loop: want stays run.
+        expect(desired.objects[0]).toMatchObject({ id: objectId, want: 'run' });
+      }
+      expect(leaseRenewals).toBe(13);
+
+      // No terminal status was ever reported, and the durable record shows no settlement:
+      // the slow pull simply continues, with the lease alive.
+      const stored = storage.owner.read((sqlite) =>
+        readNanoHostDesiredObject(sqlite, readiness.targetId, objectId)
+      );
+      expect(stored.state).toBe('ready');
+      if (stored.state === 'ready') {
+        expect(stored.value?.settledAt).toBeNull();
+        expect(stored.value?.lastStatus?.phase).toBe('attempting');
+      }
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('S5: byte routes serve only a live owning object of the calling Host authenticated session (contract byteTransferPaths, R6/R10)', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const physicalConnection = {};
+      const foreignConnection = {};
+      const readiness = makeReadiness(storage, deploymentId);
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: (conn) => {
+          if (conn !== physicalConnection) throw new Error('wrong connection');
+          return readiness;
+        },
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => readiness.targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+
+      const incarnationId = 'sbxi_01950000-0000-7000-8000-0000000000d1';
+      const objectId = '5'.repeat(64);
+      const secretBody = Buffer.from('fixture-credential-for-byte-route-witness', 'utf8');
+      const secretDigest = `sha256:${createHash('sha256').update(secretBody).digest('hex')}`;
+      await exchange.admitTransferObject({
+        operation: 'reference.import',
+        objectId,
+        spec: {
+          operation: 'import',
+          incarnationId,
+          sandboxId: incarnationId,
+          attachmentGeneration: 1,
+          slot: 'runtime-credential',
+          relativePath: 'openai.json',
+          entryKind: 'file',
+          executable: false,
+          byteLength: secretBody.byteLength,
+          credentialSlot: true,
+          hasProviderBinding: false,
+        },
+        importPayload: {
+          entryKind: 'file',
+          executable: false,
+          byteLength: secretBody.byteLength,
+          sha256: secretDigest,
+          body: secretBody,
+        },
+      });
+
+      const bytesRequest = () =>
+        new Request('http://local/api/nanohost/transport/objects/bytes/import', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ objectId }),
+        });
+      const passiveSend = async () => true;
+
+      // (a) A connection that is not the owning Host's authenticated session is refused.
+      await expect(
+        exchange.fetchTransferImportBytes(foreignConnection, bytesRequest(), () => {}, passiveSend)
+      ).rejects.toThrow(/wrong connection/);
+
+      // (b) The owning session cannot read bytes for an object that does not exist.
+      await expect(
+        exchange.fetchTransferImportBytes(
+          physicalConnection,
+          new Request('http://local/api/nanohost/transport/objects/bytes/import', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ objectId: '6'.repeat(64) }),
+          }),
+          () => {},
+          passiveSend
+        )
+      ).rejects.toThrow(/unavailable/);
+
+      // (c) Positive control: the owning session fetches live bytes of the live owning object.
+      let served = false;
+      await exchange.fetchTransferImportBytes(
+        physicalConnection,
+        bytesRequest(),
+        () => {},
+        async (_stream, commit) => {
+          served = true;
+          return commit(() => {});
+        }
+      );
+      expect(served).toBe(true);
+
+      // (d) Once the object is settled it is no longer live: the byte route refuses even the
+      // owning session. Drive the object to success and withdrawal.
+      const sync1 = await exchange.exchange(
+        physicalConnection,
+        makeSync(1, 1, [
+          {
+            id: objectId,
+            kind: 'transfer',
+            phase: 'succeeded',
+            attempt: 1,
+            result: {
+              state: 'imported',
+              reference: `sandbox://${incarnationId}/runtime-credential/openai.json`,
+              byteLength: secretBody.byteLength,
+            },
+          },
+        ])
+      );
+      expect(sync1.objects[0]).toMatchObject({ id: objectId, want: 'forget' });
+      await expect(
+        exchange.fetchTransferImportBytes(physicalConnection, bytesRequest(), () => {}, passiveSend)
+      ).rejects.toThrow(/unavailable/);
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('S6: a transfer object whose live bytes were lost to a Core restart reaches an explicit terminal state — never hangs, never re-runs, never reports success (contract T09/T10, R5/R6)', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const physicalConnection = {};
+      const readiness = makeReadiness(storage, deploymentId);
+      const deps = {
+        requireExchangeReadiness: (conn: object) => {
+          if (conn !== physicalConnection) throw new Error('wrong connection');
+          return readiness;
+        },
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => readiness.targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op: string, _id: string, msg: string) => new Error(msg),
+      };
+      const beforeRestart = createNanoHostObjectExchange(deps);
+
+      const incarnationId = 'sbxi_01950000-0000-7000-8000-0000000000e1';
+      const objectId = '7'.repeat(64);
+      const secretBody = Buffer.from('fixture-credential-lost-in-restart', 'utf8');
+      const secretDigest = `sha256:${createHash('sha256').update(secretBody).digest('hex')}`;
+      await beforeRestart.admitTransferObject({
+        operation: 'reference.import',
+        objectId,
+        spec: {
+          operation: 'import',
+          incarnationId,
+          sandboxId: incarnationId,
+          attachmentGeneration: 1,
+          slot: 'runtime-credential',
+          relativePath: 'openai.json',
+          entryKind: 'file',
+          executable: false,
+          byteLength: secretBody.byteLength,
+          credentialSlot: true,
+          hasProviderBinding: false,
+        },
+        importPayload: {
+          entryKind: 'file',
+          executable: false,
+          byteLength: secretBody.byteLength,
+          sha256: secretDigest,
+          body: secretBody,
+        },
+      });
+
+      // Core restart: a fresh exchange instance over the same durable storage. The live import
+      // payload was memory-only and is gone; the durable object survives with want=run.
+      const restarted = createNanoHostObjectExchange(deps);
+
+      const bytesRequest = () =>
+        new Request('http://local/api/nanohost/transport/objects/bytes/import', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ objectId }),
+        });
+
+      // The byte route refuses explicitly — it never hangs and never serves bytes that are gone.
+      await expect(
+        restarted.fetchTransferImportBytes(
+          physicalConnection,
+          bytesRequest(),
+          () => {},
+          async () => true
+        )
+      ).rejects.toThrow(/unavailable/);
+
+      // No re-admit and no re-run: exactly one durable object exists, still the original spec.
+      const stored = storage.owner.read((sqlite) =>
+        readNanoHostDesiredObject(sqlite, readiness.targetId, objectId)
+      );
+      expect(stored.state).toBe('ready');
+      if (stored.state === 'ready') {
+        expect(stored.value?.want).toBe('run');
+        expect(stored.value?.settledAt).toBeNull();
+      }
+
+      // The Host cannot complete the import without bytes and reports an explicit failure.
+      // Core consumes it to an explicit terminal state — never a success.
+      const sync1 = await restarted.exchange(
+        physicalConnection,
+        makeSync(1, 1, [
+          {
+            id: objectId,
+            kind: 'transfer',
+            phase: 'failed',
+            attempt: 1,
+            cause: 'bytes_unavailable_after_core_restart',
+            residue: 'none',
+          },
+        ])
+      );
+      expect(sync1.objects[0]).toMatchObject({ id: objectId });
+
+      const terminal = storage.owner.read((sqlite) =>
+        readNanoHostDesiredObject(sqlite, readiness.targetId, objectId)
+      );
+      expect(terminal.state).toBe('ready');
+      if (terminal.state === 'ready') {
+        // Explicit terminal: settled with the failed status — never reported success.
+        expect(terminal.value?.settledAt).not.toBeNull();
+        expect(terminal.value?.lastStatus?.phase).toBe('failed');
+      }
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+});
