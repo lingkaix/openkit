@@ -102,11 +102,14 @@ pub enum KernelAction {
     },
 }
 
-/// Distinguishes whether a `Releasing` object is joining a cancelled attempt or executing Stop.
+/// Distinguishes whether a `Releasing` object is joining a cancelled attempt, waiting for an
+/// executor slot to start Stop, or executing a dispatched Stop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReleasingKind {
     /// `CancelAttempt` was dispatched for an in-flight `StartObject` attempt (T12/T13); no Stop yet.
     CancelInFlight,
+    /// Sandbox release requested (T15/T17/T19); waiting for an aggregate executor slot.
+    StopQueued { order: u64 },
     /// `StopObject` was dispatched to an off-loop executor (T15/T17/T19).
     StopInFlight,
 }
@@ -276,6 +279,7 @@ impl ManagedObject {
 pub struct HostKernel {
     max_sandbox_slots: usize,
     next_admitted_order: u64,
+    next_release_order: u64,
     next_inventory_seq: u64,
     connected: bool,
     session: Option<HostInventorySession>,
@@ -298,6 +302,7 @@ impl HostKernel {
         Self {
             max_sandbox_slots: max_sandbox_slots.max(1),
             next_admitted_order: 1,
+            next_release_order: 1,
             next_inventory_seq: 1,
             connected: false,
             session: None,
@@ -505,7 +510,7 @@ impl HostKernel {
                     }
                 }
                 if needs_stop {
-                    self.begin_release_for_sandbox(&id, now_ms, "want_absent", &mut actions);
+                    self.begin_release_for_sandbox(&id, now_ms, "want_absent");
                 }
                 // T08: transition to Running releases transient executor concurrency; schedule queued work.
                 self.schedule(now_ms, &mut actions);
@@ -799,7 +804,7 @@ impl HostKernel {
         }
 
         for id in to_release_running {
-            self.begin_release_for_sandbox(&id, now_ms, "want_absent", actions);
+            self.begin_release_for_sandbox(&id, now_ms, "want_absent");
         }
         for id in to_forget {
             self.release_object_pools(&id);
@@ -817,13 +822,7 @@ impl HostKernel {
         }
     }
 
-    fn begin_release_for_sandbox(
-        &mut self,
-        id: &str,
-        now_ms: u64,
-        step: &str,
-        actions: &mut Vec<KernelAction>,
-    ) {
+    fn begin_release_for_sandbox(&mut self, id: &str, now_ms: u64, step: &str) {
         let Some(obj) = self.objects.get_mut(id) else {
             return;
         };
@@ -833,21 +832,16 @@ impl HostKernel {
             | ObjectPhaseState::Unknown { attempt, .. } => attempt,
             _ => return,
         };
+        let order = self.next_release_order;
+        self.next_release_order += 1;
         let deadline_ms = now_ms.saturating_add(DEADLINE_SANDBOX_RELEASE_MS);
         obj.phase = ObjectPhaseState::Releasing {
             attempt,
             step: step.to_string(),
             started_at_ms: now_ms,
             deadline_ms,
-            kind: ReleasingKind::StopInFlight,
+            kind: ReleasingKind::StopQueued { order },
         };
-        actions.push(KernelAction::StopObject {
-            id: obj.id.clone(),
-            kind: obj.kind,
-            spec: obj.spec.clone(),
-            attempt,
-            deadline_ms,
-        });
         self.dirty = true;
     }
 
@@ -871,11 +865,15 @@ impl HostKernel {
                     attempt,
                     kind: rel_kind,
                     ..
-                } => {
-                    let is_cancel = *rel_kind == ReleasingKind::CancelInFlight;
-                    let is_stop = *rel_kind == ReleasingKind::StopInFlight;
-                    Some((*attempt, is_cancel, is_stop, obj.kind, obj.want))
-                }
+                } => match rel_kind {
+                    ReleasingKind::CancelInFlight => {
+                        Some((*attempt, true, false, obj.kind, obj.want))
+                    }
+                    ReleasingKind::StopInFlight => {
+                        Some((*attempt, false, true, obj.kind, obj.want))
+                    }
+                    ReleasingKind::StopQueued { .. } => None,
+                },
                 _ => None,
             })
         else {
@@ -904,7 +902,7 @@ impl HostKernel {
                     release_attempted: false,
                 };
             }
-            self.begin_release_for_sandbox(id, now_ms, "stop_sandbox", actions);
+            self.begin_release_for_sandbox(id, now_ms, "stop_sandbox");
             return;
         }
         let release_all = match &outcome {
@@ -1019,6 +1017,51 @@ impl HostKernel {
 
     /// Stop-first, then FIFO scheduling with atomic all-or-nothing pool acquisition (T04).
     fn schedule(&mut self, now_ms: u64, actions: &mut Vec<KernelAction>) {
+        let aggregate_limit = self.max_concurrent_executors();
+        let mut active_executors = self.active_executor_count();
+
+        // Phase 1: Stop-first — dispatch queued Sandbox StopObject releases before any StartObject,
+        // sharing the slots + 2 aggregate executor cap and preserving each original deadline (T15).
+        let mut queued_stops: Vec<(u64, String)> = self
+            .objects
+            .values()
+            .filter_map(|obj| match &obj.phase {
+                ObjectPhaseState::Releasing {
+                    kind: ReleasingKind::StopQueued { order },
+                    ..
+                } => Some((*order, obj.id.clone())),
+                _ => None,
+            })
+            .collect();
+        queued_stops.sort_by_key(|(order, _)| *order);
+        for (_, id) in queued_stops {
+            if active_executors >= aggregate_limit {
+                break;
+            }
+            if let Some(obj) = self.objects.get_mut(&id)
+                && let ObjectPhaseState::Releasing {
+                    attempt,
+                    deadline_ms,
+                    kind: rel_kind,
+                    ..
+                } = &mut obj.phase
+                && matches!(rel_kind, ReleasingKind::StopQueued { .. })
+            {
+                *rel_kind = ReleasingKind::StopInFlight;
+                let attempt = *attempt;
+                let deadline_ms = *deadline_ms;
+                active_executors += 1;
+                self.dirty = true;
+                actions.push(KernelAction::StopObject {
+                    id: obj.id.clone(),
+                    kind: obj.kind,
+                    spec: obj.spec.clone(),
+                    attempt,
+                    deadline_ms,
+                });
+            }
+        }
+
         // T04 (synced_and_want_run_and_all_resources_available) + R2/R6: do not start new queued
         // work while offline, before the first full Desired snapshot after connect, or while ending.
         if !self.connected || self.awaiting_first_desired || self.ending_cause.is_some() {
@@ -1042,9 +1085,6 @@ impl HostKernel {
             .map(|obj| (obj.admitted_order, obj.id.clone()))
             .collect();
         queued.sort_by_key(|(order, _)| *order);
-
-        let aggregate_limit = self.max_concurrent_executors();
-        let mut active_executors = self.active_executor_count();
 
         for (_, id) in queued {
             let (kind, spec) = {
@@ -1110,7 +1150,11 @@ impl HostKernel {
             .filter(|obj| {
                 matches!(
                     obj.phase,
-                    ObjectPhaseState::Attempting { .. } | ObjectPhaseState::Releasing { .. }
+                    ObjectPhaseState::Attempting { .. }
+                        | ObjectPhaseState::Releasing {
+                            kind: ReleasingKind::CancelInFlight | ReleasingKind::StopInFlight,
+                            ..
+                        }
                 )
             })
             .count()
