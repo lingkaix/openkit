@@ -2382,12 +2382,14 @@ function applyNanoHostOwnerMutation(
         const input = mutation.input;
         if (input.kind === 'sandbox.retire-unused-turn') {
           const attempt = requireSchedulerExecutionAttempt(coreDb, input.attemptId);
-          if (
-            attempt.backendId !== 'nanohost' ||
-            attempt.phase !== 'closing' ||
-            attempt.terminalCause !== 'restart-interrupted' ||
-            attempt.deadline !== null
-          )
+          const retirableAttempt =
+            (attempt.phase === 'closing' &&
+              (attempt.terminalCause === 'restart-interrupted' ||
+                attempt.terminalCause === 'execution-failed')) ||
+            (attempt.phase === 'closed' &&
+              attempt.operationId === null &&
+              attempt.terminalCause === 'turn-start-failed');
+          if (attempt.backendId !== 'nanohost' || !retirableAttempt || attempt.deadline !== null)
             throw new ControlProductPreconditionError();
           const file = readActiveWorkspaceFile(coreDb, attempt.workspaceId);
           if (mutation.workspaceIdentity !== file.workspaceIdentity)

@@ -119,7 +119,10 @@ import {
   readNanoHostRecoveryLease,
 } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
-import { assertParticipantLaunchUnused } from '../storage/sandbox-participant-native.js';
+import {
+  hasLiveSandboxTurnReservation,
+  hasParticipantLaunchOriginalCommit,
+} from '../storage/sandbox-participant-native.js';
 import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import {
   readWorkObservationTurnBinding,
@@ -1366,11 +1369,17 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       );
     }
     const checkUnusedLaunch = (candidateLaunchId: string) => {
-      if (this.coreDb && this.readNanoHostEnvironment) {
+      if (
+        this.coreDb &&
+        this.readNanoHostEnvironment &&
         requireNanoHostObservation(
           this.coreDb,
-          (sqlite) => assertParticipantLaunchUnused(sqlite, candidateLaunchId),
+          (sqlite) => hasParticipantLaunchOriginalCommit(sqlite, candidateLaunchId),
           this.readNanoHostEnvironment
+        )
+      ) {
+        throw new Error(
+          'Participant run reservation cannot reuse an existing or closed launch identity.'
         );
       }
     };
@@ -1745,11 +1754,17 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         !isDeepStrictEqual(prepared.workerStorageChoice, recycle.workerStorageChoice))
     )
       throw new Error('Prepared successor no longer owns the original Volume selection.');
-    if (recycle && this.readNanoHostEnvironment) {
+    if (
+      recycle &&
+      this.readNanoHostEnvironment &&
       requireNanoHostObservation(
         coreDb,
-        (sqlite) => assertParticipantLaunchUnused(sqlite, prepared.launchId),
+        (sqlite) => hasParticipantLaunchOriginalCommit(sqlite, prepared.launchId),
         this.readNanoHostEnvironment
+      )
+    ) {
+      throw new Error(
+        'Participant run reservation cannot reuse an existing or closed launch identity.'
       );
     }
     const preparationBinding = {
@@ -3813,11 +3828,18 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           409
         );
       }
-      if (!existingResident && this.coreDb && this.readNanoHostEnvironment) {
+      if (
+        !existingResident &&
+        this.coreDb &&
+        this.readNanoHostEnvironment &&
         requireNanoHostObservation(
           this.coreDb,
-          (sqlite) => assertParticipantLaunchUnused(sqlite, resolvedLaunchId),
+          (sqlite) => hasParticipantLaunchOriginalCommit(sqlite, resolvedLaunchId),
           this.readNanoHostEnvironment
+        )
+      ) {
+        throw new Error(
+          'Participant run reservation cannot reuse an existing or closed launch identity.'
         );
       }
       const selectedTarget = sessionSelectionTargetFromSetup(context.agentSetup);
@@ -6131,6 +6153,45 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       lifecycle.workspaceHandoffState = current.value.workspaceHandoffState;
     }
     if (lifecycle.session?.state === 'cleaned') return;
+    if (
+      failedCloseout &&
+      this.coreDb &&
+      lifecycle.session &&
+      this.readNanoHostEnvironment &&
+      this.nanoHostHarnessWriter
+    ) {
+      const attempt = requireSchedulerExecutionAttempt(this.coreDb, lifecycle.session.attemptId);
+      const retirable =
+        attempt.backendId === 'nanohost' &&
+        attempt.deadline === null &&
+        ((attempt.phase === 'closing' &&
+          (attempt.terminalCause === 'restart-interrupted' ||
+            attempt.terminalCause === 'execution-failed')) ||
+          (attempt.phase === 'closed' &&
+            attempt.operationId === null &&
+            attempt.terminalCause === 'turn-start-failed'));
+      if (retirable) {
+        const hasLiveReservation = this.readNanoHostEnvironment((sqlite) =>
+          hasLiveSandboxTurnReservation(sqlite, attempt.attemptId)
+        );
+        if (hasLiveReservation.state === 'ready' && hasLiveReservation.value) {
+          await this.nanoHostHarnessWriter().harnessLifecycle({
+            kind: 'sandbox.retire-unused-turn',
+            attemptId: attempt.attemptId,
+            timestamp: this.currentTime(),
+          });
+          const refreshed = this.readNanoHostEnvironment((sqlite) =>
+            getWorkerBackendSession({ sqlite }, lifecycle.session!.attemptId)
+          );
+          if (refreshed.state === 'ready' && refreshed.value) {
+            lifecycle.session = refreshed.value;
+            lifecycle.physicalCleanedAt = refreshed.value.physicalCleanedAt;
+            lifecycle.workspaceHandoffState = refreshed.value.workspaceHandoffState;
+            if (lifecycle.session.state === 'cleaned') return;
+          }
+        }
+      }
+    }
     const originalState = lifecycle.session?.state;
     const preparation =
       failedCloseout &&

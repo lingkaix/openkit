@@ -690,9 +690,15 @@ export function hasExclusiveNanoHostCleanupOnly(
         session.launchId,
         session.backendSessionId
       ) &&
-    !drizzle(sqlite).get(sql`SELECT 1 FROM harness_handles
-      WHERE launch_id=${session.launchId}
-      AND harness_handle_id IS NOT ${originalBindingId ?? null} LIMIT 1`)
+    !drizzle(sqlite).get(sql`SELECT 1 FROM harness_handles b
+      WHERE b.launch_id=${session.launchId}
+      AND b.harness_handle_id IS NOT ${originalBindingId ?? null}
+      AND NOT EXISTS (
+        SELECT 1 FROM sandbox_participants p
+        WHERE p.harness_handle_id=b.harness_handle_id
+          AND p.attempt_id=${session.attemptId}
+          AND p.state='disposed'
+      ) LIMIT 1`)
   );
 }
 
@@ -754,7 +760,8 @@ export function retireUnusedNanoHostBindSession(
   assertControlProductWriter(sqlite);
   if (
     attempt.phase !== 'closing' ||
-    attempt.terminalCause !== 'restart-interrupted' ||
+    (attempt.terminalCause !== 'restart-interrupted' &&
+      attempt.terminalCause !== 'execution-failed') ||
     attempt.disposition !== 'accepted' ||
     !attempt.operationId ||
     attempt.deadline !== null ||

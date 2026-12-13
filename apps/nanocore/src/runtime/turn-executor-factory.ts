@@ -3739,8 +3739,24 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         // Neither local close nor a process locator supplies physical member disposition in rc2.
         // Keep capture and routing evidence if the original cannot take the exact whole Stop.
         retainUnrecordedProof = true;
-        recheckSoleParticipant = () =>
-          this.requireRc2SoleParticipantStop(member, resident.sandboxBindingRef);
+        const retiredOwnUnused =
+          this.retainedSandboxLaunchIds(resident.sandboxBindingRef).length === 0 &&
+          this.readNanoHost(({ sqlite }) =>
+            Boolean(
+              drizzle(sqlite).get(sql`SELECT 1 FROM sandbox_participants
+                WHERE attempt_id=${attemptId} AND state='disposed' LIMIT 1`)
+            )
+          );
+        recheckSoleParticipant = retiredOwnUnused
+          ? () => {
+              if (this.retainedSandboxLaunchIds(resident.sandboxBindingRef).length !== 0)
+                throw new OperationError(
+                  'cleanup_unresolved',
+                  'NanoHost cannot prove a member Stop without the sole original participant.',
+                  409
+                );
+            }
+          : () => this.requireRc2SoleParticipantStop(member, resident.sandboxBindingRef);
         recheckSoleParticipant();
         await drainNanoHostSandboxAdmission(this.harnessWriter(), {
           sandboxBindingRef: resident.sandboxBindingRef,

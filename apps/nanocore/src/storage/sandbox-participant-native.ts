@@ -735,13 +735,17 @@ export function hasParticipantLaunchOriginalCommit(
   return readDurableOriginalCommitByKey(sqlite, participantLaunchOriginalKey(launchId)) !== null;
 }
 
-/** Refuses any launch identity that already has a JOIN original commit. */
-export function assertParticipantLaunchUnused(sqlite: Database.Database, launchId: string): void {
-  if (hasParticipantLaunchOriginalCommit(sqlite, launchId)) {
-    throw new Error(
-      'Participant run reservation cannot reuse an existing or closed launch identity.'
-    );
-  }
+/** Returns whether this attempt currently holds a live pre-T1 SandboxTurn reservation. */
+export function hasLiveSandboxTurnReservation(
+  sqlite: Database.Database,
+  attemptId: string
+): boolean {
+  if (!readParticipantRunReservation(sqlite, attemptId)) return false;
+  return Boolean(
+    drizzle(sqlite).get(sql`SELECT 1 FROM sandbox_participants
+      WHERE attempt_id=${attemptId} AND run_occurrence_id=${attemptId}
+        AND state IN ('claimed','closing') LIMIT 1`)
+  );
 }
 
 /**
