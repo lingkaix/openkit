@@ -75,6 +75,48 @@ CREATE TABLE `control_executions` (
   `span_json` text NOT NULL CHECK (COALESCE(json_valid(`span_json`) AND json_type(`span_json`) = 'object' AND json_type(`span_json`, '$.startTimeUnixNano') = 'text' AND json_type(`span_json`, '$.endTimeUnixNano') IN ('text', 'null'), 0))
 );
 --> statement-breakpoint
+CREATE TABLE `host_desired_revisions` (
+	`target_id` text PRIMARY KEY NOT NULL,
+	`revision` integer DEFAULT 0 NOT NULL CHECK (`revision` BETWEEN 0 AND 9007199254740991),
+	`last_sync_epoch` text,
+	`last_sync_generation` integer,
+	`last_sync_seq` integer,
+	`last_sync_digest` text,
+	`updated_at` text NOT NULL,
+	`schema_version` integer DEFAULT 1 NOT NULL CHECK (`schema_version` = 1)
+);
+--> statement-breakpoint
+CREATE TABLE `host_desired_objects` (
+	`target_id` text NOT NULL,
+	`object_id` text NOT NULL,
+	`kind` text NOT NULL CHECK (`kind` IN ('image', 'sandbox', 'storage', 'transfer')),
+	`want` text NOT NULL CHECK (`want` IN ('run', 'absent', 'forget')),
+	`spec_json` text NOT NULL CHECK (json_valid(`spec_json`) AND json_type(`spec_json`) = 'object'),
+	`spec_digest` text NOT NULL,
+	`desired_revision` integer NOT NULL CHECK (`desired_revision` BETWEEN 1 AND 9007199254740991),
+	`ever_contacted` integer DEFAULT 0 NOT NULL CHECK (`ever_contacted` IN (0, 1)),
+	`origin_epoch_id` text,
+	`settlement_meta_json` text CHECK (`settlement_meta_json` IS NULL OR (json_valid(`settlement_meta_json`) AND json_type(`settlement_meta_json`) = 'object')),
+	`created_at` text NOT NULL,
+	`updated_at` text NOT NULL,
+	`last_observed_epoch` text,
+	`last_observed_seq` integer,
+	`last_observed_attempt` integer,
+	`last_status_json` text CHECK (`last_status_json` IS NULL OR (json_valid(`last_status_json`) AND json_type(`last_status_json`) = 'object')),
+	`settled_at` text,
+	`forgotten_at` text,
+	`schema_version` integer DEFAULT 1 NOT NULL CHECK (`schema_version` = 1),
+	PRIMARY KEY (`target_id`, `object_id`)
+);
+--> statement-breakpoint
+CREATE TABLE `host_object_blobs` (
+	`digest` text PRIMARY KEY NOT NULL CHECK (`digest` GLOB 'sha256:*' AND length(`digest`) = 71),
+	`byte_length` integer NOT NULL CHECK (`byte_length` BETWEEN 1 AND 262144),
+	`content_base64` text NOT NULL,
+	`created_at` text NOT NULL,
+	`schema_version` integer DEFAULT 1 NOT NULL CHECK (`schema_version` = 1)
+);
+--> statement-breakpoint
 CREATE TABLE `idempotency_requests` (
   `request_key` text PRIMARY KEY NOT NULL,
   `command_name` text NOT NULL,
@@ -466,6 +508,8 @@ CREATE INDEX `vault_use_records_resolution_idx` ON `vault_use_records` (`grant_i
 CREATE INDEX `verification_identifier_idx` ON `verification` (`identifier`);
 --> statement-breakpoint
 CREATE INDEX `workspace_registry_owner_user_id_idx` ON `workspace_registry` (`owner_user_id`);
+--> statement-breakpoint
+CREATE INDEX `host_desired_objects_active_idx` ON `host_desired_objects` (`target_id`, `forgotten_at`, `desired_revision`);
 --> statement-breakpoint
 CREATE TRIGGER `control_execution_steps_parent_prior` BEFORE INSERT ON `control_execution_steps`
 WHEN NEW.`parent_step_id` IS NOT NULL AND NOT EXISTS (

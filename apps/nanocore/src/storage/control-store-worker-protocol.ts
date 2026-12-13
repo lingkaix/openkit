@@ -181,11 +181,6 @@ import {
   ControlHarnessLifecycleResultSchema,
 } from './harness-lifecycle-codecs.js';
 import { SPLIT_STORAGE_JOURNALS, type SplitStorageOwner } from './migrate.js';
-import {
-  type ControlNanoHostDesiredObjectsInput,
-  ControlNanoHostDesiredObjectsRefusalSchema,
-  ControlNanoHostDesiredObjectsResultSchema,
-} from './nanohost-desired-objects-native.js';
 import type { NanoHostEpochPlacement } from './nanohost-epoch-invalidation.js';
 import type { NanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-codecs.js';
 import type {
@@ -890,10 +885,6 @@ export type NanoHostOwnerMutation =
       readonly kind: 'worker-storage-purge';
       readonly input: Extract<ControlWorkerStorageInput, { kind: 'purge-pending' }>;
       readonly coreIdentity: string;
-    }
-  | {
-      readonly kind: 'desired-objects';
-      readonly input: ControlNanoHostDesiredObjectsInput;
     };
 
 const nanoHostTargetResultSchema = z.discriminatedUnion('state', [
@@ -972,10 +963,6 @@ const nanoHostOwnerResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('worker-storage-purge'),
     value: ControlWorkerStorageResultSchema,
-  }),
-  z.strictObject({
-    kind: z.literal('desired-objects'),
-    value: ControlNanoHostDesiredObjectsResultSchema,
   }),
 ]);
 
@@ -1085,7 +1072,6 @@ export const NanoHostOwnerRefusalSchema = z.union([
   ControlWorkerImageRefusalSchema.extend(nanoHostOwnerOperation),
   ControlBackendSessionRefusalSchema.extend(nanoHostOwnerOperation),
   ControlWorkerStorageRefusalSchema.extend(nanoHostOwnerOperation),
-  ControlNanoHostDesiredObjectsRefusalSchema.extend(nanoHostOwnerOperation),
 ]);
 
 const communicationKernelInputSchema = z.discriminatedUnion('kind', [

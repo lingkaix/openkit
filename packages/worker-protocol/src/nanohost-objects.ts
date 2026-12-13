@@ -463,7 +463,7 @@ export class HostObjectSetBoundError extends Error {
 export interface HostObjectNodeDriver {
   readonly nodeId: string;
   upsertDesiredObject(object: HostDesiredObject): Promise<number>;
-  advanceDesiredWant(objectId: string, want: HostObjectWant): Promise<number>;
+  advanceDesiredWant(objectId: string, want: 'run' | 'absent'): Promise<number>;
   readDesiredSet(): Promise<{
     readonly revision: number;
     readonly objects: readonly HostDesiredObject[];

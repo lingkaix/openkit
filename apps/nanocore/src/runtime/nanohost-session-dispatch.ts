@@ -85,7 +85,6 @@ import {
   settleNanoHostHarnessOperation,
 } from './nanohost-harness.js';
 import {
-  type CoreJournalReconcileSources,
   createNanoHostObjectExchange,
   type DurableStorageWriterHoldSnapshot,
   type NanoHostExchangeReadiness,
@@ -640,6 +639,7 @@ export function createNanoHostSessionDispatch(
       return row.state === 'ready' ? (row.value?.targetId ?? null) : null;
     },
     readNativeStorage: readNativeStorageForObjects,
+    readCoreDb: () => input.coreDb,
     onHealthySync(readiness, observedAt) {
       const target =
         currentReadiness &&
@@ -772,6 +772,7 @@ export function createNanoHostSessionDispatch(
           connectionGeneration: readiness.connectionGeneration,
           physicalEpoch: readiness.physicalEpoch,
         },
+        settlementMeta: { ...settlementMeta },
       });
       if (admittedJson === null) throw new Error('Image intent acknowledgement is missing.');
       const admitted = decodeExecutionJournalInvocation(admittedJson);
@@ -1092,13 +1093,6 @@ export function createNanoHostSessionDispatch(
         throw error;
       }
     },
-    readCoreJournalReconcileSources(targetId): CoreJournalReconcileSources {
-      const coreDb = input.coreDb;
-      if (!coreDb) {
-        return { openImageAcquires: [], openIdleSandboxDeletes: [], openRetirementInspections: [] };
-      }
-      return readOpenCoreJournalReconcileSources(coreDb, targetId);
-    },
     async stageTransferExport(spec, objectId, request, assertCurrent) {
       const metadata = readFileDataHeaders(request.headers);
       if (
@@ -1285,7 +1279,6 @@ export function createNanoHostSessionDispatch(
 
     armBootLeaseTimer(runtimeTarget, bootObservedAt) {
       refreshHostLeaseTimer(runtimeTarget, bootObservedAt);
-      void objectExchange.reconcileDurableDesiredObjects(runtimeTarget.targetId).catch(() => {});
     },
 
     async readiness(physicalConnection, body, runtimeTarget) {
@@ -1392,7 +1385,6 @@ export function createNanoHostSessionDispatch(
       requireCurrentReadiness(acceptedReadiness);
       readyPhysicalConnections.set(physicalConnection, acceptedReadiness);
       currentReadiness = acceptedReadiness;
-      await objectExchange.reconcileDurableDesiredObjects(runtimeTarget.targetId).catch(() => {});
       refreshHostLeaseTimer(runtimeTarget, observation.observedAt);
     },
 
@@ -1514,132 +1506,6 @@ async function resolveCapturedWriterHold(
     outcome: available ? 'available' : 'lost',
     timestamp: new Date().toISOString(),
   });
-}
-
-/** Reads open durable Core journal steps for boot re-derivation of missing wants (R4). */
-function readOpenCoreJournalReconcileSources(
-  coreDb: CoreDb,
-  targetId: string
-): CoreJournalReconcileSources {
-  const orm = drizzle(coreDb.sqlite);
-  const openImageAcquires: CoreJournalReconcileSources['openImageAcquires'][number][] = [];
-  const imageRows = orm.all<{
-    executionId: string;
-    stepId: string;
-    controlJson: string;
-    invocationJson: string;
-  }>(sql`
-    SELECT execution_id AS executionId, step_id AS stepId, control_json AS controlJson, invocation_json AS invocationJson
-    FROM control_execution_steps
-    WHERE state = 'intent'
-      AND json_extract(control_json, '$.definitionVersion') = ${CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION}
-      AND json_extract(control_json, '$.kind') = 'resolve-setup'
-      AND json_extract(control_json, '$.target.targetId') = ${targetId}
-      AND json_extract(invocation_json, '$.carriage.operation') = 'image.acquire'
-  `);
-  for (const row of imageRows) {
-    try {
-      const control = JSON.parse(row.controlJson) as { readonly inputRefs?: readonly string[] };
-      const invocation = JSON.parse(row.invocationJson) as {
-        readonly carriage?: { readonly requestId?: string; readonly imageReference?: string };
-      };
-      const objectId = invocation.carriage?.requestId;
-      const imageReference = invocation.carriage?.imageReference;
-      const artifactRef = control.inputRefs?.[0] ?? '';
-      const inputRef = control.inputRefs?.[1] ?? '';
-      const artifactMatch = /^artifact\/v1:([^:]+):1:(sha256:[0-9a-f]{64})$/.exec(artifactRef);
-      const inputMatch = /^image-input\/v1:(sha256:[0-9a-f]{64})$/.exec(inputRef);
-      if (objectId && imageReference && artifactMatch && inputMatch) {
-        openImageAcquires.push({
-          objectId,
-          imageReference,
-          settlementMeta: {
-            operation: 'image.acquire',
-            authoredArtifactId: artifactMatch[1]!,
-            authoredArtifactVersion: 1,
-            authoredContentDigest: artifactMatch[2]!,
-            inputDigest: inputMatch[1]!,
-          },
-          originalExecutionRef: { executionId: row.executionId, stepId: row.stepId },
-        });
-      }
-    } catch {
-      // Ignore malformed legacy journal rows.
-    }
-  }
-
-  const openIdleSandboxDeletes: CoreJournalReconcileSources['openIdleSandboxDeletes'][number][] =
-    [];
-  const idleRows = orm.all<{ controlJson: string; invocationJson: string }>(sql`
-    SELECT control_json AS controlJson, invocation_json AS invocationJson
-    FROM control_execution_steps
-    WHERE state = 'intent'
-      AND json_extract(control_json, '$.definitionVersion') = 'core-idle-cleanup/v1'
-      AND json_extract(control_json, '$.target.targetId') = ${targetId}
-      AND json_extract(invocation_json, '$.carriage.operation') = 'sandbox.delete'
-  `);
-  for (const row of idleRows) {
-    try {
-      const control = JSON.parse(row.controlJson) as {
-        readonly target?: { readonly allocationRef?: string | null };
-      };
-      const invocation = JSON.parse(row.invocationJson) as {
-        readonly carriage?: { readonly requestId?: string; readonly bindingRef?: string | null };
-      };
-      const deleteRequestId = invocation.carriage?.requestId;
-      const sandboxBindingRef =
-        invocation.carriage?.bindingRef ?? control.target?.allocationRef ?? undefined;
-      if (deleteRequestId && sandboxBindingRef) {
-        openIdleSandboxDeletes.push({
-          ...(isEntityId('sbxi', sandboxBindingRef) ? { incarnationId: sandboxBindingRef } : {}),
-          sandboxBindingRef,
-          deleteRequestId,
-        });
-      }
-    } catch {
-      // Ignore malformed rows.
-    }
-  }
-
-  const openRetirementInspections: CoreJournalReconcileSources['openRetirementInspections'][number][] =
-    [];
-  const inspectionRows = orm.all<{ controlJson: string }>(sql`
-    SELECT control_json AS controlJson
-    FROM control_execution_steps
-    WHERE state = 'intent'
-      AND json_extract(control_json, '$.definitionVersion') = 'core-workspace-recovery/v1'
-      AND json_extract(control_json, '$.kind') = 'inspect-cleanup'
-      AND json_extract(invocation_json, '$.carriage.operation') = 'storage.inspect'
-  `);
-  for (const row of inspectionRows) {
-    try {
-      const control = JSON.parse(row.controlJson) as { readonly inputRefs?: readonly string[] };
-      const intent = JSON.parse(control.inputRefs?.[0] ?? 'null') as {
-        readonly requestId?: string;
-        readonly storageRef?: string;
-        readonly attachmentGeneration?: number;
-        readonly target?: { readonly targetId?: string };
-      } | null;
-      if (
-        intent &&
-        intent.target?.targetId === targetId &&
-        typeof intent.requestId === 'string' &&
-        typeof intent.storageRef === 'string' &&
-        typeof intent.attachmentGeneration === 'number' &&
-        intent.attachmentGeneration > 0
-      ) {
-        openRetirementInspections.push({
-          requestId: intent.requestId,
-          storageRef: intent.storageRef,
-          attachmentGeneration: intent.attachmentGeneration,
-        });
-      }
-    } catch {
-      // Ignore malformed rows.
-    }
-  }
-
-  return { openImageAcquires, openIdleSandboxDeletes, openRetirementInspections };
 }
 
 /** Rechecks one process-local readiness observation against its durable current owner. */

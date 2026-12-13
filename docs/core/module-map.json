@@ -180,7 +180,6 @@
         "apps/nanocore/src/storage/lifecycle-commit-p03.ts",
         "apps/nanocore/src/storage/migrate.ts",
         "apps/nanocore/src/storage/nanohost-desired-objects-native.ts",
-        "apps/nanocore/src/storage/nanohost-desired-objects-owner.ts",
         "apps/nanocore/src/storage/nanohost-desired-objects-schema.ts",
         "apps/nanocore/src/storage/schema/audit-events.ts",
         "apps/nanocore/src/storage/schema/index.ts",
@@ -294,19 +293,19 @@
           "id": "P71",
           "path": "apps/nanocore/src/storage/nanohost-desired-objects-native.ts",
           "exports": [
+            "applyHostDesiredObjectsWorkerMutation",
+            "applyNanoHostDesiredObjectsMutation",
+            "ControlHostDesiredObjectsWorkerInput",
+            "ControlHostDesiredObjectsWorkerInputSchema",
+            "ControlNanoHostDesiredObjectsResult",
+            "ControlNanoHostDesiredObjectsResultSchema",
+            "HostExternalDesiredWant",
             "readNanoHostDesiredSet",
             "readNanoHostDesiredObject",
             "readNanoHostObjectBlob",
-            "readNanoHostDurableReconcileSnapshot",
             "NanoHostDesiredObjectsRefusal",
-            "StoredNanoHostDesiredObject",
-            "NanoHostDurableReconcileSnapshot"
+            "StoredNanoHostDesiredObject"
           ]
-        },
-        {
-          "id": "P72",
-          "path": "apps/nanocore/src/storage/nanohost-desired-objects-owner.ts",
-          "exports": ["NanoHostDesiredObjectsOwner", "bindNanoHostDesiredObjects"]
         },
         {
           "id": "P74",

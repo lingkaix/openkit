@@ -19,23 +19,32 @@ import {
   NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS,
 } from '@openkit/worker-protocol';
 import type Database from 'better-sqlite3';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import { assertControlProductWriter } from './control-product-writer.js';
 import {
-  nanohostDesiredObjects,
-  nanohostDesiredRevisions,
-  nanohostObjectBlobs,
+  hostDesiredObjects,
+  hostDesiredRevisions,
+  hostObjectBlobs,
 } from './nanohost-desired-objects-schema.js';
 
-/** Maximum durable build-input blob length persisted in `nanohost_object_blobs` (FORMAT-03). */
-const NANOHOST_OBJECT_BLOB_MAX_BYTES = 262_144;
+/** Maximum durable build-input blob length persisted in `host_object_blobs` (FORMAT-03). */
+const HOST_OBJECT_BLOB_MAX_BYTES = 262_144;
 
-const ControlNanoHostObjectBlobSchema = z
+/** External callers may only admit (`run`) or withdraw (`absent`); `forget` is owner-internal only. */
+export const HostExternalDesiredWantSchema = z.enum(['run', 'absent']);
+export type HostExternalDesiredWant = z.infer<typeof HostExternalDesiredWantSchema>;
+
+const ExternalHostDesiredObjectSchema = HostDesiredObjectSchema.refine(
+  (object) => object.want !== 'forget',
+  { message: 'Public desired-object upsert cannot set want to forget.' }
+);
+
+const ControlHostObjectBlobSchema = z
   .object({
     digest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-    byteLength: z.number().int().min(1).max(NANOHOST_OBJECT_BLOB_MAX_BYTES),
+    byteLength: z.number().int().min(1).max(HOST_OBJECT_BLOB_MAX_BYTES),
     contentBase64: z.string().min(1),
   })
   .strict();
@@ -50,6 +59,8 @@ export const StoredNanoHostDesiredObjectSchema = z
     spec: z.record(z.string(), z.unknown()),
     specDigest: z.string().min(1),
     desiredRevision: z.number().int().positive(),
+    everContacted: z.boolean(),
+    originEpochId: z.string().nullable(),
     settlementMeta: z.record(z.string(), z.unknown()).nullable(),
     createdAt: z.string().min(1),
     updatedAt: z.string().min(1),
@@ -63,15 +74,16 @@ export const StoredNanoHostDesiredObjectSchema = z
   .strict();
 export type StoredNanoHostDesiredObject = z.infer<typeof StoredNanoHostDesiredObjectSchema>;
 
-/** Closed mutation union for the durable NanoHost desired-object store (R4). */
+/** Closed external mutation union for the durable Core desired-object store (no public forget or settledAt). */
 export const ControlNanoHostDesiredObjectsInputSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('upsert'),
       targetId: z.string().min(1),
-      object: HostDesiredObjectSchema,
+      object: ExternalHostDesiredObjectSchema,
+      originEpochId: z.string().min(1).nullable().optional(),
       settlementMeta: z.record(z.string(), z.unknown()).nullable().optional(),
-      blob: ControlNanoHostObjectBlobSchema.optional(),
+      blob: ControlHostObjectBlobSchema.optional(),
       observedAt: z.string().min(1),
     })
     .strict(),
@@ -80,8 +92,7 @@ export const ControlNanoHostDesiredObjectsInputSchema = z.discriminatedUnion('ki
       kind: z.literal('advance-want'),
       targetId: z.string().min(1),
       objectId: z.string().min(1),
-      want: HostObjectWantSchema,
-      settledAt: z.string().min(1).optional(),
+      want: HostExternalDesiredWantSchema,
       settlementMetaPatch: z.record(z.string(), z.unknown()).nullable().optional(),
       observedAt: z.string().min(1),
     })
@@ -99,7 +110,32 @@ export type ControlNanoHostDesiredObjectsInput = z.infer<
   typeof ControlNanoHostDesiredObjectsInputSchema
 >;
 
-/** Closed result union for durable NanoHost desired-object mutations. */
+/**
+ * Internal-only post-consumer discharge input (U3-REPLACE: single internal call site that U3 folds
+ * directly into the apply-sync transaction). Never exposed on public schemas or node drivers.
+ */
+export const InternalHostDesiredObjectsDischargeInputSchema = z
+  .object({
+    kind: z.literal('internal-discharge-forget'),
+    targetId: z.string().min(1),
+    objectIds: z.array(z.string().min(1)).min(1),
+    observedAt: z.string().min(1),
+  })
+  .strict();
+export type InternalHostDesiredObjectsDischargeInput = z.infer<
+  typeof InternalHostDesiredObjectsDischargeInputSchema
+>;
+
+/** Closed worker-wire mutation union (external inputs plus the single U3-REPLACE internal discharge). */
+export const ControlHostDesiredObjectsWorkerInputSchema = z.union([
+  ControlNanoHostDesiredObjectsInputSchema,
+  InternalHostDesiredObjectsDischargeInputSchema,
+]);
+export type ControlHostDesiredObjectsWorkerInput = z.infer<
+  typeof ControlHostDesiredObjectsWorkerInputSchema
+>;
+
+/** Closed result union for durable Core desired-object mutations. */
 export const ControlNanoHostDesiredObjectsResultSchema = z.discriminatedUnion('kind', [
   z
     .object({
@@ -132,6 +168,13 @@ export const ControlNanoHostDesiredObjectsResultSchema = z.discriminatedUnion('k
       untrackedObjects: z.array(HostObjectStatusSchema),
     })
     .strict(),
+  z
+    .object({
+      kind: z.literal('internal-discharge-forget'),
+      revision: z.number().int().nonnegative(),
+      dischargedCount: z.number().int().nonnegative(),
+    })
+    .strict(),
 ]);
 export type ControlNanoHostDesiredObjectsResult = z.infer<
   typeof ControlNanoHostDesiredObjectsResultSchema
@@ -140,7 +183,7 @@ export type ControlNanoHostDesiredObjectsResult = z.infer<
 /** Closed wire refusal schema carried over the control-store worker boundary. */
 export const ControlNanoHostDesiredObjectsRefusalSchema = z
   .object({
-    operation: z.literal('desired-objects'),
+    operation: z.literal('host-desired-objects'),
     code: z.enum([
       'nanohost_object_set_bound_exceeded',
       'nanohost_object_spec_conflict',
@@ -168,9 +211,7 @@ export class NanoHostDesiredObjectsRefusal extends Error {
   }
 }
 
-function decodeStoredRow(
-  row: typeof nanohostDesiredObjects.$inferSelect
-): StoredNanoHostDesiredObject {
+function decodeStoredRow(row: typeof hostDesiredObjects.$inferSelect): StoredNanoHostDesiredObject {
   const spec = JSON.parse(row.specJson) as Record<string, unknown>;
   const settlementMeta = row.settlementMetaJson
     ? (JSON.parse(row.settlementMetaJson) as Record<string, unknown>)
@@ -186,6 +227,8 @@ function decodeStoredRow(
     spec,
     specDigest: row.specDigest,
     desiredRevision: row.desiredRevision,
+    everContacted: row.everContacted === 1,
+    originEpochId: row.originEpochId,
     settlementMeta,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -211,7 +254,7 @@ function assertBoundedDesiredSnapshot(objects: readonly HostDesiredObject[]): vo
   if (objects.length > NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS) {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_set_bound_exceeded',
-      `NanoHost desired object count (${objects.length}) exceeds the single-snapshot bound (${NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS}).`
+      `Host desired object count (${objects.length}) exceeds the single-snapshot bound (${NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS}).`
     );
   }
   const probeBytes = Buffer.byteLength(
@@ -229,12 +272,12 @@ function assertBoundedDesiredSnapshot(objects: readonly HostDesiredObject[]): vo
   if (probeBytes > NANOHOST_OBJECT_EXCHANGE_MAX_BYTES) {
     throw new NanoHostDesiredObjectsRefusal(
       'nanohost_object_set_bound_exceeded',
-      `NanoHost desired snapshot size (${probeBytes} bytes) exceeds the single-snapshot bound (${NANOHOST_OBJECT_EXCHANGE_MAX_BYTES} bytes).`
+      `Host desired snapshot size (${probeBytes} bytes) exceeds the single-snapshot bound (${NANOHOST_OBJECT_EXCHANGE_MAX_BYTES} bytes).`
     );
   }
 }
 
-/** Reads the durable active desired set for one target from SQLite (R4). */
+/** Reads the durable active desired set for one target from `core.sqlite`. */
 export function readNanoHostDesiredSet(
   sqlite: Database.Database,
   targetId: string
@@ -246,15 +289,13 @@ export function readNanoHostDesiredSet(
   const orm = drizzle(sqlite);
   const revRow = orm
     .select()
-    .from(nanohostDesiredRevisions)
-    .where(eq(nanohostDesiredRevisions.targetId, targetId))
+    .from(hostDesiredRevisions)
+    .where(eq(hostDesiredRevisions.targetId, targetId))
     .get();
   const rows = orm
     .select()
-    .from(nanohostDesiredObjects)
-    .where(
-      and(eq(nanohostDesiredObjects.targetId, targetId), isNull(nanohostDesiredObjects.forgottenAt))
-    )
+    .from(hostDesiredObjects)
+    .where(and(eq(hostDesiredObjects.targetId, targetId), isNull(hostDesiredObjects.forgottenAt)))
     .all();
   const records = rows
     .map(decodeStoredRow)
@@ -266,7 +307,7 @@ export function readNanoHostDesiredSet(
   };
 }
 
-/** Reads one durable desired object record by exact primary key, including forgotten history. */
+/** Reads one durable desired object record by exact primary key from `core.sqlite`, including forgotten history. */
 export function readNanoHostDesiredObject(
   sqlite: Database.Database,
   targetId: string,
@@ -275,28 +316,21 @@ export function readNanoHostDesiredObject(
   const orm = drizzle(sqlite);
   const row = orm
     .select()
-    .from(nanohostDesiredObjects)
+    .from(hostDesiredObjects)
     .where(
-      and(
-        eq(nanohostDesiredObjects.targetId, targetId),
-        eq(nanohostDesiredObjects.objectId, objectId)
-      )
+      and(eq(hostDesiredObjects.targetId, targetId), eq(hostDesiredObjects.objectId, objectId))
     )
     .get();
   return row ? decodeStoredRow(row) : null;
 }
 
-/** Reads and verifies one durable content-addressed object blob (FORMAT-03, R4). */
+/** Reads and verifies one durable content-addressed object blob from `core.sqlite` (FORMAT-03). */
 export function readNanoHostObjectBlob(
   sqlite: Database.Database,
   digest: string
 ): { readonly digest: string; readonly byteLength: number; readonly body: Buffer } | null {
   const orm = drizzle(sqlite);
-  const row = orm
-    .select()
-    .from(nanohostObjectBlobs)
-    .where(eq(nanohostObjectBlobs.digest, digest))
-    .get();
+  const row = orm.select().from(hostObjectBlobs).where(eq(hostObjectBlobs.digest, digest)).get();
   if (!row) return null;
   const body = Buffer.from(row.contentBase64, 'base64');
   if (body.byteLength !== row.byteLength || `sha256:${sha256Hex(body)}` !== row.digest) {
@@ -306,81 +340,6 @@ export function readNanoHostObjectBlob(
     );
   }
   return { digest: row.digest, byteLength: row.byteLength, body };
-}
-
-/** Durable NanoHost native-table snapshot used by boot re-derivation (R4). */
-export interface NanoHostDurableReconcileSnapshot {
-  readonly sandboxes: readonly {
-    readonly sandboxRuntimeId: string;
-    readonly originPhysicalEpoch: string;
-    readonly sandboxBindingRef: string;
-    readonly sandboxIntegrationBindingRef: string;
-    readonly imageDigest: string;
-    readonly lifecycleState: string;
-    readonly firstSendState: string | null;
-    readonly createRequestId: string | null;
-    readonly stopRequestId: string | null;
-    readonly attemptId: string | null;
-    readonly packageSnapshotId: string | null;
-    readonly backendSessionId: string | null;
-    readonly storageRef: string | null;
-    readonly attachmentGeneration: number | null;
-    readonly layoutDigest: string | null;
-    readonly scopeDigest: string | null;
-    readonly targetsJson: string | null;
-  }[];
-  readonly settledImageRequestIds: readonly string[];
-}
-
-/** Reads durable Sandbox runtime records and settled image request IDs for boot re-derivation (R4). */
-export function readNanoHostDurableReconcileSnapshot(
-  sqlite: Database.Database,
-  targetId: string
-): NanoHostDurableReconcileSnapshot {
-  const orm = drizzle(sqlite);
-  const sandboxes = orm.all<NanoHostDurableReconcileSnapshot['sandboxes'][number]>(sql`
-    SELECT
-      r.sandbox_runtime_id AS sandboxRuntimeId,
-      r.origin_physical_epoch AS originPhysicalEpoch,
-      r.sandbox_binding_ref AS sandboxBindingRef,
-      r.sandbox_integration_binding_ref AS sandboxIntegrationBindingRef,
-      r.image_digest AS imageDigest,
-      r.lifecycle_state AS lifecycleState,
-      r.first_send_state AS firstSendState,
-      r.create_request_id AS createRequestId,
-      r.stop_request_id AS stopRequestId,
-      (
-        SELECT s.attempt_id FROM worker_backend_sessions s
-        WHERE s.sandbox_binding_ref = r.sandbox_binding_ref
-        ORDER BY s.created_at ASC LIMIT 1
-      ) AS attemptId,
-      (
-        SELECT s.package_snapshot_id FROM worker_backend_sessions s
-        WHERE s.sandbox_binding_ref = r.sandbox_binding_ref
-        ORDER BY s.created_at ASC LIMIT 1
-      ) AS packageSnapshotId,
-      (
-        SELECT s.backend_session_id FROM worker_backend_sessions s
-        WHERE s.sandbox_binding_ref = r.sandbox_binding_ref
-        ORDER BY s.created_at ASC LIMIT 1
-      ) AS backendSessionId,
-      b.storage_ref AS storageRef,
-      b.attachment_generation AS attachmentGeneration,
-      b.layout_digest AS layoutDigest,
-      b.scope_digest AS scopeDigest,
-      b.targets_json AS targetsJson
-    FROM sandbox_runtime_records r
-    LEFT JOIN worker_storage_bindings b
-      ON b.current_sandbox_binding_ref = r.sandbox_binding_ref
-    WHERE r.runtime_target_id = ${targetId}
-  `);
-  const settledRows = orm.all<{ requestId: string }>(
-    sql`SELECT request_id AS requestId FROM worker_image_settlements`
-  );
-  return {
-    sandboxes,
-    settledImageRequestIds: settledRows.map((row) => row.requestId),
-  };
 }
 
 function mergeSettlementMeta(
@@ -394,7 +353,7 @@ function mergeSettlementMeta(
 
 function storeVerifiedObjectBlob(
   orm: ReturnType<typeof drizzle>,
-  blob: z.infer<typeof ControlNanoHostObjectBlobSchema>,
+  blob: z.infer<typeof ControlHostObjectBlobSchema>,
   observedAt: string
 ): void {
   const bytes = Buffer.from(blob.contentBase64, 'base64');
@@ -406,13 +365,13 @@ function storeVerifiedObjectBlob(
     );
   }
   const existing = orm
-    .select({ digest: nanohostObjectBlobs.digest })
-    .from(nanohostObjectBlobs)
-    .where(eq(nanohostObjectBlobs.digest, blob.digest))
+    .select({ digest: hostObjectBlobs.digest })
+    .from(hostObjectBlobs)
+    .where(eq(hostObjectBlobs.digest, blob.digest))
     .get();
   if (existing) return;
   orm
-    .insert(nanohostObjectBlobs)
+    .insert(hostObjectBlobs)
     .values({
       digest: blob.digest,
       byteLength: blob.byteLength,
@@ -425,19 +384,19 @@ function storeVerifiedObjectBlob(
 
 function pruneUnreferencedObjectBlobs(orm: ReturnType<typeof drizzle>): void {
   const activeRows = orm
-    .select({ specJson: nanohostDesiredObjects.specJson })
-    .from(nanohostDesiredObjects)
-    .where(isNull(nanohostDesiredObjects.forgottenAt))
+    .select({ specJson: hostDesiredObjects.specJson })
+    .from(hostDesiredObjects)
+    .where(isNull(hostDesiredObjects.forgottenAt))
     .all();
   const referenced = new Set<string>();
   for (const row of activeRows) {
     const spec = JSON.parse(row.specJson) as Record<string, unknown>;
     if (typeof spec.dockerfileDigest === 'string') referenced.add(spec.dockerfileDigest);
   }
-  const stored = orm.select({ digest: nanohostObjectBlobs.digest }).from(nanohostObjectBlobs).all();
+  const stored = orm.select({ digest: hostObjectBlobs.digest }).from(hostObjectBlobs).all();
   for (const blob of stored) {
     if (!referenced.has(blob.digest)) {
-      orm.delete(nanohostObjectBlobs).where(eq(nanohostObjectBlobs.digest, blob.digest)).run();
+      orm.delete(hostObjectBlobs).where(eq(hostObjectBlobs.digest, blob.digest)).run();
     }
   }
 }
@@ -446,15 +405,15 @@ function ensureRevisionRow(
   orm: ReturnType<typeof drizzle>,
   targetId: string,
   observedAt: string
-): typeof nanohostDesiredRevisions.$inferSelect {
+): typeof hostDesiredRevisions.$inferSelect {
   const existing = orm
     .select()
-    .from(nanohostDesiredRevisions)
-    .where(eq(nanohostDesiredRevisions.targetId, targetId))
+    .from(hostDesiredRevisions)
+    .where(eq(hostDesiredRevisions.targetId, targetId))
     .get();
   if (existing) return existing;
   orm
-    .insert(nanohostDesiredRevisions)
+    .insert(hostDesiredRevisions)
     .values({
       targetId,
       revision: 0,
@@ -503,7 +462,79 @@ function attemptOfStatus(status: HostObjectStatus): number | null {
   return 'attempt' in status ? status.attempt : null;
 }
 
-/** Applies one atomic durable mutation to Core's desired-object set inside the writer transaction. */
+function statusIndicatesContact(status: HostObjectStatus): boolean {
+  if (status.phase === 'queued') return false;
+  if (status.phase === 'absent' && status.proof.kind === 'never_started') return false;
+  return true;
+}
+
+/**
+ * Applies the single internal post-consumer `forget` discharge inside the `core.sqlite` writer
+ * transaction. U3-REPLACE: U3 folds proof validation and discharge directly into `apply-sync`.
+ */
+export function applyHostDesiredObjectsInternalDischarge(
+  sqlite: Database.Database,
+  rawInput: InternalHostDesiredObjectsDischargeInput
+): Extract<ControlNanoHostDesiredObjectsResult, { kind: 'internal-discharge-forget' }> {
+  assertControlProductWriter(sqlite);
+  const input = InternalHostDesiredObjectsDischargeInputSchema.parse(rawInput);
+  const orm = drizzle(sqlite);
+  const revRow = ensureRevisionRow(orm, input.targetId, input.observedAt);
+
+  const uniqueIds = [...new Set(input.objectIds)].sort(compareCodeUnits);
+  const rowsToForget: Array<typeof hostDesiredObjects.$inferSelect> = [];
+  for (const objectId of uniqueIds) {
+    const existing = orm
+      .select()
+      .from(hostDesiredObjects)
+      .where(
+        and(
+          eq(hostDesiredObjects.targetId, input.targetId),
+          eq(hostDesiredObjects.objectId, objectId)
+        )
+      )
+      .get();
+    if (!existing || existing.forgottenAt !== null || existing.want === 'forget') continue;
+    rowsToForget.push(existing);
+  }
+  if (rowsToForget.length === 0) {
+    return {
+      kind: 'internal-discharge-forget',
+      revision: revRow.revision,
+      dischargedCount: 0,
+    };
+  }
+  const nextRevision = revRow.revision + 1;
+  orm
+    .update(hostDesiredRevisions)
+    .set({ revision: nextRevision, updatedAt: input.observedAt })
+    .where(eq(hostDesiredRevisions.targetId, input.targetId))
+    .run();
+  for (const existing of rowsToForget) {
+    orm
+      .update(hostDesiredObjects)
+      .set({
+        want: 'forget',
+        desiredRevision: nextRevision,
+        settledAt: existing.settledAt ?? input.observedAt,
+        updatedAt: input.observedAt,
+      })
+      .where(
+        and(
+          eq(hostDesiredObjects.targetId, input.targetId),
+          eq(hostDesiredObjects.objectId, existing.objectId)
+        )
+      )
+      .run();
+  }
+  return {
+    kind: 'internal-discharge-forget',
+    revision: nextRevision,
+    dischargedCount: rowsToForget.length,
+  };
+}
+
+/** Applies one atomic durable mutation to Core's desired-object set inside the `core.sqlite` writer transaction. */
 export function applyNanoHostDesiredObjectsMutation(
   sqlite: Database.Database,
   rawInput: ControlNanoHostDesiredObjectsInput
@@ -526,6 +557,12 @@ export function applyNanoHostDesiredObjectsMutation(
         );
       }
     }
+    const resolvedOriginEpochId =
+      input.originEpochId !== undefined
+        ? input.originEpochId
+        : input.object.kind === 'sandbox'
+          ? input.object.spec.originPhysicalEpoch
+          : null;
     const revRow = ensureRevisionRow(orm, input.targetId, input.observedAt);
     const specJson = canonicalJsonText(input.object.spec);
     const specDigest = sha256CanonicalJson(input.object.spec);
@@ -534,11 +571,11 @@ export function applyNanoHostDesiredObjectsMutation(
     }
     const existing = orm
       .select()
-      .from(nanohostDesiredObjects)
+      .from(hostDesiredObjects)
       .where(
         and(
-          eq(nanohostDesiredObjects.targetId, input.targetId),
-          eq(nanohostDesiredObjects.objectId, input.object.id)
+          eq(hostDesiredObjects.targetId, input.targetId),
+          eq(hostDesiredObjects.objectId, input.object.id)
         )
       )
       .get();
@@ -549,6 +586,16 @@ export function applyNanoHostDesiredObjectsMutation(
           `Desired object ${input.object.id} has an immutable spec and cannot be rewritten.`
         );
       }
+      if (
+        resolvedOriginEpochId !== null &&
+        existing.originEpochId !== null &&
+        existing.originEpochId !== resolvedOriginEpochId
+      ) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_spec_conflict',
+          `Desired object ${input.object.id} has an immutable origin_epoch_id and cannot be rewritten.`
+        );
+      }
       const nextMetaJson = mergeSettlementMeta(existing.settlementMetaJson, input.settlementMeta);
       const wantAdvances =
         HOST_OBJECT_WANT_ORDER[input.object.want] > HOST_OBJECT_WANT_ORDER[existing.want];
@@ -557,13 +604,13 @@ export function applyNanoHostDesiredObjectsMutation(
         const nextRevision = wantAdvances ? revRow.revision + 1 : revRow.revision;
         if (wantAdvances) {
           orm
-            .update(nanohostDesiredRevisions)
+            .update(hostDesiredRevisions)
             .set({ revision: nextRevision, updatedAt: input.observedAt })
-            .where(eq(nanohostDesiredRevisions.targetId, input.targetId))
+            .where(eq(hostDesiredRevisions.targetId, input.targetId))
             .run();
         }
         orm
-          .update(nanohostDesiredObjects)
+          .update(hostDesiredObjects)
           .set({
             want: wantAdvances ? input.object.want : existing.want,
             desiredRevision: wantAdvances ? nextRevision : existing.desiredRevision,
@@ -572,8 +619,8 @@ export function applyNanoHostDesiredObjectsMutation(
           })
           .where(
             and(
-              eq(nanohostDesiredObjects.targetId, input.targetId),
-              eq(nanohostDesiredObjects.objectId, input.object.id)
+              eq(hostDesiredObjects.targetId, input.targetId),
+              eq(hostDesiredObjects.objectId, input.object.id)
             )
           )
           .run();
@@ -587,12 +634,12 @@ export function applyNanoHostDesiredObjectsMutation(
     assertBoundedDesiredSnapshot([...current.objects, input.object]);
     const nextRevision = revRow.revision + 1;
     orm
-      .update(nanohostDesiredRevisions)
+      .update(hostDesiredRevisions)
       .set({ revision: nextRevision, updatedAt: input.observedAt })
-      .where(eq(nanohostDesiredRevisions.targetId, input.targetId))
+      .where(eq(hostDesiredRevisions.targetId, input.targetId))
       .run();
     orm
-      .insert(nanohostDesiredObjects)
+      .insert(hostDesiredObjects)
       .values({
         targetId: input.targetId,
         objectId: input.object.id,
@@ -601,6 +648,8 @@ export function applyNanoHostDesiredObjectsMutation(
         specJson,
         specDigest,
         desiredRevision: nextRevision,
+        everContacted: 0,
+        originEpochId: resolvedOriginEpochId,
         settlementMetaJson: input.settlementMeta ? canonicalJsonText(input.settlementMeta) : null,
         createdAt: input.observedAt,
         updatedAt: input.observedAt,
@@ -621,11 +670,11 @@ export function applyNanoHostDesiredObjectsMutation(
     const revRow = ensureRevisionRow(orm, input.targetId, input.observedAt);
     const existing = orm
       .select()
-      .from(nanohostDesiredObjects)
+      .from(hostDesiredObjects)
       .where(
         and(
-          eq(nanohostDesiredObjects.targetId, input.targetId),
-          eq(nanohostDesiredObjects.objectId, input.objectId)
+          eq(hostDesiredObjects.targetId, input.targetId),
+          eq(hostDesiredObjects.objectId, input.objectId)
         )
       )
       .get();
@@ -639,16 +688,11 @@ export function applyNanoHostDesiredObjectsMutation(
       );
     }
     const wantAdvances = HOST_OBJECT_WANT_ORDER[input.want] > HOST_OBJECT_WANT_ORDER[existing.want];
-    const settledAt = existing.settledAt ?? input.settledAt ?? null;
     const nextMetaJson = mergeSettlementMeta(
       existing.settlementMetaJson,
       input.settlementMetaPatch
     );
-    if (
-      !wantAdvances &&
-      settledAt === existing.settledAt &&
-      nextMetaJson === existing.settlementMetaJson
-    ) {
+    if (!wantAdvances && nextMetaJson === existing.settlementMetaJson) {
       return {
         kind: 'advance-want',
         revision: revRow.revision,
@@ -658,24 +702,23 @@ export function applyNanoHostDesiredObjectsMutation(
     const nextRevision = wantAdvances ? revRow.revision + 1 : revRow.revision;
     if (wantAdvances) {
       orm
-        .update(nanohostDesiredRevisions)
+        .update(hostDesiredRevisions)
         .set({ revision: nextRevision, updatedAt: input.observedAt })
-        .where(eq(nanohostDesiredRevisions.targetId, input.targetId))
+        .where(eq(hostDesiredRevisions.targetId, input.targetId))
         .run();
     }
     orm
-      .update(nanohostDesiredObjects)
+      .update(hostDesiredObjects)
       .set({
         want: wantAdvances ? input.want : existing.want,
         desiredRevision: wantAdvances ? nextRevision : existing.desiredRevision,
-        settledAt,
         settlementMetaJson: nextMetaJson,
         updatedAt: input.observedAt,
       })
       .where(
         and(
-          eq(nanohostDesiredObjects.targetId, input.targetId),
-          eq(nanohostDesiredObjects.objectId, input.objectId)
+          eq(hostDesiredObjects.targetId, input.targetId),
+          eq(hostDesiredObjects.objectId, input.objectId)
         )
       )
       .run();
@@ -723,12 +766,9 @@ export function applyNanoHostDesiredObjectsMutation(
 
   const activeRows = orm
     .select()
-    .from(nanohostDesiredObjects)
+    .from(hostDesiredObjects)
     .where(
-      and(
-        eq(nanohostDesiredObjects.targetId, input.targetId),
-        isNull(nanohostDesiredObjects.forgottenAt)
-      )
+      and(eq(hostDesiredObjects.targetId, input.targetId), isNull(hostDesiredObjects.forgottenAt))
     )
     .all();
   const activeById = new Map(activeRows.map((row) => [row.objectId, row]));
@@ -931,14 +971,17 @@ export function applyNanoHostDesiredObjectsMutation(
     }
     const statusJson = canonicalJsonText(status);
     const attempt = attemptOfStatus(status);
+    const nextEverContacted = row.everContacted === 1 || statusIndicatesContact(status) ? 1 : 0;
     const changed =
       row.lastStatusJson !== statusJson ||
       row.lastObservedEpoch !== inventory.session.physicalEpoch ||
-      row.lastObservedAttempt !== attempt;
+      row.lastObservedAttempt !== attempt ||
+      row.everContacted !== nextEverContacted;
     if (changed) {
       orm
-        .update(nanohostDesiredObjects)
+        .update(hostDesiredObjects)
         .set({
+          everContacted: nextEverContacted,
           lastObservedEpoch: inventory.session.physicalEpoch,
           lastObservedSeq: inventory.seq,
           lastObservedAttempt: attempt,
@@ -947,8 +990,8 @@ export function applyNanoHostDesiredObjectsMutation(
         })
         .where(
           and(
-            eq(nanohostDesiredObjects.targetId, input.targetId),
-            eq(nanohostDesiredObjects.objectId, status.id)
+            eq(hostDesiredObjects.targetId, input.targetId),
+            eq(hostDesiredObjects.objectId, status.id)
           )
         )
         .run();
@@ -960,6 +1003,7 @@ export function applyNanoHostDesiredObjectsMutation(
   }
 
   // Once Host has applied the forget revision and omitted the object from Sync, close the tombstone.
+  // Removing forgotten objects changes visible desired-set membership, so bump revision in the same tx.
   let closedAnyTombstone = false;
   for (const row of activeRows) {
     if (
@@ -968,12 +1012,12 @@ export function applyNanoHostDesiredObjectsMutation(
       !reportedById.has(row.objectId)
     ) {
       orm
-        .update(nanohostDesiredObjects)
+        .update(hostDesiredObjects)
         .set({ forgottenAt: input.observedAt, updatedAt: input.observedAt })
         .where(
           and(
-            eq(nanohostDesiredObjects.targetId, input.targetId),
-            eq(nanohostDesiredObjects.objectId, row.objectId)
+            eq(hostDesiredObjects.targetId, input.targetId),
+            eq(hostDesiredObjects.objectId, row.objectId)
           )
         )
         .run();
@@ -984,16 +1028,18 @@ export function applyNanoHostDesiredObjectsMutation(
     pruneUnreferencedObjectBlobs(orm);
   }
 
+  const nextRevision = closedAnyTombstone ? revRow.revision + 1 : revRow.revision;
   orm
-    .update(nanohostDesiredRevisions)
+    .update(hostDesiredRevisions)
     .set({
+      revision: nextRevision,
       lastSyncEpoch: inventory.session.physicalEpoch,
       lastSyncGeneration: inventory.session.connectionGeneration,
       lastSyncSeq: inventory.seq,
       lastSyncDigest: syncDigest,
       updatedAt: input.observedAt,
     })
-    .where(eq(nanohostDesiredRevisions.targetId, input.targetId))
+    .where(eq(hostDesiredRevisions.targetId, input.targetId))
     .run();
 
   const projected = readNanoHostDesiredSet(sqlite, input.targetId);
@@ -1006,4 +1052,16 @@ export function applyNanoHostDesiredObjectsMutation(
     observedUpdates,
     untrackedObjects,
   };
+}
+
+/** Worker dispatcher entry accepting external mutations plus the single U3-REPLACE internal discharge. */
+export function applyHostDesiredObjectsWorkerMutation(
+  sqlite: Database.Database,
+  rawInput: ControlHostDesiredObjectsWorkerInput
+): ControlNanoHostDesiredObjectsResult {
+  const input = ControlHostDesiredObjectsWorkerInputSchema.parse(rawInput);
+  if (input.kind === 'internal-discharge-forget') {
+    return applyHostDesiredObjectsInternalDischarge(sqlite, input);
+  }
+  return applyNanoHostDesiredObjectsMutation(sqlite, input);
 }

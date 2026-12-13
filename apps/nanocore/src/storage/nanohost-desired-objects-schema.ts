@@ -1,8 +1,8 @@
 import { writeRetainedV1 } from '@openkit/protocol';
 import { index, integer, primaryKey, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 
-/** Per-target monotonic desired-set revision and last accepted Host Sync coordinates (R2, R4). */
-export const nanohostDesiredRevisions = sqliteTable('nanohost_desired_revisions', {
+/** Per-target monotonic desired-set revision and last accepted Host Sync coordinates (FORMAT-01, Core store). */
+export const hostDesiredRevisions = sqliteTable('host_desired_revisions', {
   targetId: text('target_id').primaryKey().notNull(),
   revision: integer('revision').notNull().default(0),
   lastSyncEpoch: text('last_sync_epoch'),
@@ -13,9 +13,9 @@ export const nanohostDesiredRevisions = sqliteTable('nanohost_desired_revisions'
   schemaVersion: integer('schema_version').notNull().default(writeRetainedV1({}).schemaVersion),
 });
 
-/** Durable Core desired objects per Host target; sole source of truth for desired snapshots (R4). */
-export const nanohostDesiredObjects = sqliteTable(
-  'nanohost_desired_objects',
+/** Backend-neutral durable Core desired objects per Host target (FORMAT-02, Core store). */
+export const hostDesiredObjects = sqliteTable(
+  'host_desired_objects',
   {
     targetId: text('target_id').notNull(),
     objectId: text('object_id').notNull(),
@@ -24,6 +24,8 @@ export const nanohostDesiredObjects = sqliteTable(
     specJson: text('spec_json').notNull(),
     specDigest: text('spec_digest').notNull(),
     desiredRevision: integer('desired_revision').notNull(),
+    everContacted: integer('ever_contacted').notNull().default(0),
+    originEpochId: text('origin_epoch_id'),
     settlementMetaJson: text('settlement_meta_json'),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
@@ -37,7 +39,7 @@ export const nanohostDesiredObjects = sqliteTable(
   },
   (table) => [
     primaryKey({ columns: [table.targetId, table.objectId] }),
-    index('nanohost_desired_objects_active_idx').on(
+    index('host_desired_objects_active_idx').on(
       table.targetId,
       table.forgottenAt,
       table.desiredRevision
@@ -45,8 +47,8 @@ export const nanohostDesiredObjects = sqliteTable(
   ]
 );
 
-/** Durable content-addressed build-input blobs referenced by desired objects (FORMAT-03, R4). */
-export const nanohostObjectBlobs = sqliteTable('nanohost_object_blobs', {
+/** Durable content-addressed build-input blobs referenced by desired objects (FORMAT-03, Core store). */
+export const hostObjectBlobs = sqliteTable('host_object_blobs', {
   digest: text('digest').primaryKey().notNull(),
   byteLength: integer('byte_length').notNull(),
   contentBase64: text('content_base64').notNull(),

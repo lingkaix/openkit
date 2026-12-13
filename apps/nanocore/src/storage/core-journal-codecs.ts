@@ -20,6 +20,7 @@ import {
   SelectedKernelInputSchema,
 } from './control-kernel-proof-codecs.js';
 import { SchedulerExecutionAttemptSchema } from './execution-attempt-codecs.js';
+import { ControlHostDesiredObjectsWorkerInputSchema } from './nanohost-desired-objects-native.js';
 import {
   ControlWorkerFinalStatusInputSchema,
   ControlWorkerFinalStatusPayloadSchema,
@@ -524,6 +525,13 @@ export const ControlCoreJournalInputSchema = z.discriminatedUnion('kind', [
       intentJson: text,
       processWitness: text,
       target: imageTarget,
+      settlementMeta: z.record(z.string(), z.unknown()).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('host-desired-objects'),
+      mutation: ControlHostDesiredObjectsWorkerInputSchema,
     })
     .strict(),
   z.object({ kind: z.literal('image-abandon'), ref: stepRef, accepted: z.boolean() }).strict(),
@@ -636,7 +644,16 @@ export const ControlCoreJournalRefusalSchema = z
     operation: z.literal('core-journal'),
     code: z.literal('core_journal_refused'),
     message: text,
-    status: z.literal(409),
-    reasonCode: z.enum(['idle_cleanup_result_only', 'image_result_conflict']).optional(),
+    status: z.union([z.literal(400), z.literal(409)]),
+    reasonCode: z
+      .enum([
+        'idle_cleanup_result_only',
+        'image_result_conflict',
+        'nanohost_object_set_bound_exceeded',
+        'nanohost_object_spec_conflict',
+        'nanohost_object_sync_rejected',
+        'nanohost_object_protocol_fault',
+      ])
+      .optional(),
   })
   .strict();

@@ -415,10 +415,7 @@ import {
   ServerOwnerAdmissionError,
 } from './migrate.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
-import {
-  applyNanoHostDesiredObjectsMutation,
-  NanoHostDesiredObjectsRefusal,
-} from './nanohost-desired-objects-native.js';
+import { NanoHostDesiredObjectsRefusal } from './nanohost-desired-objects-native.js';
 import {
   applyNanoHostRuntimeTargetMutation,
   beginNanoHostEpochRetirement,
@@ -988,17 +985,6 @@ function domainRefusal(
   if (operation === 'worker-control-final-status' && error instanceof WorkerFinalStatusRefusal)
     return { operation, code: error.code, message: error.message, status: error.status };
   if (request?.operation === 'nanohost-owner') {
-    if (
-      request.mutation.kind === 'desired-objects' &&
-      error instanceof NanoHostDesiredObjectsRefusal
-    ) {
-      return {
-        operation: 'nanohost-owner',
-        code: error.code,
-        message: error.message,
-        status: error.status,
-      };
-    }
     const kind =
       request.mutation.kind === 'backend-session-materialize'
         ? 'backend-session'
@@ -1050,6 +1036,14 @@ function domainRefusal(
       message: error.message,
       status: 409,
       ...(error.reasonCode ? { reasonCode: error.reasonCode } : {}),
+    };
+  if (operation === 'core-journal' && error instanceof NanoHostDesiredObjectsRefusal)
+    return {
+      operation: 'core-journal',
+      code: 'core_journal_refused',
+      message: error.message,
+      status: error.status,
+      reasonCode: error.code,
     };
   if (
     operation === 'worker-image' &&
@@ -2928,11 +2922,6 @@ function applyNanoHostOwnerMutation(
         kind: mutation.kind,
         value: applyControlWorkerStorageBinding({ sqlite }, mutation.input, { coreDb }),
       }));
-    case 'desired-objects':
-      return {
-        kind: mutation.kind,
-        value: applyNanoHostDesiredObjectsMutation(sqlite, mutation.input),
-      };
   }
 }
 
@@ -3086,6 +3075,8 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
         lanes.add(requireSchedulerExecutionAttempt(owner.scopeDb, request.input.attemptId).turnId);
       } else if (request.input.kind === 'sandbox-release-refusal-handoff') {
         lanes.add(request.input.ref.execution.executionId);
+      } else if (request.input.kind === 'host-desired-objects') {
+        lanes.add(`host-desired:${request.input.mutation.targetId}`);
       } else lanes.add(decodeExecutionJournalIntent(request.input.intentJson).execution.workId);
       break;
     case 'server-work-owner': {

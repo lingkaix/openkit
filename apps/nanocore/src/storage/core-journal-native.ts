@@ -221,6 +221,10 @@ import { ExecutionAttemptRefusal } from './execution-attempt-codecs.js';
 import type { ControlHarnessLifecycleInput } from './harness-lifecycle-codecs.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 import {
+  applyHostDesiredObjectsWorkerMutation,
+  applyNanoHostDesiredObjectsMutation,
+} from './nanohost-desired-objects-native.js';
+import {
   NanoHostWorkerRetirementCoveredSchema,
   nanoHostPhysicalCleanupFenceRef,
 } from './nanohost-recovery-codecs.js';
@@ -4297,7 +4301,21 @@ export function reserveCoreIdleCleanupInDb(
       throw new CoreJournalRefusal('Incoming retirement claim changed before idle cleanup.');
   }
 
-  return encodeExecutionJournalValue(writeExecutionJournalIntent(db, intent, input.processWitness));
+  const written = writeExecutionJournalIntent(db, intent, input.processWitness);
+  if (cleanup) {
+    applyNanoHostDesiredObjectsMutation(db.sqlite, {
+      kind: 'advance-want',
+      targetId: target.targetId,
+      objectId: sandboxId,
+      want: 'absent',
+      settlementMetaPatch:
+        expectedKind === 'release'
+          ? { stopMode: 'idle', idleDeleteReceiptRequired: true }
+          : { stopMode: 'idle' },
+      observedAt: new Date().toISOString(),
+    });
+  }
+  return encodeExecutionJournalValue(written);
 }
 
 type ReleaseRefusalHandoff = Extract<
@@ -5008,6 +5026,9 @@ export function applyControlCoreJournal(
   ) {
     return applyContainmentJournal(db, input, publication, nanoHost);
   }
+  if (input.kind === 'host-desired-objects') {
+    return JSON.stringify(applyHostDesiredObjectsWorkerMutation(db.sqlite, input.mutation));
+  }
   if (input.kind === 'image-abandon') {
     abandonCoreImageJournal(db, input.ref, input.accepted);
     return null;
@@ -5055,19 +5076,45 @@ export function applyControlCoreJournal(
       throw new CoreJournalRefusal(
         'Image intent already exists; only result reconciliation is permitted.'
       );
-    return encodeExecutionJournalValue(
-      writeExecutionJournalIntent(
-        db,
-        {
-          ...intent,
-          control: {
-            ...intent.control,
-            authorityRefs: [...intent.control.authorityRefs, imageTargetAuthority(input.target)],
+    const written = writeExecutionJournalIntent(
+      db,
+      {
+        ...intent,
+        control: {
+          ...intent.control,
+          authorityRefs: [...intent.control.authorityRefs, imageTargetAuthority(input.target)],
+        },
+      },
+      input.processWitness
+    );
+    if (
+      typeof intent.carriage.imageReference === 'string' &&
+      intent.carriage.imageReference.length > 0
+    ) {
+      const originalExecutionRef = {
+        executionId: written.ref.execution.executionId,
+        stepId: written.ref.stepId,
+      };
+      applyNanoHostDesiredObjectsMutation(db.sqlite, {
+        kind: 'upsert',
+        targetId: input.target.targetId,
+        originEpochId: input.target.physicalEpoch,
+        object: {
+          id: intent.carriage.requestId,
+          kind: 'image',
+          want: 'run',
+          spec: {
+            operation: 'acquire',
+            imageReference: intent.carriage.imageReference,
           },
         },
-        input.processWitness
-      )
-    );
+        settlementMeta: input.settlementMeta
+          ? { ...input.settlementMeta, originalExecutionRef }
+          : { originalExecutionRef },
+        observedAt: new Date().toISOString(),
+      });
+    }
+    return encodeExecutionJournalValue(written);
   }
   if (input.kind === 'idle-intent') return reserveCoreIdleCleanupInDb(db, input, idleCleanupNative);
   throw new CoreJournalRefusal('Unknown Core journal operation.');
@@ -6528,6 +6575,23 @@ export function admitRetirementInspectionInDb(
       timestamp: input.timestamp,
     })
   );
+  applyNanoHostDesiredObjectsMutation(core.sqlite, {
+    kind: 'upsert',
+    targetId: intent.target.targetId,
+    originEpochId: intent.target.physicalEpoch,
+    object: {
+      id: intent.requestId,
+      kind: 'storage',
+      want: 'run',
+      spec: {
+        operation: 'inspect',
+        storageRef: intent.storageRef,
+        attachmentGeneration: intent.attachmentGeneration,
+      },
+    },
+    settlementMeta: { retirementInspection: true },
+    observedAt: input.timestamp,
+  });
   return canonicalJsonText(intent);
 }
 

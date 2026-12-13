@@ -370,10 +370,6 @@ import type {
 import { hasPendingUserMigrations, ServerOwnerAdmissionError } from './migrate.js';
 import { NanoHostDesiredObjectsRefusal } from './nanohost-desired-objects-native.js';
 import {
-  bindNanoHostDesiredObjects,
-  type NanoHostDesiredObjectsOwner,
-} from './nanohost-desired-objects-owner.js';
-import {
   type NanoHostEpochPlacement,
   type NanoHostRuntimeTargetEpochKernel,
   type NanoHostRuntimeTargetEpochStore,
@@ -857,7 +853,6 @@ export interface NanoHostOwnerBinding
     input: ControlWorkerFinalStatusCommand
   ): Promise<ControlWorkerFinalStatusResult>;
   workerImage(input: NanoHostLocalWorkerImageInput): Promise<void>;
-  readonly desiredObjects: NanoHostDesiredObjectsOwner;
   settlePreparedImage(
     input: Extract<NanoHostOwnerMutation, { kind: 'prepared-image-result' }>['input']
   ): Promise<void>;
@@ -3651,12 +3646,6 @@ class ControlStoreWorkerClient {
                   domain.code as WorkerStorageBindingError['code'],
                   domain.message
                 );
-              case 'desired-objects':
-                throw new NanoHostDesiredObjectsRefusal(
-                  domain.code as NanoHostDesiredObjectsRefusal['code'],
-                  domain.message,
-                  domain.status as 400 | 409
-                );
             }
           }
           throw error;
@@ -5252,7 +5241,6 @@ class ControlStoreWorkerClient {
           workerImage: async (input) => {
             await write({ kind: 'worker-image', input });
           },
-          desiredObjects: bindNanoHostDesiredObjects(write),
           settlePreparedImage: async (input) => {
             await write({ kind: 'prepared-image-result', input });
           },
@@ -9586,6 +9574,7 @@ class ControlStoreWorkerClient {
         workspaceId = input.workspaceFence.workspaceId;
       else if (
         input.kind !== 'containment-inspect' &&
+        input.kind !== 'host-desired-objects' &&
         input.kind !== 'image-intent' &&
         input.kind !== 'image-result' &&
         input.kind !== 'image-abandon' &&
@@ -9684,6 +9673,13 @@ class ControlStoreWorkerClient {
       );
     } catch (error) {
       if (error instanceof ControlStoreWorkerError && error.domain?.operation === 'core-journal') {
+        if (input.kind === 'host-desired-objects' && error.domain.reasonCode) {
+          throw new NanoHostDesiredObjectsRefusal(
+            error.domain.reasonCode as NanoHostDesiredObjectsRefusal['code'],
+            error.domain.message,
+            error.domain.status
+          );
+        }
         if (input.kind === 'image-result' && error.domain.reasonCode === 'image_result_conflict')
           throw new WorkerImageSettlementConflict();
         const failure = new Error(error.domain.message);
