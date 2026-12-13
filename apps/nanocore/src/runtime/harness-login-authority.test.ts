@@ -20,6 +20,7 @@ import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-tra
 import { resolveAdmittedNanoHostWorkerBinding } from '../storage/nanohost-worker-binding.js';
 import { launchesRoot, nativeProductScope } from '../storage/workspace-file-records.js';
 import {
+  mutateAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
@@ -31,6 +32,7 @@ import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js
 import { ensureLocalUser } from '../test-support/local-user.js';
 import {
   dispatchNanoHostHarnessOperation,
+  joinTestHarnessRun,
   queueNanoHostHarnessOperation,
 } from '../test-support/nanohost-harness.js';
 import {
@@ -327,6 +329,7 @@ async function fixture(
   const harnessInstanceId = `harness:${randomUUID()}`;
   const bindingId = `session-binding:${randomUUID()}`;
   const integrationRef = `integration:${randomUUID()}`;
+  const sandboxRuntimeId = allocateEntityId('sbxi');
   await createTestHarnessOnReadySandbox(coreDb, nativeStorage.owner, {
     maxActiveTurns: 1,
     adapterId: 'codex',
@@ -339,7 +342,7 @@ async function fixture(
     sandboxBindingRef,
     sandboxCompatibilityKey: 'a'.repeat(64),
     sandboxIntegrationBindingRef: integrationRef,
-    sandboxRuntimeId: allocateEntityId('sbxi'),
+    sandboxRuntimeId,
     runtimeTargetId: target.targetId,
     timestamp,
   });
@@ -353,6 +356,22 @@ async function fixture(
     threadId: thread.id,
     timestamp,
   });
+  mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+    joinTestHarnessRun(sqlite, {
+      agentId: 'agent_codex_host',
+      attemptId: preparedAttempt.attemptId,
+      harnessHandleId: bindingId,
+      harnessInstanceId,
+      harnessSequence: 0,
+      launchId,
+      originalLaunchRef: `launch-${preparedAttempt.attemptId}`,
+      sandboxRuntimeId,
+      threadId: thread.id,
+      timestamp,
+      turnId: turn.id,
+      workspaceId: workspace.id,
+    })
+  );
   const lineage = {
     launchId,
     harnessHandleId: bindingId,
