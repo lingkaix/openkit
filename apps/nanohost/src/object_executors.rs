@@ -1685,6 +1685,19 @@ async fn run_transfer_object(
                     detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
                 };
             }
+            // The wire names the Sandbox only by its Core-issued incarnation ID.
+            // The native OpenShell name derives from that ID, as in `command_address`.
+            let native_name = match openshell_address::sandbox_name(&incarnation_id) {
+                Ok(name) if sandbox_id == incarnation_id => name,
+                _ => {
+                    return ExecutorOutcome::Succeeded {
+                        result: serde_json::json!({
+                            "state": "refused",
+                            "reasonCode": "binding_conflict"
+                        }),
+                    };
+                }
+            };
             let obj_id = object_id.to_string();
             let slot_clone = slot.clone();
             let rel_clone = relative_path.clone();
@@ -1697,14 +1710,14 @@ async fn run_transfer_object(
                 let mut coordinator = coordinator.blocking_lock();
                 let proved = coordinator
                     .prove_incarnation(&incarnation_id, None)
-                    .is_ok_and(|sandbox| sandbox.name == sandbox_id);
+                    .is_ok_and(|sandbox| sandbox.name == native_name);
                 if !proved {
                     return Ok(LocalExportOutcome::Refused("binding_conflict"));
                 }
                 let request = FileEffectRequest {
                     artifact_submission: live,
                     request_id: obj_id,
-                    sandbox_id,
+                    sandbox_id: native_name,
                     slot: slot_clone,
                     relative_path: PathBuf::from(&rel_clone),
                     sha256: String::new(),
