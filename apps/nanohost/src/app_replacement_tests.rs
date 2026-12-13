@@ -1,12 +1,14 @@
 //! App replacement through the native Core listener, resident shim, and NanoHost session owner.
 
 use crate::epoch_coordinator::{EpochCoordinator, EpochFault};
+use crate::live_inspection::{InspectionState, ReadinessInventory};
 use crate::openshell_client::{WorkerBootstrapCompletion, WorkerBootstrapMonitor};
 use crate::sandbox_bridge::OpenSandboxBridge;
 use crate::session_test_peer::{AppPeer, FixtureRoot, session_inputs};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -14,6 +16,7 @@ use tokio::process::Command;
 
 const PEER: &str = "nanohost-app-replacement-peer.ts";
 const BINDING: &str = "app-replacement-idle-sandbox";
+const SANDBOX_RUNTIME_ID: &str = "sbxi_00000000-0000-7000-8000-000000000001";
 const DEADLINE: Duration = Duration::from_secs(15);
 
 /// Bound loopback ports reported by the shim fixture before its entry marker.
@@ -41,7 +44,6 @@ async fn idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch() {
     let port = address["port"].as_u64().unwrap() as u16;
     let inputs = session_inputs(&host_root, &address);
     let (mut coordinator, _) = EpochCoordinator::collection_fixture(&host_root);
-    coordinator.fixture_invalidation_reports(&host_root);
     let physical_epoch = coordinator.physical_epoch().to_string();
     let projection = coordinator.outer_route_projection();
     let mut shim = Command::new("node")
@@ -54,6 +56,18 @@ async fn idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    let shim_pid = shim.id().expect("shim child pid");
+    let inspection = InspectionState::new(physical_epoch.clone(), shim_pid).unwrap();
+    inspection
+        .record_readiness_inventory(ReadinessInventory {
+            host_sequence: 1,
+            slot_count: 1,
+            live_sandboxes: Vec::new(),
+            live_mounts: Vec::new(),
+        })
+        .unwrap();
+    coordinator.fixture_attach_inspection_state(Arc::clone(&inspection));
+    coordinator.fixture_invalidation_reports(&host_root);
     let mut shim_output = BufReader::new(shim.stdout.take().unwrap()).lines();
     let ports: HarnessPorts = tokio::time::timeout(DEADLINE, async {
         let ports = shim_output
@@ -132,6 +146,15 @@ async fn idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch() {
         let first = old_app.observation("idle Harness poll").await;
         assert_eq!(first["epoch"], physical_epoch);
         assert_eq!(first["generation"], 1);
+        // Reflect the Ready Sandbox created after initial readiness so same-Epoch reattach reports it live.
+        inspection
+            .record_readiness_inventory(ReadinessInventory {
+                host_sequence: 2,
+                slot_count: 1,
+                live_sandboxes: vec![SANDBOX_RUNTIME_ID.to_string()],
+                live_mounts: Vec::new(),
+            })
+            .unwrap();
         let host_pid = std::process::id();
         assert_eq!(
             old_app.observation("poll in flight").await["poll"],

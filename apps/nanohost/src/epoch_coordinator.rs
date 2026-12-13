@@ -3567,6 +3567,15 @@ impl EpochCoordinator {
         );
     }
 
+    /// Installs an InspectionState so a transport-only fixture can report live Sandboxes across reconnect.
+    #[cfg(test)]
+    pub(crate) fn fixture_attach_inspection_state(
+        &mut self,
+        state: Arc<crate::live_inspection::InspectionState>,
+    ) {
+        self.monitor.inspection = Some(state);
+    }
+
     /// Installs the accepted Harness bridge and its matching liveness monitor for App replacement.
     #[cfg(test)]
     pub(crate) fn fixture_accept_harness_bridge(
