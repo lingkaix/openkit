@@ -85,6 +85,22 @@ async fn create_gateway_fixture(
     create_gateway_fixture_for(case, LOCATOR, Some((INCARNATION, EPOCH))).await
 }
 
+/// Real failed Create followed by a Stop with no earlier deletion receipt.
+#[cfg(target_os = "linux")]
+pub(crate) async fn reconnect_fixture(
+    receipts: &Path,
+    root: &Path,
+) -> (EpochCoordinator, CreateGatewayFixture, Value) {
+    let (client, gateway) = create_gateway_fixture("invalid-argument").await;
+    let mut coordinator = witness_coordinator(receipts, root);
+    coordinator.fixture_empty_stop_daemon(root);
+    coordinator.fixture_image_probe("/usr/bin/true".into());
+    coordinator.fixture_gateway(client);
+    let (_, body) = command(&create_input(1, fixture_storage(&coordinator, 1)));
+    let object = sandbox_object(body, coordinator.physical_epoch());
+    (coordinator, gateway, object)
+}
+
 /// Starts the production outer-session loop for one witness Host run.
 ///
 /// Fixture contract for the builder: the Host of this run uses the receipt store at

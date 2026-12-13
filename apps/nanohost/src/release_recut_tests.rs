@@ -465,6 +465,79 @@ fn as18_omission_revokes_a_queued_start_even_after_reappearance() {
     );
 }
 
+#[test]
+fn review_r3_a3_capacity_return_after_deadline_cannot_launch_a_queued_stop() {
+    let (mut kernel, free) = saturated();
+    assert!(work(&mut kernel, KernelEvent::Tick, 120_999).is_empty());
+    // A completion can be drained before the next owner Tick. The absolute
+    // Stop deadline (121000) already passed, even on this scheduling edge.
+    let actions = work(&mut kernel, free, 121_001);
+    assert!(
+        actions.is_empty() || actions == [cancel()],
+        "T22: capacity returned after Stop expiry: {actions:?}"
+    );
+    // A capacity event is not an owner review. Keep the next Tick within
+    // the review budget, without letting it mask the preceding dispatch.
+    let tick = work(&mut kernel, KernelEvent::Tick, 121_001);
+    assert!(tick.is_empty() || (actions.is_empty() && tick == [cancel()]));
+    let report = status(&mut kernel, 121_001, ORIGINAL);
+    assert_eq!(report["phase"], "releasing");
+    let grace = report["deadlineMs"].as_u64().unwrap();
+    assert!((136_000..=136_001).contains(&grace), "{report}");
+    review_until(&mut kernel, 121_001, grace);
+    assert!(work(&mut kernel, KernelEvent::Tick, grace - 1).is_empty());
+    assert!(matches!(
+        work(&mut kernel, KernelEvent::Tick, grace).as_slice(),
+        [KernelAction::EndGeneration { .. }]
+    ));
+}
+
+#[test]
+fn review_r3_a5_old_create_unknown_is_not_health_loss_on_a_reused_id() {
+    let mut kernel = connected();
+    let launch = sync(&mut kernel, 0, vec![sandbox(ORIGINAL, Run)]);
+    let old = dispatched(&launch, ORIGINAL);
+    let running = |attempt| KernelEvent::ExecutorRunning {
+        id: ORIGINAL.into(),
+        attempt,
+        facts: json!({}),
+    };
+    assert!(work(&mut kernel, running(old), 1).is_empty());
+    assert_eq!(status(&mut kernel, 1, ORIGINAL)["phase"], "running");
+    let release = sync(&mut kernel, 2, vec![sandbox(ORIGINAL, Absent)]);
+    let stop = stop_attempt(&release, 120_002);
+    assert!(stop > old);
+    assert!(work(&mut kernel, proof(stop), 3).is_empty());
+    assert_eq!(status(&mut kernel, 3, ORIGINAL)["phase"], "absent");
+    let retired = sync(&mut kernel, 4, vec![sandbox(ORIGINAL, Forget)]);
+    assert!(
+        matches!(retired.as_slice(), [KernelAction::RetireSandboxReceipts { id, .. }] if id == ORIGINAL)
+    );
+    assert!(status(&mut kernel, 4, ORIGINAL).is_null());
+
+    let again = sync(&mut kernel, 5, vec![sandbox(ORIGINAL, Run)]);
+    let current = dispatched(&again, ORIGINAL);
+    assert!(current > stop);
+    assert!(work(&mut kernel, running(current), 6).is_empty());
+    let before = status(&mut kernel, 6, ORIGINAL);
+    assert_eq!(before["phase"], "running");
+    let stale = finished(
+        ORIGINAL,
+        old,
+        ExecutorOutcome::Unknown {
+            what: "earlier Create".into(),
+            inspection: "old execution".into(),
+            detail: None,
+        },
+    );
+    assert!(work(&mut kernel, stale, 7).is_empty());
+    assert_eq!(
+        status(&mut kernel, 7, ORIGINAL),
+        before,
+        "T16: stale Create replaced current health"
+    );
+}
+
 fn root(suffix: &str) -> FixtureRoot {
     let root =
         FixtureRoot(std::env::temp_dir().join(format!("recut-{}-{suffix}", std::process::id())));
@@ -493,6 +566,328 @@ fn runtime(root: &FixtureRoot, host: EpochCoordinator) -> ObjectExecutorRuntime 
         EPOCH.into(),
         staging,
     )
+}
+
+// One schedule point per side. Neither side supplies the verdict: the peer
+// must actually receive successor readiness and the matching ExactStop.
+pub(crate) struct ReconnectGate {
+    close: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    released: tokio::sync::Notify,
+    resume: std::sync::mpsc::Sender<()>,
+    wait: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl ReconnectGate {
+    pub(crate) fn missing_stop_receipt(&self) {
+        if let Some(close) = self.close.lock().unwrap().take() {
+            drop(close); // Drop the exchange response, forcing a real reconnect.
+            self.wait
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .expect("fixture: successor never entered readiness");
+            self.released.notify_one();
+        }
+    }
+
+    pub(crate) fn successor(&self) {
+        self.resume.send(()).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_r3_a6_reconnect_and_unreceipted_stop_both_finish() {
+    use crate::create_receipt_witness_tests::{
+        CorePeer, Reply, exchange, reconnect_fixture, status,
+    };
+    use tokio::time::timeout;
+
+    let root = root("reconnect");
+    let receipts = root.0.join("receipts");
+    let (host, _gateway, mut object) = reconnect_fixture(&receipts, &root.0).await;
+    let (close, held) = tokio::sync::oneshot::channel();
+    let mut lost_ack = Some(held);
+    let mut peer = CorePeer::start(move |seen, _| {
+        let observed = status(seen, ORIGINAL);
+        if observed.is_some_and(|s| s["phase"] == "failed") {
+            object["want"] = json!("absent");
+        }
+        if observed.is_some_and(|s| s["phase"] == "releasing")
+            && let Some(held) = lost_ack.take()
+        {
+            return Reply::Held(held, Value::Null);
+        }
+        let revision = if object["want"] == "run" { 1 } else { 2 };
+        exchange(seen, revision, std::slice::from_ref(&object))
+    })
+    .await;
+    let inputs = crate::tests::loopback_session_inputs(&root.0, &peer.url);
+    let mut store = ReceiptStore::open(
+        &receipts,
+        &root.0.join("unused-volumes"),
+        &inputs.rebuild_marker,
+        &inputs.selection_context,
+        host.physical_epoch(),
+    )
+    .unwrap();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let gate = Arc::new(ReconnectGate {
+        close: std::sync::Mutex::new(Some(close)),
+        released: tokio::sync::Notify::new(),
+        resume,
+        wait: std::sync::Mutex::new(wait),
+    });
+    store.reconnect_gate = Some(gate.clone());
+    let session = crate::run_sessions(
+        inputs,
+        host,
+        store,
+        None,
+        tokio::time::Instant::now() + crate::STARTUP_READINESS_HARD_LIMIT,
+    );
+    tokio::pin!(session);
+    let mut observe = async |successor: bool| {
+        loop {
+            let log = peer.seen();
+            if !successor
+                && log.iter().any(|s| {
+                    s.connection == 0
+                        && status(s, ORIGINAL).is_some_and(|e| e["phase"] == "releasing")
+                })
+            {
+                return;
+            }
+            if successor
+                && log
+                    .iter()
+                    .any(|s| s.connection == 1 && s.path.ends_with("/readiness"))
+                && log.iter().any(|s| {
+                    s.connection == 1
+                        && status(s, ORIGINAL).is_some_and(|e| {
+                            e["phase"] == "absent"
+                                && e["proof"]["kind"] == "exact_stop"
+                                && e["proof"]["incarnationId"] == ORIGINAL
+                        })
+                })
+            {
+                return;
+            }
+            tokio::select! {
+                result = &mut session => panic!("session ended: {}", result.unwrap_err()),
+                changed = peer.version.changed() => changed.unwrap(),
+            }
+        }
+    };
+    timeout(Duration::from_secs(8), observe(false))
+        .await
+        .expect("fixture: no running Stop");
+    let result = timeout(Duration::from_secs(4), observe(true)).await;
+    timeout(Duration::from_secs(1), gate.released.notified())
+        .await
+        .expect("fixture: Stop never resumed at successor readiness");
+    let log = peer.seen();
+    assert!(
+        result.is_ok(),
+        "A6: successor readiness={}, ExactStop={} during reconnect",
+        log.iter()
+            .any(|s| s.connection == 1 && s.path.ends_with("/readiness")),
+        log.iter().any(|s| s.connection == 1
+            && status(s, ORIGINAL).is_some_and(|e| e["proof"]["kind"] == "exact_stop"))
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn review_r3_a7_withdrawal_drops_partial_private_import_before_byte_two() {
+    use bytes::Bytes;
+    use sha2::{Digest, Sha256};
+    use std::future::poll_fn;
+    use tokio::time::timeout;
+
+    let root = root("partial");
+    let (host, _) = EpochCoordinator::collection_fixture(&root.0);
+    let mut runtime = runtime(&root, host);
+    let mut kernel = connected();
+    let id = "8".repeat(64);
+    let digest = format!("sha256:{:x}", Sha256::digest(b"xy"));
+    let object = |want| HostDesiredObject {
+        id: id.clone(),
+        kind: HostObjectKind::Transfer,
+        want,
+        spec: json!({
+            "operation":"import", "incarnationId":ORIGINAL, "sandboxId":ORIGINAL,
+            "attachmentGeneration":1, "slot":"runtime-credential", "relativePath":"private/input",
+            "entryKind":"file", "executable":false, "credentialSlot":true, "byteLength":2, "sha256":digest
+        }),
+    };
+    let (client, server) = tokio::io::duplex(8192);
+    // A one-byte window makes the peer's next credit a positive observation
+    // that the first byte reached the staging writer, not just the transport.
+    let (sender, connection) = h2::client::Builder::new()
+        .initial_window_size(1)
+        .handshake::<_, Bytes>(client)
+        .await
+        .unwrap();
+    let driver = tokio::spawn(connection);
+    let mut launch = sync(&mut kernel, 0, vec![object(Run)]);
+    let exec = dispatched(&launch, &id);
+    runtime.dispatch_action(launch.remove(0), Some("http://core:80"), Some(&sender));
+    let mut server = h2::server::handshake(server).await.unwrap();
+    let (request, mut respond) = timeout(Duration::from_secs(2), server.accept())
+        .await
+        .expect("no H2 import")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        request.uri().path(),
+        "/api/nanohost/transport/objects/bytes/import"
+    );
+    let peer = tokio::spawn(async move {
+        let _ = server.accept().await;
+    });
+    let mut request = request.into_body();
+    while let Some(chunk) = request.data().await {
+        chunk.unwrap();
+    }
+    let headers = http::Response::builder()
+        .header("content-type", "application/octet-stream")
+        .header("content-length", "2")
+        .header("x-openkit-object-id", &id)
+        .header("x-openkit-request-id", &id)
+        .header("x-openkit-incarnation-id", ORIGINAL)
+        .header("x-openkit-attachment-generation", "1")
+        .header("x-openkit-slot", "runtime-credential")
+        .header("x-openkit-relative-path", "private/input")
+        .header("x-openkit-entry-kind", "file")
+        .header("x-openkit-executable", "false")
+        .header("x-openkit-sha256", &digest)
+        .header("x-openkit-byte-length", "2")
+        .body(())
+        .unwrap();
+    let mut body = respond.send_response(headers, false).unwrap();
+    body.send_data(Bytes::from_static(b"x"), false).unwrap();
+    body.reserve_capacity(1);
+    let credit = timeout(Duration::from_secs(2), poll_fn(|cx| body.poll_capacity(cx)))
+        .await
+        .expect("first byte was not consumed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(credit, 1);
+    let mut withdrawal = sync(&mut kernel, 1, vec![object(Absent)]);
+    assert!(
+        matches!(withdrawal.as_slice(), [KernelAction::CancelAttempt { id: key, .. }] if key == &id)
+    );
+    runtime.dispatch_action(withdrawal.remove(0), None, None);
+
+    // The private stage belongs to the receiving future. Require its actual
+    // join AND peer-visible stream closure while the connection stays up.
+    let result = timeout(Duration::from_secs(2), async {
+        tokio::join!(runtime.recv(), poll_fn(|cx| body.poll_reset(cx)))
+    })
+    .await;
+    if result.is_err() {
+        let sent = body.send_data(Bytes::from_static(b"y"), true).is_ok();
+        let late = timeout(Duration::from_secs(2), runtime.recv()).await;
+        panic!(
+            "T13: import still live before byte two; second accepted={sent}, join after send={late:?}"
+        );
+    }
+    let (event, reset) = result.unwrap();
+    reset.expect("peer must see the import reset");
+    assert!(
+        !driver.is_finished() && !peer.is_finished(),
+        "cancelled the connection, not just the import"
+    );
+    let event = event.unwrap();
+    assert!(
+        matches!(&event, KernelEvent::ExecutorFinished { id: key, attempt, .. } if key == &id && *attempt == exec)
+    );
+    assert!(work(&mut kernel, event, 2).is_empty());
+    assert_eq!(status(&mut kernel, 2, &id)["phase"], "absent");
+    peer.abort();
+    driver.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn review_r3_a8_cancel_after_image_load_is_not_a_proved_clean_failure() {
+    use crate::image_acquisition::{oci_manifest_digest, test_oci_archive};
+    use crate::image_store::StoreLineage;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::AsyncWriteExt;
+
+    let root = root("load");
+    let (mut host, _) = EpochCoordinator::collection_fixture(&root.0);
+    let bytes = test_oci_archive(b"review-import");
+    let digest = oci_manifest_digest(&bytes).unwrap();
+    let archive = root.0.join("image.tar");
+    std::fs::write(&archive, bytes).unwrap();
+    host.image_executor_handle()
+        .image_store
+        .admit_oci_file(
+            &digest,
+            std::fs::File::open(archive).unwrap(),
+            StoreLineage::Registry(format!("ghcr.io/openkit/worker@{digest}")),
+            10,
+        )
+        .unwrap();
+
+    // Only the actual load can open this socket. Hold it across T12, then
+    // fail without certifying whether the backend committed the import.
+    let listener = tokio::net::UnixListener::bind(root.0.join("load.sock")).unwrap();
+    let backend = root.0.join("backend");
+    std::fs::write(
+        &backend,
+        r#"#!/usr/bin/env python3
+import os, socket, sys
+if sys.argv[1:] != ['image', 'load']:
+    sys.exit(1)
+with socket.socket(socket.AF_UNIX) as channel:
+    channel.settimeout(5)
+    channel.connect(os.path.join(os.path.dirname(__file__), 'load.sock'))
+    channel.recv(1)
+sys.exit(1)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&backend, std::fs::Permissions::from_mode(0o700)).unwrap();
+    host.fixture_image_probe(backend);
+    let mut runtime = runtime(&root, host);
+    let mut kernel = connected();
+    let image = HostDesiredObject {
+        id: "acquire".into(),
+        kind: HostObjectKind::Image,
+        want: Run,
+        spec: json!({"operation":"acquire", "imageReference":digest}),
+    };
+    let mut launch = sync(&mut kernel, 0, vec![image]);
+    let attempt = dispatched(&launch, "acquire");
+    runtime.dispatch_action(launch.remove(0), None, None);
+    let (mut load, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .expect("backend did not enter image load")
+        .unwrap();
+    review_until(&mut kernel, 0, 900_000);
+    let mut actions = work(&mut kernel, KernelEvent::Tick, 900_000);
+    assert!(
+        matches!(actions.as_slice(), [KernelAction::CancelAttempt { id, .. }] if id == "acquire")
+    );
+    runtime.dispatch_action(actions.remove(0), None, None);
+    load.write_all(b"x").await.unwrap();
+    let joined = tokio::time::timeout(Duration::from_secs(3), runtime.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&joined, KernelEvent::ExecutorFinished { id, attempt: got, .. } if id == "acquire" && *got == attempt)
+    );
+    assert!(work(&mut kernel, joined, 900_001).is_empty());
+    let report = status(&mut kernel, 900_001, "acquire");
+    assert_eq!(
+        report["phase"], "unknown",
+        "T12 after backend contact: {report}"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -115,6 +115,8 @@ pub(crate) struct ReceiptStore {
     directory: File,
     _lock: File,
     identity: StoreIdentity,
+    #[cfg(test)]
+    pub(crate) reconnect_gate: Option<std::sync::Arc<crate::release_recut_tests::ReconnectGate>>,
 }
 
 impl ReceiptStore {
@@ -213,6 +215,8 @@ impl ReceiptStore {
             directory,
             _lock: lock,
             identity,
+            #[cfg(test)]
+            reconnect_gate: None,
         };
         if is_missing(&root.join(IDENTITY))? {
             store.write_identity(store.identity.clone())?;
@@ -351,7 +355,13 @@ impl ReceiptStore {
                     Some(CreateOutcome::EffectFailed { .. }) => Err(invalid()),
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                #[cfg(test)]
+                if let Some(gate) = &self.reconnect_gate {
+                    gate.missing_stop_receipt();
+                }
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
     }

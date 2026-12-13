@@ -761,6 +761,8 @@ async fn run_sessions(
     let inspection_state = coordinator.inspection_state();
     let file_staging_root = coordinator.file_staging_root().to_path_buf();
     let coordinator = Arc::new(Mutex::new(coordinator));
+    #[cfg(test)]
+    let reconnect_gate = receipt_store.reconnect_gate.clone();
     let receipt_store = Arc::new(Mutex::new(receipt_store));
     let kernel_origin = tokio::time::Instant::now();
     let mut kernel = HostKernel::new(2, 0);
@@ -866,6 +868,10 @@ async fn run_sessions(
         let session_result = nanocore_session::scope_member_failure(
             member_failure.clone(),
             Box::pin(async {
+            #[cfg(test)]
+            if reconnect_after.is_some() && let Some(gate) = &reconnect_gate {
+                gate.successor();
+            }
             if let Err(reason) =
                 EpochCoordinator::capture_readiness_inventory(&coordinator, &receipt_store).await
             {
