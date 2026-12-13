@@ -1164,7 +1164,6 @@ async fn run_sessions(
                             |started| epoch_evidence::record_fence_started_at(&rebuild_marker, started),
                         )?;
                     }
-                    route_projection.bind(authority, sender.clone()).await;
                     let connect_ms = kernel_origin.elapsed().as_millis() as u64;
                     let connect_actions = kernel.decide(
                         KernelEvent::SessionConnected {
@@ -1196,6 +1195,9 @@ async fn run_sessions(
                         .await?;
                         last_exchange_at = tokio::time::Instant::now();
                     }
+                    // Bind resident Harness and capability route projection after the initial
+                    // reconnect object exchange reconciles this connection generation (R2).
+                    route_projection.bind(authority, sender.clone()).await;
                     let mut review_tick = tokio::time::interval(OBJECT_EXCHANGE_TICK_INTERVAL);
                     review_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
