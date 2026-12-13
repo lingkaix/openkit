@@ -6842,12 +6842,7 @@ mod tests {
         serde_json::to_vec(&value).unwrap()
     }
 
-    fn json_delivery(body: &str) -> crate::workspace_collect::WorkspaceCollectDelivery {
-        crate::workspace_collect::WorkspaceCollectDelivery::Json {
-            request_id: collect_request_id(),
-            body: body.as_bytes().to_vec(),
-        }
-    }
+
 
     fn candidate_delivery(body: Vec<u8>) -> crate::workspace_collect::WorkspaceCollectDelivery {
         let pair = |tree: &str, manifest: &str| crate::workspace_collect::SnapshotPair {
@@ -6875,17 +6870,9 @@ mod tests {
         )
     }
 
-    struct CollectExchange {
-        poll_body: Vec<u8>,
-        poll_status: StatusCode,
-        result: CollectResultScript,
-        stream_window: u32,
-        frame: u32,
-    }
-
     #[derive(Clone, Copy)]
     enum CollectResultScript {
-        None,
+        ChecksOnly,
         NoContent,
         NonemptyNoContent,
         EarlyReject,
@@ -6903,35 +6890,19 @@ mod tests {
         result_headers: Vec<(String, String)>,
     }
 
-    async fn drive_collect(
-        exchange: CollectExchange,
-        submit: Option<crate::workspace_collect::WorkspaceCollectDelivery>,
+    async fn collect_transport(
+        result_script: CollectResultScript, window: u32, frame: u32,
     ) -> (
-        Result<Option<PolledEffectCommand>, OuterSessionFailure>,
-        Option<Result<(), OuterSessionFailure>>,
-        CollectObserved,
-    ) {
-        drive_collect_dispatch(exchange, submit, None).await
-    }
-
-    async fn drive_collect_dispatch(
-        exchange: CollectExchange,
-        mut submit: Option<crate::workspace_collect::WorkspaceCollectDelivery>,
-        coordinator: Option<&mut crate::epoch_coordinator::EpochCoordinator>,
-    ) -> (
-        Result<Option<PolledEffectCommand>, OuterSessionFailure>,
-        Option<Result<(), OuterSessionFailure>>,
-        CollectObserved,
+        h2::client::SendRequest<Bytes>,
+        tokio::task::JoinHandle<Result<(), h2::Error>>,
+        tokio::task::JoinHandle<CollectObserved>,
     ) {
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
-        let poll_body = exchange.poll_body.clone();
-        let poll_status = exchange.poll_status;
-        let result_script = exchange.result;
         let server = tokio::spawn(async move {
             let mut connection = h2::server::Builder::new()
-                .initial_window_size(exchange.stream_window)
+                .initial_window_size(window)
                 .initial_connection_window_size(2 * 1024 * 1024)
-                .max_frame_size(exchange.frame)
+                .max_frame_size(frame)
                 .handshake(server_io)
                 .await
                 .expect("collect server handshake");
@@ -6941,43 +6912,32 @@ mod tests {
                 result_body: Vec::new(),
                 result_headers: Vec::new(),
             };
-            let (request, mut respond) = connection
-                .accept()
-                .await
-                .expect("poll stream")
-                .expect("poll");
-            observed.paths.push(request.uri().path().to_string());
-            let mut body = request.into_body();
-            while let Some(chunk) = body.data().await {
-                let chunk = chunk.expect("poll body");
-                body.flow_control()
-                    .release_capacity(chunk.len())
-                    .expect("poll window");
+            let (mut request, mut respond) = connection.accept().await.unwrap().unwrap();
+            assert_eq!(request.method(), Method::POST);
+            if request.uri().path() == "/api/nanohost/transport/objects/bytes/collect-checks" {
+                let mut body = request.into_body();
+                let bytes = crate::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                    &mut connection, &mut body, false,
+                ).await.unwrap().unwrap();
+                let request_body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let id = request_body["objectId"].as_str().unwrap();
+                assert_eq!(request_body, serde_json::json!({"objectId":id}));
+                let checks = serde_json::json!({
+                    "runtimeEnv":[], "loopbackDigests":["0123456789abcdef".repeat(4), "fedcba9876543210".repeat(4)]
+                });
+                let response = Response::builder().status(200).header("x-openkit-object-id", id).body(()).unwrap();
+                respond.send_response(response, false).unwrap()
+                    .send_data(Bytes::from(serde_json::to_vec(&checks).unwrap()), true).unwrap();
+                observed.paths.push("collect-checks".to_owned());
+                if matches!(result_script, CollectResultScript::ChecksOnly) {
+                    assert!(connection.accept().await.transpose().unwrap().is_none());
+                    return observed;
+                }
+                (request, respond) = connection.accept().await.unwrap().unwrap();
+                assert_eq!(request.headers()["x-openkit-object-id"], id);
             }
-            let response = Response::builder()
-                .status(poll_status)
-                .body(())
-                .expect("poll response");
-            {
-                let mut response_body = respond.send_response(response, false).expect("poll send");
-                response_body
-                    .send_data(Bytes::from(poll_body), true)
-                    .expect("poll bytes");
-            }
-            if matches!(result_script, CollectResultScript::None) {
-                while connection
-                    .accept()
-                    .await
-                    .transpose()
-                    .expect("idle connection")
-                    .is_some()
-                {}
-                return observed;
-            }
-            let Some(accepted) = connection.accept().await else {
-                return observed;
-            };
-            let (request, mut respond) = accepted.expect("result stream");
+            assert_eq!(request.method(), Method::POST);
+            assert_eq!(request.uri().path(), "/api/nanohost/transport/objects/bytes/collect");
             observed.paths.push(request.uri().path().to_string());
             for (name, value) in request.headers() {
                 if let Ok(text) = value.to_str() {
@@ -6998,7 +6958,7 @@ mod tests {
                         )
                         .unwrap();
                     drop(respond);
-                    while connection.accept().await.is_some() {}
+                    assert!(connection.accept().await.is_none());
                     return observed;
                 }
                 CollectResultScript::CloseBeforeBody => return observed,
@@ -7055,141 +7015,37 @@ mod tests {
             }
             drop(acknowledgement);
             drop(respond);
-            while connection
-                .accept()
-                .await
-                .transpose()
-                .expect("result connection")
-                .is_some()
-            {}
+            assert!(connection.accept().await.transpose().unwrap().is_none());
             observed
         });
-        let (mut sender, connection) = h2::client::Builder::new()
-            .max_frame_size(exchange.frame)
+        let (sender, mut connection) = h2::client::Builder::new()
+            .max_frame_size(frame)
             .initial_window_size(1024 * 1024)
             .handshake(client_io)
             .await
             .expect("collect client handshake");
-        let mut connection = std::pin::pin!(connection);
-        let mut connection_open = true;
-        let mut drive = |context: &mut std::task::Context<'_>| {
-            if connection_open && std::future::Future::poll(connection.as_mut(), context).is_ready()
-            {
-                connection_open = false;
-            }
-        };
-        let mut cursor = 11usize;
-        let staging_root = std::env::temp_dir();
-        let polled = {
-            let poll_future = poll_effect_command(
-                "http://nanocore.test",
-                &mut sender,
-                &mut cursor,
-                false,
-                &staging_root,
-            );
-            tokio::pin!(poll_future);
-            tokio::time::timeout(
-                std::time::Duration::from_secs(8),
-                std::future::poll_fn(|context| {
-                    let started = poll_future.as_mut().poll(context);
-                    drive(context);
-                    if started.is_ready() {
-                        started
-                    } else {
-                        poll_future.as_mut().poll(context)
-                    }
-                }),
-            )
-            .await
-            .expect("collect poll stalled")
-        };
-        let mut dispatched_command = None;
-        if let Some(coordinator) = coordinator {
-            let received = polled.as_ref().unwrap().as_ref().unwrap();
-            assert!(received.file_data.is_none());
-            let mut command = PolledEffectCommand {
-                kind: received.kind,
-                request_id: received.request_id.clone(),
-                origin_physical_epoch: None,
-                input: received.input.clone(),
-                trace_context: opentelemetry::Context::new(),
-                file_data: None,
-                admission_failure: None,
-            };
-            submit = match crate::execute_effect_command(coordinator, &mut command).unwrap() {
-                crate::ExecutedEffectResult::WorkspaceCollect(delivery) => Some(delivery),
-                _ => panic!("wrong dispatcher result"),
-            };
-            assert_eq!(command.input, serde_json::json!({}));
-            dispatched_command = Some(command);
-        }
-        let submitted = if let Some(delivery) = submit {
-            let command = dispatched_command.unwrap_or(PolledEffectCommand {
-                kind: RuntimeEffectKind::CollectWorkspace,
-                request_id: collect_request_id(),
-                origin_physical_epoch: None,
-                input: serde_json::json!({}),
-                trace_context: opentelemetry::Context::new(),
-                file_data: None,
-                admission_failure: None,
-            });
-            let outcome = {
-                let submit_future = submit_workspace_collect_result(
-                    "http://nanocore.test",
-                    &mut sender,
-                    &command,
-                    &delivery,
-                );
-                tokio::pin!(submit_future);
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(8),
-                    std::future::poll_fn(|context| {
-                        let started = submit_future.as_mut().poll(context);
-                        drive(context);
-                        if started.is_ready() {
-                            started
-                        } else {
-                            submit_future.as_mut().poll(context)
-                        }
-                    }),
-                )
-                .await
-                .expect("collect result stalled")
-            };
-            let mut pending = Some((
-                command,
-                crate::ExecutedEffectResult::WorkspaceCollect(delivery),
-            ));
-            if let Err(failure) = &outcome {
-                crate::clear_pending_after_failure(&mut pending, failure);
-                assert!(
-                    pending.is_none(),
-                    "collection result survived its failed physical attempt"
-                );
-            }
-            Some(outcome)
-        } else {
-            None
-        };
+        // Apply the peer's advertised window before the first candidate DATA.
+        let mut ping = connection.ping_pong().unwrap();
+        let driver = tokio::spawn(connection);
+        ping.ping(h2::Ping::opaque()).await.unwrap();
+        (sender, driver, server)
+    }
+
+    async fn drive_collect(
+        script: CollectResultScript, window: u32, frame: u32, bytes: Vec<u8>,
+    ) -> (Result<(), &'static str>, CollectObserved) {
+        let (mut sender, driver, server) = collect_transport(script, window, frame).await;
+        let delivery = candidate_delivery(bytes);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(8),
+            upload_transfer_collect_candidate("http://nanocore.test", &mut sender,
+                &collect_request_id(), &delivery),
+        ).await.expect("collect delivery stalled");
         drop(sender);
-        let _ = std::future::poll_fn(|context| {
-            drive(context);
-            std::task::Poll::Ready(())
-        })
-        .await;
-        let mut server = server;
-        let observed = tokio::time::timeout(
-            std::time::Duration::from_secs(4),
-            std::future::poll_fn(|context| {
-                drive(context);
-                std::future::Future::poll(std::pin::Pin::new(&mut server), context)
-            }),
-        )
-        .await
-        .expect("collect server stalled")
-        .expect("collect server");
-        (polled, submitted, observed)
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(4), server)
+            .await.expect("collect server stalled").unwrap();
+        let _ = driver.await.unwrap();
+        assert_eq!(observed.paths.len(), 1);
+        (outcome, observed)
     }
 
     #[tokio::test]
@@ -7212,128 +7068,26 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn h1_r12_poll_accepts_an_additive_command_and_rejects_bad_core() {
-        let (polled, _, observed) = drive_collect(
-            CollectExchange {
-                poll_body: collect_command_body(true),
-                poll_status: StatusCode::OK,
-                result: CollectResultScript::None,
-                stream_window: 1024 * 1024,
-                frame: 256 * 1024,
-            },
-            None,
-        )
-        .await;
-        let command = polled.expect("additive command").expect("command present");
-        assert_eq!(command.kind, RuntimeEffectKind::CollectWorkspace);
-        assert_eq!(command.request_id, collect_request_id());
-        assert_eq!(
-            observed.paths,
-            vec!["/api/nanohost/transport/effects/workspace.collect"]
-        );
-        let typed = crate::workspace_collect::validate_collect_command(&collect_command_body(true))
-            .unwrap();
-        let plain =
-            crate::workspace_collect::validate_collect_command(&collect_command_body(false))
-                .unwrap();
+    #[test]
+    fn h1_r12_collect_accepts_additive_input_and_rejects_missing_or_duplicate_fields() {
+        use crate::workspace_collect::validate_collect_command;
+        let typed = validate_collect_command(&collect_command_body(true)).unwrap();
+        let plain = validate_collect_command(&collect_command_body(false)).unwrap();
         assert!(typed == plain);
-
-        let (missing, _, _) = drive_collect(
-            CollectExchange {
-                poll_body: br#"{"workSlot":"slotA"}"#.to_vec(),
-                poll_status: StatusCode::OK,
-                result: CollectResultScript::None,
-                stream_window: 64 * 1024,
-                frame: 16 * 1024,
-            },
-            None,
-        )
-        .await;
-        match missing {
-            Err(error) => assert_eq!(error.reason(), "workspace.collect command invalid"),
-            Ok(_) => panic!("missing core was accepted"),
-        }
-
-        let mut duplicate = collect_command_body(false);
-        let text = String::from_utf8(duplicate.split_off(0)).unwrap();
-        let text = text.replacen(
-            "\"workSlot\"",
-            "\"workSlot\":\"slotA\",\"work\\u0053lot\"",
-            1,
+        assert!(validate_collect_command(br#"{"workSlot":"slotA"}"#).is_err());
+        let duplicate = String::from_utf8(collect_command_body(false)).unwrap().replacen(
+            r#""workSlot""#, r#""workSlot":"slotA","work\u0053lot""#, 1,
         );
-        duplicate = text.into_bytes();
-        let (duplicated, _, _) = drive_collect(
-            CollectExchange {
-                poll_body: duplicate,
-                poll_status: StatusCode::OK,
-                result: CollectResultScript::None,
-                stream_window: 64 * 1024,
-                frame: 16 * 1024,
-            },
-            None,
-        )
-        .await;
-        match duplicated {
-            Err(error) => assert_eq!(error.reason(), "workspace.collect command invalid"),
-            Ok(_) => panic!("duplicate core was accepted"),
-        }
+        assert!(validate_collect_command(duplicate.as_bytes()).is_err());
     }
 
     #[tokio::test]
     async fn h1_r12_result_bytes_headers_window_and_chunk_limit() {
-        let json = format!(
-            r#"{{"requestId":"{}","outcome":"no_new_head","unstable":false}}"#,
-            collect_request_id()
-        );
-        let (polled, submitted, observed) = drive_collect(
-            CollectExchange {
-                poll_body: collect_command_body(false),
-                poll_status: StatusCode::OK,
-                result: CollectResultScript::NoContent,
-                stream_window: 65_535,
-                frame: 16 * 1024,
-            },
-            Some(json_delivery(&json)),
-        )
-        .await;
-        assert!(polled.expect("poll").is_some());
-        submitted.unwrap().expect("json result");
-        assert_eq!(
-            observed.paths,
-            vec![
-                "/api/nanohost/transport/effects/workspace.collect",
-                "/api/nanohost/transport/effects/workspace.collect/result",
-            ]
-        );
-        assert_eq!(observed.result_body, json.as_bytes());
-        assert!(
-            observed
-                .result_headers
-                .iter()
-                .any(|(name, value)| name == "content-type" && value == "application/json")
-        );
-        assert!(
-            !observed
-                .result_headers
-                .iter()
-                .any(|(name, _)| name == "x-openkit-request-id")
-        );
-
         let body = vec![0x5au8; 200 * 1024];
-        let (polled, submitted, observed) = drive_collect(
-            CollectExchange {
-                poll_body: collect_command_body(false),
-                poll_status: StatusCode::OK,
-                result: CollectResultScript::NoContent,
-                stream_window: 1024 * 1024,
-                frame: 256 * 1024,
-            },
-            Some(candidate_delivery(body.clone())),
-        )
-        .await;
-        assert!(polled.expect("candidate poll").is_some());
-        submitted.unwrap().expect("candidate result");
+        let (submitted, observed) = drive_collect(
+            CollectResultScript::NoContent, 1024 * 1024, 256 * 1024, body.clone(),
+        ).await;
+        submitted.expect("candidate result");
         assert_eq!(observed.result_body, body);
         assert!(
             observed
@@ -7406,22 +7160,15 @@ mod tests {
             assert_eq!(values.len(), 1, "{name}");
             assert_eq!(values[0].1, expected, "{name}");
         }
-        assert_eq!(observed.paths.len(), 2);
+        assert_eq!(observed.paths.len(), 1);
+        assert!(observed.result_headers.iter().any(|(name, value)|
+            name == "x-openkit-object-id" && value == &collect_request_id()));
 
         let modest = vec![0x11u8; 200 * 1024];
-        let (polled, submitted, observed) = drive_collect(
-            CollectExchange {
-                poll_body: collect_command_body(false),
-                poll_status: StatusCode::OK,
-                result: CollectResultScript::NoContent,
-                stream_window: 1024,
-                frame: 16 * 1024,
-            },
-            Some(candidate_delivery(modest.clone())),
-        )
-        .await;
-        assert!(polled.expect("window poll").is_some());
-        submitted.unwrap().expect("small window");
+        let (submitted, observed) = drive_collect(
+            CollectResultScript::NoContent, 1024, 16 * 1024, modest.clone(),
+        ).await;
+        submitted.expect("small window");
         assert_eq!(observed.result_body, modest);
         assert!(
             observed
@@ -7439,128 +7186,51 @@ mod tests {
 
     #[tokio::test]
     async fn h1_r2_lost_result_points_are_not_resubmitted() {
-        let lost = json_delivery(&format!(
-            r#"{{"requestId":"{}","outcome":"credential_hit"}}"#,
-            collect_request_id()
-        ));
         for script in [
             CollectResultScript::CloseBeforeBody,
             CollectResultScript::CloseAfterOneChunk,
             CollectResultScript::CloseAfterBody,
         ] {
-            let (_polled, submitted, _) = drive_collect(
-                CollectExchange {
-                    poll_body: collect_command_body(false),
-                    poll_status: StatusCode::OK,
-                    result: script,
-                    stream_window: 1024,
-                    frame: 16 * 1024,
-                },
-                Some(lost.clone()),
-            )
-            .await;
-            let failure = submitted.unwrap().expect_err("lost delivery");
-            assert_eq!(failure.disposition(), OuterSessionDisposition::Reconnect);
-            assert_eq!(
-                failure.reason(),
-                "workspace collect result delivery uncertain"
-            );
-            assert!(clear_lost_effect_result(
-                RuntimeEffectKind::CollectWorkspace
-            ));
+            let lost = vec![0xab; 200 * 1024];
+            let (failure, observed) = drive_collect(script, 1024, 16 * 1024, lost.clone()).await;
+            assert!(failure.is_err());
+            match script {
+                CollectResultScript::CloseBeforeBody => assert!(observed.result_body.is_empty()),
+                CollectResultScript::CloseAfterOneChunk => {
+                    assert!(!observed.result_body.is_empty());
+                    assert!(observed.result_body.len() < lost.len());
+                }
+                CollectResultScript::CloseAfterBody => assert_eq!(observed.result_body, lost),
+                _ => unreachable!(),
+            }
         }
-
-        let fresh = format!(
-            r#"{{"requestId":"{}","outcome":"no_new_head","unstable":false}}"#,
-            collect_request_id()
-        );
-        let (polled, submitted, observed) = drive_collect(
-            CollectExchange {
-                poll_body: collect_command_body(false),
-                poll_status: StatusCode::OK,
-                result: CollectResultScript::NoContent,
-                stream_window: 64 * 1024,
-                frame: 16 * 1024,
-            },
-            Some(json_delivery(&fresh)),
-        )
-        .await;
-        assert!(polled.expect("new request poll").is_some());
-        submitted.unwrap().expect("new request");
-        assert_eq!(
-            observed.paths[0],
-            "/api/nanohost/transport/effects/workspace.collect"
-        );
-        assert_ne!(observed.result_body, lost.body());
-        assert_eq!(observed.result_body, fresh.as_bytes());
+        let fresh = vec![0x42; 4096];
+        let (sent, observed) = drive_collect(
+            CollectResultScript::NoContent, 65536, 16384, fresh.clone(),
+        ).await;
+        sent.unwrap();
+        assert_eq!(observed.result_body, fresh);
     }
 
     #[tokio::test]
     async fn h1_r12_rejection_and_reset_fail_the_result() {
-        let delivery = json_delivery(&format!(
-            r#"{{"requestId":"{}","outcome":"effect_failed"}}"#,
-            collect_request_id()
-        ));
-        let (_polled, submitted, _) = drive_collect(
-            CollectExchange {
-                poll_body: collect_command_body(false),
-                poll_status: StatusCode::OK,
-                result: CollectResultScript::Status(StatusCode::BAD_REQUEST),
-                stream_window: 64 * 1024,
-                frame: 16 * 1024,
-            },
-            Some(delivery.clone()),
-        )
-        .await;
-        let rejected = submitted.unwrap().expect_err("rejected result");
-        assert_eq!(rejected.disposition(), OuterSessionDisposition::Terminal);
-        assert_eq!(rejected.reason(), "workspace collect result rejected");
-
-        let (_polled, submitted, _) = drive_collect(
-            CollectExchange {
-                poll_body: collect_command_body(false),
-                poll_status: StatusCode::OK,
-                result: CollectResultScript::Reset,
-                stream_window: 64 * 1024,
-                frame: 16 * 1024,
-            },
-            Some(delivery),
-        )
-        .await;
-        let reset = submitted.unwrap().expect_err("reset result");
-        assert_eq!(reset.disposition(), OuterSessionDisposition::Reconnect);
-        assert_eq!(
-            reset.reason(),
-            "workspace collect result delivery uncertain"
-        );
+        let (rejected, _) = drive_collect(
+            CollectResultScript::Status(StatusCode::BAD_REQUEST), 65536, 16384, vec![1; 256],
+        ).await;
+        assert_eq!(rejected, Err("transfer.collect candidate upload rejected"));
+        let (reset, _) = drive_collect(CollectResultScript::Reset, 65536, 16384, vec![1; 256]).await;
+        assert!(reset.is_err());
+        assert_ne!(reset, rejected);
     }
 
     #[tokio::test]
     async fn h1_r3_nonempty_ack_and_early_rejection_with_blocked_capacity() {
-        for (script, window) in [
-            (CollectResultScript::NonemptyNoContent, 65536),
-            (CollectResultScript::EarlyReject, 0),
+        for (script, window, expected) in [
+            (CollectResultScript::NonemptyNoContent, 65536, "transfer.collect candidate non-empty ack rejected"),
+            (CollectResultScript::EarlyReject, 0, "transfer.collect candidate rejected early"),
         ] {
-            let (_, submitted, observed) = drive_collect(
-                CollectExchange {
-                    poll_body: collect_command_body(false),
-                    poll_status: StatusCode::OK,
-                    result: script,
-                    stream_window: window,
-                    frame: 16384,
-                },
-                Some(candidate_delivery(vec![0x12; 200000])),
-            )
-            .await;
-            let failure = submitted
-                .unwrap()
-                .expect_err("invalid acknowledgement cannot accept candidate");
-            assert_eq!(
-                failure.disposition(),
-                OuterSessionDisposition::Terminal,
-                "window {window}: {}",
-                failure.reason()
-            );
+            let (result, observed) = drive_collect(script, window, 16384, vec![0x12; 200000]).await;
+            assert_eq!(result, Err(expected));
             if window == 0 {
                 assert!(observed.result_body.is_empty());
             }
@@ -7931,66 +7601,95 @@ mod tests {
                 .is_err()
         );
     }
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn h1_r3_real_poll_dispatch_collector_and_sender() {
-        use crate::epoch_coordinator::EpochCoordinator;
+    async fn collect_object(
+        runtime: &mut crate::object_executors::ObjectExecutorRuntime,
+        id: &str,
+        spec: serde_json::Value,
+        sender: Option<&h2::client::SendRequest<Bytes>>,
+    ) -> crate::host_kernel::ExecutorOutcome {
+        use crate::host_kernel::{KernelAction, KernelEvent};
+        runtime.dispatch_action(KernelAction::StartObject {
+            id: id.to_string(), kind: crate::object_contract::HostObjectKind::Transfer,
+            spec, attempt: 1, deadline_ms: 300_000,
+        }, Some("http://nanocore.test"), sender);
+        let event = tokio::time::timeout(std::time::Duration::from_secs(8), runtime.recv())
+            .await.expect("collection stalled").unwrap();
+        let KernelEvent::ExecutorFinished { id: actual, attempt: 1, outcome } = event else {
+            panic!("unexpected event: {event:?}")
+        };
+        assert_eq!(actual, id);
+        outcome
+    }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn h1_r3_real_object_dispatch_collector_and_sender() {
+        use crate::epoch_coordinator::EpochCoordinator;
+        use crate::host_kernel::ExecutorOutcome;
+        use serde_json::json;
         let root = std::env::temp_dir().join(format!("openkit-h1-dispatch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let (mut coordinator, worktree) =
-            EpochCoordinator::admitted_collection_fixture(&root).await;
+        let (coordinator, worktree) = EpochCoordinator::admitted_collection_fixture(&root).await;
+        let mut runtime = crate::create_receipt_witness_tests::executors(
+            &root, &root.join("receipts"), coordinator,
+        );
         std::fs::write(worktree.join("a"), b"base").unwrap();
-        let mut input: serde_json::Value =
-            serde_json::from_slice(&collect_command_body(false)).unwrap();
-        input["sandboxId"] = serde_json::json!(EpochCoordinator::COLLECTION_FIXTURE_ID);
-        input["mode"] = serde_json::json!("baseline");
-        input["acceptedBase"] = serde_json::Value::Null;
-        input["previousHead"] = serde_json::Value::Null;
-        input["checkValues"]["runtimeEnv"] = serde_json::json!([]);
-        let exchange = |input: &serde_json::Value, result| CollectExchange {
-            poll_body: serde_json::to_vec(input).unwrap(),
-            poll_status: StatusCode::OK,
-            result,
-            stream_window: 1024,
-            frame: 256 * 1024,
+        let sandbox = EpochCoordinator::COLLECTION_FIXTURE_ID;
+        let mut spec = json!({
+            "operation":"collect", "incarnationId":sandbox, "sandboxId":sandbox,
+            "mode":"baseline", "storageRef":"storage-one", "scopeDigest":format!("sha256:{}", "b".repeat(64)),
+            "attachmentGeneration":1, "workSlot":"slotA", "collectionId":"collect.1",
+            "acceptedBase":null, "lastCaptured":null, "hasCredentialChecks":true,
+            "attemptNonce":"baseline",
+        });
+        let baseline_id = collect_request_id();
+        let (sender, driver, server) = collect_transport(
+            CollectResultScript::ChecksOnly, 1024, 256 * 1024,
+        ).await;
+        let event = collect_object(&mut runtime, &baseline_id, spec.clone(), Some(&sender)).await;
+        drop(sender);
+        assert_eq!(server.await.unwrap().paths, ["collect-checks"]);
+        driver.await.unwrap().unwrap();
+        let ExecutorOutcome::Succeeded { result: baseline } = event else {
+            panic!("baseline failed: {event:?}")
         };
-        let (_, submitted, observed) = drive_collect_dispatch(
-            exchange(&input, CollectResultScript::NoContent),
-            None,
-            Some(&mut coordinator),
-        )
-        .await;
-        submitted.unwrap().unwrap();
-        let baseline: serde_json::Value = serde_json::from_slice(&observed.result_body).unwrap();
         assert_eq!(baseline["outcome"], "baseline");
+        assert_eq!(baseline["requestId"], baseline_id);
         assert_eq!(baseline.as_object().unwrap().len(), 3);
         let base = baseline["head"].clone();
-        input["mode"] = serde_json::json!("capture");
-        input["acceptedBase"] = base.clone();
-        input["previousHead"] = base.clone();
-        input["requestId"] = serde_json::json!("cd".repeat(32));
-        input["collectionId"] = serde_json::json!("capture-1");
+        spec["mode"] = json!("capture");
+        spec["acceptedBase"] = base.clone();
+        spec["lastCaptured"] = base.clone();
+        spec["collectionId"] = json!("capture-1");
+        spec["attemptNonce"] = json!("first");
         std::fs::write(worktree.join("a"), vec![0x41; 200 * 1024]).unwrap();
-        let (_, submitted, lost) = drive_collect_dispatch(
-            exchange(&input, CollectResultScript::CloseAfterOneChunk),
-            None,
-            Some(&mut coordinator),
-        )
-        .await;
-        assert_eq!(
-            submitted.unwrap().unwrap_err().disposition(),
-            OuterSessionDisposition::Reconnect
-        );
+        let (sender, driver, server) = collect_transport(
+            CollectResultScript::CloseAfterOneChunk, 1024, 256 * 1024,
+        ).await;
+        let lost = collect_object(&mut runtime, &"cd".repeat(32), spec.clone(), Some(&sender)).await;
+        assert!(matches!(lost, ExecutorOutcome::Failed { .. } | ExecutorOutcome::Unknown { .. }));
+        drop(sender);
+        let lost = server.await.unwrap();
         assert!(!lost.result_body.is_empty());
-        input["requestId"] = serde_json::json!("ef".repeat(32));
-        input["collectionId"] = serde_json::json!("capture-2");
-        let (_, submitted, observed) = drive_collect_dispatch(
-            exchange(&input, CollectResultScript::NoContent),
-            None,
-            Some(&mut coordinator),
-        )
-        .await;
-        submitted.unwrap().unwrap();
+        let _ = driver.await.unwrap();
+
+        spec["collectionId"] = json!("capture-2");
+        spec["attemptNonce"] = json!("second");
+        let (sender, driver, server) = collect_transport(
+            CollectResultScript::NoContent, 1024, 256 * 1024,
+        ).await;
+        let id = "ef".repeat(32);
+        let outcome = collect_object(&mut runtime, &id, spec, Some(&sender)).await;
+        drop(sender);
+        let observed = server.await.unwrap();
+        driver.await.unwrap().unwrap();
+        let ExecutorOutcome::Succeeded { result } = outcome else {
+            panic!("fresh candidate failed: {outcome:?}")
+        };
+        assert_eq!(result["outcome"], "candidate");
+        assert_eq!(result["requestId"], id);
+        assert_eq!(result["byteLength"], observed.result_body.len());
+        assert_eq!(result["sha256"], format!("sha256:{:x}", Sha256::digest(&observed.result_body)));
+        assert_eq!(result["acceptedBase"], base);
         let header = |name| {
             let values = observed
                 .result_headers
@@ -8028,7 +7727,7 @@ mod tests {
                 .windows(b"diff --git".len())
                 .any(|window| window == b"diff --git")
         );
-        drop(coordinator);
+        drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test(start_paused = true)]
@@ -8049,58 +7748,65 @@ mod tests {
         let driver = tokio::spawn(async move {
             let _ = connection.await;
         });
-        let command = PolledEffectCommand {
-            kind: RuntimeEffectKind::CollectWorkspace,
-            request_id: collect_request_id(),
-            origin_physical_epoch: None,
-            input: serde_json::json!({}),
-            trace_context: opentelemetry::Context::new(),
-            file_data: None,
-            admission_failure: None,
-        };
         let delivery = candidate_delivery(vec![0x41; 200 * 1024]);
         let start = tokio::time::Instant::now();
-        let result = submit_workspace_collect_result(
-            "http://nanocore.test",
-            &mut sender,
-            &command,
-            &delivery,
-        )
-        .await;
-        assert_eq!(
-            tokio::time::Instant::now().duration_since(start),
-            std::time::Duration::from_secs(120)
-        );
-        let failure = result.unwrap_err();
-        assert_eq!(failure.disposition(), OuterSessionDisposition::Reconnect);
-        let mut pending = Some((
-            command,
-            crate::ExecutedEffectResult::WorkspaceCollect(delivery),
-        ));
-        crate::clear_pending_after_failure(&mut pending, &failure);
-        assert!(pending.is_none());
+        let result = upload_transfer_collect_candidate(
+            "http://nanocore.test", &mut sender, &collect_request_id(), &delivery,
+        ).await;
+        assert_eq!(tokio::time::Instant::now().duration_since(start),
+            std::time::Duration::from_secs(120));
+        assert_eq!(result, Err("transfer.collect candidate upload timed out"));
         driver.abort();
         server.abort();
     }
 
+    async fn collect_checks_reply(
+        status: u16, id: String, bytes: Vec<u8>,
+    ) -> Result<serde_json::Value, &'static str> {
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server_io).await.unwrap();
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            assert_eq!(request.uri().path(), "/api/nanohost/transport/objects/bytes/collect-checks");
+            let mut body = request.into_body();
+            let request_bytes = crate::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                &mut connection, &mut body, false,
+            ).await.unwrap().unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&request_bytes).unwrap(),
+                serde_json::json!({"objectId":collect_request_id()}));
+            let response = Response::builder().status(status).header("x-openkit-object-id", id)
+                .body(()).unwrap();
+            respond.send_response(response, false).unwrap().send_data(Bytes::from(bytes), true).unwrap();
+            assert!(connection.accept().await.transpose().unwrap().is_none());
+        });
+        let (mut sender, client) = h2::client::handshake(client_io).await.unwrap();
+        let driver = tokio::spawn(client);
+        let checks = fetch_transfer_collect_checks(
+            "http://nanocore.test", &mut sender, &collect_request_id(),
+        ).await;
+        drop(sender);
+        server.await.unwrap();
+        driver.await.unwrap().unwrap();
+        checks
+    }
+
     #[tokio::test]
-    async fn h1_r3_control_size_boundary_runs_through_polling() {
-        let mut body = collect_command_body(false);
-        body.resize(
-            crate::sandbox_bridge::NANOHOST_CONTROL_IN_FLIGHT_BYTES,
-            b' ',
-        );
-        let exchange = |body| CollectExchange {
-            poll_body: body,
-            poll_status: StatusCode::OK,
-            result: CollectResultScript::None,
-            stream_window: 1024 * 1024,
-            frame: 256 * 1024,
-        };
-        let (at, _, _) = drive_collect(exchange(body.clone()), None).await;
-        assert!(at.unwrap().is_some());
+    async fn b2_r8_collect_checks_missing_after_restart_or_wrong_object_refuse_delivery() {
+        let valid = br#"{"runtimeEnv":[],"loopbackDigests":[]}"#.to_vec();
+        assert_eq!(collect_checks_reply(409, collect_request_id(), valid.clone()).await,
+            Err("transfer.collect checks rejected"));
+        assert_eq!(collect_checks_reply(200, "cd".repeat(32), valid).await,
+            Err("transfer.collect checks object id mismatch"));
+    }
+
+    #[tokio::test]
+    async fn h1_r3_control_size_boundary_runs_through_collect_checks() {
+        let expected = serde_json::json!({"runtimeEnv":[],"loopbackDigests":[]});
+        let mut body = serde_json::to_vec(&expected).unwrap();
+        body.resize(256 * 1024, b' ');
+        assert_eq!(collect_checks_reply(200, collect_request_id(), body.clone()).await.unwrap(), expected);
         body.push(b' ');
-        let (over, _, _) = drive_collect(exchange(body), None).await;
-        assert!(over.is_err());
+        assert_eq!(collect_checks_reply(200, collect_request_id(), body).await,
+            Err("transfer.collect checks exceeded bound"));
     }
 }
