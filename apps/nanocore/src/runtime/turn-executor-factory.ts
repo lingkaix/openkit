@@ -111,13 +111,18 @@ import {
   NativeThreadLoginSchema,
 } from '../storage/native-thread-login.js';
 import { hasParticipantLaunchOriginalCommit } from '../storage/sandbox-participant-native.js';
-import { readSandboxTurnAdmission, releasedPreT1Bind } from '../storage/sandbox-turn-admission.js';
+import {
+  readParticipantRunReservation,
+  readSandboxTurnAdmission,
+  releasedPreT1Bind,
+} from '../storage/sandbox-turn-admission.js';
 import type { SandboxTurnAdmission } from '../storage/sandbox-turn-admission-codecs.js';
 import type { StorageResult } from '../storage/storage-owner.js';
 import { readWorkObservations } from '../storage/work-observations.js';
 import {
   readQueuedSandboxTurn,
   readThreadResumeProof,
+  reconstructDurableHarnessSessionSelection,
 } from '../storage/work-turn-admission-read.js';
 import { nativeProductMetadataScope } from '../storage/workspace-file-records.js';
 import { readWorkspaceTaskForTurn } from '../storage/workspace-task-native.js';
@@ -2718,6 +2723,24 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (!sharedHarness || !binding || binding.bindingCompatibilityKey !== expectedSessionKey) {
       throw new Error('NanoHost restart binding is missing or incompatible.');
     }
+    const durableReservation = this.readNanoHost(({ sqlite }) =>
+      readParticipantRunReservation(sqlite, attemptId)
+    );
+    let restoredNativeResume: WorkerGovernanceNativeResume | null = null;
+    if (durableReservation) {
+      const wsDb = openAdmittedWorkspaceReadDb(
+        this.coreDb.dataRoot,
+        environmentPackage.scope.workspaceId
+      );
+      try {
+        restoredNativeResume = reconstructDurableHarnessSessionSelection(
+          wsDb,
+          durableReservation
+        ).resume;
+      } finally {
+        wsDb.sqlite.close();
+      }
+    }
     this.sessions.set(environmentPackage.snapshotId, {
       bindingCompatibilityKey: expectedSessionKey,
       harnessHandleId: binding.harnessHandleId,
@@ -2730,7 +2753,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       harnessInstanceId: sharedHarness.harnessInstanceId,
       identity,
       attemptId: attemptId,
-      nativeResume: null,
+      nativeResume: restoredNativeResume,
       sessionPlan: null,
       harnessLoginSelection: null,
       nativeSessionReusable: false,
@@ -7209,6 +7232,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           'The active Thread Login has no current native binding; inspection is required.'
         );
       this.requireRc2ParticipantAdmission(session, false);
+      if (session.sessionPlan?.mode === 'bind') {
+        throw new Error('NanoHost BIND plan requires its exact live resident binding.');
+      }
       if (
         this.readNanoHost(({ sqlite }) =>
           hasParticipantLaunchOriginalCommit(sqlite, session.environmentPackage.scope.launchId)
@@ -7217,6 +7243,45 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         throw new Error(
           'Participant run reservation cannot reuse an existing or closed launch identity.'
         );
+      }
+      if (beforeRun && session.sessionPlan) {
+        const preflightAttempt = requireSchedulerExecutionAttempt(this.coreDb, session.attemptId);
+        const durableOriginal = this.readNanoHost(({ sqlite }) =>
+          readParticipantRunReservation(sqlite, preflightAttempt.attemptId)
+        );
+        if (!durableOriginal) {
+          const preflightSelected = {
+            agentId: session.environmentPackage.agent.agentId,
+            runtimeKind: session.environmentPackage.agent.runtimeKind,
+            adapter: session.sharedHarness.adapterId,
+          };
+          const preflightSnapshot = readQueuedSandboxTurn(
+            beforeRun.workspaceDb.sqlite,
+            preflightAttempt,
+            () =>
+              selectThreadSessionPlan(
+                preflightAttempt.threadId,
+                preflightSelected,
+                beforeRun.workspaceDb,
+                null
+              )
+          );
+          if (!preflightSnapshot) {
+            throw new Error('Sandbox run reservation requires its original Queued Turn.');
+          }
+          const preflightPlan = preflightSnapshot.observed;
+          if (preflightPlan.mode === 'refuse') {
+            throw new Error(preflightPlan.message);
+          }
+          if (
+            preflightPlan.mode !== session.sessionPlan.mode ||
+            !isDeepStrictEqual(preflightPlan.observedBasis, session.sessionPlan.observedBasis) ||
+            preflightPlan.requestedSession !== session.sessionPlan.requestedSession ||
+            preflightPlan.sourceReportRunId !== session.sessionPlan.sourceReportRunId
+          ) {
+            throw new Error('Sandbox run reservation resume selection changed after preparation.');
+          }
+        }
       }
       await openNanoHostHarnessHandle(this.harnessWriter(), {
         nativeEnvironment: session.environmentPackage.runtime.environment
@@ -7268,7 +7333,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               launchId: session.environmentPackage.scope.launchId,
               harnessHandleId: session.harnessHandleId,
               effectiveSetupGeneration: 1,
-              resume: session.nativeResume,
+              resume:
+                session.sessionPlan?.mode === 'resume'
+                  ? {
+                      locator: session.sessionPlan.resumeSource.id,
+                      digest: session.sessionPlan.resumeSource.nativeHandleDigest,
+                    }
+                  : session.sessionPlan
+                    ? null
+                    : session.nativeResume,
               threadId: session.environmentPackage.scope.threadId,
               workspaceId: session.environmentPackage.scope.workspaceId,
             },
@@ -7311,6 +7384,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     } else {
       if (deliverRuntimeFiles)
         throw new Error('Mounted credential delivery requires a new NanoHost child.');
+      if (
+        session.sessionPlan &&
+        (session.sessionPlan.mode !== 'bind' ||
+          session.sessionPlan.residentLaunchId !== session.environmentPackage.scope.launchId ||
+          binding.nativeHandleDigest !== session.sessionPlan.resumeSource.nativeHandleDigest)
+      ) {
+        throw new Error('NanoHost resident AgentSession does not match its prepared BIND plan.');
+      }
       await copyNanoHostMeasuredHarnessIdentity(this.harnessWriter(), {
         harnessHandleId: session.harnessHandleId,
         imageDigest: session.sharedHarness.sandbox.imageDigest,
@@ -11776,102 +11857,131 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         };
         let original: SandboxTurnAdmission | undefined;
         if (beforeRun) {
-          const selectedTarget = {
-            agentId: session.environmentPackage.agent.agentId,
-            runtimeKind: session.environmentPackage.agent.runtimeKind,
-            adapter: session.sharedHarness.adapterId,
-          };
-          const liveResident: ThreadBindResident | null =
-            operation === 'session.inspect'
-              ? (() => {
-                  const activeBinding = session.sharedHarness.bindings.get(
-                    session.environmentPackage.scope.launchId
-                  );
-                  const storageBinding = this.readNanoHost((owner) =>
-                    getWorkerStorageBindingForSandbox(owner, {
-                      sandboxBindingRef: session.sharedHarness.sandbox.sandboxBindingRef,
-                    })
-                  );
-                  return {
-                    launchId: session.environmentPackage.scope.launchId,
-                    runId: session.attemptId,
-                    agentId: session.environmentPackage.agent.agentId,
-                    nativeHandleDigest: activeBinding?.nativeHandleDigest ?? null,
-                    retainedStorage:
-                      storageBinding?.state === 'attached' && storageBinding.currentWorkSlotRef
-                        ? {
-                            storageRef: storageBinding.storageRef,
-                            workSlotRef: storageBinding.currentWorkSlotRef,
-                            attachmentGeneration: storageBinding.attachmentGeneration,
-                          }
-                        : null,
-                  };
-                })()
-              : null;
-          const snapshot = readQueuedSandboxTurn(beforeRun.workspaceDb.sqlite, attempt, () =>
-            selectThreadSessionPlan(
-              attempt.threadId,
-              selectedTarget,
-              beforeRun.workspaceDb,
-              liveResident
-            )
+          const durableReservation = this.readNanoHost(({ sqlite }) =>
+            readParticipantRunReservation(sqlite, attempt.attemptId)
           );
-          const workspace = readWorkspaceLifecycle(this.coreDb.sqlite, attempt.workspaceId);
-          if (!snapshot || workspace?.state !== 'active' || workspace.generation === null)
-            throw new Error('Sandbox run reservation requires its original Queued Turn.');
-          const { observed: currentPlan, ...selection } = snapshot;
-          if (currentPlan.mode === 'refuse') {
-            throw new Error(currentPlan.message);
-          }
-          if (session.sessionPlan) {
+          if (durableReservation) {
+            const { participantId: _retainedParticipantId, ...durableAdmission } =
+              durableReservation;
+            const rebuilt = reconstructDurableHarnessSessionSelection(
+              beforeRun.workspaceDb.sqlite,
+              durableAdmission
+            );
+            const expectedResume =
+              operation === 'session.open' ? ((body.resume as unknown) ?? null) : null;
             if (
-              currentPlan.mode !== session.sessionPlan.mode ||
-              !isDeepStrictEqual(currentPlan.observedBasis, session.sessionPlan.observedBasis) ||
-              currentPlan.requestedSession !== session.sessionPlan.requestedSession ||
-              currentPlan.sourceReportRunId !== session.sessionPlan.sourceReportRunId
+              rebuilt.operation !== operation ||
+              !isDeepStrictEqual(expectedResume, rebuilt.resume) ||
+              durableAdmission.operationId !== command.operationId ||
+              durableAdmission.sequence !== command.sequence ||
+              durableAdmission.claimDigest !==
+                commandInputHash({ body: command.body, participantClaim })
             ) {
+              throw new Error(
+                'Participant run reservation conflicts with its durable original operation.'
+              );
+            }
+            original = durableAdmission;
+          } else {
+            const selectedTarget = {
+              agentId: session.environmentPackage.agent.agentId,
+              runtimeKind: session.environmentPackage.agent.runtimeKind,
+              adapter: session.sharedHarness.adapterId,
+            };
+            const liveResident: ThreadBindResident | null =
+              operation === 'session.inspect'
+                ? (() => {
+                    const activeBinding = session.sharedHarness.bindings.get(
+                      session.environmentPackage.scope.launchId
+                    );
+                    const storageBinding = this.readNanoHost((owner) =>
+                      getWorkerStorageBindingForSandbox(owner, {
+                        sandboxBindingRef: session.sharedHarness.sandbox.sandboxBindingRef,
+                      })
+                    );
+                    return {
+                      launchId: session.environmentPackage.scope.launchId,
+                      runId: session.attemptId,
+                      agentId: session.environmentPackage.agent.agentId,
+                      nativeHandleDigest: activeBinding?.nativeHandleDigest ?? null,
+                      retainedStorage:
+                        storageBinding?.state === 'attached' && storageBinding.currentWorkSlotRef
+                          ? {
+                              storageRef: storageBinding.storageRef,
+                              workSlotRef: storageBinding.currentWorkSlotRef,
+                              attachmentGeneration: storageBinding.attachmentGeneration,
+                            }
+                          : null,
+                    };
+                  })()
+                : null;
+            const snapshot = readQueuedSandboxTurn(beforeRun.workspaceDb.sqlite, attempt, () =>
+              selectThreadSessionPlan(
+                attempt.threadId,
+                selectedTarget,
+                beforeRun.workspaceDb,
+                liveResident
+              )
+            );
+            const workspace = readWorkspaceLifecycle(this.coreDb.sqlite, attempt.workspaceId);
+            if (!snapshot || workspace?.state !== 'active' || workspace.generation === null)
+              throw new Error('Sandbox run reservation requires its original Queued Turn.');
+            const { observed: currentPlan, ...selection } = snapshot;
+            if (currentPlan.mode === 'refuse') {
+              throw new Error(currentPlan.message);
+            }
+            if (session.sessionPlan) {
+              if (
+                currentPlan.mode !== session.sessionPlan.mode ||
+                !isDeepStrictEqual(currentPlan.observedBasis, session.sessionPlan.observedBasis) ||
+                currentPlan.requestedSession !== session.sessionPlan.requestedSession ||
+                currentPlan.sourceReportRunId !== session.sessionPlan.sourceReportRunId
+              ) {
+                throw new Error(
+                  'Sandbox run reservation resume selection changed after preparation.'
+                );
+              }
+            }
+            if (operation === 'session.open') {
+              const matchesPreparedResume =
+                currentPlan.mode === 'fresh'
+                  ? session.nativeResume === null
+                  : currentPlan.mode === 'resume' &&
+                    session.nativeResume !== null &&
+                    currentPlan.resumeSource.id === session.nativeResume.locator &&
+                    currentPlan.resumeSource.nativeHandleDigest === session.nativeResume.digest &&
+                    currentPlan.requestedSession ===
+                      `sha256:${currentPlan.resumeSource.nativeHandleDigest}`;
+              if (!matchesPreparedResume)
+                throw new Error(
+                  'Sandbox run reservation resume selection changed after preparation.'
+                );
+            } else if (currentPlan.mode !== 'bind') {
               throw new Error(
                 'Sandbox run reservation resume selection changed after preparation.'
               );
             }
+            original = {
+              requestedSession: currentPlan.requestedSession,
+              sourceReportRunId: currentPlan.sourceReportRunId,
+              expectedThreadRevision: selection.expectedThreadRevision,
+              expectedTurnRevision: selection.expectedTurnRevision,
+              workspaceId: attempt.workspaceId,
+              dbGeneration: workspace.generation,
+              threadId: attempt.threadId,
+              turnId: attempt.turnId,
+              attemptId: attempt.attemptId,
+              incarnationId: session.sharedHarness.sandbox.sandboxRuntimeId,
+              harnessInstanceId: session.harnessInstanceId,
+              bindingId: session.harnessHandleId,
+              harnessKind: session.sharedHarness.adapterId,
+              operationId: command.operationId,
+              sequence: command.sequence,
+              claimDigest: commandInputHash({ body: command.body, participantClaim }),
+              deadlineAt: new Date(pending.deadlineUnixMs).toISOString(),
+              kind: operation === 'session.open' ? 'join' : 'bind',
+            };
           }
-          if (operation === 'session.open') {
-            const matchesPreparedResume =
-              currentPlan.mode === 'fresh'
-                ? session.nativeResume === null
-                : currentPlan.mode === 'resume' &&
-                  session.nativeResume !== null &&
-                  currentPlan.resumeSource.id === session.nativeResume.locator &&
-                  currentPlan.resumeSource.nativeHandleDigest === session.nativeResume.digest &&
-                  selection.requestedSession ===
-                    `sha256:${currentPlan.resumeSource.nativeHandleDigest}`;
-            if (!matchesPreparedResume)
-              throw new Error(
-                'Sandbox run reservation resume selection changed after preparation.'
-              );
-          } else if (
-            currentPlan.mode !== 'bind' ||
-            selection.requestedSession !== currentPlan.requestedSession
-          ) {
-            throw new Error('Sandbox run reservation resume selection changed after preparation.');
-          }
-          original = {
-            ...selection,
-            workspaceId: attempt.workspaceId,
-            dbGeneration: workspace.generation,
-            threadId: attempt.threadId,
-            turnId: attempt.turnId,
-            attemptId: attempt.attemptId,
-            incarnationId: session.sharedHarness.sandbox.sandboxRuntimeId,
-            harnessInstanceId: session.harnessInstanceId,
-            bindingId: session.harnessHandleId,
-            harnessKind: session.sharedHarness.adapterId,
-            operationId: command.operationId,
-            sequence: command.sequence,
-            claimDigest: commandInputHash({ body: command.body, participantClaim }),
-            deadlineAt: new Date(pending.deadlineUnixMs).toISOString(),
-            kind: operation === 'session.open' ? 'join' : 'bind',
-          };
           try {
             await queueNanoHostHarnessOperation(
               this.coreDb,

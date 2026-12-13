@@ -1558,10 +1558,32 @@ export function queueNanoHostHarnessOperation(
   try {
     const harness = requireHarness(owner, input.harnessInstanceId);
     const run = input.runAdmission;
+    const matchesRunAdmissionResume = (
+      original: SandboxTurnAdmission,
+      commandBody: Record<string, unknown>
+    ): boolean => {
+      const resume = commandBody.resume as
+        | { readonly locator?: string; readonly digest?: string }
+        | null
+        | undefined;
+      if (original.kind === 'join') {
+        if (resume == null) {
+          return original.requestedSession === null;
+        }
+        return (
+          typeof resume.digest === 'string' &&
+          typeof resume.locator === 'string' &&
+          resume.locator.length > 0 &&
+          resume.locator !== commandBody.launchId &&
+          original.requestedSession === `sha256:${resume.digest}` &&
+          original.sourceReportRunId !== null
+        );
+      }
+      return original.requestedSession !== null && original.sourceReportRunId !== null;
+    };
     if (run?.phase === 'reserve') {
       const { original } = run;
       const { command } = input.prepared;
-      const resume = command.body.resume as { readonly digest?: string } | null | undefined;
       if (
         !owner.sqlite.inTransaction ||
         original.operationId !== command.operationId ||
@@ -1571,9 +1593,7 @@ export function queueNanoHostHarnessOperation(
         original.harnessKind !== harness.adapter_id ||
         original.bindingId !== command.body.harnessHandleId ||
         input.operation !== (original.kind === 'join' ? 'session.open' : 'session.inspect') ||
-        (original.kind === 'join' &&
-          resume != null &&
-          (!resume.digest || original.requestedSession !== `sha256:${resume.digest}`)) ||
+        !matchesRunAdmissionResume(original, command.body) ||
         !input.participantClaim ||
         input.participantClaim.attemptId !== original.attemptId ||
         commandInputHash({ body: command.body, participantClaim: input.participantClaim }) !==
@@ -1661,7 +1681,11 @@ export function queueNanoHostHarnessOperation(
           throw new Error('Participant reservation does not own its unique live harness.');
         return command.sequence;
       }
-      if (!readSandboxTurnAdmission(owner.sqlite, original) || input.participantClaim)
+      if (
+        !readSandboxTurnAdmission(owner.sqlite, original) ||
+        input.participantClaim ||
+        !matchesRunAdmissionResume(original, command.body)
+      )
         throw new Error('Harness launch has no retained participant run reservation.');
     } else if (input.participantClaim) {
       if (input.operation !== 'session.open' || !owner.sqlite.inTransaction)

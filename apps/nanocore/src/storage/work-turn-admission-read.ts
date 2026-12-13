@@ -62,8 +62,12 @@ export function readQueuedSandboxTurn<T = undefined>(
     const binding = parseRecordObject(thread.recordJson).threadBinding as
       | ThreadBindingFact
       | undefined;
+    if (binding && binding.sessionRef === null && binding.priorRunReport != null) {
+      throw new Error('The Thread binding has a priorRunReport without a sessionRef.');
+    }
     return {
       requestedSession: binding?.sessionRef ?? null,
+      sourceReportRunId: binding?.priorRunReport?.runId ?? null,
       expectedThreadRevision: thread.revision,
       expectedTurnRevision: turn.revision,
       ...(observe ? { observed: observed as T } : {}),
@@ -200,6 +204,95 @@ export function readThreadContinuitySnapshot(
       proof,
     };
   });
+}
+
+/** Rebuilds the exact session.open/session.inspect selection strictly from durable facts, never mutable Thread pointers. */
+export function reconstructDurableHarnessSessionSelection(
+  source: Database.Database | WorkspaceDb,
+  reservation: SandboxTurnAdmission
+):
+  | {
+      readonly kind: 'join';
+      readonly operation: 'session.open';
+      readonly resume: null;
+      readonly source: null;
+    }
+  | {
+      readonly kind: 'join';
+      readonly operation: 'session.open';
+      readonly resume: { readonly locator: string; readonly digest: string };
+      readonly source: ReturnType<typeof readThreadResumeProofByRunId>;
+    }
+  | {
+      readonly kind: 'bind';
+      readonly operation: 'session.inspect';
+      readonly resume: null;
+      readonly source: ReturnType<typeof readThreadResumeProofByRunId>;
+    } {
+  const sqlite = resumeProofSqlite(source, reservation.workspaceId);
+  if (reservation.kind === 'bind') {
+    if (reservation.requestedSession === null || reservation.sourceReportRunId === null) {
+      throw new Error('Participant BIND reservation lacks durable source report evidence.');
+    }
+    const proof = readThreadResumeProofByRunId(
+      sqlite,
+      reservation.workspaceId,
+      reservation.threadId,
+      reservation.sourceReportRunId
+    );
+    if (
+      proof.sessionRef !== reservation.requestedSession ||
+      proof.harnessKind !== reservation.harnessKind ||
+      proof.incarnationId !== reservation.incarnationId ||
+      proof.harnessInstanceId !== reservation.harnessInstanceId ||
+      proof.bindingId !== reservation.bindingId
+    ) {
+      throw new Error('Participant BIND reservation disagrees with its durable source report.');
+    }
+    return {
+      kind: 'bind',
+      operation: 'session.inspect',
+      resume: null,
+      source: proof,
+    };
+  }
+  if (reservation.requestedSession === null) {
+    if (reservation.sourceReportRunId !== null) {
+      readThreadResumeProofByRunId(
+        sqlite,
+        reservation.workspaceId,
+        reservation.threadId,
+        reservation.sourceReportRunId
+      );
+    }
+    return {
+      kind: 'join',
+      operation: 'session.open',
+      resume: null,
+      source: null,
+    };
+  }
+  if (reservation.sourceReportRunId === null) {
+    throw new Error('Participant resume reservation lacks its durable source report run.');
+  }
+  const proof = readThreadResumeProofByRunId(
+    sqlite,
+    reservation.workspaceId,
+    reservation.threadId,
+    reservation.sourceReportRunId
+  );
+  if (
+    proof.sessionRef !== reservation.requestedSession ||
+    proof.harnessKind !== reservation.harnessKind
+  ) {
+    throw new Error('Participant resume reservation disagrees with its durable source report.');
+  }
+  return {
+    kind: 'join',
+    operation: 'session.open',
+    resume: { locator: proof.launchId, digest: proof.nativeHandleDigest },
+    source: proof,
+  };
 }
 
 /** The deciding Native cleanup reads absence of this exact T1 on the admitted Workspace. */
