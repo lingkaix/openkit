@@ -19,7 +19,11 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb, serverStoragePath } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { beginSandboxStopInTransaction } from '../storage/sandbox-stop-atomic.js';
+import {
+  mutateAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
@@ -264,12 +268,33 @@ async function admitAttachmentFixture(
       reserveWorkerStorageAttachment(coreDb, input, owner),
     activate: (input: Parameters<typeof activateWorkerStorageAttachment>[1]) =>
       activateWorkerStorageAttachment(coreDb, input, owner),
-    release: (input: Parameters<typeof releaseWorkerStorageAttachment>[1]) =>
-      releaseWorkerStorageAttachment(
+    release: (input: Parameters<typeof releaseWorkerStorageAttachment>[1]) => {
+      // The current release owner requires the stop-atomic proof: the admitted Sandbox first
+      // records its Stop, then the release carries the verified cleanup proof.
+      if (input.sandboxBindingRef) {
+        mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+          const row = sqlite
+            .prepare(
+              'SELECT sandbox_runtime_id AS sandboxRuntimeId, lifecycle_state AS lifecycleState FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?'
+            )
+            .get(input.sandboxBindingRef) as
+            | { readonly sandboxRuntimeId: string; readonly lifecycleState: string }
+            | undefined;
+          if (row && row.lifecycleState !== 'stopping' && row.lifecycleState !== 'stopped') {
+            beginSandboxStopInTransaction(sqlite, {
+              sandboxRuntimeId: row.sandboxRuntimeId,
+              stopRequestId: `fixture-stop-${row.sandboxRuntimeId}`,
+              timestamp: NOW,
+            });
+          }
+        });
+      }
+      return releaseWorkerStorageAttachment(
         coreDb,
-        input,
+        { ...input, proofKind: 'stopped_ack', workspaceCleanupReadbackVerified: true },
         requireTestNanoHostOwner(coreDb).releaseIdleSandboxStorage
-      ),
+      );
+    },
   };
 }
 
@@ -1392,22 +1417,23 @@ describe('Worker storage bindings', () => {
       expect(() =>
         selectWorkerStorageBinding(bindingDb(coreDb), { ...selection(unknown) })
       ).toThrow('storage is fenced');
+      // A9 / V2: a fenced terminal Lost Volume never returns to idle. Its release refuses and
+      // the association stays unknown; reclaiming the capacity takes a fresh Volume.
+      await expect(
+        releaseWorkerStorageAttachment(
+          coreDb,
+          {
+            attachmentGeneration: unknown.attachmentGeneration,
+            cleanupProved: true,
+            expectedRevision: unknown.revision,
+            storageRef: unknown.storageRef,
+          },
+          owner.workerStorageBinding
+        )
+      ).rejects.toThrow('Worker storage is not releasable');
       expect(
-        // A fenced association has no current Sandbox. Its proved release posts through the
-        // owner's post-decision transition writer, as the factory cleanup does.
-        (
-          await releaseWorkerStorageAttachment(
-            coreDb,
-            {
-              attachmentGeneration: unknown.attachmentGeneration,
-              cleanupProved: true,
-              expectedRevision: unknown.revision,
-              storageRef: unknown.storageRef,
-            },
-            owner.workerStorageBinding
-          )
-        ).state
-      ).toBe('idle');
+        getWorkerStorageBinding(bindingDb(coreDb), { storageRef: unknown.storageRef })
+      ).toMatchObject({ state: 'unknown' });
 
       await expect(
         markWorkerStoragePurgePending(

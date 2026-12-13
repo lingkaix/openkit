@@ -51,6 +51,7 @@ import {
 } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import { beginSandboxStopInTransaction } from '../storage/sandbox-stop-atomic.js';
 import {
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
@@ -98,6 +99,56 @@ interface Fixture {
 
 const openDbs: CoreDb[] = [];
 const cleanupRoots: string[] = [];
+/**
+ * Releases a fixture attachment to idle through the current stop-atomic proof owner:
+ * the admitted Sandbox first records its Stop, then the release carries the verified cleanup proof.
+ */
+async function releaseFixtureStorageToIdle(
+  coreDb: CoreDb,
+  release: Parameters<typeof releaseWorkerStorageAttachment>[2],
+  input: {
+    readonly attachmentGeneration: number;
+    readonly expectedRevision: number;
+    readonly sandboxBindingRef: string;
+    readonly storageRef: string;
+  }
+) {
+  const sandboxRow = readAdmittedTestNanoHost(
+    coreDb,
+    (sqlite) =>
+      sqlite
+        .prepare(
+          'SELECT sandbox_runtime_id AS sandboxRuntimeId, lifecycle_state AS lifecycleState FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?'
+        )
+        .get(input.sandboxBindingRef) as
+        | { readonly sandboxRuntimeId: string; readonly lifecycleState: string }
+        | undefined
+  );
+  if (!sandboxRow) throw new Error('Fixture attachment did not admit its Sandbox.');
+  if (sandboxRow.lifecycleState !== 'stopping' && sandboxRow.lifecycleState !== 'stopped') {
+    mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+      beginSandboxStopInTransaction(sqlite, {
+        sandboxRuntimeId: sandboxRow.sandboxRuntimeId,
+        stopRequestId: `fixture-stop-${sandboxRow.sandboxRuntimeId}`,
+        timestamp: NOW,
+      });
+    });
+  }
+  return releaseWorkerStorageAttachment(
+    coreDb,
+    {
+      attachmentGeneration: input.attachmentGeneration,
+      cleanupProved: true,
+      expectedRevision: input.expectedRevision,
+      proofKind: 'stopped_ack',
+      sandboxBindingRef: input.sandboxBindingRef,
+      storageRef: input.storageRef,
+      workspaceCleanupReadbackVerified: true,
+    },
+    release
+  );
+}
+
 const attachmentOwners = new Map<string, AdmittedWorkerStorageAttachment>();
 
 /**
@@ -214,17 +265,12 @@ async function createFixture(
     owner
   );
   const nativeOwner = (await openAdmittedTestNanoHost(coreDb)).value.owner;
-  const binding = await releaseWorkerStorageAttachment(
-    coreDb,
-    {
-      attachmentGeneration: attached.attachmentGeneration,
-      cleanupProved: true,
-      expectedRevision: attached.revision,
-      sandboxBindingRef: 'sandbox_binding_1',
-      storageRef: reserved.storageRef,
-    },
-    nativeOwner.releaseIdleSandboxStorage
-  );
+  const binding = await releaseFixtureStorageToIdle(coreDb, nativeOwner.releaseIdleSandboxStorage, {
+    attachmentGeneration: attached.attachmentGeneration,
+    expectedRevision: attached.revision,
+    sandboxBindingRef: 'sandbox_binding_1',
+    storageRef: reserved.storageRef,
+  });
   const runtimeEffects: WorkerEnvironmentRuntimeEffects = {
     inspectImage: vi.fn(),
     inspectStorage: async ({ authorize, binding: current }) => {
@@ -1089,17 +1135,12 @@ describe('Worker environment operations', () => {
           },
           attachment
         );
-        return releaseWorkerStorageAttachment(
-          fixture.coreDb,
-          {
-            attachmentGeneration: attached.attachmentGeneration,
-            cleanupProved: true,
-            expectedRevision: attached.revision,
-            sandboxBindingRef: 'purge_revision_race',
-            storageRef: attached.storageRef,
-          },
-          owner.releaseIdleSandboxStorage
-        );
+        return releaseFixtureStorageToIdle(fixture.coreDb, owner.releaseIdleSandboxStorage, {
+          attachmentGeneration: attached.attachmentGeneration,
+          expectedRevision: attached.revision,
+          sandboxBindingRef: 'purge_revision_race',
+          storageRef: attached.storageRef,
+        });
       });
       const decisions = admittedWorkerStoragePurgeDecisions(fixture.coreDb, owner);
       const markPending = vi.fn(async (input: Parameters<typeof decisions.markPending>[0]) => {
@@ -1295,7 +1336,7 @@ describe('Worker environment operations', () => {
   });
 
   it.each([
-    ['held', 'retained', 'idle'],
+    ['held', 'unknown', 'unknown'],
     ['lost', 'unknown', 'unknown'],
     ['partial', 'unknown', 'unknown'],
     ['foreign refusal', 'unknown', 'unknown'],
@@ -1477,16 +1518,15 @@ describe('Worker environment operations', () => {
       owner
     );
     const nativeOwner = currentAdmittedTestNanoHostOwner(fixture.coreDb)!;
-    const siblingBefore = await releaseWorkerStorageAttachment(
+    const siblingBefore = await releaseFixtureStorageToIdle(
       fixture.coreDb,
+      nativeOwner.releaseIdleSandboxStorage,
       {
         attachmentGeneration: siblingReserved.attachmentGeneration,
-        cleanupProved: true,
         expectedRevision: siblingReserved.revision + 1,
         sandboxBindingRef: 'sandbox-binding-sibling',
         storageRef: siblingReserved.storageRef,
-      },
-      nativeOwner.releaseIdleSandboxStorage
+      }
     );
 
     const decisions = admittedWorkerStoragePurgeDecisions(fixture.coreDb, nativeOwner);
@@ -2187,16 +2227,15 @@ describe('HP28 pending Worker environment purge recovery', () => {
       owner
     );
     const nativeOwner = currentAdmittedTestNanoHostOwner(fixture.coreDb)!;
-    const secondIdle = await releaseWorkerStorageAttachment(
+    const secondIdle = await releaseFixtureStorageToIdle(
       fixture.coreDb,
+      nativeOwner.releaseIdleSandboxStorage,
       {
         attachmentGeneration: secondAttached.attachmentGeneration,
-        cleanupProved: true,
         expectedRevision: secondAttached.revision,
         sandboxBindingRef: 'sandbox_hp28_second',
         storageRef: secondReserved.storageRef,
-      },
-      nativeOwner.releaseIdleSandboxStorage
+      }
     );
 
     const context = { actor: fixture.actor, workspaceId: fixture.workspaceId };
@@ -2461,16 +2500,15 @@ describe('HP28 pending Worker environment purge recovery', () => {
         },
         owner
       );
-      const idleWithInactive = await releaseWorkerStorageAttachment(
+      const idleWithInactive = await releaseFixtureStorageToIdle(
         fixture.coreDb,
+        nativeOwner.releaseIdleSandboxStorage,
         {
           attachmentGeneration: attached2.attachmentGeneration,
-          cleanupProved: true,
           expectedRevision: attached2.revision,
           sandboxBindingRef: `sandbox_hp28_${defect}`,
           storageRef: reserved2.storageRef,
-        },
-        nativeOwner.releaseIdleSandboxStorage
+        }
       );
       expect(idleWithInactive.targets).toEqual(
         expect.arrayContaining([

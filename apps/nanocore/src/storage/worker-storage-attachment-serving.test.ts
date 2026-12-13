@@ -25,6 +25,7 @@ import { openCoreDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
+import { beginSandboxStopInTransaction } from './sandbox-stop-atomic.js';
 
 it('posts ordinary attachments to the admitted Native CAS under current storage authority', async () => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-serving-storage-attachment-'));
@@ -199,12 +200,18 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
     'sibling-thread',
   ]);
   // Setup: the stop owner has closed the empty Sandbox's ingress. The storage mutation below applies exact cleanup proof.
+  const sandboxRow = read
+    .prepare(
+      'SELECT sandbox_runtime_id AS sandboxRuntimeId FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?'
+    )
+    .get(allocation.sandboxBindingRef) as { readonly sandboxRuntimeId: string } | undefined;
+  if (!sandboxRow) throw new Error('Fixture attachment did not admit its Sandbox.');
   mutateAdmittedTestNanoHost(core, (sqlite) => {
-    sqlite
-      .prepare(`UPDATE sandbox_runtime_records SET lifecycle_state = 'closing',
-      drain_state = 'draining', stop_request_id = 'fixture-stop',
-      stop_deadline_at = '2026-11-21T00:05:00.000Z' WHERE sandbox_binding_ref = ?`)
-      .run(allocation.sandboxBindingRef);
+    beginSandboxStopInTransaction(sqlite, {
+      sandboxRuntimeId: sandboxRow.sandboxRuntimeId,
+      stopRequestId: 'fixture-stop',
+      timestamp: now,
+    });
   });
   const released = await storage.value.owner.workerStorageBinding({
     kind: 'release',
@@ -213,6 +220,8 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
     attachmentGeneration: shared.attachmentGeneration,
     sandboxBindingRef: 'fixture-sandbox',
     cleanupProved: true,
+    proofKind: 'stopped_ack',
+    workspaceCleanupReadbackVerified: true,
     createOriginPhysicalEpoch: allocation.originPhysicalEpoch,
   });
   expect(released.state).toBe('idle');
