@@ -9,10 +9,6 @@ import {
   loadRuntimeConfig,
 } from '../config/runtime-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import type {
-  NanoHostSessionDispatch,
-  NanoHostSessionEffectRequest,
-} from '../runtime/nanohost-session-dispatch.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
@@ -23,10 +19,13 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import {
   admitTestNativeEnvironmentForRoot,
   openTestNativeImagePeer,
-  seedTestNativeImageSettlement,
 } from '../test-support/native-environment.js';
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import {
+  type FixtureEffect,
+  preparationImagePeer,
+} from '../test-support/preparation-image-peer.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -66,53 +65,32 @@ async function administrationFixture() {
     sourceCommit: string;
     releaseTag: string | null;
   };
-  const effects: NanoHostSessionEffectRequest[] = [];
-  const dispatch: NanoHostSessionDispatch = {
-    async effect(requestOrConnection, carried) {
-      const request = (carried ?? requestOrConnection) as NanoHostSessionEffectRequest;
-      effects.push(request);
-      if (request.kind === 'image.acquire') {
-        if (request.imageSettlement)
-          await seedTestNativeImageSettlement(coreDb, {
-            ...request.imageSettlement,
-            requestId: request.requestId,
-            operation: request.kind,
-            outcome: { kind: 'success', imageDigest },
-          });
-        return { digest: imageDigest };
-      }
-      if (request.kind === 'image.inspect')
-        return {
-          digest: imageDigest,
-          releaseIdentity,
-          platform: { architecture: 'amd64', os: 'linux' },
-          storageLayout: {
-            family: 'openkit-worker',
-            gid: 1000,
-            uid: 1000,
-            version: '1',
-            targets: [{ target: '/sandbox' }, { target: '/workspace' }],
-            workingDirectory: '/tmp/openkit-bootstrap',
-          },
-          environmentDefaults: {
-            defaultsDigest: `sha256:${createHash('sha256').update('{}').digest('hex')}`,
-            values: {},
-          },
-        };
-      throw new Error(`Unexpected release witness effect: ${request.kind}`);
-    },
-    async fileExportResult() {},
-    async imageBuildInput() {
-      throw new Error('Unexpected build input.');
-    },
-    async poll() {
-      return null;
-    },
-    async result() {},
-    async route() {
-      throw new Error('Unexpected semantic route.');
-    },
-  };
+  const effects: FixtureEffect[] = [];
+  const dispatch = preparationImagePeer(coreDb, async (request) => {
+    effects.push(request);
+    if (request.kind === 'image.acquire') {
+      return { digest: imageDigest };
+    }
+    if (request.kind === 'image.inspect')
+      return {
+        digest: imageDigest,
+        releaseIdentity,
+        platform: { architecture: 'amd64', os: 'linux' },
+        storageLayout: {
+          family: 'openkit-worker',
+          gid: 1000,
+          uid: 1000,
+          version: '1',
+          targets: [{ target: '/sandbox' }, { target: '/workspace' }],
+          workingDirectory: '/tmp/openkit-bootstrap',
+        },
+        environmentDefaults: {
+          defaultsDigest: `sha256:${createHash('sha256').update('{}').digest('hex')}`,
+          values: {},
+        },
+      };
+    throw new Error(`Unexpected release witness effect: ${request.kind}`);
+  });
   // The injected peer is a connected ready target of the admitted NanoHost owner.
   const nanoHostStorage = await openTestNativeImagePeer(coreDb);
   const app = createAppWithLocalIdentity({

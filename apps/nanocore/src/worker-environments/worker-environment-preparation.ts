@@ -31,6 +31,7 @@ import {
   responsibleUserIdForActor,
   workspaceIdForOwner,
 } from '@openkit/protocol';
+import type { HostImageObjectSpec, HostObjectStatus } from '@openkit/worker-protocol';
 import { type ParseError, parse } from 'jsonc-parser';
 import type { z } from 'zod';
 import {
@@ -79,8 +80,51 @@ export interface DeriveWorkerEnvironmentAffectedStorageInput {
   readonly target: WorkerEnvironmentTarget;
 }
 
+type ImageBinding = {
+  objectId: string;
+  operation: 'image.acquire' | 'image.build';
+  spec: HostImageObjectSpec;
+  dockerfileBody?: Buffer;
+  settlementMeta: {
+    operation: 'image.acquire' | 'image.build';
+    authoredArtifactId: string;
+    authoredArtifactVersion: 1;
+    authoredContentDigest: string;
+    inputDigest: string;
+  };
+};
+type DesiredImage = {
+  readonly targetId: string;
+  readonly objectId: string;
+  readonly kind: string;
+  readonly spec: Record<string, unknown>;
+  readonly settlementMeta: Record<string, unknown> | null;
+  readonly lastStatus: HostObjectStatus | null;
+  readonly settledAt: string | null;
+};
+
+class ImageAdmissionPending extends Error {}
+class ImageFailed extends Error {}
+
 /** Dependencies for immutable Worker environment preparation. */
 export interface CreateWorkerEnvironmentPreparationInput {
+  /** Only the public operation owns a desired image; tools stay on their caller's Turn. */
+  readonly imageObjects?: {
+    describe(
+      operation: ImageBinding['operation'],
+      image: RuntimeImage
+    ): Pick<ImageBinding, 'spec' | 'dockerfileBody'>;
+    read(objectId: string): DesiredImage | null;
+    admit(
+      input: ImageBinding & {
+        actor: { kind: 'user'; id: string };
+        workId: string;
+        authorize: () => boolean;
+      }
+    ): Promise<void>;
+    result(input: DesiredImage): Promise<unknown>;
+  };
+
   /** Rehydrate through the original scheduler credential owner, never from userId alone. */
   readonly resumeActor?: (
     workspaceId: string,
@@ -146,11 +190,8 @@ export interface WorkerEnvironmentPreparation {
     input: { workspaceId: string; threadId: string; turnId: string },
     turn?: ReturnType<FsStore['getTurn']>
   ): WorkerEnvironmentPreparationView | undefined;
-  /** Resume an original direct Turn discovered by boot, without admitting new work. */
-  resume(
-    input: { workspaceId: string; threadId: string; turnId: string },
-    hostReady?: Promise<void>
-  ): Promise<void>;
+  /** Join accepted work at boot or on an authorized observation. */
+  resume(input: { workspaceId: string; threadId: string; turnId: string }): Promise<void>;
   /** Creates or recovers one exact authored/resolved candidate pair. */
   prepare(
     context: WorkerEnvironmentPreparationContext,
@@ -380,12 +421,56 @@ export function createWorkerEnvironmentPreparation(
 
   const { store } = dependencies;
   type Publication = ReturnType<FsStore['getTurn']>;
+  function imageBinding(
+    workspaceId: string,
+    requestId: string,
+    candidate: WorkerEnvironmentCandidateRef,
+    image: RuntimeImage
+  ): ImageBinding {
+    const operation = image.kind === 'build' ? 'image.build' : 'image.acquire';
+    return {
+      objectId: commandInputHash({
+        command: 'worker_environment.prepare',
+        workspaceId,
+        requestId,
+      }).slice('sha256:'.length),
+      operation,
+      ...dependencies.imageObjects!.describe(operation, image),
+      settlementMeta: {
+        operation,
+        authoredArtifactId: candidate.artifactId,
+        authoredArtifactVersion: 1,
+        authoredContentDigest: candidate.contentDigest,
+        inputDigest: commandInputHash(image),
+      },
+    };
+  }
+
+  function readBoundImage(binding: ImageBinding) {
+    const row = dependencies.imageObjects!.read(binding.objectId);
+
+    if (
+      row &&
+      (row.objectId !== binding.objectId ||
+        row.kind !== 'image' ||
+        commandInputHash(row.spec) !== commandInputHash(binding.spec) ||
+        // Acquire also carries the object owner's originalExecutionRef.
+        Object.entries(binding.settlementMeta).some(
+          ([key, value]) => row.settlementMeta?.[key] !== value
+        ))
+    ) {
+      throw recoveryRequired('Desired image does not match the accepted candidate.');
+    }
+    return row;
+  }
+
   type Admission = { workspaceId: string; threadId: string; turnId: string };
   type Authored = {
     artifact: TurnOutputCandidateArtifact;
     body: WorkerEnvironmentAuthoredCandidateArtifact;
   };
   type Direct = Authored & { turn: Publication };
+  const continuations = new Map<string, Promise<PrepareWorkerEnvironmentResponse>>();
   type Outcome =
     | {
         id: string;
@@ -486,7 +571,12 @@ export function createWorkerEnvironmentPreparation(
       );
     }
     requirePrivateHome(actor, workspaceId, source.artifact);
-    if (!isSealedTurnTerminal(turn.status)) return { state: 'pending' };
+    if (!isSealedTurnTerminal(turn.status)) {
+      if (!continuations.has(turnId) && dependencies.imageObjects) {
+        void resume(input).catch(() => {});
+      }
+      return { state: 'pending' };
+    }
     if (turn.status === 'completed') {
       const result = readResult(actor, source);
       if (result) return { state: 'resolved', result };
@@ -506,9 +596,7 @@ export function createWorkerEnvironmentPreparation(
     const turnId = preparationTurnId(actor.userId, threadId, requestId);
     requirePrivateTurn(actor, workspaceId, threadId, turnId, true);
     const turn = store.getTurn(workspaceId, threadId, turnId);
-    const marker = turn.items.find((item) => item.id === dispatchItemId(turnId));
-    if (marker?.type !== 'status' || marker.causationId !== requestId)
-      throw recoveryRequired('Preparation dispatch proof is missing.');
+
     const source = directSource(workspaceId, turn);
     if (!source || source.artifact.id !== id || source.artifact.origin.requestId !== requestId)
       throw recoveryRequired('Preparation acceptance is inconsistent.');
@@ -517,7 +605,8 @@ export function createWorkerEnvironmentPreparation(
 
   async function run(
     context: WorkerEnvironmentPreparationContext,
-    unsafeRequest: PrepareWorkerEnvironmentRequest
+    unsafeRequest: PrepareWorkerEnvironmentRequest,
+    mode: 'accept' | 'prepare'
   ): Promise<Outcome> {
     const request = PrepareWorkerEnvironmentRequestSchema.parse(unsafeRequest);
     dependencies.requireCurrentAdministrator(context.actor);
@@ -569,6 +658,10 @@ export function createWorkerEnvironmentPreparation(
         if (request.mode === 'recover')
           result = await executeRecovery(context, request, workspaceId);
         else {
+          // Replaying a receipt needs no Host. Only a new public acceptance
+          // requires the durable object owner rather than the synchronous tool.
+          if (mode === 'accept' && !dependencies.imageObjects)
+            throw recoveryRequired('Image object owner unavailable.');
           const source = await publishAuthored(context, request, workspaceId);
           if (direct) {
             const { turn, artifact } = source;
@@ -623,6 +716,9 @@ export function createWorkerEnvironmentPreparation(
               throw publicationError ?? recoveryRequired('Missing durable preparation acceptance.');
             }
             const accepted = replayAcceptance(actor, workspaceId, threadId, request.requestId, id);
+            // A verified receipt survives writer loss, but the lost ACK is not
+            // a live writer fence. Boot or observation will join the native owner.
+            if (publicationError) return accepted;
             const completion = continueDirect(actor, source);
             void completion.catch(() => {}); // The publication Turn owns the outcome, not the HTTP caller.
             return { ...accepted, completion };
@@ -651,12 +747,12 @@ export function createWorkerEnvironmentPreparation(
 
   return {
     async accept(context, request) {
-      const outcome = await run(context, request);
+      const outcome = await run(context, request, 'accept');
       if (!('accepted' in outcome)) throw new IdempotencyKeyConflictError();
       return outcome.accepted;
     },
     async prepare(context, request) {
-      const outcome = await run(context, request);
+      const outcome = await run(context, request, 'prepare');
       if ('result' in outcome) return outcome.result;
       if (outcome.completion) return outcome.completion;
       const view = observe(context.actor, {
@@ -692,7 +788,16 @@ export function createWorkerEnvironmentPreparation(
     });
   }
 
-  async function continueDirect(actor: Actor, source: Direct, settlement?: { result: unknown }) {
+  function continueDirect(actor: Actor, source: Direct) {
+    const id = source.turn.id;
+    const active = continuations.get(id);
+    if (active) return active;
+    const completion = finishDirect(actor, source).finally(() => continuations.delete(id));
+    continuations.set(id, completion);
+    return completion;
+  }
+
+  async function finishDirect(actor: Actor, source: Direct) {
     const { turn, artifact, body } = source;
     const workspaceId = artifact.workspaceId;
     try {
@@ -701,18 +806,7 @@ export function createWorkerEnvironmentPreparation(
       requirePrivateHome(actor, workspaceId, artifact);
       requireRunningAdministrationTurn(store, workspaceId, turn.threadId, turn.id);
       requireCurrentBaseline(actor, body);
-      if (!settlement) {
-        // This existing status Item describes preparation for first carriage, not Host success.
-        await store.updateItem(
-          dispatchItemId(turn.id),
-          {
-            status: 'completed',
-            completedAt: now(),
-            summary: 'Worker image dispatch admitted.',
-          },
-          'in_progress'
-        );
-      }
+
       return await prepareAndPublish(
         { actor },
         artifact.origin.requestId,
@@ -720,10 +814,11 @@ export function createWorkerEnvironmentPreparation(
         artifact,
         body,
         turn,
-        settlement
+        dependencies.imageObjects ? 'admit' : undefined
       );
     } catch (error) {
       dependencies.shutdown?.throwIfAborted();
+      if (error instanceof ImageAdmissionPending) throw error;
       const current = store.getTurn(workspaceId, turn.threadId, turn.id);
       // A lost B acknowledgement may leave only closeout. Do not republish the Artifact.
       if (
@@ -747,6 +842,7 @@ export function createWorkerEnvironmentPreparation(
         turn,
         !(
           error instanceof WorkerReleaseIncompatibleError ||
+          error instanceof ImageFailed ||
           (error instanceof WorkerEnvironmentOperationError &&
             !['recovery_required', 'effect_failed'].includes(error.code))
         ),
@@ -756,23 +852,16 @@ export function createWorkerEnvironmentPreparation(
     }
   }
 
-  /** Resume from the original owner only. A result-only wait cannot enter the command sender. */
-  async function resume(input: Admission, hostReady?: Promise<void>): Promise<void> {
+  /** Boot and authorized observation reconcile the same receipt, never a transport request. */
+  async function resume(input: Admission): Promise<void> {
     if (dependencies.shutdown?.aborted) return;
     const { threadId, turnId, workspaceId } = input;
     const turn = store.getTurn(workspaceId, threadId, turnId);
     if (turn.status !== 'running' || turn.triggerActor.kind !== 'user' || turn.agentId) return;
-    const marker = turn.items.find((item) => item.id === dispatchItemId(turn.id));
-    if (
-      !marker ||
-      marker.type !== 'status' ||
-      !marker.causationId ||
-      turn.id !== preparationTurnId(turn.triggerActor.id, threadId, marker.causationId)
-    )
-      return;
+
     try {
       const source = directSource(workspaceId, turn);
-      if (!source) throw recoveryRequired('Missing preparation source.');
+      if (!source) return;
       const { artifact, body } = source;
       const requestId = artifact.origin.requestId;
       const scope = scopeOf(turn.triggerActor.id, workspaceId, threadId);
@@ -795,14 +884,13 @@ export function createWorkerEnvironmentPreparation(
         record.inputHash !== commandInputHash(request)
       )
         throw recoveryRequired('Missing exact preparation acceptance.');
-      // A sealed B needs only local closeout. For any Host work, keep only the key
-      // across the readiness boundary and reread the original proof and authority.
+      // A sealed B needs only local closeout, even if the Host is offline.
       const hasResult = turn.items.some(
         (item) =>
           item.type === 'artifact-reference' &&
           item.artifactId === resolvedArtifactId(candidateRef(artifact))
       );
-      if (!hasResult && hostReady) return hostReady.then(() => resume(input));
+
       const actor = dependencies.resumeActor?.(
         workspaceId,
         turn.triggerActor.id,
@@ -815,21 +903,23 @@ export function createWorkerEnvironmentPreparation(
         await store.updateTurn(turn.id, { status: 'completed', completedAt: existing.preparedAt });
         return;
       }
-      let settlement: { result: unknown } | undefined;
-      if (marker.status === 'completed') {
-        const image = materializeRuntimeImage(body.declaration);
-        settlement = {
-          result: await dependencies.runtimeEffects.recoverImageEffect({
-            candidate: candidateRef(artifact),
-            image,
-            operation: image.kind === 'build' ? 'image.build' : 'image.acquire',
-          }),
-        };
-      } else if (marker.status !== 'in_progress') throw recoveryRequired('Invalid dispatch proof.');
-      if (!actor) throw recoveryRequired('Preparation authority unavailable.');
-      await continueDirect(actor, source, settlement);
-    } catch {
-      await failDirect(turn, true);
+      if (!dependencies.imageObjects) throw recoveryRequired('Image object owner unavailable.');
+      if (!actor) {
+        // Withdrawal of authority stops new effects and B publication. It does
+        // not discard a result from an already admitted image object.
+        const binding = imageBinding(
+          workspaceId,
+          requestId,
+          candidateRef(artifact),
+          materializeRuntimeImage(body.declaration)
+        );
+        const admitted = readBoundImage(binding);
+        if (admitted) await dependencies.imageObjects.result(admitted);
+        throw recoveryRequired('Preparation authority unavailable.');
+      }
+      await continueDirect(actor, source);
+    } catch (error) {
+      if (!(error instanceof ImageAdmissionPending)) await failDirect(turn, true);
     }
   }
 
@@ -880,7 +970,7 @@ export function createWorkerEnvironmentPreparation(
     });
     const turn = await resolvePublicationTurn(context, {
       causationId: null,
-      direct: !context.administrationTurnId,
+
       requestId: request.requestId,
       threadId: request.administrationThreadId,
       workspaceId,
@@ -953,19 +1043,27 @@ export function createWorkerEnvironmentPreparation(
     return runWithPublicationTurn(context, turn, async () => {
       const refusal = requireInvestigationGrant(context, request, workspaceId);
       if (refusal) await refusal;
-      const runtimeImage = materializeRuntimeImage(authored.declaration);
-      let result: unknown;
-      try {
-        result = await dependencies.runtimeEffects.recoverImageEffect({
-          candidate: request.recoverFrom,
-          image: runtimeImage,
-          operation: runtimeImage.kind === 'build' ? 'image.build' : 'image.acquire',
-        });
-      } catch (error) {
-        if (error instanceof WorkerEnvironmentOperationError) throw error;
-        throw recoveryRequired(
-          error instanceof Error ? error.message : 'Prepared image settlement is unavailable.'
-        );
+      const original = store.getTurn(
+        workspaceId,
+        authoredArtifact.origin.threadId,
+        authoredArtifact.origin.turnId
+      );
+      const direct = dependencies.imageObjects && directSource(workspaceId, original);
+      if (!direct) {
+        const runtimeImage = materializeRuntimeImage(authored.declaration);
+
+        try {
+          await dependencies.runtimeEffects.recoverImageEffect({
+            candidate: request.recoverFrom,
+            image: runtimeImage,
+            operation: runtimeImage.kind === 'build' ? 'image.build' : 'image.acquire',
+          });
+        } catch (error) {
+          if (error instanceof WorkerEnvironmentOperationError) throw error;
+          throw recoveryRequired(
+            error instanceof Error ? error.message : 'Prepared image settlement is unavailable.'
+          );
+        }
       }
       return prepareAndPublish(
         context,
@@ -974,8 +1072,72 @@ export function createWorkerEnvironmentPreparation(
         authoredArtifact,
         authored,
         turn,
-        { result }
+        direct ? 'recover' : undefined
       );
+    });
+  }
+
+  // The receipt binds A to one image ID. Only the object owner can
+  // distinguish a missing want from a pending or settled one.
+  async function desiredImage(
+    binding: ImageBinding,
+    input: Parameters<WorkerEnvironmentRuntimeEffects['prepareImage']>[0],
+    allowAdmission: boolean
+  ): Promise<PreparedWorkerEnvironmentImage> {
+    const objects = dependencies.imageObjects!;
+    const { objectId } = binding;
+    let admitted = readBoundImage(binding);
+    if (!admitted) {
+      if (!allowAdmission) throw recoveryRequired('The original image object is missing.');
+      if (input.actor.kind !== 'user' || !input.authorize())
+        throw recoveryRequired('Preparation authority unavailable.');
+      let cause: unknown;
+      try {
+        await objects.admit({
+          ...binding,
+          actor: input.actor,
+          workId: input.workId,
+          authorize: input.authorize,
+        });
+      } catch (error) {
+        cause = error;
+      }
+      // A lost acknowledgement proves neither success nor rollback. Nothing
+      // below runs until the exact object is visible under the receipt key.
+      admitted = readBoundImage(binding);
+      if (!admitted) throw new ImageAdmissionPending('Image admission unconfirmed.', { cause });
+    }
+    let result: unknown;
+    try {
+      result = await objects.result(admitted);
+    } catch (error) {
+      const current = readBoundImage(binding);
+      if (current?.lastStatus?.phase === 'failed' && current.settledAt) {
+        throw new ImageFailed('Image object failed.', { cause: error });
+      }
+      throw error;
+    }
+    const imageDigest =
+      result && typeof result === 'object' && 'digest' in result ? result.digest : undefined;
+    const settled = readBoundImage(binding);
+    if (
+      !settled?.settledAt ||
+      settled.targetId !== admitted.targetId ||
+      settled.lastStatus?.phase !== 'succeeded' ||
+      settled.lastStatus.result.digest !== imageDigest ||
+      typeof imageDigest !== 'string' ||
+      !/^sha256:[0-9a-f]{64}$/.test(imageDigest) ||
+      (input.image.kind === 'reference' &&
+        input.image.pullPolicy === 'never' &&
+        /^sha256:[0-9a-f]{64}$/.test(input.image.ref) &&
+        imageDigest !== input.image.ref)
+    ) {
+      throw recoveryRequired('Invalid image object settlement.');
+    }
+    return dependencies.runtimeEffects.inspectImage({
+      requestId: objectId,
+      imageDigest,
+      authorize: input.authorize,
     });
   }
 
@@ -986,7 +1148,7 @@ export function createWorkerEnvironmentPreparation(
     authoredArtifact: TurnOutputCandidateArtifact,
     authored: WorkerEnvironmentAuthoredCandidateArtifact,
     publicationTurn: ReturnType<FsStore['getTurn']>,
-    settlement?: { result: unknown }
+    desired?: 'admit' | 'recover'
   ): Promise<PrepareWorkerEnvironmentResponse> {
     const authoredRef = candidateRef(authoredArtifact);
     requirePrivateTurn(
@@ -1005,8 +1167,7 @@ export function createWorkerEnvironmentPreparation(
     );
     let image: PreparedWorkerEnvironmentImage;
     try {
-      image = await dependencies.runtimeEffects.prepareImage({
-        ...(settlement ? { settlement } : {}),
+      const effect: Parameters<WorkerEnvironmentRuntimeEffects['prepareImage']>[0] = {
         actor: { kind: 'user', id: context.actor.userId },
         workId: publicationTurn.id,
         authorize: () => {
@@ -1042,7 +1203,14 @@ export function createWorkerEnvironmentPreparation(
         },
         candidate: authoredRef,
         image: materializeRuntimeImage(authored.declaration),
-      });
+      };
+      image = desired
+        ? await desiredImage(
+            imageBinding(workspaceId, authoredArtifact.origin.requestId, authoredRef, effect.image),
+            effect,
+            desired === 'admit'
+          )
+        : await dependencies.runtimeEffects.prepareImage(effect);
     } catch (error) {
       dependencies.requireCurrentAdministrator(context.actor);
       requirePrivateHome(context.actor, workspaceId, authoredArtifact);
@@ -1054,6 +1222,8 @@ export function createWorkerEnvironmentPreparation(
         true
       );
       if (
+        error instanceof ImageAdmissionPending ||
+        error instanceof ImageFailed ||
         error instanceof WorkerEnvironmentOperationError ||
         error instanceof WorkerReleaseIncompatibleError
       )
@@ -1123,7 +1293,7 @@ export function createWorkerEnvironmentPreparation(
     input: {
       readonly causationId: string | null;
       readonly requestId: string;
-      readonly direct?: boolean;
+
       readonly threadId: string;
       readonly workspaceId: string;
     }
@@ -1156,19 +1326,13 @@ export function createWorkerEnvironmentPreparation(
       { turnId, startedAt: now() }
     );
     await dependencies.store.createItem({
-      ...(input.direct
-        ? { causationId: input.requestId }
-        : input.causationId
-          ? { causationId: input.causationId }
-          : {}),
-      completedAt: input.direct ? null : turn.startedAt,
+      ...(input.causationId ? { causationId: input.causationId } : {}),
+      completedAt: turn.startedAt,
       createdAt: turn.startedAt ?? now(),
-      id: dispatchItemId(turn.id),
+      id: deriveEntityId('it', ['worker_environment_prepare', turn.id]),
       level: 'info',
-      status: input.direct ? 'in_progress' : 'completed',
-      summary: input.direct
-        ? 'Preparing Worker image dispatch.'
-        : 'Worker environment preparation request accepted.',
+      status: 'completed',
+      summary: 'Worker environment preparation request received.',
       threadId: input.threadId,
       title: 'Preparing Worker environment',
       turnId: turn.id,
@@ -1563,11 +1727,6 @@ function resolvedArtifactId(authored: WorkerEnvironmentCandidateRef): string {
     authored.artifactVersion,
     authored.contentDigest,
   ]);
-}
-
-/** Original id of the request-owned preparation status Item. */
-function dispatchItemId(turnId: string) {
-  return deriveEntityId('it', ['worker_environment_prepare', turnId]);
 }
 
 /** Deterministic direct administration Turn identity for one preparation request. */

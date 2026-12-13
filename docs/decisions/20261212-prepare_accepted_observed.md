@@ -5,7 +5,7 @@ date: "2026-12-12"
 level: L1
 decider: SUPERVISOR
 ruling: SUP-PREPARE-DESIGN-1212
-discussion: "prepare-accepted-observed-design.md; NanoHost effects off-loop review, change 6"
+discussion: "prepare-accepted-observed-design.md; SUP-PREPARE-CROSS-STORE-1213; SUP-SPRINT-R4-IMAGE-1213"
 supersedes: none
 ---
 # Separate Worker environment acceptance from observation
@@ -26,16 +26,16 @@ Core protocol: command idempotency, immutable Artifact publication and Turn owne
 
 ## Choice
 
-Choose the third option. The original direct preparation owns the continuation. An existing status Item revision admits first dispatch; a crossed boundary permits only original-result recovery. The in-process tool keeps its caller's Turn. The original scheduler credential reference reuses existing current-authority checks. A result is not activation.
+Choose the third option. The Workspace commits the receipt first. Its Workspace and request ID name one desired image object in the NanoHost extension. Boot and authorized observation reconcile that object. The in-process tool keeps its caller's Turn. Current authority is required for admission, inspection and publication. A result is not activation.
 
 ## Premises
 
-The authored Artifact commit binds the original Thread and Turn. The Workspace receipt owner and Item revision CAS survive process loss. The runtime-effects owner can receive an original image settlement without issuing that command. A completed dispatch Item alone says nothing about delivery or success.
+The Workspace and NanoHost extension have separate SQLite writers. The authored Artifact binds the Thread, Turn and exact input. Admitting the same object ID and spec is idempotent; a different spec conflicts. The Host owns execution and reports status. A missing object is not a failed effect.
 
 ## Effects
 
 - `docs/core/protocol.md`: command admission, the closed `worker_environment.prepare` metadata exception and its exact nonterminal Turn expiry exception. `docs/core/retained-format-register.json`: Direct Worker environment preparation acceptance, Workspace `idempotency_requests.response_json.credentialRef`. No new SQL column or Host message.
-- `docs/core/module-map.json` and `docs/core/module-map.md`, Owners and Ports: Database P74 `SchedulerCredentialRefSchema`, History P75 `resolveCurrentServerWorkActor`, Policy P57 `currentSchedulerAdmissionWorkspaceAuthority`. Retire the corresponding private import fingerprints in `scripts/module-boundary-baseline.json`.
+- `docs/core/module-map.json` and `docs/core/module-map.md`, Owners and Ports: Database P74 `SchedulerCredentialRefSchema`, History P75 `resolveCurrentServerWorkActor`, Execution P76 `buildTurnImageObjectInput`, Policy P57 `currentSchedulerAdmissionWorkspaceAuthority`. Retire the corresponding private import fingerprints in `scripts/module-boundary-baseline.json`.
 - `packages/app-api-schemas/src/worker-environment-operations.ts` and `worker-environment.ts`: `worker-environment.prepare` HTTP 202 and closed handle. `packages/app-api-schemas/src/turn-operations.ts`: App-only `turn.read` preparation projection. `packages/protocol/src/requests/turn.ts` exports the existing strict projection; no change to the ordinary Turn.
 - `apps/nanocore/openapi/app-api.openapi.json`: prepare status and output, Turn read output. `scripts/operation-stability.json` and `release-notes/v0.2.0-breaking-list.txt`: only the settled prepare digest changed against the base. The Turn read extension is additive.
 - `scripts/main-sync-api-allowlist.json` and `scripts/storage-access-baseline.json`: re-key the one existing `storage/command-request-records.ts` list query from `a8552c70` to `db4ee812`. It selects the owning database's receipt projection for the exact same enumeration. There is no added call, file, database permission or count.
@@ -43,4 +43,4 @@ The authored Artifact commit binds the original Thread and Turn. The Workspace r
 
 ## Reasoning
 
-The receipt makes loss of acknowledgement distinguishable from loss of authority. Neither the receipt nor a missing result proves that dispatch never happened. Only an open dispatch Item permits first carriage. The existing image receiver remains responsible for settlement; current access controls disclosure and publication.
+A crash after receipt publication can leave the image object missing. Reconciliation reads the same receipt, verifies A and the current authority, then admits only that missing want. A present object is observed, not sent again. The object owner retains the build input, progress and settlement. A resolved candidate already committed to the original Turn needs only local closeout. No second continuation record, dispatch Item CAS or cross-file transaction is needed.

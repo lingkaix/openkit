@@ -8,10 +8,6 @@ import { expect, it, onTestFinished, vi } from 'vitest';
 import { disableCanonicalUser } from '../auth/user-lifecycle.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { FsStore } from '../lib/store.js';
-import type {
-  NanoHostSessionDispatch,
-  NanoHostSessionEffectRequest,
-} from '../runtime/nanohost-session-dispatch.js';
 import {
   activateWorkerStorageAttachment,
   createWorkerStorageBinding,
@@ -32,9 +28,12 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import {
   openTestNativeImagePeer,
   recordTestNativeRuntimeTarget,
-  seedTestNativeImageSettlement,
 } from '../test-support/native-environment.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import {
+  type FixtureEffect,
+  preparationImagePeer,
+} from '../test-support/preparation-image-peer.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import * as preparationOwner from '../worker-environments/worker-environment-preparation.js';
 import {
@@ -256,42 +255,14 @@ async function fixture(kind: Kind) {
       if (db.sqlite.open) db.sqlite.close();
     rmSync(dataRoot, { recursive: true, force: true });
   });
-  const effects = vi.fn(async (request: NanoHostSessionEffectRequest) => {
+  const effects = vi.fn(async (request: FixtureEffect) => {
     if (request.kind === 'image.acquire') return { digest: imageDigest };
     if (request.kind === 'image.inspect') return imageInspection;
     if (request.kind === 'storage.purge')
       return { state: 'purged', storageRef: (request.input as { storageRef: string }).storageRef };
     throw new Error('Unexpected external Worker environment effect.');
   });
-  // The host effect is external. Its real Core image settlement stays native and durable.
-  const dispatch: NanoHostSessionDispatch = {
-    async effect(first, second) {
-      const request = (second ?? first) as NanoHostSessionEffectRequest;
-      const result = await effects(request);
-      if (
-        request.imageSettlement &&
-        (request.kind === 'image.acquire' || request.kind === 'image.build')
-      )
-        await seedTestNativeImageSettlement(coreDb, {
-          ...request.imageSettlement,
-          requestId: request.requestId,
-          operation: request.kind,
-          outcome: { kind: 'success', imageDigest: (result as { digest: string }).digest },
-        });
-      return result;
-    },
-    async fileExportResult() {},
-    async imageBuildInput() {
-      throw new Error('Unexpected build input.');
-    },
-    async poll() {
-      return null;
-    },
-    async result() {},
-    async route() {
-      throw new Error('Unexpected semantic route.');
-    },
-  };
+  const dispatch = preparationImagePeer(coreDb, effects);
   // Image settlements and storage attachments are retained by the admitted NanoHost owner; the injected
   // peer is a connected ready target, so its image results settle there.
   let nanoHostStorage = await openTestNativeImagePeer(coreDb);
@@ -523,7 +494,7 @@ async function fixture(kind: Kind) {
     resumePreparation: async (handle: { turnId: string; workspaceId: string }) => {
       const service = compositions.mock.results.at(-1)!
         .value as preparationOwner.WorkerEnvironmentPreparation;
-      await service.resume({ ...handle, threadId: thread.id }, Promise.resolve());
+      await service.resume({ ...handle, threadId: thread.id });
     },
     prepared,
     effects,

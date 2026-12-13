@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type {
@@ -22,28 +22,27 @@ import { createBetterAuth } from '../auth/better-auth.js';
 import type { BetterAuthServer } from '../auth/middleware.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { FsStore } from '../lib/store.js';
+import { recoverWorkspaceAssistantTurns } from '../mode-entry-routes.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import {
   listSchedulerExecutionAttemptsForTurn,
   requireSchedulerExecutionAttempt,
 } from '../runtime/execution-attempt-records.js';
 import { readGoalTaskPolicyContext } from '../runtime/goal-task-policy-context.js';
-import type {
-  NanoHostSessionDispatch,
-  NanoHostSessionEffectRequest,
-} from '../runtime/nanohost-session-dispatch.js';
 import { resolvePublicNativeEnvironment } from '../runtime/native-environment.js';
 import * as schedulerDispatch from '../runtime/scheduler-dispatch-loop.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import { getWorkerStorageBindingForSandbox } from '../runtime/worker-storage-bindings.js';
 import { listSchedulerAdmissionEntriesForWorkspace } from '../scheduler-records.js';
 import { getCommandRequestRecordFromDb } from '../storage/command-request-records.js';
+import { commandInputHash } from '../storage/control-store-input.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openCoreDb, openWorkspaceReadDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { readNanoHostDesiredObject } from '../storage/nanohost-desired-objects-native.js';
 import { readAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
@@ -55,12 +54,17 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import {
   admitTestNativeEnvironmentForRoot,
   openTestNativeImagePeer,
-  seedTestNativeImageSettlement,
 } from '../test-support/native-environment.js';
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import {
+  type FixtureEffect,
+  openPreparationHost,
+  preparationImagePeer,
+} from '../test-support/preparation-image-peer.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { remoteMcpInvocation } from '../test-support/remote-mcp-invocation.js';
+import { shutdownTestStoreWorker } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
 import * as preparationOwner from './worker-environment-preparation.js';
@@ -115,41 +119,6 @@ async function createCanonicalUser(coreDb: CoreDb): Promise<string> {
   return user.id;
 }
 
-/** Creates the fixed image acquire and inspect boundary used by the real App composition. */
-function createNanoHostDispatch(
-  coreDb: CoreDb,
-  effect: ReturnType<typeof vi.fn>
-): NanoHostSessionDispatch {
-  return {
-    async effect(requestOrConnection, carriedRequest) {
-      const request = (carriedRequest ?? requestOrConnection) as NanoHostSessionEffectRequest;
-      const result = (await effect(request)) as { digest?: string };
-      if (
-        request.imageSettlement &&
-        (request.kind === 'image.acquire' || request.kind === 'image.build')
-      )
-        await seedTestNativeImageSettlement(coreDb, {
-          ...request.imageSettlement,
-          requestId: request.requestId,
-          operation: request.kind,
-          outcome: { kind: 'success', imageDigest: result.digest! },
-        });
-      return result;
-    },
-    async fileExportResult() {},
-    async imageBuildInput() {
-      throw new Error('Unexpected image build input request.');
-    },
-    async poll() {
-      return null;
-    },
-    async result() {},
-    async route() {
-      throw new Error('Unexpected NanoHost semantic route.');
-    },
-  };
-}
-
 /** Computes the runtime configuration service's exact content revision. */
 function contentRevision(content: string): string {
   return `sha256:${createHash('sha256').update(content, 'utf8').digest('hex')}`;
@@ -201,6 +170,213 @@ function writeReloadableModelCatalog(dataRoot: string): void {
 }
 
 describe('Worker environment App composition', () => {
+  it.each(['acquire', 'build'] as const)(
+    'finishes the original %s want after cold Core restart and Host reconnect',
+    async (operation) => {
+      const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-prepare-reopen-'));
+      let coreDb = openCoreDb(dataRoot);
+      let host: Awaited<ReturnType<typeof openPreparationHost>> | undefined;
+      const stop = new AbortController();
+      try {
+        applyMigrations(coreDb);
+        const userId = await createCanonicalUser(coreDb);
+        let store = new FsStore({ dataRoot });
+        await ensureUserQuickChatWorkspace({ coreDb, store, userId });
+        const { id: workspaceId } = await store.ensureQuickChatWorkspace(userId);
+        const { id: threadId } = await store.createThread(
+          workspaceId,
+          'Administration',
+          testEntityId('th', 'cold-prepare'),
+          'administration',
+          { privateOwnerUserId: userId, visibility: 'private' }
+        );
+        const { secret } = createOpenKitAccessTokenRecord(coreDb, {
+          expiresAt: '2999-01-01T00:00:00.000Z',
+          ownerUserId: userId,
+          scope: 'server-admin',
+          workspaceIds: [],
+        });
+        const requestId = randomUUID();
+        const id = commandInputHash({
+          command: 'worker_environment.prepare',
+          workspaceId,
+          requestId,
+        }).slice('sha256:'.length);
+        const dockerfile = 'FROM scratch\n';
+        const dockerfileDigest = contentRevision(dockerfile);
+        const request = {
+          administrationThreadId: threadId,
+          requestId,
+          target: { agentId: AGENT_ID, kind: 'agent' },
+          configuration: {
+            expectedRevision: contentRevision(
+              readFileSync(join(dataRoot, 'config', CONFIGURATION_FILE_ID), 'utf8')
+            ),
+            fileId: CONFIGURATION_FILE_ID,
+          },
+          declaration:
+            operation === 'acquire'
+              ? DECLARATION
+              : {
+                  arguments: {},
+                  contextDigest: EMPTY_BUILD_CONTEXT_DIGEST,
+                  contextRef: EMPTY_BUILD_CONTEXT_REF,
+                  egress: [{ host: 'registry.example.com', port: 443 }],
+                  input: { content: dockerfile, digest: dockerfileDigest, kind: 'dockerfile' },
+                  kind: 'build',
+                  layerLimit: 8,
+                  outputLimitBytes: 1_000_000,
+                  timeLimitSeconds: 120,
+                },
+        };
+        const compose = (
+          peer: NonNullable<typeof host>,
+          shutdownSignal: AbortSignal,
+          directAdministrationTurns: {
+            workspaceId: string;
+            threadId: string;
+            turnId: string;
+          }[] = []
+        ) =>
+          createApp({
+            coreDb,
+            dataRoot,
+            store,
+            mode: 'server',
+            auth: noSessionAuth(),
+            shutdownSignal,
+            directAdministrationTurns,
+            runtimeConfigManager: createRuntimeConfigManager({ dataRoot }),
+            releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+            nanoHostStorage: peer.nativeStorage,
+            nanoHostSessionDispatch: peer.dispatch,
+          });
+        host = await openPreparationHost(coreDb, 1);
+        await host.ready();
+        const first = host.dispatch.objectExchange;
+        const admit = first.admitImageObject.bind(first);
+        let receiptAtAdmission: string | undefined;
+        const admission = vi
+          .spyOn(first, 'admitImageObject')
+          .mockImplementationOnce(async (input) => {
+            receiptAtAdmission = store.getCommandRequest('worker_environment.prepare', requestId, {
+              workspaceId,
+              threadId,
+              actorId: userId,
+            })?.response.id;
+            await admit(input);
+            throw new Error('Lost durable admission acknowledgement.');
+          });
+        let app = compose(host, stop.signal);
+        const invoke = (name: 'worker-environment.prepare' | 'turn.read', body: unknown) =>
+          app.request(
+            ...operationRequest(
+              name,
+              {},
+              {
+                method: 'POST',
+                headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
+                body: JSON.stringify(body),
+              }
+            )
+          );
+        const accepted = await invoke('worker-environment.prepare', request);
+        expect(accepted.status).toBe(202);
+        const handle = (await accepted.json()) as { workspaceId: string; turnId: string };
+        const read = () => host!.dispatch.objectExchange.readImageObjectStatus(id);
+        await vi.waitFor(() =>
+          expect(read()).toMatchObject({ objectId: id, want: 'run', spec: { operation } })
+        );
+        const startedAtMs = Date.now();
+        await host.sync({
+          id,
+          kind: 'image',
+          phase: 'attempting',
+          attempt: 1,
+          step: operation === 'acquire' ? 'image.acquire' : 'image.build',
+          startedAtMs,
+          deadlineMs: startedAtMs + (operation === 'acquire' ? 900000 : 1800000),
+        });
+        const pending = read();
+        expect(admission).toHaveBeenCalledTimes(1);
+        expect(receiptAtAdmission).toEqual(expect.any(String));
+        expect(pending?.settlementMeta?.authoredArtifactId).toBe(receiptAtAdmission);
+        expect(pending?.lastStatus).toMatchObject({ phase: 'attempting', attempt: 1 });
+        if (operation === 'acquire')
+          expect(pending?.settlementMeta?.originalExecutionRef).toBeDefined();
+        stop.abort();
+        await host.close();
+        host = undefined;
+        await shutdownTestStoreWorker();
+        coreDb.sqlite.close();
+
+        coreDb = openCoreDb(dataRoot);
+        host = await openPreparationHost(coreDb, 2);
+        store = new FsStore({ dataRoot });
+        const recovered: { workspaceId: string; threadId: string; turnId: string }[] = [];
+        await recoverWorkspaceAssistantTurns(store, (turn) => recovered.push(turn));
+        expect(recovered).toEqual([{ ...handle, threadId }]);
+        const objects = host.dispatch.objectExchange;
+        const readmission = vi.spyOn(objects, 'admitImageObject');
+        app = compose(host, new AbortController().signal, recovered);
+        await host.ready();
+        expect(read()).toEqual(pending);
+        if (operation === 'build') {
+          let delivered: Buffer | undefined;
+          await objects.fetchBuildInput(
+            host.physicalConnection,
+            new Request('http://local/api/nanohost/transport/objects/bytes/build-input', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ objectId: id, dockerfileDigest }),
+            }),
+            () => {},
+            async (file, commit) =>
+              commit(() => {
+                delivered = file.body;
+              })
+          );
+          expect(delivered).toEqual(Buffer.from(dockerfile));
+        }
+        await host.sync({
+          id,
+          kind: 'image',
+          phase: 'succeeded',
+          attempt: 1,
+          result: { digest: IMAGE_DIGEST },
+        });
+        expect(read()).toMatchObject({ want: 'forget', settledAt: expect.any(String) });
+        const inspection = () =>
+          objects
+            .readDesiredSet('prepare-host')
+            .objects.find((o) => o.kind === 'image' && o.spec.operation === 'inspect');
+        await vi.waitFor(() => expect(inspection()).toBeDefined());
+        await host.sync({
+          id: inspection()!.id,
+          kind: 'image',
+          phase: 'succeeded',
+          attempt: 1,
+          result: { ...IMAGE_INSPECTION, releaseIdentity: TEST_WORKER_RELEASE_IDENTITY },
+        });
+        await vi.waitFor(() =>
+          expect(store.getTurn(workspaceId, threadId, handle.turnId).status).toBe('completed')
+        );
+        expect(await (await invoke('turn.read', { ...handle, threadId })).json()).toMatchObject({
+          preparation: { state: 'resolved', result: { requestId } },
+        });
+        expect(await (await invoke('worker-environment.prepare', request)).json()).toEqual(handle);
+        expect(readmission).not.toHaveBeenCalled();
+        expect(store.listArtifacts(workspaceId)).toHaveLength(2);
+      } finally {
+        stop.abort();
+        await host?.close();
+        await shutdownTestStoreWorker();
+        if (coreDb.sqlite.open) coreDb.sqlite.close();
+        rmSync(dataRoot, { recursive: true, force: true });
+      }
+    }
+  );
+
   it.each([
     'live',
     'lost receipt ACK',
@@ -282,7 +458,7 @@ describe('Worker environment App composition', () => {
           requestId: randomUUID(),
           target: { agentId: AGENT_ID, kind: 'agent' },
         };
-        const effects = vi.fn(async (req: NanoHostSessionEffectRequest) => {
+        const effects = vi.fn(async (req: FixtureEffect) => {
           if (req.kind === operation) {
             await release.promise;
             if (scenario === 'indeterminate' || (stopping.signal.aborted && !beforeDispatch))
@@ -300,6 +476,7 @@ describe('Worker environment App composition', () => {
           throw new Error(`Unexpected effect: ${req.kind}`);
         });
         const nanoHostStorage = await openTestNativeImagePeer(coreDb);
+        const original = vi.fn(async () => ({ digest: IMAGE_DIGEST }));
         const compose = (store: FsStore, shutdownSignal: AbortSignal) =>
           createApp({
             shutdownSignal,
@@ -310,7 +487,7 @@ describe('Worker environment App composition', () => {
             dataRoot,
             mode: 'server',
             nanoHostStorage,
-            nanoHostSessionDispatch: createNanoHostDispatch(coreDb, effects),
+            nanoHostSessionDispatch: preparationImagePeer(coreDb, effects, original),
             store,
           });
         if (scenario === 'lost receipt ACK') {
@@ -330,9 +507,10 @@ describe('Worker environment App composition', () => {
           });
         }
         if (beforeDispatch) {
-          vi.spyOn(store, 'updateItem').mockImplementationOnce(async () => {
+          const publish = store.publishCommandReceipt.bind(store);
+          vi.spyOn(store, 'publishCommandReceipt').mockImplementationOnce(async (receipt) => {
+            await publish(receipt);
             stopping.abort();
-            throw new Error('Core stopped before dispatch');
           });
         }
         let app = compose(store, stopping.signal);
@@ -367,6 +545,15 @@ describe('Worker environment App composition', () => {
           scope
         );
         expect(receipt?.response.credentialRef).toEqual({ kind: 'token', id: tokenId });
+        const objectId = commandInputHash({
+          command: 'worker_environment.prepare',
+          workspaceId,
+          requestId: request.requestId,
+        }).slice('sha256:'.length);
+        const desired = () =>
+          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+            readNanoHostDesiredObject(sqlite, 'target_local', objectId)
+          );
         const atExpiry = () => {
           const db = openWorkspaceReadDb(dataRoot, workspaceId);
           try {
@@ -412,6 +599,13 @@ describe('Worker environment App composition', () => {
             expect(store.listArtifacts(workspaceId)).toHaveLength(2);
           } else {
             await vi.waitFor(() => expect(effects).toHaveBeenCalledTimes(1));
+            expect(desired()).toMatchObject({
+              objectId,
+              want: 'run',
+              settlementMeta: { operation, authoredArtifactId: receipt!.response.id },
+              lastStatus: { id: objectId, phase: 'attempting', attempt: 1 },
+              settledAt: null,
+            });
             stopping.abort();
           }
           release.resolve();
@@ -420,16 +614,10 @@ describe('Worker environment App composition', () => {
           if (scenario === 'missing receipt')
             vi.spyOn(fresh, 'getCommandRequest').mockReturnValueOnce(null);
           app = compose(fresh, new AbortController().signal);
-          const runtime = owner.mock.calls.at(-1)![0].runtimeEffects;
-          const original = vi
-            .spyOn(runtime, 'recoverImageEffect')
-            .mockResolvedValue({ digest: IMAGE_DIGEST });
+
           const service = owner.mock.results.at(-1)!
             .value as preparationOwner.WorkerEnvironmentPreparation;
-          await service.resume(
-            { ...handle, threadId },
-            closeout ? new Promise<void>(() => {}) : Promise.resolve()
-          );
+          await service.resume({ ...handle, threadId });
           if (beforeDispatch || closeout) expect(original).not.toHaveBeenCalled();
           else
             expect(original).toHaveBeenCalledExactlyOnceWith(
@@ -489,6 +677,17 @@ describe('Worker environment App composition', () => {
           { timeout: 5000 }
         );
         expect(atExpiry()).toBeNull();
+        expect(desired()).toMatchObject({
+          objectId,
+          want: 'forget',
+          settledAt: expect.any(String),
+          lastStatus: {
+            id: objectId,
+            phase: 'succeeded',
+            attempt: 1,
+            result: { digest: IMAGE_DIGEST },
+          },
+        });
         const denied = await invoke('turn.read', { ...handle, threadId }, member);
         expect(denied.status).toBe(403);
         expect(await denied.text()).not.toContain('activationConfirmation');
@@ -550,7 +749,7 @@ describe('Worker environment App composition', () => {
         const initialRevision = contentRevision(initialAgentContent);
         const values = { PUBLIC_SETTING: 'confirmed-native-default' };
         const defaultsDigest = `sha256:${createHash('sha256').update(JSON.stringify(values)).digest('hex')}`;
-        const nanoHostEffect = vi.fn(async (request: NanoHostSessionEffectRequest) => {
+        const nanoHostEffect = vi.fn(async (request: FixtureEffect) => {
           if (request.kind === 'image.acquire') return { digest: IMAGE_DIGEST };
           if (request.kind === 'image.inspect')
             return {
@@ -589,7 +788,7 @@ describe('Worker environment App composition', () => {
           llmGatewayDispatcher: { createResponses },
           mode: 'server',
           nanoHostStorage,
-          nanoHostSessionDispatch: createNanoHostDispatch(coreDb, nanoHostEffect),
+          nanoHostSessionDispatch: preparationImagePeer(coreDb, nanoHostEffect),
           store,
         });
         const adminHeaders = {
@@ -1071,7 +1270,7 @@ describe('Worker environment App composition', () => {
       writeReloadableModelCatalog(dataRoot);
       const sessionHeaders = { [OWNER_SESSION_HEADER]: '1' };
       const agentPath = join(dataRoot, 'config', CONFIGURATION_FILE_ID);
-      const nanoHostEffect = vi.fn(async (request: NanoHostSessionEffectRequest) => {
+      const nanoHostEffect = vi.fn(async (request: FixtureEffect) => {
         if (request.kind === 'image.acquire') return { digest: IMAGE_DIGEST };
         if (request.kind === 'image.inspect')
           return {
@@ -1141,7 +1340,7 @@ describe('Worker environment App composition', () => {
         dataRoot,
         gatewayConfig: createTestGatewayConfig(agentSetupOptions),
         mode: 'server',
-        nanoHostSessionDispatch: createNanoHostDispatch(coreDb, nanoHostEffect),
+        nanoHostSessionDispatch: preparationImagePeer(coreDb, nanoHostEffect),
         openKitConfig: { defaults: { defaultAgentId: AGENT_ID } },
         providerRegistry: new ProviderRegistry([
           {

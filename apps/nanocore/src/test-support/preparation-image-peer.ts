@@ -1,0 +1,275 @@
+import { once } from 'node:events';
+import { connect, createServer } from 'node:http2';
+import type { HostObjectStatus } from '@openkit/worker-protocol';
+import { settlePreparedNanoHostImage } from '../app.js';
+import {
+  createNanoHostTransportSessionAuthority,
+  readNanoHostPhysicalConnectionContext,
+} from '../auth/nanohost-transport-session.js';
+import {
+  createNanoHostObjectExchange,
+  type NanoHostExchangeReadiness,
+} from '../runtime/nanohost-object-exchange.js';
+import type {
+  NanoHostSessionDispatch,
+  NanoHostSessionEffectRequest,
+} from '../runtime/nanohost-session-dispatch.js';
+import { createNanoHostSessionDispatch } from '../runtime/nanohost-session-dispatch.js';
+import {
+  insertWorkerImageSettlementInTransaction,
+  readWorkerImageSettlement,
+} from '../runtime/worker-image-settlements-records.js';
+import type { CoreDb } from '../storage/db.js';
+import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import {
+  currentAdmittedTestNanoHostStorage,
+  mutateAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
+  readAdmittedTestNanoHost,
+} from './admitted-nanohost.js';
+import { testNanoHostReadiness } from './nanohost-readiness.js';
+import { transitionTestNativeRuntimeTargetFields } from './native-environment.js';
+import {
+  createModeledNanoHostObjectExchange,
+  TEST_CREATE_RECEIPT_STORE_ID,
+} from './stock-nanohost-peer.js';
+
+export type FixtureEffect =
+  | NanoHostSessionEffectRequest
+  | { kind: 'image.acquire' | 'image.build' | 'image.inspect' };
+/** A new physical peer and real Core dispatch on each side of a cold restart.
+ * Only the Host's inventory and image effects are controlled by the test. */
+export async function openPreparationHost(coreDb: CoreDb, generation: number) {
+  const target = {
+    deploymentId: readDataRootLayoutMarker(coreDb.dataRoot).deploymentId,
+    identityId: 'prepare-host',
+    targetId: 'prepare-host',
+  };
+  const allocated = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
+    ...target,
+    observedAt: new Date().toISOString(),
+  });
+  const nativeStorage = await openAdmittedTestNanoHost(coreDb);
+  const sessionAuthority = createNanoHostTransportSessionAuthority();
+  const dispatch = createNanoHostSessionDispatch({
+    coreDb,
+    nativeStorage,
+    sessionAuthority,
+    settlePreparedImage: (input) => settlePreparedNanoHostImage(coreDb, nativeStorage, input),
+  });
+  const ready = Promise.withResolvers<object>();
+  const server = createServer((request, response) => {
+    const connection = readNanoHostPhysicalConnectionContext(request);
+    if (connection) ready.resolve(connection);
+    response.writeHead(204).end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('No physical peer address.');
+  const client = connect(`http://127.0.0.1:${address.port}`);
+  client.request({ ':method': 'POST', ':path': '/' }).end();
+  const physicalConnection = await ready.promise;
+  const session = {
+    connectionGeneration: allocated.connectionGeneration,
+    physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+  };
+  sessionAuthority.admit({
+    physicalConnection,
+    identityId: target.identityId,
+    connectionGeneration: session.connectionGeneration,
+  });
+  const objects = dispatch.objectExchange;
+  let seq = 0;
+  return {
+    dispatch,
+    nativeStorage,
+    physicalConnection,
+    ready: () =>
+      dispatch.readiness!(
+        physicalConnection,
+        Buffer.from(
+          JSON.stringify(
+            testNanoHostReadiness(session.physicalEpoch, generation, session.receiptStoreId)
+          )
+        ),
+        { coreDb, ...target, nativeStorage: nativeStorage.value }
+      ),
+    sync(status: HostObjectStatus) {
+      return objects.exchange(
+        physicalConnection,
+        Buffer.from(
+          JSON.stringify({
+            schemaVersion: 1,
+            session,
+            seq: ++seq,
+            appliedRevision: objects.readDesiredSet(target.targetId).revision,
+            health: { status: 'healthy', ownerReviewLagMs: 0 },
+            objects: [status],
+          })
+        )
+      );
+    },
+    async close() {
+      client.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+let sequence = 0;
+
+/** The injected peer observes committed wants and reports full snapshots. As in
+ * openTestNativeImagePeer, only the external effect and Core journal are fixture
+ * seams. The object writer, status consumption and settlement rows are real. */
+export function preparationImagePeer(
+  core: CoreDb,
+  effect: (input: FixtureEffect) => Promise<unknown>,
+  resumed?: (input: {
+    candidate: { artifactId: string };
+    operation: string;
+  }) => Promise<{ digest: string }>
+): NanoHostSessionDispatch {
+  const targetId = 'target_local';
+  const peer = {};
+  const storage = () => {
+    const value = currentAdmittedTestNanoHostStorage(core);
+    if (!value) throw new Error('Missing admitted image fixture storage.');
+    return value;
+  };
+  function ready(): NanoHostExchangeReadiness {
+    const current = storage().owner.readRuntimeTarget(targetId);
+    if (current.state !== 'ready' || !current.value?.physicalEpoch)
+      throw new Error('Missing fixture target.');
+    const { identityId, deploymentId, physicalEpoch, connectionGeneration } = current.value;
+    return {
+      targetId,
+      identityId,
+      deploymentId,
+      physicalEpoch,
+      connectionGeneration,
+      receiptStoreId: 'b'.repeat(64),
+    };
+  }
+  async function report(revision: number, status: HostObjectStatus) {
+    const { connectionGeneration, physicalEpoch, receiptStoreId } = ready();
+    await objectExchange.exchange(
+      peer,
+      Buffer.from(
+        JSON.stringify({
+          schemaVersion: 1,
+          session: { connectionGeneration, physicalEpoch, receiptStoreId },
+          seq: ++sequence,
+          appliedRevision: revision,
+          health: { status: 'healthy', ownerReviewLagMs: 0 },
+          objects: [status],
+        })
+      )
+    );
+  }
+  const objectExchange = createNanoHostObjectExchange({
+    requireExchangeReadiness: ready,
+    readCurrentReadiness: ready,
+    readFallbackTargetId: () => targetId,
+    onHealthySync() {},
+    readNativeStorage: storage,
+    createNotEnqueuedError: (_op, _id, message) => new Error(message),
+    async admitCoreImageJournal({ objectId }) {
+      return {
+        originalExecutionRef: { executionId: objectId, stepId: objectId },
+        abandon: async () => {},
+      };
+    },
+    async readSettledPreparedImage(id) {
+      const settled = readAdmittedTestNanoHost(core, (sqlite) =>
+        readWorkerImageSettlement({ sqlite }, id)
+      );
+      return settled?.outcome.kind === 'success' ? { digest: settled.outcome.imageDigest } : null;
+    },
+    async settlePreparedImage({ objectId, meta, outcome }) {
+      mutateAdmittedTestNanoHost(core, (sqlite) =>
+        insertWorkerImageSettlementInTransaction(
+          { sqlite },
+          { ...meta, requestId: objectId, outcome }
+        )
+      );
+    },
+  });
+  const modeled = createModeledNanoHostObjectExchange({ effect });
+  const bound = {
+    ...objectExchange,
+    runStorageObject: modeled.runStorageObject.bind(modeled),
+    async runImageObject(input: Parameters<typeof objectExchange.runImageObject>[0]) {
+      if (input.operation !== 'image.inspect') return objectExchange.runImageObject(input);
+      // A Host reports after admission, never from inside the serialized Native mutation.
+      const { objectId: id, revision } = await objectExchange.admitImageObject(input);
+      const observed = await effect({ kind: 'image.inspect' });
+      await report(revision, {
+        id,
+        kind: 'image',
+        phase: 'succeeded',
+        attempt: 1,
+        result: observed as Record<string, unknown>,
+      });
+      return objectExchange.waitForImageObject({ objectId: id, signal: input.signal });
+    },
+
+    async waitForImageObject(input: Parameters<typeof objectExchange.waitForImageObject>[0]) {
+      const prior = objectExchange.readImageObjectStatus(input.objectId, input.targetId);
+      if (prior?.want === 'run') {
+        const operation = prior.settlementMeta?.operation;
+        const artifactId = prior.settlementMeta?.authoredArtifactId;
+        if (
+          (operation !== 'image.acquire' && operation !== 'image.build') ||
+          typeof artifactId !== 'string'
+        )
+          throw new Error('Missing admission metadata.');
+        let result: Record<string, unknown>;
+        if (prior.lastStatus?.phase === 'attempting' && resumed) {
+          result = await resumed({
+            candidate: { artifactId },
+            operation,
+          });
+        } else {
+          const start = Date.now();
+          await report(prior.desiredRevision, {
+            id: input.objectId,
+            kind: 'image',
+            phase: 'attempting',
+            attempt: 1,
+            step: operation,
+            startedAtMs: start,
+            deadlineMs: start + 900000,
+          });
+          result = (await effect({ kind: operation })) as Record<string, unknown>;
+        }
+        await report(prior.desiredRevision, {
+          id: input.objectId,
+          kind: 'image',
+          phase: 'succeeded',
+          attempt: 1,
+          result,
+        });
+      }
+      return objectExchange.waitForImageObject(input);
+    },
+  };
+  return {
+    objectExchange: bound,
+    async effect(first: object, second?: NanoHostSessionEffectRequest) {
+      return effect((second ?? first) as NanoHostSessionEffectRequest);
+    },
+    async fileExportResult() {},
+    async workspaceCollectResult() {
+      throw new Error('Unexpected collection.');
+    },
+    async poll() {
+      return null;
+    },
+    async result() {},
+    async route() {
+      throw new Error('Unexpected semantic route.');
+    },
+  };
+}

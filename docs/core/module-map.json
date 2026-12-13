@@ -899,6 +899,11 @@
           ]
         },
         {
+          "id": "P76",
+          "path": "apps/nanocore/src/runtime/nanohost-image-journal.ts",
+          "exports": ["buildTurnImageObjectInput"]
+        },
+        {
           "id": "P08",
           "path": "apps/nanocore/src/runtime/execution-backend.ts",
           "exports": ["ExecutionBackendPort"]

@@ -230,6 +230,8 @@ import {
   inspectNanoHostIdleCloseConsumption,
   isRc2SandboxIngressSealed,
 } from './runtime/nanohost-harness-records.js';
+import { buildTurnImageObjectInput } from './runtime/nanohost-image-journal.js';
+
 import {
   createProductionNanoHostSessionDispatch,
   type NanoHostSessionDispatch,
@@ -1618,10 +1620,62 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
         store: sharedStore,
       })
     : null;
+  // Image admission is distinct from runImageObject: it acknowledges only
+  // the durable want. Do not substitute a run-to-completion request here.
+  const imageExchange = nanoHostSessionDispatch.objectExchange;
   const workerEnvironmentPreparation = options.coreDb
     ? createWorkerEnvironmentPreparation({
         coreDb: options.coreDb,
         ...(options.shutdownSignal ? { shutdown: options.shutdownSignal } : {}),
+        imageObjects: {
+          read: (objectId) => imageExchange.readImageObjectStatus(objectId),
+          describe(operation, image) {
+            return buildTurnImageObjectInput(
+              operation,
+              image.kind === 'reference'
+                ? { imageReference: image.ref }
+                : {
+                    ...image,
+                    dockerfile: image.input.content,
+                    dockerfileDigest: image.input.digest,
+                  }
+            );
+          },
+          async admit({
+            objectId,
+            operation,
+            spec,
+            dockerfileBody,
+            settlementMeta,
+            actor,
+            workId,
+            authorize,
+          }) {
+            await imageExchange.admitImageObject({
+              objectId,
+              operation,
+              spec,
+              ...(dockerfileBody ? { dockerfileBody } : {}),
+              settlementMeta,
+              ...(operation === 'image.acquire'
+                ? { imageExecution: { actor, workId, authorize } }
+                : {}),
+              authorize: () => {
+                if (!authorize()) throw new Error('Worker image authorization changed.');
+              },
+            });
+          },
+          result({ objectId, targetId }) {
+            // Use the bound target even before the Host reconnects. The exchange
+            // wakes this wait only after durable settlement of the original object.
+            return imageExchange.waitForImageObject({
+              objectId,
+              targetId,
+              requireDurableSettlement: true,
+              ...(options.shutdownSignal ? { signal: options.shutdownSignal } : {}),
+            });
+          },
+        },
         resumeActor: (workspaceId, userId, credentialRef) => {
           if (credentialRef === null && mode !== 'local') return null;
           const triggerActor = { kind: 'user' as const, id: userId };
@@ -2747,17 +2801,11 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
   };
   registerWorkerMcpRoutes(workerMcpRouteInput);
 
-  // Close committed results even without a Host. Only image work waits for
-  // authenticated readiness, never the readiness response for an image result.
+  // Reconcile accepted work even before the Host reconnects.
   if (workerEnvironmentPreparation && options.directAdministrationTurns?.length) {
-    const ready = Promise.withResolvers<void>();
-    app.use('/api/nanohost/transport/session/readiness', async (context, next) => {
-      await next();
-      if (context.res.status === 204 && !options.shutdownSignal?.aborted) ready.resolve();
-    });
     for (const turn of options.directAdministrationTurns) {
       void workerEnvironmentPreparation
-        .resume(turn, ready.promise)
+        .resume(turn)
         .catch(() => console.error('Worker environment resumption failed.', turn.turnId));
     }
   }
