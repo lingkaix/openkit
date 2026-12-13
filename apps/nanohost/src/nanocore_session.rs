@@ -4104,13 +4104,20 @@ mod tests {
                 let _ = connection.accept().await;
             });
             let parsed = fetch_transfer_import_bytes(
-                "http://core:80", &mut sender, &"a".repeat(64), std::env::temp_dir().as_path(),
-            ).await;
+                "http://core:80",
+                &mut sender,
+                &"a".repeat(64),
+                std::env::temp_dir().as_path(),
+            )
+            .await;
             drop(sender);
             server.await.unwrap();
             driver.await.unwrap();
             if unknown_authority {
-                assert!(parsed.is_err(), "unrecognized authority yielded a sealed file");
+                assert!(
+                    parsed.is_err(),
+                    "unrecognized authority yielded a sealed file"
+                );
                 continue;
             }
             let (raw, metadata) = parsed.unwrap();
@@ -4642,25 +4649,49 @@ mod tests {
         let server = tokio::spawn(async move {
             let mut connection = h2::server::handshake(server_io).await.unwrap();
             let (request, mut respond) = connection.accept().await.unwrap().unwrap();
-            assert_eq!(request.uri().path(), "/api/nanohost/transport/objects/bytes/export");
+            assert_eq!(
+                request.uri().path(),
+                "/api/nanohost/transport/objects/bytes/export"
+            );
             for header in ["x-openkit-object-id", REQUEST_ID_HEADER] {
                 assert_eq!(request.headers()[header], "e".repeat(64));
             }
-            assert_eq!(request.headers()[SHA256_HEADER], format!("sha256:{:x}", Sha256::digest(bytes)));
+            assert_eq!(
+                request.headers()[SHA256_HEADER],
+                format!("sha256:{:x}", Sha256::digest(bytes))
+            );
             let mut body = request.into_body();
             let payload = crate::s5_h2_fixture_witness_tests::read_session_fixture_body(
-                &mut connection, &mut body, false,
-            ).await.unwrap().unwrap();
+                &mut connection,
+                &mut body,
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
             assert_eq!(payload, bytes);
             if let Some(status) = status {
-                respond.send_response(Response::builder().status(status).body(()).unwrap(), true).unwrap();
-                assert!(connection.accept().await.transpose().unwrap().is_none(), "unexpected resend");
+                respond
+                    .send_response(Response::builder().status(status).body(()).unwrap(), true)
+                    .unwrap();
+                assert!(
+                    connection.accept().await.transpose().unwrap().is_none(),
+                    "unexpected resend"
+                );
             }
         });
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10),
-            upload_transfer_export_bytes("http://nanocore.test", &mut sender,
-                retained.request_id(), 1024, &retained),
-        ).await.expect("bounded upload");
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            upload_transfer_export_bytes(
+                "http://nanocore.test",
+                &mut sender,
+                retained.request_id(),
+                1024,
+                &retained,
+            ),
+        )
+        .await
+        .expect("bounded upload");
         drop(sender);
         server.await.unwrap();
         let _ = driver.await.unwrap();
@@ -4672,13 +4703,18 @@ mod tests {
     #[tokio::test]
     async fn raw_export_non_204_is_a_definite_refusal_and_is_not_retried() {
         assert_eq!(export_outcome(Some(StatusCode::NO_CONTENT)).await, Ok(()));
-        assert_eq!(export_outcome(Some(StatusCode::SERVICE_UNAVAILABLE)).await,
-            Err("transfer.export upload rejected"));
+        assert_eq!(
+            export_outcome(Some(StatusCode::SERVICE_UNAVAILABLE)).await,
+            Err("transfer.export upload rejected")
+        );
     }
 
     #[tokio::test]
     async fn b2_raw_export_physical_close_does_not_acknowledge_delivered_bytes() {
-        assert_eq!(export_outcome(None).await, Err("transfer.export response failed"));
+        assert_eq!(
+            export_outcome(None).await,
+            Err("transfer.export response failed")
+        );
     }
 
     /// The raw entry boundary must reject unsafe carriage before exposing a Sandbox command.
@@ -4889,7 +4925,10 @@ mod tests {
             let server = tokio::spawn(async move {
                 let mut connection = h2::server::handshake(server_io).await.unwrap();
                 let (request, mut respond) = connection.accept().await.unwrap().unwrap();
-                assert_eq!(request.uri().path(), "/api/nanohost/transport/objects/bytes/import");
+                assert_eq!(
+                    request.uri().path(),
+                    "/api/nanohost/transport/objects/bytes/import"
+                );
                 let mut headers = Response::builder()
                     .header("x-openkit-object-id", "a".repeat(64))
                     .status(200)
@@ -4946,8 +4985,12 @@ mod tests {
                 let _ = connection.accept().await;
             });
             let result = fetch_transfer_import_bytes(
-                "http://core:80", &mut sender, &"a".repeat(64), std::env::temp_dir().as_path(),
-            ).await;
+                "http://core:80",
+                &mut sender,
+                &"a".repeat(64),
+                std::env::temp_dir().as_path(),
+            )
+            .await;
             let admitted = result.is_ok();
             if admitted != accepted {
                 mismatches.push(format!(
@@ -5798,45 +5841,78 @@ mod tests {
         let server = tokio::spawn(async move {
             let mut connection = h2::server::handshake(server_io).await.unwrap();
             let (request, mut respond) = connection.accept().await.unwrap().unwrap();
-            assert_eq!(request.uri().path(), "/api/nanohost/transport/objects/bytes/import");
+            assert_eq!(
+                request.uri().path(),
+                "/api/nanohost/transport/objects/bytes/import"
+            );
             let mut body = request.into_body();
             let bytes = crate::s5_h2_fixture_witness_tests::read_session_fixture_body(
-                &mut connection, &mut body, false,
-            ).await.unwrap().unwrap();
+                &mut connection,
+                &mut body,
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
             let id = "a".repeat(64);
-            assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-                serde_json::json!({"objectId":id}));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                serde_json::json!({"objectId":id})
+            );
             let mut response = Response::builder()
-                .status(match case { "unauthorized" => 401, "stale" => 409, _ => 200 })
+                .status(match case {
+                    "unauthorized" => 401,
+                    "stale" => 409,
+                    _ => 200,
+                })
                 .header("content-type", FILE_CONTENT_TYPE)
-                .header("content-length","0")
+                .header("content-length", "0")
                 .header(IMPORT_INCARNATION_HEADER, TEST_IMPORT_INCARNATION)
                 .header(IMPORT_ATTACHMENT_GENERATION_HEADER, "1")
                 .header(SLOT_HEADER, "worker-supply")
                 .header(RELATIVE_PATH_HEADER, "session/supply/empty")
                 .header(EXECUTABLE_HEADER, "false")
                 .header(BYTE_LENGTH_HEADER, "0")
-                .header(SHA256_HEADER, if case == "bad-digest" {
-                    format!("sha256:{}", "0".repeat(64))
-                } else {
-                    format!("sha256:{:x}", Sha256::digest([]))
-                });
+                .header(
+                    SHA256_HEADER,
+                    if case == "bad-digest" {
+                        format!("sha256:{}", "0".repeat(64))
+                    } else {
+                        format!("sha256:{:x}", Sha256::digest([]))
+                    },
+                );
             if case != "missing-header" {
                 response = response.header(ENTRY_KIND_HEADER, "file");
             }
-            for (scope, header) in [("object", "x-openkit-object-id"), ("request", REQUEST_ID_HEADER)] {
-                if case == format!("{scope}-missing") { continue; }
-                let value = if case == format!("{scope}-invalid") { "b".repeat(64) } else { id.clone() };
+            for (scope, header) in [
+                ("object", "x-openkit-object-id"),
+                ("request", REQUEST_ID_HEADER),
+            ] {
+                if case == format!("{scope}-missing") {
+                    continue;
+                }
+                let value = if case == format!("{scope}-invalid") {
+                    "b".repeat(64)
+                } else {
+                    id.clone()
+                };
                 response = response.header(header, value);
                 if case == format!("{scope}-duplicate") {
                     response = response.header(header, id.as_str());
                 }
             }
-            respond.send_response(response.body(()).unwrap(), true).unwrap();
+            respond
+                .send_response(response.body(()).unwrap(), true)
+                .unwrap();
             assert!(connection.accept().await.transpose().unwrap().is_none());
         });
-        let result = fetch_transfer_import_bytes("http://core:80", &mut sender,
-            &"a".repeat(64), std::env::temp_dir().as_path()).await;
+        let result = fetch_transfer_import_bytes(
+            "http://core:80",
+            &mut sender,
+            &"a".repeat(64),
+            std::env::temp_dir().as_path(),
+        )
+        .await;
         drop(sender);
         server.await.unwrap();
         driver.await.unwrap().unwrap();
@@ -5846,8 +5922,16 @@ mod tests {
     #[tokio::test]
     async fn uncorrelated_reference_import_and_auth_rejections_never_expose_an_entry() {
         assert!(check_import_reply("valid").await.is_ok());
-        for case in ["request-missing", "request-invalid", "request-duplicate",
-            "object-missing", "object-invalid", "object-duplicate", "unauthorized", "stale"] {
+        for case in [
+            "request-missing",
+            "request-invalid",
+            "request-duplicate",
+            "object-missing",
+            "object-invalid",
+            "object-duplicate",
+            "unauthorized",
+            "stale",
+        ] {
             assert!(check_import_reply(case).await.is_err(), "{case}");
         }
     }
@@ -5856,9 +5940,16 @@ mod tests {
     async fn malformed_reference_import_refuses_the_entry_without_publishing_bytes() {
         for (case, expected) in [
             ("missing-header", "file-data header missing"),
-            ("bad-digest", "transfer.import body digest or length mismatch"),
+            (
+                "bad-digest",
+                "transfer.import body digest or length mismatch",
+            ),
         ] {
-            assert_eq!(check_import_reply(case).await.err(), Some(expected), "{case}");
+            assert_eq!(
+                check_import_reply(case).await.err(),
+                Some(expected),
+                "{case}"
+            );
         }
     }
 
@@ -6842,8 +6933,6 @@ mod tests {
         serde_json::to_vec(&value).unwrap()
     }
 
-
-
     fn candidate_delivery(body: Vec<u8>) -> crate::workspace_collect::WorkspaceCollectDelivery {
         let pair = |tree: &str, manifest: &str| crate::workspace_collect::SnapshotPair {
             tree: tree.to_string(),
@@ -6891,7 +6980,9 @@ mod tests {
     }
 
     async fn collect_transport(
-        result_script: CollectResultScript, window: u32, frame: u32,
+        result_script: CollectResultScript,
+        window: u32,
+        frame: u32,
     ) -> (
         h2::client::SendRequest<Bytes>,
         tokio::task::JoinHandle<Result<(), h2::Error>>,
@@ -6917,17 +7008,29 @@ mod tests {
             if request.uri().path() == "/api/nanohost/transport/objects/bytes/collect-checks" {
                 let mut body = request.into_body();
                 let bytes = crate::s5_h2_fixture_witness_tests::read_session_fixture_body(
-                    &mut connection, &mut body, false,
-                ).await.unwrap().unwrap();
+                    &mut connection,
+                    &mut body,
+                    false,
+                )
+                .await
+                .unwrap()
+                .unwrap();
                 let request_body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                 let id = request_body["objectId"].as_str().unwrap();
                 assert_eq!(request_body, serde_json::json!({"objectId":id}));
                 let checks = serde_json::json!({
                     "runtimeEnv":[], "loopbackDigests":["0123456789abcdef".repeat(4), "fedcba9876543210".repeat(4)]
                 });
-                let response = Response::builder().status(200).header("x-openkit-object-id", id).body(()).unwrap();
-                respond.send_response(response, false).unwrap()
-                    .send_data(Bytes::from(serde_json::to_vec(&checks).unwrap()), true).unwrap();
+                let response = Response::builder()
+                    .status(200)
+                    .header("x-openkit-object-id", id)
+                    .body(())
+                    .unwrap();
+                respond
+                    .send_response(response, false)
+                    .unwrap()
+                    .send_data(Bytes::from(serde_json::to_vec(&checks).unwrap()), true)
+                    .unwrap();
                 observed.paths.push("collect-checks".to_owned());
                 if matches!(result_script, CollectResultScript::ChecksOnly) {
                     assert!(connection.accept().await.transpose().unwrap().is_none());
@@ -6937,7 +7040,10 @@ mod tests {
                 assert_eq!(request.headers()["x-openkit-object-id"], id);
             }
             assert_eq!(request.method(), Method::POST);
-            assert_eq!(request.uri().path(), "/api/nanohost/transport/objects/bytes/collect");
+            assert_eq!(
+                request.uri().path(),
+                "/api/nanohost/transport/objects/bytes/collect"
+            );
             observed.paths.push(request.uri().path().to_string());
             for (name, value) in request.headers() {
                 if let Ok(text) = value.to_str() {
@@ -7032,17 +7138,29 @@ mod tests {
     }
 
     async fn drive_collect(
-        script: CollectResultScript, window: u32, frame: u32, bytes: Vec<u8>,
+        script: CollectResultScript,
+        window: u32,
+        frame: u32,
+        bytes: Vec<u8>,
     ) -> (Result<(), &'static str>, CollectObserved) {
         let (mut sender, driver, server) = collect_transport(script, window, frame).await;
         let delivery = candidate_delivery(bytes);
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(8),
-            upload_transfer_collect_candidate("http://nanocore.test", &mut sender,
-                &collect_request_id(), &delivery),
-        ).await.expect("collect delivery stalled");
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            upload_transfer_collect_candidate(
+                "http://nanocore.test",
+                &mut sender,
+                &collect_request_id(),
+                &delivery,
+            ),
+        )
+        .await
+        .expect("collect delivery stalled");
         drop(sender);
         let observed = tokio::time::timeout(std::time::Duration::from_secs(4), server)
-            .await.expect("collect server stalled").unwrap();
+            .await
+            .expect("collect server stalled")
+            .unwrap();
         let _ = driver.await.unwrap();
         assert_eq!(observed.paths.len(), 1);
         (outcome, observed)
@@ -7075,9 +7193,9 @@ mod tests {
         let plain = validate_collect_command(&collect_command_body(false)).unwrap();
         assert!(typed == plain);
         assert!(validate_collect_command(br#"{"workSlot":"slotA"}"#).is_err());
-        let duplicate = String::from_utf8(collect_command_body(false)).unwrap().replacen(
-            r#""workSlot""#, r#""workSlot":"slotA","work\u0053lot""#, 1,
-        );
+        let duplicate = String::from_utf8(collect_command_body(false))
+            .unwrap()
+            .replacen(r#""workSlot""#, r#""workSlot":"slotA","work\u0053lot""#, 1);
         assert!(validate_collect_command(duplicate.as_bytes()).is_err());
     }
 
@@ -7085,8 +7203,12 @@ mod tests {
     async fn h1_r12_result_bytes_headers_window_and_chunk_limit() {
         let body = vec![0x5au8; 200 * 1024];
         let (submitted, observed) = drive_collect(
-            CollectResultScript::NoContent, 1024 * 1024, 256 * 1024, body.clone(),
-        ).await;
+            CollectResultScript::NoContent,
+            1024 * 1024,
+            256 * 1024,
+            body.clone(),
+        )
+        .await;
         submitted.expect("candidate result");
         assert_eq!(observed.result_body, body);
         assert!(
@@ -7161,13 +7283,20 @@ mod tests {
             assert_eq!(values[0].1, expected, "{name}");
         }
         assert_eq!(observed.paths.len(), 1);
-        assert!(observed.result_headers.iter().any(|(name, value)|
-            name == "x-openkit-object-id" && value == &collect_request_id()));
+        assert!(
+            observed.result_headers.iter().any(
+                |(name, value)| name == "x-openkit-object-id" && value == &collect_request_id()
+            )
+        );
 
         let modest = vec![0x11u8; 200 * 1024];
         let (submitted, observed) = drive_collect(
-            CollectResultScript::NoContent, 1024, 16 * 1024, modest.clone(),
-        ).await;
+            CollectResultScript::NoContent,
+            1024,
+            16 * 1024,
+            modest.clone(),
+        )
+        .await;
         submitted.expect("small window");
         assert_eq!(observed.result_body, modest);
         assert!(
@@ -7205,9 +7334,8 @@ mod tests {
             }
         }
         let fresh = vec![0x42; 4096];
-        let (sent, observed) = drive_collect(
-            CollectResultScript::NoContent, 65536, 16384, fresh.clone(),
-        ).await;
+        let (sent, observed) =
+            drive_collect(CollectResultScript::NoContent, 65536, 16384, fresh.clone()).await;
         sent.unwrap();
         assert_eq!(observed.result_body, fresh);
     }
@@ -7215,10 +7343,15 @@ mod tests {
     #[tokio::test]
     async fn h1_r12_rejection_and_reset_fail_the_result() {
         let (rejected, _) = drive_collect(
-            CollectResultScript::Status(StatusCode::BAD_REQUEST), 65536, 16384, vec![1; 256],
-        ).await;
+            CollectResultScript::Status(StatusCode::BAD_REQUEST),
+            65536,
+            16384,
+            vec![1; 256],
+        )
+        .await;
         assert_eq!(rejected, Err("transfer.collect candidate upload rejected"));
-        let (reset, _) = drive_collect(CollectResultScript::Reset, 65536, 16384, vec![1; 256]).await;
+        let (reset, _) =
+            drive_collect(CollectResultScript::Reset, 65536, 16384, vec![1; 256]).await;
         assert!(reset.is_err());
         assert_ne!(reset, rejected);
     }
@@ -7226,8 +7359,16 @@ mod tests {
     #[tokio::test]
     async fn h1_r3_nonempty_ack_and_early_rejection_with_blocked_capacity() {
         for (script, window, expected) in [
-            (CollectResultScript::NonemptyNoContent, 65536, "transfer.collect candidate non-empty ack rejected"),
-            (CollectResultScript::EarlyReject, 0, "transfer.collect candidate rejected early"),
+            (
+                CollectResultScript::NonemptyNoContent,
+                65536,
+                "transfer.collect candidate non-empty ack rejected",
+            ),
+            (
+                CollectResultScript::EarlyReject,
+                0,
+                "transfer.collect candidate rejected early",
+            ),
         ] {
             let (result, observed) = drive_collect(script, window, 16384, vec![0x12; 200000]).await;
             assert_eq!(result, Err(expected));
@@ -7608,13 +7749,27 @@ mod tests {
         sender: Option<&h2::client::SendRequest<Bytes>>,
     ) -> crate::host_kernel::ExecutorOutcome {
         use crate::host_kernel::{KernelAction, KernelEvent};
-        runtime.dispatch_action(KernelAction::StartObject {
-            id: id.to_string(), kind: crate::object_contract::HostObjectKind::Transfer,
-            spec, attempt: 1, deadline_ms: 300_000,
-        }, Some("http://nanocore.test"), sender);
+        runtime.dispatch_action(
+            KernelAction::StartObject {
+                id: id.to_string(),
+                kind: crate::object_contract::HostObjectKind::Transfer,
+                spec,
+                attempt: 1,
+                deadline_ms: 300_000,
+            },
+            Some("http://nanocore.test"),
+            sender,
+        );
         let event = tokio::time::timeout(std::time::Duration::from_secs(8), runtime.recv())
-            .await.expect("collection stalled").unwrap();
-        let KernelEvent::ExecutorFinished { id: actual, attempt: 1, outcome } = event else {
+            .await
+            .expect("collection stalled")
+            .unwrap();
+        let KernelEvent::ExecutorFinished {
+            id: actual,
+            attempt: 1,
+            outcome,
+        } = event
+        else {
             panic!("unexpected event: {event:?}")
         };
         assert_eq!(actual, id);
@@ -7630,7 +7785,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let (coordinator, worktree) = EpochCoordinator::admitted_collection_fixture(&root).await;
         let mut runtime = crate::create_receipt_witness_tests::executors(
-            &root, &root.join("receipts"), coordinator,
+            &root,
+            &root.join("receipts"),
+            coordinator,
         );
         std::fs::write(worktree.join("a"), b"base").unwrap();
         let sandbox = EpochCoordinator::COLLECTION_FIXTURE_ID;
@@ -7642,9 +7799,8 @@ mod tests {
             "attemptNonce":"baseline",
         });
         let baseline_id = collect_request_id();
-        let (sender, driver, server) = collect_transport(
-            CollectResultScript::ChecksOnly, 1024, 256 * 1024,
-        ).await;
+        let (sender, driver, server) =
+            collect_transport(CollectResultScript::ChecksOnly, 1024, 256 * 1024).await;
         let event = collect_object(&mut runtime, &baseline_id, spec.clone(), Some(&sender)).await;
         drop(sender);
         assert_eq!(server.await.unwrap().paths, ["collect-checks"]);
@@ -7662,11 +7818,14 @@ mod tests {
         spec["collectionId"] = json!("capture-1");
         spec["attemptNonce"] = json!("first");
         std::fs::write(worktree.join("a"), vec![0x41; 200 * 1024]).unwrap();
-        let (sender, driver, server) = collect_transport(
-            CollectResultScript::CloseAfterOneChunk, 1024, 256 * 1024,
-        ).await;
-        let lost = collect_object(&mut runtime, &"cd".repeat(32), spec.clone(), Some(&sender)).await;
-        assert!(matches!(lost, ExecutorOutcome::Failed { .. } | ExecutorOutcome::Unknown { .. }));
+        let (sender, driver, server) =
+            collect_transport(CollectResultScript::CloseAfterOneChunk, 1024, 256 * 1024).await;
+        let lost =
+            collect_object(&mut runtime, &"cd".repeat(32), spec.clone(), Some(&sender)).await;
+        assert!(matches!(
+            lost,
+            ExecutorOutcome::Failed { .. } | ExecutorOutcome::Unknown { .. }
+        ));
         drop(sender);
         let lost = server.await.unwrap();
         assert!(!lost.result_body.is_empty());
@@ -7674,9 +7833,8 @@ mod tests {
 
         spec["collectionId"] = json!("capture-2");
         spec["attemptNonce"] = json!("second");
-        let (sender, driver, server) = collect_transport(
-            CollectResultScript::NoContent, 1024, 256 * 1024,
-        ).await;
+        let (sender, driver, server) =
+            collect_transport(CollectResultScript::NoContent, 1024, 256 * 1024).await;
         let id = "ef".repeat(32);
         let outcome = collect_object(&mut runtime, &id, spec, Some(&sender)).await;
         drop(sender);
@@ -7688,7 +7846,10 @@ mod tests {
         assert_eq!(result["outcome"], "candidate");
         assert_eq!(result["requestId"], id);
         assert_eq!(result["byteLength"], observed.result_body.len());
-        assert_eq!(result["sha256"], format!("sha256:{:x}", Sha256::digest(&observed.result_body)));
+        assert_eq!(
+            result["sha256"],
+            format!("sha256:{:x}", Sha256::digest(&observed.result_body))
+        );
         assert_eq!(result["acceptedBase"], base);
         let header = |name| {
             let values = observed
@@ -7751,39 +7912,67 @@ mod tests {
         let delivery = candidate_delivery(vec![0x41; 200 * 1024]);
         let start = tokio::time::Instant::now();
         let result = upload_transfer_collect_candidate(
-            "http://nanocore.test", &mut sender, &collect_request_id(), &delivery,
-        ).await;
-        assert_eq!(tokio::time::Instant::now().duration_since(start),
-            std::time::Duration::from_secs(120));
+            "http://nanocore.test",
+            &mut sender,
+            &collect_request_id(),
+            &delivery,
+        )
+        .await;
+        assert_eq!(
+            tokio::time::Instant::now().duration_since(start),
+            std::time::Duration::from_secs(120)
+        );
         assert_eq!(result, Err("transfer.collect candidate upload timed out"));
         driver.abort();
         server.abort();
     }
 
     async fn collect_checks_reply(
-        status: u16, id: String, bytes: Vec<u8>,
+        status: u16,
+        id: String,
+        bytes: Vec<u8>,
     ) -> Result<serde_json::Value, &'static str> {
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
         let server = tokio::spawn(async move {
             let mut connection = h2::server::handshake(server_io).await.unwrap();
             let (request, mut respond) = connection.accept().await.unwrap().unwrap();
-            assert_eq!(request.uri().path(), "/api/nanohost/transport/objects/bytes/collect-checks");
+            assert_eq!(
+                request.uri().path(),
+                "/api/nanohost/transport/objects/bytes/collect-checks"
+            );
             let mut body = request.into_body();
             let request_bytes = crate::s5_h2_fixture_witness_tests::read_session_fixture_body(
-                &mut connection, &mut body, false,
-            ).await.unwrap().unwrap();
-            assert_eq!(serde_json::from_slice::<serde_json::Value>(&request_bytes).unwrap(),
-                serde_json::json!({"objectId":collect_request_id()}));
-            let response = Response::builder().status(status).header("x-openkit-object-id", id)
-                .body(()).unwrap();
-            respond.send_response(response, false).unwrap().send_data(Bytes::from(bytes), true).unwrap();
+                &mut connection,
+                &mut body,
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&request_bytes).unwrap(),
+                serde_json::json!({"objectId":collect_request_id()})
+            );
+            let response = Response::builder()
+                .status(status)
+                .header("x-openkit-object-id", id)
+                .body(())
+                .unwrap();
+            respond
+                .send_response(response, false)
+                .unwrap()
+                .send_data(Bytes::from(bytes), true)
+                .unwrap();
             assert!(connection.accept().await.transpose().unwrap().is_none());
         });
         let (mut sender, client) = h2::client::handshake(client_io).await.unwrap();
         let driver = tokio::spawn(client);
         let checks = fetch_transfer_collect_checks(
-            "http://nanocore.test", &mut sender, &collect_request_id(),
-        ).await;
+            "http://nanocore.test",
+            &mut sender,
+            &collect_request_id(),
+        )
+        .await;
         drop(sender);
         server.await.unwrap();
         driver.await.unwrap().unwrap();
@@ -7793,10 +7982,14 @@ mod tests {
     #[tokio::test]
     async fn b2_r8_collect_checks_missing_after_restart_or_wrong_object_refuse_delivery() {
         let valid = br#"{"runtimeEnv":[],"loopbackDigests":[]}"#.to_vec();
-        assert_eq!(collect_checks_reply(409, collect_request_id(), valid.clone()).await,
-            Err("transfer.collect checks rejected"));
-        assert_eq!(collect_checks_reply(200, "cd".repeat(32), valid).await,
-            Err("transfer.collect checks object id mismatch"));
+        assert_eq!(
+            collect_checks_reply(409, collect_request_id(), valid.clone()).await,
+            Err("transfer.collect checks rejected")
+        );
+        assert_eq!(
+            collect_checks_reply(200, "cd".repeat(32), valid).await,
+            Err("transfer.collect checks object id mismatch")
+        );
     }
 
     #[tokio::test]
@@ -7804,9 +7997,16 @@ mod tests {
         let expected = serde_json::json!({"runtimeEnv":[],"loopbackDigests":[]});
         let mut body = serde_json::to_vec(&expected).unwrap();
         body.resize(256 * 1024, b' ');
-        assert_eq!(collect_checks_reply(200, collect_request_id(), body.clone()).await.unwrap(), expected);
+        assert_eq!(
+            collect_checks_reply(200, collect_request_id(), body.clone())
+                .await
+                .unwrap(),
+            expected
+        );
         body.push(b' ');
-        assert_eq!(collect_checks_reply(200, collect_request_id(), body).await,
-            Err("transfer.collect checks exceeded bound"));
+        assert_eq!(
+            collect_checks_reply(200, collect_request_id(), body).await,
+            Err("transfer.collect checks exceeded bound")
+        );
     }
 }
