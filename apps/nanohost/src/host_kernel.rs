@@ -990,8 +990,9 @@ impl HostKernel {
             }
         }
 
-        // Do not start new queued work after reconnect until first full Desired snapshot arrives (R2, R6).
-        if self.awaiting_first_desired {
+        // T04 (synced_and_want_run_and_all_resources_available) + R2/R6: do not start new queued
+        // work while offline, before the first full Desired snapshot after connect, or while ending.
+        if !self.connected || self.awaiting_first_desired || self.ending_cause.is_some() {
             return;
         }
 
