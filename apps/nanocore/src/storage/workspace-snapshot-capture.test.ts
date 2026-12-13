@@ -201,6 +201,7 @@ const captureWorkerProbe = vi.hoisted(() => ({
   payloadName: 'cut-only-observation.bin',
   events: [] as { kind: 'hash' | 'sync'; phase: string; threadId: number }[],
   workers: [] as import('node:worker_threads').Worker[],
+  vaultRedactionWorkers: [] as import('node:worker_threads').Worker[],
   onNativeMessage: undefined as
     | undefined
     | ((worker: import('node:worker_threads').Worker, message: unknown) => boolean),
@@ -217,6 +218,12 @@ vi.mock('node:worker_threads', async (load) => {
     Worker: class extends actual.Worker {
       constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
         const capture = String(filename).includes('workspace-backup-worker');
+        const vaultRedaction =
+          capture &&
+          options?.workerData !== null &&
+          typeof options?.workerData === 'object' &&
+          'vaultPath' in options.workerData;
+        const liveCapture = capture && !vaultRedaction;
         const native = String(filename).includes('control-store-worker');
         if (native) {
           // Native hosts can predate captureRecordBoundary. Install inactive wrappers before
@@ -314,7 +321,7 @@ vi.mock('node:worker_threads', async (load) => {
               },
             },
           });
-        } else if (capture && (captureWorkerProbe.payloadHex || captureWorkerProbe.script)) {
+        } else if (liveCapture && (captureWorkerProbe.payloadHex || captureWorkerProbe.script)) {
           const prelude = `
             const { parentPort, threadId, workerData } = require('node:worker_threads');
             const oracleGate = workerData?.__captureOracleGate ? new Int32Array(workerData.__captureOracleGate) : undefined;
@@ -363,7 +370,8 @@ vi.mock('node:worker_threads', async (load) => {
               : options?.workerData,
           });
         } else super(filename, options);
-        if (capture) captureWorkerProbe.workers.push(this);
+        if (liveCapture) captureWorkerProbe.workers.push(this);
+        if (vaultRedaction) captureWorkerProbe.vaultRedactionWorkers.push(this);
       }
       override emit(event: string | symbol, ...args: unknown[]): boolean {
         const message = args[0];
@@ -726,6 +734,7 @@ async function archivedMoveInput(f: Fixture) {
   await archiveTestWorkspaceForOfflineMove({ ...f, workspaceId });
   // The live Archive is a separate operation, not part of the stopped-root capture.
   captureWorkerProbe.workers.length = 0;
+  captureWorkerProbe.vaultRedactionWorkers.length = 0;
   const input = f.input();
   return {
     ...input,
@@ -786,6 +795,7 @@ afterEach(async () => {
   captureWorkerProbe.onNativeMessage = undefined;
   captureWorkerProbe.events.length = 0;
   captureWorkerProbe.workers.length = 0;
+  captureWorkerProbe.vaultRedactionWorkers.length = 0;
   vi.restoreAllMocks();
   for (const db of databaseHandles) if (db.sqlite.open && db.sqlite.readonly) db.sqlite.close();
   await shutdownControlStoreWorkerClient();
@@ -1731,7 +1741,7 @@ describe('C-a additional owner families', () => {
           identity: {
             launchId,
             backendKind: 'openshell',
-            backendSessionId: 'snapshot-cleanup-session',
+            backendSessionId: allocateEntityId('sbxi'),
             deploymentId,
             packageSnapshotId: 'aepsnap_cleanup_fixture',
             runtimeTargetId: targetId,
@@ -3674,6 +3684,7 @@ describe('C-a independent sealed generations', () => {
       expect(readFileSync(sourceFile)).toEqual(sourceBytes);
       expect(readFileSync(databasePath)).toEqual(before);
       expect(captureWorkerProbe.workers).toHaveLength(0);
+      expect(captureWorkerProbe.vaultRedactionWorkers).toHaveLength(1);
       f.coreDb.sqlite.close();
       const reopened = openCoreDb(f.dataRoot);
       databaseHandles.push(reopened);
@@ -4045,7 +4056,7 @@ describe('C-a independent sealed generations', () => {
       const source = nativeProductScope(f.dataRoot, turn.owner);
       const completed = readNativeTurnHistory(source, turn.id);
       expect(completed).toMatchObject({
-        metadata: { lifecycleState: 'Completed' },
+        metadata: { status: 'completed' },
         turn: { status: 'completed' },
       });
       await Promise.race([
@@ -4672,7 +4683,7 @@ describe('C-a independent sealed generations', () => {
     const sourceScope = nativeProductScope(f.dataRoot, nativeTurn.owner);
     const completedNative = readNativeTurnHistory(sourceScope, nativeTurn.id);
     expect(completedNative).toMatchObject({
-      metadata: { lifecycleState: 'Completed' },
+      metadata: { status: 'completed' },
       turn: { status: 'completed' },
     });
     const sourceReader = openControlStoreProductReadHandle(sourceScope.path, nativeTurn.owner);

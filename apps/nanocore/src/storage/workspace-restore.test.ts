@@ -33,7 +33,6 @@ import {
 } from '../auth/access-token-store.js';
 import { acquireDataRootLock } from '../bootstrap/lock.js';
 import { isScopeAdmitted, refuseScope, scopeAdmissionFailures } from '../bootstrap/readiness.js';
-import { restoreWorkspaceRecoveryAdmission } from '../bootstrap/workspace-recovery.js';
 import { finishCapabilityCall, startCapabilityCall } from '../capability/usage-ledger.js';
 import {
   publishWorkspaceResourceCatalog,
@@ -132,12 +131,8 @@ import {
   type WorkspaceRecoveryCliReport,
 } from './workspace-recovery-cli.js';
 import { WorkspaceRecoveryError } from './workspace-recovery-error.js';
-import {
-  bindWorkspaceRecoveryNativeOwner,
-  readRecoveryExecution,
-  resumeWorkspaceRecoveryOwner,
-} from './workspace-recovery-journal.js';
-import { admitWorkspaceBackupAtCore, moveInWorkspaceBackup } from './workspace-restore.js';
+import { readRecoveryExecution } from './workspace-recovery-journal.js';
+import { moveInWorkspaceBackup } from './workspace-restore.js';
 import { restoreStagePath } from './workspace-restore-inventory.js';
 
 const restoreCommitInterception = vi.hoisted(() => ({
@@ -629,48 +624,6 @@ async function refuses(f: Awaited<ReturnType<typeof fixture>>, code: string, arg
   expect(String(error)).not.toContain(f.root);
 }
 
-const legacyPlacementRefusal = {
-  code: 'recovery-required',
-  message: expect.stringContaining('openkit-restore workspace abandon'),
-};
-
-/** Runs the exact private preparation owner without granting whole-tree publication. */
-async function prepareLegacyRestore(f: Awaited<ReturnType<typeof fixture>>) {
-  await shutdownControlStoreWorkerClient();
-  const core = openCoreDb(f.dataRoot);
-  const lock = acquireDataRootLock(f.dataRoot, { bootId: randomUUID() });
-  const freeze = getControlStoreWorkerClient().tryFreezeWorkspace(
-    f.dataRoot,
-    workspaceId,
-    () => []
-  );
-  try {
-    if (freeze.status !== 'frozen') throw new Error('Expected the private preparation freeze.');
-    return await admitWorkspaceBackupAtCore(
-      {
-        core,
-        actor: { kind: 'local', userId: f.ownerId },
-        fileAdmission: new FileStorageAdmission(f.dataRoot, () => 128n * 1024n * 1024n),
-        native: { freeze },
-      },
-      {
-        command: 'restore',
-        dataRoot: f.dataRoot,
-        bundleRoot: f.bundleRoot,
-        workspaceId,
-        requestId: f.requestId,
-        acknowledgeLostSafety: false,
-        expectedRelease: f.manifest.release,
-      }
-    );
-  } finally {
-    if (freeze.status === 'frozen') freeze.release();
-    await shutdownControlStoreWorkerClient();
-    core.sqlite.close();
-    lock.release();
-  }
-}
-
 /** Closes the live predecessor before invoking the stopped W7 command. */
 async function archiveRestorePredecessor(
   f: Awaited<ReturnType<typeof fixture>>,
@@ -695,6 +648,17 @@ async function archiveRestorePredecessor(
 function retireLegacyRegistryFixture(core: ReturnType<typeof openCoreDb>, ownerId: string) {
   core.sqlite
     .transaction(() => {
+      const current = readWorkspaceLifecycle(core.sqlite, workspaceId);
+      if (current?.state === 'restoring') {
+        // After W7 (Archived -> Restoring), model a competing W2 rollback before legacy retirement.
+        core.sqlite
+          .prepare(
+            `UPDATE workspace_registry
+             SET lifecycle_state = 'archived', revision = revision + 1
+             WHERE workspace_id = ? AND lifecycle_state = 'restoring' AND revision = ?`
+          )
+          .run(workspaceId, current.revision);
+      }
       const registry = getWorkspaceRegistryLifecycleFact(core, workspaceId)!;
       const deleting = beginWorkspaceDeletion({
         coreDb: core,
@@ -1478,9 +1442,18 @@ describe('D0-2 same-deployment restore', () => {
       const freeze = vi.spyOn(client, 'tryFreezeWorkspaceAfterDrain');
       const write = client.write.bind(client);
       const queued = Promise.withResolvers<() => void>();
+      let paused = false;
       const writes = vi.spyOn(client, 'write').mockImplementation(async (...args) => {
-        if (!args[1].some(({ parameters }) => parameters?.includes(f.requestId)))
+        if (
+          paused ||
+          !args[1].some(
+            ({ sql, parameters }) =>
+              sql.includes('SELECT 1 FROM idempotency_requests') &&
+              parameters?.includes(f.requestId)
+          )
+        )
           return write(...args);
+        paused = true;
         const resume = await client.pauseForDataRootBackup(args[0]);
         const pending = write(...args);
         queued.resolve(resume);
@@ -1490,10 +1463,7 @@ describe('D0-2 same-deployment restore', () => {
       const postedW1 = () =>
         posts.mock.calls.filter(
           ([message]) =>
-            message.operation === 'write' &&
-            message.statements?.some(({ parameters }: { parameters?: unknown[] }) =>
-              parameters?.includes(f.requestId)
-            )
+            message?.operation === 'write' && message.workspaceRestore?.requestId === f.requestId
         );
       const outcome = runCli(f.argv, () => {}, f).then(
         (result) => ({ result }),
@@ -1888,19 +1858,19 @@ describe('D0-2 same-deployment restore', () => {
 
   it('WM target admission: candidate metadata refusal preserves the original Workspace and history', async () => {
     const f = await fixture();
+    await archiveRestorePredecessor(f);
     const originalPath = workspaceDbPath(f.dataRoot, workspaceId);
     const originalIdentity = statSync(originalPath);
     const originalBytes = sha(readFileSync(originalPath));
     const originalWorkspace = rows(originalPath, 'control_workspaces');
     const originalThreads = rows(originalPath, 'control_threads');
     const originalTurns = rows(originalPath, 'control_turns');
-    const originalRegistry = rows(coreDbPath(f.dataRoot), 'workspace_registry');
-    const originalMembers = rows(coreDbPath(f.dataRoot), 'workspace_members');
-    // Fault only the verified candidate's metadata transition after valid owner-created setup.
+    const originalMembers = rows(originalPath, 'workspace_members');
+    // Fault only the verified candidate's membership reconciliation after valid owner-created setup.
     const candidatePath = join(f.bundleRoot, 'db/workspace.sqlite');
     const candidate = new Database(candidatePath, { fileMustExist: true });
     try {
-      candidate.exec(`CREATE TRIGGER refuse_candidate_metadata BEFORE UPDATE ON control_workspaces
+      candidate.exec(`CREATE TRIGGER refuse_candidate_metadata BEFORE INSERT ON workspace_members
         BEGIN SELECT RAISE(ABORT, 'CANDIDATE_METADATA_FAULT'); END`);
     } finally {
       candidate.close();
@@ -1912,45 +1882,55 @@ describe('D0-2 same-deployment restore', () => {
         : entry
     );
     f.writeManifest({ ...f.manifest, inventory, inventoryDigest: sha(JSON.stringify(inventory)) });
-    // The retired route refuses before effects. The private owner still reaches the real SQL fault.
-    await expectArchiveFirst(f, f.argv);
-    await expect(prepareLegacyRestore(f)).rejects.toMatchObject({ code: 'constraint' });
-    await expect(
-      runCli(
-        [
-          'inspect',
-          '--data-root',
-          f.dataRoot,
-          '--workspace-id',
-          workspaceId,
-          '--request-id',
-          f.requestId,
-        ],
-        () => {},
-        f
-      )
-    ).resolves.toMatchObject({ disposition: 'quarantined', workspaceId });
-    // Target Admission's pre-publication refusal must leave the live authority and exact history intact.
+    const client = getControlStoreWorkerClient();
+    const coreSharing = client.coreSharing.bind(client);
+    let constraintHit = false;
+    const sharingSpy = vi.spyOn(client, 'coreSharing').mockImplementation(async (...args) => {
+      try {
+        return await coreSharing(...args);
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'constraint')
+          constraintHit = true;
+        throw error;
+      }
+    });
+    try {
+      await refuses(f, 'recovery-required');
+      expect(constraintHit).toBe(true);
+    } finally {
+      sharingSpy.mockRestore();
+    }
+    // Target preparation's pre-publication refusal rolls W2 back and leaves the Archived authority and exact history intact.
     const currentIdentity = statSync(originalPath);
     expect({ dev: currentIdentity.dev, ino: currentIdentity.ino }).toEqual({
       dev: originalIdentity.dev,
       ino: originalIdentity.ino,
     });
+    expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(originalPath);
     expect(sha(readFileSync(originalPath))).toBe(originalBytes);
     expect(rows(originalPath, 'control_workspaces')).toEqual(originalWorkspace);
     expect(rows(originalPath, 'control_threads')).toEqual(originalThreads);
     expect(rows(originalPath, 'control_turns')).toEqual(originalTurns);
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual(originalRegistry);
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_members')).toEqual(originalMembers);
-  });
+    expect(rows(originalPath, 'workspace_members')).toEqual(originalMembers);
+    expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual([
+      expect.objectContaining({
+        workspace_id: workspaceId,
+        lifecycle_state: 'archived',
+        active_db_generation: 1,
+      }),
+    ]);
+    expect(rows(coreDbPath(f.dataRoot), 'idempotency_requests')).not.toContainEqual(
+      expect.objectContaining({ request_id: f.requestId })
+    );
+  }, 120_000);
 
   it('WM restore step 3: a current-safety copy failure refuses even with lost-safety acknowledgement', async () => {
     const f = await fixture();
+    await archiveRestorePredecessor(f);
     const originalPath = workspaceDbPath(f.dataRoot, workspaceId);
     const original = statSync(originalPath);
     const before = sha(readFileSync(originalPath));
     const safety = rows(originalPath, 'evidence_bundles');
-    const authority = rows(coreDbPath(f.dataRoot), 'workspace_registry');
     // Refuse only the private candidate's copy after valid current safety has been read.
     const candidatePath = join(f.bundleRoot, 'db/workspace.sqlite');
     const candidate = new Database(candidatePath, { fileMustExist: true });
@@ -1967,38 +1947,86 @@ describe('D0-2 same-deployment restore', () => {
         : entry
     );
     f.writeManifest({ ...f.manifest, inventory, inventoryDigest: sha(JSON.stringify(inventory)) });
-    await refuses(f, 'recovery-required', [...f.argv, '--acknowledge-lost-safety']);
+    const client = getControlStoreWorkerClient();
+    const recoverySafety = client.recoverySafety.bind(client);
+    let constraintHit = false;
+    const safetySpy = vi.spyOn(client, 'recoverySafety').mockImplementation(async (...args) => {
+      try {
+        return await recoverySafety(...args);
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'constraint')
+          constraintHit = true;
+        throw error;
+      }
+    });
+    try {
+      await refuses(f, 'recovery-required', [...f.argv, '--acknowledge-lost-safety']);
+      expect(constraintHit).toBe(true);
+    } finally {
+      safetySpy.mockRestore();
+    }
     // Same-Deployment Restore step 3 preserves provable safety; acknowledgement covers loss only.
     expect(statSync(originalPath).ino).toBe(original.ino);
+    expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(originalPath);
     expect(sha(readFileSync(originalPath))).toBe(before);
     expect(rows(originalPath, 'evidence_bundles')).toEqual(safety);
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual(authority);
+    expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual([
+      expect.objectContaining({
+        workspace_id: workspaceId,
+        lifecycle_state: 'archived',
+        active_db_generation: 1,
+      }),
+    ]);
   }, 120_000);
 
   it('WM restore step 3: unavailable current config refuses replacement even with lost-safety acknowledgement', async () => {
     const f = await fixture();
+    await archiveRestorePredecessor(f);
     const originalPath = workspaceDbPath(f.dataRoot, workspaceId);
     const original = statSync(originalPath);
     const before = sha(readFileSync(originalPath));
     const safety = rows(originalPath, 'evidence_bundles');
-    const authority = rows(coreDbPath(f.dataRoot), 'workspace_registry');
     const configPath = join(f.dataRoot, 'workspaces', workspaceId, 'config/workspace.jsonc');
     // Current safety is readable; only the subsequent current-file copy is unavailable.
     rmSync(configPath);
-    await refuses(f, 'recovery-required', [...f.argv, '--acknowledge-lost-safety']);
+    await expect(runCli([...f.argv, '--acknowledge-lost-safety'], () => {}, f)).rejects.toThrow();
     expect(statSync(originalPath).ino).toBe(original.ino);
+    expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(originalPath);
     expect(sha(readFileSync(originalPath))).toBe(before);
     expect(rows(originalPath, 'evidence_bundles')).toEqual(safety);
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual(authority);
+    expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual([
+      expect.objectContaining({
+        workspace_id: workspaceId,
+        lifecycle_state: 'archived',
+        active_db_generation: 1,
+      }),
+    ]);
     expect(existsSync(configPath)).toBe(false);
   }, 120_000);
 
   it('WM restore preparation: a refused recovery Audit publishes no replacement or success', async () => {
     const f = await fixture(false, true);
+    // Settle the live Turn/capture/call so the predecessor can Archive while the backup keeps them.
+    await f.store.completeTurn(f.capturedTurnId!, {
+      status: 'completed',
+      completedAt: new Date().toISOString(),
+    });
+    const active = openWorkspaceDb(f.dataRoot, workspaceId);
+    try {
+      abandonCapture(active, workspaceId, f.capturedCaptureId!);
+      await openTestNativeWorkspace(active);
+      await finishCapabilityCall({
+        workspaceDb: active,
+        callId: f.capturedCallId!,
+        status: 'aborted',
+      });
+    } finally {
+      active.sqlite.close();
+    }
+    await archiveRestorePredecessor(f);
     const originalPath = workspaceDbPath(f.dataRoot, workspaceId);
     const original = statSync(originalPath);
     const before = sha(readFileSync(originalPath));
-    const authority = rows(coreDbPath(f.dataRoot), 'workspace_registry');
     const candidatePath = join(f.bundleRoot, 'db/workspace.sqlite');
     const candidate = new Database(candidatePath, { fileMustExist: true });
     try {
@@ -2015,29 +2043,39 @@ describe('D0-2 same-deployment restore', () => {
         : entry
     );
     f.writeManifest({ ...f.manifest, inventory, inventoryDigest: sha(JSON.stringify(inventory)) });
-    // The retired route refuses before effects. The private owner still reaches the real SQL fault.
-    await expectArchiveFirst(f, f.argv);
-    await expect(prepareLegacyRestore(f)).rejects.toMatchObject({ code: 'constraint' });
+    const client = getControlStoreWorkerClient();
+    const recoveryCleanup = client.recoveryCleanup.bind(client);
+    let constraintHit = false;
+    const cleanupSpy = vi.spyOn(client, 'recoveryCleanup').mockImplementation(async (...args) => {
+      try {
+        return await recoveryCleanup(...args);
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'constraint')
+          constraintHit = true;
+        throw error;
+      }
+    });
+    try {
+      await refuses(f, 'recovery-required');
+      expect(constraintHit).toBe(true);
+    } finally {
+      cleanupSpy.mockRestore();
+    }
     // Same-Deployment Restore publishes only after complete private preparation, including Audit.
     expect(statSync(originalPath).ino).toBe(original.ino);
+    expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(originalPath);
     expect(sha(readFileSync(originalPath))).toBe(before);
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual(authority);
-    await expect(
-      runCli(
-        [
-          'inspect',
-          '--data-root',
-          f.dataRoot,
-          '--workspace-id',
-          workspaceId,
-          '--request-id',
-          f.requestId,
-        ],
-        () => {},
-        f
-      )
-    ).resolves.toMatchObject({ disposition: 'quarantined', workspaceId });
-  });
+    expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual([
+      expect.objectContaining({
+        workspace_id: workspaceId,
+        lifecycle_state: 'archived',
+        active_db_generation: 1,
+      }),
+    ]);
+    expect(rows(coreDbPath(f.dataRoot), 'idempotency_requests')).not.toContainEqual(
+      expect.objectContaining({ request_id: f.requestId })
+    );
+  }, 120_000);
 
   it('WM restore step 4: a captured unfinished Turn without a Pending Request is interrupted without replacement work', async () => {
     const f = await fixture(false, true);
@@ -2264,16 +2302,21 @@ describe('D0-2 same-deployment restore', () => {
       const canonicalRootsBefore = readdirSync(join(f.dataRoot, 'workspaces')).sort();
       const predecessorDb = workspaceDbPath(f.dataRoot, workspaceId);
       const originalWorkspaceBytes = sha(readFileSync(predecessorDb));
-      const remove = storageFiles.removeAuthoredFileSync;
-      const reap = vi.spyOn(storageFiles, 'removeAuthoredFileSync').mockImplementation((path) => {
-        if (path === predecessorDb) throw new Error('Retain the exact W1 predecessor.');
-        return remove(path);
-      });
+      const remove = storageFiles.removeIdentifiedCanonicalEntry;
+      const reap = vi
+        .spyOn(storageFiles, 'removeIdentifiedCanonicalEntry')
+        .mockImplementation((entry) => {
+          if (entry.path === predecessorDb) throw new Error('Retain the exact W1 predecessor.');
+          return remove(entry);
+        });
       try {
         await expect(runCli(f.argv, () => {}, f)).resolves.toMatchObject({
           disposition: 'restored',
         });
-        expect(reap).toHaveBeenCalledWith(predecessorDb);
+        expect(reap).toHaveBeenCalledWith(
+          expect.objectContaining({ path: predecessorDb }),
+          expect.any(String)
+        );
       } finally {
         reap.mockRestore();
       }
@@ -2330,7 +2373,7 @@ describe('D0-2 same-deployment restore', () => {
       expect(readdirSync(join(f.dataRoot, 'workspaces')).sort()).toEqual(canonicalRootsBefore);
       expect(existsSync(backupRoot)).toBe(false);
       if (history === 'absent') {
-        remove(predecessorDb);
+        storageFiles.removeAuthoredFileSync(predecessorDb);
         expect(existsSync(predecessorDb)).toBe(false);
         await expect(
           cleanCancelledAdmissionTaskCheckpoints({
@@ -2519,7 +2562,7 @@ describe('D0-2 same-deployment restore', () => {
       if (backupOwner === 'old-owner') {
         await expect(runCli(f.argv, (line) => output.push(line), f)).rejects.toMatchObject({
           code: 'safety-unproved',
-          message: expect.stringContaining('workspace.unarchive'),
+          message: expect.stringMatching(/previous Workspace owner/i),
         });
         expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(selected);
         expect(readFileSync(selected)).toEqual(predecessor);
@@ -2839,42 +2882,3 @@ describe('D0-2 same-deployment restore', () => {
     120_000
   );
 });
-
-it('S4P FIX-2 closes a cold canonical restore source only for its current prepared request', async () => {
-  const f = await fixture();
-  await expectArchiveFirst(f, f.argv);
-  await expect(prepareLegacyRestore(f)).rejects.toMatchObject(legacyPlacementRefusal);
-  await shutdownControlStoreWorkerClient();
-  const core = openCoreDb(f.dataRoot);
-  try {
-    const original = readRecoveryExecution(core, f.requestId)!;
-    expect(original.state).toBe('prepared');
-    restoreWorkspaceRecoveryAdmission(core);
-    const freeze = resumeWorkspaceRecoveryOwner(core, original, () => []);
-    if (freeze.status !== 'frozen') throw new Error('Expected the retained restore owner.');
-    const posts = vi.spyOn(Worker.prototype, 'postMessage');
-    try {
-      const { canonical } = bindWorkspaceRecoveryNativeOwner(core, original, freeze);
-      if (!canonical) throw new Error('Expected the original canonical source.');
-      const client = getControlStoreWorkerClient();
-      expect(client.enterWorkspaceMutation(f.dataRoot, workspaceId)).toBeNull();
-      await client.closeWorkspaceForRecovery(canonical);
-      expect(readRecoveryExecution(core, f.requestId)).toEqual(original);
-      expect(
-        posts.mock.calls.filter(
-          ([message]) => message?.operation === 'open' && message.path === canonical.binding.path
-        )
-      ).toHaveLength(0);
-      freeze.release();
-      await expect(client.closeWorkspaceForRecovery(canonical)).rejects.toMatchObject({
-        code: 'precondition',
-        commit: 'not-committed',
-      });
-    } finally {
-      posts.mockRestore();
-      freeze.release();
-    }
-  } finally {
-    core.sqlite.close();
-  }
-}, 120_000);

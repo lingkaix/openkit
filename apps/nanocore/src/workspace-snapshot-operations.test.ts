@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
-import nodeFs, {
+import {
   chmodSync,
   cpSync,
   existsSync,
@@ -1199,7 +1199,7 @@ describe('C-a composed snapshot App API', () => {
     }
   }, 120_000);
 
-  it('convergence_d3_b1_workspace_restore: a MOVE capture on an active Workspace refuses before exclusion', async () => {
+  it('refuses a MOVE capture on an active Workspace before exclusion', async () => {
     const f = await fixture();
     try {
       const backupId = allocateEntityId('wsbak');
@@ -1209,10 +1209,9 @@ describe('C-a composed snapshot App API', () => {
         purpose: 'move',
       });
       const body = await captured.text();
-      expect(captured.status, body).toBe(501);
+      expect(captured.status, body).toBe(409);
       expect(ApiErrorSchema.parse(JSON.parse(body))).toMatchObject({
-        code: 'convergence_removed',
-        details: { mechanism: 'B-1' },
+        code: 'workspace-unavailable',
       });
       const generation = join(f.dataRoot, 'server/backups/workspaces', workspaceId, backupId);
       expect(existsSync(generation)).toBe(false);
