@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import io
@@ -19,7 +20,7 @@ import urllib.error
 import urllib.request
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 # Capture identity for this invocation before any separately authorized replacement of the installed file.
 with open(__file__, "rb") as helper_file:
@@ -851,8 +852,8 @@ class AppUpdateHelper:
                 }}},
                 "Mounts": [*previous["Mounts"], *ssh_binds],
             }
+            replayed_env = self._replacement_env_entries(converted, image)
             # Create first so recovery can act on the exact candidate container ID after start fails.
-            create, create_env = self._replacement_command(converted, image["id"], None, publications, create_only=True)
             before = self._observe_boot(image["id"], None)
             if before is None or before[0]["acceptingProductWork"] is not True:
                 raise HelperError("app_update_unavailable", "The original App boot is unavailable for conversion.")
@@ -873,7 +874,15 @@ class AppUpdateHelper:
                     "Could not copy the original App backups.", self.config["jobTimeoutSeconds"],
                 )
                 self._conversion_docker(["rename", original_id, retained], "Could not retain the original App.")
-                created = self._conversion_docker(create[1:], "Could not create the converted App.", env=create_env).strip()
+                with self._replacement_execution(
+                    converted,
+                    image["id"],
+                    None,
+                    publications,
+                    create_only=True,
+                    replayed_env=replayed_env,
+                ) as (create, create_env):
+                    created = self._conversion_docker(create[1:], "Could not create the converted App.", env=create_env).strip()
                 if not CONTAINER_ID_RE.fullmatch(created) or created == original_id:
                     raise HelperError("app_update_recovery_required", "The converted App container identity is unknown.")
                 candidate_id = created
@@ -1213,6 +1222,7 @@ class AppUpdateHelper:
                         "app_update_invalid_request",
                         "Prepared source does not match the configured compatibility candidate.",
                     )
+                replayed_env = self._replacement_env_entries(inspect, current_identity)
                 receipt["previousImageId"] = current_identity["id"]
                 previous = self._observe_boot(current_identity["id"], None)
                 if previous is None:
@@ -1274,8 +1284,14 @@ class AppUpdateHelper:
                 )
                 if web_plan is not None:
                     receipt["webLiveDigest"] = self._publish_web_assets(web_plan)
-                run_argv, run_env = self._replacement_command(inspect, candidate["ref"], candidate["source_commit"], bridge_publications)
-                code, _, stderr = self.effects.run(run_argv, timeout=60, env=run_env)
+                with self._replacement_execution(
+                    inspect,
+                    candidate["ref"],
+                    candidate["source_commit"],
+                    bridge_publications,
+                    replayed_env=replayed_env,
+                ) as (run_argv, run_env):
+                    code, _, stderr = self.effects.run(run_argv, timeout=60, env=run_env)
                 if code != 0:
                     raise HelperError("app_update_unavailable", stderr or "Candidate App failed to start.")
                 set_stage(receipt, "verifying")
@@ -1768,18 +1784,81 @@ class AppUpdateHelper:
                 "App-update SSH source for %s must stay outside Data Root and the NanoHost sink." % dest,
             )
 
-    def _replacement_argv(
+    def _replacement_env_entries(
+        self, inspect: Mapping[str, Any], previous_image: Optional[Mapping[str, Any]] = None
+    ) -> List[str]:
+        """Return validated container Env differences in their original order."""
+        config = inspect.get("Config") or {}
+        if previous_image is None:
+            previous_image = self._image_identity(str(inspect.get("Image") or ""))
+        defaults = set(previous_image["env"])
+        replayed = []
+        for env in config.get("Env") or []:
+            if env in defaults:
+                continue
+            entry = str(env)
+            key, separator, value = entry.partition("=")
+            invalid_key = not key or key.startswith("#") or "\0" in key or any(char.isspace() for char in key)
+            invalid_value = bool(separator) and any(mark in value for mark in ("\n", "\r", "\0"))
+            try:
+                entry.encode("utf-8")
+            except UnicodeEncodeError:
+                invalid_value = True
+            if invalid_key or invalid_value:
+                raise HelperError(
+                    "app_update_invalid_request",
+                    "App environment key %r cannot be represented in the replacement env file." % (key or "<empty>"),
+                )
+            replayed.append(entry)
+        return replayed
+
+    @contextmanager
+    def _private_env_file(self, entries: Sequence[str]) -> Iterator[str]:
+        """Hold replayed App Env in a helper-private file only for one CLI invocation."""
+        directory = tempfile.mkdtemp(prefix="openkit-app-update-env-")
+        path = os.path.join(directory, "environment")
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                for entry in entries:
+                    handle.write(entry + "\n")
+            yield path
+        finally:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            os.rmdir(directory)
+
+    @contextmanager
+    def _replacement_execution(
         self, inspect: Mapping[str, Any], image_ref: str, source_commit: Optional[str],
         bridge_publications: Sequence[str] = (), *, create_only: bool = False,
-    ) -> List[str]:
-        """Preserve validated bindings when starting the exact replacement image."""
-        return self._replacement_command(inspect, image_ref, source_commit, bridge_publications, create_only=create_only)[0]
+        replayed_env: Optional[Sequence[str]] = None,
+    ) -> Iterator[Tuple[List[str], Dict[str, str]]]:
+        """Build one replacement command while its private env file exists."""
+        entries = list(self._replacement_env_entries(inspect) if replayed_env is None else replayed_env)
+        valued_entries = [entry for entry in entries if "=" in entry]
+        if not valued_entries:
+            argv = self._replacement_command(
+                inspect, image_ref, source_commit, bridge_publications,
+                create_only=create_only, replayed_env=entries,
+            )
+            yield argv, dict(self.environ)
+            return
+        with self._private_env_file(valued_entries) as env_file:
+            argv = self._replacement_command(
+                inspect, image_ref, source_commit, bridge_publications,
+                create_only=create_only, replayed_env=entries, env_file=env_file,
+            )
+            yield argv, dict(self.environ)
 
     def _replacement_command(
         self, inspect: Mapping[str, Any], image_ref: str, source_commit: Optional[str],
-        bridge_publications: Sequence[str] = (), *, create_only: bool = False,
-    ) -> Tuple[List[str], Dict[str, str]]:
-        """Build replacement arguments and the environment needed by their container runtime."""
+        bridge_publications: Sequence[str] = (), *, replayed_env: Sequence[str], create_only: bool = False,
+        env_file: Optional[str] = None,
+    ) -> List[str]:
+        """Preserve validated bindings when starting the exact replacement image."""
         host = inspect.get("HostConfig") or {}
         config = inspect.get("Config") or {}
         log_cfg = (host.get("LogConfig") or {}).get("Config") or {}
@@ -1844,18 +1923,20 @@ class AppUpdateHelper:
         test = health.get("Test") or []
         if test and test[0] == "CMD-SHELL" and len(test) >= 2:
             argv.extend(["--health-cmd", test[1]])
-        # Docker merges image defaults into container Config.Env. Replay only differences.
-        previous_image = self._image_identity(str(inspect.get("Image") or ""))
-        defaults = set(previous_image["env"])
-        child_env = dict(self.environ)
-        for env in config.get("Env") or []:
-            if env not in defaults:
-                key, separator, value = str(env).partition("=")
+        entries = list(replayed_env)
+        valued_entries = []
+        for entry in entries:
+            key, separator, _value = entry.partition("=")
+            if separator:
+                valued_entries.append(entry)
+            else:
                 argv.extend(["--env", key])
-                if separator:
-                    child_env[key] = value
+        if valued_entries:
+            if env_file is None:
+                raise HelperError("app_update_unavailable", "Replacement env file is missing.")
+            argv.extend(["--env-file", env_file])
         argv.append(image_ref)
-        return argv, child_env
+        return argv
 
     def _smoke(self, image_ref: str) -> None:
         code, _, stderr = self.effects.run(

@@ -181,6 +181,7 @@ class RecordingEffects:
     def __init__(self) -> None:
         self.calls: List[List[str]] = []
         self.env_calls: List[Optional[Dict[str, str]]] = []
+        self.env_file_calls: List[Dict[str, Any]] = []
         self.http_calls: List[str] = []
         self.active_units: Dict[str, str] = {}
         self.image_id = DIGEST
@@ -401,11 +402,31 @@ class RecordingEffects:
             "sourceCommit": RELEASE_SOURCE["sourceCommit"],
         }
 
+    def _record_command(self, argv: List[str], env: Optional[Dict[str, str]]) -> None:
+        self.calls.append(list(argv))
+        self.env_calls.append(None if env is None else dict(env))
+        call_index = len(self.calls) - 1
+        for index, arg in enumerate(argv[:-1]):
+            if arg == "--env-file":
+                env_file = argv[index + 1]
+                metadata = os.lstat(env_file)
+                directory_metadata = os.lstat(os.path.dirname(env_file))
+                self.env_file_calls.append(
+                    {
+                        "callIndex": call_index,
+                        "path": env_file,
+                        "directory": os.path.dirname(env_file),
+                        "text": Path(env_file).read_text(encoding="utf-8"),
+                        "mode": metadata.st_mode & 0o777,
+                        "directoryMode": directory_metadata.st_mode & 0o777,
+                    }
+                )
+                break
+
     def run(
         self, argv: List[str], timeout: Optional[float] = None, env: Optional[Dict[str, str]] = None
     ) -> Tuple[int, str, str]:
-        self.calls.append(list(argv))
-        self.env_calls.append(None if env is None else dict(env))
+        self._record_command(argv, env)
         if argv and argv[0] in self.fail_commands:
             return self.fail_commands[argv[0]], "", "failed"
         joined = " ".join(argv)
@@ -1093,7 +1114,7 @@ class ReleaseOnlyRegressionTests(unittest.TestCase):
                         raise OSError(errno.ENOSPC, "No space left on device")
                     return original(helper, receipt, exclusive)
                 code = "app_update_invalid_request" if cause == "apply" else "app_update_unavailable"
-                def fail(*args):
+                def fail(*args, **kwargs):
                     raise module.HelperError(code, "Original %s failure okt_FAKE_noleak" % cause)
                 if cause == "pull":
                     effects.pull_error = "Original pull failure okt_FAKE_noleak"
@@ -1477,6 +1498,19 @@ console.log(JSON.stringify({ push: workflow.on.push, aggregate, shard, plan: sha
         self.assertNotIn("continue-on-error", matching[0])
         self.assertEqual(matching[0].get("if"), "steps.reuse.outputs.reused != 'true'")
 
+    def _replacement_run_index(self, effects: RecordingEffects) -> int:
+        indexes = [
+            index for index, call in enumerate(effects.calls)
+            if call[:2] == ["docker", "run"] and "--detach" in call
+        ]
+        self.assertEqual(len(indexes), 1)
+        return indexes[0]
+
+    def _captured_env_file(self, effects: RecordingEffects, call_index: int) -> Dict[str, Any]:
+        matches = [item for item in effects.env_file_calls if item["callIndex"] == call_index]
+        self.assertEqual(len(matches), 1)
+        return matches[0]
+
     def test_replacement_replays_overrides_but_not_old_image_defaults(self) -> None:
         module = load_helper()
         with tempfile.TemporaryDirectory() as tmp:
@@ -1491,18 +1525,21 @@ console.log(JSON.stringify({ push: workflow.on.push, aggregate, shard, plan: sha
                 return image
             effects._image_payload = image_payload
             helper = module.AppUpdateHelper(module.load_config(str(path)), effects, lambda: 1_000_000.0, environ={})
-            argv, child_env = helper._replacement_command(payload, "candidate", COMMIT)
-            env = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "--env"]
-            self.assertNotIn("PATH", env)
-            self.assertNotIn("RELEASE_DEFAULT", env)
-            self.assertIn("OVERRIDE", env)
-            self.assertIn("NEW_SETTING", env)
-            self.assertEqual(child_env["OVERRIDE"], "operator")
-            self.assertEqual(child_env["NEW_SETTING"], "authored")
+            with helper._replacement_execution(payload, "candidate", COMMIT) as (argv, child_env):
+                self.assertEqual(child_env, {})
+                env_file = argv[argv.index("--env-file") + 1]
+                lines = Path(env_file).read_text(encoding="utf-8").splitlines()
+                self.assertNotIn("PATH=/old/image/bin", lines)
+                self.assertNotIn("RELEASE_DEFAULT=old", lines)
+                self.assertIn("OVERRIDE=operator", lines)
+                self.assertIn("NEW_SETTING=authored", lines)
+            self.assertFalse(os.path.lexists(env_file))
+            self.assertFalse(os.path.lexists(os.path.dirname(env_file)))
 
-    def test_update_run_passes_env_values_only_through_child_environment(self) -> None:
+    def test_update_run_passes_env_values_only_through_private_env_file(self) -> None:
         module = load_helper()
         marker = "app-update-env-marker-7f3a9c"
+        helper_env = {"PATH": "/usr/bin", "HOME": "/home/helper"}
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             effects = RecordingEffects()
@@ -1517,11 +1554,7 @@ console.log(JSON.stringify({ push: workflow.on.push, aggregate, shard, plan: sha
                 module,
                 root,
                 effects=effects,
-                environ={
-                    "PATH": "/usr/bin",
-                    "APP_UPDATE_SECRET": "inherited-wrong-value",
-                    "APP_UPDATE_EMPTY": "inherited-wrong-empty",
-                },
+                environ=helper_env,
             )
             self.assertEqual(prepared["stage"], "prepared", prepared)
             self.assertEqual(body["stage"], "succeeded", body)
@@ -1529,23 +1562,91 @@ console.log(JSON.stringify({ push: workflow.on.push, aggregate, shard, plan: sha
                 any(marker in arg for call in effects.calls for arg in call),
                 "environment value appeared in a process argument",
             )
-            run_indexes = [
-                index for index, call in enumerate(effects.calls)
-                if call[:2] == ["docker", "run"] and "--detach" in call
-            ]
-            self.assertEqual(len(run_indexes), 1)
-            run_index = run_indexes[0]
+            run_index = self._replacement_run_index(effects)
             run_argv = effects.calls[run_index]
-            child_env = effects.env_calls[run_index]
-            self.assertIsNotNone(child_env)
+            self.assertEqual(effects.env_calls[run_index], helper_env)
             env_args = [run_argv[i + 1] for i, arg in enumerate(run_argv[:-1]) if arg == "--env"]
-            self.assertIn("APP_UPDATE_SECRET", env_args)
-            self.assertIn("APP_UPDATE_EMPTY", env_args)
-            self.assertIn("APP_UPDATE_REMOVED", env_args)
-            self.assertNotIn("APP_UPDATE_SECRET=" + marker, env_args)
-            self.assertEqual(child_env["APP_UPDATE_SECRET"], marker)
-            self.assertEqual(child_env["APP_UPDATE_EMPTY"], "")
-            self.assertNotIn("APP_UPDATE_REMOVED", child_env)
+            self.assertEqual(env_args, ["APP_UPDATE_REMOVED"])
+            captured = self._captured_env_file(effects, run_index)
+            self.assertEqual(captured["mode"], 0o600)
+            self.assertEqual(captured["directoryMode"], 0o700)
+            self.assertEqual(
+                captured["text"].splitlines(),
+                ["APP_UPDATE_SECRET=" + marker, "APP_UPDATE_EMPTY="],
+            )
+            self.assertFalse(os.path.lexists(captured["path"]))
+            self.assertFalse(os.path.lexists(captured["directory"]))
+
+    def test_update_run_env_file_does_not_rebind_host_cli_environment(self) -> None:
+        module = load_helper()
+        helper_env = {
+            "PATH": "/usr/bin",
+            "HOME": "/home/helper",
+            "DOCKER_HOST": "unix:///helper-docker.sock",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            effects = RecordingEffects()
+            effects.image_env = list(effects._container_payload()["Config"]["Env"]) + ["PATH=/image-default/bin"]
+            effects.container_env_extra = [
+                "PATH=/container-only/bin",
+                "LD_PRELOAD=/container-only/inject.so",
+                "APP_UPDATE_EQUALS=a=b",
+            ]
+            _path, effects, prepared, body = _start_apply(
+                module,
+                root,
+                effects=effects,
+                environ=helper_env,
+            )
+            self.assertEqual(prepared["stage"], "prepared", prepared)
+            self.assertEqual(body["stage"], "succeeded", body)
+            run_index = self._replacement_run_index(effects)
+            run_argv = effects.calls[run_index]
+            self.assertEqual(run_argv[0], "docker")
+            self.assertEqual(effects.env_calls[run_index], helper_env)
+            env_args = [run_argv[i + 1] for i, arg in enumerate(run_argv[:-1]) if arg == "--env"]
+            self.assertEqual(env_args, [])
+            lines = self._captured_env_file(effects, run_index)["text"].splitlines()
+            self.assertIn("PATH=/container-only/bin", lines)
+            self.assertIn("LD_PRELOAD=/container-only/inject.so", lines)
+            self.assertIn("APP_UPDATE_EQUALS=a=b", lines)
+
+    def test_update_run_refuses_multiline_env_before_replacement_effects(self) -> None:
+        module = load_helper()
+        secret_value = "first-line-secret\nsecond-line-secret"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            effects = RecordingEffects()
+            effects.image_env = list(effects._container_payload()["Config"]["Env"])
+            effects.container_env_extra = ["APP_UPDATE_MULTILINE=" + secret_value]
+            _path, effects, prepared, body = _start_apply(module, root, effects=effects)
+            self.assertEqual(prepared["stage"], "prepared", prepared)
+            self.assertEqual(body["stage"], "failed", body)
+            self.assertEqual(body["errorCode"], "app_update_invalid_request", body)
+            self.assertIn("APP_UPDATE_MULTILINE", body["error"])
+            self.assertNotIn("first-line-secret", json.dumps(body))
+            self.assertFalse(any(call[:2] in (["docker", "stop"], ["docker", "rename"]) for call in effects.calls))
+            self.assertFalse(
+                any(call[:2] == ["docker", "run"] and "--detach" in call for call in effects.calls)
+            )
+
+    def test_update_env_file_is_removed_after_success_and_failed_run(self) -> None:
+        module = load_helper()
+        for fail_run in (False, True):
+            with self.subTest(fail_run=fail_run), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                effects = RecordingEffects()
+                effects.image_env = list(effects._container_payload()["Config"]["Env"])
+                effects.container_env_extra = ["APP_UPDATE_SECRET=app-update-env-marker-7f3a9c"]
+                effects.fail_candidate_run = fail_run
+                _path, effects, prepared, body = _start_apply(module, root, effects=effects)
+                self.assertEqual(prepared["stage"], "prepared", prepared)
+                self.assertEqual(body["stage"], "failed" if fail_run else "succeeded", body)
+                self.assertEqual(len(effects.env_file_calls), 1)
+                captured = effects.env_file_calls[0]
+                self.assertFalse(os.path.lexists(captured["path"]))
+                self.assertFalse(os.path.lexists(captured["directory"]))
 
 
 class DoctorReadinessTests(unittest.TestCase):
@@ -4690,6 +4791,7 @@ class GettingStartedBindingTests(unittest.TestCase):
                 "OPENKIT_BIND_HOST=127.0.0.1",
                 "OPENKIT_TLS_CERT_FILE=/run/openkit-secrets/native.crt",
                 "OPENKIT_TLS_KEY_FILE=/run/openkit-secrets/native.key",
+                *self.container_env_extra,
             ]
             return payload
 
@@ -4750,10 +4852,13 @@ class GettingStartedBindingTests(unittest.TestCase):
                     "type=bind,src=%s,dst=%s,readonly" % (effects.ssh_known_hosts, APP_UPDATE_KNOWN_HOSTS_DEST),
                 ],
             )
-            self.assertIn("OPENKIT_TLS_CERT_FILE", replacement)
-            self.assertIn("OPENKIT_TLS_KEY_FILE", replacement)
-            self.assertEqual(replacement_env["OPENKIT_TLS_CERT_FILE"], "/run/openkit-secrets/native.crt")
-            self.assertEqual(replacement_env["OPENKIT_TLS_KEY_FILE"], "/run/openkit-secrets/native.key")
+            self.assertNotIn("OPENKIT_TLS_CERT_FILE", replacement)
+            self.assertNotIn("OPENKIT_TLS_KEY_FILE", replacement)
+            self.assertEqual(replacement_env, {})
+            captured = next(item for item in effects.env_file_calls if item["callIndex"] == replacement_index)
+            lines = captured["text"].splitlines()
+            self.assertIn("OPENKIT_TLS_CERT_FILE=/run/openkit-secrets/native.crt", lines)
+            self.assertIn("OPENKIT_TLS_KEY_FILE=/run/openkit-secrets/native.key", lines)
             self.assertFalse(any(call[:2] == ["docker", "cp"] and call[2].endswith(":/srv/web/.") for call in effects.calls))
 
     def test_bridge_rechecks_publication_before_interruption(self) -> None:
@@ -4793,8 +4898,7 @@ class GettingStartedConversionTests(unittest.TestCase):
         def run(self, argv, timeout=None, env=None):
             case = GettingStartedConversionTests
             if argv[:2] == ["docker", "inspect"]:
-                self.calls.append(list(argv))
-                self.env_calls.append(None if env is None else dict(env))
+                self._record_command(argv, env)
                 name = self.names.get(argv[-1], argv[-1])
                 container_id = next((key for key, value in self.names.items() if value == name), None)
                 if container_id is None:
@@ -4810,13 +4914,11 @@ class GettingStartedConversionTests(unittest.TestCase):
                     payload["HostConfig"]["LogConfig"]["Config"] = {}
                 return 0, json.dumps(payload), ""
             if argv[:2] == ["docker", "exec"]:
-                self.calls.append(list(argv))
-                self.env_calls.append(None if env is None else dict(env))
+                self._record_command(argv, env)
                 backup = self.old_backup if case.ORIGINAL_ID in argv else self.backup_copy
                 return 0, hashlib.sha256(backup.read_bytes()).hexdigest(), ""
             if argv[:3] == ["docker", "cp", "--archive"]:
-                self.calls.append(list(argv))
-                self.env_calls.append(None if env is None else dict(env))
+                self._record_command(argv, env)
                 self.backup_copy.parent.mkdir()
                 if self.copy_error:
                     self.backup_copy.write_bytes(b"partial")
@@ -4824,8 +4926,7 @@ class GettingStartedConversionTests(unittest.TestCase):
                 self.backup_copy.write_bytes(b"damaged" if self.corrupt_copy else self.old_backup.read_bytes())
                 return 0, "", ""
             if argv[:2] == ["docker", "create"] and "--pull" not in argv:
-                self.calls.append(list(argv))
-                self.env_calls.append(None if env is None else dict(env))
+                self._record_command(argv, env)
                 self.names[case.REPLACEMENT_ID] = CONTAINER
                 self.containers.add(CONTAINER)
                 return 0, case.REPLACEMENT_ID + "\n", ""
@@ -4853,9 +4954,10 @@ class GettingStartedConversionTests(unittest.TestCase):
 
     def convert(
         self, module, root: Path, *, copy_error: bool = False, corrupt_copy: bool = False,
-        stop_timeout: bool = False, restart_exits: bool = False,
+        stop_timeout: bool = False, restart_exits: bool = False, container_env_extra=(),
     ):
         effects = self.LegacyBridgeEffects(root, copy_error, corrupt_copy, stop_timeout, restart_exits)
+        effects.container_env_extra = list(container_env_extra)
         config = write_config(
             root,
             appSecretsDirectory=str(root / "app-secrets"),
@@ -4880,9 +4982,32 @@ class GettingStartedConversionTests(unittest.TestCase):
             self.assertEqual(effects.running, {CONTAINER})
             self.assertEqual(effects.backup_copy.read_bytes(), effects.old_backup.read_bytes())
             self.assertFalse(any(call[:2] in (["docker", "pull"], ["docker", "rm"]) for call in effects.calls))
+            create_index = next(index for index, call in enumerate(effects.calls) if call[:2] == ["docker", "create"])
+            self.assertEqual(effects.env_calls[create_index], {})
+            captured = next(item for item in effects.env_file_calls if item["callIndex"] == create_index)
+            lines = captured["text"].splitlines()
+            self.assertIn("OPENKIT_TLS_CERT_FILE=/run/openkit-secrets/native.crt", lines)
+            self.assertIn("OPENKIT_TLS_KEY_FILE=/run/openkit-secrets/native.key", lines)
+            self.assertFalse(os.path.lexists(captured["path"]))
+            self.assertFalse(os.path.lexists(captured["directory"]))
             self.assertEqual(len([call for call in effects.calls if call[:2] == ["docker", "exec"]]), 2)
             _, prepared = invoke(module, {"expectedCurrentImageId": DIGEST, "op": "prepare", "source": RELEASE_SOURCE}, config, effects)
             self.assertEqual(prepared.get("stage"), "prepared", prepared)
+
+    def test_multiline_env_refuses_before_conversion_effects(self) -> None:
+        module = load_helper()
+        secret_value = "conversion-first-secret\nconversion-second-secret"
+        with tempfile.TemporaryDirectory() as tmp:
+            _config, effects, code, result = self.convert(
+                module, Path(tmp), container_env_extra=["APP_UPDATE_MULTILINE=" + secret_value]
+            )
+            self.assertEqual(code, 1, result)
+            self.assertEqual(result["error"]["code"], "app_update_invalid_request", result)
+            self.assertIn("APP_UPDATE_MULTILINE", result["error"]["message"])
+            self.assertNotIn("conversion-first-secret", json.dumps(result))
+            self.assertFalse(any(call[:2] in (["docker", "stop"], ["docker", "rename"], ["docker", "cp"], ["docker", "create"]) for call in effects.calls))
+            self.assertEqual(effects.names, {self.ORIGINAL_ID: CONTAINER})
+            self.assertEqual(effects.running, {CONTAINER})
 
     def test_copy_failure_restarts_the_original_and_clears_the_partial_copy(self) -> None:
         module = load_helper()
