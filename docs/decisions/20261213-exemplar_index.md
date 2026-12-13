@@ -39,7 +39,7 @@ An exemplar enters the index only when it is landed on `main`, independently rev
 
 ## Effects
 
-- [`docs/roles/exemplars.md`](../roles/exemplars.md): created with one reviewed exemplar for each of the six common work types and the selection/replacement rule.
+- [`docs/roles/exemplars.md`](../roles/exemplars.md): created with one section for each of the six common work types (five reviewed exemplars and one "no exemplar yet" entry for Core documentation anchor) and the selection/replacement rule.
 - [`docs/roles/README.md`](../roles/README.md): adds one pointer line to `docs/roles/exemplars.md`.
 - [`docs/roles/builder.md`](../roles/builder.md): adds one header pointer line (`Exemplars:`) to `docs/roles/exemplars.md` without adding a new rule row.
 - [`docs/roles/test-author.md`](../roles/test-author.md): adds one header pointer line (`Exemplars:`) to `docs/roles/exemplars.md` without adding a new rule row.
