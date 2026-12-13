@@ -1869,7 +1869,7 @@ async fn execute(
 #[test]
 fn b6_r7_cancelled_acquire_joins_blocking_import_before_executor_finished() {
     use std::fs;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
     use tokio::time::timeout;
 
     witness(|| {
@@ -1897,11 +1897,9 @@ import os, socket, sys
 if sys.argv[-2:] == ["image", "load"]:
     assert sys.stdin.buffer.read()
     with socket.socket(socket.AF_UNIX) as gate:
-        gate.settimeout(10)
         gate.connect(os.path.join(os.path.dirname(__file__), "gate"))
         gate.sendall(b"L")
-        assert gate.recv(1) == b"R"
-        gate.sendall(b"D")
+        gate.recv(1)  # No voluntary exit during the join window.
 elif "--format" in sys.argv:
     print(sys.argv[-1])
 else:
@@ -1931,6 +1929,11 @@ else:
                 accepted = timeout(Duration::from_secs(5), listener.accept()) => accepted.unwrap().unwrap(),
             };
             assert_eq!(gate.read_u8().await.unwrap(), b'L');
+            let pid = gate.peer_cred().unwrap().pid().unwrap();
+            let child = PathBuf::from(format!("/proc/{pid}"));
+            assert!(child.try_exists().unwrap());
+            let grace = Duration::from_millis(crate::object_contract::CANCEL_JOIN_GRACE_MS);
+            let deadline = tokio::time::Instant::now() + grace;
             runtime.dispatch_action(
                 KernelAction::CancelAttempt {
                     id: id.clone(),
@@ -1939,21 +1942,31 @@ else:
                 None,
                 None,
             );
-            let early = timeout(Duration::from_secs(1), runtime.recv()).await;
-            gate.write_all(b"R").await.unwrap();
-            assert_eq!(gate.read_u8().await.unwrap(), b'D');
-            assert!(
-                early.is_err(),
-                "B6: image load still owned the backend at {early:?}"
-            );
-            let event = timeout(Duration::from_secs(5), runtime.recv())
+            // G8: keep the peer open. An exited but uncollected child still has a proc entry.
+            let event = tokio::time::timeout_at(deadline, runtime.recv())
                 .await
-                .unwrap()
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "B6: load did not join within cancelJoinGraceMs; child still present: {}",
+                        child.try_exists().unwrap()
+                    )
+                })
                 .unwrap();
-            // OQ-4: cancellation after backend contact cannot prove the import had no effect.
-            assert!(matches!(event, KernelEvent::ExecutorFinished {
-            id: returned, attempt: 1, outcome: ExecutorOutcome::Unknown { .. },
-        } if returned == id));
+            assert!(
+                !child.try_exists().unwrap(),
+                "B6: final event before child collection"
+            );
+            assert!(tokio::time::Instant::now() <= deadline);
+            assert!(runtime.try_recv().is_none(), "B6: duplicate final event");
+            // Stopping the child does not prove that the backend made no change.
+            assert!(matches!(
+                event,
+                KernelEvent::ExecutorFinished {
+                    id: returned,
+                    attempt: 1,
+                    outcome: ExecutorOutcome::Unknown { .. },
+                } if returned == id
+            ));
         })
     });
 }

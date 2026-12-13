@@ -2,6 +2,9 @@
 //! Exercise the reducer through events and inventory. Use real executors to
 //! produce pre-contact Transfer completion and observe Stop cancellation.
 
+#[path = "effect_gate_witness_tests.rs"]
+mod effect_gate_witness_tests;
+
 use crate::credential_slots::CredentialSelectionContext;
 use crate::epoch_coordinator::EpochCoordinator;
 use crate::host_kernel::{ExecutorOutcome, HostKernel, KernelAction, KernelEvent};
@@ -337,18 +340,23 @@ fn saturated() -> (HostKernel, KernelEvent) {
     )
 }
 
-fn expires_after_grace(kernel: &mut HostKernel) {
+// SUP-HOST-X2-1213: grace expiry reports the outstanding Stop, not a Host failure.
+fn unjoined_stop(kernel: &mut HostKernel, at: u64) {
+    let actions = work(kernel, KernelEvent::Tick, at);
+    assert!(actions.is_empty(), "T23: {actions:?}");
+    let report = status(kernel, at, ORIGINAL);
+    assert_eq!(report["phase"], "releasing");
+    assert_eq!(report["step"], "cancel_unjoined");
+}
+
+fn releasing_after_grace(kernel: &mut HostKernel) {
     let report = status(kernel, 125_000, ORIGINAL);
     assert_eq!(report["phase"], "releasing");
     assert_eq!(report["deadlineMs"], 136_000);
     assert!(work(kernel, KernelEvent::Tick, 125_000).is_empty());
     review_until(kernel, 125_000, 135_999);
     assert!(work(kernel, KernelEvent::Tick, 135_999).is_empty());
-    let expired = work(kernel, KernelEvent::Tick, 136_000);
-    assert!(
-        matches!(expired.as_slice(), [KernelAction::EndGeneration { .. }]),
-        "T23: {expired:?}"
-    );
+    unjoined_stop(kernel, 136_000);
 }
 
 #[test]
@@ -364,7 +372,7 @@ fn as10_expired_queued_stop_cannot_launch_when_capacity_returns() {
     assert!(work(&mut kernel, KernelEvent::Tick, 121_001).is_empty());
     assert!(work(&mut kernel, free, 125_000).is_empty());
 
-    expires_after_grace(&mut kernel);
+    releasing_after_grace(&mut kernel);
 }
 
 #[test]
@@ -378,7 +386,7 @@ fn as11_promoted_stop_cancels_at_original_deadline_then_gets_grace() {
         "T22 running: cancel before generation end"
     );
     assert!(work(&mut kernel, KernelEvent::Tick, 121_001).is_empty());
-    expires_after_grace(&mut kernel);
+    releasing_after_grace(&mut kernel);
 }
 
 fn after_join() -> (HostKernel, u64, u64) {
@@ -476,8 +484,7 @@ fn review_r3_a3_capacity_return_after_deadline_cannot_launch_a_queued_stop() {
         actions.is_empty() || actions == [cancel()],
         "T22: capacity returned after Stop expiry: {actions:?}"
     );
-    // A capacity event is not an owner review. Keep the next Tick within
-    // the review budget, without letting it mask the preceding dispatch.
+    // The capacity event must not launch late work before this Tick.
     let tick = work(&mut kernel, KernelEvent::Tick, 121_001);
     assert!(tick.is_empty() || (actions.is_empty() && tick == [cancel()]));
     let report = status(&mut kernel, 121_001, ORIGINAL);
@@ -486,10 +493,7 @@ fn review_r3_a3_capacity_return_after_deadline_cannot_launch_a_queued_stop() {
     assert!((136_000..=136_001).contains(&grace), "{report}");
     review_until(&mut kernel, 121_001, grace);
     assert!(work(&mut kernel, KernelEvent::Tick, grace - 1).is_empty());
-    assert!(matches!(
-        work(&mut kernel, KernelEvent::Tick, grace).as_slice(),
-        [KernelAction::EndGeneration { .. }]
-    ));
+    unjoined_stop(&mut kernel, grace);
 }
 
 #[test]
