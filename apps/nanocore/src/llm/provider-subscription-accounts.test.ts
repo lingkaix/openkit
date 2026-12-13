@@ -46,6 +46,7 @@ import { getControlStoreWorkerClient } from '../storage/control-store-worker-cli
 import type { CoreDb } from '../storage/db.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { vaultFixtureFile } from '../storage/test-support/vault-owner-files.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createApp } from '../test-support/app.js';
@@ -738,6 +739,10 @@ async function createCompletedHistory(
   rmSync(accountDirectory(fixture.dataRoot, pair), { force: true, recursive: true });
 }
 
+const CASCADE_WORKSPACE_ID = 'ws_00000000-0000-7000-8000-000000000001';
+const WRONG_OWNER_WORKSPACE_ID = 'ws_00000000-0000-769e-b6a6-c9fdf1f7d7d9';
+const WRONG_OWNER_USER_ID = 'usr_00000000-0000-7a95-af2d-863b23e018b3';
+
 /**
  * Replaces selected generic Core reference fields for a failed-closed fixture.
  *
@@ -753,6 +758,39 @@ function mutateCoreReference(
   fixture.coreDb.sqlite
     .prepare(`UPDATE vault_references SET ${assignments} WHERE reference_id = ?`)
     .run(referenceId);
+}
+
+/**
+ * Places one Core-published reference row into a non-Server Vault owner store for refusal testing.
+ *
+ * @param fixture Real manager fixture.
+ * @param referenceId Vault reference id.
+ * @param ownerId Workspace or User identity whose physical SQLite store receives the row.
+ * @param keepCore Whether to keep the original Core row so both stores claim the reference.
+ */
+function placeCoreReferenceInOwnerStore(
+  fixture: ProviderSubscriptionFixture,
+  referenceId: string,
+  ownerId: string,
+  keepCore: boolean
+): void {
+  const row = fixture.coreDb.sqlite
+    .prepare('SELECT * FROM vault_references WHERE reference_id = ?')
+    .get(referenceId) as Record<string, unknown>;
+  const target = vaultFixtureFile(fixture.coreDb, ownerId);
+  const columns = (
+    target.prepare('PRAGMA table_info(vault_references)').all() as Array<{ readonly name: string }>
+  )
+    .map((column) => column.name)
+    .filter((name) => name in row);
+  target
+    .prepare(
+      `INSERT INTO vault_references (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`
+    )
+    .run(...columns.map((name) => row[name]));
+  if (!keepCore) {
+    deleteCoreReference(fixture, referenceId);
+  }
 }
 
 /**
@@ -803,6 +841,9 @@ async function createReferenceCascade(
 ): Promise<void> {
   const grantId = testEntityId('grant', `grant_${suffix}`);
   const planId = `plan_${suffix}`;
+  if (!existsSync(join(fixture.dataRoot, 'workspaces', CASCADE_WORKSPACE_ID))) {
+    await createDemoStore({ dataRoot: fixture.dataRoot });
+  }
 
   await createVaultGrant(fixture.coreDb, {
     allowedInjectionPaths: ['runtime-file'],
@@ -810,7 +851,7 @@ async function createReferenceCascade(
     lifetime: 'turn',
     ownerScope: 'workspace',
     vaultReferenceId: referenceId,
-    workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
+    workspaceId: CASCADE_WORKSPACE_ID,
   });
   await createVaultInjectionPlan(fixture.coreDb, {
     backendCapabilityRequirement: 'encrypted-file:resolve',
@@ -847,7 +888,7 @@ function readCascadeStatuses(
   const grantId = testEntityId('grant', `grant_${suffix}`);
   const planId = `plan_${suffix}`;
   const receiptId = `receipt_${suffix}`;
-  const grant = fixture.coreDb.sqlite
+  const grant = vaultFixtureFile(fixture.coreDb, CASCADE_WORKSPACE_ID)
     .prepare('SELECT status FROM vault_grants WHERE grant_id = ?')
     .get(grantId) as { readonly status: string };
   const plan = fixture.coreDb.sqlite
@@ -1825,25 +1866,17 @@ describe('ProviderSubscriptionAccountManager', () => {
       {
         name: 'wrong owner scope',
         mutate: (fixture, referenceId) =>
-          mutateCoreReference(fixture, referenceId, "owner_scope = 'workspace'"),
+          placeCoreReferenceInOwnerStore(fixture, referenceId, WRONG_OWNER_WORKSPACE_ID, true),
       },
       {
         name: 'wrong workspace scope identity',
         mutate: (fixture, referenceId) =>
-          mutateCoreReference(
-            fixture,
-            referenceId,
-            "workspace_id = 'ws_00000000-0000-769e-b6a6-c9fdf1f7d7d9'"
-          ),
+          placeCoreReferenceInOwnerStore(fixture, referenceId, WRONG_OWNER_WORKSPACE_ID, false),
       },
       {
         name: 'wrong user scope identity',
         mutate: (fixture, referenceId) =>
-          mutateCoreReference(
-            fixture,
-            referenceId,
-            "user_id = 'usr_00000000-0000-7a95-af2d-863b23e018b3'"
-          ),
+          placeCoreReferenceInOwnerStore(fixture, referenceId, WRONG_OWNER_USER_ID, false),
       },
       {
         name: 'wrong display label',
@@ -2666,7 +2699,8 @@ describe('ProviderSubscriptionAccountManager', () => {
       });
       return realRevoke(input);
     });
-    credentialFixture.coreDb.sqlite.exec(`CREATE TRIGGER fail_credential_delete_cascade
+    const cascadeWorkspaceDb = vaultFixtureFile(credentialFixture.coreDb, CASCADE_WORKSPACE_ID);
+    cascadeWorkspaceDb.exec(`CREATE TRIGGER fail_credential_delete_cascade
       BEFORE UPDATE OF status ON vault_grants
       FOR EACH ROW
       WHEN OLD.grant_id = '${testEntityId('grant', 'grant_credential_delete')}'
@@ -2702,7 +2736,7 @@ describe('ProviderSubscriptionAccountManager', () => {
       vaultReferenceId: 'vault_00000000-0000-714b-90e0-ad74e40d0547',
     });
 
-    credentialFixture.coreDb.sqlite.exec('DROP TRIGGER fail_credential_delete_cascade');
+    cascadeWorkspaceDb.exec('DROP TRIGGER fail_credential_delete_cascade');
     await originalHandle.credentials.delete('openai-codex');
 
     expect(revokeCalls).toEqual(['vault_00000000-0000-714b-90e0-ad74e40d0547']);
