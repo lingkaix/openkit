@@ -1280,15 +1280,17 @@ impl PersistentVolumeStore {
         ctx.check_gate()
             .map_err(|_| "persistent storage seed cleanup uncertain")?;
         let key = component_key(&binding.volume_ref);
-        let staging = association.join("volumes").join(format!(".seed-{key}"));
-        if staging.exists() {
-            let stale = fs::symlink_metadata(&staging)
-                .map_err(|_| "persistent storage staging unavailable")?;
-            if !stale.file_type().is_dir() {
-                return Err("persistent storage staging unavailable");
-            }
-            fs::remove_dir_all(&staging)
-                .map_err(|_| "persistent storage staging unavailable")?;
+        let staging = association.join(format!(".seed-{key}"));
+        if path_exists_nofollow(&staging) {
+            return Err("persistent storage initialization incomplete");
+        }
+        // No request has been issued, so a missing daemon has no seed to join.
+        if !self
+            .docker_socket
+            .try_exists()
+            .map_err(|_| "persistent storage seed container failed")?
+        {
+            return Err("persistent storage seed container failed");
         }
         DirBuilder::new()
             .mode(0o700)

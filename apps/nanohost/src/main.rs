@@ -704,30 +704,31 @@ async fn run_object_exchange(
         return Ok(false);
     };
     kernel.note_exchange_sent(now_ms);
-    let exchanged = {
-        let exchange_fut = nanocore_session::exchange_objects(authority, sender, &inventory);
-        tokio::pin!(exchange_fut);
+    let serve_state = async {
         loop {
-            tokio::select! {
-                biased;
-                () = member_failure.cancelled() => {
-                    let fault = coordinator.lock().await.wait().await;
-                    return Err(attach_member_failure(
-                        OuterSessionFailure::terminal(
-                            OuterSessionStage::Poll,
-                            OuterSessionOperation::None,
-                            None,
-                            "nanohost epoch member failed",
-                        ),
-                        fault,
-                    ));
-                }
-                Some(req) = state_rx.recv() => {
-                    coordinator.lock().await.handle_state_request(req);
-                }
-                res = &mut exchange_fut => break res,
+            if let Some(req) = state_rx.recv().await {
+                coordinator.lock().await.handle_state_request(req);
+            } else {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
             }
         }
+    };
+    let exchanged = tokio::select! {
+        biased;
+        () = member_failure.cancelled() => {
+            let fault = coordinator.lock().await.wait().await;
+            return Err(attach_member_failure(
+                OuterSessionFailure::terminal(
+                    OuterSessionStage::Poll,
+                    OuterSessionOperation::None,
+                    None,
+                    "nanohost epoch member failed",
+                ),
+                fault,
+            ));
+        }
+        () = serve_state => unreachable!(),
+        res = nanocore_session::exchange_objects(authority, sender, &inventory) => res,
     };
     match exchanged {
         Ok((desired, canonical_bytes)) => {
