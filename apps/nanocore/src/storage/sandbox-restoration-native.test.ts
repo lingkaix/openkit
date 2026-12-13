@@ -43,6 +43,10 @@ import {
 import { type CoreDb, openCoreDb, openWorkspaceDb, type WorkspaceDb } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
+import {
+  allocateSandboxInTransaction,
+  settleAllocatedSandboxInTransaction,
+} from './sandbox-allocation-native.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
 const roots: string[] = [];
@@ -211,6 +215,31 @@ async function fixture(capture = false, drain = true, idle = false) {
   }
   if (capture) workspace.sqlite.pragma('wal_checkpoint(TRUNCATE)');
   workspace.sqlite.close();
+  // Harness creation requires the admitted Ready Sandbox record: stage the allocation and
+  // its Ready settlement through the production owners before opening the Harness.
+  mutateAdmittedTestNanoHost(db, (sqlite) => {
+    allocateSandboxInTransaction(sqlite, {
+      allocDeadlineAt: new Date(Date.parse(timestamp) + 300_000).toISOString(),
+      createRequestId: createHash('sha256')
+        .update(JSON.stringify([physicalEpoch, sandboxRuntimeId, sandboxBindingRef]))
+        .digest('hex'),
+      imageDigest: `sha256:${'f'.repeat(64)}`,
+      maxActiveTurns: 1,
+      originPhysicalEpoch: physicalEpoch,
+      runtimeTargetId: target.targetId,
+      sandboxBindingRef,
+      sandboxCompatibilityKey: compatibility,
+      sandboxIntegrationBindingRef: 'restore-integration',
+      sandboxRuntimeId,
+      timestamp,
+    });
+    settleAllocatedSandboxInTransaction(sqlite, {
+      originPhysicalEpoch: physicalEpoch,
+      outcome: 'ready',
+      sandboxBindingRef,
+      timestamp,
+    });
+  });
   await createNanoHostHarnessRuntime(owner, {
     adapterId: 'codex',
     adapterVersion: '0.153.4',
