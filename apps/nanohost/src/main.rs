@@ -3112,7 +3112,7 @@ mod tests {
             .split_once("impl std::fmt::Display for NanoHostRunFailure")
             .expect("bounded run failure display")
             .1
-            .split_once("/// Calls the one existing local owner")
+            .split_once("\n/// Projects lifecycle state")
             .expect("end of run failure display")
             .0;
         assert!(
