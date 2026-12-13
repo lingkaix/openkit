@@ -2922,6 +2922,14 @@ describe('D0-2 same-deployment restore', () => {
 
   it('WM 389 / command identity: MOVE W3 rollback conflicts with stopped restore across readable and damaged manifests and refuses W1 signing', async () => {
     const { f, input, targetRoot } = await freshMove();
+    const manifestDigest = sha(readFileSync(join(f.bundleRoot, 'manifest.json')));
+    const expectedMoveHash = moveInRequestHash({
+      workspaceId,
+      backupId: f.manifest.backupId,
+      manifestDigest,
+      targetOwnerId: input.targetOwnerId,
+      memberMappings: input.memberMappings,
+    });
     const db = openCoreDb(targetRoot);
     try {
       db.sqlite.exec(`CREATE TRIGGER reject_move_w1 BEFORE UPDATE OF lifecycle_state ON workspace_registry
@@ -2933,10 +2941,18 @@ describe('D0-2 same-deployment restore', () => {
     await expect(moveInWorkspaceBackup(input)).rejects.toThrow();
     const target = openCoreDb(targetRoot);
     try {
+      const storedHash = target.sqlite
+        .prepare(
+          "SELECT input_hash FROM idempotency_requests WHERE request_key = ? AND response_kind = 'storage-receipt'"
+        )
+        .pluck()
+        .get(JSON.stringify(['workspace.backup-restore', workspaceId, input.requestId]));
+      expect(storedHash).toBe(expectedMoveHash);
       const raw = readWorkspaceLifecycleReceipt(
         { coreDb: target, workspaceId },
         'workspace.backup-restore',
-        input.requestId
+        input.requestId,
+        expectedMoveHash
       );
       expect(JSON.parse(raw!)).toMatchObject({ refusal: 'recovery-required' });
     } finally {
@@ -2963,13 +2979,6 @@ describe('D0-2 same-deployment restore', () => {
     // Signing a W1 receipt for a W3 rollback must conflict rather than replay the W3 refusal.
     const { privateKey } = generateKeyPairSync('ed25519');
     const signingKey = Buffer.from(privateKey.export({ format: 'pem', type: 'pkcs8' }));
-    const expectedMoveHash = moveInRequestHash({
-      workspaceId,
-      backupId: f.manifest.backupId,
-      manifestDigest: f.manifestDigest,
-      targetOwnerId: input.targetOwnerId,
-      memberMappings: input.memberMappings,
-    });
     await expect(
       readSignedMoveW1Receipt(
         targetRoot,
