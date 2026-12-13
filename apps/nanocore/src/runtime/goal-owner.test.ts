@@ -2406,7 +2406,18 @@ describe('Proposed Plan eligibility', () => {
             claim: 'unclaimed',
           });
         } else {
-          expect((await completion).goal!.disposition).toMatchObject({
+          expect((await completion).goal!).toMatchObject({
+            disposition: null,
+            stopping: {
+              target_terminal: 'Completed',
+            },
+          });
+          await f.store.completeTurn(f.coordinator.coordinatorTurnId, {
+            status: 'completed',
+            completedAt: new Date().toISOString(),
+          });
+          const settled = await executeGoalOperation('goal.read', f.scope, f.human, f.store, f.db);
+          expect(settled.goal!.disposition).toMatchObject({
             kind: 'accepted',
             candidate,
             actorId: f.human.actor.userId,

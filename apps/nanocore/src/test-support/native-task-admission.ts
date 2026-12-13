@@ -619,12 +619,13 @@ export async function createNativeTaskAdmissionFixture(
     objectExchange: peerObjectExchange,
     route: options.actualWorker?.route ?? unsupported,
   };
-  const sessionDispatch: NanoHostSessionDispatch = wireCreate
+  const baseSessionDispatch: NanoHostSessionDispatch = wireCreate
     ? {
         ...wireCreate.dispatch,
         objectExchange: peerDispatch.objectExchange,
       }
     : peerDispatch;
+  const sessionDispatch = withStockIdleDeleteReception(coreDb, baseSessionDispatch);
   const runtime = createConfiguredWorkerLifecycleRuntime({
     releaseIdentity: options.releaseIdentity ?? TEST_WORKER_RELEASE_IDENTITY,
     coreDb,
@@ -642,7 +643,7 @@ export async function createNativeTaskAdmissionFixture(
           dataRoot: coreDb.dataRoot,
           workspaceConfigs: loadRuntimeConfig(coreDb.dataRoot).workspaceConfigs,
         })),
-    nanoHostSessionDispatch: withStockIdleDeleteReception(coreDb, sessionDispatch),
+    nanoHostSessionDispatch: sessionDispatch,
     nanoHostRecovery: {
       owner: { state: 'ready', value: owner },
       admitSubmission: owner.firstSubmission,

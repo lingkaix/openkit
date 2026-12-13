@@ -287,7 +287,7 @@ it('reopens exact NanoHost image records and refuses changed replays and default
       )
       .pluck()
       .all()
-  ).toEqual(nanoHostStoreDescriptor.requiredTables);
+  ).toEqual([...nanoHostStoreDescriptor.requiredTables, 'lifecycle_original_commits'].sort());
   expect(readWorkerImageSettlement({ sqlite }, acquisition.requestId)).toEqual(acquisition);
   expect(readWorkerImageSettlement({ sqlite }, failedBuild.requestId)).toEqual(failedBuild);
   expect(readAdmittedWorkerImageEnvironment({ sqlite }, imageDigest)).toEqual(canonical);

@@ -53,7 +53,14 @@ describe('workspace sync records', () => {
       applyScopedMigrations(db);
       recordTestWorkspaceReviewMaterialization(db, workspaceReviewItem());
       recordWorkspaceSyncReview(db, { item: workspaceReviewItem() });
-      db.sqlite.prepare(`UPDATE ${table} SET schema_version = 2, payload_json = ?`).run('{');
+      // Deliberate fault injection of an unsupported schema version with unparseable payload bypasses
+      // the v1 CHECK constraint on staged_workspace_reviews so the reader version gate decides first.
+      db.sqlite.pragma('ignore_check_constraints = ON');
+      try {
+        db.sqlite.prepare(`UPDATE ${table} SET schema_version = 2, payload_json = ?`).run('{');
+      } finally {
+        db.sqlite.pragma('ignore_check_constraints = OFF');
+      }
       db.sqlite.exec(
         `CREATE TRIGGER reject_unknown_sync_update BEFORE UPDATE ON ${table} BEGIN SELECT RAISE(FAIL, 'Unsupported sync row reached UPDATE'); END`
       );

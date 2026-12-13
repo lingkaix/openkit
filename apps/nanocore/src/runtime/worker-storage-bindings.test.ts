@@ -971,6 +971,7 @@ describe('Worker storage bindings', () => {
       })!;
       const input = {
         ...selection(binding),
+        ...testVolumeAllocation(HOST_EPOCH, NOW, 'sandbox_exhausted'),
         launchId: 'session_1',
         runtimeTargetId: 'target_1',
       };
@@ -1071,6 +1072,7 @@ describe('Worker storage bindings', () => {
       const reserved = seedReservedStorage(bindingDb(coreDb), {
         ...selection(binding),
         launchId: 'session_1',
+        sandboxBindingRef: 'sandbox_1',
         runtimeTargetId: 'target_1',
       });
       expect(
@@ -1098,6 +1100,7 @@ describe('Worker storage bindings', () => {
       const reserved = seedReservedStorage(bindingDb(coreDb), {
         ...selection(binding),
         launchId: 'session_1',
+        sandboxBindingRef: 'sandbox_1',
         runtimeTargetId: 'target_1',
       });
       const attached = seedAttachedStorage(bindingDb(coreDb), {
@@ -1204,12 +1207,14 @@ describe('Worker storage bindings', () => {
       coreDb.sqlite.exec('PRAGMA query_only = ON');
       const first = await attachment.reserve({
         ...selection(binding),
+        ...testVolumeAllocation(attachment.owner.target.physicalEpoch, NOW, 'sandbox_1'),
         launchId: 'session_1',
         runtimeTargetId: 'target_1',
       });
       await expect(
         attachment.reserve({
           ...selection(binding),
+          ...testVolumeAllocation(attachment.owner.target.physicalEpoch, NOW, 'sandbox_competing'),
           launchId: 'session_competing',
           runtimeTargetId: 'target_1',
         })
@@ -1256,6 +1261,7 @@ describe('Worker storage bindings', () => {
       });
       const successor = await attachment.reserve({
         ...selection(idle),
+        ...testVolumeAllocation(attachment.owner.target.physicalEpoch, NOW, 'sandbox_2'),
         launchId: 'session_2',
         runtimeTargetId: 'target_1',
         threadId: 'thread_2',
@@ -1266,6 +1272,7 @@ describe('Worker storage bindings', () => {
       await expect(
         attachment.reserve({
           ...selection(successor),
+          ...testVolumeAllocation(attachment.owner.target.physicalEpoch, NOW, 'sandbox_3_busy'),
           launchId: 'session_3',
           reuseWorkSlotRef: first.currentWorkSlotRef!,
           runtimeTargetId: 'target_1',
@@ -1288,6 +1295,7 @@ describe('Worker storage bindings', () => {
       });
       const transferred = await attachment.reserve({
         ...selection(successorIdle),
+        ...testVolumeAllocation(attachment.owner.target.physicalEpoch, NOW, 'sandbox_3'),
         launchId: 'session_3',
         reuseWorkSlotRef: first.currentWorkSlotRef!,
         runtimeTargetId: 'target_1',

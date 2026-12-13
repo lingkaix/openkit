@@ -1694,6 +1694,7 @@ describe('remote MCP App endpoint', () => {
           'channel.discord.pair',
           'knowledge.package.export',
           'knowledge.package.import',
+          'provider-subscription.login-import',
           'token.create',
           'token.rotate',
           'workspace.archive-download',
@@ -2260,9 +2261,17 @@ it('preserves Workspace sharing HTTP/MCP conflict status and safe details withou
       DEMO_WORKSPACE_ID,
       FIXTURE_LOCAL_USER_ID
     );
-    const committedReceipt = f.coreDb.sqlite
-      .prepare('SELECT * FROM idempotency_requests WHERE request_id = ?')
-      .all(requestId);
+    const readSharingReceipt = () => {
+      const workspaceDb = openWorkspaceDb(f.dataRoot, DEMO_WORKSPACE_ID);
+      try {
+        return workspaceDb.sqlite
+          .prepare('SELECT * FROM idempotency_requests WHERE request_id = ?')
+          .all(requestId);
+      } finally {
+        workspaceDb.sqlite.close();
+      }
+    };
+    const committedReceipt = readSharingReceipt();
     expect(committedReceipt).toHaveLength(1);
     const conflict = await f.call(
       'openkit_call',
@@ -2277,11 +2286,7 @@ it('preserves Workspace sharing HTTP/MCP conflict status and safe details withou
     expect(readOwnerMembershipRow(f.coreDb, DEMO_WORKSPACE_ID, FIXTURE_LOCAL_USER_ID)).toEqual(
       committedMember
     );
-    expect(
-      f.coreDb.sqlite
-        .prepare('SELECT * FROM idempotency_requests WHERE request_id = ?')
-        .all(requestId)
-    ).toEqual(committedReceipt);
+    expect(readSharingReceipt()).toEqual(committedReceipt);
   } finally {
     f.coreDb.sqlite.close();
   }

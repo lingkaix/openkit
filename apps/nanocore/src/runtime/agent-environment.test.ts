@@ -2643,6 +2643,14 @@ describe('agent environment package resolver', () => {
         ownerUserId: USER_TRIGGER_ACTOR.id,
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       });
+      if (referenceScope.ownerScope === 'workspace') {
+        const foreignWorkspaceDb = openWorkspaceDb(dataRoot, referenceScope.workspaceId);
+        try {
+          applyScopedMigrations(foreignWorkspaceDb);
+        } finally {
+          foreignWorkspaceDb.sqlite.close();
+        }
+      }
       vaultUnlockState.unlock({ masterKey: Buffer.alloc(32, 23) });
       vaultUnlockState.backend().store({
         material: `secret_${name}`,

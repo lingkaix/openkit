@@ -1125,8 +1125,8 @@ describe('live Artifact Material candidate validation', () => {
       const source = store.getTurnById(fixture.turn.id);
       expect(source).toMatchObject({
         agentId: environmentPackage.agent.agentId,
-        launchId: environmentPackage.scope.launchId,
       });
+      expect(store.getTurnLineage(source)?.launchId).toBe(environmentPackage.scope.launchId);
       const before = workspaceDb.sqlite.serialize();
       const expected = prepareCandidate(fixture);
       let candidate: ReturnType<typeof prepareCandidate>;
