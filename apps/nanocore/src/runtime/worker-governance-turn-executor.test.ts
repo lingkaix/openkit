@@ -1882,6 +1882,50 @@ function remoteGitInputFixture() {
 }
 
 /** The Boot recovery selection when this fixture root holds an admitted NanoHost opening. */
+/** Adapts a carriage-shaped effect implementation into the object exchange surface that
+ * production now drives: each image object call is translated back into the recorded
+ * effect-shaped request so the controlled-refusal injections and exact-call assertions
+ * stay exact. Sandbox and storage object methods carry explicit refusals. */
+function objectExchangeDispatchFromEffect(
+  effectImpl: (request: NanoHostSessionEffectRequest) => Promise<unknown>,
+  extras: Record<string, unknown> = {}
+): NanoHostSessionDispatch {
+  return {
+    objectExchange: {
+      async runImageObject(call: {
+        readonly objectId: string;
+        readonly operation: 'image.acquire' | 'image.build' | 'image.inspect';
+        readonly spec: Record<string, unknown>;
+      }) {
+        return effectImpl({
+          input: call.spec,
+          kind: call.operation,
+          requestId: call.objectId,
+        } as NanoHostSessionEffectRequest);
+      },
+      async startSandboxObject() {
+        throw new Error('The fixture admits no sandbox object start.');
+      },
+      async stopSandboxObject() {
+        throw new Error('The fixture admits no sandbox object stop.');
+      },
+      async awaitSandboxBridgeOpen() {
+        throw new Error('The fixture admits no bridge open.');
+      },
+      async closeSandboxBridge() {
+        throw new Error('The fixture admits no bridge close.');
+      },
+      async runStorageObject() {
+        throw new Error('The fixture admits no storage object operation.');
+      },
+    },
+    async route() {
+      throw new Error('Unexpected route.');
+    },
+    ...extras,
+  } as unknown as NanoHostSessionDispatch;
+}
+
 describe('WorkerGovernanceTurnExecutor', () => {
   it('holds original Worker outcome delivery when the reopened manifest presents a different order', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-worker-original-manifest-'));
@@ -2635,48 +2679,38 @@ describe('WorkerGovernanceTurnExecutor', () => {
       store: f.store,
       env: {},
       workerControlGateway: new WorkerControlGateway(),
-      nanoHostSessionDispatch: {
-        async effect(connectionOrRequest, carriedRequest) {
-          const request = carriedRequest ?? (connectionOrRequest as NanoHostSessionEffectRequest);
-          effects.push(request.kind);
-          const attempt = attempts.requireSchedulerExecutionAttempt(
-            f.coreDb,
-            testEntityId('attempt', `lease_${f.turn.id}`)
-          );
-          const authority = operationAuthorizer.currentWorkerLineageWorkspaceAuthority(
-            f.coreDb,
-            {
-              launchId: f.launchId,
-              packageSnapshotId: attempt.inputRef!,
-              threadId: f.turn.threadId,
-              turnId: f.turn.id,
-              workspaceId: workspaceIdForOwner(f.turn.owner),
-              triggerActor: f.turn.triggerActor,
-            },
-            'runtime.launch',
-            true
-          );
-          observations.push(() => {
-            expect(attempt).toMatchObject({
-              phase: 'open',
-              disposition: 'unknown',
-              launchId: f.launchId,
-              inputRef: `aepsnap_${f.turn.id}_${f.launchId}`,
-            });
-            expect(attempt.operationId).toEqual(expect.any(String));
-            expect(attempt.preparationInputJson).toEqual(expect.any(String));
-            expect(authority).toBeTruthy();
+      nanoHostSessionDispatch: objectExchangeDispatchFromEffect(async (request) => {
+        effects.push(request.kind);
+        const attempt = attempts.requireSchedulerExecutionAttempt(
+          f.coreDb,
+          testEntityId('attempt', `lease_${f.turn.id}`)
+        );
+        const authority = operationAuthorizer.currentWorkerLineageWorkspaceAuthority(
+          f.coreDb,
+          {
+            launchId: f.launchId,
+            packageSnapshotId: attempt.inputRef!,
+            threadId: f.turn.threadId,
+            turnId: f.turn.id,
+            workspaceId: workspaceIdForOwner(f.turn.owner),
+            triggerActor: f.turn.triggerActor,
+          },
+          'runtime.launch',
+          true
+        );
+        observations.push(() => {
+          expect(attempt).toMatchObject({
+            phase: 'open',
+            disposition: 'unknown',
+            launchId: f.launchId,
+            inputRef: `aepsnap_${f.turn.id}_${f.launchId}`,
           });
-          throw new Error('Controlled image acquisition refusal at the external Native boundary.');
-        },
-        async poll() {
-          return null;
-        },
-        async result() {},
-        async route() {
-          throw new Error('Unexpected route.');
-        },
-      },
+          expect(attempt.operationId).toEqual(expect.any(String));
+          expect(attempt.preparationInputJson).toEqual(expect.any(String));
+          expect(authority).toBeTruthy();
+        });
+        throw new Error('Controlled image acquisition refusal at the external Native boundary.');
+      }),
     });
     try {
       await expect(
