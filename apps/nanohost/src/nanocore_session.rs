@@ -4075,12 +4075,13 @@ mod tests {
                 let (request, mut respond) = connection.accept().await.unwrap().unwrap();
                 assert_eq!(
                     request.uri().path(),
-                    "/api/nanohost/transport/effects/reference.import"
+                    "/api/nanohost/transport/objects/bytes/import"
                 );
                 let headers = Response::builder()
                     .status(200)
                     .header("content-type", FILE_CONTENT_TYPE)
                     .header("content-length", body_length.to_string())
+                    .header("x-openkit-object-id", "a".repeat(64))
                     .header(REQUEST_ID_HEADER, "a".repeat(64))
                     .header(IMPORT_INCARNATION_HEADER, TEST_IMPORT_INCARNATION)
                     .header(IMPORT_ATTACHMENT_GENERATION_HEADER, "1")
@@ -4102,35 +4103,20 @@ mod tests {
                 response.send_data(Bytes::from(tail), true).unwrap();
                 let _ = connection.accept().await;
             });
-            let parsed = poll_reference_import(
-                "http://core:80",
-                &mut sender,
-                "/api/nanohost/transport/effects/reference.import",
-                std::env::temp_dir().as_path(),
-                test_startup_deadline(),
-            )
-            .await;
-            driver.abort();
-            server.abort();
-            let _ = driver.await;
-            let _ = server.await;
-            let command = parsed
-                .expect("correlated import response")
-                .expect("one import command");
-            assert_eq!(command.request_id, "a".repeat(64));
+            let parsed = fetch_transfer_import_bytes(
+                "http://core:80", &mut sender, &"a".repeat(64), std::env::temp_dir().as_path(),
+            ).await;
+            drop(sender);
+            server.await.unwrap();
+            driver.await.unwrap();
             if unknown_authority {
-                // A correlated refusal is not an admitted SDK command or sealed material capability.
-                assert!(command.admission_failure.is_some());
-                assert!(command.file_data.is_none());
-                assert!(command.input.get("providerBinding").is_none());
+                assert!(parsed.is_err(), "unrecognized authority yielded a sealed file");
                 continue;
             }
-            assert!(command.admission_failure.is_none());
-            assert_eq!(
-                command.input,
-                serde_json::json!({"providerBinding": binding})
-            );
-            let raw = command.file_data.expect("admitted private credential body");
+            let (raw, metadata) = parsed.unwrap();
+            assert_eq!(metadata.as_ref(), Some(&binding));
+            assert_eq!(raw.incarnation_id, TEST_IMPORT_INCARNATION);
+            assert_eq!(raw.attachment_generation, 1);
             assert_eq!(raw.slot, "runtime-credential");
             assert_eq!(
                 raw.relative_path.as_path(),
@@ -4611,85 +4597,9 @@ mod tests {
         }
     }
 
-    /// Serves one in-memory Core whose result path answers with `statuses` in order; a missing
-    /// status closes the physical connection after the whole body was read. Records every request
-    /// path and body.
-    type ObservedRequests = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
-
-    fn result_core(
-        server_io: tokio::io::DuplexStream,
-        statuses: Vec<StatusCode>,
-    ) -> (tokio::task::JoinHandle<()>, ObservedRequests) {
-        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let observed = requests.clone();
-        let server = tokio::spawn(async move {
-            let mut connection = h2::server::handshake(server_io)
-                .await
-                .expect("server handshake");
-            let results = std::sync::Arc::new(std::sync::Mutex::new(
-                statuses
-                    .into_iter()
-                    .collect::<std::collections::VecDeque<_>>(),
-            ));
-            let (close, mut closed) = tokio::sync::mpsc::unbounded_channel::<()>();
-            loop {
-                let request = tokio::select! {
-                    request = connection.accept() => request,
-                    _ = closed.recv() => return,
-                };
-                let Some(request) = request else { return };
-                let (request, mut respond) = request.expect("request");
-                let observed = observed.clone();
-                let results = results.clone();
-                let close = close.clone();
-                // The connection is polled by `accept`; each body is consumed by its own task.
-                tokio::spawn(async move {
-                    let path = request.uri().path().to_string();
-                    let mut body = request.into_body();
-                    let mut bytes = Vec::new();
-                    while let Some(chunk) = body.data().await {
-                        let chunk = chunk.expect("body");
-                        body.flow_control()
-                            .release_capacity(chunk.len())
-                            .expect("flow control");
-                        bytes.extend_from_slice(&chunk);
-                    }
-                    observed
-                        .lock()
-                        .expect("observations")
-                        .push((path.clone(), bytes));
-                    let status = if path.ends_with("/result") {
-                        match results.lock().expect("results").pop_front() {
-                            Some(status) => status,
-                            // An operator restart or decommission closes the physical connection.
-                            None => {
-                                let _ = close.send(());
-                                return;
-                            }
-                        }
-                    } else {
-                        StatusCode::NO_CONTENT
-                    };
-                    respond
-                        .send_response(
-                            Response::builder()
-                                .status(status)
-                                .body(())
-                                .expect("response"),
-                            true,
-                        )
-                        .expect("send response");
-                });
-            }
-        });
-        (server, requests)
-    }
-
-    /// One verified export staged through the production `stage_export` boundary.
     fn staged_export(
         bytes: &[u8],
     ) -> (
-        PolledEffectCommand,
         crate::sandbox_bridge::RetainedExportResult,
         std::path::PathBuf,
     ) {
@@ -4718,104 +4628,57 @@ mod tests {
         std::io::Write::write_all(&mut stage, bytes).expect("export bytes");
         let retained =
             crate::sandbox_bridge::stage_export(&request, stage, false).expect("verified export");
-        let command = PolledEffectCommand {
-            kind: RuntimeEffectKind::ExportFile,
-            request_id: request.request_id.clone(),
-            origin_physical_epoch: None,
-            input: serde_json::json!({"maxByteLength": 1024}),
-            trace_context: opentelemetry::Context::new(),
-            file_data: None,
-            admission_failure: None,
-        };
-        (command, retained, root)
+        (retained, root)
     }
 
-    /// B3: the raw export sender treats a received non-204 as a definite refusal, never retries it,
-    /// and the production pending-slot rule drops the refused tuple.
-    #[tokio::test]
-    async fn raw_export_non_204_is_a_terminal_refusal_and_is_not_retained() {
+    /// R8/B2: one complete upload, then either exact acknowledgement,
+    /// explicit refusal, or lost observation. Never silently resend the bytes.
+    async fn export_outcome(status: Option<StatusCode>) -> Result<(), &'static str> {
         let bytes = b"exported report bytes";
-        let (command, retained, root) = staged_export(bytes);
+        let (retained, root) = staged_export(bytes);
         let (client_io, server_io) = tokio::io::duplex(65536);
-        let (mut sender, connection) = h2::client::handshake(client_io).await.expect("client");
-        let client_driver = tokio::spawn(connection);
-        let (server, requests) = result_core(server_io, vec![StatusCode::SERVICE_UNAVAILABLE]);
-        let failure = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            submit_file_export_result("http://nanocore.test", &mut sender, &command, &retained),
-        )
-        .await
-        .expect("the raw export sender settled within 10 s")
-        .expect_err("a received 503 is a definite refusal");
-        assert_eq!(failure.disposition(), OuterSessionDisposition::Terminal);
-        assert_eq!(failure.status(), Some(503));
-        assert_eq!(failure.reason(), "file export result rejected");
-        assert_eq!(
-            requests.lock().expect("observations").len(),
-            1,
-            "a definite refusal is never retried"
-        );
-        let mut pending = Some((command, crate::ExecutedEffectResult::FileExport(retained)));
-        crate::clear_pending_after_failure(&mut pending, &failure);
-        assert!(pending.is_none(), "a refused export is not retained");
-        client_driver.abort();
-        server.abort();
-        let _ = std::fs::remove_dir_all(root);
+        let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
+        let driver = tokio::spawn(connection);
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server_io).await.unwrap();
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            assert_eq!(request.uri().path(), "/api/nanohost/transport/objects/bytes/export");
+            for header in ["x-openkit-object-id", REQUEST_ID_HEADER] {
+                assert_eq!(request.headers()[header], "e".repeat(64));
+            }
+            assert_eq!(request.headers()[SHA256_HEADER], format!("sha256:{:x}", Sha256::digest(bytes)));
+            let mut body = request.into_body();
+            let payload = crate::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                &mut connection, &mut body, false,
+            ).await.unwrap().unwrap();
+            assert_eq!(payload, bytes);
+            if let Some(status) = status {
+                respond.send_response(Response::builder().status(status).body(()).unwrap(), true).unwrap();
+                assert!(connection.accept().await.transpose().unwrap().is_none(), "unexpected resend");
+            }
+        });
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10),
+            upload_transfer_export_bytes("http://nanocore.test", &mut sender,
+                retained.request_id(), 1024, &retained),
+        ).await.expect("bounded upload");
+        drop(sender);
+        server.await.unwrap();
+        let _ = driver.await.unwrap();
+        drop(retained);
+        std::fs::remove_dir_all(root).unwrap();
+        outcome
     }
 
-    /// B3: a physical close after the export body is sent keeps the original bytes for the
-    /// successor through the production pending-slot rule, and the successor resends them exactly.
     #[tokio::test]
-    async fn raw_export_physical_close_retains_original_bytes_for_the_successor() {
-        let bytes = b"exported report bytes";
-        let (command, retained, root) = staged_export(bytes);
-        let (client_io, server_io) = tokio::io::duplex(65536);
-        let (mut sender, connection) = h2::client::handshake(client_io).await.expect("client");
-        let client_driver = tokio::spawn(connection);
-        // No scripted status: the Core reads the whole body and closes the physical connection.
-        let (server, requests) = result_core(server_io, Vec::new());
-        let failure = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            submit_file_export_result("http://nanocore.test", &mut sender, &command, &retained),
-        )
-        .await
-        .expect("the raw export sender settled within 10 s")
-        .expect_err("a closed connection cannot acknowledge the export");
-        assert_eq!(failure.disposition(), OuterSessionDisposition::Reconnect);
-        assert_eq!(failure.reason(), "file export result delivery uncertain");
-        let first = requests.lock().expect("observations").clone();
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].1, bytes, "the whole original body was sent");
-        let mut pending = Some((command, crate::ExecutedEffectResult::FileExport(retained)));
-        crate::clear_pending_after_failure(&mut pending, &failure);
-        let (command, result) =
-            pending.expect("an unacknowledged export is kept for the successor");
-        let crate::ExecutedEffectResult::FileExport(retained) = result else {
-            panic!("the retained slot keeps the export tuple");
-        };
-        // The successor connection receives the same bytes from the retained file.
-        let (client_io, server_io) = tokio::io::duplex(65536);
-        let (mut successor, connection) = h2::client::handshake(client_io).await.expect("client");
-        let successor_driver = tokio::spawn(connection);
-        let (successor_server, successor_requests) =
-            result_core(server_io, vec![StatusCode::NO_CONTENT]);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            submit_file_export_result("http://nanocore.test", &mut successor, &command, &retained),
-        )
-        .await
-        .expect("the successor resend settled within 10 s")
-        .expect("the successor acknowledges the retained export");
-        assert_eq!(
-            successor_requests.lock().expect("observations")[0].1,
-            bytes,
-            "the successor resend is byte-identical"
-        );
-        client_driver.abort();
-        server.abort();
-        successor_driver.abort();
-        successor_server.abort();
-        let _ = std::fs::remove_dir_all(root);
+    async fn raw_export_non_204_is_a_definite_refusal_and_is_not_retried() {
+        assert_eq!(export_outcome(Some(StatusCode::NO_CONTENT)).await, Ok(()));
+        assert_eq!(export_outcome(Some(StatusCode::SERVICE_UNAVAILABLE)).await,
+            Err("transfer.export upload rejected"));
+    }
+
+    #[tokio::test]
+    async fn b2_raw_export_physical_close_does_not_acknowledge_delivered_bytes() {
+        assert_eq!(export_outcome(None).await, Err("transfer.export response failed"));
     }
 
     /// The raw entry boundary must reject unsafe carriage before exposing a Sandbox command.
@@ -5025,8 +4888,10 @@ mod tests {
             });
             let server = tokio::spawn(async move {
                 let mut connection = h2::server::handshake(server_io).await.unwrap();
-                let (_, mut respond) = connection.accept().await.unwrap().unwrap();
+                let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+                assert_eq!(request.uri().path(), "/api/nanohost/transport/objects/bytes/import");
                 let mut headers = Response::builder()
+                    .header("x-openkit-object-id", "a".repeat(64))
                     .status(200)
                     .header("content-type", FILE_CONTENT_TYPE)
                     .header(
@@ -5080,28 +4945,18 @@ mod tests {
                 }
                 let _ = connection.accept().await;
             });
-            let result = poll_reference_import(
-                "http://core:80",
-                &mut sender,
-                "/api/nanohost/transport/effects/reference.import",
-                std::env::temp_dir().as_path(),
-                test_startup_deadline(),
-            )
-            .await;
-            let admitted = result
-                .as_ref()
-                .ok()
-                .and_then(|command| command.as_ref())
-                .is_some_and(|command| command.admission_failure.is_none());
+            let result = fetch_transfer_import_bytes(
+                "http://core:80", &mut sender, &"a".repeat(64), std::env::temp_dir().as_path(),
+            ).await;
+            let admitted = result.is_ok();
             if admitted != accepted {
                 mismatches.push(format!(
                     "case {index}: {kind}/{slot}/{executable:?}, accepted={} expected={accepted}",
                     admitted
                 ));
             }
-            if let (true, Ok(command)) = (accepted, result) {
-                let command = command.expect("one admitted command");
-                let raw = command.file_data.expect("one admitted entry");
+            if let (true, Ok((raw, metadata))) = (accepted, result) {
+                assert!(metadata.is_none());
                 assert_eq!(raw.slot, slot);
                 match raw.entry {
                     crate::sandbox_bridge::ImportEntry::Directory => assert_eq!(kind, "directory"),
@@ -5118,8 +4973,9 @@ mod tests {
                     }
                 }
             }
-            driver.abort();
-            server.abort();
+            drop(sender);
+            server.await.unwrap();
+            driver.await.unwrap();
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("; "));
     }
@@ -5934,209 +5790,75 @@ mod tests {
         }
     }
 
-    /// Refuses settlement when a poll has no proved identity or rejects session authority.
-    #[tokio::test]
-    async fn uncorrelated_reference_import_and_auth_rejections_remain_terminal() {
-        for case in ["missing", "invalid", "duplicate", "unauthorized", "stale"] {
-            let (client_io, server_io) = tokio::io::duplex(4096);
-            let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
-            let driver = tokio::spawn(connection);
-            let server = tokio::spawn(async move {
-                let mut connection = h2::server::handshake(server_io).await.unwrap();
-                let (_, mut respond) = connection.accept().await.unwrap().unwrap();
-                let mut response = Response::builder().status(match case {
-                    "unauthorized" => 401,
-                    "stale" => 409,
-                    _ => 200,
+    /// R8: a byte response is usable only for the exact requested object.
+    async fn check_import_reply(case: &'static str) -> Result<RawImportEntry, &'static str> {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
+        let driver = tokio::spawn(connection);
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server_io).await.unwrap();
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            assert_eq!(request.uri().path(), "/api/nanohost/transport/objects/bytes/import");
+            let mut body = request.into_body();
+            let bytes = crate::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                &mut connection, &mut body, false,
+            ).await.unwrap().unwrap();
+            let id = "a".repeat(64);
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                serde_json::json!({"objectId":id}));
+            let mut response = Response::builder()
+                .status(match case { "unauthorized" => 401, "stale" => 409, _ => 200 })
+                .header("content-type", FILE_CONTENT_TYPE)
+                .header("content-length","0")
+                .header(IMPORT_INCARNATION_HEADER, TEST_IMPORT_INCARNATION)
+                .header(IMPORT_ATTACHMENT_GENERATION_HEADER, "1")
+                .header(SLOT_HEADER, "worker-supply")
+                .header(RELATIVE_PATH_HEADER, "session/supply/empty")
+                .header(EXECUTABLE_HEADER, "false")
+                .header(BYTE_LENGTH_HEADER, "0")
+                .header(SHA256_HEADER, if case == "bad-digest" {
+                    format!("sha256:{}", "0".repeat(64))
+                } else {
+                    format!("sha256:{:x}", Sha256::digest([]))
                 });
-                if case != "missing" {
-                    response = response.header(
-                        REQUEST_ID_HEADER,
-                        if case == "invalid" {
-                            "invalid".into()
-                        } else {
-                            "a".repeat(64)
-                        },
-                    );
+            if case != "missing-header" {
+                response = response.header(ENTRY_KIND_HEADER, "file");
+            }
+            for (scope, header) in [("object", "x-openkit-object-id"), ("request", REQUEST_ID_HEADER)] {
+                if case == format!("{scope}-missing") { continue; }
+                let value = if case == format!("{scope}-invalid") { "b".repeat(64) } else { id.clone() };
+                response = response.header(header, value);
+                if case == format!("{scope}-duplicate") {
+                    response = response.header(header, id.as_str());
                 }
-                if case == "duplicate" {
-                    response = response.header(REQUEST_ID_HEADER, "a".repeat(64));
-                }
-                respond
-                    .send_response(response.body(()).unwrap(), true)
-                    .unwrap();
-                // Drive the response until the client rejects and drops its sender.
-                while connection.accept().await.is_some() {}
-            });
-            let failure = match poll_reference_import(
-                "http://core:80",
-                &mut sender,
-                EFFECT_PATHS
-                    .iter()
-                    .find(|(_, _, kind)| *kind == RuntimeEffectKind::ImportReference)
-                    .unwrap()
-                    .0,
-                std::env::temp_dir().as_path(),
-                test_startup_deadline(),
-            )
-            .await
-            {
-                Err(failure) => failure,
-                Ok(_) => panic!("{case} must retain its session failure"),
-            };
-            assert_eq!(
-                failure.disposition(),
-                OuterSessionDisposition::Terminal,
-                "{case}"
-            );
-            assert_eq!(
-                failure.status(),
-                Some(match case {
-                    "unauthorized" => 401,
-                    "stale" => 409,
-                    _ => 200,
-                })
-            );
-            drop(sender);
-            driver.abort();
-            server.await.unwrap();
+            }
+            respond.send_response(response.body(()).unwrap(), true).unwrap();
+            assert!(connection.accept().await.transpose().unwrap().is_none());
+        });
+        let result = fetch_transfer_import_bytes("http://core:80", &mut sender,
+            &"a".repeat(64), std::env::temp_dir().as_path()).await;
+        drop(sender);
+        server.await.unwrap();
+        driver.await.unwrap().unwrap();
+        result.map(|(entry, _)| entry)
+    }
+
+    #[tokio::test]
+    async fn uncorrelated_reference_import_and_auth_rejections_never_expose_an_entry() {
+        assert!(check_import_reply("valid").await.is_ok());
+        for case in ["request-missing", "request-invalid", "request-duplicate",
+            "object-missing", "object-invalid", "object-duplicate", "unauthorized", "stale"] {
+            assert!(check_import_reply(case).await.is_err(), "{case}");
         }
     }
 
-    /// Rejects one correlated malformed import without ending its physical session.
     #[tokio::test]
-    async fn malformed_reference_import_settles_failure_then_continues_polling() {
-        for case in ["missing-header", "digest-mismatch"] {
-            let expected_reason = if case == "missing-header" {
-                "file-data header missing"
-            } else {
-                "reference.import body digest or length mismatch"
-            };
-            let (client_io, server_io) = tokio::io::duplex(4096);
-            let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
-            let driver = tokio::spawn(connection);
-            let request_id = "a".repeat(64);
-            let expected_request_id = request_id.clone();
-            let (release_server, hold_server) = tokio::sync::oneshot::channel::<()>();
-            let import_index = EFFECT_PATHS
-                .iter()
-                .position(|(_, _, kind)| *kind == RuntimeEffectKind::ImportReference)
-                .unwrap();
-            let next_path = EFFECT_PATHS[import_index + 1].0;
-            let server = tokio::spawn(async move {
-                let mut connection = h2::server::handshake(server_io).await.unwrap();
-                for (index, path) in [
-                    EFFECT_PATHS[import_index].0,
-                    EFFECT_PATHS[import_index].1,
-                    next_path,
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let (request, mut respond) = connection.accept().await.unwrap().unwrap();
-                    assert_eq!(request.uri().path(), path);
-                    let mut body = request.into_body();
-                    let mut bytes = BytesMut::new();
-                    while let Some(chunk) = body.data().await {
-                        let chunk = chunk.unwrap();
-                        body.flow_control().release_capacity(chunk.len()).unwrap();
-                        bytes.extend_from_slice(&chunk);
-                    }
-                    if index == 1 {
-                        assert_eq!(
-                            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-                            serde_json::json!({
-                                "requestId": expected_request_id,
-                                "failureCode": "effect_failed"
-                            })
-                        );
-                    } else {
-                        assert_eq!(bytes.as_ref(), b"{}");
-                    }
-                    let response = if index == 0 {
-                        // Correlation is canonical; only the entry metadata or content is invalid.
-                        let response = Response::builder()
-                            .status(200)
-                            .header("content-type", FILE_CONTENT_TYPE)
-                            .header("content-length", "0")
-                            .header(REQUEST_ID_HEADER, expected_request_id.as_str())
-                            .header(IMPORT_INCARNATION_HEADER, TEST_IMPORT_INCARNATION)
-                            .header(IMPORT_ATTACHMENT_GENERATION_HEADER, "1")
-                            .header(SLOT_HEADER, "worker-supply")
-                            .header(RELATIVE_PATH_HEADER, "session/supply/empty");
-                        if case == "missing-header" {
-                            response
-                        } else {
-                            response
-                                .header(ENTRY_KIND_HEADER, "file")
-                                .header(EXECUTABLE_HEADER, "false")
-                                .header(BYTE_LENGTH_HEADER, "0")
-                                .header(SHA256_HEADER, format!("sha256:{}", "0".repeat(64)))
-                        }
-                    } else {
-                        Response::builder().status(204)
-                    };
-                    respond
-                        .send_response(response.body(()).unwrap(), true)
-                        .unwrap();
-                }
-                tokio::select! {
-                    _ = hold_server => {}
-                    request = connection.accept() => panic!("unexpected request: {}", request.is_some()),
-                }
-            });
-            let mut cursor = import_index;
-            let mut command = poll_effect_command(
-                "http://core:80",
-                &mut sender,
-                &mut cursor,
-                false,
-                std::env::temp_dir().as_path(),
-            )
-            .await
-            .unwrap_or_else(|failure| {
-                panic!("correlated malformed import must remain effect-local: {failure}")
-            })
-            .expect("correlated rejected effect");
-            assert_eq!(command.request_id, request_id);
-            assert_eq!(command.admission_failure, Some(expected_reason));
-            assert!(
-                command.file_data.is_none(),
-                "invalid input must not reach the Sandbox helper"
-            );
-            let root = std::env::temp_dir()
-                .join(format!("malformed-import-{}-{case}", std::process::id()));
-            let (mut coordinator, _) =
-                crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root);
-            assert_eq!(
-                crate::execute_effect_command(&mut coordinator, &mut command).err(),
-                Some(expected_reason)
-            );
-            drop(coordinator);
-            std::fs::remove_dir_all(&root).unwrap();
-            submit_effect_result(
-                "http://core:80",
-                &mut sender,
-                &command,
-                serde_json::json!({"failureCode": "effect_failed"}),
-            )
-            .await
-            .unwrap();
-            assert!(
-                poll_effect_command(
-                    "http://core:80",
-                    &mut sender,
-                    &mut cursor,
-                    false,
-                    std::env::temp_dir().as_path()
-                )
-                .await
-                .unwrap()
-                .is_none()
-            );
-            let _ = release_server.send(());
-            server.await.unwrap();
-            driver.abort();
+    async fn malformed_reference_import_refuses_the_entry_without_publishing_bytes() {
+        for (case, expected) in [
+            ("missing-header", "file-data header missing"),
+            ("bad-digest", "transfer.import body digest or length mismatch"),
+        ] {
+            assert_eq!(check_import_reply(case).await.err(), Some(expected), "{case}");
         }
     }
 
