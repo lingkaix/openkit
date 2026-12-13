@@ -257,17 +257,6 @@ export function preparationImagePeer(
   };
   return {
     objectExchange: bound,
-    async effect(first: object, second?: NanoHostSessionEffectRequest) {
-      return effect((second ?? first) as NanoHostSessionEffectRequest);
-    },
-    async fileExportResult() {},
-    async workspaceCollectResult() {
-      throw new Error('Unexpected collection.');
-    },
-    async poll() {
-      return null;
-    },
-    async result() {},
     async route() {
       throw new Error('Unexpected semantic route.');
     },
