@@ -1346,16 +1346,17 @@ describe('Worker environment operations', () => {
       const dispatch = createProductionNanoHostSessionDispatch({
         sessionAuthority: createNanoHostTransportSessionAuthority(),
       });
-      const effect = vi.spyOn(dispatch, 'effect');
+      if (!dispatch.objectExchange) throw new Error('Purge fixture requires the object exchange.');
+      const effect = vi.spyOn(dispatch.objectExchange, 'runStorageObject');
       const runtimeEffects = createWorkerEnvironmentRuntimeEffects(dispatch);
       const fixture = await createFixture({ purgeStorage: runtimeEffects.purgeStorage });
       if (mode === 'held')
         // Model the producer's exact pre-enqueue refusal, not missing physical readiness.
         // Its active pending-operation guard is witnessed with the real dispatcher in Worker governance.
         effect.mockImplementationOnce(async (request) => {
-          if (!('requestId' in request) || typeof request.requestId !== 'string')
+          if (!('objectId' in request) || typeof request.objectId !== 'string')
             throw new Error('Purge fixture requires the original fixed-effect request.');
-          throw new NanoHostEffectNotEnqueuedError('storage.purge', request.requestId);
+          throw new NanoHostEffectNotEnqueuedError('storage.purge', request.objectId);
         });
       if (mode === 'lost') effect.mockRejectedValueOnce(new Error('Original outcome unavailable.'));
       if (mode === 'partial')
@@ -1782,12 +1783,22 @@ async function reopenPublicWorkerEnvironmentApp(
     storageRef: string;
     requestId: string;
   }> = [];
-  vi.spyOn(dispatch, 'effect').mockImplementation(async (raw) => {
-    const request = raw as {
+  if (!dispatch.objectExchange) throw new Error('Purge fixture requires the object exchange.');
+  vi.spyOn(dispatch.objectExchange, 'runStorageObject').mockImplementation(async (raw) => {
+    const objectCall = raw as {
       beforeDelivery?: () => () => void;
-      input: { attachmentGeneration: number; storageRef: string };
-      kind: 'storage.inspect' | 'storage.purge';
-      requestId: string;
+      spec: { attachmentGeneration: number; storageRef: string };
+      operation: 'storage.inspect' | 'storage.purge';
+      objectId: string;
+    };
+    const request = {
+      beforeDelivery: objectCall.beforeDelivery,
+      input: {
+        attachmentGeneration: objectCall.spec.attachmentGeneration,
+        storageRef: objectCall.spec.storageRef,
+      },
+      kind: objectCall.operation,
+      requestId: objectCall.objectId,
     };
     request.beforeDelivery?.()();
     effectCalls.push({
