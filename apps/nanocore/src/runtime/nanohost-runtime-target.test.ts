@@ -724,9 +724,7 @@ function evaluateRuntimeTargetBootFence(coreDb: CoreDb, beforeFence?: Promise<vo
   visit(sourceFile);
   if (!run) throw new Error('Scheduler restart phase was not found in the NanoCore entrypoint.');
   const boundary = new Error('Reached post-fence boot continuation.');
-  const continuation = vi.fn(() => {
-    throw boundary;
-  });
+  const continuation = vi.fn();
   const fenceEntered = Promise.withResolvers<void>();
   const armBootLeaseTimer = vi.fn();
   const nativeFence = vi.fn(
@@ -749,6 +747,33 @@ function evaluateRuntimeTargetBootFence(coreDb: CoreDb, beforeFence?: Promise<vo
     transitionAdmittedNanoHostRuntimeTarget: nativeFence,
     nanoHostSessionDispatch: { armBootLeaseTimer },
     discardAbandonedWorkspaceStaging: continuation,
+    sharedStore: {
+      startPendingRequestDelivery: () => {
+        throw boundary;
+      },
+    },
+    recoverServerKnowledgeManagerTurns: async () => undefined,
+    recoverWorkspaceAssistantTurns: async () => undefined,
+    directAdministrationTurns: [],
+    bootWorkerControlGateway: undefined,
+    createDefaultWorkerControlGateway: () => ({}),
+    workerLifecycleRuntime: undefined,
+    createConfiguredWorkerLifecycleRuntime: () => ({
+      turnExecutor: { executionBackend: {} },
+      isTurnExecutionActive: () => false,
+    }),
+    fileAdmission: {},
+    runtimeConfigManager: { current: () => ({}) },
+    withWorkerWorkspaceMembership: async (_db: unknown, _req: unknown, fn: () => unknown) => fn(),
+    isRestartHeld: () => false,
+    releaseIdentity: {},
+    vaultUnlockState: { backend: () => ({}) },
+    runSchedulerRestartRecovery: async () => ({ held: new Map() }),
+    restartHeld: new Map(),
+    runtimeConfigSnapshot: { openKitConfig: {}, agentManifests: [] },
+    openAdmittedWorkspaceReadDb: () => {
+      throw boundary;
+    },
   };
   const javascript = transpileModule(`const bootRecovery = ${run.getText(sourceFile)};`, {
     compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 },
