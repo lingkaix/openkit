@@ -406,24 +406,38 @@ async function imagePreparationFixture(
     // Production joins the admitted NanoHost owner; the fixture runs that configuration.
     nanoHostRecovery: testNanoHostRecoveryJoins(nativeStorage),
     nanoHostSessionDispatch: {
-      effect: effects,
-      async poll() {
-        return null;
-      },
-      async result() {},
-      async fileExportResult() {
-        throw new Error('Image preparation admits no file export.');
-      },
-      async workspaceCollectResult() {
-        throw new Error('Image preparation admits no collection.');
-      },
-      async imageBuildInput() {
-        throw new Error('The original operation is image acquisition.');
+      objectExchange: {
+        async runImageObject(call: {
+          readonly objectId: string;
+          readonly operation: 'image.acquire' | 'image.build' | 'image.inspect';
+          readonly spec: Record<string, unknown>;
+        }) {
+          return effects({
+            input: call.spec,
+            kind: call.operation,
+            requestId: call.objectId,
+          } as NanoHostSessionEffectRequest);
+        },
+        async startSandboxObject() {
+          throw new Error('Image preparation admits no startSandboxObject.');
+        },
+        async stopSandboxObject() {
+          throw new Error('Image preparation admits no stopSandboxObject.');
+        },
+        async awaitSandboxBridgeOpen() {
+          throw new Error('Image preparation admits no awaitSandboxBridgeOpen.');
+        },
+        async closeSandboxBridge() {
+          throw new Error('Image preparation admits no closeSandboxBridge.');
+        },
+        async runStorageObject() {
+          throw new Error('Image preparation admits no runStorageObject.');
+        },
       },
       async route() {
         throw new Error('No native route.');
       },
-    },
+    } as unknown as NanoHostSessionDispatch,
   });
   const input = {
     ...f.dispatchInput,
