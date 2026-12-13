@@ -49,8 +49,12 @@ const objectInput = (spec: Record<string, unknown>): Record<string, unknown> => 
 export function nanoHostObjectExchangeFromEffects(
   handler: NanoHostMockEffectHandler
 ): NanoHostObjectExchange {
-  const invoke = async (request: NanoHostSessionEffectRequest): Promise<unknown> =>
-    handler(request);
+  const resultsByRequestId = new Map<string, unknown>();
+  const invoke = async (request: NanoHostSessionEffectRequest): Promise<unknown> => {
+    const result = await handler(request);
+    if (request.requestId) resultsByRequestId.set(request.requestId, result);
+    return result;
+  };
   const unimplemented = (name: string) => () => {
     throw new Error(`Object-exchange adapter does not implement ${name}.`);
   };
@@ -102,8 +106,28 @@ export function nanoHostObjectExchangeFromEffects(
     receiveTransferCollectCandidate: unimplemented('receiveTransferCollectCandidate'),
     receiveTransferExportBytes: unimplemented('receiveTransferExportBytes'),
     reconcileDurableDesiredObjects: async () => ({ derived: 0, forgotten: 0, withdrawn: 0 }),
-    recoverImageObject: unimplemented('recoverImageObject'),
-    recoverSandboxObject: unimplemented('recoverSandboxObject'),
+    recoverImageObject: async ({ objectId }: { objectId: string }) => {
+      if (!resultsByRequestId.has(objectId))
+        throw new Error('NanoHost original image outcome needs evidence.');
+      return resultsByRequestId.get(objectId) as Record<string, unknown>;
+    },
+    recoverSandboxObject: async ({
+      consumeResult,
+      deleteRequestId,
+      operation,
+    }: {
+      consumeResult?: (value: Readonly<Record<string, unknown>>) => Promise<void>;
+      deleteRequestId: string;
+      operation: 'bridge.close' | 'sandbox.delete';
+    }) => {
+      // The modeled Native performed the teardown when the original object call was
+      // answered; recovery returns that same durably-cached outcome without replaying.
+      if (!resultsByRequestId.has(deleteRequestId))
+        throw new Error(`NanoHost original ${operation} outcome needs evidence.`);
+      const cached = resultsByRequestId.get(deleteRequestId);
+      if (consumeResult) await consumeResult(cached as Record<string, unknown>);
+      return { kind: operation, result: cached };
+    },
     registerStatusConsumer: () => {},
     runImageObject: async ({
       dockerfileBody,

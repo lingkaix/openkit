@@ -1,4 +1,5 @@
 import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
+import { nanoHostObjectExchangeFromEffects } from '../test-support/nanohost-object-adapter.js';
 import {
   createTestServerThread,
   createTestServerWorkStore,
@@ -1693,11 +1694,16 @@ async function retainFixtureOriginalCreate(
 }
 
 /** Records NanoHost effects while optionally mutating authority during image.inspect. */
+/** Records NanoHost effects while optionally mutating authority during image.inspect. */
 function createFactoryNanoHostDispatch(
   effects: NanoHostSessionEffectRequest[],
   hooks: {
     onImport?: (request: NanoHostSessionEffectRequest) => Promise<Record<string, unknown>>;
     onInspect?: () => void;
+    inspectResult?: (
+      request: NanoHostSessionEffectRequest,
+      facts: Record<string, unknown>
+    ) => unknown;
     inspectStorage?: (request: NanoHostSessionEffectRequest) => unknown;
     onRetirement?: () => void;
     onCollection?: (request: NanoHostSessionEffectRequest) => Promise<Record<string, unknown>>;
@@ -1705,57 +1711,60 @@ function createFactoryNanoHostDispatch(
     physicalEpoch?: string | (() => string);
   } = {}
 ): NanoHostSessionDispatch {
+  const handleEffect = async (request: NanoHostSessionEffectRequest): Promise<unknown> => {
+    effects.push(request);
+    if (request.kind === 'storage.inspect' && hooks.inspectStorage)
+      return hooks.inspectStorage(request);
+    if (request.kind === 'image.acquire')
+      return {
+        digest: String(request.input.imageReference).startsWith('sha256:')
+          ? request.input.imageReference
+          : `sha256:${'a'.repeat(64)}`,
+      };
+    if (request.kind === 'image.build') return { digest: `sha256:${'a'.repeat(64)}` };
+    if (request.kind === 'image.inspect') {
+      hooks.onInspect?.();
+      const facts = nanoHostImageInspection(request) as Record<string, unknown>;
+      return hooks.inspectResult ? hooks.inspectResult(request, facts) : facts;
+    }
+    if (request.kind === 'sandbox.create') {
+      const epoch =
+        typeof hooks.physicalEpoch === 'function' ? hooks.physicalEpoch() : hooks.physicalEpoch;
+      return nanoHostSandboxCreated(request, epoch);
+    }
+    if (request.kind === 'bridge.open') {
+      return { accepted: true, integrationReady: true, state: 'open' };
+    }
+    if (request.kind === 'workspace.collect')
+      return hooks.onCollection
+        ? await hooks.onCollection(request)
+        : request.input.mode === 'baseline'
+          ? {
+              requestId: request.requestId,
+              outcome: 'baseline',
+              head: {
+                tree: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+                manifest: 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
+              },
+            }
+          : { requestId: request.requestId, outcome: 'no_new_head', unstable: false };
+    if (request.kind === 'file.export' && hooks.onExport) return await hooks.onExport(request);
+    if (request.kind === 'reference.import')
+      return hooks.onImport ? await hooks.onImport(request) : { state: 'imported' };
+    if (request.kind === 'bridge.close' || request.kind === 'sandbox.delete') {
+      hooks.onRetirement?.();
+      const epoch =
+        typeof hooks.physicalEpoch === 'function' ? hooks.physicalEpoch() : hooks.physicalEpoch;
+      return request.kind === 'bridge.close'
+        ? { state: 'closed' }
+        : stockExactStopProof(request.input, epoch ?? TEST_NANOHOST_PHYSICAL_EPOCH);
+    }
+    throw new Error(`Unexpected NanoHost effect: ${request.kind}`);
+  };
   return {
-    async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
-      const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
-      effects.push(request);
-      if (request.kind === 'storage.inspect' && hooks.inspectStorage)
-        return hooks.inspectStorage(request);
-      if (request.kind === 'image.acquire')
-        return {
-          digest: String(request.input.imageReference).startsWith('sha256:')
-            ? request.input.imageReference
-            : `sha256:${'a'.repeat(64)}`,
-        };
-      if (request.kind === 'image.build') return { digest: `sha256:${'a'.repeat(64)}` };
-      if (request.kind === 'image.inspect') {
-        hooks.onInspect?.();
-        return nanoHostImageInspection(request);
-      }
-      if (request.kind === 'sandbox.create') {
-        const epoch =
-          typeof hooks.physicalEpoch === 'function' ? hooks.physicalEpoch() : hooks.physicalEpoch;
-        return nanoHostSandboxCreated(request, epoch);
-      }
-      if (request.kind === 'bridge.open') {
-        return { accepted: true, integrationReady: true, state: 'open' };
-      }
-      if (request.kind === 'workspace.collect')
-        return hooks.onCollection
-          ? await hooks.onCollection(request)
-          : request.input.mode === 'baseline'
-            ? {
-                requestId: request.requestId,
-                outcome: 'baseline',
-                head: {
-                  tree: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
-                  manifest: 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
-                },
-              }
-            : { requestId: request.requestId, outcome: 'no_new_head', unstable: false };
-      if (request.kind === 'file.export' && hooks.onExport) return await hooks.onExport(request);
-      if (request.kind === 'reference.import')
-        return hooks.onImport ? await hooks.onImport(request) : { state: 'imported' };
-      if (request.kind === 'bridge.close' || request.kind === 'sandbox.delete') {
-        hooks.onRetirement?.();
-        const epoch =
-          typeof hooks.physicalEpoch === 'function' ? hooks.physicalEpoch() : hooks.physicalEpoch;
-        return request.kind === 'bridge.close'
-          ? { state: 'closed' }
-          : stockExactStopProof(request.input, epoch ?? TEST_NANOHOST_PHYSICAL_EPOCH);
-      }
-      throw new Error(`Unexpected NanoHost effect: ${request.kind}`);
-    },
+    effect: async (requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) =>
+      handleEffect(carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest)),
+    objectExchange: nanoHostObjectExchangeFromEffects(handleEffect),
     async poll() {
       return null;
     },
@@ -1816,6 +1825,9 @@ async function failLivePartialSandboxActivation(
       throw new Error('Unexpected semantic route.');
     },
   };
+  (sessionDispatch as NanoHostSessionDispatch).objectExchange = nanoHostObjectExchangeFromEffects((request) =>
+    (sessionDispatch as NanoHostSessionDispatch).effect(request)
+  );
   const environmentPackage = await completeNanoHostPackage({
     runtime: {
       image: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/worker:test' },
@@ -6287,6 +6299,9 @@ describe('createConfiguredTurnExecutor', () => {
         };
       },
     };
+    (dispatch as NanoHostSessionDispatch).objectExchange = nanoHostObjectExchangeFromEffects((request) =>
+      (dispatch as NanoHostSessionDispatch).effect(request)
+    );
     try {
       await recordTestNativeRuntimeTarget(coreDb, 'target_thread_root', {
         identityId: 'identity_thread_root',
@@ -6360,17 +6375,9 @@ describe('createConfiguredTurnExecutor', () => {
     async ({ observed, core, expectedEffects }) => {
       const coreDb = await createFactoryCoreDb();
       const effects: NanoHostSessionEffectRequest[] = [];
-      const fixed = createFactoryNanoHostDispatch(effects);
-      const dispatch: NanoHostSessionDispatch = {
-        ...fixed,
-        async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
-          const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
-          const result = await fixed.effect(request);
-          if (request.kind !== 'image.inspect') return result;
-          const facts = nanoHostImageInspection(request);
-          return { ...facts, releaseIdentity: observed };
-        },
-      };
+      const dispatch = createFactoryNanoHostDispatch(effects, {
+        inspectResult: (_request, facts) => ({ ...facts, releaseIdentity: observed }),
+      });
       try {
         await recordTestNativeRuntimeTarget(coreDb, 'target_thread_root', {
           identityId: 'identity_thread_root',
@@ -12853,6 +12860,9 @@ describe('createConfiguredTurnExecutor', () => {
         throw new Error('Unexpected semantic route.');
       },
     };
+    (sessionDispatch as NanoHostSessionDispatch).objectExchange = nanoHostObjectExchangeFromEffects((request) =>
+      (sessionDispatch as NanoHostSessionDispatch).effect(request)
+    );
     try {
       mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
         .prepare(
@@ -13874,19 +13884,21 @@ describe('createConfiguredTurnExecutor', () => {
     onTestFinished(() => coreDb.sqlite.close());
     const packageSnapshotId = 'aepsnap_factory_reservation_failure';
     const operations: string[] = [];
+    const handleEffect = (request: NanoHostSessionEffectRequest): unknown => {
+      operations.push(request.kind);
+      if (request.kind === 'image.acquire') {
+        return { digest: `sha256:${'a'.repeat(64)}` };
+      }
+      if (request.kind === 'image.inspect') return nanoHostImageInspection(request);
+      throw new Error(`Unexpected NanoHost effect ${request.kind}.`);
+    };
     const sessionDispatch: NanoHostSessionDispatch = {
-      async effect(
+      effect: async (
         requestOrConnection: object,
         carriedRequest?: NanoHostSessionEffectRequest
-      ): Promise<unknown> {
-        const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
-        operations.push(request.kind);
-        if (request.kind === 'image.acquire') {
-          return { digest: `sha256:${'a'.repeat(64)}` };
-        }
-        if (request.kind === 'image.inspect') return nanoHostImageInspection(request);
-        throw new Error(`Unexpected NanoHost effect ${request.kind}.`);
-      },
+      ): Promise<unknown> =>
+        handleEffect(carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest)),
+      objectExchange: nanoHostObjectExchangeFromEffects(handleEffect),
       async poll() {
         return null;
       },
@@ -14224,6 +14236,9 @@ describe('createConfiguredTurnExecutor', () => {
         throw new Error('Unexpected semantic route.');
       },
     };
+    (sessionDispatch as NanoHostSessionDispatch).objectExchange = nanoHostObjectExchangeFromEffects((request) =>
+      (sessionDispatch as NanoHostSessionDispatch).effect(request)
+    );
     const predecessorDigest = 'a'.repeat(64);
     const openedDigest = opened.repeat(64);
     try {
@@ -14398,6 +14413,9 @@ describe('createConfiguredTurnExecutor', () => {
           throw new Error('Unexpected semantic route.');
         },
       };
+      (sessionDispatch as NanoHostSessionDispatch).objectExchange = nanoHostObjectExchangeFromEffects((request) =>
+        (sessionDispatch as NanoHostSessionDispatch).effect(request)
+      );
       const readyDigest = 'a'.repeat(64);
       try {
         mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
@@ -18710,6 +18728,9 @@ describe('createConfiguredTurnExecutor', () => {
           throw new Error('Unexpected semantic route.');
         },
       };
+      (sessionDispatch as NanoHostSessionDispatch).objectExchange = nanoHostObjectExchangeFromEffects((request) =>
+        (sessionDispatch as NanoHostSessionDispatch).effect(request)
+      );
       try {
         mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
           .prepare(
@@ -20416,6 +20437,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
             throw new Error('Unexpected semantic route.');
           },
         };
+        (sessionDispatch as NanoHostSessionDispatch).objectExchange = nanoHostObjectExchangeFromEffects((request) =>
+          (sessionDispatch as NanoHostSessionDispatch).effect(request)
+        );
         const runtime = createConfiguredWorkerLifecycleRuntime({
           releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           coreDb,
@@ -20632,6 +20656,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
             throw new Error('Unexpected semantic route.');
           },
         };
+        (sessionDispatch as NanoHostSessionDispatch).objectExchange = nanoHostObjectExchangeFromEffects((request) =>
+          (sessionDispatch as NanoHostSessionDispatch).effect(request)
+        );
         const runtime = createConfiguredWorkerLifecycleRuntime({
           releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           coreDb,
@@ -21206,6 +21233,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         throw new Error('Unexpected semantic route.');
       },
     };
+    (sessionDispatch as NanoHostSessionDispatch).objectExchange = nanoHostObjectExchangeFromEffects((request) =>
+      (sessionDispatch as NanoHostSessionDispatch).effect(request)
+    );
 
     try {
       mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
