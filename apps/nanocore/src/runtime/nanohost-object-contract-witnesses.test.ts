@@ -911,4 +911,264 @@ describe('NanoHost object exchange contract witnesses (transport revision 5)', (
       coreDb.sqlite.close();
     }
   });
+
+  it('B2 (stage-2 product-bug witness): an unknown transfer outcome surfaces as 409 recovery_required, never a transient 503 (contract R8; protocol.md: request-owned effects without a completed receipt return recovery_required)', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const physicalConnection = {};
+      const readiness = makeReadiness(storage, deploymentId);
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: (conn) => {
+          if (conn !== physicalConnection) throw new Error('wrong connection');
+          return readiness;
+        },
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => readiness.targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+      const incarnationId = 'sbxi_01950000-0000-7000-8000-0000000000b2';
+      const objectId = 'b2'.repeat(32);
+      const secretBody = Buffer.from('unknown-outcome-credential', 'utf8');
+      const run = exchange.runTransferObject({
+        operation: 'reference.import',
+        objectId,
+        spec: {
+          operation: 'import',
+          incarnationId,
+          sandboxId: incarnationId,
+          attachmentGeneration: 1,
+          slot: 'runtime-credential',
+          relativePath: 'openai.json',
+          entryKind: 'file',
+          executable: false,
+          byteLength: secretBody.byteLength,
+          credentialSlot: true,
+          hasProviderBinding: false,
+        },
+        importPayload: {
+          entryKind: 'file',
+          executable: false,
+          byteLength: secretBody.byteLength,
+          sha256: `sha256:${createHash('sha256').update(secretBody).digest('hex')}`,
+          body: secretBody,
+        },
+      });
+      void run.catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const sync1 = await exchange.exchange(physicalConnection, makeSync(1, 0, []));
+      // The Host reports the object outcome unknown (T16: standing health loss mid-effect).
+      await exchange.exchange(
+        physicalConnection,
+        makeSync(2, sync1.revision, [
+          {
+            id: objectId,
+            kind: 'transfer',
+            phase: 'unknown',
+            attempt: 1,
+            what: 'transfer outcome',
+            inspection: 'inspect the transfer object before any retry',
+          },
+        ])
+      );
+      // R8: the caller must see 409 recovery_required — an inspectable, recoverable
+      // refusal — never a transient 503 that invites blind retry.
+      await expect(run).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('B1 (stage-2 product-bug witness): an unavailable census read is not an empty census — reconciliation must not withdraw a live Sandbox (contract R4; fail closed on unknown, S-2)', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const physicalConnection = {};
+      const readiness = makeReadiness(storage, deploymentId);
+      let activeStorage: unknown = storage;
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: (conn) => {
+          if (conn !== physicalConnection) throw new Error('wrong connection');
+          return readiness;
+        },
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => readiness.targetId,
+        readNativeStorage: () => activeStorage as typeof storage,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+      const incarnationId = 'sbxi_01950000-0000-7000-8000-0000000000b1';
+      await exchange.admitSandboxObject({
+        spec: {
+          incarnationId,
+          sandboxId: incarnationId,
+          attemptId: 'att_b1',
+          leaseId: 'att_b1',
+          packageSnapshotId: 'pkg_b1',
+          backendSessionId: incarnationId,
+          originPhysicalEpoch: TEST_EPOCH,
+          createRequestId: 'b1'.repeat(32),
+          deleteRequestId: 'b1del'.padEnd(64, '0'),
+          imageDigest: TEST_DIGEST,
+          sandboxBindingRef: 'sbx-binding-b1',
+          sandboxIntegrationBindingRef: 'integration-binding-b1',
+          policyIntent: {},
+          storage: {
+            attachmentGeneration: 1,
+            layoutDigest: TEST_DIGEST,
+            scopeDigest: TEST_DIGEST,
+            storageRef: 'wst_b1',
+            targets: [{ target: '/openkit/threads', volumeRef: 'vol_b1' }],
+          },
+        },
+      });
+      const before = exchange.readDesiredObject('host-1', incarnationId);
+      expect(before?.want).toBe('run');
+
+      // The native census read becomes UNAVAILABLE (not empty): the read cannot say
+      // anything about which Sandboxes are live.
+      const realRead = storage.owner.read.bind(storage.owner);
+      activeStorage = {
+        ...storage,
+        owner: {
+          ...storage.owner,
+          read: (fn: (sqlite: unknown) => unknown) =>
+            String(fn).includes('DurableReconcileSnapshot')
+              ? { state: 'unavailable', owner: 'nanohost', reason: 'test-injected read failure' }
+              : realRead(fn as never),
+        },
+      };
+      const reconciled = await exchange.reconcileDurableDesiredObjects('host-1');
+      // Contract: reconciliation must fail closed — an unknown census withdraws nothing.
+      expect(reconciled.withdrawn).toBe(0);
+      expect(exchange.readDesiredObject('host-1', incarnationId)?.want).toBe('run');
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('B3 (stage-2 product-bug witness): closing a forget tombstone advances the desired revision so successor snapshots never drop entries at an unchanged revision (contract R2, monotonic desired ordering)', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const physicalConnection = {};
+      const readiness = makeReadiness(storage, deploymentId);
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: (conn) => {
+          if (conn !== physicalConnection) throw new Error('wrong connection');
+          return readiness;
+        },
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => readiness.targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+      const incarnationId = 'sbxi_01950000-0000-7000-8000-0000000000b3';
+      const objectId = 'b3'.repeat(32);
+      const secretBody = Buffer.from('tombstone-revision-credential', 'utf8');
+      await exchange.admitTransferObject({
+        operation: 'reference.import',
+        objectId,
+        spec: {
+          operation: 'import',
+          incarnationId,
+          sandboxId: incarnationId,
+          attachmentGeneration: 1,
+          slot: 'runtime-credential',
+          relativePath: 'openai.json',
+          entryKind: 'file',
+          executable: false,
+          byteLength: secretBody.byteLength,
+          credentialSlot: true,
+          hasProviderBinding: false,
+        },
+        importPayload: {
+          entryKind: 'file',
+          executable: false,
+          byteLength: secretBody.byteLength,
+          sha256: `sha256:${createHash('sha256').update(secretBody).digest('hex')}`,
+          body: secretBody,
+        },
+      });
+      const sync1 = await exchange.exchange(physicalConnection, makeSync(1, 0, []));
+      // Terminal success: the transfer consumer settles and want advances to forget.
+      const sync2 = await exchange.exchange(
+        physicalConnection,
+        makeSync(2, sync1.revision, [
+          {
+            id: objectId,
+            kind: 'transfer',
+            phase: 'succeeded',
+            attempt: 1,
+            result: {
+              state: 'imported',
+              reference: `sandbox://${incarnationId}/runtime-credential/openai.json`,
+              byteLength: secretBody.byteLength,
+            },
+          },
+        ])
+      );
+      expect(sync2.objects.find((obj: { id?: string }) => obj.id === objectId)).toMatchObject({
+        want: 'forget',
+      });
+      const revisionBeforeClose = exchange.readDesiredSet('host-1').revision;
+      // The Host confirms the forget revision applied and omits the object: the tombstone closes.
+      await exchange.exchange(physicalConnection, makeSync(3, sync2.revision, []));
+      const revisionAfterClose = exchange.readDesiredSet('host-1').revision;
+      // R2: the desired content changed (the entry is gone); the revision must advance so a
+      // successor snapshot can never be mistaken for the pre-close set at the same revision.
+      expect(revisionAfterClose).toBeGreaterThan(revisionBeforeClose);
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('C2/T25 (stage-2 product-bug witness): an untracked census entry is consumed, not silently dropped — the unknown physically-labeled object leaves inspectable evidence (contract T25 record_untracked_census)', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const physicalConnection = {};
+      const readiness = makeReadiness(storage, deploymentId);
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: (conn) => {
+          if (conn !== physicalConnection) throw new Error('wrong connection');
+          return readiness;
+        },
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => readiness.targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+      const untrackedId = 'c25'.padEnd(64, '0');
+      // The Host census reports a physically-labeled object Core never admitted (T25:
+      // census_untracked — the object is not in the Host table Core projected).
+      await exchange.exchange(
+        physicalConnection,
+        makeSync(1, 0, [
+          {
+            id: untrackedId,
+            kind: 'sandbox',
+            phase: 'running',
+            attempt: 1,
+            facts: {},
+          },
+        ])
+      );
+      // Contract T25 record_untracked_census: the unknown object must not vanish without a
+      // trace at Core. Inspectable evidence must exist for the operator or the recovery
+      // owner — a silent drop makes a physically live object invisible to every later cut.
+      const evidence = exchange.readDesiredObject('host-1', untrackedId);
+      expect(evidence).not.toBeNull();
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
 });
