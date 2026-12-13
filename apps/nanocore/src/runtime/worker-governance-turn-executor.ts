@@ -119,6 +119,7 @@ import {
   readNanoHostRecoveryLease,
 } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
+import { hasParticipantLaunchOriginalCommit } from '../storage/sandbox-participant-native.js';
 import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import {
   readWorkObservationTurnBinding,
@@ -1544,6 +1545,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       }
     }
     if (!current) {
+      this.assertFreshLaunchUnused(input.freshLaunchId);
       if (!this.backend.prepareHarnessContinuity) {
         throw new TurnStartValidationError(
           'recovery_required',
@@ -1704,6 +1706,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         409
       );
     }
+    this.assertFreshLaunchUnused(input.freshLaunchId);
     checkLogin(input.freshLaunchId);
     const freshCompatibilityKey = this.previewSessionCompatibilityKey(input.freshLaunchId, input);
     await this.requireMaterializationCapacity(input.freshLaunchId, input);
@@ -2296,6 +2299,20 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       packageSnapshotId: `aepsnap_${turn.id}_${run.launch.launchId}_${attemptId}`,
       workerStorageChoice,
     };
+  }
+
+  private assertFreshLaunchUnused(launchId: string): void {
+    if (!this.coreDb || !this.readNanoHostEnvironment) return;
+    const used = requireNanoHostObservation(
+      this.coreDb,
+      (sqlite) => hasParticipantLaunchOriginalCommit(sqlite, launchId),
+      this.readNanoHostEnvironment
+    );
+    if (used) {
+      throw new Error(
+        'Participant run reservation cannot reuse an existing or closed launch identity.'
+      );
+    }
   }
 
   private sessionSelectionTarget(
@@ -3839,6 +3856,9 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           'The selected Worker lost exact runtime continuity.',
           409
         );
+      }
+      if (!existingResident && !recycle) {
+        this.assertFreshLaunchUnused(resolvedLaunchId);
       }
       const selectedTarget = this.sessionSelectionTarget(context.agentSetup);
       let sessionPlan: ExecutableThreadSessionPlan;

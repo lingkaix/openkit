@@ -39,6 +39,7 @@ import type { NanoHostWorkspaceCleanupProof } from '../storage/nanohost-recovery
 import {
   type bindIdleParticipantInTransaction,
   closeSandboxParticipantInTransaction,
+  hasParticipantLaunchOriginalCommit,
   type JoinSandboxParticipantInput,
   type settleParticipantRun,
   withdrawOrContradictP3InspectionInTransaction,
@@ -1327,6 +1328,11 @@ export function openNanoHostHarnessHandle(
   if (!Number.isSafeInteger(input.effectiveSetupGeneration) || input.effectiveSetupGeneration < 1) {
     throw new Error('Effective setup generation is invalid.');
   }
+  if (hasParticipantLaunchOriginalCommit(owner.sqlite, input.launchId)) {
+    throw new Error(
+      'Participant run reservation cannot reuse an existing or closed launch identity.'
+    );
+  }
 
   try {
     const harness = requireHarness(owner, input.harnessInstanceId);
@@ -1575,6 +1581,15 @@ export function queueNanoHostHarnessOperation(
       )
         throw new Error('Participant run reservation has a different claim specification.');
       if (readOriginalSandboxTurnAdmission(owner.sqlite, original)) return command.sequence;
+      if (
+        original.kind === 'join' &&
+        typeof command.body.launchId === 'string' &&
+        hasParticipantLaunchOriginalCommit(owner.sqlite, command.body.launchId)
+      ) {
+        throw new Error(
+          'Participant run reservation cannot reuse an existing or closed launch identity.'
+        );
+      }
     }
     if (
       isNanoHostHarnessIngressClosed(coreDb, owner, input.harnessInstanceId, {

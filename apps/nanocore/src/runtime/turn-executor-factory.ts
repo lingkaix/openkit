@@ -110,6 +110,7 @@ import {
   type NativeThreadLogin,
   NativeThreadLoginSchema,
 } from '../storage/native-thread-login.js';
+import { hasParticipantLaunchOriginalCommit } from '../storage/sandbox-participant-native.js';
 import { readSandboxTurnAdmission, releasedPreT1Bind } from '../storage/sandbox-turn-admission.js';
 import type { SandboxTurnAdmission } from '../storage/sandbox-turn-admission-codecs.js';
 import type { StorageResult } from '../storage/storage-owner.js';
@@ -7208,6 +7209,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           'The active Thread Login has no current native binding; inspection is required.'
         );
       this.requireRc2ParticipantAdmission(session, false);
+      if (
+        this.readNanoHost(({ sqlite }) =>
+          hasParticipantLaunchOriginalCommit(sqlite, session.environmentPackage.scope.launchId)
+        )
+      ) {
+        throw new Error(
+          'Participant run reservation cannot reuse an existing or closed launch identity.'
+        );
+      }
       await openNanoHostHarnessHandle(this.harnessWriter(), {
         nativeEnvironment: session.environmentPackage.runtime.environment
           ? {

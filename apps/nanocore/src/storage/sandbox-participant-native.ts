@@ -719,6 +719,22 @@ export interface JoinSandboxParticipantInput {
   readonly timestamp: string;
 }
 
+/** Canonical original key pinning every admitted JOIN launch identity in lifecycle_original_commits. */
+export function participantLaunchOriginalKey(launchId: string): string {
+  if (typeof launchId !== 'string' || !launchId.trim()) {
+    throw new Error('Participant run reservation requires a valid launch identity.');
+  }
+  return `participant-launch:${launchId}`;
+}
+
+/** O(1) primary-key check for whether a launch identity has ever been claimed by a JOIN. */
+export function hasParticipantLaunchOriginalCommit(
+  sqlite: Database.Database,
+  launchId: string
+): boolean {
+  return readDurableOriginalCommitByKey(sqlite, participantLaunchOriginalKey(launchId)) !== null;
+}
+
 /**
  * Atomic SandboxParticipant JOIN (r10, S4, PM5-PM7):
  * - Charges configured place capacity N ONLY on JOIN (claimed + closing < max_active_turns).
@@ -733,6 +749,7 @@ export function joinSandboxParticipantInTransaction(
   if (!isEntityId('sp', input.participantId)) {
     throw new Error('SandboxParticipant JOIN requires a valid participantId.');
   }
+  const launchOriginalKey = participantLaunchOriginalKey(input.launchId);
   const { timestamp, ...spec } = input;
   const keys = {
     ...spec,
@@ -746,137 +763,143 @@ export function joinSandboxParticipantInTransaction(
   };
   const specDigest = sha256CanonicalJson(keys);
   const originalKey = `participant-join:${input.originalLaunchRef}`;
-  return commitInSingleFileTransaction(
-    sqlite,
-    (db) => {
-      const original = readDurableOriginalCommitByKey(db, originalKey);
-      if (original) {
-        const intent = JSON.parse(original.intentJson);
-        const retainedDigest = intent.specDigest;
-        if (
-          original.ownerModule !== 'Execution' ||
-          original.objectName !== 'SandboxParticipant' ||
-          original.requestId !== input.originalLaunchRef ||
-          original.committedState !== 'Claimed' ||
-          intent.participantId !== input.participantId ||
-          typeof intent.membershipRevision !== 'number' ||
-          retainedDigest !== specDigest
-        )
+  try {
+    return commitInSingleFileTransaction(
+      sqlite,
+      (db) => {
+        const original = readDurableOriginalCommitByKey(db, originalKey);
+        if (original) {
+          const intent = JSON.parse(original.intentJson);
+          const retainedDigest = intent.specDigest;
+          if (
+            original.ownerModule !== 'Execution' ||
+            original.objectName !== 'SandboxParticipant' ||
+            original.requestId !== input.originalLaunchRef ||
+            original.committedState !== 'Claimed' ||
+            intent.participantId !== input.participantId ||
+            typeof intent.membershipRevision !== 'number' ||
+            retainedDigest !== specDigest
+          )
+            throw new Error(
+              'SandboxParticipant JOIN conflicts with its original claim specification.'
+            );
+          return {
+            kind: 'idempotent',
+            value: {
+              membershipRevision: intent.membershipRevision,
+              transitionedToInUse: original.edgeId === 'S4',
+            },
+          };
+        }
+        if (readDurableOriginalCommitByKey(db, launchOriginalKey)) {
           throw new Error(
-            'SandboxParticipant JOIN conflicts with its original claim specification.'
+            'Participant run reservation cannot reuse an existing or closed launch identity.'
           );
-        return {
-          kind: 'idempotent',
-          value: {
-            membershipRevision: intent.membershipRevision,
-            transitionedToInUse: original.edgeId === 'S4',
-          },
-        };
-      }
-      if (
-        input.taskId &&
-        readDurableOriginalCommitByKey(
-          db,
-          taskIngressKey(input.workspaceId, input.dbGeneration, input.taskId)
+        }
+        if (
+          input.taskId &&
+          readDurableOriginalCommitByKey(
+            db,
+            taskIngressKey(input.workspaceId, input.dbGeneration, input.taskId)
+          )
         )
-      )
-        throw new Error('Task ingress is closed to new JOIN.');
-      const sandbox = db
-        .prepare(
-          `SELECT sandbox_runtime_id AS sandboxRuntimeId, runtime_target_id AS runtimeTargetId,
+          throw new Error('Task ingress is closed to new JOIN.');
+        const sandbox = db
+          .prepare(
+            `SELECT sandbox_runtime_id AS sandboxRuntimeId, runtime_target_id AS runtimeTargetId,
                   origin_physical_epoch AS originPhysicalEpoch, lifecycle_state AS lifecycleState,
                   drain_state AS drainState, max_active_turns AS maxActiveTurns,
                   membership_revision AS membershipRevision,
                   whole_retirement_pinned AS wholeRetirementPinned
            FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`
-        )
-        .get(input.sandboxRuntimeId) as
-        | {
-            readonly sandboxRuntimeId: string;
-            readonly runtimeTargetId: string;
-            readonly originPhysicalEpoch: string;
-            readonly lifecycleState: string;
-            readonly drainState: string;
-            readonly maxActiveTurns: number;
-            readonly membershipRevision: number;
-            readonly wholeRetirementPinned: number;
-          }
-        | undefined;
-      if (
-        !sandbox ||
-        sandbox.lifecycleState !== 'open' ||
-        sandbox.drainState !== 'accepting' ||
-        sandbox.wholeRetirementPinned !== 0
-      ) {
-        throw new Error('Sandbox is not open and accepting a new participant JOIN.');
-      }
-      // A new launch, handle or incarnation cannot replace an unreleased resident.
-      const competing = drizzle(db).get(sql`SELECT 1 FROM sandbox_participants p
+          )
+          .get(input.sandboxRuntimeId) as
+          | {
+              readonly sandboxRuntimeId: string;
+              readonly runtimeTargetId: string;
+              readonly originPhysicalEpoch: string;
+              readonly lifecycleState: string;
+              readonly drainState: string;
+              readonly maxActiveTurns: number;
+              readonly membershipRevision: number;
+              readonly wholeRetirementPinned: number;
+            }
+          | undefined;
+        if (
+          !sandbox ||
+          sandbox.lifecycleState !== 'open' ||
+          sandbox.drainState !== 'accepting' ||
+          sandbox.wholeRetirementPinned !== 0
+        ) {
+          throw new Error('Sandbox is not open and accepting a new participant JOIN.');
+        }
+        // A new launch, handle or incarnation cannot replace an unreleased resident.
+        const competing = drizzle(db).get(sql`SELECT 1 FROM sandbox_participants p
         WHERE p.workspace_id=${input.workspaceId} AND p.db_generation=${input.dbGeneration}
           AND p.thread_id=${input.threadId} AND p.state IN ('claimed','closing') AND (
             p.harness_instance_id=${input.harnessInstanceId} OR p.harness_handle_id=${input.harnessHandleId}
             OR (p.role IN ('worker','harness') AND ${input.role} IN ('worker','harness'))
           ) LIMIT 1`);
-      if (competing) throw new Error('SandboxParticipant JOIN conflicts with a resident claim.');
-      const target = db
-        .prepare(
-          `SELECT ready, predecessor_fenced AS predecessorFenced, physical_epoch AS physicalEpoch
+        if (competing) throw new Error('SandboxParticipant JOIN conflicts with a resident claim.');
+        const target = db
+          .prepare(
+            `SELECT ready, predecessor_fenced AS predecessorFenced, physical_epoch AS physicalEpoch
            FROM nanohost_runtime_targets WHERE target_id = ?`
-        )
-        .get(sandbox.runtimeTargetId) as
-        | {
-            readonly ready: 0 | 1;
-            readonly predecessorFenced: 0 | 1;
-            readonly physicalEpoch: string | null;
-          }
-        | undefined;
-      if (
-        !target ||
-        target.ready !== 1 ||
-        target.predecessorFenced !== 1 ||
-        target.physicalEpoch !== sandbox.originPhysicalEpoch
-      ) {
-        throw new Error(
-          'SandboxParticipant JOIN requires an Online Host on origin_physical_epoch.'
-        );
-      }
-      const counts = countActiveParticipants(db, input.sandboxRuntimeId);
-      if (counts.activeCount >= Math.max(1, sandbox.maxActiveTurns)) {
-        throw new Error('Sandbox participant place capacity N is exhausted.');
-      }
-      return {
-        kind: 'proceed',
-        evidence: { sandbox, transitionedToInUse: counts.activeCount === 0 },
-      };
-    },
-    ({ sandbox, transitionedToInUse }) => {
-      const versionEvidence = {
-        kind: 'revision' as const,
-        expected: sandbox.membershipRevision,
-        actual: sandbox.membershipRevision,
-      };
-      if (transitionedToInUse) {
-        verifyLifecycleGate({
+          )
+          .get(sandbox.runtimeTargetId) as
+          | {
+              readonly ready: 0 | 1;
+              readonly predecessorFenced: 0 | 1;
+              readonly physicalEpoch: string | null;
+            }
+          | undefined;
+        if (
+          !target ||
+          target.ready !== 1 ||
+          target.predecessorFenced !== 1 ||
+          target.physicalEpoch !== sandbox.originPhysicalEpoch
+        ) {
+          throw new Error(
+            'SandboxParticipant JOIN requires an Online Host on origin_physical_epoch.'
+          );
+        }
+        const counts = countActiveParticipants(db, input.sandboxRuntimeId);
+        if (counts.activeCount >= Math.max(1, sandbox.maxActiveTurns)) {
+          throw new Error('Sandbox participant place capacity N is exhausted.');
+        }
+        return {
+          kind: 'proceed',
+          evidence: { sandbox, transitionedToInUse: counts.activeCount === 0 },
+        };
+      },
+      ({ sandbox, transitionedToInUse }) => {
+        const versionEvidence = {
+          kind: 'revision' as const,
+          expected: sandbox.membershipRevision,
+          actual: sandbox.membershipRevision,
+        };
+        if (transitionedToInUse) {
+          verifyLifecycleGate({
+            ownerModule: 'Execution',
+            object: 'Sandbox',
+            edgeId: 'S4',
+            originalKey: sandbox.sandboxRuntimeId,
+            currentState: 'Ready',
+            nextState: 'InUse',
+            versionEvidence,
+            liveAuthority: true,
+          });
+        }
+        verifyObjectFactGate({
           ownerModule: 'Execution',
-          object: 'Sandbox',
-          edgeId: 'S4',
-          originalKey: sandbox.sandboxRuntimeId,
-          currentState: 'Ready',
-          nextState: 'InUse',
-          versionEvidence,
+          object: 'SandboxParticipant',
+          originalKey: `${sandbox.sandboxRuntimeId}:${input.participantId}`,
+          versionEvidence: { kind: 'initial', existingRowPresent: false },
           liveAuthority: true,
         });
-      }
-      verifyObjectFactGate({
-        ownerModule: 'Execution',
-        object: 'SandboxParticipant',
-        originalKey: `${sandbox.sandboxRuntimeId}:${input.participantId}`,
-        versionEvidence: { kind: 'initial', existingRowPresent: false },
-        liveAuthority: true,
-      });
-    },
-    (db, { sandbox, transitionedToInUse }) => {
-      drizzle(db).run(sql`INSERT INTO sandbox_participants (
+      },
+      (db, { sandbox, transitionedToInUse }) => {
+        drizzle(db).run(sql`INSERT INTO sandbox_participants (
            workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id,
            agent_id, thread_id, turn_id, run_occurrence_id,
            task_id, goal_id, principal_id, role, sharing_group, exposure_digest, exposure_version,
@@ -885,37 +908,65 @@ export function joinSandboxParticipantInTransaction(
            work_slot_ref, harness_handle_id, harness_instance_id, harness_sequence,
            state, schema_version
          ) VALUES (${input.workspaceId}, ${input.dbGeneration}, ${input.sandboxRuntimeId}, ${input.sandboxRuntimeId}, ${input.participantId}, ${input.agentId}, ${input.threadId}, ${input.turnId}, ${input.runOccurrenceId}, ${input.taskId ?? null}, ${input.goalId ?? null}, ${input.principalId}, ${input.role}, ${input.sharingGroup}, ${input.exposureDigest}, ${input.exposureVersion}, ${input.physicalGroupId}, ${input.originalLaunchRef}, ${input.launchSpecDigest}, ${input.originalPlacementRef}, ${input.attemptId}, ${input.volumeId ?? null}, ${input.volumeGeneration ?? null}, ${input.storageRef ?? null}, ${input.attachmentGeneration ?? null}, ${input.workSlotRef ?? null}, ${input.harnessHandleId}, ${input.harnessInstanceId}, ${input.harnessSequence}, 'claimed', 1)`);
-      const nextRevision = sandbox.membershipRevision + 1;
-      const updated = db
-        .prepare(
-          `UPDATE sandbox_runtime_records
+        const nextRevision = sandbox.membershipRevision + 1;
+        const updated = db
+          .prepare(
+            `UPDATE sandbox_runtime_records
            SET membership_revision = ?, idle_expires_at = NULL, updated_at = ?
            WHERE sandbox_runtime_id = ? AND membership_revision = ? AND whole_retirement_pinned = 0`
-        )
-        .run(nextRevision, input.timestamp, sandbox.sandboxRuntimeId, sandbox.membershipRevision);
-      if (updated.changes !== 1) {
-        throw new Error('Sandbox membership revision changed concurrently during JOIN.');
-      }
-      return { membershipRevision: nextRevision, transitionedToInUse };
-    },
-    ({ sandbox }, result) => ({
-      originalKey,
-      ownerModule: 'Execution' as const,
-      objectName: 'SandboxParticipant',
-      edgeId: result.transitionedToInUse ? 'S4' : null,
-      requestId: input.originalLaunchRef,
-      committedState: 'Claimed',
-      intent: {
-        sandboxRuntimeId: sandbox.sandboxRuntimeId,
-        participantId: input.participantId,
-        turnId: input.turnId,
-        membershipRevision: result.membershipRevision,
-        launchId: input.launchId,
-        specDigest,
+          )
+          .run(nextRevision, input.timestamp, sandbox.sandboxRuntimeId, sandbox.membershipRevision);
+        if (updated.changes !== 1) {
+          throw new Error('Sandbox membership revision changed concurrently during JOIN.');
+        }
+        recordDurableOriginalCommitInTransaction(db, {
+          originalKey: launchOriginalKey,
+          ownerModule: 'Execution',
+          objectName: 'SandboxParticipant',
+          requestId: input.launchId,
+          committedState: 'Claimed',
+          committedAt: timestamp,
+          intent: {
+            sandboxRuntimeId: sandbox.sandboxRuntimeId,
+            participantId: input.participantId,
+            originalLaunchRef: input.originalLaunchRef,
+            launchId: input.launchId,
+            specDigest,
+          },
+        });
+        return { membershipRevision: nextRevision, transitionedToInUse };
       },
-      committedAt: timestamp,
-    })
-  );
+      ({ sandbox }, result) => ({
+        originalKey,
+        ownerModule: 'Execution' as const,
+        objectName: 'SandboxParticipant',
+        edgeId: result.transitionedToInUse ? 'S4' : null,
+        requestId: input.originalLaunchRef,
+        committedState: 'Claimed',
+        intent: {
+          sandboxRuntimeId: sandbox.sandboxRuntimeId,
+          participantId: input.participantId,
+          turnId: input.turnId,
+          membershipRevision: result.membershipRevision,
+          launchId: input.launchId,
+          specDigest,
+        },
+        committedAt: timestamp,
+      })
+    );
+  } catch (error) {
+    const code = (error as { readonly code?: unknown } | null)?.code;
+    if (
+      (code === 'SQLITE_CONSTRAINT_PRIMARYKEY' || code === 'SQLITE_CONSTRAINT_UNIQUE') &&
+      error instanceof Error &&
+      error.message.includes('lifecycle_original_commits')
+    ) {
+      throw new Error(
+        'Participant run reservation cannot reuse an existing or closed launch identity.'
+      );
+    }
+    throw error;
+  }
 }
 
 /** Charge one successful start or release that exact run under its P3 or physical proof. */
