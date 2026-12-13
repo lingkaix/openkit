@@ -12502,9 +12502,11 @@ describe('WorkerGovernanceTurnExecutor', () => {
                 // Object-world evidence rules (R7 repair): the close operation withdraws the
                 // durable object keyed by its incarnation and carries no Epoch input at all
                 // (nanohost-sandbox-objects.ts); the incarnation identity asserted above IS
-                // the original-object binding. For delete, the exact proof must carry the
-                // original Epoch captured at Create, and production's result consumer validates
-                // that binding — the fixture supplies the original Epoch, never a current one.
+                // the original-object binding. For delete, the exact proof carries the
+                // original Epoch captured at Create as its success-state shape — this test
+                // proves cleanup completion and its storage consequences through the original
+                // object, not wrong-Epoch rejection (that check lives at the real exchange
+                // receiving boundary, which this fixture does not pass through).
                 if (!originalPhysicalEpoch)
                   throw new Error(
                     'Cleanup requires the original physical Epoch captured at Create.'

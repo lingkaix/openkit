@@ -10,15 +10,6 @@ import { createModeledNanoHostObjectExchange } from './stock-nanohost-peer.js';
  */
 describe('createModeledNanoHostObjectExchange sandbox recovery', () => {
   const incarnationId = 'sbxi_01950000-0000-7000-8000-0000000000a1';
-  const sandboxSpec = {
-    operation: 'create' as const,
-    incarnationId,
-    sandboxId: incarnationId,
-    leaseId: 'lease-1',
-    imageDigest: `sha256:${'a'.repeat(64)}`,
-    createRequestId: 'c'.repeat(32),
-    storage: { attachmentGeneration: 1 },
-  };
 
   const createExchange = () => {
     const effect = vi.fn(async (request: { kind: string }) => {
