@@ -1155,6 +1155,156 @@ mod tests {
         }
     }
 
+    fn starts(actions: &[KernelAction]) -> Vec<&str> {
+        actions.iter().filter_map(|action| match action {
+            KernelAction::StartObject { id, .. } => Some(id.as_str()),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn r7_t04_stop_first_fifo_and_no_partial_volume_waiter_claims() {
+        use HostObjectWant::{Absent, Run};
+        let mut kernel = connected_kernel(0);
+        let running = sandbox_obj("incumbent", "busy", Run);
+        let first = sandbox_obj("z-first", "busy", Run);
+        let second = sandbox_obj("a-second", "busy", Run);
+        let other = sandbox_obj("other", "independent", Run);
+        let pull = image_acquire_obj("pull", Run);
+        let admitted = kernel.decide(desired_event(1, vec![
+            pull.clone(), running.clone(), first.clone(), second.clone(), other.clone(),
+        ]), 1);
+        // Both blocked Creates need the free second slot. Neither may reserve
+        // it while waiting on busy, and exec:image cannot block either Create.
+        assert_eq!(starts(&admitted), ["pull", "incumbent", "other"]);
+        kernel.decide(KernelEvent::ExecutorRunning {
+            id: running.id.clone(), attempt: 1, facts: serde_json::json!({"bridgeOpen":true}),
+        }, 2);
+
+        let stopping = kernel.decide(desired_event(2, vec![
+            image_inspect_obj("inspect", Run), second, first, other, pull,
+            sandbox_obj("incumbent", "busy", Absent),
+        ]), 3);
+        let operations: Vec<_> = stopping.iter().filter(|a| !matches!(a, KernelAction::SendExchange)).collect();
+        assert!(matches!(operations.as_slice(), [
+            KernelAction::StopObject {id, ..}, KernelAction::StartObject {id: next, ..}
+        ] if id == "incumbent" && next == "inspect"), "{operations:?}");
+
+        let proof = |attempt| KernelEvent::ExecutorFinished {
+            id: running.id.clone(), attempt,
+            outcome: ExecutorOutcome::Absent { proof: HostObjectAbsenceProof::ExactStop {
+                incarnation_id: running.id.clone(), sandbox_id: running.id.clone(),
+                origin_physical_epoch: TEST_EPOCH.into(), observing_physical_epoch: TEST_EPOCH.into(),
+                writer_observation: serde_json::json!({"state":"detached"}), resource_summary: None,
+            }},
+        };
+        // Neither the stale run nor another attempt's completion releases the writer.
+        assert!(starts(&kernel.decide(desired_event(1, vec![running.clone()]), 4)).is_empty());
+        assert!(starts(&kernel.decide(proof(2), 5)).is_empty());
+        // Admission order, not object name or order in the latest snapshot.
+        assert_eq!(starts(&kernel.decide(proof(1), 6)), ["z-first"]);
+    }
+
+    #[test]
+    fn r6_t06_t21_omission_revokes_queued_work_but_not_an_unproved_writer() {
+        use HostObjectWant::{Absent, Run};
+        let mut kernel = connected_kernel(0);
+        let next = sandbox_obj("next", "held", Run);
+        let first = kernel.decide(desired_event(1, vec![
+            sandbox_obj("live", "held", Run), next.clone(),
+            image_acquire_obj("one", Run), image_acquire_obj("omitted", Run),
+        ]), 0);
+        assert_eq!(starts(&first), ["live", "one"]);
+        kernel.decide(KernelEvent::ExecutorRunning {
+            id: "live".into(), attempt: 1, facts: serde_json::json!({"bridgeOpen":true}),
+        }, 1);
+        let omitted = kernel.decide(desired_event(2, vec![next.clone()]), 2);
+        assert!(omitted.iter().all(|a| matches!(a, KernelAction::SendExchange)));
+        let done = kernel.decide(KernelEvent::ExecutorFinished {
+            id: "one".into(), attempt: 1, outcome: ExecutorOutcome::Succeeded {
+                result: serde_json::json!({"digest": format!("sha256:{TEST_STORE}")}),
+            },
+        }, 3);
+        assert!(starts(&done).is_empty());
+        let stop = kernel.decide(desired_event(3, vec![sandbox_obj("live","held",Absent), next]), 4);
+        assert!(stop.iter().any(|a| matches!(a, KernelAction::StopObject { id, .. } if id == "live")));
+        let uncertain = kernel.decide(KernelEvent::ExecutorFinished {
+            id: "live".into(), attempt: 1, outcome: ExecutorOutcome::Unknown {
+                what: "stop".into(), inspection: "required".into(), detail: None,
+            },
+        }, 5);
+        assert!(starts(&uncertain).is_empty());
+        let inventory = kernel.snapshot_inventory(5).unwrap();
+        assert!(inventory.objects.iter().any(|s| matches!(s, HostObjectStatus::Unknown { id, .. } if id == "live")));
+        assert!(inventory.objects.iter().any(|s| matches!(s, HostObjectStatus::Queued { id, waits_for, .. } if id == "next" && waits_for.iter().any(|key| key == "vol:held"))));
+    }
+
+    #[test]
+    fn r2_r4_r6_lost_inventory_ack_and_core_restart_keep_one_build_attempt() {
+        let mut kernel = connected_kernel(0);
+        let digest = format!("sha256:{TEST_STORE}");
+        let build = HostDesiredObject {
+            id: "build".into(), kind: HostObjectKind::Image, want: HostObjectWant::Run,
+            spec: serde_json::json!({
+                "operation":"build", "contextRef":"empty", "contextDigest":digest,
+                "dockerfileDigest":digest, "dockerfileByteLength":13, "arguments":{},
+                "argumentsDigest":digest, "egress":[], "layerLimit":8,
+                "outputLimitBytes":1000000, "timeLimitSeconds":120
+            }),
+        };
+        let original = desired_event(1, vec![build.clone()]);
+        assert_eq!(starts(&kernel.decide(original.clone(), 0)), ["build"]);
+        let before = kernel.snapshot_inventory(1).unwrap();
+        assert!(matches!(before.objects.as_slice(), [HostObjectStatus::Attempting {id,attempt:1,..}] if id=="build"));
+        kernel.note_exchange_sent(1);
+        kernel.decide(KernelEvent::ExchangeFailed, 2);
+        assert!(starts(&kernel.decide(original, 3)).is_empty());
+        assert_eq!(kernel.snapshot_inventory(3).unwrap().objects, before.objects);
+        kernel.decide(KernelEvent::SessionDisconnected, 4);
+        kernel.decide(KernelEvent::SessionConnected {
+            physical_epoch: TEST_EPOCH.into(), connection_generation: 2,
+            receipt_store_id: TEST_STORE.into(),
+        }, 5);
+        let desired = HostDesiredSet {
+            schema_version: OBJECT_SCHEMA_VERSION,
+            session: HostSessionRef {physical_epoch:TEST_EPOCH.into(),connection_generation:2},
+            revision: 2, objects: vec![build],
+        };
+        let recovered = KernelEvent::DesiredReceived {
+            canonical_bytes:canonical_json_string(&serde_json::to_value(&desired).unwrap()), desired,
+        };
+        assert!(starts(&kernel.decide(recovered.clone(), 6)).is_empty());
+        assert_eq!(kernel.snapshot_inventory(6).unwrap().objects, before.objects);
+        kernel.decide(KernelEvent::ExecutorFinished {
+            id:"build".into(), attempt:1, outcome:ExecutorOutcome::Unknown {
+                what:"build".into(), inspection:"required".into(), detail:None,
+            },
+        }, 7);
+        assert!(starts(&kernel.decide(recovered, 8)).is_empty());
+        assert!(matches!(kernel.snapshot_inventory(8).unwrap().objects.as_slice(),
+            [HostObjectStatus::Unknown { id,attempt:1,.. }] if id=="build"));
+    }
+
+    #[test]
+    fn r2_r7_t24_review_and_sync_continue_past_h1_during_a_pull() {
+        let mut kernel = connected_kernel(0);
+        let desired = desired_event(1, vec![image_acquire_obj("slow", HostObjectWant::Run)]);
+        assert_eq!(starts(&kernel.decide(desired.clone(), 0)), ["slow"]);
+        // Logical time only: 13 full accepted Syncs while the executor stays busy.
+        for n in 1..=13 {
+            let now = n * 5000;
+            assert!(kernel.decide(KernelEvent::Tick, now).contains(&KernelAction::SendExchange));
+            let inventory = kernel.snapshot_inventory(now).unwrap();
+            assert_eq!(inventory.health.status, HostHealthStatus::Healthy);
+            assert!(matches!(inventory.objects.as_slice(),[HostObjectStatus::Attempting { id, attempt:1,.. }] if id=="slow"));
+            kernel.note_exchange_sent(now);
+            assert!(starts(&kernel.decide(desired.clone(), now)).is_empty());
+        }
+        assert!(matches!(kernel.decide(KernelEvent::Tick, 70_001).as_slice(),
+            [KernelAction::EndGeneration { .. }]));
+        assert_eq!(kernel.snapshot_inventory(70_001).unwrap().health.status,HostHealthStatus::Ending);
+    }
+
     #[test]
     fn embedded_contract_json_matches_kernel_constants() {
         let contract: Value = serde_json::from_str(NANOHOST_OBJECT_CONTRACT_JSON).unwrap();
