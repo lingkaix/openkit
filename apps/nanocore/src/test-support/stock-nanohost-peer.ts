@@ -1,7 +1,19 @@
 import { once } from 'node:events';
 import { type ClientHttp2Session, connect, createServer } from 'node:http2';
 import { getRequestListener } from '@hono/node-server';
-import { compareCodeUnits, type NanoHostCleanupCarriage } from '@openkit/protocol';
+import {
+  canonicalJsonText,
+  compareCodeUnits,
+  type NanoHostCleanupCarriage,
+} from '@openkit/protocol';
+import type {
+  HostDesiredObject,
+  HostDesiredSet,
+  HostObjectInventory,
+  HostObjectStatus,
+  HostObjectWant,
+  HostSandboxObjectSpec,
+} from '@openkit/worker-protocol';
 import { Hono } from 'hono';
 import { expect, vi } from 'vitest';
 import type { AuthVariables } from '../auth/middleware.js';
@@ -11,6 +23,10 @@ import {
 } from '../auth/nanohost-transport-session.js';
 import { readCoreIdleDeleteReceipt } from '../runtime/core-journal-records.js';
 import { readExecutionJournalInvocation } from '../runtime/execution-journal.js';
+import {
+  type NanoHostObjectExchange,
+  NanoHostObjectExchangeError,
+} from '../runtime/nanohost-object-exchange.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   createNanoHostSessionDispatch,
@@ -248,65 +264,624 @@ export async function withStockNanoHostStopPeer<T>(
 }
 
 /**
+ * Adapts a modeled test peer's `effect` handler onto the required `NanoHostObjectExchange`
+ * contract so test fixtures exercise the object-exchange seam without in-production shims.
+ */
+export function createModeledNanoHostObjectExchange(input: {
+  readonly effect: (request: NanoHostSessionEffectRequest) => Promise<unknown>;
+  readonly startSandbox?: (
+    request: Parameters<NanoHostObjectExchange['startSandboxObject']>[0]
+  ) => Promise<Record<string, unknown>>;
+  readonly inspectStorage?: (
+    request: Parameters<NanoHostObjectExchange['runStorageObject']>[0]
+  ) => Promise<Record<string, unknown>>;
+  readonly stopSandbox?: (
+    request: Parameters<NanoHostObjectExchange['stopSandboxObject']>[0]
+  ) => Promise<Record<string, unknown>>;
+}): NanoHostObjectExchange {
+  const sandboxSpecs = new Map<string, HostSandboxObjectSpec>();
+  const objects = new Map<
+    string,
+    {
+      readonly targetId: string;
+      readonly objectId: string;
+      readonly kind: HostDesiredObject['kind'];
+      want: HostObjectWant;
+      readonly spec: Record<string, unknown>;
+      readonly specCanonical: string;
+      revision: number;
+      lastStatus: HostObjectStatus | null;
+      result?: Record<string, unknown>;
+      settledAt: string | null;
+      updatedAt: string;
+    }
+  >();
+  let revision = 0;
+
+  const toStored = (
+    entry: NonNullable<ReturnType<typeof objects.get>>
+  ): NonNullable<ReturnType<NanoHostObjectExchange['readDesiredObject']>> => ({
+    targetId: entry.targetId,
+    objectId: entry.objectId,
+    kind: entry.kind,
+    want: entry.want,
+    spec: entry.spec,
+    specDigest: commandInputHash(entry.spec),
+    desiredRevision: entry.revision,
+    settlementMeta: null,
+    createdAt: entry.updatedAt,
+    updatedAt: entry.updatedAt,
+    lastObservedEpoch: null,
+    lastObservedSeq: null,
+    lastObservedAttempt:
+      entry.lastStatus && 'attempt' in entry.lastStatus ? entry.lastStatus.attempt : null,
+    lastStatus: entry.lastStatus,
+    settledAt: entry.settledAt,
+    forgottenAt: entry.want === 'forget' ? entry.updatedAt : null,
+  });
+
+  const upsertModeled = (
+    targetId: string,
+    object: HostDesiredObject
+  ): { readonly revision: number; readonly status: HostObjectStatus | null } => {
+    const spec = object.spec as Record<string, unknown>;
+    const specCanonical = canonicalJsonText(spec);
+    const existing = objects.get(object.id);
+    if (existing) {
+      if (existing.kind !== object.kind || existing.specCanonical !== specCanonical) {
+        throw new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_spec_conflict',
+          `Modeled NanoHost object ${object.id} has conflicting spec.`
+        );
+      }
+      if (existing.want !== object.want) {
+        revision += 1;
+        existing.want = object.want;
+        existing.revision = revision;
+        existing.updatedAt = new Date().toISOString();
+      }
+      return { revision: existing.revision, status: existing.lastStatus };
+    }
+    revision += 1;
+    const now = new Date().toISOString();
+    objects.set(object.id, {
+      targetId,
+      objectId: object.id,
+      kind: object.kind,
+      want: object.want,
+      spec,
+      specCanonical,
+      revision,
+      lastStatus: null,
+      settledAt: null,
+      updatedAt: now,
+    });
+    return { revision, status: null };
+  };
+
+  const imageEffectInput = (
+    spec: Parameters<NanoHostObjectExchange['admitImageObject']>[0]['spec'],
+    dockerfileBody?: Buffer
+  ): Record<string, unknown> => {
+    if (spec.operation === 'acquire') return { imageReference: spec.imageReference };
+    if (spec.operation === 'inspect') return { imageDigest: spec.imageDigest };
+    return {
+      ...spec,
+      dockerfile: dockerfileBody ? dockerfileBody.toString('utf8') : '',
+    };
+  };
+
+  const sandboxCreateInput = (spec: HostSandboxObjectSpec): Record<string, unknown> =>
+    spec.createInput
+      ? { ...spec.createInput }
+      : {
+          incarnationId: spec.incarnationId,
+          sandboxId: spec.sandboxId,
+          leaseId: spec.leaseId,
+          imageDigest: spec.imageDigest,
+          policyIntent: spec.policyIntent,
+          storage: spec.storage,
+          ...(spec.credentialBindings ? { credentialBindings: spec.credentialBindings } : {}),
+          ...(spec.environment ? { environment: spec.environment } : {}),
+        };
+
+  return {
+    async exchange() {
+      throw new Error('Modeled NanoHost object exchange does not serve wire Sync.');
+    },
+    async fetchBuildInput() {
+      throw new Error('Modeled NanoHost object exchange does not serve build-input bytes.');
+    },
+    registerStatusConsumer() {},
+    async upsertDesiredObject(targetId, object) {
+      return upsertModeled(targetId, object).revision;
+    },
+    async advanceDesiredWant(_targetId, objectId, want, settledAt) {
+      const existing = objects.get(objectId);
+      if (!existing) return revision;
+      revision += 1;
+      existing.want = want;
+      existing.revision = revision;
+      if (settledAt) existing.settledAt = settledAt;
+      existing.updatedAt = new Date().toISOString();
+      return revision;
+    },
+    readDesiredObject(_targetId, objectId) {
+      const existing = objects.get(objectId);
+      return existing ? toStored(existing) : null;
+    },
+    readDesiredSet() {
+      return {
+        revision,
+        objects: [...objects.values()]
+          .filter((entry) => entry.want !== 'forget')
+          .map(
+            (entry) =>
+              ({
+                id: entry.objectId,
+                kind: entry.kind,
+                want: entry.want,
+                spec: entry.spec,
+              }) as HostDesiredObject
+          ),
+      };
+    },
+    async reconcileDurableDesiredObjects() {
+      return { derived: 0, withdrawn: 0, forgotten: 0 };
+    },
+    async waitForObjectStatus(_targetId, objectId, predicate) {
+      const existing = objects.get(objectId);
+      if (existing?.lastStatus && predicate(existing.lastStatus, toStored(existing))) {
+        return existing.lastStatus;
+      }
+      throw new Error(`Modeled NanoHost object ${objectId} has no matching status.`);
+    },
+    async admitImageObject(request) {
+      if (request.authorize) await request.authorize();
+      const targetId = request.targetId ?? 'modeled-target';
+      const admitted = upsertModeled(targetId, {
+        id: request.objectId,
+        kind: 'image',
+        want: 'run',
+        spec: request.spec,
+      });
+      return {
+        targetId,
+        objectId: request.objectId,
+        revision: admitted.revision,
+        status: admitted.status,
+      };
+    },
+    readImageObjectStatus(objectId) {
+      const existing = objects.get(objectId);
+      return existing?.kind === 'image' ? toStored(existing) : null;
+    },
+    async withdrawImageObject(objectId) {
+      const existing = objects.get(objectId);
+      if (!existing) return revision;
+      revision += 1;
+      existing.want = 'absent';
+      existing.revision = revision;
+      existing.updatedAt = new Date().toISOString();
+      return revision;
+    },
+    async waitForImageObject(request) {
+      const existing = objects.get(request.objectId);
+      if (existing?.result) return existing.result;
+      throw new Error(`Modeled NanoHost image object ${request.objectId} is not settled.`);
+    },
+    async runImageObject(request) {
+      await this.admitImageObject(request);
+      const result = (await input.effect({
+        kind: request.operation,
+        requestId: request.objectId,
+        input: imageEffectInput(request.spec, request.dockerfileBody),
+        ...(request.signal ? { signal: request.signal } : {}),
+      })) as Record<string, unknown>;
+      const existing = objects.get(request.objectId);
+      if (existing) {
+        existing.result = result;
+        existing.lastStatus = {
+          id: request.objectId,
+          kind: 'image',
+          phase: 'succeeded',
+          attempt: 1,
+          result,
+        };
+        existing.settledAt = new Date().toISOString();
+      }
+      return result;
+    },
+    async recoverImageObject(request) {
+      const existing = objects.get(request.objectId);
+      if (existing?.result) return existing.result;
+      throw new NanoHostObjectExchangeError(
+        409,
+        'recovery_required',
+        `Modeled NanoHost image object ${request.objectId} has no settled outcome.`
+      );
+    },
+    async admitSandboxObject(request) {
+      if (request.authorize) await request.authorize();
+      const targetId = request.targetId ?? 'modeled-target';
+      sandboxSpecs.set(request.spec.incarnationId, request.spec);
+      const admitted = upsertModeled(targetId, {
+        id: request.spec.incarnationId,
+        kind: 'sandbox',
+        want: 'run',
+        spec: request.spec,
+      });
+      return {
+        targetId,
+        objectId: request.spec.incarnationId,
+        revision: admitted.revision,
+        status: admitted.status,
+      };
+    },
+    readSandboxObjectStatus(incarnationId) {
+      const existing = objects.get(incarnationId);
+      return existing?.kind === 'sandbox' ? toStored(existing) : null;
+    },
+    async withdrawSandboxObject(request) {
+      if (request.authorize) await request.authorize();
+      const targetId = request.targetId ?? 'modeled-target';
+      const existing = objects.get(request.incarnationId);
+      if (existing) {
+        revision += 1;
+        existing.want = 'absent';
+        existing.revision = revision;
+        existing.updatedAt = new Date().toISOString();
+      }
+      return { targetId, objectId: request.incarnationId, revision };
+    },
+    async startSandboxObject(request) {
+      sandboxSpecs.set(request.spec.incarnationId, request.spec);
+      if (input.startSandbox) return input.startSandbox(request);
+      await this.admitSandboxObject(request);
+      const result = (await input.effect({
+        kind: 'sandbox.create',
+        requestId: request.spec.createRequestId,
+        input: sandboxCreateInput(request.spec),
+        ...(request.signal ? { signal: request.signal } : {}),
+      })) as Record<string, unknown>;
+      await request.consumeResult?.(result);
+      return result;
+    },
+    async awaitSandboxBridgeOpen(request) {
+      if (request.authorize) await request.authorize();
+      const spec = sandboxSpecs.get(request.incarnationId);
+      return (await input.effect({
+        kind: 'bridge.open',
+        requestId: spec?.bridgeOpenRequestId ?? request.incarnationId,
+        input: spec
+          ? {
+              attachmentGeneration: spec.storage.attachmentGeneration,
+              incarnationId: spec.incarnationId,
+              sandboxBindingRef: spec.sandboxBindingRef,
+              sandboxIntegrationBindingRef: spec.sandboxIntegrationBindingRef,
+            }
+          : { incarnationId: request.incarnationId },
+        ...(request.signal ? { signal: request.signal } : {}),
+      })) as Record<string, unknown>;
+    },
+    async closeSandboxBridge(request) {
+      if (request.authorize) await request.authorize();
+      const spec = sandboxSpecs.get(request.incarnationId);
+      return (await input.effect({
+        kind: 'bridge.close',
+        requestId: spec?.bridgeCloseRequestId ?? request.incarnationId,
+        input: {
+          sandboxId: request.sandboxId,
+          incarnationId: request.incarnationId,
+          ...(spec
+            ? {
+                attemptId: spec.attemptId,
+                attachmentGeneration: spec.storage.attachmentGeneration,
+              }
+            : {}),
+        },
+        ...(request.signal ? { signal: request.signal } : {}),
+      })) as Record<string, unknown>;
+    },
+    async stopSandboxObject(request) {
+      if (input.stopSandbox) return input.stopSandbox(request);
+      if (request.authorize) await request.authorize();
+      return (await input.effect({
+        kind: 'sandbox.delete',
+        requestId: request.deleteRequestId,
+        input: {
+          sandboxId: request.sandboxId,
+          incarnationId: request.incarnationId,
+          originPhysicalEpoch: request.originPhysicalEpoch,
+        },
+        ...(request.signal ? { signal: request.signal } : {}),
+      })) as Record<string, unknown>;
+    },
+    async recoverSandboxObject(request) {
+      const result = (await input.effect({
+        kind: request.operation,
+        requestId: request.deleteRequestId,
+        input: {
+          sandboxId: request.sandboxId,
+          incarnationId: request.incarnationId,
+          originPhysicalEpoch: request.originPhysicalEpoch,
+        },
+        ...(request.signal ? { signal: request.signal } : {}),
+      })) as Record<string, unknown>;
+      await request.consumeResult?.(result);
+      return result;
+    },
+    async admitStorageObject(request) {
+      request.authorize?.();
+      const recheck = request.beforeDelivery?.();
+      if (typeof recheck === 'function') recheck();
+      const targetId = request.targetId ?? 'modeled-target';
+      const admitted = upsertModeled(targetId, {
+        id: request.objectId,
+        kind: 'storage',
+        want: 'run',
+        spec: request.spec,
+      });
+      return {
+        targetId,
+        objectId: request.objectId,
+        revision: admitted.revision,
+        status: admitted.status,
+      };
+    },
+    readStorageObjectStatus(objectId) {
+      const existing = objects.get(objectId);
+      return existing?.kind === 'storage' ? toStored(existing) : null;
+    },
+    async withdrawStorageObject(objectId) {
+      const existing = objects.get(objectId);
+      if (!existing) return revision;
+      revision += 1;
+      existing.want = 'absent';
+      existing.revision = revision;
+      existing.updatedAt = new Date().toISOString();
+      return revision;
+    },
+    async runStorageObject(request) {
+      if (input.inspectStorage && request.operation === 'storage.inspect') {
+        return input.inspectStorage(request);
+      }
+      await this.admitStorageObject(request);
+      return (await input.effect({
+        kind: request.operation,
+        requestId: request.objectId,
+        input: {
+          storageRef: request.spec.storageRef,
+          attachmentGeneration: request.spec.attachmentGeneration,
+        },
+        ...(request.retirementInspection
+          ? { retirementInspection: request.retirementInspection }
+          : {}),
+        ...(request.signal ? { signal: request.signal } : {}),
+      } as NanoHostSessionEffectRequest)) as Record<string, unknown>;
+    },
+    createNodeDriver(targetId) {
+      return {
+        nodeId: targetId,
+        upsertDesiredObject: (object) => this.upsertDesiredObject(targetId, object),
+        advanceDesiredWant: (objectId, want) => this.advanceDesiredWant(targetId, objectId, want),
+        readDesiredSet: async () => this.readDesiredSet(targetId),
+        readObjectStatus: async (objectId) =>
+          this.readDesiredObject(targetId, objectId)?.lastStatus ?? null,
+        waitForObjectStatus: (objectId, predicate, signal) =>
+          this.waitForObjectStatus(targetId, objectId, (status) => predicate(status), signal),
+      };
+    },
+  };
+}
+
+/** Builds one schema-valid upward `HostObjectInventory` snapshot for stock test peers. */
+function buildStockInventory(input: {
+  readonly physicalEpoch: string;
+  readonly connectionGeneration: number;
+  readonly receiptStoreId?: string;
+  readonly seq: number;
+  readonly appliedRevision: number;
+  readonly objects: readonly HostObjectStatus[];
+}): HostObjectInventory {
+  return {
+    schemaVersion: 1,
+    session: {
+      physicalEpoch: input.physicalEpoch,
+      connectionGeneration: input.connectionGeneration,
+      receiptStoreId: input.receiptStoreId ?? TEST_CREATE_RECEIPT_STORE_ID,
+    },
+    seq: input.seq,
+    appliedRevision: input.appliedRevision,
+    health: { status: 'healthy', ownerReviewLagMs: 0 },
+    objects: [...input.objects],
+  };
+}
+
+/** Completes an upward inventory for `desired.revision` so every non-forget object is reported. */
+function completeStockInventoryObjects(
+  desired: HostDesiredSet,
+  reported: readonly HostObjectStatus[]
+): HostObjectStatus[] {
+  const byId = new Map(reported.map((entry) => [entry.id, entry]));
+  for (const obj of desired.objects) {
+    if (obj.want !== 'forget' && !byId.has(obj.id)) {
+      byId.set(obj.id, {
+        id: obj.id,
+        kind: obj.kind,
+        phase: 'queued',
+        waitsFor: [],
+      });
+    }
+  }
+  return [...byId.values()];
+}
+
+/** Reads the next strictly monotonic Sync sequence for the active session on `target`. */
+export function nextStockExchangeSeq(
+  coreDb: CoreDb,
+  target: {
+    readonly targetId: string;
+    readonly physicalEpoch: string;
+    readonly connectionGeneration: number;
+  }
+): number {
+  const lastSeq = readAdmittedTestNanoHost(coreDb, (sqlite) => {
+    const row = sqlite
+      .prepare(
+        `SELECT last_sync_seq AS lastSyncSeq, last_sync_epoch AS lastSyncEpoch, last_sync_generation AS lastSyncGeneration
+         FROM nanohost_desired_revisions
+         WHERE target_id = ?`
+      )
+      .get(target.targetId) as
+      | {
+          lastSyncSeq: number | null;
+          lastSyncEpoch: string | null;
+          lastSyncGeneration: number | null;
+        }
+      | undefined;
+    if (
+      row &&
+      row.lastSyncEpoch === target.physicalEpoch &&
+      row.lastSyncGeneration === target.connectionGeneration &&
+      typeof row.lastSyncSeq === 'number'
+    ) {
+      return row.lastSyncSeq;
+    }
+    return 0;
+  });
+  return lastSeq + 1;
+}
+
+/**
  * Takes a modeled Delete reply through the actual receiver only for a server idle occurrence.
  * The fixture retains the original peer and its injected faults, including result loss.
  */
 export function withStockIdleDeleteReception(
   coreDb: CoreDb,
-  peer: NanoHostSessionDispatch
+  peer: Omit<NanoHostSessionDispatch, 'objectExchange'> & {
+    readonly objectExchange?: NanoHostObjectExchange;
+  }
 ): NanoHostSessionDispatch {
+  const baseExchange =
+    peer.objectExchange ??
+    createModeledNanoHostObjectExchange({
+      effect: (request) => peer.effect(request),
+    });
+
+  async function settleIdleDeleteThroughObjectExchange(
+    deleteRequestId: string,
+    incarnationId: string,
+    outcome: unknown
+  ): Promise<unknown> {
+    if (!deleteRequestId || !outcome || typeof outcome !== 'object') return outcome;
+    const execution = {
+      owner: { kind: 'server' as const },
+      executionId: `idle-cleanup:${deleteRequestId}`,
+    };
+    if (
+      !coreDb.sqlite
+        .prepare('SELECT 1 FROM control_executions WHERE id = ?')
+        .get(execution.executionId)
+    )
+      return outcome;
+    const original = readExecutionJournalInvocation(coreDb, {
+      execution,
+      stepId: `effect:${deleteRequestId}`,
+    });
+    if (readCoreIdleDeleteReceipt(coreDb, original)) return outcome;
+    const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      getNanoHostRuntimeTarget({ sqlite }, original.control.target!.targetId)
+    );
+    if (!target?.physicalEpoch)
+      throw new Error('The fixture has no matching idle Delete observer.');
+    const physicalEpoch = target.physicalEpoch;
+    const writerObservation =
+      (outcome as { readonly writerObservation?: Record<string, unknown> }).writerObservation ?? {};
+    return withStockNanoHostStopPeer(
+      coreDb,
+      { ...target, physicalEpoch },
+      async (_dispatch, client) => {
+        const exchangePath = '/api/nanohost/transport/objects/exchange';
+        let seq = nextStockExchangeSeq(coreDb, {
+          targetId: target.targetId,
+          physicalEpoch,
+          connectionGeneration: target.connectionGeneration,
+        });
+        const sync1 = await postStockNanoHost(
+          client,
+          exchangePath,
+          buildStockInventory({
+            physicalEpoch,
+            connectionGeneration: target.connectionGeneration,
+            seq,
+            appliedRevision: 0,
+            objects: [],
+          })
+        );
+        expect(sync1.status, sync1.body).toBe(200);
+        const desired = JSON.parse(sync1.body) as HostDesiredSet;
+        const targetSandbox = desired.objects.find(
+          (entry) =>
+            entry.id === incarnationId && entry.kind === 'sandbox' && entry.want === 'absent'
+        );
+        expect(targetSandbox, sync1.body).toBeDefined();
+        seq += 1;
+        const sync2 = await postStockNanoHost(
+          client,
+          exchangePath,
+          buildStockInventory({
+            physicalEpoch,
+            connectionGeneration: target.connectionGeneration,
+            seq,
+            appliedRevision: desired.revision,
+            objects: completeStockInventoryObjects(desired, [
+              {
+                id: incarnationId,
+                kind: 'sandbox',
+                phase: 'absent',
+                proof: {
+                  kind: 'exact_stop',
+                  sandboxId: incarnationId,
+                  incarnationId,
+                  originPhysicalEpoch: physicalEpoch,
+                  observingPhysicalEpoch: physicalEpoch,
+                  writerObservation,
+                },
+              },
+            ]),
+          })
+        );
+        expect(sync2.status, sync2.body).toBe(200);
+        return outcome;
+      }
+    );
+  }
+
   return {
     ...peer,
+    objectExchange: {
+      ...baseExchange,
+      async stopSandboxObject(request) {
+        const outcome = await baseExchange.stopSandboxObject(request);
+        return (await settleIdleDeleteThroughObjectExchange(
+          request.deleteRequestId,
+          request.incarnationId,
+          outcome
+        )) as Record<string, unknown>;
+      },
+    },
     async effect(requestOrConnection: object, carried?: NanoHostSessionEffectRequest) {
       const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
       const outcome = await (carried
         ? peer.effect(requestOrConnection, carried)
         : peer.effect(request));
-      if (
-        request.kind !== 'sandbox.delete' ||
-        !request.requestId ||
-        !outcome ||
-        typeof outcome !== 'object'
-      )
-        return outcome;
-      const execution = {
-        owner: { kind: 'server' as const },
-        executionId: `idle-cleanup:${request.requestId}`,
-      };
-      if (
-        !coreDb.sqlite
-          .prepare('SELECT 1 FROM control_executions WHERE id = ?')
-          .get(execution.executionId)
-      )
-        return outcome;
-      const original = readExecutionJournalInvocation(coreDb, {
-        execution,
-        stepId: `effect:${request.requestId}`,
-      });
-      if (readCoreIdleDeleteReceipt(coreDb, original)) return outcome;
-      const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        getNanoHostRuntimeTarget({ sqlite }, original.control.target!.targetId)
-      );
-      if (!target?.physicalEpoch)
-        throw new Error('The fixture has no matching idle Delete observer.');
-      const requestId = request.requestId;
-      const physicalEpoch = target.physicalEpoch;
-      return withStockNanoHostStopPeer(
-        coreDb,
-        { ...target, physicalEpoch },
-        async (dispatch, _client) => {
-          if (!dispatch.objectExchange) {
-            throw new Error('NanoHost object exchange is unavailable for stock stop peer.');
-          }
-          const incarnationId = String(request.input.incarnationId ?? '');
-          return dispatch.objectExchange.recoverSandboxObject({
-            incarnationId,
-            sandboxId: incarnationId,
-            operation: 'sandbox.delete',
-            originPhysicalEpoch: physicalEpoch,
-            deleteRequestId: requestId,
-          });
-        }
+      if (request.kind !== 'sandbox.delete' || !request.requestId) return outcome;
+      return settleIdleDeleteThroughObjectExchange(
+        request.requestId,
+        String(request.input.incarnationId ?? ''),
+        outcome
       );
     },
   };
@@ -357,24 +932,80 @@ export function createStockDetachedWriterHost(coreDb: CoreDb) {
         throw new Error('The Host has no detached writer for this inspection.');
       return withStockNanoHostStopPeer(coreDb, inspection.target, async (dispatch, connection) => {
         const controller = new AbortController();
-        const result = dispatch.effect({ ...request, signal: controller.signal });
+        const requestId = request.requestId!;
+        const result = dispatch.objectExchange.runStorageObject({
+          operation: 'storage.inspect',
+          objectId: requestId,
+          spec: {
+            operation: 'inspect',
+            storageRef: String(request.input.storageRef),
+            attachmentGeneration: Number(request.input.attachmentGeneration),
+          },
+          retirementInspection: inspection,
+          signal: controller.signal,
+        });
         void result.catch(() => undefined);
-        const path = '/api/nanohost/transport/effects/storage.inspect';
+        const exchangePath = '/api/nanohost/transport/objects/exchange';
+        let seq =
+          nextStockExchangeSeq(coreDb, {
+            targetId: inspection.target.targetId,
+            physicalEpoch: inspection.target.physicalEpoch,
+            connectionGeneration: inspection.target.connectionGeneration,
+          }) - 1;
+        let lastDesired: HostDesiredSet | null = null;
         try {
           await vi.waitFor(async () => {
-            const poll = await postStockNanoHost(connection, path, {});
-            expect(poll.status, poll.body).toBe(200);
-            expect(JSON.parse(poll.body)).toMatchObject({
-              requestId: request.requestId,
-              ...request.input,
+            seq += 1;
+            const sync1 = await postStockNanoHost(
+              connection,
+              exchangePath,
+              buildStockInventory({
+                physicalEpoch: inspection.target.physicalEpoch,
+                connectionGeneration: inspection.target.connectionGeneration,
+                receiptStoreId: inspection.target.receiptStoreId,
+                seq,
+                appliedRevision: 0,
+                objects: [],
+              })
+            );
+            expect(sync1.status, sync1.body).toBe(200);
+            const desired = JSON.parse(sync1.body) as HostDesiredSet;
+            lastDesired = desired;
+            const entry = desired.objects.find(
+              (item) => item.id === requestId && item.kind === 'storage'
+            );
+            expect(entry).toMatchObject({
+              id: requestId,
+              kind: 'storage',
+              want: 'run',
+              spec: {
+                operation: 'inspect',
+                ...request.input,
+              },
             });
           });
-          const reply = await postStockNanoHost(
+          seq += 1;
+          const sync2 = await postStockNanoHost(
             connection,
-            `${path}/result`,
-            stockReleasedWriterInspection(request, binding)
+            exchangePath,
+            buildStockInventory({
+              physicalEpoch: inspection.target.physicalEpoch,
+              connectionGeneration: inspection.target.connectionGeneration,
+              receiptStoreId: inspection.target.receiptStoreId,
+              seq,
+              appliedRevision: lastDesired!.revision,
+              objects: completeStockInventoryObjects(lastDesired!, [
+                {
+                  id: requestId,
+                  kind: 'storage',
+                  phase: 'succeeded',
+                  attempt: 1,
+                  result: stockReleasedWriterInspection(request, binding),
+                },
+              ]),
+            })
           );
-          expect(reply.status, reply.body).toBe(204);
+          expect(sync2.status, sync2.body).toBe(200);
           return await result;
         } finally {
           controller.abort();
@@ -385,7 +1016,7 @@ export function createStockDetachedWriterHost(coreDb: CoreDb) {
   };
 }
 
-/** In-memory revision 3 peer. All transport decisions travel through the caller's real H2 post. */
+/** In-memory transport revision 5 peer. All transport decisions travel through the caller's real H2 post. */
 export function createStockNanoHostPeer(input: {
   readonly identityId: string;
   readonly deploymentId: string;
@@ -415,7 +1046,28 @@ export function createStockNanoHostPeer(input: {
   >();
   const retired = new Set<string>();
   let providerCreateCalls = 0;
-  let cursor = 0;
+  let seq = 0;
+  let appliedRevision = 0;
+  let lastDesired: HostDesiredSet | null = null;
+
+  const inventoryStatuses = (): HostObjectStatus[] => {
+    const running: HostObjectStatus[] = [...retained.values()]
+      .sort((a, b) => compareCodeUnits(a.sandboxId, b.sandboxId))
+      .map((entry) => ({
+        id: entry.sandboxId,
+        kind: 'sandbox' as const,
+        phase: 'running' as const,
+        attempt: 1,
+        facts: {
+          state: 'created',
+          outcomeDigest: entry.outcome.outcomeDigest,
+          bridgeOpen: true,
+          receiptPhysicalEpoch: entry.originPhysicalEpoch,
+        },
+      }));
+    return lastDesired ? completeStockInventoryObjects(lastDesired, running) : running;
+  };
+
   return {
     /** Carries the exact authenticated store and physical Epoch on readiness. */
     ready: () =>
@@ -424,77 +1076,99 @@ export function createStockNanoHostPeer(input: {
         deleteRepeat: true,
       }),
 
-    /** Polls Create, settles outside before reply, and optionally drops only the reply. */
+    /** Syncs the desired set, settles Sandbox Create outside before reporting Running, and optionally drops only the report. */
     async create({ dropResult = false }: { dropResult?: boolean } = {}) {
-      const response = await input.post(`${prefix}/effects/sandbox.create`, {});
+      seq += 1;
+      const response = await input.post(
+        `${prefix}/objects/exchange`,
+        buildStockInventory({
+          physicalEpoch: input.physicalEpoch,
+          connectionGeneration: input.generation(),
+          receiptStoreId: storeInstanceId,
+          seq,
+          appliedRevision,
+          objects: inventoryStatuses(),
+        })
+      );
       if (response.status !== 200) return response;
-      const command = JSON.parse(response.body) as Readonly<Record<string, unknown>>;
-      const requestId = String(command.requestId);
-      const attemptId = String(command.leaseId);
-      const storage = command.storage as { storageRef: string; attachmentGeneration: number };
+      const desired = JSON.parse(response.body) as HostDesiredSet;
+      lastDesired = desired;
+      appliedRevision = desired.revision;
+      const pending = desired.objects.find(
+        (entry): entry is Extract<HostDesiredObject, { kind: 'sandbox' }> =>
+          entry.kind === 'sandbox' &&
+          entry.want === 'run' &&
+          !retained.has(entry.spec.createRequestId)
+      );
+      if (!pending) return response;
+      const spec = pending.spec;
+      const requestId = spec.createRequestId;
+      const attemptId = spec.leaseId;
       if (retired.has(requestId)) throw new Error('Stock peer refuses a retired Create.');
-      const receipt = stockCreateReceipt(command, input.physicalEpoch);
-      if (!retained.has(requestId)) {
-        providerCreateCalls += 1;
-        retained.set(requestId, {
-          schemaVersion: 1,
-          requestId,
-          operation: 'sandbox.create',
-          attemptId,
-          identityId: input.identityId,
-          deploymentId: input.deploymentId,
-          originPhysicalEpoch: input.physicalEpoch,
-          sandboxId: String(command.sandboxId),
-          storageRef: storage.storageRef,
-          attachmentGeneration: storage.attachmentGeneration,
-          outcome: receipt.disposition,
-          extensions: {},
-        });
-      } else if (
-        retained.get(requestId)?.outcome.outcomeDigest !== receipt.disposition.outcomeDigest
-      ) {
-        throw new Error('Stock peer refuses conflicting Create lineage.');
-      }
-      return dropResult
-        ? response
-        : input.post(`${prefix}/effects/sandbox.create/result`, {
-            requestId,
-            ...receipt.live,
-          });
+      const receipt = stockCreateReceipt(
+        { sandboxId: spec.sandboxId, storage: spec.storage },
+        input.physicalEpoch
+      );
+      providerCreateCalls += 1;
+      retained.set(requestId, {
+        schemaVersion: 1,
+        requestId,
+        operation: 'sandbox.create',
+        attemptId,
+        identityId: input.identityId,
+        deploymentId: input.deploymentId,
+        originPhysicalEpoch: input.physicalEpoch,
+        sandboxId: spec.sandboxId,
+        storageRef: spec.storage.storageRef,
+        attachmentGeneration: spec.storage.attachmentGeneration,
+        outcome: receipt.disposition,
+        extensions: {},
+      });
+      if (dropResult) return response;
+      seq += 1;
+      return input.post(
+        `${prefix}/objects/exchange`,
+        buildStockInventory({
+          physicalEpoch: input.physicalEpoch,
+          connectionGeneration: input.generation(),
+          receiptStoreId: storeInstanceId,
+          seq,
+          appliedRevision,
+          objects: inventoryStatuses(),
+        })
+      );
     },
 
-    /** Applies bounded acknowledgements first, then answers the current exact lookup batch. */
+    /** Reports retained Sandbox object inventory over the full-snapshot exchange. */
     async exchangeReceipts() {
-      const ordered = [...retained.values()].sort((a, b) =>
-        compareCodeUnits(a.requestId, b.requestId)
+      seq += 1;
+      const response = await input.post(
+        `${prefix}/objects/exchange`,
+        buildStockInventory({
+          physicalEpoch: input.physicalEpoch,
+          connectionGeneration: input.generation(),
+          receiptStoreId: storeInstanceId,
+          seq,
+          appliedRevision,
+          objects: inventoryStatuses(),
+        })
       );
-      const page = ordered.slice(cursor, cursor + 64);
-      cursor = cursor + page.length < ordered.length ? cursor + page.length : 0;
-      const response = await input.post(`${prefix}/receipts/poll`, {
-        schemaVersion: 1,
-        retained: page.map(({ requestId, attemptId }) => ({ requestId, attemptId })),
-      });
       if (response.status !== 200) return response;
-      const poll = JSON.parse(response.body) as { queries: string[]; ackRequestIds: string[] };
-      for (const key of poll.ackRequestIds) {
-        if (retained.delete(key)) retired.add(key);
+      const desired = JSON.parse(response.body) as HostDesiredSet;
+      lastDesired = desired;
+      appliedRevision = desired.revision;
+      const activeSandboxes = new Set(
+        desired.objects
+          .filter((entry) => entry.kind === 'sandbox' && entry.want !== 'forget')
+          .map((entry) => entry.id)
+      );
+      for (const [key, entry] of retained.entries()) {
+        if (!activeSandboxes.has(entry.sandboxId)) {
+          retained.delete(key);
+          retired.add(key);
+        }
       }
-      if (!poll.queries.length) return response;
-      return input.post(`${prefix}/receipts/report`, {
-        schemaVersion: 1,
-        storeInstanceId,
-        currentPhysicalEpoch: input.physicalEpoch,
-        lastReadinessGeneration: input.generation(),
-        reports: poll.queries.map((requestId) => ({
-          requestId,
-          status: retained.has(requestId)
-            ? 'settled'
-            : retired.has(requestId)
-              ? 'retired'
-              : 'absent',
-          record: retained.get(requestId) ?? null,
-        })),
-      });
+      return response;
     },
 
     /** Counts the physical Create entry, independent of delivery and report counts. */

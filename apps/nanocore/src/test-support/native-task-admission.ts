@@ -12,6 +12,8 @@ import {
 } from '@openkit/protocol';
 import {
   HarnessCommandBodySchemas,
+  type HostDesiredSet,
+  type HostObjectStatus,
   buildWorkerCanonicalTerminalEventRecord as terminalEvent,
 } from '@openkit/worker-protocol';
 import { expect, vi } from 'vitest';
@@ -65,7 +67,9 @@ import {
 import { operationRequest } from './operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from './release-identity.js';
 import {
+  createModeledNanoHostObjectExchange,
   createStockNanoHostPeer,
+  nextStockExchangeSeq,
   postStockNanoHost,
   stockCreateReceipt,
   stockReleasedWriterInspection,
@@ -280,246 +284,352 @@ export async function createNativeTaskAdmissionFixture(
     });
   void launched.promise.catch(() => undefined);
   const unsupported = () => Promise.reject(new Error('Native peer operation is not admitted.'));
-  // Only placement effects are modeled. Supplied private routing and physical checks remain real.
-  const peerDispatch: NanoHostSessionDispatch = {
-    async effect(requestOrConnection: object, carried?: NanoHostSessionEffectRequest) {
-      if (stopped) throw new Error('Native peer is stopped.');
-      const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
-      if (
-        !options.actualWorker &&
-        request.cleanupCarriage &&
-        (request.kind === 'bridge.close' || request.kind === 'sandbox.delete')
-      ) {
-        if (!request.requestId) throw new Error('Claimed cleanup has no original command ID.');
-        request.cleanupCarriage.admit({ kind: request.kind, requestId: request.requestId });
-      }
-      effects.push(request);
-      if (options.actualWorker) {
-        const result = await options.actualWorker.effect(request);
-        // Command polling needs the Core-selected bridge locator, even when
-        // a real component owns connection establishment and its result.
-        if (request.kind === 'bridge.open') {
-          const ref = request.input.sandboxIntegrationBindingRef;
-          if (typeof ref !== 'string' || !ref)
-            throw new Error('Actual bridge lacks its Core-selected Integration binding.');
-          outside.integrationBindingRef = ref;
-          available.resolve();
-        } else if (request.kind === 'bridge.close' || request.kind === 'sandbox.delete') {
-          outside.integrationBindingRef = undefined;
-        }
-        return result;
-      }
-      if (request.kind === 'storage.inspect' && options.inspectStorage)
-        return options.inspectStorage(request);
-      const retirementInspection = (
-        request as NanoHostSessionEffectRequest & {
-          readonly retirementInspection?: import('../storage/nanohost-transport-owner.js').RetirementInspectionIntent;
-        }
-      ).retirementInspection;
-      if (request.kind === 'storage.inspect' && retirementInspection) {
-        const inspection = retirementInspection;
-        const binding = detachedWriters.get(inspection.incarnationId);
-        if (!binding) throw new Error('The Host has no detached writer for this inspection.');
-        return withStockNanoHostStopPeer(
-          coreDb,
-          inspection.target,
-          async (dispatch, connection) => {
-            const controller = new AbortController();
-            const result = dispatch.effect({ ...request, signal: controller.signal });
-            void result.catch(() => undefined);
-            const path = '/api/nanohost/transport/effects/storage.inspect';
-            try {
-              await vi.waitFor(async () => {
-                const poll = await postStockNanoHost(connection, path, {});
-                expect(poll.status, poll.body).toBe(200);
-                expect(JSON.parse(poll.body)).toMatchObject({
-                  requestId: request.requestId,
-                  ...request.input,
-                });
-              });
-              const reply = await postStockNanoHost(
-                connection,
-                `${path}/result`,
-                stockReleasedWriterInspection(request, binding)
-              );
-              expect(reply.status, reply.body).toBe(204);
-              return await result;
-            } finally {
-              controller.abort();
-              await result.catch(() => undefined);
-            }
-          }
-        );
-      }
-      if (request.kind === 'image.acquire') return { digest: request.input.imageReference };
-      if (request.kind === 'image.inspect')
-        return {
-          releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-          digest: request.input.imageDigest,
-          environmentDefaults: {
-            defaultsDigest: `sha256:${createHash('sha256').update('{}').digest('hex')}`,
-            values: {},
-          },
-          platform: { architecture: 'amd64', os: 'linux' },
-          storageLayout: {
-            family: 'openkit-worker',
-            gid: 1000,
-            uid: 1000,
-            version: '1',
-            workingDirectory: '/tmp/openkit-bootstrap',
-            targets: ['/openkit/threads', '/sandbox', '/workspace'].map((target) => ({ target })),
-          },
-        };
-      if (request.kind === 'sandbox.create') {
-        if (wireCreate && stockCreatePeer) {
-          const controller = new AbortController();
-          const signal = request.signal
-            ? AbortSignal.any([request.signal, controller.signal])
-            : controller.signal;
-          const calls = stockCreatePeer.providerCreateCalls();
-          const draining = wireCreate.dispatch.effect({ ...request, signal });
-          void draining.catch(() => undefined);
-          try {
-            const reply = await stockCreatePeer.create();
-            if (reply.status !== 204 || stockCreatePeer.providerCreateCalls() !== calls + 1)
-              throw new Error(
-                `Stock Create did not deliver and settle the fixture command (${reply.status}).`
-              );
-            return await draining;
-          } finally {
-            controller.abort();
-            await draining.catch(() => undefined);
-          }
-        }
-        const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          getNanoHostRuntimeTarget({ sqlite }, runtimeTarget.targetId)
-        );
-        if (!target?.physicalEpoch) throw new Error('Native Create fixture lacks readiness.');
-        return stockCreateReceipt(request.input, target.physicalEpoch).consumer;
-      }
+  const peerEffect = async (
+    requestOrConnection: object,
+    carried?: NanoHostSessionEffectRequest
+  ): Promise<unknown> => {
+    if (stopped) throw new Error('Native peer is stopped.');
+    const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
+    if (
+      !options.actualWorker &&
+      request.cleanupCarriage &&
+      (request.kind === 'bridge.close' || request.kind === 'sandbox.delete')
+    ) {
+      if (!request.requestId) throw new Error('Claimed cleanup has no original command ID.');
+      request.cleanupCarriage.admit({ kind: request.kind, requestId: request.requestId });
+    }
+    effects.push(request);
+    if (options.actualWorker) {
+      const result = await options.actualWorker.effect(request);
+      // Command polling needs the Core-selected bridge locator, even when
+      // a real component owns connection establishment and its result.
       if (request.kind === 'bridge.open') {
         const ref = request.input.sandboxIntegrationBindingRef;
         if (typeof ref !== 'string' || !ref)
-          throw new Error('Native bridge request lacks its actual Integration binding.');
+          throw new Error('Actual bridge lacks its Core-selected Integration binding.');
         outside.integrationBindingRef = ref;
-        return { accepted: true, integrationReady: true, state: 'open' };
+        available.resolve();
+      } else if (request.kind === 'bridge.close' || request.kind === 'sandbox.delete') {
+        outside.integrationBindingRef = undefined;
       }
-      if (request.kind === 'reference.import')
-        return {
-          state: 'imported',
-          reference: `sandbox://${request.input.sandboxId}/${request.input.slot}/${request.input.relativePath}`,
-          byteLength: request.input.byteLength,
-          ...(request.input.slot === 'runtime-credential' ||
-          request.input.slot === 'runtime-credential-replace'
-            ? {
-                credentialProtection: {
-                  ephemeral: true,
-                  outsideRetainedStorage: true,
-                  excludedFromCapture: true,
-                  excludedFromExport: true,
-                },
-              }
-            : {}),
-        };
-      if (request.kind === 'workspace.collect')
-        return request.input.mode === 'baseline'
+      return result;
+    }
+    if (request.kind === 'storage.inspect' && options.inspectStorage)
+      return options.inspectStorage(request);
+    const retirementInspection = (
+      request as NanoHostSessionEffectRequest & {
+        readonly retirementInspection?: import('../storage/nanohost-transport-owner.js').RetirementInspectionIntent;
+      }
+    ).retirementInspection;
+    if (request.kind === 'storage.inspect' && retirementInspection) {
+      const inspection = retirementInspection;
+      const binding = detachedWriters.get(inspection.incarnationId);
+      if (!binding) throw new Error('The Host has no detached writer for this inspection.');
+      return withStockNanoHostStopPeer(coreDb, inspection.target, async (dispatch, connection) => {
+        const controller = new AbortController();
+        const requestId = request.requestId!;
+        const result = dispatch.objectExchange.runStorageObject({
+          operation: 'storage.inspect',
+          objectId: requestId,
+          spec: {
+            operation: 'inspect',
+            storageRef: String(request.input.storageRef),
+            attachmentGeneration: Number(request.input.attachmentGeneration),
+          },
+          retirementInspection: inspection,
+          signal: controller.signal,
+        });
+        void result.catch(() => undefined);
+        const exchangePath = '/api/nanohost/transport/objects/exchange';
+        let seq =
+          nextStockExchangeSeq(coreDb, {
+            targetId: inspection.target.targetId,
+            physicalEpoch: inspection.target.physicalEpoch,
+            connectionGeneration: inspection.target.connectionGeneration,
+          }) - 1;
+        let lastDesired: HostDesiredSet | null = null;
+        try {
+          await vi.waitFor(async () => {
+            seq += 1;
+            const sync1 = await postStockNanoHost(connection, exchangePath, {
+              schemaVersion: 1,
+              session: {
+                physicalEpoch: inspection.target.physicalEpoch,
+                connectionGeneration: inspection.target.connectionGeneration,
+                receiptStoreId: inspection.target.receiptStoreId,
+              },
+              seq,
+              appliedRevision: 0,
+              health: { status: 'healthy', ownerReviewLagMs: 0 },
+              objects: [],
+            });
+            expect(sync1.status, sync1.body).toBe(200);
+            const desired = JSON.parse(sync1.body) as HostDesiredSet;
+            lastDesired = desired;
+            const entry = desired.objects.find(
+              (item) => item.id === requestId && item.kind === 'storage'
+            );
+            expect(entry).toMatchObject({
+              id: requestId,
+              kind: 'storage',
+              want: 'run',
+              spec: {
+                operation: 'inspect',
+                ...request.input,
+              },
+            });
+          });
+          seq += 1;
+          const reported: HostObjectStatus[] = [
+            {
+              id: requestId,
+              kind: 'storage',
+              phase: 'succeeded',
+              attempt: 1,
+              result: stockReleasedWriterInspection(request, binding),
+            },
+          ];
+          for (const obj of lastDesired!.objects) {
+            if (obj.want !== 'forget' && obj.id !== requestId) {
+              reported.push({
+                id: obj.id,
+                kind: obj.kind,
+                phase: 'queued',
+                waitsFor: [],
+              });
+            }
+          }
+          const sync2 = await postStockNanoHost(connection, exchangePath, {
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: inspection.target.physicalEpoch,
+              connectionGeneration: inspection.target.connectionGeneration,
+              receiptStoreId: inspection.target.receiptStoreId,
+            },
+            seq,
+            appliedRevision: lastDesired!.revision,
+            health: { status: 'healthy', ownerReviewLagMs: 0 },
+            objects: reported,
+          });
+          expect(sync2.status, sync2.body).toBe(200);
+          return await result;
+        } finally {
+          controller.abort();
+          await result.catch(() => undefined);
+        }
+      });
+    }
+    if (request.kind === 'image.acquire') return { digest: request.input.imageReference };
+    if (request.kind === 'image.inspect')
+      return {
+        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+        digest: request.input.imageDigest,
+        environmentDefaults: {
+          defaultsDigest: `sha256:${createHash('sha256').update('{}').digest('hex')}`,
+          values: {},
+        },
+        platform: { architecture: 'amd64', os: 'linux' },
+        storageLayout: {
+          family: 'openkit-worker',
+          gid: 1000,
+          uid: 1000,
+          version: '1',
+          workingDirectory: '/tmp/openkit-bootstrap',
+          targets: ['/openkit/threads', '/sandbox', '/workspace'].map((target) => ({ target })),
+        },
+      };
+    if (request.kind === 'sandbox.create') {
+      const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getNanoHostRuntimeTarget({ sqlite }, runtimeTarget.targetId)
+      );
+      if (!target?.physicalEpoch) throw new Error('Native Create fixture lacks readiness.');
+      return stockCreateReceipt(request.input, target.physicalEpoch).consumer;
+    }
+    if (request.kind === 'bridge.open') {
+      const ref = request.input.sandboxIntegrationBindingRef;
+      if (typeof ref !== 'string' || !ref)
+        throw new Error('Native bridge request lacks its actual Integration binding.');
+      outside.integrationBindingRef = ref;
+      return { accepted: true, integrationReady: true, state: 'open' };
+    }
+    if (request.kind === 'reference.import')
+      return {
+        state: 'imported',
+        reference: `sandbox://${request.input.sandboxId}/${request.input.slot}/${request.input.relativePath}`,
+        byteLength: request.input.byteLength,
+        ...(request.input.slot === 'runtime-credential' ||
+        request.input.slot === 'runtime-credential-replace'
           ? {
-              requestId: request.requestId,
-              outcome: 'baseline',
-              head: {
-                tree: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
-                manifest: 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
+              credentialProtection: {
+                ephemeral: true,
+                outsideRetainedStorage: true,
+                excludedFromCapture: true,
+                excludedFromExport: true,
               },
             }
-          : { requestId: request.requestId, outcome: 'no_new_head', unstable: false };
-      if (request.kind === 'file.export') {
-        const transcript = [...transcripts.values()].find(
-          (candidate) => candidate.lineage.packageSnapshotId === request.input.packageSnapshotId
-        );
-        if (!transcript) throw new Error('Native trial has no submitted Turn.');
-        const { lineage: nativeLineage, events: nativeEvents, input: nativeInput } = transcript;
-        if (peerFaults.failFileExport && readFinal(nativeLineage)?.status === 'failed') {
-          peerFaults.failedExportPaths.push(String(request.input.relativePath));
-          throw new Error('Controlled required native export loss.');
-        }
-        const relativePath = String(request.input.relativePath);
-        const records = relativePath.endsWith('/events.jsonl')
-          ? nativeEvents
-          : relativePath.endsWith('/items.jsonl')
-            ? [
-                {
-                  schemaVersion: 1,
-                  kind: 'item',
-                  sequence: 1,
-                  lineage: nativeLineage,
-                  item: { type: 'assistant-message', status: 'completed', text: nativeInput },
-                },
-              ]
-            : undefined;
-        if (!records) throw new Error('Unexpected native trial export.');
-        const bytes = Buffer.from(`${records.map((r) => JSON.stringify(r)).join('\n')}\n`);
-        const stagingPath = join(mkdtempSync(join(coreDb.dataRoot, 'peer-')), 'capture');
-        fs.writeFileSync(stagingPath, bytes);
-        return {
-          stagingPath,
-          byteLength: bytes.length,
-          sha256: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
-        };
+          : {}),
+      };
+    if (request.kind === 'workspace.collect')
+      return request.input.mode === 'baseline'
+        ? {
+            requestId: request.requestId,
+            outcome: 'baseline',
+            head: {
+              tree: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+              manifest: 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
+            },
+          }
+        : { requestId: request.requestId, outcome: 'no_new_head', unstable: false };
+    if (request.kind === 'file.export') {
+      const transcript = [...transcripts.values()].find(
+        (candidate) => candidate.lineage.packageSnapshotId === request.input.packageSnapshotId
+      );
+      if (!transcript) throw new Error('Native trial has no submitted Turn.');
+      const { lineage: nativeLineage, events: nativeEvents, input: nativeInput } = transcript;
+      if (peerFaults.failFileExport && readFinal(nativeLineage)?.status === 'failed') {
+        peerFaults.failedExportPaths.push(String(request.input.relativePath));
+        throw new Error('Controlled required native export loss.');
       }
-      if (request.kind === 'bridge.close' || request.kind === 'sandbox.delete') {
-        if (request.kind === 'sandbox.delete' && peerFaults.failSandboxDelete)
-          throw new Error('Controlled native Sandbox deletion result loss.');
-        if (request.kind === 'sandbox.delete')
-          for (const harness of bindings.values())
-            for (const binding of harness.values()) binding.state = 'closed';
-        const incarnationId = request.input.incarnationId;
-        const writer =
-          request.kind === 'sandbox.delete' && typeof incarnationId === 'string'
-            ? readAdmittedTestNanoHost(coreDb, (sqlite) => {
-                const sandboxBindingRef = sqlite
-                  .prepare(
-                    'SELECT sandbox_binding_ref FROM sandbox_runtime_records WHERE sandbox_runtime_id=?'
-                  )
-                  .pluck()
-                  .get(incarnationId);
-                return typeof sandboxBindingRef === 'string'
-                  ? getWorkerStorageBindingForSandbox({ sqlite }, { sandboxBindingRef })
-                  : undefined;
-              })
-            : undefined;
-        if (writer && typeof incarnationId === 'string') detachedWriters.set(incarnationId, writer);
-        outside.integrationBindingRef = undefined;
-        return request.kind === 'sandbox.delete'
-          ? {
-              state: 'deleted',
-              sandboxId: request.input.sandboxId,
-              incarnationId: request.input.incarnationId,
-              proofKind: 'exact',
-              originPhysicalEpoch: runtimeTarget.physicalEpoch,
-              observingPhysicalEpoch: runtimeTarget.physicalEpoch,
-              ...(writer
-                ? {
-                    writerObservation: {
-                      state: 'detached',
-                      storageRef: writer.storageRef,
-                      scopeDigest: writer.scopeDigest,
-                      attachmentGeneration: writer.attachmentGeneration,
-                    },
+      const relativePath = String(request.input.relativePath);
+      const records = relativePath.endsWith('/events.jsonl')
+        ? nativeEvents
+        : relativePath.endsWith('/items.jsonl')
+          ? [
+              {
+                schemaVersion: 1,
+                kind: 'item',
+                sequence: 1,
+                lineage: nativeLineage,
+                item: { type: 'assistant-message', status: 'completed', text: nativeInput },
+              },
+            ]
+          : undefined;
+      if (!records) throw new Error('Unexpected native trial export.');
+      const bytes = Buffer.from(`${records.map((r) => JSON.stringify(r)).join('\n')}\n`);
+      const stagingPath = join(mkdtempSync(join(coreDb.dataRoot, 'peer-')), 'capture');
+      fs.writeFileSync(stagingPath, bytes);
+      return {
+        stagingPath,
+        byteLength: bytes.length,
+        sha256: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+      };
+    }
+    if (request.kind === 'bridge.close' || request.kind === 'sandbox.delete') {
+      if (request.kind === 'sandbox.delete' && peerFaults.failSandboxDelete)
+        throw new Error('Controlled native Sandbox deletion result loss.');
+      if (request.kind === 'sandbox.delete')
+        for (const harness of bindings.values())
+          for (const binding of harness.values()) binding.state = 'closed';
+      const incarnationId = request.input.incarnationId;
+      const writer =
+        request.kind === 'sandbox.delete' && typeof incarnationId === 'string'
+          ? readAdmittedTestNanoHost(coreDb, (sqlite) => {
+              const sandboxBindingRef = sqlite
+                .prepare(
+                  'SELECT sandbox_binding_ref FROM sandbox_runtime_records WHERE sandbox_runtime_id=?'
+                )
+                .pluck()
+                .get(incarnationId);
+              return typeof sandboxBindingRef === 'string'
+                ? getWorkerStorageBindingForSandbox({ sqlite }, { sandboxBindingRef })
+                : undefined;
+            })
+          : undefined;
+      if (writer && typeof incarnationId === 'string') detachedWriters.set(incarnationId, writer);
+      outside.integrationBindingRef = undefined;
+      return request.kind === 'sandbox.delete'
+        ? {
+            state: 'deleted',
+            sandboxId: request.input.sandboxId,
+            incarnationId: request.input.incarnationId,
+            proofKind: 'exact',
+            originPhysicalEpoch: runtimeTarget.physicalEpoch,
+            observingPhysicalEpoch: runtimeTarget.physicalEpoch,
+            ...(writer
+              ? {
+                  writerObservation: {
+                    state: 'detached',
+                    storageRef: writer.storageRef,
+                    scopeDigest: writer.scopeDigest,
+                    attachmentGeneration: writer.attachmentGeneration,
+                  },
+                }
+              : {}),
+          }
+        : { state: 'closed' };
+    }
+    throw new Error(`Unexpected native Mode trial effect: ${request.kind}`);
+  };
+  const peerObjectExchange = createModeledNanoHostObjectExchange({
+    effect: (request) => peerEffect(request),
+    ...(wireCreate && stockCreatePeer
+      ? {
+          startSandbox: async (request) => {
+            if (stopped) throw new Error('Native peer is stopped.');
+            effects.push({
+              kind: 'sandbox.create',
+              requestId: request.spec.createRequestId,
+              input: request.spec.createInput ?? {
+                incarnationId: request.spec.incarnationId,
+                sandboxId: request.spec.sandboxId,
+                leaseId: request.spec.leaseId,
+                imageDigest: request.spec.imageDigest,
+                policyIntent: request.spec.policyIntent,
+                storage: request.spec.storage,
+              },
+              ...(request.signal ? { signal: request.signal } : {}),
+            });
+            const controller = new AbortController();
+            const signal = request.signal
+              ? AbortSignal.any([request.signal, controller.signal])
+              : controller.signal;
+            const calls = stockCreatePeer.providerCreateCalls();
+            const draining = wireCreate.dispatch.objectExchange.startSandboxObject({
+              ...request,
+              signal,
+            });
+            void draining.catch(() => undefined);
+            try {
+              let reply = await stockCreatePeer.create();
+              if (stockCreatePeer.providerCreateCalls() === calls) {
+                await vi.waitFor(async () => {
+                  reply = await stockCreatePeer.create();
+                  if (stockCreatePeer.providerCreateCalls() !== calls + 1) {
+                    throw new Error(
+                      `Stock Create has not observed desired sandbox yet (${reply.status}).`
+                    );
                   }
-                : {}),
+                });
+              }
+              if (reply.status !== 200 || stockCreatePeer.providerCreateCalls() !== calls + 1)
+                throw new Error(
+                  `Stock Create did not deliver and settle the fixture command (${reply.status}).`
+                );
+              return await draining;
+            } finally {
+              controller.abort();
+              await draining.catch(() => undefined);
             }
-          : { state: 'closed' };
-      }
-      throw new Error(`Unexpected native Mode trial effect: ${request.kind}`);
-    },
+          },
+        }
+      : {}),
+  });
+  // Only placement effects are modeled. Supplied private routing and physical checks remain real.
+  const peerDispatch: NanoHostSessionDispatch = {
+    objectExchange: peerObjectExchange,
+    effect: peerEffect,
     poll: async () => null,
     async result() {},
     route: options.actualWorker?.route ?? unsupported,
     fileExportResult: unsupported,
     workspaceCollectResult: unsupported,
   };
-  const sessionDispatch = wireCreate
-    ? { ...wireCreate.dispatch, effect: peerDispatch.effect }
+  const sessionDispatch: NanoHostSessionDispatch = wireCreate
+    ? {
+        ...wireCreate.dispatch,
+        effect: peerDispatch.effect,
+        objectExchange: peerDispatch.objectExchange,
+      }
     : peerDispatch;
   const runtime = createConfiguredWorkerLifecycleRuntime({
     releaseIdentity: options.releaseIdentity ?? TEST_WORKER_RELEASE_IDENTITY,

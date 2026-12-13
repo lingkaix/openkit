@@ -80,6 +80,7 @@ import {
 } from '../test-support/sandbox-volume-fixture.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import {
+  createModeledNanoHostObjectExchange,
   stockCreateReceipt,
   TEST_CREATE_RECEIPT_STORE_ID,
 } from '../test-support/stock-nanohost-peer.js';
@@ -230,75 +231,80 @@ function operationDouble(
     request: NanoHostSessionEffectRequest
   ) => Promise<void> | undefined
 ): NanoHostSessionDispatch {
-  return {
-    async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
-      const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
-      if (
-        request.cleanupCarriage &&
-        (request.kind === 'bridge.close' || request.kind === 'sandbox.delete')
-      )
-        request.cleanupCarriage.admit({ kind: request.kind, requestId: request.requestId! });
-      effects.push(request);
-      if (beforeEffect) await beforeEffect(request.kind, request);
-      switch (request.kind) {
-        case 'image.acquire':
-          return {
-            digest:
-              typeof request.input.imageReference === 'string' &&
-              request.input.imageReference.startsWith('sha256:')
-                ? request.input.imageReference
-                : `sha256:${DIGEST}`,
-          };
-        case 'image.inspect':
-          return {
-            releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-            digest: request.input.imageDigest,
-            environmentDefaults: {
-              defaultsDigest: `sha256:${createHash('sha256').update('{}').digest('hex')}`,
-              values: {},
-            },
-            platform: faultStoragePlatform,
-            storageLayout: faultStorageLayout,
-          };
-        case 'sandbox.create':
-          return stockCreateReceipt(request.input, PHYSICAL_EPOCH).consumer;
-        case 'bridge.open':
-          return { accepted: true, integrationReady: true, state: 'open' };
-        case 'reference.import':
-          return { state: 'imported' };
-        case 'workspace.collect':
-          return request.input.mode === 'baseline'
-            ? {
-                requestId: request.requestId,
-                outcome: 'baseline',
-                head: {
-                  tree: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
-                  manifest: 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
-                },
-              }
-            : { requestId: request.requestId, outcome: 'no_new_head', unstable: false };
-        case 'file.export': {
-          const bytes = Buffer.from(
-            String(request.input.relativePath).endsWith('events.jsonl') ? transcript.events : ''
-          );
-          const stagingPath = join(mkdtempSync(join(exportRoot, 'export-')), 'body');
-          writeFileSync(stagingPath, bytes);
-          return {
-            stagingPath,
-            byteLength: bytes.length,
-            sha256: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
-          };
-        }
-        case 'bridge.close':
-          return { state: 'closed', sandboxId: request.input.sandboxId };
-        case 'sandbox.delete': {
-          const { requestId: _requestId, ...result } = fixtureDeleteResult(request);
-          return result;
-        }
-        default:
-          throw new Error(`Unexpected fault fixture effect: ${request.kind}`);
+  const effect = async (
+    requestOrConnection: object,
+    carriedRequest?: NanoHostSessionEffectRequest
+  ) => {
+    const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
+    if (
+      request.cleanupCarriage &&
+      (request.kind === 'bridge.close' || request.kind === 'sandbox.delete')
+    )
+      request.cleanupCarriage.admit({ kind: request.kind, requestId: request.requestId! });
+    effects.push(request);
+    if (beforeEffect) await beforeEffect(request.kind, request);
+    switch (request.kind) {
+      case 'image.acquire':
+        return {
+          digest:
+            typeof request.input.imageReference === 'string' &&
+            request.input.imageReference.startsWith('sha256:')
+              ? request.input.imageReference
+              : `sha256:${DIGEST}`,
+        };
+      case 'image.inspect':
+        return {
+          releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+          digest: request.input.imageDigest,
+          environmentDefaults: {
+            defaultsDigest: `sha256:${createHash('sha256').update('{}').digest('hex')}`,
+            values: {},
+          },
+          platform: faultStoragePlatform,
+          storageLayout: faultStorageLayout,
+        };
+      case 'sandbox.create':
+        return stockCreateReceipt(request.input, PHYSICAL_EPOCH).consumer;
+      case 'bridge.open':
+        return { accepted: true, integrationReady: true, state: 'open' };
+      case 'reference.import':
+        return { state: 'imported' };
+      case 'workspace.collect':
+        return request.input.mode === 'baseline'
+          ? {
+              requestId: request.requestId,
+              outcome: 'baseline',
+              head: {
+                tree: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+                manifest: 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
+              },
+            }
+          : { requestId: request.requestId, outcome: 'no_new_head', unstable: false };
+      case 'file.export': {
+        const bytes = Buffer.from(
+          String(request.input.relativePath).endsWith('events.jsonl') ? transcript.events : ''
+        );
+        const stagingPath = join(mkdtempSync(join(exportRoot, 'export-')), 'body');
+        writeFileSync(stagingPath, bytes);
+        return {
+          stagingPath,
+          byteLength: bytes.length,
+          sha256: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+        };
       }
-    },
+      case 'bridge.close':
+        return { state: 'closed', sandboxId: request.input.sandboxId };
+      case 'sandbox.delete': {
+        const { requestId: _requestId, ...result } = fixtureDeleteResult(request);
+        return result;
+      }
+      default:
+        throw new Error(`Unexpected fault fixture effect: ${request.kind}`);
+    }
+  };
+  return {
+    objectExchange: createModeledNanoHostObjectExchange({ effect: (request) => effect(request) }),
+    effect,
     async poll() {
       return null;
     },
@@ -434,6 +440,30 @@ async function faultFixture({
   const runtimeDispatch: NanoHostSessionDispatch = wireCreate
     ? {
         ...effectDouble,
+        objectExchange: {
+          ...effectDouble.objectExchange,
+          async startSandboxObject(request) {
+            const createReq: NanoHostSessionEffectRequest = {
+              kind: 'sandbox.create',
+              requestId: request.spec.createRequestId,
+              input: request.spec.createInput ?? {
+                incarnationId: request.spec.incarnationId,
+                sandboxId: request.spec.sandboxId,
+                leaseId: request.spec.leaseId,
+                imageDigest: request.spec.imageDigest,
+                policyIntent: request.spec.policyIntent,
+                storage: request.spec.storage,
+              },
+              ...(request.signal ? { signal: request.signal } : {}),
+            };
+            effects.push(createReq);
+            if (beforeEffect) await beforeEffect('sandbox.create', createReq);
+            const signal = request.signal
+              ? AbortSignal.any([request.signal, wireCreateAbort.signal])
+              : wireCreateAbort.signal;
+            return sessionDispatch.objectExchange.startSandboxObject({ ...request, signal });
+          },
+        },
         async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
           const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
           if (request.kind !== 'sandbox.create')

@@ -1,4 +1,7 @@
-import { nanoHostIncarnationIdFromBackendSessionId } from '@openkit/protocol';
+import {
+  type NanoHostCleanupCarriage,
+  nanoHostIncarnationIdFromBackendSessionId,
+} from '@openkit/protocol';
 import { type HostSandboxObjectSpec, HostSandboxObjectSpecSchema } from '@openkit/worker-protocol';
 import {
   createNanoHostEffectRequest,
@@ -112,6 +115,7 @@ export async function executeTurnSandboxObject(
     readonly carriage: Readonly<Record<string, unknown>>;
     readonly createBinding?: TurnSandboxCreateBinding | undefined;
     readonly idleDeleteReceiptRequired?: true | undefined;
+    readonly cleanupCarriage?: Pick<NanoHostCleanupCarriage, 'admit'> | undefined;
     readonly authorize?: (() => void | Promise<void>) | undefined;
     readonly consumeResult?:
       | ((value: Readonly<Record<string, unknown>>) => Promise<void>)
@@ -153,7 +157,10 @@ export async function executeTurnSandboxObject(
     return objectExchange.closeSandboxBridge({
       incarnationId,
       sandboxId: incarnationId,
-      ...(input.authorize ? { authorize: input.authorize } : {}),
+      authorize: async () => {
+        await input.authorize?.();
+        input.cleanupCarriage?.admit({ kind: 'bridge.close', requestId: input.requestId });
+      },
       ...(input.signal ? { signal: input.signal } : {}),
     });
   }
@@ -164,7 +171,10 @@ export async function executeTurnSandboxObject(
     originPhysicalEpoch: input.originPhysicalEpoch,
     operationLabel: operation,
     ...(input.idleDeleteReceiptRequired ? { idleDeleteReceiptRequired: true } : {}),
-    ...(input.authorize ? { authorize: input.authorize } : {}),
+    authorize: async () => {
+      await input.authorize?.();
+      input.cleanupCarriage?.admit({ kind: operation, requestId: input.requestId });
+    },
     ...(input.signal ? { signal: input.signal } : {}),
   });
 }

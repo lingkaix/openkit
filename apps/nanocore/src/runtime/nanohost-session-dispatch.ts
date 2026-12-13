@@ -402,7 +402,7 @@ export type NanoHostHarnessLoginHandler = (
 /** Authoritative NanoHost route and effect dispatcher. */
 export interface NanoHostSessionDispatch {
   /** Durable desired-object exchange engine (transport revision 5). */
-  readonly objectExchange?: NanoHostObjectExchange;
+  readonly objectExchange: NanoHostObjectExchange;
   /** Arms the monotonic lease_ttl timer after Core boot without treating restart as Host loss (H1). */
   armBootLeaseTimer?(runtimeTarget: NanoHostReadinessRuntimeTarget, bootObservedAt: string): void;
   /** Installs the one Core lifecycle dependency after construction; never an ambient service registry. */
@@ -2334,18 +2334,20 @@ function readOpenCoreJournalReconcileSources(
   for (const row of idleRows) {
     try {
       const control = JSON.parse(row.controlJson) as {
-        readonly authorityRefs?: readonly string[];
         readonly target?: { readonly allocationRef?: string | null };
       };
       const invocation = JSON.parse(row.invocationJson) as {
         readonly carriage?: { readonly requestId?: string; readonly bindingRef?: string | null };
       };
       const deleteRequestId = invocation.carriage?.requestId;
-      const incarnationId =
+      const sandboxBindingRef =
         invocation.carriage?.bindingRef ?? control.target?.allocationRef ?? undefined;
-      const sandboxBindingRef = control.authorityRefs?.[0] ?? '';
-      if (deleteRequestId && incarnationId && isEntityId('sbxi', incarnationId)) {
-        openIdleSandboxDeletes.push({ incarnationId, sandboxBindingRef, deleteRequestId });
+      if (deleteRequestId && sandboxBindingRef) {
+        openIdleSandboxDeletes.push({
+          ...(isEntityId('sbxi', sandboxBindingRef) ? { incarnationId: sandboxBindingRef } : {}),
+          sandboxBindingRef,
+          deleteRequestId,
+        });
       }
     } catch {
       // Ignore malformed rows.

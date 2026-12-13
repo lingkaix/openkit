@@ -10449,6 +10449,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                   ...(!workspaceScope && operation === 'sandbox.delete'
                     ? { idleDeleteReceiptRequired: true as const }
                     : {}),
+                  ...(cleanupCarriage ? { cleanupCarriage } : {}),
                   authorize: async () => {
                     const check = await beforeDelivery();
                     check();

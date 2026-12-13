@@ -193,37 +193,33 @@ async function waitForVolumeSetup() {
 
 const dispatch: NanoHostSessionDispatch = {
   ...rawDispatch,
-  ...(rawDispatch.objectExchange
-    ? {
-        objectExchange: {
-          ...rawDispatch.objectExchange,
-          async runImageObject(request) {
-            if (request.operation === 'image.inspect' && request.spec.operation === 'inspect') {
-              return {
-                releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-                digest: request.spec.imageDigest ?? imageDigest,
-                environmentDefaults: {
-                  defaultsDigest: `sha256:${createHash('sha256').update('{}').digest('hex')}`,
-                  values: {},
-                },
-                platform: { architecture: 'arm64', os: 'linux' },
-                storageLayout: {
-                  family: 'openkit-worker',
-                  version: '1',
-                  uid: process.getuid?.() ?? 1000,
-                  gid: process.getgid?.() ?? 1000,
-                  workingDirectory: '/tmp/openkit-bootstrap',
-                  targets: ['/openkit/threads', '/sandbox', '/workspace'].map((target) => ({
-                    target,
-                  })),
-                },
-              };
-            }
-            return rawDispatch.objectExchange!.runImageObject(request);
+  objectExchange: {
+    ...rawDispatch.objectExchange,
+    async runImageObject(request) {
+      if (request.operation === 'image.inspect' && request.spec.operation === 'inspect') {
+        return {
+          releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+          digest: request.spec.imageDigest ?? imageDigest,
+          environmentDefaults: {
+            defaultsDigest: `sha256:${createHash('sha256').update('{}').digest('hex')}`,
+            values: {},
           },
-        },
+          platform: { architecture: 'arm64', os: 'linux' },
+          storageLayout: {
+            family: 'openkit-worker',
+            version: '1',
+            uid: process.getuid?.() ?? 1000,
+            gid: process.getgid?.() ?? 1000,
+            workingDirectory: '/tmp/openkit-bootstrap',
+            targets: ['/openkit/threads', '/sandbox', '/workspace'].map((target) => ({
+              target,
+            })),
+          },
+        };
       }
-    : {}),
+      return rawDispatch.objectExchange.runImageObject(request);
+    },
+  },
   async effect(
     requestOrConnection: object | NanoHostSessionEffectRequest,
     carried?: NanoHostSessionEffectRequest

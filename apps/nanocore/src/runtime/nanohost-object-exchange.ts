@@ -91,7 +91,7 @@ export interface CoreJournalReconcileSources {
     readonly originalExecutionRef: DurableExecutionStepRefMeta;
   }[];
   readonly openIdleSandboxDeletes: readonly {
-    readonly incarnationId: string;
+    readonly incarnationId?: string | undefined;
     readonly sandboxBindingRef: string;
     readonly deleteRequestId: string;
   }[];
@@ -657,13 +657,22 @@ export function createNanoHostObjectExchange(
     const sandboxRowsById = new Map(
       nativeSnapshot.sandboxes.map((row) => [row.sandboxRuntimeId, row])
     );
+    const idleDeleteByBinding = new Map(
+      journalSources.openIdleSandboxDeletes.map((entry) => [entry.sandboxBindingRef, entry])
+    );
     const idleDeleteByIncarnation = new Map(
-      journalSources.openIdleSandboxDeletes.map((entry) => [entry.incarnationId, entry])
+      journalSources.openIdleSandboxDeletes
+        .filter((entry): entry is typeof entry & { readonly incarnationId: string } =>
+          Boolean(entry.incarnationId)
+        )
+        .map((entry) => [entry.incarnationId, entry])
     );
     for (const record of activeById.values()) {
       if (record.kind !== 'sandbox' || record.want !== 'run') continue;
       const runtimeRow = sandboxRowsById.get(record.objectId);
-      const idleDelete = idleDeleteByIncarnation.get(record.objectId);
+      const idleDelete =
+        (runtimeRow ? idleDeleteByBinding.get(runtimeRow.sandboxBindingRef) : undefined) ??
+        idleDeleteByIncarnation.get(record.objectId);
       const needsWithdraw =
         !runtimeRow ||
         runtimeRow.lifecycleState === 'closing' ||
@@ -684,7 +693,9 @@ export function createNanoHostObjectExchange(
     for (const row of nativeSnapshot.sandboxes) {
       const existing = readDesiredObject(targetId, row.sandboxRuntimeId);
       if (existing) continue;
-      const idleDelete = idleDeleteByIncarnation.get(row.sandboxRuntimeId);
+      const idleDelete =
+        idleDeleteByBinding.get(row.sandboxBindingRef) ??
+        idleDeleteByIncarnation.get(row.sandboxRuntimeId);
       const needsAbsentDerivation =
         row.lifecycleState === 'closing' ||
         row.lifecycleState === 'lost' ||
@@ -940,9 +951,11 @@ export function createNanoHostObjectExchange(
             'Host Sandbox absence proof conflicts with its original incarnation or authenticated readiness.'
           );
         }
-        const resultOnly = record.settlementMeta?.stopMode !== 'live';
+        const resultOnly = false;
         const idleDeleteReceiptRequired =
           record.settlementMeta?.idleDeleteReceiptRequired === true ? true : undefined;
+        const hasWriterObservation =
+          status.proof.writerObservation && Object.keys(status.proof.writerObservation).length > 0;
         await deps.settleSandboxStopReceipt?.({
           physicalConnection: connection,
           readiness,
@@ -956,7 +969,7 @@ export function createNanoHostObjectExchange(
             incarnationId: status.proof.incarnationId,
             originPhysicalEpoch: status.proof.originPhysicalEpoch,
             observingPhysicalEpoch: status.proof.observingPhysicalEpoch,
-            writerObservation: status.proof.writerObservation,
+            ...(hasWriterObservation ? { writerObservation: status.proof.writerObservation } : {}),
           },
         });
       }
@@ -2119,6 +2132,8 @@ function projectSandboxStopStatus(
 ): Record<string, unknown> {
   if (status.phase === 'absent') {
     if (status.proof.kind === 'exact_stop') {
+      const hasWriterObservation =
+        status.proof.writerObservation && Object.keys(status.proof.writerObservation).length > 0;
       return {
         state: 'deleted',
         proofKind: 'exact',
@@ -2126,7 +2141,7 @@ function projectSandboxStopStatus(
         incarnationId: status.proof.incarnationId,
         originPhysicalEpoch: status.proof.originPhysicalEpoch,
         observingPhysicalEpoch: status.proof.observingPhysicalEpoch,
-        writerObservation: status.proof.writerObservation,
+        ...(hasWriterObservation ? { writerObservation: status.proof.writerObservation } : {}),
         ...(status.proof.resourceSummary ? { resourceSummary: status.proof.resourceSummary } : {}),
       };
     }

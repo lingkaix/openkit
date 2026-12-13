@@ -97,6 +97,7 @@ import { operationRequest } from './test-support/operation-request.js';
 import { stageTestResidentWorker } from './test-support/poll-worker.js';
 import { resolveAgentEnvironmentPackage } from './test-support/prepared-agent-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from './test-support/release-identity.js';
+import { createModeledNanoHostObjectExchange } from './test-support/stock-nanohost-peer.js';
 import {
   assertTaskDurableAdmissionResponse,
   mutateQuiescentCheckpoint,
@@ -1701,6 +1702,7 @@ describe('conversation.submit worker acceptance wait', () => {
         workerControlGateway: createDefaultWorkerControlGateway(coreDb, undefined, nativeStorage),
         nanoHostRecovery: testNanoHostRecoveryJoins(nativeStorage),
         nanoHostSessionDispatch: {
+          objectExchange: createModeledNanoHostObjectExchange({ effect }),
           effect,
           async poll() {
             return null;
