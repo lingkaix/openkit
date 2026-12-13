@@ -14,9 +14,10 @@ use crate::image_acquisition::BuildDefinition;
 use crate::nanocore_session;
 use crate::object_contract::{
     FailureResidue, HostImageObjectSpec, HostObjectAbsenceProof, HostObjectKind,
-    HostSandboxObjectSpec, HostStorageOperation, HostTransferCollectMode, HostTransferExportPresence,
-    HostTransferExportPurpose, HostTransferObjectSpec, parse_image_spec, parse_sandbox_spec,
-    parse_storage_spec, parse_transfer_spec, spec_operation_tag,
+    HostSandboxObjectSpec, HostStorageOperation, HostTransferCollectMode,
+    HostTransferExportPresence, HostTransferExportPurpose, HostTransferObjectSpec,
+    parse_image_spec, parse_sandbox_spec, parse_storage_spec, parse_transfer_spec,
+    spec_operation_tag,
 };
 use crate::openshell_address;
 use crate::openshell_client::{LifecycleEffectKind, LifecycleEffectRequest, WorkerBootstrapRequest};

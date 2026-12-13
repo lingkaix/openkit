@@ -727,7 +727,9 @@ impl HostKernel {
                             // exact release before capacity or writer ownership can return.
                             ObjectPhaseState::Unknown {
                                 release_attempted, ..
-                            } if existing.kind == HostObjectKind::Sandbox && !*release_attempted => {
+                            } if existing.kind == HostObjectKind::Sandbox
+                                && !*release_attempted =>
+                            {
                                 to_release_running.push(entry.id.clone());
                             }
                             ObjectPhaseState::Releasing { .. }
