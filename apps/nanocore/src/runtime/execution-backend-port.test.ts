@@ -215,7 +215,7 @@ async function fixture(
       launchId: aep.scope.launchId,
       packageSnapshotId: aep.snapshotId,
       backendKind: 'openshell',
-      backendSessionId: `fixture-${aep.scope.launchId}`,
+      backendSessionId: testEntityId('sbxi', aep.scope.launchId),
       deploymentId: 'fixture-deployment',
       runtimeTargetId: 'fixture-target',
       stagingDirectoryRef: `server/runtime/worker-backend-sessions/${aep.snapshotId}`,
