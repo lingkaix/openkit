@@ -955,7 +955,18 @@ export function withStockIdleDeleteReception(
     return withStockNanoHostStopPeer(
       coreDb,
       { ...target, physicalEpoch },
-      async (_dispatch, client) => {
+      async (dispatch, client) => {
+        const existing = dispatch.objectExchange.readSandboxObjectStatus(incarnationId);
+        const modeled = baseExchange.readSandboxObjectStatus(incarnationId);
+        await dispatch.objectExchange.withdrawSandboxObject({
+          targetId: target.targetId,
+          incarnationId,
+          stopMode: 'live',
+          idleDeleteReceiptRequired: true,
+          deleteRequestId,
+          operationLabel: 'sandbox.delete',
+          ...(!existing && modeled ? { spec: modeled.spec as HostSandboxObjectSpec } : {}),
+        });
         const exchangePath = '/api/nanohost/transport/objects/exchange';
         let seq = nextStockExchangeSeq(coreDb, {
           targetId: target.targetId,

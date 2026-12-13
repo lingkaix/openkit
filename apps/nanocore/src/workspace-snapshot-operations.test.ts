@@ -37,7 +37,7 @@ import type {
   ControlWorkerRequest,
   ControlWorkspaceRestorePublication,
 } from './storage/control-store-worker-protocol.js';
-import { openWorkspaceReadDb } from './storage/db.js';
+import { openWorkspaceReadDb, readWorkspaceLifecycleAtRoot } from './storage/db.js';
 import {
   coreDbPath,
   readDataRootLayoutMarker,
@@ -46,10 +46,7 @@ import {
 } from './storage/fs-layout.js';
 import * as captureProtection from './storage/workspace-capture-protection.js';
 import { nativeProductScope, readNativeProduct } from './storage/workspace-file-records.js';
-import {
-  readWorkspaceLifecycle,
-  readWorkspaceLifecycleReceipt,
-} from './storage/workspace-lifecycle.js';
+import { readWorkspaceLifecycleReceipt } from './storage/workspace-lifecycle.js';
 import { runWorkspaceRecoveryCli } from './storage/workspace-recovery-cli.js';
 import { readRecoveryExecution } from './storage/workspace-recovery-journal.js';
 import {
@@ -1296,7 +1293,7 @@ describe('C-a composed snapshot App API', () => {
       roots.push(targetRoot);
       const targetCore = createTestCoreDb(targetRoot);
       const targetOwnerId = ensureLocalUser(targetCore);
-      targetCore.sqlite.close();
+      closeTestCoreDb(targetCore);
       expect(readDataRootLayoutMarker(targetRoot).deploymentId).not.toBe(
         readDataRootLayoutMarker(f.dataRoot).deploymentId
       );
@@ -1387,7 +1384,7 @@ describe('C-a composed snapshot App API', () => {
       // Zero effects: no revision and no moved-out marker, no Audit, the sealed execution
       // is not consumed, the lifecycle stays Archived, and the seal bytes are untouched.
       expect(readNativeProduct(scope, 'workspace', workspaceId)).toEqual(before);
-      expect(readWorkspaceLifecycle(restartedCore.sqlite, workspaceId)?.state).toBe('archived');
+      expect(readWorkspaceLifecycleAtRoot(f.dataRoot, workspaceId)?.state).toBe('archived');
       expect(
         readWorkspaceLifecycleReceipt(
           { coreDb: restartedCore, workspaceId },

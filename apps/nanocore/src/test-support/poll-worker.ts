@@ -1,3 +1,4 @@
+import { closeSchedulerExecutionAttemptWithoutEffects } from '../runtime/execution-attempt-records.js';
 import { openNanoHostHarnessHandle } from '../runtime/nanohost-harness.js';
 import { getWorkerStorageBindingForSandbox } from '../runtime/worker-storage-binding-records.js';
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
@@ -175,6 +176,7 @@ export async function stageTestResidentWorker(
     packageSnapshotId?: string;
     occupied?: boolean;
     attachStorage?: boolean;
+    closeAttempt?: boolean;
   }
 ) {
   const timestamp = new Date().toISOString();
@@ -218,5 +220,12 @@ export async function stageTestResidentWorker(
         originalKey: `finish:${turnId}`,
       })
     );
+  if (input.closeAttempt)
+    closeSchedulerExecutionAttemptWithoutEffects(db, {
+      attemptId,
+      noOutstandingEffects: true,
+      cause: 'fixture-released',
+      now: () => timestamp,
+    });
   return entry;
 }

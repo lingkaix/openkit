@@ -5,10 +5,15 @@ import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { SubmitConversationResponseSchema } from '@openkit/app-api-schemas';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import {
+  createInMemoryRuntimeConfigSnapshot,
+  createRuntimeConfigManager,
+  loadRuntimeConfig,
+} from '../config/runtime-config.js';
 import * as knowledgeOwners from '../knowledge-operations.js';
 import { SimulatedTurnExecutor } from '../lib/simulator.js';
 import { commandRequestKey, FsStore } from '../lib/store.js';
+import { ProviderRegistry } from '../providers/registry.js';
 import { closeRetrievalServices } from '../retrieval-service.js';
 import { conversationTaskTurnId } from '../runtime/conversation-identity.js';
 import { listSchedulerExecutionAttemptsForTurn } from '../runtime/execution-attempts.js';
@@ -23,12 +28,17 @@ import {
 } from '../test-support/agent-environment.js';
 import { createAppWithWorkspaceAuthority } from '../test-support/app.js';
 import { createDemoStore, DEMO_THREAD_ID } from '../test-support/demo-store.js';
+import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { assistantWiringFixture, conversationBody } from '../test-support/mode-entry-fixture.js';
 import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
-import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
+import {
+  createNativeCommandTurn,
+  createNativeTaskAdmissionFixture,
+} from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { stageTestResidentWorker } from '../test-support/poll-worker.js';
+import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { disposeTestStore, shutdownTestStoreWorker } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import * as schedulerOwners from './control-store-admission.js';
@@ -89,6 +99,7 @@ it.each(['existing', 'new'] as const)(
             agentId: manifest.id,
             principalId: actorId,
             launchId: 'launch_00000000-0000-713e-88a7-b182503728ab',
+            closeAttempt: true,
           })
         : undefined;
     const executor = new SimulatedTurnExecutor({ coreDb });
@@ -249,20 +260,64 @@ describe('existing Worker origin admission', () => {
         requiredCapabilities: ['trusted-worker-inference-relay'],
       });
       const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
-      const native = await createNativeTaskAdmissionFixture(coreDb, store);
+      const gatewayConfig = createTestGatewayConfig();
+      const providerRegistry = new ProviderRegistry([
+        {
+          defaultModel: 'openai/gpt-5.2',
+          displayName: 'Test inference provider',
+          id: 'agent-openrouter',
+          kind: 'local',
+          models: ['openai/gpt-5.2'],
+        },
+      ]);
+      const configuration = createInMemoryRuntimeConfigSnapshot({
+        ...loadRuntimeConfig(dataRoot),
+        agentManifests: [setup.manifest],
+        gatewayConfig,
+        providerRegistry,
+      });
+      const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+        readRuntimeConfig: () => configuration,
+      });
       const thread = await store.createThread(workspaceId, 'Available Worker');
       recordWorkspaceOwnerMembership({ coreDb, ownerUserId: actorId, workspaceId });
-      await stageTestResidentWorker(coreDb, {
+      const residentLaunchId = 'launch_00000000-0000-713e-88a7-b182503728ab';
+      const priorRequestId = testEntityId('tu', 'resident-origin-prior').slice(3);
+      const { turn: priorTurn } = await createNativeCommandTurn(
+        store,
+        { requestId: priorRequestId, agentId: setup.manifest.id },
+        workspaceId,
+        thread.id,
+        'Initial resident Worker work.',
+        { kind: 'user', id: actorId },
+        null,
+        { status: 'pending', executorKind: 'worker' }
+      );
+      const prior = await createTestQueueEntry(coreDb, {
+        backendId: 'nanohost',
+        requestId: priorRequestId,
+        queueEntryId: 'resident-origin-prior',
+        requestedAgentId: setup.manifest.id,
         workspaceId,
         threadId: thread.id,
-        agentId: setup.manifest.id,
-        principalId: actorId,
-        launchId: 'launch_00000000-0000-713e-88a7-b182503728ab',
+        turnId: priorTurn.id,
+        text: 'Initial resident Worker work.',
+        triggerActor: { kind: 'user', id: actorId },
       });
+      await (
+        await native.admitTurn(prior, {
+          attemptId: testEntityId('attempt', 'resident-origin-prior'),
+          launchId: residentLaunchId,
+          candidateLaunchId: residentLaunchId,
+        })
+      ).complete();
+      const priorLaunches = native.executor.launches;
       const app = createAppWithWorkspaceAuthority({
         agentManifests: [setup.manifest],
         coreDb,
         dataRoot,
+        gatewayConfig,
+        providerRegistry,
         store,
         fileAdmission: native.fileAdmission,
         workerControlGateway: native.workerControlGateway,
@@ -331,14 +386,17 @@ describe('existing Worker origin admission', () => {
         calls: workspaceDb.sqlite.prepare('SELECT * FROM capability_calls ORDER BY call_id').all(),
         usage: workspaceDb.sqlite.prepare('SELECT * FROM usage_records ORDER BY usage_id').all(),
         admissions: coreDb.sqlite
-          .prepare('SELECT * FROM scheduler_admission_entries ORDER BY queue_entry_id')
-          .all(),
-        turns: store.listThreadTurns(workspaceId, thread.id),
+          .prepare(
+            'SELECT * FROM scheduler_admission_entries WHERE turn_id <> ? ORDER BY queue_entry_id'
+          )
+          .all(prior.turnId),
+        turns: store.listThreadTurns(workspaceId, thread.id).filter((t) => t.id !== prior.turnId),
         resident: observeResidentWorker(coreDb, { workspaceId, threadId: thread.id }),
       });
       const winnerId = randomUUID();
       const pending = submit(winnerId);
       let duplicate: ReturnType<typeof submit> | undefined;
+      let continuationTurnId: string | undefined;
       try {
         await Promise.race([
           entered.promise,
@@ -349,6 +407,7 @@ describe('existing Worker origin admission', () => {
           }),
         ]);
         const before = facts();
+        continuationTurnId = before.turns[0]?.id;
         expect(before.turns).toMatchObject([{ status: 'pending', agentId: setup.manifest.id }]);
         duplicate = submit(winnerId);
         const losingId = randomUUID();
@@ -364,7 +423,7 @@ describe('existing Worker origin admission', () => {
         ).toBeNull();
         expect(preparations).toBe(1);
         expect(facts()).toEqual(before);
-        expect(native.executor.launches).toBe(0);
+        expect(native.executor.launches).toBe(priorLaunches);
         if (mode === 'interrupt-claim') {
           const cold = new FsStore({ dataRoot });
           const restarted = createAppWithWorkspaceAuthority({
@@ -428,10 +487,12 @@ describe('existing Worker origin admission', () => {
             expect((await pending).status).toBe(409);
             expect((await duplicate).status).toBe(409);
             await Promise.allSettled(loops);
-            expect(native.executor.launches).toBe(0);
+            expect(native.executor.launches).toBe(priorLaunches);
             expect(facts().admissions).toMatchObject([{ status: 'cancelled' }]);
             expect(
-              coreDb.sqlite.prepare('SELECT * FROM scheduler_execution_attempts').all()
+              coreDb.sqlite
+                .prepare('SELECT * FROM scheduler_execution_attempts WHERE turn_id <> ?')
+                .all(prior.turnId)
             ).toEqual([]);
             expect(store.getTurnById(before.turns[0]!.id).status).toBe('interrupted');
             const later = await store.createTurn(
@@ -460,7 +521,7 @@ describe('existing Worker origin admission', () => {
             expect((await duplicate).status).toBe(500);
             await Promise.allSettled(loops);
             expect(facts().turns).toMatchObject([{ status: 'failed' }]);
-            expect(native.executor.launches).toBe(0);
+            expect(native.executor.launches).toBe(priorLaunches);
             expect(facts().admissions).toEqual(before.admissions);
             expect(facts().resident).toMatchObject({
               id: 'launch_00000000-0000-713e-88a7-b182503728ab',
@@ -493,22 +554,25 @@ describe('existing Worker origin admission', () => {
         const repeated = await duplicate;
         expect(repeated.status).toBe(202);
         expect(await repeated.json()).toEqual(await accepted.clone().json());
-        await native.executor.launched.promise;
-        expect(native.executor.launches).toBe(1);
-        native.executor.completion.resolve();
-        await native.executor.execution;
+        const continuation = native.executionFor(before.turns[0]!.id);
+        await continuation.launched.promise;
+        expect(native.executor.launches).toBe(priorLaunches + 1);
+        continuation.completion.resolve();
+        await continuation.execution;
         await Promise.all(loops);
         expect(facts().turns).toMatchObject([{ status: 'completed' }]);
         const replay = await submit(winnerId);
         expect(replay.status).toBe(202);
-        expect(native.executor.launches).toBe(1);
+        expect(native.executor.launches).toBe(priorLaunches + 1);
       } finally {
         release.resolve();
         try {
           const response = await pending;
-          if (response.status === 202) await native.executor.launched.promise;
+          if (response.status === 202 && continuationTurnId) {
+            await native.executionFor(continuationTurnId).launched.promise;
+          }
         } finally {
-          native.executor.completion.resolve();
+          if (continuationTurnId) native.executionFor(continuationTurnId).completion.resolve();
           preparation.mockRestore();
           loop.mockRestore();
           await Promise.allSettled([pending, ...(duplicate ? [duplicate] : []), ...loops]);
