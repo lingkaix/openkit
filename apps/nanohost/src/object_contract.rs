@@ -225,6 +225,155 @@ pub struct HostStorageObjectSpec {
     pub attachment_generation: u64,
 }
 
+/// Closed entry kind for `transfer.import`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostTransferEntryKind {
+    File,
+    Directory,
+}
+
+/// Closed presence requirement for `transfer.export`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostTransferExportPresence {
+    Required,
+    Optional,
+}
+
+/// Closed purpose for `transfer.export`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostTransferExportPurpose {
+    Terminal,
+    ArtifactSubmission,
+}
+
+/// Closed mode for `transfer.collect`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostTransferCollectMode {
+    Baseline,
+    Capture,
+}
+
+/// Strictly typed immutable specification for `kind == "transfer"` (R6: zero secrets or bulk bytes).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "operation", rename_all = "lowercase", deny_unknown_fields)]
+pub enum HostTransferObjectSpec {
+    Import {
+        #[serde(rename = "incarnationId")]
+        incarnation_id: String,
+        #[serde(rename = "sandboxId")]
+        sandbox_id: String,
+        #[serde(rename = "attachmentGeneration")]
+        attachment_generation: u64,
+        slot: String,
+        #[serde(rename = "relativePath")]
+        relative_path: String,
+        #[serde(rename = "entryKind")]
+        entry_kind: HostTransferEntryKind,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        executable: Option<bool>,
+        #[serde(rename = "byteLength", skip_serializing_if = "Option::is_none", default)]
+        byte_length: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        sha256: Option<String>,
+        #[serde(
+            rename = "credentialSlot",
+            skip_serializing_if = "Option::is_none",
+            default
+        )]
+        credential_slot: Option<bool>,
+        #[serde(
+            rename = "hasProviderBinding",
+            skip_serializing_if = "Option::is_none",
+            default
+        )]
+        has_provider_binding: Option<bool>,
+    },
+    Export {
+        #[serde(rename = "incarnationId")]
+        incarnation_id: String,
+        #[serde(rename = "sandboxId")]
+        sandbox_id: String,
+        slot: String,
+        #[serde(rename = "relativePath")]
+        relative_path: String,
+        presence: HostTransferExportPresence,
+        purpose: HostTransferExportPurpose,
+        #[serde(rename = "maxByteLength")]
+        max_byte_length: u64,
+        #[serde(
+            rename = "terminalBarrierProved",
+            skip_serializing_if = "Option::is_none",
+            default
+        )]
+        terminal_barrier_proved: Option<bool>,
+        #[serde(
+            rename = "finalStatusAccepted",
+            skip_serializing_if = "Option::is_none",
+            default
+        )]
+        final_status_accepted: Option<bool>,
+        #[serde(
+            rename = "submissionRequestId",
+            skip_serializing_if = "Option::is_none",
+            default
+        )]
+        submission_request_id: Option<String>,
+        #[serde(rename = "turnId", skip_serializing_if = "Option::is_none", default)]
+        turn_id: Option<String>,
+        #[serde(rename = "launchId", skip_serializing_if = "Option::is_none", default)]
+        launch_id: Option<String>,
+        #[serde(
+            rename = "packageSnapshotId",
+            skip_serializing_if = "Option::is_none",
+            default
+        )]
+        package_snapshot_id: Option<String>,
+        #[serde(rename = "leaseId", skip_serializing_if = "Option::is_none", default)]
+        lease_id: Option<String>,
+        #[serde(
+            rename = "backendSessionId",
+            skip_serializing_if = "Option::is_none",
+            default
+        )]
+        backend_session_id: Option<String>,
+    },
+    Collect {
+        #[serde(rename = "incarnationId")]
+        incarnation_id: String,
+        #[serde(rename = "sandboxId")]
+        sandbox_id: String,
+        mode: HostTransferCollectMode,
+        #[serde(rename = "storageRef")]
+        storage_ref: String,
+        #[serde(rename = "scopeDigest")]
+        scope_digest: String,
+        #[serde(rename = "attachmentGeneration")]
+        attachment_generation: u64,
+        #[serde(rename = "workSlot")]
+        work_slot: String,
+        #[serde(rename = "collectionId")]
+        collection_id: String,
+        #[serde(rename = "acceptedBase")]
+        accepted_base: Option<Value>,
+        #[serde(rename = "lastCaptured")]
+        last_captured: Option<Value>,
+        #[serde(rename = "hasCredentialChecks")]
+        has_credential_checks: bool,
+        #[serde(rename = "attemptNonce")]
+        attempt_nonce: String,
+        #[serde(
+            rename = "extraCommand",
+            skip_serializing_if = "Option::is_none",
+            default
+        )]
+        extra_command: Option<Value>,
+    },
+}
+
 /// Kernel-attested health reported on every `Sync` (only `healthy` renews H1 lease).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -492,6 +641,77 @@ pub fn parse_storage_spec(value: &Value) -> Result<HostStorageObjectSpec, &'stat
         || spec.attachment_generation > 9_007_199_254_740_991
     {
         return Err("storage object spec fields invalid");
+    }
+    Ok(spec)
+}
+
+/// Validates and decodes a transfer operation spec strictly against the closed transfer contract.
+pub fn parse_transfer_spec(value: &Value) -> Result<HostTransferObjectSpec, &'static str> {
+    let spec: HostTransferObjectSpec =
+        serde_json::from_value(value.clone()).map_err(|_| "transfer object spec invalid")?;
+    let bounded = |s: &str| !s.is_empty() && s.len() <= 4096 && !s.contains(['\r', '\n', '\0']);
+    match &spec {
+        HostTransferObjectSpec::Import {
+            incarnation_id,
+            sandbox_id,
+            attachment_generation,
+            slot,
+            relative_path,
+            sha256,
+            ..
+        } => {
+            if !bounded(incarnation_id)
+                || !bounded(sandbox_id)
+                || *attachment_generation == 0
+                || *attachment_generation > 9_007_199_254_740_991
+                || !bounded(slot)
+                || !bounded(relative_path)
+                || sha256.as_deref().is_some_and(|d| !is_sha256_digest(d))
+            {
+                return Err("transfer.import spec fields invalid");
+            }
+        }
+        HostTransferObjectSpec::Export {
+            incarnation_id,
+            sandbox_id,
+            slot,
+            relative_path,
+            max_byte_length,
+            ..
+        } => {
+            if !bounded(incarnation_id)
+                || !bounded(sandbox_id)
+                || !bounded(slot)
+                || !bounded(relative_path)
+                || *max_byte_length == 0
+            {
+                return Err("transfer.export spec fields invalid");
+            }
+        }
+        HostTransferObjectSpec::Collect {
+            incarnation_id,
+            sandbox_id,
+            storage_ref,
+            scope_digest,
+            attachment_generation,
+            work_slot,
+            collection_id,
+            attempt_nonce,
+            ..
+        } => {
+            if !bounded(incarnation_id)
+                || !bounded(sandbox_id)
+                || !bounded(storage_ref)
+                || !is_sha256_digest(scope_digest)
+                || *attachment_generation == 0
+                || *attachment_generation > 9_007_199_254_740_991
+                || !bounded(work_slot)
+                || !bounded(collection_id)
+                || !bounded(attempt_nonce)
+            {
+                return Err("transfer.collect spec fields invalid");
+            }
+        }
     }
     Ok(spec)
 }

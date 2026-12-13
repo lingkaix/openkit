@@ -9,8 +9,8 @@ use crate::object_contract::{
     HostDesiredSet, HostHealth, HostHealthStatus, HostInventorySession, HostObjectAbsenceProof,
     HostObjectInventory, HostObjectKind, HostObjectStatus, HostObjectWant, MAX_OBJECTS,
     OBJECT_SCHEMA_VERSION, OWNER_REVIEW_MAX_INTERVAL_MS, canonical_json_string, class_deadline_ms,
-    parse_image_spec, parse_sandbox_spec, parse_storage_spec, required_pools_for_object,
-    spec_operation_tag,
+    parse_image_spec, parse_sandbox_spec, parse_storage_spec, parse_transfer_spec,
+    required_pools_for_object, spec_operation_tag,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -567,6 +567,7 @@ impl HostKernel {
             } else if (entry.kind == HostObjectKind::Image && parse_image_spec(&entry.spec).is_err())
                 || (entry.kind == HostObjectKind::Sandbox && parse_sandbox_spec(&entry.spec).is_err())
                 || (entry.kind == HostObjectKind::Storage && parse_storage_spec(&entry.spec).is_err())
+                || (entry.kind == HostObjectKind::Transfer && parse_transfer_spec(&entry.spec).is_err())
             {
                 return;
             }
@@ -1771,5 +1772,100 @@ mod tests {
             40,
         );
         assert!(!kernel.has_objects());
+    }
+
+    #[test]
+    fn transfer_pool_caps_and_per_sandbox_io_isolation() {
+        let mut kernel = connected_kernel(0);
+        let transfer_export = |id: &str, incarnation: &str, want: HostObjectWant| HostDesiredObject {
+            id: id.to_string(),
+            kind: HostObjectKind::Transfer,
+            want,
+            spec: serde_json::json!({
+                "operation": "export",
+                "incarnationId": incarnation,
+                "sandboxId": incarnation,
+                "slot": "session",
+                "relativePath": "events.jsonl",
+                "presence": "required",
+                "purpose": "terminal",
+                "maxByteLength": 65536
+            }),
+        };
+
+        // 1. Two transfers on the SAME Sandbox serialize on sandbox-io:<incarnation>;
+        //    a transfer on a DIFFERENT Sandbox proceeds concurrently up to exec:transfer cap 2;
+        //    a fourth transfer on a third Sandbox queues on exec:transfer;
+        //    an unrelated image.acquire proceeds concurrently with transfers (R7).
+        let actions = kernel.decide(
+            desired_event(
+                1,
+                vec![
+                    transfer_export("tr-a1", "sbxi_a", HostObjectWant::Run),
+                    transfer_export("tr-a2", "sbxi_a", HostObjectWant::Run),
+                    transfer_export("tr-b1", "sbxi_b", HostObjectWant::Run),
+                    transfer_export("tr-c1", "sbxi_c", HostObjectWant::Run),
+                    image_acquire_obj("img-1", HostObjectWant::Run),
+                ],
+            ),
+            10,
+        );
+        let started: Vec<&str> = actions
+            .iter()
+            .filter_map(|a| match a {
+                KernelAction::StartObject { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(started.contains(&"tr-a1"));
+        assert!(started.contains(&"tr-b1"));
+        assert!(started.contains(&"img-1"));
+        assert!(!started.contains(&"tr-a2"));
+        assert!(!started.contains(&"tr-c1"));
+
+        let snap = kernel.snapshot_inventory(12).unwrap();
+        assert!(snap.objects.iter().any(|o| matches!(
+            o,
+            HostObjectStatus::Queued { id, waits_for, .. }
+                if id == "tr-a2" && waits_for.iter().any(|p| p == "sandbox-io:sbxi_a")
+        )));
+        assert!(snap.objects.iter().any(|o| matches!(
+            o,
+            HostObjectStatus::Queued { id, waits_for, .. }
+                if id == "tr-c1" && waits_for.iter().any(|p| p == "exec:transfer")
+        )));
+
+        // 2. Finishing tr-a1 releases both sandbox-io:sbxi_a and one exec:transfer slot -> tr-a2 starts next (FIFO).
+        let next_actions = kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "tr-a1".to_string(),
+                attempt: 1,
+                outcome: ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({ "state": "absent" }),
+                },
+            },
+            20,
+        );
+        assert!(next_actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "tr-a2")));
+        assert!(!next_actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "tr-c1")));
+
+        // 3. Finishing tr-b1 frees the second exec:transfer slot -> tr-c1 starts.
+        let third_actions = kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "tr-b1".to_string(),
+                attempt: 1,
+                outcome: ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({ "state": "absent" }),
+                },
+            },
+            25,
+        );
+        assert!(third_actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "tr-c1")));
     }
 }

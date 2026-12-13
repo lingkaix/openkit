@@ -661,6 +661,150 @@ export function createModeledNanoHostObjectExchange(input: {
         ...(request.signal ? { signal: request.signal } : {}),
       } as NanoHostSessionEffectRequest)) as Record<string, unknown>;
     },
+    async fetchTransferImportBytes() {
+      throw new NanoHostObjectExchangeError(
+        503,
+        'nanohost_modeled_peer',
+        'Modeled NanoHost peer does not expose raw H2 transfer import streams.'
+      );
+    },
+    async receiveTransferExportBytes() {
+      throw new NanoHostObjectExchangeError(
+        503,
+        'nanohost_modeled_peer',
+        'Modeled NanoHost peer does not expose raw H2 transfer export streams.'
+      );
+    },
+    async fetchTransferCollectChecks() {
+      throw new NanoHostObjectExchangeError(
+        503,
+        'nanohost_modeled_peer',
+        'Modeled NanoHost peer does not expose raw H2 transfer collect-checks streams.'
+      );
+    },
+    async receiveTransferCollectCandidate() {
+      throw new NanoHostObjectExchangeError(
+        503,
+        'nanohost_modeled_peer',
+        'Modeled NanoHost peer does not expose raw H2 transfer collect streams.'
+      );
+    },
+    async admitTransferObject(request) {
+      if (request.authorize) await request.authorize();
+      const targetId = request.targetId ?? 'modeled-target';
+      const admitted = upsertModeled(targetId, {
+        id: request.objectId,
+        kind: 'transfer',
+        want: 'run',
+        spec: request.spec,
+      });
+      return {
+        targetId,
+        objectId: request.objectId,
+        revision: admitted.revision,
+        status: admitted.status,
+      };
+    },
+    readTransferObjectStatus(objectId) {
+      const existing = objects.get(objectId);
+      return existing?.kind === 'transfer' ? toStored(existing) : null;
+    },
+    async withdrawTransferObject(objectId) {
+      const existing = objects.get(objectId);
+      if (!existing) return revision;
+      revision += 1;
+      existing.want = 'absent';
+      existing.revision = revision;
+      existing.updatedAt = new Date().toISOString();
+      return revision;
+    },
+    async runTransferObject(request) {
+      await this.admitTransferObject(request);
+      const recheck = await request.beforeDelivery?.();
+      if (typeof recheck === 'function') recheck();
+      const effectInput: Record<string, unknown> =
+        request.spec.operation === 'import'
+          ? {
+              requestId: request.objectId,
+              incarnationId: request.spec.incarnationId,
+              sandboxId: request.spec.sandboxId,
+              attachmentGeneration: request.spec.attachmentGeneration,
+              slot: request.spec.slot,
+              relativePath: request.spec.relativePath,
+              entryKind: request.spec.entryKind,
+              ...(request.spec.entryKind === 'file'
+                ? {
+                    executable:
+                      request.importPayload?.executable ?? request.spec.executable ?? false,
+                    byteLength: request.importPayload?.byteLength ?? request.spec.byteLength ?? 0,
+                    ...((request.importPayload?.sha256 ?? request.spec.sha256)
+                      ? { sha256: request.importPayload?.sha256 ?? request.spec.sha256 }
+                      : {}),
+                    ...(request.importPayload?.body ? { body: request.importPayload.body } : {}),
+                    ...(request.importPayload?.source
+                      ? { source: request.importPayload.source }
+                      : {}),
+                    ...(request.importPayload?.providerBinding
+                      ? { providerBinding: request.importPayload.providerBinding }
+                      : {}),
+                  }
+                : {}),
+            }
+          : request.spec.operation === 'export'
+            ? {
+                requestId: request.objectId,
+                sandboxId: request.spec.sandboxId,
+                slot: request.spec.slot,
+                relativePath: request.spec.relativePath,
+                presence: request.spec.presence,
+                purpose: request.spec.purpose,
+                maxByteLength: request.spec.maxByteLength,
+                ...(request.spec.terminalBarrierProved !== undefined
+                  ? { terminalBarrierProved: request.spec.terminalBarrierProved }
+                  : {}),
+                ...(request.spec.finalStatusAccepted !== undefined
+                  ? { finalStatusAccepted: request.spec.finalStatusAccepted }
+                  : {}),
+                ...(request.spec.submissionRequestId !== undefined
+                  ? { submissionRequestId: request.spec.submissionRequestId }
+                  : {}),
+                ...(request.spec.turnId !== undefined ? { turnId: request.spec.turnId } : {}),
+                ...(request.spec.launchId !== undefined ? { launchId: request.spec.launchId } : {}),
+                ...(request.spec.packageSnapshotId !== undefined
+                  ? { packageSnapshotId: request.spec.packageSnapshotId }
+                  : {}),
+                ...(request.spec.leaseId !== undefined ? { leaseId: request.spec.leaseId } : {}),
+                ...(request.spec.backendSessionId !== undefined
+                  ? { backendSessionId: request.spec.backendSessionId }
+                  : {}),
+              }
+            : {
+                ...(request.spec.extraCommand ?? {}),
+                requestId: request.objectId,
+                mode: request.spec.mode,
+                storageRef: request.spec.storageRef,
+                scopeDigest: request.spec.scopeDigest,
+                attachmentGeneration: request.spec.attachmentGeneration,
+                sandboxId: request.spec.sandboxId,
+                workSlot: request.spec.workSlot,
+                collectionId: request.spec.collectionId,
+                acceptedBase: request.spec.acceptedBase,
+                previousHead: request.spec.lastCaptured,
+                attemptNonce: request.spec.attemptNonce,
+                ...(request.collectChecks ? { checkValues: request.collectChecks } : {}),
+              };
+      const result = (await input.effect({
+        kind: request.operation,
+        requestId: request.objectId,
+        input: effectInput,
+        ...(request.deliveryDeadlineUnixMs !== undefined
+          ? { deliveryDeadlineUnixMs: request.deliveryDeadlineUnixMs }
+          : {}),
+        ...(request.signal ? { signal: request.signal } : {}),
+      })) as Record<string, unknown>;
+      await request.consumeResult?.(result);
+      return result;
+    },
     createNodeDriver(targetId) {
       return {
         nodeId: targetId,
@@ -762,12 +906,21 @@ export function withStockIdleDeleteReception(
   coreDb: CoreDb,
   peer: Omit<NanoHostSessionDispatch, 'objectExchange'> & {
     readonly objectExchange?: NanoHostObjectExchange;
+    readonly effect?: (
+      requestOrConnection: object,
+      carried?: NanoHostSessionEffectRequest
+    ) => Promise<unknown>;
   }
 ): NanoHostSessionDispatch {
   const baseExchange =
     peer.objectExchange ??
     createModeledNanoHostObjectExchange({
-      effect: (request) => peer.effect(request),
+      effect: (request) => {
+        if (!peer.effect) {
+          throw new Error('Modeled NanoHost peer provides neither objectExchange nor effect.');
+        }
+        return peer.effect(request);
+      },
     });
 
   async function settleIdleDeleteThroughObjectExchange(
@@ -871,18 +1024,6 @@ export function withStockIdleDeleteReception(
           outcome
         )) as Record<string, unknown>;
       },
-    },
-    async effect(requestOrConnection: object, carried?: NanoHostSessionEffectRequest) {
-      const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
-      const outcome = await (carried
-        ? peer.effect(requestOrConnection, carried)
-        : peer.effect(request));
-      if (request.kind !== 'sandbox.delete' || !request.requestId) return outcome;
-      return settleIdleDeleteThroughObjectExchange(
-        request.requestId,
-        String(request.input.incarnationId ?? ''),
-        outcome
-      );
     },
   };
 }

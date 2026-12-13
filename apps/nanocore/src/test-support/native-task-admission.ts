@@ -617,17 +617,11 @@ export async function createNativeTaskAdmissionFixture(
   // Only placement effects are modeled. Supplied private routing and physical checks remain real.
   const peerDispatch: NanoHostSessionDispatch = {
     objectExchange: peerObjectExchange,
-    effect: peerEffect,
-    poll: async () => null,
-    async result() {},
     route: options.actualWorker?.route ?? unsupported,
-    fileExportResult: unsupported,
-    workspaceCollectResult: unsupported,
   };
   const sessionDispatch: NanoHostSessionDispatch = wireCreate
     ? {
         ...wireCreate.dispatch,
-        effect: peerDispatch.effect,
         objectExchange: peerDispatch.objectExchange,
       }
     : peerDispatch;

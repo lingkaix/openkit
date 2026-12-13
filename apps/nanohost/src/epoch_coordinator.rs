@@ -2487,6 +2487,7 @@ impl EpochCoordinator {
     }
 
     /// Returns only the ended startup context for one optional later-effect link.
+    #[cfg(test)]
     pub(crate) fn startup_context(&self) -> &opentelemetry::trace::SpanContext {
         &self.startup_context
     }
@@ -3778,6 +3779,7 @@ impl EpochCoordinator {
     }
 
     /// Reports only whether a bridge exists for poll routing, not authority for an operation.
+    #[cfg(test)]
     pub fn has_live_bridge(&self) -> bool {
         #[cfg(test)]
         if harness_bridge_is_live(self.bridge.as_ref(), self.worker_bootstrap_monitor.as_ref()) {

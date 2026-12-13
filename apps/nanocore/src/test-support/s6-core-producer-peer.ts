@@ -29,7 +29,6 @@ import { ensureServerBootstrapToken } from '../auth/bootstrap-token.js';
 import {
   createProductionNanoHostSessionDispatch,
   type NanoHostSessionDispatch,
-  type NanoHostSessionEffectRequest,
 } from '../runtime/nanohost-session-dispatch.js';
 import { listWorkerBackendSessions } from '../runtime/worker-backend-session-records.js';
 import { listWorkerStorageBindings } from '../runtime/worker-storage-binding-records.js';
@@ -219,46 +218,41 @@ const dispatch: NanoHostSessionDispatch = {
       }
       return rawDispatch.objectExchange.runImageObject(request);
     },
-  },
-  async effect(
-    requestOrConnection: object | NanoHostSessionEffectRequest,
-    carried?: NanoHostSessionEffectRequest
-  ) {
-    if (carried) return rawDispatch.effect(requestOrConnection, carried);
-    const request = requestOrConnection as NanoHostSessionEffectRequest;
-    // This inspect supplies the same fixture facts as the Rust retained-volume setup.
-    // Lifecycle effects still use the authenticated NanoHost dispatch.
-    if (request.kind === 'image.inspect') {
-      return {
-        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-        digest: request.input.imageDigest ?? imageDigest,
-        environmentDefaults: {
-          defaultsDigest: `sha256:${createHash('sha256').update('{}').digest('hex')}`,
-          values: {},
-        },
-        platform: { architecture: 'arm64', os: 'linux' },
-        storageLayout: {
-          family: 'openkit-worker',
-          version: '1',
-          uid: process.getuid?.() ?? 1000,
-          gid: process.getgid?.() ?? 1000,
-          workingDirectory: '/tmp/openkit-bootstrap',
-          targets: ['/openkit/threads', '/sandbox', '/workspace'].map((target) => ({ target })),
-        },
-      };
-    }
-    if (request.kind === 'sandbox.create' && !capturedCreatePayload) {
-      capturedCreatePayload = { ...request.input, requestId: request.requestId };
-      process.stdout.write(
-        `${JSON.stringify({
-          event: 'create-enqueued',
-          sandboxId: request.input.sandboxId,
-          storage: request.input.storage,
-        })}\n`
-      );
-      await waitForVolumeSetup();
-    }
-    return rawDispatch.effect(request);
+    async startSandboxObject(request) {
+      if (!capturedCreatePayload) {
+        capturedCreatePayload = {
+          ...(request.spec.createInput ?? {
+            sandboxId: request.spec.sandboxId,
+            storage: request.spec.storage,
+          }),
+          requestId: request.spec.createRequestId,
+        };
+        process.stdout.write(
+          `${JSON.stringify({
+            event: 'create-enqueued',
+            sandboxId: request.spec.sandboxId,
+            storage: request.spec.storage,
+          })}\n`
+        );
+        await waitForVolumeSetup();
+      }
+      const result = await rawDispatch.objectExchange.startSandboxObject(request);
+      if (!reported && capturedCreatePayload) {
+        reported = true;
+        const beforeReopen = readObservation();
+        const afterReopen = readObservation();
+        process.stdout.write(
+          `${JSON.stringify({
+            event: 'create-observed',
+            wireCreatePayload: capturedCreatePayload,
+            wireCreateResult: { status: 204 },
+            beforeReopen,
+            afterReopen,
+          })}\n`
+        );
+      }
+      return result;
+    },
   },
 };
 coreApp = createApp({
@@ -366,24 +360,6 @@ const server = serve({
         },
         admin.token
       ).catch((error) => console.error('s6-w1 task.start error:', error));
-    }
-    if (
-      path === '/api/nanohost/transport/effects/sandbox.create/result' &&
-      !reported &&
-      capturedCreatePayload
-    ) {
-      reported = true;
-      const beforeReopen = readObservation();
-      const afterReopen = readObservation();
-      process.stdout.write(
-        `${JSON.stringify({
-          event: 'create-observed',
-          wireCreatePayload: capturedCreatePayload,
-          wireCreateResult: { status: response.status },
-          beforeReopen,
-          afterReopen,
-        })}\n`
-      );
     }
     return response;
   },

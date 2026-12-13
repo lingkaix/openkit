@@ -269,6 +269,10 @@ import {
   type NanoHostSessionDispatch,
   type NanoHostSessionEffectRequest,
 } from './nanohost-session-dispatch.js';
+import {
+  executeTurnTransferObject,
+  isTurnTransferObjectOperation,
+} from './nanohost-transfer-objects.js';
 import type { NanoHostEnvironmentRead } from './native-environment.js';
 import {
   readConfiguredWorkerProviderAccessShape,
@@ -10458,18 +10462,29 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                   signal: effectSignal,
                 })
               )
-            : requireNanoHostResultObject(
-                await this.sessionDispatch.effect({
-                  kind: operation,
-                  requestId: request.requestId,
-                  input: carriage,
-                  ...(cleanupCarriage ? { cleanupCarriage } : {}),
-                  signal: effectSignal,
-                  beforeDelivery,
-                  consumeResult,
-                  deliveryDeadlineUnixMs: Math.min(deadlineUnixMs, grantDeadlineUnixMs ?? Infinity),
-                })
-              );
+            : isTurnTransferObjectOperation(operation)
+              ? requireNanoHostResultObject(
+                  await executeTurnTransferObject(this.sessionDispatch.objectExchange, operation, {
+                    identity,
+                    attemptId,
+                    requestId: request.requestId,
+                    carriage,
+                    beforeDelivery,
+                    consumeResult,
+                    deliveryDeadlineUnixMs: Math.min(
+                      deadlineUnixMs,
+                      grantDeadlineUnixMs ?? Infinity
+                    ),
+                    signal: effectSignal,
+                  })
+                )
+              : (() => {
+                  throw new NanoHostEffectNotEnqueuedError(
+                    operation,
+                    request.requestId,
+                    `Unsupported NanoHost Turn operation ${operation}.`
+                  );
+                })();
       // Explicit physical peers can return directly; the production dispatcher awaits this same consumer before ACK.
       await consumeResult(result);
       checkDeleteResult(result);

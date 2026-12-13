@@ -431,7 +431,8 @@ fn is_initial_harness_poll(method: &Method, path: &str, headers: &HeaderMap, bod
         })
 }
 
-/// One exact command returned from a fixed private effect path.
+/// One exact command returned from a fixed private effect path (legacy test seam only).
+#[cfg(test)]
 pub struct PolledEffectCommand {
     /// Closed local owner selected by the request path, never by the body.
     pub kind: RuntimeEffectKind,
@@ -463,8 +464,9 @@ pub struct RawImportEntry {
     pub entry: crate::sandbox_bridge::ImportEntry,
 }
 
-/// The remaining legacy command/result pairs carried on the authoritative connection
-/// (image and sandbox operations migrated to `POST /api/nanohost/transport/objects/exchange`).
+/// Legacy command/result pairs retained under `#[cfg(test)]` only for untouched V-5 unit tests.
+/// All production kinds (`image`, `sandbox`, `storage`, `transfer`) run solely over `/objects/exchange`.
+#[cfg(test)]
 const EFFECT_PATHS: [(&str, &str, RuntimeEffectKind); 3] = [
     (
         "/api/nanohost/transport/effects/file.export",
@@ -483,10 +485,12 @@ const EFFECT_PATHS: [(&str, &str, RuntimeEffectKind); 3] = [
     ),
 ];
 /// Fixed effect count used to retain the round-robin start after a successor result delivery.
+#[cfg(test)]
 pub const EFFECT_OPERATION_COUNT: usize = EFFECT_PATHS.len();
 const FIRST_EFFECT_POLL_RESPONSE_LOST: &str = "first effect poll response lost";
 
 /// Returns the effect polling cursor start for one physical outer session.
+#[cfg(test)]
 pub fn effect_cursor_start(has_retained_result: bool) -> usize {
     if has_retained_result {
         EFFECT_OPERATION_COUNT
@@ -496,13 +500,13 @@ pub fn effect_cursor_start(has_retained_result: bool) -> usize {
 }
 
 /// Returns the fixed effect owner selected by one fair polling cursor.
+#[cfg(test)]
 pub fn effect_kind_for_cursor(cursor: usize) -> RuntimeEffectKind {
     EFFECT_PATHS[cursor % EFFECT_PATHS.len()].2
 }
 
 /// Returns whether a lost result is dropped instead of replayed on the successor.
-///
-/// Collection, inspection, and purge stay bound to the current correlation. A lost collection delivery is cleared so Core can issue a new request from its unchanged cursor. Export and the other retained effects keep their existing redelivery rule.
+#[cfg(test)]
 pub fn clear_lost_effect_result(kind: RuntimeEffectKind) -> bool {
     matches!(
         kind,
@@ -2100,6 +2104,7 @@ where
 /// selector, or bulk/credential/physical-connection fields. A correlated raw
 /// import admission refusal returns only its identity and local failure reason
 /// for the existing typed effect result, without exposing unverified content.
+#[cfg(test)]
 pub async fn poll_effect_command(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
@@ -2170,6 +2175,7 @@ pub async fn poll_effect_command(
     polled
 }
 
+#[cfg(test)]
 async fn poll_effect_command_once(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
@@ -2556,6 +2562,446 @@ pub async fn fetch_object_build_input(
     String::from_utf8(bytes.to_vec()).map_err(|_| "image.build input UTF-8 invalid")
 }
 
+/// Fetches and completely verifies one active `transfer.import` object's payload and optional
+/// provider-binding prefix under `POST /api/nanohost/transport/objects/bytes/import` (R6).
+pub async fn fetch_transfer_import_bytes(
+    authority: &str,
+    sender: &mut h2::client::SendRequest<Bytes>,
+    object_id: &str,
+    staging_root: &std::path::Path,
+) -> Result<(RawImportEntry, Option<serde_json::Value>), &'static str> {
+    const OBJECT_ID_HEADER: &str = "x-openkit-object-id";
+    let body = serde_json::json!({ "objectId": object_id }).to_string();
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!(
+            "{}/api/nanohost/transport/objects/bytes/import",
+            authority.trim_end_matches('/')
+        ))
+        .header("content-type", "application/json")
+        .body(())
+        .map_err(|_| "transfer.import request invalid")?;
+    let mut ready = sender
+        .clone()
+        .ready()
+        .await
+        .map_err(|_| "transfer.import connection closed")?;
+    let (response, mut request_body) = ready
+        .send_request(request, false)
+        .map_err(|_| "transfer.import request send failed")?;
+    request_body
+        .send_data(Bytes::from(body), true)
+        .map_err(|_| "transfer.import request body send failed")?;
+    let response = response
+        .await
+        .map_err(|_| "transfer.import response failed")?;
+    if response.status() != StatusCode::OK {
+        return Err("transfer.import bytes rejected");
+    }
+    let headers = response.headers();
+    if required_header(headers, OBJECT_ID_HEADER)? != object_id
+        || required_header(headers, REQUEST_ID_HEADER)? != object_id
+        || required_header(headers, "content-type")? != FILE_CONTENT_TYPE
+    {
+        return Err("transfer.import metadata invalid");
+    }
+    let incarnation_id = required_header(headers, IMPORT_INCARNATION_HEADER)
+        .ok()
+        .filter(|value| crate::runtime_identity::canonical_v7(value, "sbxi_"))
+        .ok_or("transfer.import incarnation selector invalid")?
+        .to_owned();
+    let generation = required_header(headers, IMPORT_ATTACHMENT_GENERATION_HEADER)?;
+    let attachment_generation = generation
+        .parse::<u64>()
+        .ok()
+        .filter(|value| {
+            (1..=9_007_199_254_740_991).contains(value) && value.to_string() == generation
+        })
+        .ok_or("transfer.import attachment generation invalid")?;
+    let slot = required_header(headers, SLOT_HEADER)?.to_string();
+    if !is_valid_slot(&slot) {
+        return Err("transfer.import slot invalid");
+    }
+    let relative_path = decode_relative_path(required_header(headers, RELATIVE_PATH_HEADER)?)?;
+    let entry_kind = required_header(headers, ENTRY_KIND_HEADER)?;
+    let content_length_text = required_header(headers, "content-length")?;
+    let content_length = content_length_text
+        .parse::<u64>()
+        .ok()
+        .filter(|length| length.to_string() == content_length_text)
+        .ok_or("transfer.import content length invalid")?;
+    let provider_metadata_length = match headers.get("x-openkit-provider-binding-bytes") {
+        None => 0,
+        Some(value) => {
+            let value = value
+                .to_str()
+                .map_err(|_| "transfer.import provider metadata length invalid")?;
+            let length = value
+                .parse::<usize>()
+                .ok()
+                .filter(|length| {
+                    *length > 0 && *length <= 1024 * 1024 && length.to_string() == value
+                })
+                .ok_or("transfer.import provider metadata length invalid")?;
+            if slot != "runtime-credential" || entry_kind != "file" {
+                return Err("transfer.import provider carriage invalid");
+            }
+            length
+        }
+    };
+    let mut provider_binding = None;
+    let entry = match entry_kind {
+        "directory" => {
+            if slot != "worker-supply"
+                || content_length != 0
+                || [SHA256_HEADER, BYTE_LENGTH_HEADER, EXECUTABLE_HEADER]
+                    .iter()
+                    .any(|name| headers.contains_key(*name))
+            {
+                return Err("transfer.import directory metadata invalid");
+            }
+            let mut body = response.into_body();
+            while let Some(chunk) = body.data().await {
+                if !chunk
+                    .map_err(|_| "transfer.import response failed")?
+                    .is_empty()
+                {
+                    return Err("transfer.import directory body invalid");
+                }
+            }
+            crate::sandbox_bridge::ImportEntry::Directory
+        }
+        "file" => {
+            let executable = match required_header(headers, EXECUTABLE_HEADER)? {
+                "true" if slot == "worker-supply" => true,
+                "false" => false,
+                _ => return Err("transfer.import executable invalid"),
+            };
+            let sha256 = required_header(headers, SHA256_HEADER)?.to_string();
+            if !sha256
+                .strip_prefix("sha256:")
+                .is_some_and(|digest| is_lowercase_hex(digest, 64))
+            {
+                return Err("transfer.import digest invalid");
+            }
+            let byte_length_text = required_header(headers, BYTE_LENGTH_HEADER)?;
+            let byte_length = byte_length_text
+                .parse::<u64>()
+                .ok()
+                .filter(|length| {
+                    length.to_string() == byte_length_text
+                        && *length
+                            <= if matches!(
+                                slot.as_str(),
+                                "artifact-input" | "turn-inputs" | "context"
+                            ) {
+                                crate::file_transfer::FILE_BYTES
+                            } else {
+                                FILE_DATA_BODY_MAX_BYTES
+                            }
+                })
+                .ok_or("transfer.import byte length invalid")?;
+            if content_length != byte_length + provider_metadata_length as u64
+                || (provider_metadata_length > 0
+                    && (executable || byte_length == 0 || byte_length > 1024 * 1024))
+            {
+                return Err("transfer.import length mismatch");
+            }
+            let mut provider_metadata = Vec::with_capacity(provider_metadata_length);
+            let mut response_body = response.into_body();
+            let mut stage = if matches!(
+                slot.as_str(),
+                "runtime-credential" | "runtime-credential-replace"
+            ) {
+                crate::file_transfer::FileStage::create_memory(byte_length)
+            } else {
+                crate::file_transfer::FileStage::create(staging_root, byte_length, byte_length)
+            }
+            .map_err(|_| "transfer.import capacity unavailable")?;
+            let mut observed = 0_u64;
+            while let Some(chunk) = response_body.data().await {
+                let chunk = chunk.map_err(|_| "transfer.import response failed")?;
+                let metadata_bytes =
+                    (provider_metadata_length - provider_metadata.len()).min(chunk.len());
+                if metadata_bytes > 0 {
+                    provider_metadata.extend_from_slice(&chunk[..metadata_bytes]);
+                    response_body
+                        .flow_control()
+                        .release_capacity(metadata_bytes)
+                        .map_err(|_| "transfer.import flow control failed")?;
+                }
+                let material = &chunk[metadata_bytes..];
+                if observed + material.len() as u64 > byte_length {
+                    return Err("transfer.import body exceeded declared length");
+                }
+                for consumed in material.chunks(FILE_DATA_APPLICATION_CHUNK_BYTES) {
+                    std::io::Write::write_all(&mut stage, consumed)
+                        .map_err(|_| "transfer.import staging failed")?;
+                    observed += consumed.len() as u64;
+                    response_body
+                        .flow_control()
+                        .release_capacity(consumed.len())
+                        .map_err(|_| "transfer.import flow control failed")?;
+                }
+            }
+            if provider_metadata.len() != provider_metadata_length {
+                return Err("transfer.import provider metadata truncated");
+            }
+            if provider_metadata_length > 0 {
+                let metadata: serde_json::Value = serde_json::from_slice(&provider_metadata)
+                    .map_err(|_| "transfer.import provider metadata invalid")?;
+                crate::openshell_provider_delivery::prepare_static_binding(&metadata)
+                    .map_err(|_| "transfer.import provider intent invalid")?;
+                provider_binding = Some(metadata);
+            }
+            let file = stage
+                .complete(Some((byte_length, &sha256)))
+                .map_err(|_| "transfer.import body digest or length mismatch")?;
+            crate::sandbox_bridge::ImportEntry::File { executable, file }
+        }
+        _ => return Err("transfer.import entry kind invalid"),
+    };
+    Ok((
+        RawImportEntry {
+            incarnation_id,
+            attachment_generation,
+            slot,
+            relative_path,
+            entry,
+        },
+        provider_binding,
+    ))
+}
+
+/// Streams one exported file payload under `POST /api/nanohost/transport/objects/bytes/export`.
+pub async fn upload_transfer_export_bytes(
+    authority: &str,
+    sender: &mut h2::client::SendRequest<Bytes>,
+    object_id: &str,
+    max_byte_length: u64,
+    result: &RetainedExportResult,
+) -> Result<(), &'static str> {
+    const OBJECT_ID_HEADER: &str = "x-openkit-object-id";
+    if result.request_id() != object_id
+        || !is_lowercase_hex(object_id, 64)
+        || result.byte_length() > max_byte_length
+    {
+        return Err("transfer.export payload invalid");
+    }
+    let mut source = result.reader()?;
+    let relative_path = encode_relative_path(result.relative_path())?;
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!(
+            "{}/api/nanohost/transport/objects/bytes/export",
+            authority.trim_end_matches('/')
+        ))
+        .header("content-type", FILE_CONTENT_TYPE)
+        .header("content-length", result.byte_length().to_string())
+        .header(OBJECT_ID_HEADER, object_id)
+        .header(REQUEST_ID_HEADER, result.request_id())
+        .header(SLOT_HEADER, result.slot())
+        .header(RELATIVE_PATH_HEADER, relative_path)
+        .header(SHA256_HEADER, result.sha256())
+        .header(BYTE_LENGTH_HEADER, result.byte_length().to_string())
+        .body(())
+        .map_err(|_| "transfer.export request invalid")?;
+    let mut ready = sender
+        .clone()
+        .ready()
+        .await
+        .map_err(|_| "transfer.export connection closed")?;
+    let (response, mut request_body) = ready
+        .send_request(request, false)
+        .map_err(|_| "transfer.export request send failed")?;
+    let mut offset = 0_u64;
+    let mut buffer = [0_u8; FILE_DATA_APPLICATION_CHUNK_BYTES];
+    while offset < result.byte_length() {
+        let wanted =
+            (result.byte_length() - offset).min(FILE_DATA_APPLICATION_CHUNK_BYTES as u64) as usize;
+        request_body.reserve_capacity(wanted);
+        let available = std::future::poll_fn(|context| request_body.poll_capacity(context))
+            .await
+            .ok_or("transfer.export flow control closed")?
+            .map_err(|_| "transfer.export flow control failed")?;
+        let sent = available.min(wanted);
+        if sent == 0 {
+            continue;
+        }
+        std::io::Read::read_exact(&mut source, &mut buffer[..sent])
+            .map_err(|_| "transfer.export retained source changed")?;
+        request_body
+            .send_data(Bytes::copy_from_slice(&buffer[..sent]), false)
+            .map_err(|_| "transfer.export chunk send failed")?;
+        offset += sent as u64;
+    }
+    request_body
+        .send_data(Bytes::new(), true)
+        .map_err(|_| "transfer.export finish send failed")?;
+    let response = response
+        .await
+        .map_err(|_| "transfer.export response failed")?;
+    if response.status() != StatusCode::NO_CONTENT {
+        return Err("transfer.export upload rejected");
+    }
+    let mut response_body = response.into_body();
+    if response_body
+        .data()
+        .await
+        .transpose()
+        .map_err(|_| "transfer.export response body failed")?
+        .is_some()
+    {
+        return Err("transfer.export non-empty ack rejected");
+    }
+    Ok(())
+}
+
+/// Fetches ephemeral runtime-env check values under `POST /api/nanohost/transport/objects/bytes/collect-checks` (R6).
+pub async fn fetch_transfer_collect_checks(
+    authority: &str,
+    sender: &mut h2::client::SendRequest<Bytes>,
+    object_id: &str,
+) -> Result<serde_json::Value, &'static str> {
+    const OBJECT_ID_HEADER: &str = "x-openkit-object-id";
+    let body = serde_json::json!({ "objectId": object_id }).to_string();
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!(
+            "{}/api/nanohost/transport/objects/bytes/collect-checks",
+            authority.trim_end_matches('/')
+        ))
+        .header("content-type", "application/json")
+        .body(())
+        .map_err(|_| "transfer.collect checks request invalid")?;
+    let mut ready = sender
+        .clone()
+        .ready()
+        .await
+        .map_err(|_| "transfer.collect checks connection closed")?;
+    let (response, mut request_body) = ready
+        .send_request(request, false)
+        .map_err(|_| "transfer.collect checks send failed")?;
+    request_body
+        .send_data(Bytes::from(body), true)
+        .map_err(|_| "transfer.collect checks body send failed")?;
+    let response = response
+        .await
+        .map_err(|_| "transfer.collect checks response failed")?;
+    if response.status() != StatusCode::OK {
+        return Err("transfer.collect checks rejected");
+    }
+    if required_header(response.headers(), OBJECT_ID_HEADER)? != object_id {
+        return Err("transfer.collect checks object id mismatch");
+    }
+    let mut response_body = response.into_body();
+    let mut bytes = BytesMut::new();
+    while let Some(chunk) = response_body.data().await {
+        let chunk = chunk.map_err(|_| "transfer.collect checks read failed")?;
+        if bytes.len() + chunk.len() > 256 * 1024 {
+            return Err("transfer.collect checks exceeded bound");
+        }
+        bytes.extend_from_slice(&chunk);
+        response_body
+            .flow_control()
+            .release_capacity(chunk.len())
+            .map_err(|_| "transfer.collect checks flow control failed")?;
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "transfer.collect checks JSON invalid")
+}
+
+/// Streams a workspace collection candidate archive under `POST /api/nanohost/transport/objects/bytes/collect`.
+pub async fn upload_transfer_collect_candidate(
+    authority: &str,
+    sender: &mut h2::client::SendRequest<Bytes>,
+    object_id: &str,
+    result: &crate::workspace_collect::WorkspaceCollectDelivery,
+) -> Result<(), &'static str> {
+    const OBJECT_ID_HEADER: &str = "x-openkit-object-id";
+    let attempt = async {
+        if result.request_id() != object_id
+            || !is_lowercase_hex(object_id, 64)
+            || result.body_len() > FILE_DATA_BODY_MAX_BYTES
+            || !crate::workspace_collect::collect_result_is_admissible(result.body_len())
+        {
+            return Err("transfer.collect candidate invalid");
+        }
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(format!(
+                "{}/api/nanohost/transport/objects/bytes/collect",
+                authority.trim_end_matches('/')
+            ))
+            .header(OBJECT_ID_HEADER, object_id);
+        for header in crate::workspace_collect::delivery_headers(result) {
+            builder = builder.header(header.name, header.value);
+        }
+        let request = builder
+            .body(())
+            .map_err(|_| "transfer.collect candidate request invalid")?;
+        let mut ready = sender
+            .clone()
+            .ready()
+            .await
+            .map_err(|_| "transfer.collect candidate connection closed")?;
+        let (response, mut request_body) = ready
+            .send_request(request, false)
+            .map_err(|_| "transfer.collect candidate send failed")?;
+        let length = result.body_len();
+        let mut offset = 0_u64;
+        tokio::pin!(response);
+        if length == 0 {
+            request_body
+                .send_data(Bytes::new(), true)
+                .map_err(|_| "transfer.collect candidate finish failed")?;
+        }
+        while offset < length {
+            let wanted = (length - offset).min(FILE_DATA_APPLICATION_CHUNK_BYTES as u64) as usize;
+            request_body.reserve_capacity(wanted);
+            let available = tokio::select! {
+                early = &mut response => {
+                    let _ = early.map_err(|_| "transfer.collect candidate response failed")?;
+                    return Err("transfer.collect candidate rejected early");
+                },
+                available = std::future::poll_fn(|context| request_body.poll_capacity(context)) => available,
+            }
+            .ok_or("transfer.collect candidate flow control closed")?
+            .map_err(|_| "transfer.collect candidate flow control failed")?;
+            let sent = available.min(wanted);
+            if sent == 0 {
+                continue;
+            }
+            let bytes = result
+                .body_chunk(offset, sent)
+                .map_err(|_| "transfer.collect candidate chunk read failed")?;
+            offset += bytes.len() as u64;
+            request_body
+                .send_data(Bytes::from(bytes), offset == length)
+                .map_err(|_| "transfer.collect candidate chunk send failed")?;
+        }
+        let response = response
+            .await
+            .map_err(|_| "transfer.collect candidate response failed")?;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err("transfer.collect candidate upload rejected");
+        }
+        let mut response_body = response.into_body();
+        if response_body
+            .data()
+            .await
+            .transpose()
+            .map_err(|_| "transfer.collect candidate ack read failed")?
+            .is_some()
+        {
+            return Err("transfer.collect candidate non-empty ack rejected");
+        }
+        Ok(())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(120), attempt)
+        .await
+        .unwrap_or(Err("transfer.collect candidate upload timed out"))
+}
+
 /// Obsolete test-only compile stub for the deleted `/effects/image.build/input` route.
 #[cfg(test)]
 async fn fetch_image_build_input(
@@ -2569,6 +3015,7 @@ async fn fetch_image_build_input(
 }
 
 /// Polls and completely verifies the one raw `reference.import` response.
+#[cfg(test)]
 async fn poll_reference_import(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
@@ -2868,6 +3315,7 @@ async fn poll_reference_import(
 /// definitive response other than an empty `204`. Exact empty `503` image settlement deferral
 /// redelivers the same result once per second without ending the epoch. Callers retain a result for a successor rather
 /// than re-executing the accepted local effect.
+#[cfg(test)]
 pub async fn submit_effect_result(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
@@ -2974,6 +3422,7 @@ pub async fn submit_effect_result(
 /// Returns `file export result delivery uncertain` only when a successor may
 /// resend the unchanged retained tuple. Any received non-204 status is a
 /// definitive rejection and must not be retried.
+#[cfg(test)]
 pub async fn submit_file_export_result(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
@@ -3098,6 +3547,7 @@ pub async fn submit_file_export_result(
 ///
 /// A reconnect failure leaves collection delivery unknown; the successor polls
 /// for a new Core request. Any received non-204 status is a definitive rejection.
+#[cfg(test)]
 pub async fn submit_workspace_collect_result(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
@@ -3347,6 +3797,7 @@ fn decode_hex(byte: u8) -> Result<u8, &'static str> {
 ///
 /// Failures carry the received status, if any, and a fixed non-secret reason;
 /// response-body failure must not erase headers already received.
+#[cfg(test)]
 async fn send_effect_request(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
@@ -3397,6 +3848,7 @@ async fn send_effect_request(
 }
 
 /// Collects a complete control response using the existing in-flight byte limit.
+#[cfg(test)]
 async fn collect_effect_response_body(
     status: StatusCode,
     mut response_body: h2::RecvStream,

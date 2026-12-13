@@ -58,6 +58,7 @@ const receipt = Promise.withResolvers<string>();
 const receiptId = 'd'.repeat(64);
 const dispatch = createProductionNanoHostSessionDispatch({
   coreDb,
+  nativeStorage,
   sessionAuthority,
   // One synthetic recovery key, absent from the real Host receipt store.
   async readCreateReceiptRecovery({ currentPhysicalEpoch, budget, seen }) {
@@ -113,33 +114,22 @@ let readyAtResult: boolean | undefined;
 const server = createServer((request, response) => {
   const path = request.url.slice('/api/nanohost/transport/'.length);
   const arrived = performance.now();
-  if (path === 'effects/image.acquire/result') {
-    results++;
-    const target = readTarget(identityId);
-    assert.equal(target.state, 'ready');
-    readyAtResult = target.value?.ready;
-  }
   response.once('finish', () => {
     const status = response.statusCode;
     if (path === 'session/readiness' && status === 204) {
       admissions++;
       ready.resolve();
     }
-    if (path === 'effects/image.acquire' && status === 200) {
-      commands++;
-      if (!started) started = lastPoll = performance.now();
-    }
-    if (!started || elapsedMs || arrived < started) return;
-    if (path === 'effects/image.acquire/result') {
-      elapsedMs = arrived - started;
-      maxGapMs = Math.max(maxGapMs, arrived - lastPoll);
-      result.resolve(status);
-    } else if (path === 'receipts/poll' && status < 300) {
+    if (path === 'objects/exchange' && status === 200) {
+      if (!started) {
+        commands++;
+        started = lastPoll = performance.now();
+      } else {
+        polls++;
+        maxGapMs = Math.max(maxGapMs, arrived - lastPoll);
+        lastPoll = Math.max(arrived, lastPoll);
+      }
       receipts++;
-    } else if (/^effects\/[^/]+$/.test(path) && status < 300) {
-      polls++;
-      maxGapMs = Math.max(maxGapMs, arrived - lastPoll);
-      lastPoll = Math.max(arrived, lastPoll);
     }
   });
   void listener(request, response);
@@ -168,7 +158,15 @@ const preparation = effects
     },
   })
   .then(
-    (image) => (image.imageDigest === digest ? 'prepared' : 'wrong-digest'),
+    (image) => {
+      results++;
+      const target = readTarget(identityId);
+      assert.equal(target.state, 'ready');
+      readyAtResult = target.value?.ready;
+      elapsedMs = performance.now() - started;
+      result.resolve(204);
+      return image.imageDigest === digest ? 'prepared' : 'wrong-digest';
+    },
     (err) => {
       result.reject(err);
       return 'rejected';
@@ -180,17 +178,14 @@ const stop = manifest
   .then(async () => {
     gated = performance.now();
     const sibling = 'sbxi_00000000-0000-7000-8000-000000000001';
-    const proof = await dispatch.effect({
-      kind: 'sandbox.delete',
-      requestId: 'b'.repeat(64),
-      beforeDelivery: () => () => {},
-      input: {
-        sandboxId: sibling,
-        incarnationId: sibling,
-        backendSessionId: sibling,
-        leaseId: allocateEntityId('attempt'),
-        packageSnapshotId: 'package_sibling',
-      },
+    const target = readTarget(identityId);
+    const originPhysicalEpoch =
+      target.state === 'ready' && target.value?.physicalEpoch ? target.value.physicalEpoch : '';
+    const proof = await dispatch.objectExchange.stopSandboxObject({
+      incarnationId: sibling,
+      sandboxId: sibling,
+      deleteRequestId: 'b'.repeat(64),
+      originPhysicalEpoch,
     });
     stopMs = performance.now() - gated;
     assert(proof && typeof proof === 'object' && 'state' in proof);

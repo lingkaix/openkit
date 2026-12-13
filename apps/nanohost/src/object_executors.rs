@@ -8,13 +8,15 @@ use crate::credential_carrier;
 use crate::epoch_coordinator::{
     EpochCoordinator, ImageExecutorHandle, ReservedCreate, StopIncarnationError,
 };
+use crate::file_transfer;
 use crate::host_kernel::{ExecutorOutcome, KernelAction, KernelEvent};
 use crate::image_acquisition::BuildDefinition;
 use crate::nanocore_session;
 use crate::object_contract::{
     FailureResidue, HostImageObjectSpec, HostObjectAbsenceProof, HostObjectKind,
-    HostSandboxObjectSpec, HostStorageOperation, parse_image_spec, parse_sandbox_spec,
-    parse_storage_spec,
+    HostSandboxObjectSpec, HostStorageOperation, HostTransferCollectMode, HostTransferExportPresence,
+    HostTransferExportPurpose, HostTransferObjectSpec, parse_image_spec, parse_sandbox_spec,
+    parse_storage_spec, parse_transfer_spec,
 };
 use crate::openshell_address;
 use crate::openshell_client::{LifecycleEffectKind, LifecycleEffectRequest, WorkerBootstrapRequest};
@@ -24,12 +26,16 @@ use crate::receipt_store::{
     self, CreateAdmission, CreateOutcome, ReceiptStore, StopAdmission, StorageEvidence,
     outcome_digest,
 };
+use crate::sandbox_bridge::{
+    FILE_EFFECT_MAX_BYTES, FileEffectKind, FileEffectPresence, FileEffectRequest,
+};
+use crate::workspace_collect::{self, WorkspaceCollectDelivery};
 use bytes::Bytes;
 use openshell_sdk::SandboxSpec;
 use openshell_sdk::raw::proto::SandboxPolicy;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -41,6 +47,7 @@ pub struct ObjectExecutorRuntime {
     coordinator: Arc<Mutex<EpochCoordinator>>,
     receipt_store: Arc<Mutex<ReceiptStore>>,
     physical_epoch: String,
+    file_staging_root: PathBuf,
     event_tx: mpsc::UnboundedSender<KernelEvent>,
     event_rx: mpsc::UnboundedReceiver<KernelEvent>,
     cancels: HashMap<String, (Arc<AtomicBool>, Arc<Notify>)>,
@@ -53,6 +60,7 @@ impl ObjectExecutorRuntime {
         coordinator: Arc<Mutex<EpochCoordinator>>,
         receipt_store: Arc<Mutex<ReceiptStore>>,
         physical_epoch: String,
+        file_staging_root: PathBuf,
     ) -> Self {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         Self {
@@ -60,6 +68,7 @@ impl ObjectExecutorRuntime {
             coordinator,
             receipt_store,
             physical_epoch,
+            file_staging_root,
             event_tx,
             event_rx,
             cancels: HashMap::new(),
@@ -126,17 +135,14 @@ impl ObjectExecutorRuntime {
                         self.spawn_storage_object(id, spec, attempt, cancelled);
                     }
                     HostObjectKind::Transfer => {
-                        let tx = self.event_tx.clone();
-                        let _ = tx.send(KernelEvent::ExecutorFinished {
+                        self.spawn_transfer_object(
                             id,
+                            spec,
                             attempt,
-                            outcome: ExecutorOutcome::Failed {
-                                cause: "object kind not yet enabled in this sprint push"
-                                    .to_string(),
-                                residue: FailureResidue::None,
-                                detail: None,
-                            },
-                        });
+                            cancelled,
+                            authority.map(str::to_string),
+                            sender.cloned(),
+                        );
                     }
                 }
             }
@@ -297,6 +303,49 @@ impl ObjectExecutorRuntime {
                             ExecutorOutcome::Succeeded { result }
                         }
                     }
+                }
+            };
+            let _ = tx.send(KernelEvent::ExecutorFinished {
+                id,
+                attempt,
+                outcome,
+            });
+        });
+    }
+
+    fn spawn_transfer_object(
+        &self,
+        id: String,
+        raw_spec: Value,
+        attempt: u64,
+        cancelled: Arc<AtomicBool>,
+        authority: Option<String>,
+        sender: Option<h2::client::SendRequest<Bytes>>,
+    ) {
+        let tx = self.event_tx.clone();
+        let coordinator = Arc::clone(&self.coordinator);
+        let staging_root = self.file_staging_root.clone();
+        tokio::spawn(async move {
+            let outcome = match parse_transfer_spec(&raw_spec) {
+                Err(reason) => ExecutorOutcome::Failed {
+                    cause: reason.to_string(),
+                    residue: FailureResidue::None,
+                    detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
+                },
+                Ok(_) if cancelled.load(Ordering::SeqCst) => ExecutorOutcome::Absent {
+                    proof: HostObjectAbsenceProof::NeverStarted,
+                },
+                Ok(spec) => {
+                    run_transfer_object(
+                        &id,
+                        spec,
+                        coordinator,
+                        staging_root,
+                        authority,
+                        sender,
+                        cancelled,
+                    )
+                    .await
                 }
             };
             let _ = tx.send(KernelEvent::ExecutorFinished {
@@ -1459,5 +1508,437 @@ async fn run_image_inspect(
             inspection: "retry_inspect".to_string(),
             detail: None,
         },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_transfer_object(
+    object_id: &str,
+    spec: HostTransferObjectSpec,
+    coordinator: Arc<Mutex<EpochCoordinator>>,
+    staging_root: PathBuf,
+    authority: Option<String>,
+    sender: Option<h2::client::SendRequest<Bytes>>,
+    cancelled: Arc<AtomicBool>,
+) -> ExecutorOutcome {
+    match spec {
+        HostTransferObjectSpec::Import {
+            incarnation_id,
+            attachment_generation,
+            slot,
+            relative_path,
+            ..
+        } => {
+            let (Some(authority), Some(mut sender)) = (authority, sender) else {
+                return ExecutorOutcome::Failed {
+                    cause: "transfer.import session unavailable".to_string(),
+                    residue: FailureResidue::None,
+                    detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
+                };
+            };
+            let (file_data, provider_binding) = match nanocore_session::fetch_transfer_import_bytes(
+                &authority,
+                &mut sender,
+                object_id,
+                &staging_root,
+            )
+            .await
+            {
+                Ok(fetched) => fetched,
+                Err(reason) => {
+                    return ExecutorOutcome::Failed {
+                        cause: reason.to_string(),
+                        residue: FailureResidue::None,
+                        detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
+                    };
+                }
+            };
+            if cancelled.load(Ordering::SeqCst) {
+                return ExecutorOutcome::Absent {
+                    proof: HostObjectAbsenceProof::NeverStarted,
+                };
+            }
+            if file_data.incarnation_id != incarnation_id
+                || file_data.attachment_generation != attachment_generation
+                || file_data.slot != slot
+                || file_data.relative_path != PathBuf::from(&relative_path)
+            {
+                return ExecutorOutcome::Failed {
+                    cause: "transfer.import stream metadata disagrees with spec".to_string(),
+                    residue: FailureResidue::None,
+                    detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
+                };
+            }
+            let obj_id = object_id.to_string();
+            let result = tokio::task::spawn_blocking(move || {
+                let mut coordinator = coordinator.blocking_lock();
+                let sandbox = coordinator
+                    .prove_incarnation(
+                        &file_data.incarnation_id,
+                        Some(file_data.attachment_generation),
+                    )
+                    .map_err(|_| "reference.import attachment binding refused")?
+                    .clone();
+                if let Some(metadata) = provider_binding {
+                    coordinator.import_static_provider(
+                        &sandbox,
+                        &obj_id,
+                        &file_data.relative_path,
+                        &file_data.entry,
+                        &metadata,
+                    )
+                } else {
+                    let carriage = coordinator.import_reference(
+                        &sandbox,
+                        &obj_id,
+                        &file_data.slot,
+                        &file_data.relative_path,
+                        &file_data.entry,
+                    )?;
+                    let mut out = serde_json::json!({
+                        "byteLength": carriage.byte_length(),
+                        "reference": carriage.complete()?,
+                    });
+                    if matches!(
+                        file_data.slot.as_str(),
+                        "runtime-credential" | "runtime-credential-replace"
+                    ) {
+                        out["credentialProtection"] = serde_json::json!({
+                            "ephemeral": true,
+                            "outsideRetainedStorage": true,
+                            "excludedFromCapture": true,
+                            "excludedFromExport": true
+                        });
+                    }
+                    Ok(out)
+                }
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => ExecutorOutcome::Succeeded { result: value },
+                Ok(Err(reason)) => ExecutorOutcome::Failed {
+                    cause: reason.to_string(),
+                    residue: FailureResidue::Unknown,
+                    detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
+                },
+                Err(_) => ExecutorOutcome::Unknown {
+                    what: "transfer.import worker task panicked".to_string(),
+                    inspection: "inspect_sandbox_state".to_string(),
+                    detail: None,
+                },
+            }
+        }
+        HostTransferObjectSpec::Export {
+            incarnation_id,
+            sandbox_id,
+            slot,
+            relative_path,
+            presence,
+            purpose,
+            max_byte_length,
+            terminal_barrier_proved,
+            final_status_accepted,
+            submission_request_id,
+            turn_id,
+            launch_id,
+            package_snapshot_id,
+            lease_id,
+            backend_session_id,
+        } => {
+            let live = purpose == HostTransferExportPurpose::ArtifactSubmission;
+            let presence = match presence {
+                HostTransferExportPresence::Required => FileEffectPresence::Required,
+                HostTransferExportPresence::Optional => FileEffectPresence::Optional,
+            };
+            if max_byte_length == 0 || max_byte_length > file_transfer::FILE_BYTES + 1 {
+                return ExecutorOutcome::Failed {
+                    cause: "file.export maximum invalid".to_string(),
+                    residue: FailureResidue::None,
+                    detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
+                };
+            }
+            if live
+                && (presence != FileEffectPresence::Optional
+                    || [
+                        submission_request_id.as_deref(),
+                        turn_id.as_deref(),
+                        launch_id.as_deref(),
+                        package_snapshot_id.as_deref(),
+                        lease_id.as_deref(),
+                        backend_session_id.as_deref(),
+                    ]
+                    .iter()
+                    .any(|v| v.is_none_or(str::is_empty))
+                    || terminal_barrier_proved.is_some()
+                    || final_status_accepted.is_some())
+            {
+                return ExecutorOutcome::Failed {
+                    cause: "file.export live admission invalid".to_string(),
+                    residue: FailureResidue::None,
+                    detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
+                };
+            }
+            if !live && max_byte_length != FILE_EFFECT_MAX_BYTES {
+                return ExecutorOutcome::Failed {
+                    cause: "file.export terminal maximum invalid".to_string(),
+                    residue: FailureResidue::None,
+                    detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
+                };
+            }
+            let obj_id = object_id.to_string();
+            let slot_clone = slot.clone();
+            let rel_clone = relative_path.clone();
+            enum LocalExportOutcome {
+                Retained(crate::sandbox_bridge::RetainedExportResult),
+                Absent,
+                Refused(&'static str),
+            }
+            let exported = tokio::task::spawn_blocking(move || {
+                let mut coordinator = coordinator.blocking_lock();
+                let proved = coordinator
+                    .prove_incarnation(&incarnation_id, None)
+                    .is_ok_and(|sandbox| sandbox.name == sandbox_id);
+                if !proved {
+                    return Ok(LocalExportOutcome::Refused("binding_conflict"));
+                }
+                let request = FileEffectRequest {
+                    artifact_submission: live,
+                    request_id: obj_id,
+                    sandbox_id,
+                    slot: slot_clone,
+                    relative_path: PathBuf::from(&rel_clone),
+                    sha256: String::new(),
+                    byte_length: max_byte_length,
+                    kind: FileEffectKind::ExportFile,
+                    presence,
+                };
+                match coordinator.export_file(
+                    &request,
+                    terminal_barrier_proved.unwrap_or(false),
+                    final_status_accepted.unwrap_or(false),
+                ) {
+                    Ok(Some(retained)) => Ok(LocalExportOutcome::Retained(retained)),
+                    Ok(None) => Ok(LocalExportOutcome::Absent),
+                    Err("artifact_file_not_regular") if live => {
+                        Ok(LocalExportOutcome::Refused("artifact_file_not_regular"))
+                    }
+                    Err(error) => Err(error),
+                }
+            })
+            .await;
+            match exported {
+                Ok(Ok(LocalExportOutcome::Absent)) => ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({ "state": "absent" }),
+                },
+                Ok(Ok(LocalExportOutcome::Refused(reason_code))) => ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({ "state": "refused", "reasonCode": reason_code }),
+                },
+                Ok(Ok(LocalExportOutcome::Retained(retained))) => {
+                    if cancelled.load(Ordering::SeqCst) {
+                        return ExecutorOutcome::Failed {
+                            cause: "transfer.export cancelled before upload".to_string(),
+                            residue: FailureResidue::None,
+                            detail: None,
+                        };
+                    }
+                    let (Some(authority), Some(mut sender)) = (authority, sender) else {
+                        return ExecutorOutcome::Failed {
+                            cause: "transfer.export session unavailable".to_string(),
+                            residue: FailureResidue::None,
+                            detail: None,
+                        };
+                    };
+                    match nanocore_session::upload_transfer_export_bytes(
+                        &authority,
+                        &mut sender,
+                        object_id,
+                        max_byte_length,
+                        &retained,
+                    )
+                    .await
+                    {
+                        Ok(()) => ExecutorOutcome::Succeeded {
+                            result: serde_json::json!({
+                                "state": "exported",
+                                "byteLength": retained.byte_length(),
+                                "sha256": retained.sha256(),
+                                "relativePath": relative_path,
+                                "slot": slot,
+                            }),
+                        },
+                        Err(reason) => ExecutorOutcome::Failed {
+                            cause: reason.to_string(),
+                            residue: FailureResidue::None,
+                            detail: None,
+                        },
+                    }
+                }
+                Ok(Err(reason)) => ExecutorOutcome::Failed {
+                    cause: reason.to_string(),
+                    residue: FailureResidue::None,
+                    detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
+                },
+                Err(_) => ExecutorOutcome::Unknown {
+                    what: "transfer.export worker task panicked".to_string(),
+                    inspection: "retry_export".to_string(),
+                    detail: None,
+                },
+            }
+        }
+        HostTransferObjectSpec::Collect {
+            incarnation_id: _,
+            sandbox_id,
+            mode,
+            storage_ref,
+            scope_digest,
+            attachment_generation,
+            work_slot,
+            collection_id,
+            accepted_base,
+            last_captured,
+            has_credential_checks,
+            attempt_nonce: _,
+            extra_command,
+        } => {
+            let check_values = if has_credential_checks {
+                let (Some(auth), Some(snd)) = (&authority, &sender) else {
+                    return ExecutorOutcome::Failed {
+                        cause: "transfer.collect checks session unavailable".to_string(),
+                        residue: FailureResidue::None,
+                        detail: None,
+                    };
+                };
+                let mut snd_clone = snd.clone();
+                match nanocore_session::fetch_transfer_collect_checks(auth, &mut snd_clone, object_id)
+                    .await
+                {
+                    Ok(values) => values,
+                    Err(reason) => {
+                        return ExecutorOutcome::Failed {
+                            cause: reason.to_string(),
+                            residue: FailureResidue::None,
+                            detail: None,
+                        };
+                    }
+                }
+            } else {
+                serde_json::json!({ "runtimeEnv": [], "loopbackDigests": [] })
+            };
+            if cancelled.load(Ordering::SeqCst) {
+                return ExecutorOutcome::Absent {
+                    proof: HostObjectAbsenceProof::NeverStarted,
+                };
+            }
+            let mut collect_input = serde_json::json!({
+                "requestId": object_id,
+                "storageRef": storage_ref,
+                "scopeDigest": scope_digest,
+                "attachmentGeneration": attachment_generation,
+                "sandboxId": sandbox_id,
+                "workSlot": work_slot,
+                "collectionId": collection_id,
+                "mode": match mode {
+                    HostTransferCollectMode::Baseline => "baseline",
+                    HostTransferCollectMode::Capture => "capture",
+                },
+                "acceptedBase": accepted_base.unwrap_or(Value::Null),
+                "previousHead": last_captured.unwrap_or(Value::Null),
+                "checkValues": check_values,
+            });
+            if let Some(Value::Object(extra)) = extra_command
+                && let Value::Object(map) = &mut collect_input
+            {
+                for (k, v) in extra {
+                    map.entry(k).or_insert(v);
+                }
+            }
+            let validated_input = match serde_json::to_vec(&collect_input)
+                .map_err(|_| "workspace.collect command serialization failed")
+                .and_then(|bytes| workspace_collect::validate_collect_command(&bytes))
+            {
+                Ok(command) => command.input(),
+                Err(reason) => {
+                    return ExecutorOutcome::Failed {
+                        cause: reason.to_string(),
+                        residue: FailureResidue::None,
+                        detail: None,
+                    };
+                }
+            };
+            drop(collect_input);
+            let obj_id = object_id.to_string();
+            let collected = tokio::task::spawn_blocking(move || {
+                let mut coordinator = coordinator.blocking_lock();
+                // Ephemeral checkValues drop immediately when validated_input exits scope (R6).
+                workspace_collect::execute_collect(&mut coordinator, &obj_id, &validated_input)
+            })
+            .await;
+            match collected {
+                Ok(WorkspaceCollectDelivery::Json { body, .. }) => {
+                    match serde_json::from_slice::<Value>(&body) {
+                        Ok(result) => ExecutorOutcome::Succeeded { result },
+                        Err(_) => ExecutorOutcome::Failed {
+                            cause: "workspace.collect json outcome invalid".to_string(),
+                            residue: FailureResidue::None,
+                            detail: None,
+                        },
+                    }
+                }
+                Ok(delivery @ WorkspaceCollectDelivery::Candidate(_)) => {
+                    let (Some(authority), Some(mut sender)) = (authority, sender) else {
+                        return ExecutorOutcome::Failed {
+                            cause: "transfer.collect candidate session unavailable".to_string(),
+                            residue: FailureResidue::None,
+                            detail: None,
+                        };
+                    };
+                    match nanocore_session::upload_transfer_collect_candidate(
+                        &authority,
+                        &mut sender,
+                        object_id,
+                        &delivery,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            let WorkspaceCollectDelivery::Candidate(candidate) = delivery else {
+                                unreachable!();
+                            };
+                            ExecutorOutcome::Succeeded {
+                                result: serde_json::json!({
+                                    "requestId": candidate.request_id,
+                                    "outcome": "candidate",
+                                    "head": {
+                                        "tree": candidate.head.tree,
+                                        "manifest": candidate.head.manifest,
+                                    },
+                                    "previousHead": {
+                                        "tree": candidate.previous_head.tree,
+                                        "manifest": candidate.previous_head.manifest,
+                                    },
+                                    "acceptedBase": {
+                                        "tree": candidate.accepted_base.tree,
+                                        "manifest": candidate.accepted_base.manifest,
+                                    },
+                                    "unstable": candidate.unstable,
+                                    "byteLength": candidate.body.len(),
+                                    "sha256": candidate.body.digest(),
+                                }),
+                            }
+                        }
+                        Err(reason) => ExecutorOutcome::Failed {
+                            cause: reason.to_string(),
+                            residue: FailureResidue::None,
+                            detail: None,
+                        },
+                    }
+                }
+                Err(_) => ExecutorOutcome::Unknown {
+                    what: "transfer.collect worker task panicked".to_string(),
+                    inspection: "retry_collect".to_string(),
+                    detail: None,
+                },
+            }
+        }
     }
 }

@@ -3386,9 +3386,6 @@
       "apps/nanocore/src/storage/db.ts|openAdmittedWorkspaceReadDb": 1,
       "apps/nanocore/src/storage/db.ts|readWorkspaceLifecycle": 1
     },
-    "apps/nanocore/src/runtime/nanohost-effect-identity.ts": {
-      "apps/nanocore/src/runtime/nanohost-session-dispatch.ts|NanoHostEffectOperation": 1
-    },
     "apps/nanocore/src/runtime/nanohost-harness-records.ts": {
       "apps/nanocore/src/operation-contract.ts|HarnessLoginReplacement": 1,
       "apps/nanocore/src/runtime/harness-login-authority.ts|assertCurrentSchedulerRetirementSelection": 1,
@@ -3422,7 +3419,6 @@
     "apps/nanocore/src/runtime/nanohost-session-dispatch.ts": {
       "apps/nanocore/src/api-errors.ts|asApiError": 1,
       "apps/nanocore/src/auth/middleware.ts|AuthVariables": 1,
-      "apps/nanocore/src/operation-error.ts|OperationError": 1,
       "apps/nanocore/src/operation-error.ts|WorkerControlGatewayError": 1,
       "apps/nanocore/src/runtime/core-journal-owner.ts|publishCoreJournal": 1,
       "apps/nanocore/src/runtime/execution-journal.ts|CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION": 1,
@@ -3456,16 +3452,11 @@
       "apps/nanocore/src/runtime/worker-image-settlements.ts|readWorkerImageSettlement": 1,
       "apps/nanocore/src/runtime/worker-release-identity.ts|WorkerReleaseIncompatibleError": 1,
       "apps/nanocore/src/runtime/worker-release-identity.ts|requireMatchingWorkerReleaseIdentity": 1,
-      "apps/nanocore/src/runtime/workspace-collect-wire.ts|WorkspaceCollectCommandSchema": 1,
       "apps/nanocore/src/runtime/workspace-collect-wire.ts|WorkspaceSnapshotPairSchema": 1,
-      "apps/nanocore/src/runtime/workspace-collect-wire.ts|admitWorkspaceCollectJsonResult": 1,
       "apps/nanocore/src/runtime/workspace-collect-wire.ts|sameWorkspaceSnapshot": 1,
       "apps/nanocore/src/storage/control-store-worker-error.ts|ControlStoreWorkerError": 1,
       "apps/nanocore/src/storage/db.ts|CoreDb": 1,
-      "apps/nanocore/src/storage/storage-owner.ts|StorageResult": 1,
-      "apps/nanocore/src/telemetry.ts|captureTelemetryContext": 1,
-      "apps/nanocore/src/telemetry.ts|injectTelemetryContext": 1,
-      "apps/nanocore/src/telemetry.ts|recordNanoHostEffectAcceptance": 1
+      "apps/nanocore/src/storage/storage-owner.ts|StorageResult": 1
     },
     "apps/nanocore/src/runtime/native-environment.ts": {
       "apps/nanocore/src/runtime/agent-preparation-error.ts|DeterministicAgentPreparationError": 1,
@@ -9032,7 +9023,6 @@
       "apps/nanocore/src/runtime/worker-release-identity.ts": 1,
       "apps/nanocore/src/runtime/workspace-collect-wire.ts": 1,
       "apps/nanocore/src/storage/artifacts/file-admission.ts": 1,
-      "apps/nanocore/src/telemetry.ts": 1,
       "packages/storage/src/index.ts": 1
     },
     "apps/nanocore/src/runtime/native-environment.ts": {

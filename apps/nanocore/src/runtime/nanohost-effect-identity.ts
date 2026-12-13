@@ -3,7 +3,6 @@ import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { compareCodeUnits, nanoHostIncarnationIdFromBackendSessionId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { commandInputHash } from '../storage/control-store-input.js';
-import type { NanoHostEffectOperation } from './nanohost-session-dispatch.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 
 /** Standing Sandbox lifecycle operations owned by the `sandbox` object (compare.md Correction 1). */
@@ -25,7 +24,9 @@ export function isNanoHostSandboxObjectOperation(
 
 /** All fixed NanoHost operation names used for deterministic object and effect identity derivation. */
 export type NanoHostEffectIdentityOperation =
-  | NanoHostEffectOperation
+  | 'reference.import'
+  | 'file.export'
+  | 'workspace.collect'
   | 'image.acquire'
   | 'image.build'
   | 'image.inspect'

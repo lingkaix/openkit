@@ -1001,4 +1001,390 @@ describe('nanohost desired objects store and exchange', () => {
       coreDb.sqlite.close();
     }
   });
+
+  it('executes transfer reference.import for credentials with zero secrets in SQLite and zeroes live buffers (R6)', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const targetId = 'host-1';
+      const physicalConnection = {};
+      const readiness = {
+        targetId,
+        identityId: 'host-1',
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        nativeStorage: storage,
+      };
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: (conn) => {
+          if (conn !== physicalConnection) throw new Error('wrong connection');
+          return readiness;
+        },
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+
+      const incarnationId = 'sbxi_01950000-0000-7000-8000-0000000000aa';
+      const objectId = 'd'.repeat(64);
+      const secretText = 'fixture-ephemeral-credential-payload-999';
+      const secretBody = Buffer.from(secretText, 'utf8');
+      const secretDigest = `sha256:${createHash('sha256').update(secretBody).digest('hex')}`;
+      const providerBinding = {
+        providerName: 'openai',
+        secretRef: 'vault_secret_marker_xyz',
+      };
+
+      const importPromise = exchange.runTransferObject({
+        operation: 'reference.import',
+        objectId,
+        spec: {
+          operation: 'import',
+          incarnationId,
+          sandboxId: incarnationId,
+          attachmentGeneration: 1,
+          slot: 'runtime-credential',
+          relativePath: 'openai.json',
+          entryKind: 'file',
+          executable: false,
+          byteLength: secretBody.byteLength,
+          credentialSlot: true,
+          hasProviderBinding: true,
+        },
+        importPayload: {
+          entryKind: 'file',
+          executable: false,
+          byteLength: secretBody.byteLength,
+          sha256: secretDigest,
+          body: secretBody,
+          providerBinding,
+        },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      // Verify zero secrets, digests, or providerBinding entered SQLite desired objects or blobs (R6).
+      const dbAudit = storage.owner.read((sqlite) => {
+        const row = sqlite
+          .prepare(
+            'SELECT spec_json, settlement_meta_json FROM nanohost_desired_objects WHERE object_id = ?'
+          )
+          .get(objectId) as { spec_json: string; settlement_meta_json: string | null } | undefined;
+        const blobCount = (
+          sqlite.prepare('SELECT COUNT(*) AS c FROM nanohost_object_blobs').get() as { c: number }
+        ).c;
+        return { row, blobCount };
+      });
+      expect(dbAudit.state).toBe('ready');
+      if (dbAudit.state === 'ready') {
+        expect(dbAudit.value.blobCount).toBe(0);
+        const serialized = `${dbAudit.value.row?.spec_json ?? ''}${dbAudit.value.row?.settlement_meta_json ?? ''}`;
+        expect(serialized).not.toContain(secretText);
+        expect(serialized).not.toContain(secretDigest);
+        expect(serialized).not.toContain('vault_secret_marker_xyz');
+      }
+
+      // Host fetches live credential bytes over the object-bound bytes/import route.
+      let fetchedBody: Buffer | undefined;
+      let fetchedProvider: Readonly<Record<string, unknown>> | undefined;
+      await exchange.fetchTransferImportBytes(
+        physicalConnection,
+        new Request('http://local/api/nanohost/transport/objects/bytes/import', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ objectId }),
+        }),
+        () => {},
+        async (stream, commit) =>
+          commit(() => {
+            fetchedBody = stream.payload.body ? Buffer.from(stream.payload.body) : undefined;
+            fetchedProvider = stream.payload.providerBinding;
+          })
+      );
+      expect(fetchedBody?.toString('utf8')).toBe(secretText);
+      expect(fetchedProvider).toEqual(providerBinding);
+
+      // Host settles transfer.import -> Core returns result, advances want=forget, and wipes secret buffer.
+      const sync1 = await exchange.exchange(
+        physicalConnection,
+        new TextEncoder().encode(
+          JSON.stringify({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: TEST_EPOCH,
+              connectionGeneration: 1,
+              receiptStoreId: TEST_STORE,
+            },
+            seq: 1,
+            appliedRevision: 1,
+            health: { status: 'healthy', ownerReviewLagMs: 5 },
+            objects: [
+              {
+                id: objectId,
+                kind: 'transfer',
+                phase: 'succeeded',
+                attempt: 1,
+                result: {
+                  state: 'imported',
+                  reference: `sandbox://${incarnationId}/runtime-credential/openai.json`,
+                  byteLength: secretBody.byteLength,
+                  credentialProtection: {
+                    ephemeral: true,
+                    outsideRetainedStorage: true,
+                    excludedFromCapture: true,
+                    excludedFromExport: true,
+                  },
+                },
+              },
+            ],
+          })
+        )
+      );
+      expect(sync1.objects[0]).toMatchObject({ id: objectId, want: 'forget' });
+      expect(await importPromise).toMatchObject({
+        state: 'imported',
+        reference: `sandbox://${incarnationId}/runtime-credential/openai.json`,
+        byteLength: secretBody.byteLength,
+      });
+      // Secret buffer must be zeroed after completion.
+      expect(secretBody.every((byte) => byte === 0)).toBe(true);
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('executes transfer file.export and workspace.collect with object-bound byte streams and zero secret check persistence', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const targetId = 'host-1';
+      const physicalConnection = {};
+      const readiness = {
+        targetId,
+        identityId: 'host-1',
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        nativeStorage: storage,
+      };
+      const head = { tree: '1'.repeat(40), manifest: '2'.repeat(40) };
+      const previousHead = { tree: '3'.repeat(40), manifest: '4'.repeat(40) };
+      const acceptedBase = { tree: '5'.repeat(40), manifest: '6'.repeat(40) };
+      const exportBytes = Buffer.from('{"event":"completed"}\n', 'utf8');
+      const exportDigest = `sha256:${createHash('sha256').update(exportBytes).digest('hex')}`;
+      const collectArchive = Buffer.from('candidate-diff-bytes', 'utf8');
+      const collectDigest = `sha256:${createHash('sha256').update(collectArchive).digest('hex')}`;
+
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: (conn) => {
+          if (conn !== physicalConnection) throw new Error('wrong connection');
+          return readiness;
+        },
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        stageTransferExport: async (spec, objectId) => ({
+          stagingPath: `/tmp/staged-export-${objectId}`,
+          byteLength: exportBytes.byteLength,
+          sha256: exportDigest,
+          relativePath: spec.relativePath,
+          slot: spec.slot,
+        }),
+        stageTransferCollectCandidate: async (_spec, objectId) => ({
+          stagingPath: `/tmp/staged-collect-${objectId}`,
+          byteLength: collectArchive.byteLength,
+          sha256: collectDigest,
+          head,
+          previousHead,
+          acceptedBase,
+          unstable: false,
+        }),
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+
+      const incarnationId = 'sbxi_01950000-0000-7000-8000-0000000000bb';
+      const exportId = 'e'.repeat(64);
+      const collectId = 'f'.repeat(64);
+      const secretEnvValue = 'SECRET_API_KEY_VALUE_DO_NOT_PERSIST';
+
+      const exportPromise = exchange.runTransferObject({
+        operation: 'file.export',
+        objectId: exportId,
+        spec: {
+          operation: 'export',
+          incarnationId,
+          sandboxId: incarnationId,
+          slot: 'capture',
+          relativePath: 'events.jsonl',
+          presence: 'required',
+          purpose: 'terminal',
+          maxByteLength: 256 * 1024 * 1024,
+          terminalBarrierProved: true,
+        },
+      });
+      const collectPromise = exchange.runTransferObject({
+        operation: 'workspace.collect',
+        objectId: collectId,
+        spec: {
+          operation: 'collect',
+          incarnationId,
+          sandboxId: incarnationId,
+          mode: 'capture',
+          storageRef: 'wst_collect',
+          scopeDigest: TEST_DIGEST,
+          attachmentGeneration: 1,
+          workSlot: 'default',
+          collectionId: 'col_1',
+          acceptedBase,
+          lastCaptured: previousHead,
+          hasCredentialChecks: true,
+          attemptNonce: 'att_collect',
+        },
+        collectChecks: {
+          runtimeEnv: [secretEnvValue],
+          loopbackDigests: ['a'.repeat(64)],
+        },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      // Verify collectChecks never entered durable SQLite spec_json (R6).
+      const collectRow = storage.owner.read(
+        (sqlite) =>
+          sqlite
+            .prepare('SELECT spec_json FROM nanohost_desired_objects WHERE object_id = ?')
+            .get(collectId) as { spec_json: string } | undefined
+      );
+      expect(collectRow.state).toBe('ready');
+      if (collectRow.state === 'ready') {
+        expect(collectRow.value?.spec_json ?? '').not.toContain(secretEnvValue);
+      }
+
+      // Host fetches ephemeral collect-checks, uploads export bytes and collect candidate archive.
+      const checksResp = await exchange.fetchTransferCollectChecks(
+        physicalConnection,
+        new Request('http://local/api/nanohost/transport/objects/bytes/collect-checks', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ objectId: collectId }),
+        }),
+        () => {}
+      );
+      expect(checksResp).toEqual({
+        objectId: collectId,
+        checks: { runtimeEnv: [secretEnvValue], loopbackDigests: ['a'.repeat(64)] },
+      });
+
+      await exchange.receiveTransferExportBytes(
+        physicalConnection,
+        new Request('http://local/api/nanohost/transport/objects/bytes/export', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/octet-stream',
+            'x-openkit-object-id': exportId,
+            'x-openkit-request-id': exportId,
+          },
+          body: exportBytes,
+        })
+      );
+      await exchange.receiveTransferCollectCandidate(
+        physicalConnection,
+        new Request('http://local/api/nanohost/transport/objects/bytes/collect', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/octet-stream',
+            'x-openkit-object-id': collectId,
+            'x-openkit-request-id': collectId,
+          },
+          body: collectArchive,
+        })
+      );
+
+      // Host reports both Succeeded on Sync -> Core merges durable stagingPath and advances want=forget.
+      const sync1 = await exchange.exchange(
+        physicalConnection,
+        new TextEncoder().encode(
+          JSON.stringify({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: TEST_EPOCH,
+              connectionGeneration: 1,
+              receiptStoreId: TEST_STORE,
+            },
+            seq: 1,
+            appliedRevision: 2,
+            health: { status: 'healthy', ownerReviewLagMs: 5 },
+            objects: [
+              {
+                id: exportId,
+                kind: 'transfer',
+                phase: 'succeeded',
+                attempt: 1,
+                result: {
+                  state: 'exported',
+                  slot: 'capture',
+                  relativePath: 'events.jsonl',
+                  byteLength: exportBytes.byteLength,
+                  sha256: exportDigest,
+                },
+              },
+              {
+                id: collectId,
+                kind: 'transfer',
+                phase: 'succeeded',
+                attempt: 1,
+                result: {
+                  outcome: 'candidate',
+                  head,
+                  previousHead,
+                  acceptedBase,
+                  unstable: false,
+                  byteLength: collectArchive.byteLength,
+                  sha256: collectDigest,
+                },
+              },
+            ],
+          })
+        )
+      );
+      expect(sync1.objects.every((o) => o.want === 'forget')).toBe(true);
+      expect(await exportPromise).toMatchObject({
+        slot: 'capture',
+        relativePath: 'events.jsonl',
+        stagingPath: `/tmp/staged-export-${exportId}`,
+        byteLength: exportBytes.byteLength,
+        sha256: exportDigest,
+      });
+      expect(await collectPromise).toMatchObject({
+        outcome: 'candidate',
+        stagingPath: `/tmp/staged-collect-${collectId}`,
+        head,
+        previousHead,
+        acceptedBase,
+        unstable: false,
+        byteLength: collectArchive.byteLength,
+        sha256: collectDigest,
+      });
+      // Ephemeral collectChecks are discarded on settlement; refetching must fail closed (409).
+      await expect(
+        exchange.fetchTransferCollectChecks(
+          physicalConnection,
+          new Request('http://local/api/nanohost/transport/objects/bytes/collect-checks', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ objectId: collectId }),
+          }),
+          () => {}
+        )
+      ).rejects.toMatchObject({ status: 409 });
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
 });

@@ -15,7 +15,6 @@ import {
   canonicalJsonText,
   isEntityId,
   REFERENCE_IMPORT_SELECTOR_HEADERS,
-  SandboxAttachmentSelectorSchema,
 } from '@openkit/protocol';
 import {
   createPrivateTree,
@@ -28,11 +27,9 @@ import {
   HarnessResultEnvelopeReaderSchema,
   NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
 } from '@openkit/worker-protocol';
-import type { Context as TelemetryContext } from '@opentelemetry/api';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { Context, Hono } from 'hono';
-import { createScanner } from 'jsonc-parser';
 import { z } from 'zod';
 import { asApiError } from '../api-errors.js';
 import type { AuthVariables } from '../auth/middleware.js';
@@ -42,7 +39,7 @@ import {
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import { OperationError, WorkerControlGatewayError } from '../operation-error.js';
+import { WorkerControlGatewayError } from '../operation-error.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import type { CoreDb } from '../storage/db.js';
@@ -58,11 +55,6 @@ import {
   transitionAdmittedNanoHostRuntimeTarget,
 } from '../storage/nanohost-transport-owner.js';
 import type { StorageResult } from '../storage/storage-owner.js';
-import {
-  captureTelemetryContext,
-  injectTelemetryContext,
-  recordNanoHostEffectAcceptance,
-} from '../telemetry.js';
 import { publishCoreJournal } from './core-journal-owner.js';
 import {
   CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
@@ -99,6 +91,7 @@ import {
   type NanoHostExchangeReadiness,
   type NanoHostObjectExchange,
   NanoHostObjectExchangeError,
+  type NanoHostObjectTransferImportStream,
 } from './nanohost-object-exchange.js';
 import {
   getNanoHostRuntimeTarget,
@@ -122,13 +115,7 @@ import {
   requireMatchingWorkerReleaseIdentity,
   WorkerReleaseIncompatibleError,
 } from './worker-release-identity.js';
-
-import {
-  admitWorkspaceCollectJsonResult,
-  sameWorkspaceSnapshot,
-  WorkspaceCollectCommandSchema,
-  WorkspaceSnapshotPairSchema,
-} from './workspace-collect-wire.js';
+import { sameWorkspaceSnapshot, WorkspaceSnapshotPairSchema } from './workspace-collect-wire.js';
 
 const CONTROL_BODY_MAX_BYTES = 1024 * 1024;
 /** Exact outer-session inference request ceiling preserved from its semantic owner. */
@@ -142,8 +129,6 @@ const TERMINAL_FILE_MAX_BYTES = 256 * 1024 * 1024;
 const FILE_DATA_CHUNK_BYTES = 64 * 1024;
 /** Sole media type accepted on the two raw file-data directions. */
 const FILE_DATA_CONTENT_TYPE = 'application/octet-stream';
-const WORKSPACE_COLLECTION_POLL_MS = 240_000;
-const LIVE_FILE_EXPORT_WAIT_MS = 300_000;
 /** Failed H1 owner commits wait this long. An elapsed lease must not spin at 1 ms. */
 const HOST_LEASE_FAILURE_RETRY_MS = 1_000;
 /** Exact fixed metadata header names shared by import and export. */
@@ -198,46 +183,17 @@ function readHarnessPollProgress(value: Record<string, unknown>): Map<string, nu
   return progress;
 }
 
-/** Closed NanoHost-owned runtime effect vocabulary (legacy poll routes not yet migrated to objects). */
-export const NANO_HOST_EFFECT_OPERATIONS = [
-  'file.export',
-  'reference.import',
-  'workspace.collect',
-] as const;
-
-/** One fixed NanoHost-owned runtime effect operation. */
-export type NanoHostEffectOperation = (typeof NANO_HOST_EFFECT_OPERATIONS)[number];
-
-/** Definite local refusal of this exact effect before it enters the transport queue. */
+/** Definite local refusal of this exact effect before it enters the object exchange. */
 export class NanoHostEffectNotEnqueuedError extends Error {
   /** Creates a correlated refusal; timeouts and transport failures never use this proof. */
   public constructor(
     public readonly operation: string,
     public readonly requestId: string,
-    message = `NanoHost effect ${operation} already has a pending command.`
+    message = `NanoHost effect ${operation} was not admitted.`
   ) {
     super(message);
   }
 }
-
-/** Exact private command/result paths for the remaining legacy NanoHost effect vocabulary. */
-const NANO_HOST_EFFECT_PATHS = {
-  'workspace.collect': {
-    command: '/api/nanohost/transport/effects/workspace.collect',
-    result: '/api/nanohost/transport/effects/workspace.collect/result',
-  },
-  'file.export': {
-    command: '/api/nanohost/transport/effects/file.export',
-    result: '/api/nanohost/transport/effects/file.export/result',
-  },
-  'reference.import': {
-    command: '/api/nanohost/transport/effects/reference.import',
-    result: '/api/nanohost/transport/effects/reference.import/result',
-  },
-} as const satisfies Record<
-  NanoHostEffectOperation,
-  { readonly command: string; readonly result: string }
->;
 
 /** Route families carried by one authoritative NanoHost session. */
 export type NanoHostSessionRouteFamily = 'capability' | 'inference' | 'worker-control';
@@ -250,23 +206,17 @@ export interface NanoHostSessionRouteRequest {
   readonly path: string;
 }
 
-/** One NanoHost-owned runtime effect request. */
+/** Structural request shape used by modeled test-support doubles adapting onto `objectExchange`. */
 export interface NanoHostSessionEffectRequest {
-  /** Private claim authority for the first recovery cleanup and its exact continuation. */
   readonly cleanupCarriage?: NanoHostCleanupCarriage;
-  /** Prepares the original owner's proof and returns its synchronous first-write recheck. */
   readonly beforeDelivery?: (() => (() => void) | Promise<() => void>) | undefined;
-  /** Original wall deadline of the producer supplying the bounded wait signal. */
   readonly deliveryDeadlineUnixMs?: number;
-  /** Commits the actual owner's outcome and receipt obligation before receiver acknowledgement. */
   readonly consumeResult?:
     | ((result: Readonly<Record<string, unknown>>) => Promise<void>)
     | undefined;
-  /** Process-private live capture cancellation; never hashed or carried on the wire. */
   readonly signal?: AbortSignal | undefined;
   readonly input: Readonly<Record<string, unknown>>;
-  readonly kind: NanoHostEffectOperation | string;
-  /** Deterministic opaque effect identity produced from durable attempt lineage. */
+  readonly kind: string;
   readonly requestId?: string;
 }
 
@@ -310,8 +260,6 @@ export interface CreateNanoHostSessionDispatchInput {
 
   /** Shared Core disk reserve and all in-flight file-write capacity. */
   readonly fileAdmission?: FileStorageAdmission;
-  /** Optional direct handler used by lower-level dispatcher checks. */
-  readonly effectHandler?: (request: NanoHostSessionEffectRequest) => Promise<unknown>;
   /** Optional semantic-route handler used by the shared outer session. */
   readonly routeHandler?: (request: NanoHostSessionRouteRequest) => Promise<unknown>;
   /** Held until the retirement, cold-wake and maintenance-hold consumers are composed. */
@@ -374,15 +322,8 @@ function sameCleanupTarget(left: NanoHostCleanupTarget, right: NanoHostCleanupTa
   );
 }
 
-/** Runs the deciding owner reads before latching and writing in the same synchronous turn. */
+/** Runs the deciding owner reads before writing in the same synchronous turn. */
 type CommitEffectCarriage = (write: () => void) => Promise<boolean>;
-
-/** Prepares transport bytes before asking the dispatcher to commit an exact write. */
-type SendEffectCarriage<Command> = (
-  command: Command,
-  commit: CommitEffectCarriage,
-  signal: AbortSignal | undefined
-) => Promise<boolean>;
 
 /** Physical facts created only inside the authoritative native dispatch closure. */
 export interface NanoHostHarnessLoginPhysical {
@@ -399,7 +340,7 @@ export type NanoHostHarnessLoginHandler = (
   physical: NanoHostHarnessLoginPhysical
 ) => Promise<Response>;
 
-/** Authoritative NanoHost route and effect dispatcher. */
+/** Authoritative NanoHost transport revision 5 session dispatcher (object exchange + semantic routes). */
 export interface NanoHostSessionDispatch {
   /** Durable desired-object exchange engine (transport revision 5). */
   readonly objectExchange: NanoHostObjectExchange;
@@ -411,38 +352,6 @@ export interface NanoHostSessionDispatch {
   supportsHarnessLogin?(): boolean;
   /** Handles only the native private path, before ordinary public App forwarding. */
   harnessLogin?(physicalConnection: object, request: Request): Promise<Response>;
-  /** Queues one fixed NanoHost effect for the authoritative client to poll. */
-  effect(request: NanoHostSessionEffectRequest): Promise<unknown>;
-  /** Dispatches one already-carried effect after checking the physical connection. */
-  effect(physicalConnection: object, request: NanoHostSessionEffectRequest): Promise<unknown>;
-  /** Polls one fixed operation path on the authoritative physical connection. */
-  poll(
-    physicalConnection: object,
-    operation: NanoHostEffectOperation,
-    telemetryHeaders?: Record<string, string>,
-    recheckAdmission?: () => void,
-    send?: SendEffectCarriage<Readonly<Record<string, unknown>>>
-  ): Promise<Record<string, unknown> | null>;
-  /** Accepts one correlated success or exact typed failure on its fixed operation path. */
-  result(
-    physicalConnection: object,
-    operation: NanoHostEffectOperation,
-    result: Readonly<Record<string, unknown>>,
-    telemetryHeaders?: Headers,
-    signal?: AbortSignal
-  ): Promise<void>;
-  /** Accepts one raw correlated file export on its fixed result path. */
-  fileExportResult(physicalConnection: object, request: Request): Promise<void>;
-  /** Admits one candidate bound to the exact pending snapshot-chain command. */
-  workspaceCollectResult(physicalConnection: object, request: Request): Promise<void>;
-  /** Clears an unknown collection delivery and its private check values on the exact connection. */
-  beginWorkspaceCollectionDelivery?(
-    physicalConnection: object,
-    requestId?: string
-  ): {
-    abandon: () => void;
-    signal: AbortSignal | undefined;
-  };
   /**
    * Projects readiness for one exact authoritative native connection generation.
    *
@@ -466,136 +375,6 @@ export interface NanoHostSessionDispatch {
     integrationBindingRef: string,
     sandboxBindingRef: string
   ): Promise<void>;
-}
-
-/** One process-local pending effect owned by the dispatcher. */
-interface PendingNanoHostEffect {
-  readonly operation: NanoHostEffectOperation;
-  readonly preparingResultOnly?: true;
-  consumption?: NanoHostResultConsumption;
-  readonly cleanupTarget?: NanoHostCleanupTarget;
-  /** The cleanup right that admitted this command; a sealed incarnation rechecks it at delivery. */
-  readonly cleanupCarriage?: Pick<NanoHostCleanupCarriage, 'assertCurrent'>;
-  /** Original allowance, retained to distinguish an ended producer from a live one. */
-  readonly signal?: AbortSignal | undefined;
-  readonly deliveryDeadlineUnixMs?: number | undefined;
-  /** Dispatcher-owned collection or live capture wait, independent of timer scheduling. */
-  readonly deliveryDeadlineMonotonicMs?: number | undefined;
-  readonly beforeDelivery?: NanoHostSessionEffectRequest['beforeDelivery'];
-  readonly consumeResult?:
-    | ((result: Readonly<Record<string, unknown>>) => Promise<void>)
-    | undefined;
-  /** Initiating context captured at enqueue, outside exact command and result identity. */
-  readonly telemetryContext?: TelemetryContext | undefined;
-  /** Caller has left; accepted file results remain owned solely for verified disposal. */
-  fileExportAbandoned?: boolean;
-  fileExportWaitCleanup?: () => void;
-  collectionTimeout?: ReturnType<typeof setTimeout>;
-  collectionDeliveryStarted?: boolean;
-  collectionAbort?: AbortController | undefined;
-  acceptedConnection?: object;
-  acceptedGeneration?: number;
-  command: Readonly<Record<string, unknown>> | null;
-  reject: (error: Error) => void;
-  readonly requestId: string;
-  resolve: (result: unknown) => void;
-  accepted: boolean;
-  originPhysicalEpoch?: string;
-}
-
-type PendingNanoHostEffects = Map<string, PendingNanoHostEffect>;
-
-/** The fixed route and original request select one occurrence across all subjects. */
-function effectOccurrenceKey(operation: NanoHostEffectOperation, requestId: string): string {
-  return `${operation}:${requestId}`;
-}
-
-/** The wire still polls at most one command for a fixed operation. Recovery waiters carry no command. */
-function selectCommandEffect(
-  effects: PendingNanoHostEffects,
-  operation: NanoHostEffectOperation
-): PendingNanoHostEffect | undefined {
-  return [...effects.values()].find(
-    (pending) =>
-      pending.operation === operation && (!pending.preparingResultOnly || pending.command)
-  );
-}
-
-function effectOccurrenceIsReserved(effects: PendingNanoHostEffects, requestId: string): boolean {
-  return [...effects.values()].some((pending) => pending.requestId === requestId);
-}
-
-/** An exact receipt already entering its original consumer. */
-interface NanoHostResultConsumption {
-  readonly key: string;
-  readonly connection: object;
-  readonly done: Promise<void>;
-}
-
-/** Process-local correlation shared by one bounded result-only expectation set. */
-/** Per-connection transport delivery receipt for same-connection duplicate detection only; never cross-connection state truth. */
-interface NanoHostConnectionDeliveryReceipt {
-  readonly resultJson: string;
-  readonly fileResult?: NanoHostFileResultIdentity;
-}
-
-type SeenConnectionDeliveries = WeakMap<object, Map<string, NanoHostConnectionDeliveryReceipt>>;
-
-function getConnectionDeliveryReceipt(
-  seen: SeenConnectionDeliveries,
-  physicalConnection: object,
-  occurrenceKey: string
-): NanoHostConnectionDeliveryReceipt | undefined {
-  return seen.get(physicalConnection)?.get(occurrenceKey);
-}
-
-function settledFileExportKey(physicalEpoch: string, requestId: string): string {
-  return `${physicalEpoch}\u0000${requestId}`;
-}
-
-function findSettledFileExport(
-  settled: Map<string, NanoHostConnectionDeliveryReceipt>,
-  physicalEpoch: string,
-  requestId: string
-):
-  | { readonly receipt: NanoHostConnectionDeliveryReceipt; readonly sameEpoch: boolean }
-  | undefined {
-  const exact = settled.get(settledFileExportKey(physicalEpoch, requestId));
-  if (exact) return { receipt: exact, sameEpoch: true };
-  return undefined;
-}
-
-function dropSettledFileExportEpoch(
-  settled: Map<string, NanoHostConnectionDeliveryReceipt>,
-  physicalEpoch: string
-): void {
-  const prefix = `${physicalEpoch}\u0000`;
-  for (const key of settled.keys()) {
-    if (key.startsWith(prefix)) settled.delete(key);
-  }
-}
-
-function recordConnectionDeliveryReceipt(
-  seen: SeenConnectionDeliveries,
-  physicalConnection: object,
-  occurrenceKey: string,
-  receipt: NanoHostConnectionDeliveryReceipt,
-  settledFileExports?: Map<string, NanoHostConnectionDeliveryReceipt>,
-  physicalEpoch?: string
-): void {
-  let map = seen.get(physicalConnection);
-  if (!map) {
-    map = new Map();
-    seen.set(physicalConnection, map);
-  }
-  map.set(occurrenceKey, receipt);
-  const requestId = occurrenceKey.startsWith('file.export:')
-    ? occurrenceKey.slice('file.export:'.length)
-    : undefined;
-  if (requestId && physicalEpoch && settledFileExports) {
-    const settledKey = settledFileExportKey(physicalEpoch, requestId);
-    if (!settledFileExports.has(settledKey)) settledFileExports.set(settledKey, receipt);
-  }
 }
 
 /** Exact immutable identity of one completely verified raw file result. */
@@ -722,22 +501,15 @@ export function createProductionNanoHostSessionDispatch(
 }
 
 /**
- * Creates the direct outer-session dispatcher for existing semantic routes and NanoHost effects.
+ * Creates the direct outer-session dispatcher for transport revision 5 object exchange and semantic routes.
  *
  * @param input Existing handlers and session authority.
- * @param holdFirstCarriage Release hold on first sends, independent of results and fences.
  * @returns Fail-closed generation-bound dispatcher.
  */
 export function createNanoHostSessionDispatch(
-  input: CreateNanoHostSessionDispatchInput,
-  holdFirstCarriage = false
+  input: CreateNanoHostSessionDispatchInput
 ): NanoHostSessionDispatch {
-  const pendingEffects = new Map<string, PendingNanoHostEffect>();
-  const seenConnectionDeliveries: SeenConnectionDeliveries = new WeakMap();
-  const settledFileExports = new Map<string, NanoHostConnectionDeliveryReceipt>();
   const readyPhysicalConnections = new WeakMap<object, NanoHostPhysicalReadiness>();
-  // A completed poll distinguishes a live connection from a poll-first successor.
-  const completedEffectPollConnections = new WeakSet<object>();
   let currentReadiness: NanoHostPhysicalReadiness | null = null;
   const hostLeaseTtlMs = input.hostLeaseTtlMs ?? 60_000;
   let lastHostHeartbeatMonoMs = 0;
@@ -756,7 +528,6 @@ export function createNanoHostSessionDispatch(
         scheduleHostLeaseTimer(remaining(), armedObservedAt);
         return;
       }
-      const epochAtFire = currentReadiness?.physicalEpoch;
       const retryAfterFailure = () => {
         if (lastHostHeartbeatObservedAt !== armedObservedAt) return;
         scheduleHostLeaseTimer(HOST_LEASE_FAILURE_RETRY_MS, armedObservedAt);
@@ -787,9 +558,7 @@ export function createNanoHostSessionDispatch(
           }
           if (result.state !== 'ready') {
             retryAfterFailure();
-            return;
           }
-          if (epochAtFire) dropSettledFileExportEpoch(settledFileExports, epochAtFire);
         },
         () => retryAfterFailure()
       );
@@ -827,14 +596,6 @@ export function createNanoHostSessionDispatch(
       throw effectTransportError(409, 'NanoHost effect connection readiness changed.');
     }
     if (!durableTargetSelected) requireCurrentReadiness(readiness);
-  }
-
-  /** Rechecks current transport and the originally pinned receipt store together. */
-  function requireEffectReadiness(physicalConnection: object): NanoHostPhysicalReadiness {
-    const readiness = readyPhysicalConnections.get(physicalConnection);
-    if (!readiness) throw effectTransportError(409, 'NanoHost effect readiness is unavailable.');
-    assertCurrentCarriage(physicalConnection, readiness);
-    return readiness;
   }
 
   function toExchangeReadiness(readiness: NanoHostPhysicalReadiness): NanoHostExchangeReadiness {
@@ -1338,6 +1099,105 @@ export function createNanoHostSessionDispatch(
       }
       return readOpenCoreJournalReconcileSources(coreDb, targetId);
     },
+    async stageTransferExport(spec, objectId, request, assertCurrent) {
+      const metadata = readFileDataHeaders(request.headers);
+      if (
+        metadata.requestId !== objectId ||
+        metadata.slot !== spec.slot ||
+        metadata.relativePath !== spec.relativePath ||
+        (spec.purpose !== 'artifact-submission' && spec.terminalBarrierProved !== true)
+      ) {
+        throw effectTransportError(409, 'NanoHost transfer export metadata disagrees with spec.');
+      }
+      const maximum = readCanonicalByteLength(spec.maxByteLength);
+      if (metadata.byteLength > maximum) {
+        throw effectTransportError(413, 'NanoHost transfer export exceeds its bound.');
+      }
+      assertCurrent();
+      const staged = await stageFileExport(request, metadata, {
+        dataRoot: input.coreDb?.dataRoot,
+        admission: input.fileAdmission,
+      });
+      try {
+        assertCurrent();
+      } catch (error) {
+        await removePrivateTree(staged.directory);
+        throw error;
+      }
+      return {
+        stagingPath: staged.path,
+        byteLength: metadata.byteLength,
+        sha256: metadata.sha256,
+        relativePath: metadata.relativePath,
+        slot: metadata.slot,
+      };
+    },
+    async stageTransferCollectCandidate(spec, objectId, request, assertCurrent) {
+      const requestId = request.headers.get('x-openkit-request-id') ?? '';
+      const readPair = (name: string) => {
+        const wire = request.headers.get(name);
+        if (!wire || !/^[0-9a-f]{40} [0-9a-f]{40}$/.test(wire)) {
+          throw effectTransportError(400, 'Workspace collection snapshot header is invalid.');
+        }
+        const [tree, manifest] = wire.split(' ');
+        return WorkspaceSnapshotPairSchema.parse({ tree, manifest });
+      };
+      const head = readPair('x-openkit-head');
+      const previousHead = readPair('x-openkit-previous-head');
+      const acceptedBase = readPair('x-openkit-accepted-base');
+      const unstable = request.headers.get('x-openkit-unstable');
+      const byteLength = readCanonicalByteLengthText(
+        request.headers.get('x-openkit-byte-length') ?? ''
+      );
+      const sha256 = readSha256(request.headers.get('x-openkit-sha256'));
+      const expectedPrevious = spec.lastCaptured
+        ? WorkspaceSnapshotPairSchema.parse(spec.lastCaptured)
+        : null;
+      const expectedBase = spec.acceptedBase
+        ? WorkspaceSnapshotPairSchema.parse(spec.acceptedBase)
+        : null;
+      if (
+        request.headers.get('content-type') !== FILE_DATA_CONTENT_TYPE ||
+        requestId !== objectId ||
+        request.headers.get('content-length') !== String(byteLength) ||
+        byteLength === 0 ||
+        byteLength > TERMINAL_FILE_MAX_BYTES ||
+        (unstable !== 'true' && unstable !== 'false') ||
+        !expectedPrevious ||
+        !expectedBase ||
+        !sameWorkspaceSnapshot(previousHead, expectedPrevious) ||
+        !sameWorkspaceSnapshot(acceptedBase, expectedBase) ||
+        sameWorkspaceSnapshot(head, previousHead) ||
+        sameWorkspaceSnapshot(head, acceptedBase)
+      ) {
+        throw effectTransportError(409, 'Workspace collection candidate disagrees with spec.');
+      }
+      assertCurrent();
+      const staged = await stageFileExport(
+        request,
+        { byteLength, sha256 },
+        {
+          dataRoot: input.coreDb?.dataRoot,
+          admission: input.fileAdmission,
+          signal: request.signal,
+        }
+      );
+      try {
+        assertCurrent();
+      } catch (error) {
+        await removePrivateTree(staged.directory);
+        throw error;
+      }
+      return {
+        stagingPath: staged.path,
+        byteLength,
+        sha256,
+        head,
+        previousHead,
+        acceptedBase,
+        unstable: unstable === 'true',
+      };
+    },
     createNotEnqueuedError: (operation, objectId, message) =>
       new NanoHostEffectNotEnqueuedError(operation, objectId, message),
   });
@@ -1421,298 +1281,6 @@ export function createNanoHostSessionDispatch(
       }
       assertCurrent();
       return response;
-    },
-    effect(
-      requestOrConnection: object | NanoHostSessionEffectRequest,
-      carriedRequest?: NanoHostSessionEffectRequest
-    ) {
-      const effectPromise = (async () => {
-        if (carriedRequest) {
-          if (carriedRequest.cleanupCarriage)
-            throw new Error('NanoHost recovery cleanup requires the queued dispatcher.');
-          requireAuthoritativeSession(input.sessionAuthority, requestOrConnection);
-          requireEffectRequest(carriedRequest);
-          if (!input.effectHandler) {
-            throw new Error('NanoHost direct effect handler is not configured.');
-          }
-          return input.effectHandler(carriedRequest);
-        }
-
-        const request = requestOrConnection as NanoHostSessionEffectRequest;
-        const { operation, requestId } = requireEffectRequest(request);
-        const key = effectOccurrenceKey(operation, requestId);
-        if (
-          pendingEffects.size >= NANO_HOST_EFFECT_OPERATIONS.length ||
-          effectOccurrenceIsReserved(pendingEffects, requestId) ||
-          selectCommandEffect(pendingEffects, operation)
-        ) {
-          if (operation === 'file.export' && request.input.purpose === 'artifact-submission')
-            throw new OperationError(
-              'artifact_capture_busy',
-              'Another file capture is still in progress. Use a new request after it settles.',
-              409
-            );
-          throw new NanoHostEffectNotEnqueuedError(operation, requestId);
-        }
-        // Reserve before either the retained image lookup or Core intent can yield.
-        const preparing: PendingNanoHostEffect = {
-          operation,
-          requestId,
-          accepted: false,
-          command: null,
-          reject: () => {},
-          resolve: () => {},
-        };
-        pendingEffects.set(key, preparing);
-        const originalReadiness = currentReadiness;
-        try {
-          const liveFileExport =
-            operation === 'file.export' && request.input.purpose === 'artifact-submission';
-          if (
-            holdFirstCarriage &&
-            !(request.signal && Number.isFinite(request.deliveryDeadlineUnixMs)) &&
-            operation !== 'workspace.collect' &&
-            !liveFileExport
-          ) {
-            // These producers have no existing owner to end an undeliverable queue wait.
-            throw new NanoHostEffectNotEnqueuedError(
-              operation,
-              requestId,
-              'NanoHost effect first carriage is held.'
-            );
-          }
-          const { backendSessionId, sandboxId } = request.input;
-          if (
-            (backendSessionId !== undefined && !isEntityId('sbxi', backendSessionId)) ||
-            (sandboxId !== undefined &&
-              (!isEntityId('sbxi', sandboxId) ||
-                (backendSessionId !== undefined && backendSessionId !== sandboxId)))
-          )
-            throw effectTransportError(
-              400,
-              'NanoHost command requires the Core Sandbox incarnation.'
-            );
-          let command: Readonly<Record<string, unknown>>;
-          let deliveryDeadlineUnixMs = request.deliveryDeadlineUnixMs;
-          if (operation === 'reference.import') {
-            const file = requireReferenceImportCommand(request.input, requestId);
-            const providerExpiry = file.providerBinding?.expiresAtMs;
-            if (providerExpiry !== undefined)
-              deliveryDeadlineUnixMs = Math.min(deliveryDeadlineUnixMs ?? Infinity, providerExpiry);
-            command = file;
-          } else if (operation === 'workspace.collect') {
-            command = WorkspaceCollectCommandSchema.parse({ ...request.input, requestId });
-            if (Buffer.byteLength(JSON.stringify(command)) > 512 * 1024)
-              throw effectTransportError(413, 'Workspace collection command is too large.');
-          } else {
-            command = requireFileExportCommand(request.input, requestId);
-          }
-          const readiness = originalReadiness;
-          if (!readiness) {
-            throw new Error('NanoHost effect dispatch has no current physical Epoch authority.');
-          }
-          if (currentReadiness !== readiness || pendingEffects.get(key) !== preparing)
-            throw new NanoHostEffectNotEnqueuedError(operation, requestId);
-          const originPhysicalEpoch = requireCurrentReadiness(readiness);
-          if (
-            request.signal?.aborted ||
-            (deliveryDeadlineUnixMs !== undefined && deliveryDeadlineUnixMs <= Date.now())
-          ) {
-            throw new NanoHostEffectNotEnqueuedError(operation, requestId);
-          }
-          if (request.cleanupCarriage) {
-            throw new NanoHostEffectNotEnqueuedError(operation, requestId);
-          }
-          return new Promise<unknown>((resolve, reject) => {
-            const collectionAbort =
-              operation === 'workspace.collect' ? new AbortController() : undefined;
-            pendingEffects.set(key, {
-              operation,
-              telemetryContext: captureTelemetryContext(),
-              ...(collectionAbort ? { collectionAbort } : {}),
-              accepted: false,
-              signal: request.signal,
-              deliveryDeadlineUnixMs,
-              deliveryDeadlineMonotonicMs:
-                operation === 'workspace.collect'
-                  ? performance.now() + WORKSPACE_COLLECTION_POLL_MS
-                  : liveFileExport
-                    ? performance.now() + LIVE_FILE_EXPORT_WAIT_MS
-                    : undefined,
-              beforeDelivery: request.beforeDelivery,
-              consumeResult: request.consumeResult,
-              command,
-              originPhysicalEpoch,
-              reject,
-              requestId,
-              resolve,
-            });
-            if (liveFileExport) {
-              armLiveFileExportWait(pendingEffects, pendingEffects.get(key)!, request.signal);
-            } else if (request.signal) {
-              const pending = pendingEffects.get(key)!;
-              const abandon = () => {
-                if (pendingEffects.get(key) !== pending) return;
-                pending.collectionAbort?.abort();
-                const finish = async () => {
-                  if (!pending.accepted) {
-                    await removePendingEffectGroup(pendingEffects, operation, pending);
-                  }
-                  pending.reject(
-                    new Error(
-                      'NanoHost original effect allowance ended; outcome requires inspection.'
-                    )
-                  );
-                };
-                void finish().catch(() => pending.reject(new WorkerImageSettlementDeferred()));
-              };
-              pending.fileExportWaitCleanup = () =>
-                request.signal?.removeEventListener('abort', abandon);
-              request.signal.addEventListener('abort', abandon, { once: true });
-              if (request.signal.aborted) abandon();
-            }
-            if (operation === 'workspace.collect') {
-              // NanoHost owns the scan clock; Core bounds the pre-delivery wait by both fixed phase allowances.
-              armWorkspaceCollectionDeadline(
-                pendingEffects,
-                pendingEffects.get(key)!,
-                WORKSPACE_COLLECTION_POLL_MS
-              );
-            }
-          });
-        } finally {
-          if (pendingEffects.get(key) === preparing) pendingEffects.delete(key);
-        }
-      })();
-      void effectPromise.catch(() => undefined);
-      return effectPromise;
-    },
-
-    async poll(physicalConnection, operation, telemetryHeaders, recheckAdmission, send) {
-      requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
-      recheckAdmission?.();
-      const pollingReadiness = readyPhysicalConnections.get(physicalConnection);
-      if (!pollingReadiness) {
-        throw new Error('NanoHost physical connection has not completed durable readiness.');
-      }
-      const assertPoll = () => assertCurrentCarriage(physicalConnection, pollingReadiness, false);
-      const pollingPhysicalEpoch = requireCurrentReadiness(pollingReadiness);
-      const priorConnectionEffects = [...pendingEffects.values()].filter(
-        (candidate) =>
-          !(
-            candidate.operation === 'file.export' &&
-            candidate.originPhysicalEpoch !== undefined &&
-            candidate.originPhysicalEpoch === pollingPhysicalEpoch
-          ) &&
-          candidate.consumption?.connection !== physicalConnection &&
-          candidate.accepted &&
-          candidate.acceptedConnection !== physicalConnection
-      );
-      if (priorConnectionEffects.length > 0) {
-        const mutatingOutcomeUnknown = priorConnectionEffects.some(
-          (candidate) => !isConnectionEphemeralEffect(candidate.operation)
-        );
-        const unknown = effectTransportError(
-          409,
-          mutatingOutcomeUnknown
-            ? 'NanoHost accepted effect outcome is unknown; successor connection fenced.'
-            : 'NanoHost accepted effect outcome is unknown after connection replacement.'
-        );
-        for (const candidate of priorConnectionEffects) {
-          assertPoll();
-          const candidateOperation = candidate.operation;
-          if (
-            pendingEffects.get(effectOccurrenceKey(candidateOperation, candidate.requestId)) !==
-              candidate ||
-            candidate.consumption?.connection === physicalConnection
-          )
-            continue;
-          await removePendingEffectGroup(pendingEffects, candidateOperation, candidate);
-          assertPoll();
-          candidate.reject(unknown);
-        }
-      }
-      assertPoll();
-      const pending = selectCommandEffect(pendingEffects, operation);
-      if (!pending) {
-        completedEffectPollConnections.add(physicalConnection);
-        return null;
-      }
-      if (
-        pending.command &&
-        pending.originPhysicalEpoch !== undefined &&
-        pending.originPhysicalEpoch !== pollingPhysicalEpoch
-      ) {
-        await removePendingEffectGroup(pendingEffects, operation, pending);
-        pending.reject(
-          new Error('NanoHost queued effect origin physical Epoch is no longer current.')
-        );
-        completedEffectPollConnections.add(physicalConnection);
-        return null;
-      }
-      if (pending.accepted || !pending.command || holdFirstCarriage) {
-        completedEffectPollConnections.add(physicalConnection);
-        return null;
-      }
-      const originalCommand = pending.command;
-      const requestId = pending.requestId;
-      const commit: CommitEffectCarriage = async (write) => {
-        let assertOwner: (() => void) | undefined;
-        try {
-          assertOwner = await pending.beforeDelivery?.();
-        } catch (cause) {
-          // Reject only this unaccepted command. It must never become deliverable on a later poll.
-          if (
-            pendingEffects.get(effectOccurrenceKey(operation, pending.requestId)) === pending &&
-            !pending.accepted
-          ) {
-            await removePendingEffectGroup(pendingEffects, operation, pending);
-            pending.reject(
-              cause instanceof Error
-                ? cause
-                : new Error('Effect delivery authority is unavailable.')
-            );
-          }
-          throw cause;
-        }
-        if (send && !assertOwner)
-          throw effectTransportError(
-            409,
-            'NanoHost effect first-write owner proof is unavailable.'
-          );
-        if (
-          pendingEffects.get(effectOccurrenceKey(operation, pending.requestId)) !== pending ||
-          pending.accepted ||
-          pending.requestId !== requestId ||
-          pending.command !== originalCommand
-        )
-          return false;
-        assertPoll();
-        recheckAdmission?.();
-        try {
-          assertOwner?.();
-        } catch (cause) {
-          await removePendingEffectGroup(pendingEffects, operation, pending);
-          pending.reject(
-            cause instanceof Error ? cause : new Error('Effect owner refused delivery.')
-          );
-          throw cause;
-        }
-        if (!effectAllowanceIsLive(pending)) return false;
-        // Set acceptance before the write. A failed native write can leave delivery uncertain.
-        pending.accepted = true;
-        pending.acceptedConnection = physicalConnection;
-        pending.acceptedGeneration = pollingReadiness.connectionGeneration;
-        completedEffectPollConnections.add(physicalConnection);
-        write();
-        return true;
-      };
-      const command = { ...originalCommand };
-      if (telemetryHeaders) {
-        injectTelemetryContext(pending.telemetryContext, telemetryHeaders);
-      }
-      const accepted = send ? await send(command, commit, pending.signal) : await commit(() => {});
-      return accepted ? command : null;
     },
 
     armBootLeaseTimer(runtimeTarget, bootObservedAt) {
@@ -1823,60 +1391,9 @@ export function createNanoHostSessionDispatch(
       requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
       requireCurrentReadiness(acceptedReadiness);
       readyPhysicalConnections.set(physicalConnection, acceptedReadiness);
-      const previousEpoch = currentReadiness?.physicalEpoch;
-      if (previousEpoch && previousEpoch !== physicalEpoch) {
-        dropSettledFileExportEpoch(settledFileExports, previousEpoch);
-      }
       currentReadiness = acceptedReadiness;
       await objectExchange.reconcileDurableDesiredObjects(runtimeTarget.targetId).catch(() => {});
       refreshHostLeaseTimer(runtimeTarget, observation.observedAt);
-    },
-
-    async result(physicalConnection, operation, result, telemetryHeaders) {
-      return settleNanoHostCorrelatedResult(
-        input.sessionAuthority,
-        readyPhysicalConnections,
-        pendingEffects,
-        seenConnectionDeliveries,
-        settledFileExports,
-        physicalConnection,
-        operation,
-        result,
-        telemetryHeaders
-      );
-    },
-
-    beginWorkspaceCollectionDelivery(physicalConnection, requestId) {
-      return beginNanoHostWorkspaceCollectionDelivery(
-        input.sessionAuthority,
-        pendingEffects,
-        physicalConnection,
-        requestId
-      );
-    },
-
-    async workspaceCollectResult(physicalConnection, request) {
-      return settleNanoHostWorkspaceCollection(
-        input.coreDb,
-        input.fileAdmission,
-        requireEffectReadiness,
-        pendingEffects,
-        physicalConnection,
-        request
-      );
-    },
-
-    async fileExportResult(physicalConnection, request) {
-      return settleNanoHostFileExport(
-        input.coreDb,
-        input.fileAdmission,
-        requireEffectReadiness,
-        pendingEffects,
-        seenConnectionDeliveries,
-        settledFileExports,
-        physicalConnection,
-        request
-      );
     },
 
     async route(physicalConnection, request) {
@@ -1919,276 +1436,6 @@ export function createNanoHostSessionDispatch(
       return input.routeHandler(request);
     },
   };
-}
-
-/** Samples original producer and dispatcher bounds after the last deciding read. */
-function effectAllowanceIsLive(pending: PendingNanoHostEffect): boolean {
-  return (
-    !pending.signal?.aborted &&
-    (pending.deliveryDeadlineUnixMs === undefined || Date.now() < pending.deliveryDeadlineUnixMs) &&
-    (pending.deliveryDeadlineMonotonicMs === undefined ||
-      performance.now() < pending.deliveryDeadlineMonotonicMs)
-  );
-}
-
-/** Starts bounded collection delivery and keeps abandonment bound to its original pending object. */
-function beginNanoHostWorkspaceCollectionDelivery(
-  sessionAuthority: NanoHostTransportSessionAuthority,
-  pendingEffects: PendingNanoHostEffects,
-  physicalConnection: object,
-  requestId?: string
-): { abandon: () => void; signal: AbortSignal | undefined } {
-  requireAuthoritativeSession(sessionAuthority, physicalConnection);
-  if (requestId === undefined) {
-    // Before a bounded JSON body identifies its occurrence, borrow only cancellation.
-    const current = selectCommandEffect(pendingEffects, 'workspace.collect');
-    return { abandon: () => {}, signal: current?.collectionAbort?.signal };
-  }
-  const pending = pendingEffects.get(effectOccurrenceKey('workspace.collect', requestId));
-  if (pending?.acceptedConnection === physicalConnection && !pending.collectionDeliveryStarted) {
-    pending.collectionDeliveryStarted = true;
-    armWorkspaceCollectionDeadline(pendingEffects, pending, 120_000);
-  }
-  return {
-    signal: pending?.collectionAbort?.signal,
-    abandon: () => {
-      if (
-        !pending ||
-        pendingEffects.get(effectOccurrenceKey('workspace.collect', pending.requestId)) !==
-          pending ||
-        pending.consumption ||
-        (pending.acceptedConnection && pending.acceptedConnection !== physicalConnection)
-      )
-        return;
-      pending.command = null;
-      removePendingEffectGroup(pendingEffects, 'workspace.collect', pending);
-      pending.reject(
-        new Error('Workspace collection delivery is unknown; authorize a new request.')
-      );
-    },
-  };
-}
-
-/** Stages and settles one collection candidate through the original physical and consumer checks. */
-async function settleNanoHostWorkspaceCollection(
-  coreDb: CoreDb | undefined,
-  fileAdmission: FileStorageAdmission | undefined,
-  assertCarriage: (physicalConnection: object) => void,
-  pendingEffects: PendingNanoHostEffects,
-  physicalConnection: object,
-  request: Request
-): Promise<void> {
-  assertCarriage(physicalConnection);
-  const requestId = request.headers.get('x-openkit-request-id') ?? '';
-  const key = effectOccurrenceKey('workspace.collect', requestId);
-  const pending = pendingEffects.get(key);
-  if (!pending?.accepted || !pending.command || pending.consumption)
-    throw effectTransportError(409, 'Workspace collection has no available accepted command.');
-  const command = WorkspaceCollectCommandSchema.parse(pending.command);
-  if (command.mode !== 'capture')
-    throw effectTransportError(409, 'Baseline collection cannot return a candidate.');
-  const readPair = (name: string) => {
-    const wire = request.headers.get(name);
-    if (!wire || !/^[0-9a-f]{40} [0-9a-f]{40}$/.test(wire))
-      throw effectTransportError(400, 'Workspace collection snapshot header is invalid.');
-    const [tree, manifest] = wire.split(' ');
-    return WorkspaceSnapshotPairSchema.parse({ tree, manifest });
-  };
-  const head = readPair('x-openkit-head');
-  const previousHead = readPair('x-openkit-previous-head');
-  const acceptedBase = readPair('x-openkit-accepted-base');
-  const unstable = request.headers.get('x-openkit-unstable');
-  const byteLength = readCanonicalByteLengthText(
-    request.headers.get('x-openkit-byte-length') ?? ''
-  );
-  const sha256 = readSha256(request.headers.get('x-openkit-sha256'));
-  if (
-    request.headers.get('content-type') !== FILE_DATA_CONTENT_TYPE ||
-    requestId !== pending.requestId ||
-    request.headers.get('content-length') !== String(byteLength) ||
-    byteLength === 0 ||
-    byteLength > TERMINAL_FILE_MAX_BYTES ||
-    (unstable !== 'true' && unstable !== 'false') ||
-    !sameWorkspaceSnapshot(previousHead, command.previousHead) ||
-    !sameWorkspaceSnapshot(acceptedBase, command.acceptedBase) ||
-    sameWorkspaceSnapshot(head, previousHead) ||
-    sameWorkspaceSnapshot(head, acceptedBase) ||
-    pending.acceptedConnection !== physicalConnection
-  ) {
-    throw effectTransportError(409, 'Workspace collection candidate disagrees with its command.');
-  }
-  const assertOccurrence = () => {
-    assertCarriage(physicalConnection);
-    if (pendingEffects.get(key) !== pending)
-      throw effectTransportError(409, 'Workspace collection consumer changed during delivery.');
-  };
-  const done = Promise.resolve().then(async () => {
-    assertOccurrence();
-    const staged = await stageFileExport(
-      request,
-      { byteLength, sha256 },
-      {
-        dataRoot: coreDb?.dataRoot,
-        admission: fileAdmission,
-        signal: pending.collectionAbort?.signal,
-      }
-    );
-    try {
-      assertOccurrence();
-    } catch (error) {
-      await removePrivateTree(staged.directory);
-      throw error;
-    }
-    const result = {
-      outcome: 'candidate',
-      head,
-      previousHead,
-      acceptedBase,
-      unstable: unstable === 'true',
-      byteLength,
-      sha256,
-      stagingPath: staged.path,
-    };
-    await pending.consumeResult?.(result);
-    assertOccurrence();
-    clearTimeout(pending.collectionTimeout);
-    pending.command = null;
-    pendingEffects.delete(key);
-    recordNanoHostEffectAcceptance(request.headers);
-    pending.resolve(result);
-  });
-  const consumption = { key, connection: physicalConnection, done };
-  pending.consumption = consumption;
-  try {
-    await done;
-  } catch (error) {
-    if (pending.consumption === consumption) delete pending.consumption;
-    throw error;
-  }
-}
-
-/** Verifies raw file carriage before the original duplicate, disposal and consumer settlement. */
-async function settleNanoHostFileExport(
-  coreDb: CoreDb | undefined,
-  fileAdmission: FileStorageAdmission | undefined,
-  assertCarriage: (physicalConnection: object) => NanoHostPhysicalReadiness,
-  pendingEffects: PendingNanoHostEffects,
-  seenConnectionDeliveries: SeenConnectionDeliveries,
-  settledFileExports: Map<string, NanoHostConnectionDeliveryReceipt>,
-  physicalConnection: object,
-  request: Request
-): Promise<void> {
-  const readiness = assertCarriage(physicalConnection);
-  const metadata = readFileDataHeaders(request.headers);
-  const key = effectOccurrenceKey('file.export', metadata.requestId);
-  const pending = pendingEffects.get(key);
-  const seenOnConnection = getConnectionDeliveryReceipt(
-    seenConnectionDeliveries,
-    physicalConnection,
-    key
-  );
-  if (pending) {
-    requirePendingFileExport(pending, metadata);
-    if (pending.originPhysicalEpoch !== readiness.physicalEpoch || pending.consumption)
-      throw effectTransportError(409, 'NanoHost file export is already owned by another delivery.');
-  } else if (seenOnConnection) {
-    throw effectTransportError(409, 'NanoHost file export cannot retry on one generation.');
-  } else {
-    const settledMatch = findSettledFileExport(
-      settledFileExports,
-      readiness.physicalEpoch,
-      metadata.requestId
-    );
-    if (settledMatch && !settledMatch.sameEpoch) {
-      throw effectTransportError(409, 'NanoHost file export result conflicts with its original.');
-    }
-    const settled = settledMatch?.receipt;
-    const fileResult = settled?.fileResult;
-    if (
-      fileResult &&
-      fileResult.byteLength === metadata.byteLength &&
-      fileResult.relativePath === metadata.relativePath &&
-      fileResult.sha256 === metadata.sha256 &&
-      fileResult.slot === metadata.slot
-    ) {
-      recordConnectionDeliveryReceipt(
-        seenConnectionDeliveries,
-        physicalConnection,
-        key,
-        settled,
-        settledFileExports,
-        readiness.physicalEpoch
-      );
-      settledFileExports.delete(settledFileExportKey(readiness.physicalEpoch, metadata.requestId));
-      return;
-    }
-    throw effectTransportError(
-      409,
-      settled
-        ? 'NanoHost file export result conflicts with its original.'
-        : 'NanoHost file export has no matching pending request.'
-    );
-  }
-
-  const stage = () =>
-    stageFileExport(request, metadata, {
-      dataRoot: coreDb?.dataRoot,
-      admission: fileAdmission,
-    });
-
-  const assertOccurrence = () => {
-    if (
-      assertCarriage(physicalConnection).physicalEpoch !== readiness.physicalEpoch ||
-      pendingEffects.get(key) !== pending
-    )
-      throw effectTransportError(409, 'NanoHost file consumer changed during delivery.');
-  };
-  const done = Promise.resolve().then(async () => {
-    assertOccurrence();
-    const staged = await stage();
-    try {
-      assertOccurrence();
-    } catch (error) {
-      await removePrivateTree(staged.directory);
-      throw error;
-    }
-    if (pending.fileExportAbandoned) {
-      // A complete late copy is verified above and disposed before uncertain admission is freed.
-      await removePrivateTree(staged.directory);
-      assertOccurrence();
-    }
-    const result = {
-      byteLength: metadata.byteLength,
-      relativePath: metadata.relativePath,
-      sha256: metadata.sha256,
-      slot: metadata.slot,
-      stagingPath: staged.path,
-    };
-    await pending.consumeResult?.(result);
-    assertOccurrence();
-    removePendingEffectGroup(pendingEffects, 'file.export', pending);
-    recordConnectionDeliveryReceipt(
-      seenConnectionDeliveries,
-      physicalConnection,
-      key,
-      {
-        fileResult: metadata,
-        resultJson: JSON.stringify(metadata),
-      },
-      settledFileExports,
-      readiness.physicalEpoch
-    );
-    recordNanoHostEffectAcceptance(request.headers);
-    if (!pending.fileExportAbandoned) pending.resolve(result);
-  });
-  const consumption = { key, connection: physicalConnection, done };
-  pending.consumption = consumption;
-  try {
-    await done;
-  } catch (error) {
-    if (pending.consumption === consumption) delete pending.consumption;
-    throw error;
-  }
 }
 
 /** Captures a pure durable writer-hold snapshot before inspecting storage (R4). */
@@ -2461,284 +1708,6 @@ function matchesRetirementInspectionTarget(
     target.physicalEpoch === readiness.physicalEpoch &&
     target.receiptStoreId === readiness.receiptStoreId
   );
-}
-
-/** Settles one exact correlated result through the original physical and pending-effect owners. */
-async function settleNanoHostCorrelatedResult(
-  sessionAuthority: NanoHostTransportSessionAuthority,
-  readyPhysicalConnections: WeakMap<object, NanoHostPhysicalReadiness>,
-  pendingEffects: PendingNanoHostEffects,
-  seenConnectionDeliveries: SeenConnectionDeliveries,
-  settledFileExports: Map<string, NanoHostConnectionDeliveryReceipt>,
-  physicalConnection: object,
-  operation: NanoHostEffectOperation,
-  result: Readonly<Record<string, unknown>>,
-  telemetryHeaders: Headers | undefined
-): Promise<void> {
-  requireAuthoritativeSession(sessionAuthority, physicalConnection);
-  const resultReadiness = readyPhysicalConnections.get(physicalConnection);
-  const assertResultReadiness = () => {
-    requireAuthoritativeSession(sessionAuthority, physicalConnection);
-    if (!resultReadiness)
-      throw effectTransportError(409, 'NanoHost result readiness is unavailable.');
-    return requireCurrentReadiness(resultReadiness);
-  };
-  const requestId = readRequestId(result);
-  const key = effectOccurrenceKey(operation, requestId);
-  if (operation === 'workspace.collect') {
-    const pending = pendingEffects.get(key);
-    if (!pending?.accepted || !pending.command)
-      throw effectTransportError(409, 'Workspace collection has no accepted pending command.');
-    result = admitWorkspaceCollectJsonResult(
-      result,
-      WorkspaceCollectCommandSchema.parse(pending.command)
-    );
-  }
-  result = readNanoHostEffectResult(operation, result);
-  const resourceSummary = result.resourceSummary;
-  // Host observations do not participate in receipt identity or cleanup decisions.
-  if (Object.hasOwn(result, 'resourceSummary')) {
-    const { resourceSummary: _diagnostic, ...receipt } = result;
-    result = receipt;
-  }
-  const resultNames = Object.keys(result);
-  const carriesFailureCode = resultNames.includes('failureCode');
-  const isExactEffectFailure =
-    carriesFailureCode &&
-    resultNames.length === 2 &&
-    /^[0-9a-f]{64}$/.test(requestId) &&
-    result.failureCode === 'effect_failed';
-  const isExactFileAbsence =
-    operation === 'file.export' &&
-    resultNames.length === 2 &&
-    /^[0-9a-f]{64}$/.test(requestId) &&
-    result.state === 'absent';
-  if (carriesFailureCode && !isExactEffectFailure) {
-    throw effectTransportError(409, 'NanoHost effect failure result is invalid.');
-  }
-  if (isExactEffectFailure && operation === 'file.export') {
-    throw effectTransportError(409, 'NanoHost special effect has no JSON failure result.');
-  }
-  const isExactFileRefusal =
-    operation === 'file.export' &&
-    resultNames.length === 3 &&
-    /^[0-9a-f]{64}$/.test(requestId) &&
-    result.state === 'refused' &&
-    (result.reasonCode === 'artifact_file_not_regular' || result.reasonCode === 'binding_conflict');
-  if (operation === 'file.export' && !isExactFileAbsence && !isExactFileRefusal) {
-    throw effectTransportError(409, 'NanoHost file export JSON result is invalid.');
-  }
-  const resultBody = Object.fromEntries(
-    Object.entries(result).filter(([name]) => name !== 'requestId')
-  );
-  const pending = pendingEffects.get(key);
-  const resultJson = JSON.stringify(resultBody);
-  const seenOnConnection = getConnectionDeliveryReceipt(
-    seenConnectionDeliveries,
-    physicalConnection,
-    key
-  );
-  if (!pending) {
-    if (seenOnConnection && seenOnConnection.resultJson === resultJson) {
-      assertResultReadiness();
-      if (isExactEffectFailure || isExactFileAbsence) {
-        throw effectTransportError(
-          409,
-          isExactEffectFailure
-            ? 'NanoHost settled effect failure duplicate cannot retry on one generation.'
-            : 'NanoHost optional absence result cannot retry on one generation.'
-        );
-      }
-      return;
-    }
-    const command = selectCommandEffect(pendingEffects, operation);
-    if (command)
-      throw effectTransportError(
-        400,
-        'NanoHost effect result requestId or operation does not match.'
-      );
-    if (operation === 'file.export' && resultReadiness) {
-      const settledMatch = findSettledFileExport(
-        settledFileExports,
-        resultReadiness.physicalEpoch,
-        requestId
-      );
-      if (settledMatch && !settledMatch.sameEpoch) {
-        throw effectTransportError(409, 'NanoHost file export result conflicts with its original.');
-      }
-      const settled = settledMatch?.receipt;
-      if (settled?.resultJson === resultJson) {
-        assertResultReadiness();
-        recordConnectionDeliveryReceipt(
-          seenConnectionDeliveries,
-          physicalConnection,
-          key,
-          { resultJson },
-          settledFileExports,
-          resultReadiness.physicalEpoch
-        );
-        settledFileExports.delete(settledFileExportKey(resultReadiness.physicalEpoch, requestId));
-        return;
-      }
-      if (settled) {
-        throw effectTransportError(409, 'NanoHost file export result conflicts with its original.');
-      }
-    }
-    throw new Error('NanoHost effect result does not match a pending request.');
-  }
-  if (!pending.accepted)
-    throw effectTransportError(409, 'NanoHost effect result is not yet admitted.');
-  if (
-    isExactFileRefusal &&
-    resultBody.reasonCode === 'artifact_file_not_regular' &&
-    (pending.command?.purpose !== 'artifact-submission' || pending.command?.presence !== 'optional')
-  )
-    throw effectTransportError(409, 'NanoHost refusal has no admitted live request.');
-  if (isExactFileAbsence && pending.command?.presence !== 'optional') {
-    throw effectTransportError(409, 'NanoHost required file export cannot be absent.');
-  }
-  const assertReadiness = () => {
-    const epoch = assertResultReadiness();
-    const selectedEpoch = pending.originPhysicalEpoch;
-    if (selectedEpoch !== undefined && epoch !== selectedEpoch)
-      throw effectTransportError(409, 'NanoHost result has lost its original physical authority.');
-  };
-  const assertOccurrence = () => {
-    assertReadiness();
-    if (pendingEffects.get(key) !== pending)
-      throw effectTransportError(409, 'NanoHost effect consumer changed during acknowledgement.');
-  };
-  assertOccurrence();
-  const receipt = `${key}:${resultJson}`;
-  const original = pending.consumption;
-  if (original) {
-    if (original.key !== receipt)
-      throw effectTransportError(409, 'NanoHost result conflicts with its in-progress receipt.');
-    await original.done;
-    assertReadiness();
-    return;
-  }
-  const done = Promise.resolve().then(async () => {
-    assertOccurrence();
-    if (isExactEffectFailure) {
-      await pending.consumeResult?.(resultBody);
-      assertOccurrence();
-      removePendingEffectGroup(pendingEffects, operation, pending);
-      recordConnectionDeliveryReceipt(seenConnectionDeliveries, physicalConnection, key, {
-        resultJson,
-      });
-      pending.reject(effectTransportError(500, 'NanoHost effect failed: effect_failed.'));
-      return;
-    }
-    if (operation === 'reference.import') {
-      if (!pending.command) {
-        throw effectTransportError(500, 'NanoHost import command is unavailable.');
-      }
-      const expectedReference = `sandbox://${String(pending.command.sandboxId)}/${String(
-        pending.command.slot
-      )}/${String(pending.command.relativePath)}`;
-      if (
-        resultBody.byteLength !==
-          (pending.command.entryKind === 'directory' ? 0 : pending.command.byteLength) ||
-        resultBody.reference !== expectedReference
-      ) {
-        throw effectTransportError(409, 'NanoHost import result disagrees with its command.');
-      }
-    }
-    const callerResult =
-      resourceSummary === undefined ? resultBody : { ...resultBody, resourceSummary };
-    await pending.consumeResult?.(callerResult);
-    assertOccurrence();
-    removePendingEffectGroup(pendingEffects, operation, pending);
-    recordConnectionDeliveryReceipt(
-      seenConnectionDeliveries,
-      physicalConnection,
-      key,
-      { resultJson },
-      settledFileExports,
-      operation === 'file.export' ? resultReadiness?.physicalEpoch : undefined
-    );
-    pending.resolve(callerResult);
-  });
-  const consumption = { key: receipt, connection: physicalConnection, done };
-  pending.consumption = consumption;
-  try {
-    await done;
-  } catch (error) {
-    if (pending.consumption === consumption) delete pending.consumption;
-    throw error;
-  }
-  assertReadiness();
-  recordNanoHostEffectAcceptance(telemetryHeaders);
-}
-
-/** Identifies effects without successor replay. */
-function isConnectionEphemeralEffect(operation: NanoHostEffectOperation): boolean {
-  return operation === 'workspace.collect';
-}
-
-/** Arms the existing collection cancellation timer; delivery gets one absolute allowance without renewal. */
-function armWorkspaceCollectionDeadline(
-  pendingEffects: PendingNanoHostEffects,
-  pending: PendingNanoHostEffect,
-  milliseconds: number
-): void {
-  clearTimeout(pending.collectionTimeout);
-  pending.collectionTimeout = setTimeout(() => {
-    if (pendingEffects.get(effectOccurrenceKey('workspace.collect', pending.requestId)) !== pending)
-      return;
-    removePendingEffectGroup(pendingEffects, 'workspace.collect', pending);
-    pending.reject(new Error('Workspace collection delivery is unknown.'));
-  }, milliseconds);
-  pending.collectionTimeout.unref();
-}
-
-/** Bounds the live caller by NanoHost's existing 300-second file-effect deadline without abandoning accepted effect ownership. */
-function armLiveFileExportWait(
-  pendingEffects: PendingNanoHostEffects,
-  pending: PendingNanoHostEffect,
-  signal?: AbortSignal
-): void {
-  const abandon = () => {
-    if (
-      pendingEffects.get(effectOccurrenceKey('file.export', pending.requestId)) !== pending ||
-      pending.fileExportAbandoned
-    )
-      return;
-    pending.fileExportAbandoned = true;
-    pending.fileExportWaitCleanup?.();
-    // An undelivered command has no uncertain effect; an accepted command stays busy for late disposal.
-    if (!pending.accepted) removePendingEffectGroup(pendingEffects, 'file.export', pending);
-    pending.reject(
-      new OperationError('recovery_required', 'Worker file capture outcome is unknown.', 409)
-    );
-  };
-  // Matches ExecSandboxRequest.timeout_seconds in NanoHost openshell_client.rs.
-  const timeout = setTimeout(abandon, LIVE_FILE_EXPORT_WAIT_MS);
-  timeout.unref();
-  pending.fileExportWaitCleanup = () => {
-    clearTimeout(timeout);
-    signal?.removeEventListener('abort', abandon);
-  };
-  signal?.addEventListener('abort', abandon, { once: true });
-  if (signal?.aborted) abandon();
-}
-
-/** Removes one pending effect and cleans up its live timers or collection controllers. */
-function removePendingEffectGroup(
-  pendingEffects: PendingNanoHostEffects,
-  operation: NanoHostEffectOperation,
-  pending: PendingNanoHostEffect
-): void {
-  const key = effectOccurrenceKey(operation, pending.requestId);
-  if (pendingEffects.get(key) !== pending) return;
-  clearTimeout(pending.collectionTimeout);
-  pending.fileExportWaitCleanup?.();
-  if (operation === 'workspace.collect') {
-    pending.command = null;
-    pending.collectionAbort?.abort();
-  }
-  pendingEffects.delete(key);
 }
 
 /**
@@ -3378,7 +2347,7 @@ function observeHarnessResponse(
 }
 
 /**
- * Registers the sixteen private fixed effect paths on the native NanoHost session.
+ * Registers the transport revision 5 object exchange and object-bound byte stream routes on the native NanoHost session.
  *
  * @param input App and authoritative dispatcher owned by the composition root.
  */
@@ -3479,252 +2448,98 @@ export function registerNanoHostSessionEffectRoutes(
     }
   });
 
-  for (const operation of NANO_HOST_EFFECT_OPERATIONS) {
-    const { command: commandPath, result: resultPath } = NANO_HOST_EFFECT_PATHS[operation];
+  input.app.post('/api/nanohost/transport/objects/bytes/import', async (context) => {
+    const path = '/api/nanohost/transport/objects/bytes/import';
+    let outgoing: Http2ServerResponse | undefined;
+    let release: (() => void) | undefined;
+    try {
+      outgoing = requireNativeEffectResponse(context.env);
+      const native = outgoing;
+      release = reserveFileData(native);
+      const recheckAdmission = () => {
+        assertExposureAvailable(`POST ${path}`);
+        assertNativeEffectWritable(native);
+      };
+      recheckAdmission();
+      await input.dispatch.objectExchange.fetchTransferImportBytes(
+        requirePhysicalConnection(context.env),
+        context.req.raw,
+        recheckAdmission,
+        (stream, commit, signal) => sendTransferImportStream(native, stream, commit, signal)
+      );
+      return RESPONSE_ALREADY_SENT;
+    } catch (error) {
+      return refuseNativeEffect(outgoing, error);
+    } finally {
+      release?.();
+    }
+  });
 
-    input.app.post(commandPath, async (context) => {
-      let outgoing: Http2ServerResponse | undefined;
-      let release: (() => void) | undefined;
-      try {
-        outgoing = requireNativeEffectResponse(context.env);
-        const native = outgoing;
-        if (operation === 'reference.import') release = reserveFileData(native);
-        await readBoundedJsonObject(context.req.raw);
-        const physicalConnection = requirePhysicalConnection(context.env);
-        const telemetryHeaders: Record<string, string> = {};
-        const recheckAdmission = () => {
-          assertExposureAvailable(`POST ${commandPath}`);
-          assertNativeEffectWritable(native);
-        };
-        recheckAdmission();
-        const command = await input.dispatch.poll(
-          physicalConnection,
-          operation,
-          telemetryHeaders,
-          recheckAdmission,
-          (command, commit, signal) => {
-            if (operation === 'reference.import')
-              return sendNativeReferenceImport(native, command, telemetryHeaders, commit, signal);
-            const body = Buffer.from(JSON.stringify(command), 'utf8');
-            const headers = {
-              ...telemetryHeaders,
-              'content-length': String(body.byteLength),
-              'content-type': 'application/json',
-            };
-            validateEffectHeaders(headers);
-            return commit(() => {
-              native.writeHead(200, headers);
-              native.write(body);
-              native.end();
-            });
-          }
-        );
-        if (!command) return context.body(null, 204);
-        if (!native.headersSent)
-          throw effectTransportError(503, 'NanoHost effect first-write owner is unavailable.');
-        return RESPONSE_ALREADY_SENT;
-      } catch (error) {
-        return refuseNativeEffect(outgoing, error);
-      } finally {
-        release?.();
-      }
-    });
+  input.app.post('/api/nanohost/transport/objects/bytes/export', async (context) => {
+    const path = '/api/nanohost/transport/objects/bytes/export';
+    let release: (() => void) | undefined;
+    try {
+      const physicalConnection = requirePhysicalConnection(context.env);
+      assertExposureAvailable(`POST ${path}`);
+      release = reserveFileData();
+      await input.dispatch.objectExchange.receiveTransferExportBytes(
+        physicalConnection,
+        context.req.raw
+      );
+      assertExposureAvailable(`POST ${path}`);
+      return context.body(null, 204);
+    } catch (error) {
+      return privateEffectError(error);
+    } finally {
+      release?.();
+    }
+  });
 
-    input.app.post(resultPath, async (context) => {
-      let collectionDelivery: { abandon: () => void; signal: AbortSignal | undefined } | undefined;
-      try {
-        const physicalConnection = requirePhysicalConnection(context.env);
-        assertExposureAvailable(`POST ${resultPath}`);
-        if (operation === 'workspace.collect')
-          collectionDelivery = input.dispatch.beginWorkspaceCollectionDelivery?.(
-            physicalConnection,
-            context.req.header('content-type') === FILE_DATA_CONTENT_TYPE
-              ? context.req.header('x-openkit-request-id')
-              : undefined
-          );
-        if (
-          operation === 'workspace.collect' &&
-          context.req.header('content-type') === FILE_DATA_CONTENT_TYPE
-        ) {
-          const release = reserveFileData();
-          try {
-            await input.dispatch.workspaceCollectResult(physicalConnection, context.req.raw);
-          } finally {
-            release();
-          }
-          assertExposureAvailable(`POST ${resultPath}`);
-          return context.body(null, 204);
-        }
-        if (
-          operation === 'file.export' &&
-          context.req.header('content-type') === 'application/json'
-        ) {
-          if (
-            Object.values(FILE_DATA_HEADERS).some(
-              (header) => context.req.header(header) !== undefined
-            )
-          ) {
-            throw effectTransportError(
-              400,
-              'NanoHost optional absence result has forbidden file metadata.'
-            );
-          }
-          const result = await readBoundedJsonObject(context.req.raw);
-          assertExposureAvailable(`POST ${resultPath}`);
-          await input.dispatch.result(
-            physicalConnection,
-            operation,
-            result,
-            context.req.raw.headers,
-            context.req.raw.signal
-          );
-          assertExposureAvailable(`POST ${resultPath}`);
-          return context.body(null, 204);
-        }
-        if (operation === 'file.export') {
-          const release = reserveFileData();
-          try {
-            await input.dispatch.fileExportResult(physicalConnection, context.req.raw);
-          } finally {
-            release();
-          }
-          assertExposureAvailable(`POST ${resultPath}`);
-          return context.body(null, 204);
-        }
-        const result =
-          operation === 'workspace.collect'
-            ? await readWorkspaceCollectionJson(
-                context.req.raw,
-                collectionDelivery?.signal,
-                (requestId) => {
-                  collectionDelivery = input.dispatch.beginWorkspaceCollectionDelivery?.(
-                    physicalConnection,
-                    requestId
-                  );
-                }
-              )
-            : await readBoundedJsonObject(context.req.raw);
-        assertExposureAvailable(`POST ${resultPath}`);
-        await input.dispatch.result(
-          physicalConnection,
-          operation,
-          result,
-          context.req.raw.headers,
-          context.req.raw.signal
-        );
-        assertExposureAvailable(`POST ${resultPath}`);
-        return context.body(null, 204);
-      } catch (error) {
-        if (operation === 'workspace.collect') {
-          collectionDelivery?.abandon();
-        }
-        if (
-          operation === 'file.export' &&
-          context.req.header('content-type') === FILE_DATA_CONTENT_TYPE &&
-          error instanceof Error &&
-          error.message.includes('cannot retry on one generation')
-        ) {
-          return closeRejectedNativeFileStream(context.env, 409);
-        }
-        return privateEffectError(error);
-      }
-    });
-  }
-}
+  input.app.post('/api/nanohost/transport/objects/bytes/collect-checks', async (context) => {
+    const path = '/api/nanohost/transport/objects/bytes/collect-checks';
+    try {
+      const physicalConnection = requirePhysicalConnection(context.env);
+      const recheckAdmission = () => assertExposureAvailable(`POST ${path}`);
+      recheckAdmission();
+      const { objectId, checks } = await input.dispatch.objectExchange.fetchTransferCollectChecks(
+        physicalConnection,
+        context.req.raw,
+        recheckAdmission
+      );
+      return context.body(JSON.stringify(checks), 200, {
+        'content-type': 'application/json',
+        'x-openkit-object-id': objectId,
+      });
+    } catch (error) {
+      return privateEffectError(error);
+    }
+  });
 
-/** Validates one fixed effect request and returns its operation and identity. */
-function requireEffectRequest(request: NanoHostSessionEffectRequest): {
-  operation: NanoHostEffectOperation;
-  requestId: string;
-} {
-  if (!isNanoHostEffectOperation(request.kind)) {
-    throw new Error('NanoHost effect operation is not enabled.');
-  }
-  const requestId = request.requestId ?? readRequestId(request.input);
-  return { operation: request.kind, requestId };
-}
-
-/** Returns whether a string is one of the fixed effect operations. */
-function isNanoHostEffectOperation(value: string): value is NanoHostEffectOperation {
-  return (NANO_HOST_EFFECT_OPERATIONS as readonly string[]).includes(value);
-}
-
-/** Reads one required opaque request identity. */
-function readRequestId(value: Readonly<Record<string, unknown>>): string {
-  const requestId = value.requestId;
-  if (typeof requestId !== 'string' || requestId.trim().length === 0) {
-    throw new Error('NanoHost effect requestId is required.');
-  }
-  return requestId;
+  input.app.post('/api/nanohost/transport/objects/bytes/collect', async (context) => {
+    const path = '/api/nanohost/transport/objects/bytes/collect';
+    let release: (() => void) | undefined;
+    try {
+      const physicalConnection = requirePhysicalConnection(context.env);
+      assertExposureAvailable(`POST ${path}`);
+      release = reserveFileData();
+      await input.dispatch.objectExchange.receiveTransferCollectCandidate(
+        physicalConnection,
+        context.req.raw
+      );
+      assertExposureAvailable(`POST ${path}`);
+      return context.body(null, 204);
+    } catch (error) {
+      return privateEffectError(error);
+    } finally {
+      release?.();
+    }
+  });
 }
 
 function isSandboxBridgeBinding(value: unknown): value is string {
   return (
     typeof value === 'string' && value.length > 0 && value.length <= 512 && !/[^!-~]|,/u.test(value)
   );
-}
-
-/** Validates the closed required-or-optional export command projection. */
-function requireFileExportCommand(
-  value: Readonly<Record<string, unknown>>,
-  requestId: string
-): Readonly<Record<string, unknown>> {
-  if (
-    Object.keys(value).some(
-      (key) =>
-        ![
-          'backendSessionId',
-          'finalStatusAccepted',
-          'leaseId',
-          'maxByteLength',
-          'packageSnapshotId',
-          'presence',
-          'purpose',
-          'submissionRequestId',
-          'turnId',
-          'launchId',
-          'relativePath',
-          'requestId',
-          'sandboxId',
-          'slot',
-          'terminalBarrierProved',
-        ].includes(key)
-    )
-  ) {
-    throw effectTransportError(400, 'NanoHost effect command contains an unowned field.');
-  }
-  if (!/^[0-9a-f]{64}$/.test(requestId)) {
-    throw effectTransportError(400, 'NanoHost file export requestId is invalid.');
-  }
-  if (value.presence !== 'required' && value.presence !== 'optional') {
-    throw effectTransportError(400, 'NanoHost file export presence is invalid.');
-  }
-  const maximum = readCanonicalByteLength(value.maxByteLength);
-  const live = value.purpose === 'artifact-submission';
-  if (value.purpose !== undefined && value.purpose !== 'terminal' && !live)
-    throw effectTransportError(400, 'NanoHost export purpose is invalid.');
-  if (
-    live &&
-    (value.presence !== 'optional' ||
-      maximum < 1 ||
-      maximum > FILE_DATA_MAX_BYTES ||
-      [
-        'submissionRequestId',
-        'turnId',
-        'launchId',
-        'packageSnapshotId',
-        'leaseId',
-        'backendSessionId',
-        'sandboxId',
-      ].some((key) => typeof value[key] !== 'string' || !(value[key] as string).length) ||
-      value.terminalBarrierProved !== undefined ||
-      value.finalStatusAccepted !== undefined)
-  )
-    throw effectTransportError(400, 'NanoHost live export admission is invalid.');
-  // Terminal producers and Host admission retain their existing proof owners; live capture adds no terminal gate.
-  if (!live && maximum !== TERMINAL_FILE_MAX_BYTES)
-    throw effectTransportError(400, 'NanoHost terminal export bound is invalid.');
-  return { ...value, requestId };
 }
 
 /** Parses one already-bounded private JSON object. */
@@ -3778,50 +2593,107 @@ function validateEffectHeaders(headers: Readonly<Record<string, string>>): void 
   }
 }
 
-/** Prepares the exact import header and optional bounded provider prefix. */
-function sendNativeReferenceImport(
+/** Prepares the exact object-bound import headers and optional bounded provider prefix (R6). */
+function sendTransferImportStream(
   outgoing: Http2ServerResponse,
-  command: Readonly<Record<string, unknown>>,
-  telemetryHeaders: Readonly<Record<string, string>>,
+  stream: NanoHostObjectTransferImportStream,
   commit: CommitEffectCarriage,
   signal: AbortSignal | undefined
 ): Promise<boolean> {
-  const file = requireReferenceImportCommand(command, readRequestId(command));
-  const providerMetadata = file.providerBinding
-    ? Buffer.from(JSON.stringify(file.providerBinding), 'utf8')
+  const { objectId, spec, payload } = stream;
+  const providerBinding =
+    payload.providerBinding === undefined
+      ? undefined
+      : WorkerProviderEffectIntentSchema.parse(payload.providerBinding);
+  const providerMetadata = providerBinding
+    ? Buffer.from(JSON.stringify(providerBinding), 'utf8')
     : undefined;
-  if (providerMetadata && providerMetadata.byteLength > CONTROL_BODY_MAX_BYTES)
+  if (providerMetadata && providerMetadata.byteLength > CONTROL_BODY_MAX_BYTES) {
     throw effectTransportError(400, 'NanoHost Provider metadata exceeded its control-body bound.');
-  const body = file.entryKind === 'file' && file.body ? Buffer.from(file.body) : Buffer.alloc(0);
+  }
+  const relativePath = readRelativePath(spec.relativePath);
+  const slot = readSlot(spec.slot);
+  if (payload.entryKind === 'directory') {
+    if (slot !== 'worker-supply' || providerMetadata) {
+      throw effectTransportError(
+        400,
+        'NanoHost directory import requires worker-supply and no file metadata.'
+      );
+    }
+    return sendNativeEffectFile(
+      outgoing,
+      {
+        'content-length': '0',
+        'content-type': FILE_DATA_CONTENT_TYPE,
+        'x-openkit-object-id': objectId,
+        'x-openkit-entry-kind': 'directory',
+        [REFERENCE_IMPORT_SELECTOR_HEADERS.incarnationId]: spec.incarnationId,
+        [REFERENCE_IMPORT_SELECTOR_HEADERS.attachmentGeneration]: String(spec.attachmentGeneration),
+        [FILE_DATA_HEADERS.relativePath]: encodeRelativePath(relativePath),
+        [FILE_DATA_HEADERS.requestId]: objectId,
+        [FILE_DATA_HEADERS.slot]: slot,
+      },
+      (transfer) => fileDataChunks(Buffer.alloc(0), transfer),
+      commit,
+      signal
+    );
+  }
+  const executable = payload.executable === true;
+  if (executable && slot !== 'worker-supply') {
+    throw effectTransportError(400, 'NanoHost file import executable flag is invalid.');
+  }
+  const byteLength = readCanonicalByteLength(payload.byteLength ?? spec.byteLength);
+  const sha256 = readSha256(payload.sha256 ?? spec.sha256);
+  if (
+    providerMetadata &&
+    (slot !== 'runtime-credential' ||
+      executable ||
+      !Buffer.isBuffer(payload.body) ||
+      payload.source !== undefined ||
+      byteLength < 1 ||
+      byteLength > CONTROL_BODY_MAX_BYTES)
+  ) {
+    throw effectTransportError(
+      400,
+      'NanoHost Provider import must use bounded private credential carriage.'
+    );
+  }
+  const body = payload.body
+    ? Buffer.isBuffer(payload.body)
+      ? payload.body
+      : Buffer.from(payload.body)
+    : undefined;
+  if (
+    !payload.source &&
+    (!body ||
+      body.byteLength !== byteLength ||
+      `sha256:${createHash('sha256').update(body).digest('hex')}` !== sha256)
+  ) {
+    throw effectTransportError(409, 'NanoHost import bytes do not match their identity.');
+  }
   return sendNativeEffectFile(
     outgoing,
     {
-      ...telemetryHeaders,
-      'content-length': String(
-        file.entryKind === 'file' ? file.byteLength + (providerMetadata?.byteLength ?? 0) : 0
-      ),
+      'content-length': String(byteLength + (providerMetadata?.byteLength ?? 0)),
       ...(providerMetadata
         ? { 'x-openkit-provider-binding-bytes': String(providerMetadata.byteLength) }
         : {}),
       'content-type': FILE_DATA_CONTENT_TYPE,
-      'x-openkit-entry-kind': file.entryKind,
-      [REFERENCE_IMPORT_SELECTOR_HEADERS.incarnationId]: file.incarnationId,
-      [REFERENCE_IMPORT_SELECTOR_HEADERS.attachmentGeneration]: String(file.attachmentGeneration),
-      [FILE_DATA_HEADERS.relativePath]: encodeRelativePath(file.relativePath),
-      [FILE_DATA_HEADERS.requestId]: file.requestId,
-      [FILE_DATA_HEADERS.slot]: file.slot,
-      ...(file.entryKind === 'file'
-        ? {
-            [FILE_DATA_HEADERS.byteLength]: String(file.byteLength),
-            [FILE_DATA_HEADERS.sha256]: file.sha256,
-            'x-openkit-executable': String(file.executable),
-          }
-        : {}),
+      'x-openkit-object-id': objectId,
+      'x-openkit-entry-kind': 'file',
+      [REFERENCE_IMPORT_SELECTOR_HEADERS.incarnationId]: spec.incarnationId,
+      [REFERENCE_IMPORT_SELECTOR_HEADERS.attachmentGeneration]: String(spec.attachmentGeneration),
+      [FILE_DATA_HEADERS.relativePath]: encodeRelativePath(relativePath),
+      [FILE_DATA_HEADERS.requestId]: objectId,
+      [FILE_DATA_HEADERS.slot]: slot,
+      [FILE_DATA_HEADERS.byteLength]: String(byteLength),
+      [FILE_DATA_HEADERS.sha256]: sha256,
+      'x-openkit-executable': String(executable),
     },
     (transfer) =>
-      file.entryKind === 'file' && file.source
-        ? verifiedImportChunks(file.source, file.byteLength, file.sha256, transfer)
-        : fileDataChunks(body, transfer),
+      payload.source
+        ? verifiedImportChunks(payload.source, byteLength, sha256, transfer)
+        : fileDataChunks(body ?? Buffer.alloc(0), transfer),
     commit,
     signal,
     providerMetadata
@@ -3933,189 +2805,6 @@ async function* verifiedImportChunks(
 }
 
 /**
- * Validates one raw import command and preserves its exact bytes.
- * @param value Internal fixed-effect input.
- * @param requestId Deterministic effect identity.
- * @returns Canonical raw import command.
- * @throws A 400 or 409 transport error when metadata or bytes disagree.
- */
-function requireReferenceImportCommand(
-  value: Readonly<Record<string, unknown>>,
-  requestId: string
-): Readonly<{
-  incarnationId: string;
-  attachmentGeneration: number;
-  providerBinding?: z.infer<typeof WorkerProviderEffectIntentSchema>;
-  relativePath: string;
-  requestId: string;
-  sandboxId: string;
-  slot: string;
-}> &
-  (
-    | Readonly<{ entryKind: 'directory' }>
-    | (Readonly<{
-        entryKind: 'file';
-        executable: boolean;
-        byteLength: number;
-        sha256: string;
-      }> &
-        (
-          | Readonly<{ body: Buffer; source?: never }>
-          | Readonly<{ source: NanoHostFileImportSource; body?: never }>
-        ))
-  ) {
-  if (
-    Object.keys(value).some(
-      (key) =>
-        ![
-          'attachmentGeneration',
-          'backendSessionId',
-          'body',
-          'source',
-          'byteLength',
-          'entryKind',
-          'executable',
-          'incarnationId',
-          'leaseId',
-          'packageSnapshotId',
-          'providerBinding',
-          'relativePath',
-          'requestId',
-          'sandboxId',
-          'sha256',
-          'slot',
-        ].includes(key)
-    )
-  ) {
-    throw effectTransportError(400, 'NanoHost effect command contains an unowned field.');
-  }
-  if (!/^[0-9a-f]{64}$/.test(requestId)) {
-    throw effectTransportError(400, 'NanoHost file effect requestId is invalid.');
-  }
-  const relativePath = readRelativePath(value.relativePath);
-  const sandboxId = readBoundedIdentity(value.sandboxId, 'sandbox');
-  const selector = SandboxAttachmentSelectorSchema.safeParse({
-    incarnationId: value.incarnationId,
-    attachmentGeneration: value.attachmentGeneration,
-  });
-  if (!selector.success || selector.data.incarnationId !== sandboxId)
-    throw effectTransportError(400, 'NanoHost import attachment selector is invalid.');
-  const slot = readSlot(value.slot);
-  const providerBinding =
-    value.providerBinding === undefined
-      ? undefined
-      : WorkerProviderEffectIntentSchema.parse(value.providerBinding);
-  if (
-    providerBinding &&
-    (slot !== 'runtime-credential' ||
-      value.entryKind !== 'file' ||
-      value.executable !== false ||
-      !Buffer.isBuffer(value.body) ||
-      value.source !== undefined ||
-      typeof value.byteLength !== 'number' ||
-      value.byteLength < 1 ||
-      value.byteLength > 1024 * 1024)
-  )
-    throw effectTransportError(
-      400,
-      'NanoHost Provider import must use bounded private credential carriage.'
-    );
-  if (value.entryKind === 'directory') {
-    if (
-      slot !== 'worker-supply' ||
-      ['body', 'source', 'byteLength', 'sha256', 'executable'].some((key) =>
-        Object.hasOwn(value, key)
-      )
-    ) {
-      throw effectTransportError(
-        400,
-        'NanoHost directory import requires worker-supply and no file metadata.'
-      );
-    }
-    return { ...selector.data, entryKind: 'directory', relativePath, requestId, sandboxId, slot };
-  }
-  if (
-    value.entryKind !== 'file' ||
-    typeof value.executable !== 'boolean' ||
-    (value.executable && slot !== 'worker-supply')
-  ) {
-    throw effectTransportError(400, 'NanoHost file import kind or executable flag is invalid.');
-  }
-  const bodyValue = value.body;
-  const body = Buffer.isBuffer(bodyValue)
-    ? bodyValue
-    : bodyValue instanceof Uint8Array
-      ? Buffer.from(bodyValue)
-      : null;
-  const byteLength = readCanonicalByteLength(value.byteLength);
-  const sha256 = readSha256(value.sha256);
-  const source = value.source;
-  if (source !== undefined) {
-    if (
-      bodyValue !== undefined ||
-      !source ||
-      typeof source !== 'object' ||
-      Object.keys(source).length !== 1 ||
-      typeof (source as NanoHostFileImportSource).open !== 'function'
-    )
-      throw effectTransportError(400, 'NanoHost import source is invalid.');
-    return {
-      ...selector.data,
-      entryKind: 'file',
-      executable: value.executable,
-      source: source as NanoHostFileImportSource,
-      ...(providerBinding ? { providerBinding } : {}),
-      byteLength,
-      relativePath,
-      requestId,
-      sandboxId,
-      sha256,
-      slot,
-    };
-  }
-  if (
-    !body ||
-    body.byteLength !== byteLength ||
-    `sha256:${createHash('sha256').update(body).digest('hex')}` !== sha256
-  )
-    throw effectTransportError(409, 'NanoHost import bytes do not match their identity.');
-  return {
-    ...selector.data,
-    body,
-    ...(providerBinding ? { providerBinding } : {}),
-    byteLength,
-    entryKind: 'file',
-    executable: value.executable,
-    relativePath,
-    requestId,
-    sandboxId,
-    sha256,
-    slot,
-  };
-}
-
-/**
- * Reads one bounded internal lineage identity without accepting path syntax.
- * @param value Candidate identity value.
- * @param name Diagnostic identity class.
- * @returns Validated identity.
- * @throws A 400 transport error for invalid input.
- */
-function readBoundedIdentity(value: unknown, name: string): string {
-  if (
-    typeof value !== 'string' ||
-    value.length === 0 ||
-    value.length > 4096 ||
-    value.includes('/') ||
-    value.includes('\\') ||
-    [...value].some((character) => (character.codePointAt(0) ?? 0) <= 31)
-  ) {
-    throw effectTransportError(400, `NanoHost file-data ${name} identity is invalid.`);
-  }
-  return value;
-}
-
-/**
  * Reads and validates the five exact raw file-data headers.
  * @param headers Native request headers.
  * @returns Canonical file result identity and request id.
@@ -4146,33 +2835,6 @@ function readFileDataHeaders(headers: Headers): NanoHostFileResultIdentity & {
     sha256: readSha256(headers.get(FILE_DATA_HEADERS.sha256)),
     slot: readSlot(headers.get(FILE_DATA_HEADERS.slot)),
   };
-}
-
-/**
- * Requires one raw result to match its accepted path-only export command.
- * @param pending Accepted pending export.
- * @param metadata Verified raw result metadata.
- * @throws A 409 or 413 transport error when lineage, proof, or bounds disagree.
- */
-function requirePendingFileExport(
-  pending: PendingNanoHostEffect,
-  metadata: NanoHostFileResultIdentity & { readonly requestId: string }
-): void {
-  if (!pending.accepted || pending.requestId !== metadata.requestId || !pending.command) {
-    throw effectTransportError(409, 'NanoHost file export is not the accepted pending command.');
-  }
-  if (
-    pending.command.slot !== metadata.slot ||
-    pending.command.relativePath !== metadata.relativePath ||
-    (pending.command.purpose !== 'artifact-submission' &&
-      pending.command.terminalBarrierProved !== true)
-  ) {
-    throw effectTransportError(409, 'NanoHost file export metadata disagrees with its command.');
-  }
-  const maximum = readCanonicalByteLength(pending.command.maxByteLength);
-  if (metadata.byteLength > maximum) {
-    throw effectTransportError(413, 'NanoHost file export exceeds its bound.');
-  }
 }
 
 /** Streams one raw export into fsynced request-private staging and verifies its identity. */
@@ -4422,42 +3084,6 @@ function effectTransportError(status: 400 | 403 | 409 | 413 | 500 | 503, message
 }
 
 /**
- * Sends and closes one rejected native H2 stream before an invalid surplus body can be admitted.
- *
- * @param environment Native Hono Node adapter bindings for the accepted physical connection.
- * @param status Exact private transport rejection status.
- * @returns Adapter sentinel response proving the native response was already sent.
- */
-function closeRejectedNativeFileStream(environment: unknown, status: 409): Response {
-  const bindings = environment as
-    | {
-        readonly incoming?: {
-          readonly stream?: {
-            readonly closed: boolean;
-            readonly destroyed: boolean;
-            close(code?: number): void;
-          };
-        };
-        readonly outgoing?: { end(): void; writeHead(status: number, headers: object): void };
-      }
-    | undefined;
-  if (!bindings?.outgoing || !bindings.incoming?.stream) {
-    return privateEffectError(effectTransportError(status, 'NanoHost file export retry rejected.'));
-  }
-  const stream = bindings.incoming.stream;
-  bindings.outgoing.writeHead(status, { 'content-length': '0' });
-  bindings.outgoing.end();
-  // Reset the unread request body on the next turn: Node 26 drops the queued status frame when
-  // the stream closes in the same turn as end().
-  setImmediate(() => {
-    if (!stream.closed && !stream.destroyed) stream.close(0);
-  });
-  // A plain `new Response` takes the adapter's cached path, which ignores the already-sent marker
-  // and writes a second head.
-  return RESPONSE_ALREADY_SENT;
-}
-
-/**
  * Reads one semantic request body under its existing family ceiling.
  *
  * @param request Native outer-session request.
@@ -4481,123 +3107,6 @@ async function readBoundedSemanticBody(
     throw effectTransportError(413, 'NanoHost semantic route body exceeds its bound.');
   }
   return body;
-}
-
-/** Reads one bounded JSON object without accepting control-plane bulk bytes. */
-async function readBoundedJsonObject(request: Request): Promise<Record<string, unknown>> {
-  const text = await request.text();
-  if (Buffer.byteLength(text, 'utf8') > CONTROL_BODY_MAX_BYTES) {
-    throw new Error('NanoHost effect body exceeds its bound.');
-  }
-  const value = JSON.parse(text) as unknown;
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error('NanoHost effect body must be a JSON object.');
-  }
-  return value as Record<string, unknown>;
-}
-
-/** Reads collection control bytes within the owner ceiling and rejects duplicate decoded core keys. */
-async function readWorkspaceCollectionJson(
-  request: Request,
-  signal?: AbortSignal,
-  identified?: (requestId: string) => void
-): Promise<Record<string, unknown>> {
-  const reader = request.body?.getReader();
-  if (!reader) throw new Error('Workspace collection result body is absent.');
-  const cancel = () => {
-    void reader.cancel().catch(() => undefined);
-  };
-  signal?.addEventListener('abort', cancel, { once: true });
-  const chunks: Uint8Array[] = [];
-  let bytes = 0;
-  try {
-    for (;;) {
-      signal?.throwIfAborted();
-      const { done, value } = await reader.read();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > 512 * 1024) throw new Error('Workspace collection result exceeds its bound.');
-      chunks.push(value);
-    }
-  } finally {
-    signal?.removeEventListener('abort', cancel);
-    await reader.cancel().catch(() => undefined);
-    reader.releaseLock();
-  }
-  signal?.throwIfAborted();
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
-  const value = JSON.parse(text) as unknown;
-  if (!value || typeof value !== 'object' || Array.isArray(value))
-    throw new Error('Workspace collection result must be an object.');
-  const rootCore = new Set([
-    'requestId',
-    'outcome',
-    'cause',
-    'head',
-    'previousHead',
-    'acceptedBase',
-    'unstable',
-  ]);
-  const pairCore = new Set(['tree', 'manifest']);
-  const frames: Array<{
-    object: boolean;
-    expectKey: boolean;
-    field: string | null;
-    core: Set<string> | null;
-    seen: Set<string> | null;
-  }> = [];
-  // jsonc-parser declares SyntaxKind as an ambient const enum, unavailable with verbatimModuleSyntax. These are its fixed scanner codes, not a new wire vocabulary.
-  const SyntaxKind = {
-    OpenBraceToken: 1,
-    CloseBraceToken: 2,
-    OpenBracketToken: 3,
-    CloseBracketToken: 4,
-    CommaToken: 5,
-    StringLiteral: 10,
-    EOF: 17,
-  } as const;
-  let duplicateCore = false;
-  let duplicateRequest = false;
-  const scanner = createScanner(text, true);
-  for (let token = scanner.scan(); token !== SyntaxKind.EOF; token = scanner.scan()) {
-    const parent = frames.at(-1);
-    if (token === SyntaxKind.OpenBraceToken || token === SyntaxKind.OpenBracketToken) {
-      const core =
-        frames.length === 0
-          ? rootCore
-          : frames.length === 1 &&
-              parent?.field &&
-              ['head', 'previousHead', 'acceptedBase'].includes(parent.field)
-            ? pairCore
-            : null;
-      if (parent) parent.field = null;
-      frames.push({
-        object: token === SyntaxKind.OpenBraceToken,
-        expectKey: true,
-        field: null,
-        core,
-        seen: core ? new Set() : null,
-      });
-    } else if (token === SyntaxKind.CloseBraceToken || token === SyntaxKind.CloseBracketToken)
-      frames.pop();
-    else if (token === SyntaxKind.CommaToken && parent?.object) parent.expectKey = true;
-    else if (token === SyntaxKind.StringLiteral && parent?.object && parent.expectKey) {
-      const name = scanner.getTokenValue();
-      parent.expectKey = false;
-      parent.field = name;
-      if (parent.core?.has(name)) {
-        if (parent.seen?.has(name)) {
-          duplicateCore = true;
-          if (frames.length === 1 && name === 'requestId') duplicateRequest = true;
-        }
-        parent.seen?.add(name);
-      }
-    }
-  }
-  const result = value as Record<string, unknown>;
-  if (!duplicateRequest && typeof result.requestId === 'string') identified?.(result.requestId);
-  if (duplicateCore) throw new Error('Workspace collection result duplicates a core member.');
-  return result;
 }
 
 /** Reads the opaque native HTTP/2 connection from one route context. */
@@ -4711,42 +3220,4 @@ function parseCreateStorageEvidence(
     return { kind: value.kind };
   }
   throw effectTransportError(409, 'NanoHost Create failure storage evidence is invalid.');
-}
-
-/** Admits effect fields used for legacy receipt identity. */
-function readNanoHostEffectResult(
-  operation: NanoHostEffectOperation,
-  result: Readonly<Record<string, unknown>>
-): Record<string, unknown> {
-  if (Object.hasOwn(result, 'failureCode')) {
-    if (
-      ['digest', 'state', 'sandboxId', 'accepted', 'integrationReady'].some((name) =>
-        Object.hasOwn(result, name)
-      )
-    )
-      throw effectTransportError(409, 'NanoHost effect failure conflicts with success fields.');
-    return resultFields(result, ['requestId', 'failureCode']);
-  }
-  switch (operation) {
-    case 'reference.import':
-      return resultFields(result, [
-        'requestId',
-        'byteLength',
-        'reference',
-        'credentialProtection',
-        'providerProtection',
-      ]);
-    case 'file.export':
-      return resultFields(result, ['requestId', 'state', 'reasonCode']);
-    case 'workspace.collect':
-      // Its existing wire reader already admitted the collection core above.
-      return { ...result };
-  }
-}
-
-/** Selects only known descriptive fields without inventing missing required values. */
-function resultFields(value: unknown, fields: readonly string[]): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value))
-    throw effectTransportError(409, 'NanoHost effect result object is invalid.');
-  return Object.fromEntries(Object.entries(value).filter(([name]) => fields.includes(name)));
 }

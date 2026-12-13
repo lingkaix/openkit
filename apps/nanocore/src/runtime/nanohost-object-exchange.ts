@@ -14,6 +14,8 @@ import {
   HostSandboxObjectSpecSchema,
   type HostStorageObjectSpec,
   HostStorageObjectSpecSchema,
+  type HostTransferObjectSpec,
+  HostTransferObjectSpecSchema,
   NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
 } from '@openkit/worker-protocol';
 import {
@@ -262,6 +264,60 @@ export interface HostStorageAdmitRequest {
 /** Synchronous helper composing `admitStorageObject` + status wait (never withdraws on wait failure). */
 export type HostStorageRunRequest = HostStorageAdmitRequest;
 
+/** Streaming source for large non-secret file imports carried under a `transfer.import` object. */
+export interface HostTransferImportSource {
+  readonly open: (signal: AbortSignal) => AsyncIterable<Uint8Array>;
+}
+
+/**
+ * Ephemeral live-only import payload bound to an active `transfer.import` object (R6).
+ * Credential bytes and providerBinding metadata never enter durable SQLite specs, blobs, or logs.
+ */
+export interface HostTransferImportPayload {
+  readonly entryKind: 'file' | 'directory';
+  readonly executable?: boolean | undefined;
+  readonly byteLength?: number | undefined;
+  readonly sha256?: string | undefined;
+  readonly body?: Buffer | undefined;
+  readonly source?: HostTransferImportSource | undefined;
+  readonly providerBinding?: Readonly<Record<string, unknown>> | undefined;
+}
+
+/** Ephemeral live-only runtime-env credential check values for `transfer.collect` (R6). */
+export interface HostTransferCollectChecks {
+  readonly runtimeEnv: readonly string[];
+  readonly loopbackDigests: readonly string[];
+}
+
+/** Resolved import stream descriptor handed to the HTTP/2 bytes route under an active `transfer.import` object. */
+export interface NanoHostObjectTransferImportStream {
+  readonly objectId: string;
+  readonly spec: Extract<HostTransferObjectSpec, { readonly operation: 'import' }>;
+  readonly payload: HostTransferImportPayload;
+}
+
+/** Non-blocking request to durably admit one transfer object (`reference.import`, `file.export`, `workspace.collect`). */
+export interface HostTransferAdmitRequest {
+  readonly objectId: string;
+  readonly targetId?: string | undefined;
+  readonly operation: 'reference.import' | 'file.export' | 'workspace.collect';
+  readonly spec: HostTransferObjectSpec;
+  readonly importPayload?: HostTransferImportPayload | undefined;
+  readonly collectChecks?: HostTransferCollectChecks | undefined;
+  readonly authorize?: (() => void | Promise<void>) | undefined;
+  readonly beforeDelivery?:
+    | (() => Promise<() => void> | (() => void) | Promise<void> | void)
+    | undefined;
+  readonly consumeResult?:
+    | ((value: Readonly<Record<string, unknown>>) => Promise<void>)
+    | undefined;
+  readonly deliveryDeadlineUnixMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/** Synchronous helper composing `admitTransferObject` + status wait (never withdraws on wait failure). */
+export type HostTransferRunRequest = HostTransferAdmitRequest;
+
 /** Domain status observer registered by each kind owner (image, sandbox, storage, transfer). */
 export type HostObjectStatusConsumer = (
   record: StoredNanoHostDesiredObject,
@@ -357,6 +413,34 @@ export interface CreateNanoHostObjectExchangeInput {
   }) => Promise<boolean>;
   /** Reads open Core journal records (`core-image-acquire/v1`, `core-idle-cleanup/v1`, retirement inspection) for boot re-derivation (R4). */
   readonly readCoreJournalReconcileSources?: (targetId: string) => CoreJournalReconcileSources;
+  /** Stages an uploaded `transfer.export` byte stream into request-private storage and verifies headers/digest. */
+  readonly stageTransferExport?: (
+    spec: Extract<HostTransferObjectSpec, { readonly operation: 'export' }>,
+    objectId: string,
+    request: Request,
+    assertCurrent: () => void
+  ) => Promise<{
+    readonly stagingPath: string;
+    readonly byteLength: number;
+    readonly sha256: string;
+    readonly relativePath: string;
+    readonly slot: string;
+  }>;
+  /** Stages an uploaded `transfer.collect` candidate archive into request-private storage and verifies headers/digest. */
+  readonly stageTransferCollectCandidate?: (
+    spec: Extract<HostTransferObjectSpec, { readonly operation: 'collect' }>,
+    objectId: string,
+    request: Request,
+    assertCurrent: () => void
+  ) => Promise<{
+    readonly stagingPath: string;
+    readonly byteLength: number;
+    readonly sha256: string;
+    readonly head: { readonly tree: string; readonly manifest: string };
+    readonly previousHead: { readonly tree: string; readonly manifest: string };
+    readonly acceptedBase: { readonly tree: string; readonly manifest: string };
+    readonly unstable: boolean;
+  }>;
   /** Throws the exact pre-admission not-enqueued error expected by existing callers. */
   readonly createNotEnqueuedError: (operation: string, objectId: string, message: string) => Error;
   /** Optional clock override for deterministic tests. */
@@ -377,6 +461,35 @@ export interface NanoHostObjectExchange {
       commit: (write: () => void) => Promise<boolean>,
       signal: AbortSignal | undefined
     ) => Promise<boolean>
+  ): Promise<void>;
+  /** Handles POST /api/nanohost/transport/objects/bytes/import under an active `transfer.import` object (R6). */
+  fetchTransferImportBytes(
+    physicalConnection: object,
+    request: Request,
+    recheckAdmission: () => void,
+    send: (
+      stream: NanoHostObjectTransferImportStream,
+      commit: (write: () => void) => Promise<boolean>,
+      signal: AbortSignal | undefined
+    ) => Promise<boolean>
+  ): Promise<void>;
+  /** Handles POST /api/nanohost/transport/objects/bytes/export under an active `transfer.export` object. */
+  receiveTransferExportBytes(
+    physicalConnection: object,
+    request: Request,
+    stageExport?: CreateNanoHostObjectExchangeInput['stageTransferExport']
+  ): Promise<void>;
+  /** Handles POST /api/nanohost/transport/objects/bytes/collect-checks under an active `transfer.collect` object (R6). */
+  fetchTransferCollectChecks(
+    physicalConnection: object,
+    request: Request,
+    recheckAdmission: () => void
+  ): Promise<{ readonly objectId: string; readonly checks: HostTransferCollectChecks }>;
+  /** Handles POST /api/nanohost/transport/objects/bytes/collect under an active `transfer.collect` object. */
+  receiveTransferCollectCandidate(
+    physicalConnection: object,
+    request: Request,
+    stageCandidate?: CreateNanoHostObjectExchangeInput['stageTransferCollectCandidate']
   ): Promise<void>;
   /** Registers a domain consumer invoked idempotently when statuses for `kind` arrive. */
   registerStatusConsumer(kind: HostDesiredObject['kind'], consumer: HostObjectStatusConsumer): void;
@@ -454,6 +567,14 @@ export interface NanoHostObjectExchange {
   withdrawStorageObject(objectId: string, targetId?: string): Promise<number>;
   /** Synchronous helper composing `admitStorageObject` + status wait (never withdraws on wait failure). */
   runStorageObject(request: HostStorageRunRequest): Promise<Record<string, unknown>>;
+  /** Durably admits one transfer object (`reference.import`, `file.export`, `workspace.collect`; idempotent; never waits). */
+  admitTransferObject(request: HostTransferAdmitRequest): Promise<HostObjectAdmitResult>;
+  /** Reads durable status for one transfer object. */
+  readTransferObjectStatus(objectId: string, targetId?: string): StoredNanoHostDesiredObject | null;
+  /** Explicitly withdraws one transfer object (`want = absent`) and wipes any live secret stream buffer. */
+  withdrawTransferObject(objectId: string, targetId?: string): Promise<number>;
+  /** Synchronous helper composing `admitTransferObject` + status wait (never withdraws on wait failure). */
+  runTransferObject(request: HostTransferRunRequest): Promise<Record<string, unknown>>;
   /** Returns a backend-neutral node driver backed by this exchange store (R11). */
   createNodeDriver(targetId: string): HostObjectNodeDriver;
 }
@@ -466,6 +587,29 @@ export function createNanoHostObjectExchange(
   const consumers = new Map<HostDesiredObject['kind'], HostObjectStatusConsumer[]>();
   /** Notification-only wakeups; never a source of truth (waiters always read SQLite first, R4). */
   const waiters = new Map<string, Set<() => void>>();
+  /**
+   * Ephemeral live-only byte/secret providers for active `transfer` objects (R6).
+   * Secrets (`runtime-credential`, `providerBinding`, `checkValues`) NEVER enter SQLite specs or blobs;
+   * each entry is wiped and removed as soon as the transfer completes, withdraws, or fails.
+   */
+  const ephemeralTransferStreams = new Map<
+    string,
+    {
+      readonly importPayload?: HostTransferImportPayload | undefined;
+      readonly collectChecks?: HostTransferCollectChecks | undefined;
+      readonly beforeDelivery?: HostTransferAdmitRequest['beforeDelivery'];
+      readonly signal?: AbortSignal | undefined;
+    }
+  >();
+
+  function releaseEphemeralTransferStream(objectId: string): void {
+    const entry = ephemeralTransferStreams.get(objectId);
+    if (!entry) return;
+    ephemeralTransferStreams.delete(objectId);
+    if (entry.importPayload?.body) {
+      entry.importPayload.body.fill(0);
+    }
+  }
 
   const waiterKey = (targetId: string, objectId: string) => `${targetId}\u0000${objectId}`;
   /** Serializes desired-object writes against the single-writer NanoHost SQLite scope. */
@@ -1030,6 +1174,64 @@ export function createNanoHostObjectExchange(
     }
   });
 
+  // Built-in durable status consumer for transfer objects (`reference.import`, `file.export`, `workspace.collect`).
+  registerStatusConsumer('transfer', async (record, status) => {
+    const parsedSpec = HostTransferObjectSpecSchema.safeParse(record.spec);
+    if (!parsedSpec.success) return;
+    const spec = parsedSpec.data;
+    if (status.phase === 'succeeded') {
+      if (spec.operation === 'export' && status.result.state === 'exported') {
+        const staged = record.settlementMeta?.stagedExport as
+          | {
+              readonly stagingPath?: string;
+              readonly byteLength?: number;
+              readonly sha256?: string;
+              readonly relativePath?: string;
+              readonly slot?: string;
+            }
+          | undefined;
+        if (
+          !staged?.stagingPath ||
+          staged.byteLength !== status.result.byteLength ||
+          staged.sha256 !== status.result.sha256 ||
+          staged.relativePath !== spec.relativePath ||
+          staged.slot !== spec.slot
+        ) {
+          throw new NanoHostObjectExchangeError(
+            409,
+            'nanohost_object_protocol_fault',
+            `Transfer export ${record.objectId} claimed exported without matching staged bytes.`
+          );
+        }
+      } else if (spec.operation === 'collect' && status.result.outcome === 'candidate') {
+        const staged = record.settlementMeta?.stagedCollect as
+          | {
+              readonly stagingPath?: string;
+              readonly byteLength?: number;
+              readonly sha256?: string;
+            }
+          | undefined;
+        if (
+          !staged?.stagingPath ||
+          staged.byteLength !== status.result.byteLength ||
+          staged.sha256 !== status.result.sha256
+        ) {
+          throw new NanoHostObjectExchangeError(
+            409,
+            'nanohost_object_protocol_fault',
+            `Transfer collect ${record.objectId} claimed candidate without matching staged archive.`
+          );
+        }
+      }
+      releaseEphemeralTransferStream(record.objectId);
+      return { markSettledAndForget: true };
+    }
+    if (status.phase === 'failed' || status.phase === 'unknown' || status.phase === 'absent') {
+      releaseEphemeralTransferStream(record.objectId);
+      return { markSettledAndForget: true };
+    }
+  });
+
   async function exchange(physicalConnection: object, body: Uint8Array): Promise<HostDesiredSet> {
     if (body.byteLength > NANOHOST_OBJECT_EXCHANGE_MAX_BYTES) {
       throw new NanoHostObjectExchangeError(
@@ -1223,6 +1425,260 @@ export function createNanoHostObjectExchange(
         'Build input transfer did not complete.'
       );
     }
+  }
+
+  async function fetchTransferImportBytes(
+    physicalConnection: object,
+    request: Request,
+    recheckAdmission: () => void,
+    send: (
+      stream: NanoHostObjectTransferImportStream,
+      commit: (write: () => void) => Promise<boolean>,
+      signal: AbortSignal | undefined
+    ) => Promise<boolean>
+  ): Promise<void> {
+    const readiness = deps.requireExchangeReadiness(physicalConnection);
+    recheckAdmission();
+    let payload: unknown;
+    try {
+      payload = await request.json();
+    } catch {
+      throw new NanoHostObjectExchangeError(
+        400,
+        'nanohost_transfer_bytes_invalid',
+        'Transfer import bytes request body must be valid JSON.'
+      );
+    }
+    const objectId =
+      payload && typeof payload === 'object' && !Array.isArray(payload)
+        ? String((payload as Record<string, unknown>).objectId ?? '')
+        : '';
+    if (!objectId || !/^[0-9a-f]{64}$/.test(objectId)) {
+      throw new NanoHostObjectExchangeError(
+        400,
+        'nanohost_transfer_bytes_invalid',
+        'Transfer import bytes request requires a valid objectId.'
+      );
+    }
+    const durable = readDesiredObject(readiness.targetId, objectId);
+    const parsedSpec =
+      durable?.kind === 'transfer' ? HostTransferObjectSpecSchema.safeParse(durable.spec) : null;
+    if (
+      !durable ||
+      durable.want !== 'run' ||
+      durable.settledAt !== null ||
+      !parsedSpec?.success ||
+      parsedSpec.data.operation !== 'import'
+    ) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_transfer_bytes_unavailable',
+        'Transfer import bytes are unavailable for this object.'
+      );
+    }
+    const live = ephemeralTransferStreams.get(objectId);
+    if (!live?.importPayload) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_transfer_bytes_unavailable',
+        'Live grant-gated import payload is unavailable for this object.'
+      );
+    }
+    const spec = parsedSpec.data;
+    const streamSignal = live.signal
+      ? AbortSignal.any([request.signal, live.signal])
+      : request.signal;
+    const sent = await send(
+      { objectId, spec, payload: live.importPayload },
+      async (write) => {
+        deps.requireExchangeReadiness(physicalConnection);
+        recheckAdmission();
+        const postCheck = live.beforeDelivery ? await live.beforeDelivery() : undefined;
+        if (typeof postCheck === 'function') postCheck();
+        write();
+        return true;
+      },
+      streamSignal
+    );
+    if (!sent) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_transfer_bytes_aborted',
+        'Transfer import byte stream did not complete.'
+      );
+    }
+  }
+
+  async function receiveTransferExportBytes(
+    physicalConnection: object,
+    request: Request,
+    stageExportOverride?: CreateNanoHostObjectExchangeInput['stageTransferExport']
+  ): Promise<void> {
+    const stageExport = stageExportOverride ?? deps.stageTransferExport;
+    if (!stageExport) {
+      throw new NanoHostObjectExchangeError(
+        503,
+        'nanohost_transfer_staging_unavailable',
+        'Transfer export staging handler is unavailable.'
+      );
+    }
+    const readiness = deps.requireExchangeReadiness(physicalConnection);
+    const objectId = request.headers.get('x-openkit-object-id') ?? '';
+    if (!objectId || !/^[0-9a-f]{64}$/.test(objectId)) {
+      throw new NanoHostObjectExchangeError(
+        400,
+        'nanohost_transfer_bytes_invalid',
+        'Transfer export upload requires x-openkit-object-id.'
+      );
+    }
+    const durable = readDesiredObject(readiness.targetId, objectId);
+    const parsedSpec =
+      durable?.kind === 'transfer' ? HostTransferObjectSpecSchema.safeParse(durable.spec) : null;
+    if (
+      !durable ||
+      durable.want !== 'run' ||
+      durable.settledAt !== null ||
+      !parsedSpec?.success ||
+      parsedSpec.data.operation !== 'export'
+    ) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_transfer_bytes_unavailable',
+        'Transfer export object is not accepting bytes.'
+      );
+    }
+    const spec = parsedSpec.data;
+    const assertCurrent = () => {
+      const current = deps.requireExchangeReadiness(physicalConnection);
+      if (current.physicalEpoch !== readiness.physicalEpoch) {
+        throw new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_session_mismatch',
+          'Host physical Epoch changed during transfer export upload.'
+        );
+      }
+    };
+    const staged = await stageExport(spec, objectId, request, assertCurrent);
+    assertCurrent();
+    await advanceDesiredWant(readiness.targetId, objectId, 'run', undefined, {
+      stagedExport: staged,
+    });
+  }
+
+  async function fetchTransferCollectChecks(
+    physicalConnection: object,
+    request: Request,
+    recheckAdmission: () => void
+  ): Promise<{ readonly objectId: string; readonly checks: HostTransferCollectChecks }> {
+    const readiness = deps.requireExchangeReadiness(physicalConnection);
+    recheckAdmission();
+    let payload: unknown;
+    try {
+      payload = await request.json();
+    } catch {
+      throw new NanoHostObjectExchangeError(
+        400,
+        'nanohost_transfer_bytes_invalid',
+        'Transfer collect checks request body must be valid JSON.'
+      );
+    }
+    const objectId =
+      payload && typeof payload === 'object' && !Array.isArray(payload)
+        ? String((payload as Record<string, unknown>).objectId ?? '')
+        : '';
+    if (!objectId || !/^[0-9a-f]{64}$/.test(objectId)) {
+      throw new NanoHostObjectExchangeError(
+        400,
+        'nanohost_transfer_bytes_invalid',
+        'Transfer collect checks request requires a valid objectId.'
+      );
+    }
+    const durable = readDesiredObject(readiness.targetId, objectId);
+    const parsedSpec =
+      durable?.kind === 'transfer' ? HostTransferObjectSpecSchema.safeParse(durable.spec) : null;
+    if (
+      !durable ||
+      durable.want !== 'run' ||
+      durable.settledAt !== null ||
+      !parsedSpec?.success ||
+      parsedSpec.data.operation !== 'collect'
+    ) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_transfer_bytes_unavailable',
+        'Transfer collect checks are unavailable for this object.'
+      );
+    }
+    const live = ephemeralTransferStreams.get(objectId);
+    if (!live?.collectChecks) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_transfer_bytes_unavailable',
+        'Live ephemeral collect checks are unavailable for this object.'
+      );
+    }
+    const postCheck = live.beforeDelivery ? await live.beforeDelivery() : undefined;
+    if (typeof postCheck === 'function') postCheck();
+    deps.requireExchangeReadiness(physicalConnection);
+    recheckAdmission();
+    return { objectId, checks: live.collectChecks };
+  }
+
+  async function receiveTransferCollectCandidate(
+    physicalConnection: object,
+    request: Request,
+    stageCandidateOverride?: CreateNanoHostObjectExchangeInput['stageTransferCollectCandidate']
+  ): Promise<void> {
+    const stageCandidate = stageCandidateOverride ?? deps.stageTransferCollectCandidate;
+    if (!stageCandidate) {
+      throw new NanoHostObjectExchangeError(
+        503,
+        'nanohost_transfer_staging_unavailable',
+        'Transfer collect staging handler is unavailable.'
+      );
+    }
+    const readiness = deps.requireExchangeReadiness(physicalConnection);
+    const objectId = request.headers.get('x-openkit-object-id') ?? '';
+    if (!objectId || !/^[0-9a-f]{64}$/.test(objectId)) {
+      throw new NanoHostObjectExchangeError(
+        400,
+        'nanohost_transfer_bytes_invalid',
+        'Transfer collect candidate upload requires x-openkit-object-id.'
+      );
+    }
+    const durable = readDesiredObject(readiness.targetId, objectId);
+    const parsedSpec =
+      durable?.kind === 'transfer' ? HostTransferObjectSpecSchema.safeParse(durable.spec) : null;
+    if (
+      !durable ||
+      durable.want !== 'run' ||
+      durable.settledAt !== null ||
+      !parsedSpec?.success ||
+      parsedSpec.data.operation !== 'collect' ||
+      parsedSpec.data.mode !== 'capture'
+    ) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_transfer_bytes_unavailable',
+        'Transfer collect object is not accepting candidate archives.'
+      );
+    }
+    const spec = parsedSpec.data;
+    const assertCurrent = () => {
+      const current = deps.requireExchangeReadiness(physicalConnection);
+      if (current.physicalEpoch !== readiness.physicalEpoch) {
+        throw new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_session_mismatch',
+          'Host physical Epoch changed during transfer collect candidate upload.'
+        );
+      }
+    };
+    const staged = await stageCandidate(spec, objectId, request, assertCurrent);
+    assertCurrent();
+    await advanceDesiredWant(readiness.targetId, objectId, 'run', undefined, {
+      stagedCollect: staged,
+    });
   }
 
   async function admitImageObject(request: HostImageAdmitRequest): Promise<HostImageAdmitResult> {
@@ -1939,6 +2395,258 @@ export function createNanoHostObjectExchange(
     }
   }
 
+  async function admitTransferObject(
+    request: HostTransferAdmitRequest
+  ): Promise<HostObjectAdmitResult> {
+    const readiness = deps.readCurrentReadiness();
+    const targetId = request.targetId ?? readiness?.targetId ?? deps.readFallbackTargetId();
+    if (!targetId) {
+      throw deps.createNotEnqueuedError(
+        request.operation,
+        request.objectId,
+        'NanoHost object exchange has no ready physical Epoch.'
+      );
+    }
+    const spec = HostTransferObjectSpecSchema.parse(request.spec);
+    const expectedOp =
+      request.operation === 'reference.import'
+        ? 'import'
+        : request.operation === 'file.export'
+          ? 'export'
+          : 'collect';
+    if (spec.operation !== expectedOp) {
+      throw deps.createNotEnqueuedError(
+        request.operation,
+        request.objectId,
+        `Transfer spec operation ${spec.operation} does not match ${request.operation}.`
+      );
+    }
+    if (
+      request.signal?.aborted ||
+      (request.deliveryDeadlineUnixMs !== undefined && request.deliveryDeadlineUnixMs <= Date.now())
+    ) {
+      throw deps.createNotEnqueuedError(
+        request.operation,
+        request.objectId,
+        'NanoHost transfer allowance ended before admission.'
+      );
+    }
+    if (request.authorize) await request.authorize();
+    if (request.beforeDelivery) {
+      const post = await request.beforeDelivery();
+      if (typeof post === 'function') post();
+    }
+    if (request.importPayload || request.collectChecks) {
+      ephemeralTransferStreams.set(request.objectId, {
+        ...(request.importPayload ? { importPayload: request.importPayload } : {}),
+        ...(request.collectChecks ? { collectChecks: request.collectChecks } : {}),
+        ...(request.beforeDelivery ? { beforeDelivery: request.beforeDelivery } : {}),
+        ...(request.signal ? { signal: request.signal } : {}),
+      });
+    }
+    try {
+      const revision = await upsertDesiredObject(targetId, {
+        id: request.objectId,
+        kind: 'transfer',
+        want: 'run',
+        spec,
+      });
+      const record = readDesiredObject(targetId, request.objectId);
+      return {
+        targetId,
+        objectId: request.objectId,
+        revision,
+        status: record?.lastStatus ?? null,
+      };
+    } catch (error) {
+      releaseEphemeralTransferStream(request.objectId);
+      throw error;
+    }
+  }
+
+  function readTransferObjectStatus(
+    objectId: string,
+    targetId?: string
+  ): StoredNanoHostDesiredObject | null {
+    const resolved = resolveTargetId(targetId);
+    if (!resolved) return null;
+    const record = readDesiredObject(resolved, objectId);
+    return record?.kind === 'transfer' ? record : null;
+  }
+
+  async function withdrawTransferObject(objectId: string, targetId?: string): Promise<number> {
+    releaseEphemeralTransferStream(objectId);
+    const resolved = resolveTargetId(targetId);
+    if (!resolved) {
+      throw new NanoHostObjectExchangeError(
+        503,
+        'nanohost_object_storage_unavailable',
+        'NanoHost target is unavailable for transfer object withdrawal.'
+      );
+    }
+    const existing = readDesiredObject(resolved, objectId);
+    if (!existing || existing.kind !== 'transfer') {
+      throw new NanoHostObjectExchangeError(
+        404,
+        'nanohost_object_not_found',
+        `Transfer object ${objectId} does not exist.`
+      );
+    }
+    return advanceDesiredWant(resolved, objectId, 'absent');
+  }
+
+  function projectTransferSucceededResult(
+    record: StoredNanoHostDesiredObject | null,
+    spec: HostTransferObjectSpec,
+    rawResult: Record<string, unknown>
+  ): Record<string, unknown> {
+    if (spec.operation === 'export' && rawResult.state === 'exported') {
+      const staged = record?.settlementMeta?.stagedExport as
+        | {
+            readonly stagingPath?: string;
+            readonly byteLength?: number;
+            readonly sha256?: string;
+            readonly relativePath?: string;
+            readonly slot?: string;
+          }
+        | undefined;
+      if (!staged?.stagingPath) {
+        throw new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_protocol_fault',
+          'Transfer export completed without staged file metadata.'
+        );
+      }
+      return {
+        stagingPath: staged.stagingPath,
+        byteLength: staged.byteLength,
+        sha256: staged.sha256,
+        relativePath: staged.relativePath,
+        slot: staged.slot,
+      };
+    }
+    if (spec.operation === 'collect' && rawResult.outcome === 'candidate') {
+      const staged = record?.settlementMeta?.stagedCollect as
+        | {
+            readonly stagingPath?: string;
+            readonly byteLength?: number;
+            readonly sha256?: string;
+            readonly head?: unknown;
+            readonly previousHead?: unknown;
+            readonly acceptedBase?: unknown;
+            readonly unstable?: boolean;
+          }
+        | undefined;
+      if (!staged?.stagingPath) {
+        throw new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_protocol_fault',
+          'Transfer collect candidate completed without staged archive metadata.'
+        );
+      }
+      return {
+        outcome: 'candidate',
+        head: staged.head,
+        previousHead: staged.previousHead,
+        acceptedBase: staged.acceptedBase,
+        unstable: staged.unstable,
+        byteLength: staged.byteLength,
+        sha256: staged.sha256,
+        stagingPath: staged.stagingPath,
+      };
+    }
+    return rawResult;
+  }
+
+  async function runTransferObject(
+    request: HostTransferRunRequest
+  ): Promise<Record<string, unknown>> {
+    const admitted = await admitTransferObject(request);
+    const existingRecord = readDesiredObject(admitted.targetId, admitted.objectId);
+    if (admitted.status) {
+      if (admitted.status.phase === 'succeeded') {
+        releaseEphemeralTransferStream(admitted.objectId);
+        const projected = projectTransferSucceededResult(
+          existingRecord,
+          request.spec,
+          admitted.status.result
+        );
+        await request.consumeResult?.(projected);
+        return projected;
+      }
+      if (admitted.status.phase === 'failed') {
+        releaseEphemeralTransferStream(admitted.objectId);
+        throw new NanoHostObjectExchangeError(
+          500,
+          'effect_failed',
+          `NanoHost effect failed: ${admitted.status.cause}.`
+        );
+      }
+    }
+
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    const combinedController =
+      request.deliveryDeadlineUnixMs !== undefined ? new AbortController() : undefined;
+    const onExternalAbort = () => combinedController?.abort(request.signal?.reason);
+    if (combinedController) {
+      if (request.signal) {
+        if (request.signal.aborted) combinedController.abort(request.signal.reason);
+        else request.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+      const remainingMs = Math.max(0, request.deliveryDeadlineUnixMs! - Date.now());
+      deadlineTimer = setTimeout(() => combinedController.abort(), remainingMs);
+      deadlineTimer.unref?.();
+    }
+    const effectiveSignal = combinedController?.signal ?? request.signal;
+
+    try {
+      const status = await waitForObjectStatus(
+        admitted.targetId,
+        admitted.objectId,
+        (observed) =>
+          observed.phase === 'succeeded' ||
+          observed.phase === 'failed' ||
+          observed.phase === 'unknown' ||
+          observed.phase === 'absent',
+        effectiveSignal
+      );
+      const settledRecord = readDesiredObject(admitted.targetId, admitted.objectId);
+      if (status.phase === 'succeeded') {
+        const projected = projectTransferSucceededResult(
+          settledRecord,
+          request.spec,
+          status.result
+        );
+        await request.consumeResult?.(projected);
+        return projected;
+      }
+      if (status.phase === 'failed') {
+        throw new NanoHostObjectExchangeError(
+          500,
+          'effect_failed',
+          `NanoHost effect failed: ${status.cause}.`
+        );
+      }
+      throw new NanoHostObjectExchangeError(
+        503,
+        'nanohost_object_unknown',
+        `NanoHost transfer operation outcome is unknown (${status.phase}).`
+      );
+    } catch (error) {
+      // Wait helper never withdraws the want on abort or wait failure; withdrawal is explicit (R4).
+      if (effectiveSignal?.aborted) {
+        throw new Error('NanoHost original effect allowance ended; outcome requires inspection.');
+      }
+      throw error;
+    } finally {
+      releaseEphemeralTransferStream(admitted.objectId);
+      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+      if (combinedController && request.signal) {
+        request.signal.removeEventListener('abort', onExternalAbort);
+      }
+    }
+  }
+
   function createNodeDriver(targetId: string): HostObjectNodeDriver {
     return {
       nodeId: targetId,
@@ -1955,6 +2663,10 @@ export function createNanoHostObjectExchange(
   return {
     exchange,
     fetchBuildInput,
+    fetchTransferImportBytes,
+    receiveTransferExportBytes,
+    fetchTransferCollectChecks,
+    receiveTransferCollectCandidate,
     registerStatusConsumer,
     upsertDesiredObject,
     advanceDesiredWant,
@@ -1980,6 +2692,10 @@ export function createNanoHostObjectExchange(
     readStorageObjectStatus,
     withdrawStorageObject,
     runStorageObject,
+    admitTransferObject,
+    readTransferObjectStatus,
+    withdrawTransferObject,
+    runTransferObject,
     createNodeDriver,
   };
 }

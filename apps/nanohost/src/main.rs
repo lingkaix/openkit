@@ -57,17 +57,20 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use credential_slots::{CredentialSelectionContext, SlotPairPaths};
+#[cfg(test)]
+use epoch_coordinator::RuntimeEffectKind;
 use epoch_coordinator::{
     DockerImageBackend, EpochCoordinator, EpochFault, EpochPlan, MemberFailureSignal,
-    RuntimeBackend, RuntimeEffectKind, STARTUP_READINESS_HARD_LIMIT, configured_backend,
-    resolve_epoch_nameservers,
+    RuntimeBackend, STARTUP_READINESS_HARD_LIMIT, configured_backend, resolve_epoch_nameservers,
 };
 use epoch_evidence::{REBUILD_HARD_LIMIT, measure_fence_to_ready};
 use host_kernel::{HostKernel, KernelAction, KernelEvent};
 use image_store::ImageStore;
+#[cfg(test)]
+use nanocore_session::PolledEffectCommand;
 use nanocore_session::{
     OuterSessionDisposition, OuterSessionFailure, OuterSessionOperation, OuterSessionStage,
-    PolledEffectCommand, TlsTrustMaterial, VerifiedSessionTransport,
+    TlsTrustMaterial, VerifiedSessionTransport,
 };
 use object_executors::ObjectExecutorRuntime;
 #[cfg(test)]
@@ -77,6 +80,7 @@ use object_executors::{
 use openshell_client::NanoHostOpenShellClient;
 use persistent_volume::PersistentVolumeStore;
 use receipt_store::ReceiptStore;
+#[cfg(test)]
 use sandbox_bridge::{
     FILE_EFFECT_MAX_BYTES, FileEffectKind, FileEffectPresence, FileEffectRequest,
     RetainedExportResult,
@@ -84,9 +88,11 @@ use sandbox_bridge::{
 use tokio::sync::Mutex;
 
 /// The original attachment could not be selected. No resident received the body.
+#[cfg(test)]
 const REFERENCE_IMPORT_BINDING_REFUSED: &str = "reference.import attachment binding refused";
 
-/// Identifies an import failure whose local owner permits typed settlement.
+/// Identifies an import failure whose local owner permits typed settlement (legacy test seam only).
+#[cfg(test)]
 fn is_definite_import_failure(command: &PolledEffectCommand, error: &str) -> bool {
     command.kind == RuntimeEffectKind::ImportReference
         && (command.admission_failure.is_some()
@@ -107,7 +113,14 @@ struct NanoHostSessionInputs {
 /// Delay between failed successor connection attempts.
 const OUTER_SESSION_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 
-/// Delay after one complete fair cycle returns no pending effect.
+/// Periodic kernel owner-review tick interval (bounded well below the 5 s R7 review ceiling).
+const OBJECT_EXCHANGE_TICK_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Maximum idle interval between full-snapshot Sync exchanges (well below the 5 s R2 ceiling).
+const OBJECT_EXCHANGE_IDLE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Delay after one complete fair cycle returns no pending effect (legacy test seam only).
+#[cfg(test)]
 const EFFECT_POLL_IDLE_DELAY: Duration = Duration::from_millis(100);
 
 /// Parses and validates the sole `/etc/openkit/nanohost.env` projection.
@@ -192,6 +205,7 @@ fn parse_nanohost_session_inputs(
 }
 
 /// One effect execution observation; completed replies stay until acknowledged.
+#[cfg(test)]
 enum ExecutedEffectResult {
     /// Existing bounded JSON result, including the exact optional-export absence fact.
     Json(serde_json::Value),
@@ -293,14 +307,11 @@ fn sandbox_lifecycle_result(
     result
 }
 
+#[cfg(test)]
 type EffectExecution = Result<ExecutedEffectResult, &'static str>;
 
-/// Calls the one existing local owner selected by a fixed effect path.
-///
-/// # Errors
-///
-/// Rejects missing or malformed operation-specific input and preserves the
-/// underlying owner's bounded failure instead of fabricating success.
+/// Calls the one existing local owner selected by a fixed effect path (legacy test seam only).
+#[cfg(test)]
 fn execute_effect_command(
     coordinator: &mut EpochCoordinator,
     command: &mut PolledEffectCommand,
@@ -488,7 +499,8 @@ fn execute_effect_command(
     result
 }
 
-/// Applies the existing reconnect retention rule to the actual pending-result slot.
+/// Applies the existing reconnect retention rule to the actual pending-result slot (legacy test seam only).
+#[cfg(test)]
 fn clear_pending_after_failure(
     pending: &mut Option<(PolledEffectCommand, ExecutedEffectResult)>,
     failure: &OuterSessionFailure,
@@ -970,11 +982,11 @@ async fn run_sessions(
         Arc::clone(&coordinator),
         Arc::clone(&receipt_store),
         physical_epoch.clone(),
+        file_staging_root,
     );
     let selection_context = session_inputs.selection_context.clone();
     let mut reconnect_after = None;
     let mut initial_startup_deadline = Some(initial_startup_deadline);
-    let mut pending_result: Option<(PolledEffectCommand, ExecutedEffectResult)> = None;
     loop {
         let presentation = nanocore_session::select_and_present_credential(
             &session_inputs.slot_paths,
@@ -1121,7 +1133,6 @@ async fn run_sessions(
                 let coordinator = Arc::clone(&coordinator);
                 let receipt_store = Arc::clone(&receipt_store);
                 let member_failure = member_failure.clone();
-                let pending_result = &mut pending_result;
                 let kernel = &mut kernel;
                 let object_runtime = &mut object_runtime;
                 let fence_started = &mut fence_started;
@@ -1131,7 +1142,6 @@ async fn run_sessions(
                 let route_projection = route_projection.clone();
                 let connected_physical_epoch = physical_epoch.clone();
                 let connected_store_id = receipt_store_id.clone();
-                let file_staging_root = file_staging_root.clone();
                 async move {
                     {
                         let mut store_guard = receipt_store.lock().await;
@@ -1186,9 +1196,8 @@ async fn run_sessions(
                         .await?;
                         last_exchange_at = tokio::time::Instant::now();
                     }
-                    let mut cursor =
-                        nanocore_session::effect_cursor_start(pending_result.is_some());
-                    let mut empty_effect_polls = 0;
+                    let mut review_tick = tokio::time::interval(OBJECT_EXCHANGE_TICK_INTERVAL);
+                    review_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
                         if drain_object_events(
                             kernel,
@@ -1201,21 +1210,9 @@ async fn run_sessions(
                         {
                             exchange_due = true;
                         }
-                        let tick_ms = kernel_origin.elapsed().as_millis() as u64;
-                        let tick_actions = kernel.decide(KernelEvent::Tick, tick_ms);
-                        if apply_kernel_actions(
-                            tick_actions,
-                            object_runtime,
-                            Some(authority),
-                            Some(&sender),
-                        )
-                        .map_err(|failure| failure.with_reconnect_after(Some(generation)))?
-                        {
-                            exchange_due = true;
-                        }
                         if exchange_due
                             || kernel.is_dirty()
-                            || last_exchange_at.elapsed() >= EFFECT_POLL_IDLE_DELAY
+                            || last_exchange_at.elapsed() >= OBJECT_EXCHANGE_IDLE_INTERVAL
                         {
                             exchange_due = run_object_exchange(
                                 kernel,
@@ -1244,263 +1241,48 @@ async fn run_sessions(
                                 last_exchange_at = tokio::time::Instant::now();
                             }
                         }
-                        if let Some((command, result)) = pending_result.as_ref() {
-                            let operation = OuterSessionOperation::from(command.kind);
-                            let submission = {
-                                let submit = async {
-                                    match result {
-                                        ExecutedEffectResult::Json(result) => {
-                                            nanocore_session::submit_effect_result(
-                                                authority,
-                                                &mut sender,
-                                                command,
-                                                result.clone(),
-                                            )
-                                            .await
-                                        }
-                                        ExecutedEffectResult::FileExport(result) => {
-                                            nanocore_session::submit_file_export_result(
-                                                authority,
-                                                &mut sender,
-                                                command,
-                                                result,
-                                            )
-                                            .await
-                                        }
-                                        ExecutedEffectResult::WorkspaceCollect(result) => {
-                                            nanocore_session::submit_workspace_collect_result(
-                                                authority,
-                                                &mut sender,
-                                                command,
-                                                result,
-                                            )
-                                            .await
-                                        }
-                                    }
-                                };
-                                tokio::select! {
-                                    biased;
-                                    () = member_failure.cancelled() => {
-                                        let fault = coordinator.lock().await.wait().await;
-                                        return Err(attach_member_failure(
-                                            OuterSessionFailure::terminal(
-                                                OuterSessionStage::Result,
-                                                operation,
-                                                None,
-                                                "nanohost epoch member failed",
-                                            ),
-                                            fault,
-                                        ));
-                                    }
-                                    submitted = submit => submitted,
-                                }
-                            };
-                            if let Err(failure) = submission {
-                                clear_pending_after_failure(pending_result, &failure);
-                                return Err(failure.with_reconnect_after(Some(generation)));
-                            }
-                            *pending_result = None;
-                            continue;
-                        }
-                        let poll_kind = nanocore_session::effect_kind_for_cursor(cursor);
-                        let poll_operation = OuterSessionOperation::from(poll_kind);
-                        let has_live_bridge = coordinator
-                            .try_lock()
-                            .is_ok_and(|guard| guard.has_live_bridge());
-                        let polled_command = tokio::select! {
+                        tokio::select! {
                             biased;
                             () = member_failure.cancelled() => {
                                 let fault = coordinator.lock().await.wait().await;
                                 return Err(attach_member_failure(
                                     OuterSessionFailure::terminal(
                                         OuterSessionStage::Poll,
-                                        poll_operation,
+                                        OuterSessionOperation::None,
                                         None,
                                         "nanohost epoch member failed",
                                     ),
                                     fault,
                                 ));
                             }
-                            command = nanocore_session::poll_effect_command(
-                                authority,
-                                &mut sender,
-                                &mut cursor,
-                                has_live_bridge,
-                                &file_staging_root,
-                            ) => command,
-                        };
-                        let command = match polled_command {
-                            Ok(command) => command,
-                            Err(failure) => {
-                                return Err(failure.with_reconnect_after(Some(generation)));
-                            }
-                        };
-                        if command.is_none() {
-                            empty_effect_polls += 1;
-                            if empty_effect_polls == nanocore_session::EFFECT_OPERATION_COUNT {
-                                let sleep = tokio::time::sleep(EFFECT_POLL_IDLE_DELAY);
-                                tokio::pin!(sleep);
-                                tokio::select! {
-                                    biased;
-                                    Some(event) = object_runtime.recv() => {
-                                        let event_ms = kernel_origin.elapsed().as_millis() as u64;
-                                        let actions = kernel.decide(event, event_ms);
-                                        if apply_kernel_actions(
-                                            actions,
-                                            object_runtime,
-                                            Some(authority),
-                                            Some(&sender),
-                                        )
-                                        .map_err(|failure| failure.with_reconnect_after(Some(generation)))?
-                                        {
-                                            exchange_due = true;
-                                        }
-                                    }
-                                    () = member_failure.cancelled() => {
-                                        let fault = coordinator.lock().await.wait().await;
-                                        return Err(attach_member_failure(
-                                            OuterSessionFailure::terminal(
-                                                OuterSessionStage::Poll,
-                                                OuterSessionOperation::None,
-                                                None,
-                                                "nanohost epoch member failed",
-                                            ),
-                                            fault,
-                                        ));
-                                    }
-                                    () = &mut sleep => {}
-                                }
-                                empty_effect_polls = 0;
-                            }
-                        } else {
-                            empty_effect_polls = 0;
-                        }
-                        if let Some(mut command) = command {
-                            let _ = writeln!(
-                                std::io::stderr().lock(),
-                                "nanohost effect accepted: operation={:?}",
-                                OuterSessionOperation::from(command.kind)
-                            );
-                            let coord_for_exec = Arc::clone(&coordinator);
-                            let (mut command, executed) = tokio::task::spawn_blocking(move || {
-                                let mut guard = coord_for_exec.blocking_lock();
-                                let res = execute_effect_command(&mut guard, &mut command);
-                                (command, res)
-                            })
-                            .await
-                            .map_err(|_| {
-                                OuterSessionFailure::terminal(
-                                    OuterSessionStage::Execute,
-                                    OuterSessionOperation::None,
-                                    None,
-                                    "effect worker panicked",
+                            Some(event) = object_runtime.recv() => {
+                                let event_ms = kernel_origin.elapsed().as_millis() as u64;
+                                let actions = kernel.decide(event, event_ms);
+                                if apply_kernel_actions(
+                                    actions,
+                                    object_runtime,
+                                    Some(authority),
+                                    Some(&sender),
                                 )
-                                .with_reconnect_after(Some(generation))
-                            })?;
-                            coordinator
-                                .lock()
-                                .await
-                                .check_member_liveness()
-                                .map_err(|fault| {
-                                    attach_member_failure(
-                                        OuterSessionFailure::terminal(
-                                            OuterSessionStage::Execute,
-                                            OuterSessionOperation::from(command.kind),
-                                            None,
-                                            "nanohost epoch member failed",
-                                        ),
-                                        fault,
-                                    )
-                                    .with_reconnect_after(Some(generation))
-                                })?;
-                            let result = match executed {
-                                Ok(result) => result,
-                                Err(_error) if is_definite_import_failure(&command, _error) => {
-                                    let operation = OuterSessionOperation::from(command.kind);
-                                    let _ = writeln!(
-                                        std::io::stderr().lock(),
-                                        "nanohost effect failure: stage=execute operation={operation:?} reason={_error}"
-                                    );
-                                    if command.request_id.is_empty() {
-                                        return Err(OuterSessionFailure::terminal(
-                                            OuterSessionStage::Execute,
-                                            operation,
-                                            None,
-                                            "effect command requestId invalid",
-                                        ));
-                                    }
-                                    let failure_result = serde_json::json!({
-                                        "failureCode": "effect_failed"
-                                    });
-                                    let submission = tokio::select! {
-                                        biased;
-                                        () = member_failure.cancelled() => {
-                                            let fault = coordinator.lock().await.wait().await;
-                                            return Err(attach_member_failure(
-                                                OuterSessionFailure::terminal(
-                                                    OuterSessionStage::Result,
-                                                    operation,
-                                                    None,
-                                                    "nanohost epoch member failed",
-                                                ),
-                                                fault,
-                                            ));
-                                        }
-                                        submitted = nanocore_session::submit_effect_result(
-                                            authority,
-                                            &mut sender,
-                                            &command,
-                                            failure_result.clone(),
-                                        ) => submitted,
-                                    };
-                                    if submission.is_ok() {
-                                        continue;
-                                    }
-                                    let submission_failure = submission.expect_err(
-                                        "typed failure submission was not acknowledged",
-                                    );
-                                    let delivery_uncertain = submission_failure.disposition()
-                                        == OuterSessionDisposition::Reconnect;
-                                    if delivery_uncertain {
-                                        *pending_result = Some((
-                                            command,
-                                            ExecutedEffectResult::Json(failure_result),
-                                        ));
-                                        return Err(submission_failure
-                                            .with_reconnect_after(Some(generation)));
-                                    }
-                                    return Err(
-                                        submission_failure.with_reconnect_after(Some(generation))
-                                    );
+                                .map_err(|failure| failure.with_reconnect_after(Some(generation)))?
+                                {
+                                    exchange_due = true;
                                 }
-                                Err(error) => {
-                                    let operation = OuterSessionOperation::from(command.kind);
-                                    if matches!(
-                                        command.kind,
-                                        RuntimeEffectKind::ImportReference
-                                            | RuntimeEffectKind::ExportFile
-                                    ) {
-                                        return Err(OuterSessionFailure::reconnect(
-                                            OuterSessionStage::Execute,
-                                            operation,
-                                            None,
-                                            error,
-                                            Some(generation),
-                                        ));
-                                    }
-                                    return Err(OuterSessionFailure::terminal(
-                                        OuterSessionStage::Execute,
-                                        operation,
-                                        None,
-                                        error,
-                                    )
-                                    .with_reconnect_after(Some(generation)));
-                                }
-                            };
-                            if command.kind == RuntimeEffectKind::CollectWorkspace {
-                                command.input = serde_json::json!({});
                             }
-                            *pending_result = Some((command, result));
+                            _ = review_tick.tick() => {
+                                let tick_ms = kernel_origin.elapsed().as_millis() as u64;
+                                let tick_actions = kernel.decide(KernelEvent::Tick, tick_ms);
+                                if apply_kernel_actions(
+                                    tick_actions,
+                                    object_runtime,
+                                    Some(authority),
+                                    Some(&sender),
+                                )
+                                .map_err(|failure| failure.with_reconnect_after(Some(generation)))?
+                                {
+                                    exchange_due = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -1526,16 +1308,7 @@ async fn run_sessions(
                         None,
                         None,
                     );
-                    let retained = pending_result
-                        .as_ref()
-                        .map(|(command, _)| OuterSessionOperation::from(command.kind))
-                        .unwrap_or(OuterSessionOperation::None);
                     let _ = writeln!(std::io::stderr().lock(), "{failure}");
-                    let _ = writeln!(
-                        std::io::stderr().lock(),
-                        "nanohost retained effect after connection loss: operation={}",
-                        retained.as_str()
-                    );
                     reconnect_after = failure.reconnect_after();
                     note_outer_session_reconnect_delay();
                     tokio::select! {
