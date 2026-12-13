@@ -2723,24 +2723,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (!sharedHarness || !binding || binding.bindingCompatibilityKey !== expectedSessionKey) {
       throw new Error('NanoHost restart binding is missing or incompatible.');
     }
-    const durableReservation = this.readNanoHost(({ sqlite }) =>
-      readParticipantRunReservation(sqlite, attemptId)
-    );
-    let restoredNativeResume: WorkerGovernanceNativeResume | null = null;
-    if (durableReservation) {
-      const wsDb = openAdmittedWorkspaceReadDb(
-        this.coreDb.dataRoot,
-        environmentPackage.scope.workspaceId
-      );
-      try {
-        restoredNativeResume = reconstructDurableHarnessSessionSelection(
-          wsDb,
-          durableReservation
-        ).resume;
-      } finally {
-        wsDb.sqlite.close();
-      }
-    }
     this.sessions.set(environmentPackage.snapshotId, {
       bindingCompatibilityKey: expectedSessionKey,
       harnessHandleId: binding.harnessHandleId,
@@ -2753,7 +2735,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       harnessInstanceId: sharedHarness.harnessInstanceId,
       identity,
       attemptId: attemptId,
-      nativeResume: restoredNativeResume,
+      nativeResume: provenance.restoredNativeResume,
       sessionPlan: null,
       harnessLoginSelection: null,
       nativeSessionReusable: false,
@@ -7270,6 +7252,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             throw new Error('Sandbox run reservation requires its original Queued Turn.');
           }
           const preflightPlan = preflightSnapshot.observed;
+          if (!preflightPlan) {
+            throw new Error('Sandbox run reservation requires its original Queued Turn.');
+          }
           if (preflightPlan.mode === 'refuse') {
             throw new Error(preflightPlan.message);
           }
@@ -10911,8 +10896,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const workspaceDb = historical
       ? null
       : openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, environmentPackage.scope.workspaceId);
+    const durableReservation = this.readNanoHost(({ sqlite }) =>
+      readParticipantRunReservation(sqlite, attemptId)
+    );
     let retainedSnapshot: AgentEnvironmentPackage;
     let normalizedSnapshot: AgentEnvironmentPackage;
+    let restoredNativeResume: WorkerGovernanceNativeResume | null = null;
     try {
       const record =
         historical ??
@@ -10923,6 +10912,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         );
       retainedSnapshot = record.retainedSnapshot;
       normalizedSnapshot = record.snapshot;
+      if (durableReservation && workspaceDb) {
+        restoredNativeResume = reconstructDurableHarnessSessionSelection(
+          workspaceDb,
+          durableReservation
+        ).resume;
+      }
     } finally {
       workspaceDb?.sqlite.close();
     }
@@ -11057,7 +11052,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       reject('package-binding-lineage/staging-directory');
     if (anchor.transientProviderInstanceId !== null)
       reject('package-binding-lineage/transient-provider');
-    return { ...attachment, anchor };
+    return { ...attachment, anchor, restoredNativeResume };
   }
 
   /** Opens exact retained authority read-only for cleanup, without migration or executable scope admission. */
@@ -11927,6 +11922,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             if (!snapshot || workspace?.state !== 'active' || workspace.generation === null)
               throw new Error('Sandbox run reservation requires its original Queued Turn.');
             const { observed: currentPlan, ...selection } = snapshot;
+            if (!currentPlan) {
+              throw new Error('Sandbox run reservation requires its original Queued Turn.');
+            }
             if (currentPlan.mode === 'refuse') {
               throw new Error(currentPlan.message);
             }

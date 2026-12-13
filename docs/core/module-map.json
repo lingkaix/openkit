@@ -640,6 +640,8 @@
             "captureSandboxTurnRunningRead",
             "readQueuedSandboxTurn",
             "readThreadResumeProof",
+            "readThreadContinuitySnapshot",
+            "reconstructDurableHarnessSessionSelection",
             "readPublishedTurnRun"
           ]
         },
@@ -937,6 +939,11 @@
           "id": "P43",
           "path": "apps/nanocore/src/runtime/task-turn-wait.ts",
           "exports": ["waitForTerminalWorkerTask"]
+        },
+        {
+          "id": "P78",
+          "path": "apps/nanocore/src/runtime/native-resume-selection.ts",
+          "exports": ["selectThreadSessionPlan", "ThreadNativeResumeSource"]
         }
       ]
     },

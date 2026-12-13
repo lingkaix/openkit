@@ -119,7 +119,7 @@ import {
   readNanoHostRecoveryLease,
 } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
-import { hasParticipantLaunchOriginalCommit } from '../storage/sandbox-participant-native.js';
+import { assertParticipantLaunchUnused } from '../storage/sandbox-participant-native.js';
 import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import {
   readWorkObservationTurnBinding,
@@ -232,11 +232,13 @@ import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import type { NanoHostEnvironmentRead } from './native-environment.js';
 import {
   bindLiveResidentToSessionPlan,
+  bindResidentFromReleased,
   type ExecutableThreadSessionPlan,
   requireExecutableThreadSessionPlan,
+  selectContinuationStorageFromSessionPlan,
   selectThreadSessionPlan,
+  sessionSelectionTargetFromSetup,
   type ThreadBindResident,
-  type ThreadSessionSelectionTarget,
 } from './native-resume-selection.js';
 import { TurnStartValidationError } from './orchestrator.js';
 import { listThreadPendingRequests, pendingRequestSystemActor } from './pending-requests.js';
@@ -1363,7 +1365,16 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         409
       );
     }
-    const selected = this.sessionSelectionTarget(input.agentSetup);
+    const checkUnusedLaunch = (candidateLaunchId: string) => {
+      if (this.coreDb && this.readNanoHostEnvironment) {
+        requireNanoHostObservation(
+          this.coreDb,
+          (sqlite) => assertParticipantLaunchUnused(sqlite, candidateLaunchId),
+          this.readNanoHostEnvironment
+        );
+      }
+    };
+    const selected = sessionSelectionTargetFromSetup(input.agentSetup);
     const recycle = this.readReleasedSandboxRefusal(
       input.turn,
       input.attemptId,
@@ -1371,14 +1382,9 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     );
     if (recycle) {
       const { launchId, workerStorageChoice } = recycle;
-      this.assertFreshLaunchUnused(launchId);
+      checkUnusedLaunch(launchId);
       input = { ...input, workerStorageChoice };
-      const sessionPlan = this.selectSessionPlanForTurn(
-        workspaceIdForOwner(input.turn.owner),
-        input.turn.threadId,
-        selected,
-        null
-      );
+      const { sessionPlan } = this.selectContinuationStorage(input, workerStorageChoice);
       await this.requireMaterializationCapacity(launchId, input);
       return {
         launchId,
@@ -1409,14 +1415,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         409
       );
     }
-    let sessionPlan = this.selectSessionPlanForTurn(
-      scope.workspaceId,
-      scope.threadId,
-      selected,
-      null
-    );
-    let workerStorageChoice = this.selectContinuationStorageFromPlan(
-      sessionPlan,
+    let { sessionPlan, workerStorageChoice } = this.selectContinuationStorage(
+      input,
       input.workerStorageChoice
     );
     input = { ...input, ...(workerStorageChoice ? { workerStorageChoice } : {}) };
@@ -1536,21 +1536,14 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         );
       current = verified;
       if (current.nativeHandleDigest !== null) {
-        sessionPlan = this.selectSessionPlanForTurn(
-          scope.workspaceId,
-          scope.threadId,
-          selected,
-          null
-        );
-        workerStorageChoice = this.selectContinuationStorageFromPlan(
-          sessionPlan,
-          workerStorageChoice
-        );
+        const refreshedPlan = this.selectContinuationStorage(input, workerStorageChoice);
+        sessionPlan = refreshedPlan.sessionPlan;
+        workerStorageChoice = refreshedPlan.workerStorageChoice;
         input = { ...input, ...(workerStorageChoice ? { workerStorageChoice } : {}) };
       }
     }
     if (!current) {
-      this.assertFreshLaunchUnused(input.freshLaunchId);
+      checkUnusedLaunch(input.freshLaunchId);
       if (!this.backend.prepareHarnessContinuity) {
         throw new TurnStartValidationError(
           'recovery_required',
@@ -1629,15 +1622,16 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         409
       );
     }
+    const currentLaunchId = current.id;
     let disposition: WorkerGovernanceHarnessContinuityDisposition;
     let recordedDuringInspection = false;
     try {
       disposition = await this.backend.prepareHarnessContinuity({
         sessionCompatibilityKey: currentCompatibilityKey,
-        launchId: current.id,
+        launchId: currentLaunchId,
         ...(currentEnvironmentPackage ? { environmentPackage: currentEnvironmentPackage } : {}),
         recordNativeHandleDigest: async (digest, retainedStorage) => {
-          await this.recordNativeHandleDigest(store, current.id, digest, retainedStorage);
+          await this.recordNativeHandleDigest(store, currentLaunchId, digest, retainedStorage);
           recordedDuringInspection = true;
         },
         reuseAllowed: true,
@@ -1668,12 +1662,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         );
       }
       current = refreshed;
-      sessionPlan = this.selectSessionPlanForTurn(
-        scope.workspaceId,
-        scope.threadId,
-        selected,
-        null
-      );
+      sessionPlan = this.selectContinuationStorage(input, workerStorageChoice).sessionPlan;
     }
     const currentResident = current;
     if (reuseAllowed && workerGovernanceContinuityDisposition(disposition) === 'reusable') {
@@ -1687,7 +1676,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       }
       const bindPlan = sessionPlan
         ? requireExecutableThreadSessionPlan(
-            bindLiveResidentToSessionPlan(sessionPlan, selected, this.toBindResident(current))
+            bindLiveResidentToSessionPlan(sessionPlan, selected, bindResidentFromReleased(current))
           )
         : undefined;
       return {
@@ -1711,7 +1700,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         409
       );
     }
-    this.assertFreshLaunchUnused(input.freshLaunchId);
+    checkUnusedLaunch(input.freshLaunchId);
     checkLogin(input.freshLaunchId);
     const freshCompatibilityKey = this.previewSessionCompatibilityKey(input.freshLaunchId, input);
     await this.requireMaterializationCapacity(input.freshLaunchId, input);
@@ -1756,8 +1745,12 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         !isDeepStrictEqual(prepared.workerStorageChoice, recycle.workerStorageChoice))
     )
       throw new Error('Prepared successor no longer owns the original Volume selection.');
-    if (recycle) {
-      this.assertFreshLaunchUnused(prepared.launchId);
+    if (recycle && this.readNanoHostEnvironment) {
+      requireNanoHostObservation(
+        coreDb,
+        (sqlite) => assertParticipantLaunchUnused(sqlite, prepared.launchId),
+        this.readNanoHostEnvironment
+      );
     }
     const preparationBinding = {
       attemptId: input.attemptId,
@@ -1808,15 +1801,13 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       await finalizeInput();
       return recycle.workerStorageChoice;
     }
-    const selected = this.sessionSelectionTarget(input.preparation.agentSetup);
     const workspaceId = workspaceIdForOwner(input.preparation.turn.owner);
     const verifyPreparedSessionPlan = (resident: ReleasedResident | null) => {
       if (!prepared.sessionPlan) return;
-      const currentPlan = this.selectSessionPlanForTurn(
-        workspaceId,
-        input.preparation.turn.threadId,
-        selected,
-        prepared.sessionPlan.mode === 'bind' && resident ? this.toBindResident(resident) : null
+      const { sessionPlan: currentPlan } = this.selectContinuationStorage(
+        input.preparation,
+        prepared.workerStorageChoice ?? input.preparation.workerStorageChoice,
+        prepared.sessionPlan.mode === 'bind' && resident ? bindResidentFromReleased(resident) : null
       );
       if (
         !currentPlan ||
@@ -1830,21 +1821,23 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         );
       }
     };
+    const readStorageRevision = (storageRef: string) =>
+      requireNanoHostObservation(
+        coreDb,
+        (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef }),
+        this.readNanoHostEnvironment
+      )?.revision ?? null;
     // Keep the captured revision; a revalidation must never rebase a caller or prepared choice.
     const workerStorageChoice = prepared.sessionPlan
-      ? this.selectContinuationStorageFromPlan(
+      ? selectContinuationStorageFromSessionPlan(
+          readStorageRevision,
           prepared.sessionPlan,
           prepared.workerStorageChoice ?? input.preparation.workerStorageChoice
         )
-      : this.selectContinuationStorageFromPlan(
-          this.selectSessionPlanForTurn(
-            workspaceId,
-            input.preparation.turn.threadId,
-            selected,
-            null
-          ),
+      : this.selectContinuationStorage(
+          input.preparation,
           prepared.workerStorageChoice ?? input.preparation.workerStorageChoice
-        );
+        ).workerStorageChoice;
     let preparation = {
       ...input.preparation,
       ...(prepared.harnessLoginSelection
@@ -2160,15 +2153,9 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     }
     verifyPreparedSessionPlan(current);
     if (!prepared.sessionPlan) {
-      const currentPlan = this.selectSessionPlanForTurn(
-        workspaceId,
-        preparation.turn.threadId,
-        selected,
-        null
-      );
       if (
         !isDeepStrictEqual(
-          this.selectContinuationStorageFromPlan(currentPlan, workerStorageChoice),
+          this.selectContinuationStorage(preparation, workerStorageChoice).workerStorageChoice,
           workerStorageChoice
         )
       ) {
@@ -2326,109 +2313,46 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     };
   }
 
-  private assertFreshLaunchUnused(launchId: string): void {
-    if (!this.coreDb || !this.readNanoHostEnvironment) return;
-    const used = requireNanoHostObservation(
-      this.coreDb,
-      (sqlite) => hasParticipantLaunchOriginalCommit(sqlite, launchId),
-      this.readNanoHostEnvironment
-    );
-    if (used) {
-      throw new Error(
-        'Participant run reservation cannot reuse an existing or closed launch identity.'
-      );
-    }
-  }
-
-  private sessionSelectionTarget(
-    agentSetup: PrepareLaunchForTurnInput['agentSetup']
-  ): ThreadSessionSelectionTarget {
-    return {
-      agentId: agentSetup.manifest.id,
-      runtimeKind: agentSetup.manifest.runtime.kind,
-      adapter: agentSetup.manifest.runtime.adapter,
-    };
-  }
-
-  private toBindResident(resident: ReleasedResident): ThreadBindResident {
-    const parsedStorage = LaunchRetainedStorageSchema.safeParse(resident.retainedStorage);
-    return {
-      launchId: resident.id,
-      runId: resident.runId,
-      agentId: resident.agentId,
-      nativeHandleDigest: resident.nativeHandleDigest,
-      retainedStorage:
-        parsedStorage.success && parsedStorage.data.attachmentGeneration !== undefined
-          ? {
-              storageRef: parsedStorage.data.storageRef,
-              workSlotRef: parsedStorage.data.workSlotRef,
-              attachmentGeneration: parsedStorage.data.attachmentGeneration,
-            }
-          : null,
-    };
-  }
-
-  private selectSessionPlanForTurn(
-    workspaceId: string,
-    threadId: string,
-    selected: ThreadSessionSelectionTarget,
+  /** Joins one Workspace read snapshot session plan to its exact storage selection. */
+  private selectContinuationStorage(
+    input: PrepareLaunchForTurnInput,
+    choice: SchedulerWorkerStorageChoice | undefined,
     liveResident?: ThreadBindResident | null
-  ): ExecutableThreadSessionPlan | undefined {
-    const workspaceDb = this.openWorkspaceDb(workspaceId);
-    if (!workspaceDb) return undefined;
+  ): {
+    readonly sessionPlan: ExecutableThreadSessionPlan | undefined;
+    readonly workerStorageChoice: SchedulerWorkerStorageChoice | undefined;
+  } {
+    const workspaceDb = this.openWorkspaceDb(workspaceIdForOwner(input.turn.owner));
+    let sessionPlan: ExecutableThreadSessionPlan | undefined;
     try {
-      return requireExecutableThreadSessionPlan(
-        selectThreadSessionPlan(threadId, selected, workspaceDb, liveResident)
-      );
+      sessionPlan = workspaceDb
+        ? requireExecutableThreadSessionPlan(
+            selectThreadSessionPlan(
+              input.turn.threadId,
+              sessionSelectionTargetFromSetup(input.agentSetup),
+              workspaceDb,
+              liveResident
+            )
+          )
+        : undefined;
     } finally {
-      workspaceDb.sqlite.close();
+      workspaceDb?.sqlite.close();
     }
-  }
-
-  /** Joins an already-computed session plan to its exact storage selection without re-reading SQLite. */
-  private selectContinuationStorageFromPlan(
-    plan: ExecutableThreadSessionPlan | undefined,
-    choice: SchedulerWorkerStorageChoice | undefined
-  ): SchedulerWorkerStorageChoice | undefined {
-    if (!plan || plan.mode === 'fresh') return choice;
-    const retainedStorage = plan.resumeSource.retainedStorage;
-    if (
-      choice &&
-      (choice.kind === 'fresh' ||
-        choice.storageRef !== retainedStorage.storageRef ||
-        (choice.reuseWorkSlotRef !== undefined &&
-          choice.reuseWorkSlotRef !== retainedStorage.workSlotRef))
-    ) {
-      throw new TurnStartValidationError(
-        'worker_storage_choice_conflict',
-        'Worker storage choice conflicts with the expected native resume.',
-        409
-      );
-    }
-    if (choice?.kind === 'selected')
-      return { ...choice, reuseWorkSlotRef: retainedStorage.workSlotRef };
-    const binding = this.coreDb
-      ? requireNanoHostObservation(
-          this.coreDb,
-          (sqlite) =>
-            getWorkerStorageBinding({ sqlite }, { storageRef: retainedStorage.storageRef }),
-          this.readNanoHostEnvironment
-        )
-      : null;
-    if (!binding)
-      throw new TurnStartValidationError(
-        'recovery_required',
-        'The native resume storage association is unavailable.',
-        409
-      );
+    const readStorageRevision = (storageRef: string) =>
+      this.coreDb
+        ? (requireNanoHostObservation(
+            this.coreDb,
+            (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef }),
+            this.readNanoHostEnvironment
+          )?.revision ?? null)
+        : null;
     return {
-      kind: 'selected',
-      storageRef: retainedStorage.storageRef,
-      reuseWorkSlotRef: retainedStorage.workSlotRef,
-      expectedRevision: binding.revision,
-      purpose: 'work',
-      goalId: null,
-      taskId: null,
+      sessionPlan,
+      workerStorageChoice: selectContinuationStorageFromSessionPlan(
+        readStorageRevision,
+        sessionPlan,
+        choice
+      ),
     };
   }
 
@@ -3889,10 +3813,14 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           409
         );
       }
-      if (!existingResident) {
-        this.assertFreshLaunchUnused(resolvedLaunchId);
+      if (!existingResident && this.coreDb && this.readNanoHostEnvironment) {
+        requireNanoHostObservation(
+          this.coreDb,
+          (sqlite) => assertParticipantLaunchUnused(sqlite, resolvedLaunchId),
+          this.readNanoHostEnvironment
+        );
       }
-      const selectedTarget = this.sessionSelectionTarget(context.agentSetup);
+      const selectedTarget = sessionSelectionTargetFromSetup(context.agentSetup);
       let sessionPlan: ExecutableThreadSessionPlan;
       try {
         if (context.sessionPlan) {
@@ -3914,7 +3842,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
               turn.threadId,
               selectedTarget,
               workspaceDb,
-              existingResident ? this.toBindResident(existingResident) : null
+              existingResident ? bindResidentFromReleased(existingResident) : null
             )
           );
         }

@@ -200,11 +200,13 @@ export function admitTurnWithThreadBindingInTransaction(
             if (!priorProof || priorProof.runId !== reservation.sourceReportRunId) {
               throw new Error('G1: requested session changed after participant reservation.');
             }
-            const priorTurnRow = db
-              .prepare(
-                'SELECT record_json AS recordJson FROM control_turns WHERE id = ? AND thread_id = ?'
+            const priorTurnRow = drizzle(db)
+              .select({ recordJson: controlTurns.recordJson })
+              .from(controlTurns)
+              .where(
+                and(eq(controlTurns.id, priorProof.turnId), eq(controlTurns.threadId, thread.id))
               )
-              .get(priorProof.turnId, thread.id) as { readonly recordJson: string } | undefined;
+              .get();
             const priorAgentId = priorTurnRow
               ? parseRecordObject(priorTurnRow.recordJson).agentId
               : null;

@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { TurnStartValidationError } from '../operation-error.js';
+import type { SchedulerWorkerStorageChoice } from '../scheduler-records.js';
 import type { WorkspaceDb } from '../storage/db.js';
 import { readSingleFileSnapshot } from '../storage/lifecycle-commit-p03.js';
 import { readThreadContinuitySnapshot } from '../storage/work-turn-admission-read.js';
@@ -287,4 +288,87 @@ export function requireExecutableThreadSessionPlan(
     throw new TurnStartValidationError('recovery_required', plan.message, 409);
   }
   return plan;
+}
+
+/** Extracts the closed session selection target from a resolved AgentSetup. */
+export function sessionSelectionTargetFromSetup(agentSetup: {
+  readonly manifest: {
+    readonly id: string;
+    readonly runtime: { readonly kind: string; readonly adapter: string };
+  };
+}): ThreadSessionSelectionTarget {
+  return {
+    agentId: agentSetup.manifest.id,
+    runtimeKind: agentSetup.manifest.runtime.kind,
+    adapter: agentSetup.manifest.runtime.adapter,
+  };
+}
+
+/** Projects a released resident record into the closed BIND verification shape. */
+export function bindResidentFromReleased(resident: {
+  readonly id: string;
+  readonly runId: string;
+  readonly agentId: string;
+  readonly nativeHandleDigest: string | null;
+  readonly retainedStorage: ThreadRetainedStorageFact | null;
+}): ThreadBindResident {
+  const storage = resident.retainedStorage;
+  return {
+    launchId: resident.id,
+    runId: resident.runId,
+    agentId: resident.agentId,
+    nativeHandleDigest: resident.nativeHandleDigest,
+    retainedStorage:
+      storage &&
+      typeof storage.storageRef === 'string' &&
+      typeof storage.workSlotRef === 'string' &&
+      typeof storage.attachmentGeneration === 'number'
+        ? {
+            storageRef: storage.storageRef,
+            workSlotRef: storage.workSlotRef,
+            attachmentGeneration: storage.attachmentGeneration,
+          }
+        : null,
+  };
+}
+
+/** Joins an already-computed session plan to its exact storage selection without re-reading SQLite. */
+export function selectContinuationStorageFromSessionPlan(
+  readStorageRevision: (storageRef: string) => number | null,
+  plan: ExecutableThreadSessionPlan | undefined,
+  choice: SchedulerWorkerStorageChoice | undefined
+): SchedulerWorkerStorageChoice | undefined {
+  if (!plan || plan.mode === 'fresh') return choice;
+  const retainedStorage = plan.resumeSource.retainedStorage;
+  if (
+    choice &&
+    (choice.kind === 'fresh' ||
+      choice.storageRef !== retainedStorage.storageRef ||
+      (choice.reuseWorkSlotRef !== undefined &&
+        choice.reuseWorkSlotRef !== retainedStorage.workSlotRef))
+  ) {
+    throw new TurnStartValidationError(
+      'worker_storage_choice_conflict',
+      'Worker storage choice conflicts with the expected native resume.',
+      409
+    );
+  }
+  if (choice?.kind === 'selected')
+    return { ...choice, reuseWorkSlotRef: retainedStorage.workSlotRef };
+  const revision = readStorageRevision(retainedStorage.storageRef);
+  if (revision === null)
+    throw new TurnStartValidationError(
+      'recovery_required',
+      'The native resume storage association is unavailable.',
+      409
+    );
+  return {
+    kind: 'selected',
+    storageRef: retainedStorage.storageRef,
+    reuseWorkSlotRef: retainedStorage.workSlotRef,
+    expectedRevision: revision,
+    purpose: 'work',
+    goalId: null,
+    taskId: null,
+  };
 }

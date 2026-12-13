@@ -3307,7 +3307,6 @@
       "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|requireAgentEnvironmentPackageSnapshot": 1,
       "apps/nanocore/src/runtime/execution-attempt-records.ts|readSchedulerRetirementSelectionContext": 1,
       "apps/nanocore/src/runtime/execution-attempt-records.ts|requireSchedulerExecutionAttempt": 1,
-      "apps/nanocore/src/runtime/native-resume-selection.ts|selectThreadNativeResumeSource": 1,
       "apps/nanocore/src/runtime/types.ts|PrepareLaunchForTurnInput": 1,
       "apps/nanocore/src/runtime/worker-backend-session-records.ts|getWorkerBackendSession": 1,
       "apps/nanocore/src/runtime/worker-governance-backend.ts|WorkerGovernanceNativeResume": 1,

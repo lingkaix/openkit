@@ -735,6 +735,15 @@ export function hasParticipantLaunchOriginalCommit(
   return readDurableOriginalCommitByKey(sqlite, participantLaunchOriginalKey(launchId)) !== null;
 }
 
+/** Refuses any launch identity that already has a JOIN original commit. */
+export function assertParticipantLaunchUnused(sqlite: Database.Database, launchId: string): void {
+  if (hasParticipantLaunchOriginalCommit(sqlite, launchId)) {
+    throw new Error(
+      'Participant run reservation cannot reuse an existing or closed launch identity.'
+    );
+  }
+}
+
 /**
  * Atomic SandboxParticipant JOIN (r10, S4, PM5-PM7):
  * - Charges configured place capacity N ONLY on JOIN (claimed + closing < max_active_turns).
