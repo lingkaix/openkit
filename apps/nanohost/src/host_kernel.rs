@@ -1604,8 +1604,20 @@ impl HostKernel {
             if active_executors >= aggregate_limit {
                 break;
             }
-            let obj_pool = format!("obj:{id}");
-            if self.pool_used(&obj_pool) >= self.pool_capacity(&obj_pool) {
+            let mut stop_pools = vec![format!("obj:{id}")];
+            if let Some(incarnation_id) = self
+                .objects
+                .get(&id)
+                .and_then(|obj| obj.spec.get("incarnationId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                stop_pools.push(format!("sandbox-io:{incarnation_id}"));
+            }
+            if stop_pools
+                .iter()
+                .any(|pool| self.pool_used(pool) >= self.pool_capacity(pool))
+            {
                 continue;
             }
             let release_deadline_ms = match self.objects.get(&id).map(|obj| &obj.phase) {
@@ -1623,8 +1635,10 @@ impl HostKernel {
             if let Some(obj) = self.objects.get_mut(&id)
                 && let ObjectPhaseState::Releasing { state, .. } = &mut obj.phase
             {
-                *self.pool_usage.entry(obj_pool.clone()).or_insert(0) += 1;
-                obj.transient_pools.push(obj_pool);
+                for pool in stop_pools {
+                    *self.pool_usage.entry(pool.clone()).or_insert(0) += 1;
+                    obj.transient_pools.push(pool);
+                }
                 *state = ReleasingState::StopRunning {
                     exec_id,
                     release_deadline_ms,
@@ -3408,5 +3422,102 @@ mod tests {
         assert!(third_actions
             .iter()
             .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "tr-c1")));
+    }
+
+    #[test]
+    fn c6_sandbox_create_and_stop_exclude_same_sandbox_transfer_while_sibling_runs() {
+        let mut kernel = connected_kernel(0);
+
+        let sandbox_a = sandbox_obj("sbxi_a", "vol-a", HostObjectWant::Run);
+        let sandbox_c = sandbox_obj("sbxi_c", "vol-c", HostObjectWant::Run);
+        let transfer_export = |id: &str, incarnation: &str| HostDesiredObject {
+            id: id.to_string(),
+            kind: HostObjectKind::Transfer,
+            want: HostObjectWant::Run,
+            spec: serde_json::json!({
+                "operation": "export",
+                "incarnationId": incarnation,
+                "sandboxId": incarnation,
+                "slot": "session",
+                "relativePath": "events.jsonl",
+                "presence": "required",
+                "purpose": "terminal",
+                "maxByteLength": 65536
+            }),
+        };
+        let tr_a = transfer_export("tr-a", "sbxi_a");
+        let tr_b = transfer_export("tr-b", "sbxi_b");
+
+        // 1. While Sandbox A is Attempting (Create), tr-a queues on sandbox-io:sbxi_a while tr-b starts.
+        let actions = kernel.decide(
+            desired_event(1, vec![sandbox_a.clone(), tr_a.clone(), tr_b.clone()]),
+            10,
+        );
+        let sbx_a_exec = actions
+            .iter()
+            .find_map(|a| match a {
+                KernelAction::StartObject { id, attempt, .. } if id == "sbxi_a" => Some(*attempt),
+                _ => None,
+            })
+            .expect("sbxi_a started");
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "tr-b")));
+        assert!(!actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "tr-a")));
+        let inv = kernel.snapshot_inventory(10).unwrap();
+        assert!(inv.objects.iter().any(|o| matches!(
+            o,
+            HostObjectStatus::Queued { id, waits_for, .. }
+                if id == "tr-a" && waits_for.iter().any(|p| p == "sandbox-io:sbxi_a")
+        )));
+
+        // 2. When Sandbox A enters Running, sandbox-io:sbxi_a is released -> tr-a starts immediately.
+        let run_actions = kernel.decide(
+            KernelEvent::ExecutorRunning {
+                id: "sbxi_a".to_string(),
+                attempt: sbx_a_exec,
+                facts: serde_json::json!({ "bridgeOpen": true }),
+            },
+            20,
+        );
+        let tr_a_exec = run_actions
+            .iter()
+            .find_map(|a| match a {
+                KernelAction::StartObject { id, attempt, .. } if id == "tr-a" => Some(*attempt),
+                _ => None,
+            })
+            .expect("tr-a starts once sbxi_a is running");
+
+        // 3. Withdrawing Sandbox A while tr-a still holds sandbox-io:sbxi_a keeps sbxi_a StopQueued
+        //    until tr-a exits, while disjoint Sandbox C starts independently.
+        let mut sandbox_a_absent = sandbox_a;
+        sandbox_a_absent.want = HostObjectWant::Absent;
+        let withdraw_actions = kernel.decide(
+            desired_event(2, vec![sandbox_a_absent, tr_a, tr_b, sandbox_c]),
+            30,
+        );
+        assert!(!withdraw_actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::StopObject { id, .. } if id == "sbxi_a")));
+        assert!(withdraw_actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbxi_c")));
+
+        // 4. Once tr-a actually exits, sandbox-io:sbxi_a frees -> sbxi_a StopObject dispatches immediately.
+        let stop_actions = kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "tr-a".to_string(),
+                attempt: tr_a_exec,
+                outcome: ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({ "state": "exported" }),
+                },
+            },
+            40,
+        );
+        assert!(stop_actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::StopObject { id, .. } if id == "sbxi_a")));
     }
 }

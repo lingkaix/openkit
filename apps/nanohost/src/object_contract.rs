@@ -775,6 +775,13 @@ pub fn required_pools_for_object(id: &str, kind: HostObjectKind, spec: &Value) -
         },
         HostObjectKind::Sandbox => {
             pools.push("slot:sandbox".to_string());
+            if let Some(incarnation_id) = spec
+                .get("incarnationId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                pools.push(format!("sandbox-io:{incarnation_id}"));
+            }
             if let Some(storage_ref) = spec
                 .get("storage")
                 .and_then(|s| s.get("storageRef"))

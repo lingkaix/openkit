@@ -11,7 +11,7 @@ use std::{
         unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -27,9 +27,13 @@ use crate::{
 const CGROUP_ROOT: &str = "/sys/fs/cgroup/openkit.slice/openkit-nanohost.slice";
 
 /// Scope of the source projection inside the Epoch's already-pinned daemon mount namespace.
+/// `parent_gate` serializes only local kernel remount/mkdir/unmount syscalls on `root` so
+/// concurrent disjoint Sandboxes never race the read-only mount parent invariant (C6).
+#[derive(Clone)]
 pub(crate) struct SourceProjection {
     namespace: Arc<OwnedFd>,
     root: PathBuf,
+    parent_gate: Arc<Mutex<()>>,
 }
 
 impl SourceProjection {
@@ -41,7 +45,11 @@ impl SourceProjection {
             remount(&root, false)?;
             require_read_only(&root)
         })?;
-        Ok(Self { namespace, root })
+        Ok(Self {
+            namespace,
+            root,
+            parent_gate: Arc::new(Mutex::new(())),
+        })
     }
 
     /// Mounts only NanoHost-owned sources at deterministic ordinal paths below the original name.
@@ -125,6 +133,10 @@ impl SourceProjection {
 
     /// Checks the final outside absence and the source parent's closed kernel gate.
     pub(crate) fn require_absent(&self, name: &str) -> Result<(), &'static str> {
+        let _gate = self
+            .parent_gate
+            .lock()
+            .map_err(|_| "Sandbox source gate unavailable")?;
         let parent = self.root.join(name);
         in_mount_namespace(Some(&self.namespace), || {
             require_read_only(&self.root)?;
@@ -154,6 +166,10 @@ impl SourceProjection {
 
     /// Takes the kernel's view of every projected Volume and credential source.
     pub(crate) fn readiness_mounts(&self) -> Result<(PathBuf, BTreeSet<PathBuf>), &'static str> {
+        let _gate = self
+            .parent_gate
+            .lock()
+            .map_err(|_| "Sandbox source gate unavailable")?;
         let root = self.root.clone();
         in_mount_namespace(Some(&self.namespace), || {
             require_read_only(&root)?;
@@ -169,6 +185,10 @@ impl SourceProjection {
 
     /// Observes the kernel gate after any incomplete source operation.
     pub(crate) fn require_closed_gate(&self) -> Result<(), &'static str> {
+        let _gate = self
+            .parent_gate
+            .lock()
+            .map_err(|_| "Sandbox source gate unavailable")?;
         in_mount_namespace(Some(&self.namespace), || require_read_only(&self.root))
     }
 
@@ -176,6 +196,10 @@ impl SourceProjection {
         &self,
         change: impl FnOnce() -> Result<T, &'static str>,
     ) -> Result<T, &'static str> {
+        let _gate = self
+            .parent_gate
+            .lock()
+            .map_err(|_| "Sandbox source gate unavailable")?;
         require_read_only(&self.root)?;
         remount(&self.root, true)?;
         let result = change();

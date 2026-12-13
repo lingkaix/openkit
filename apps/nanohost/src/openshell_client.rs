@@ -460,11 +460,12 @@ pub struct WorkerBootstrapCompletion {
 }
 
 /// Owns one supported-release SDK connection and its fail-stop lifecycle mapping.
+#[derive(Clone)]
 pub struct NanoHostOpenShellClient {
     endpoint: String,
     auth_path: PathBuf,
     network_namespace: Option<Arc<OwnedFd>>,
-    client: Option<OpenShellClient>,
+    client: Option<Arc<OpenShellClient>>,
     #[cfg(test)]
     ready_timeout: Duration,
     #[cfg(test)]
@@ -637,10 +638,10 @@ impl NanoHostOpenShellClient {
             .connect_with_connector(connector)
             .await
             .map_err(|_| EpochFault::PartialStart)?;
-        self.client = Some(OpenShellClient::from_parts(
+        self.client = Some(Arc::new(OpenShellClient::from_parts(
             channel,
             EdgeAuthInterceptor::noop(),
-        ));
+        )));
         Ok(())
     }
 
@@ -1679,7 +1680,7 @@ impl NanoHostOpenShellClient {
 
     /// Returns the connected SDK client or a fail-stop member fault.
     fn connected(&self) -> Result<&OpenShellClient, EpochFault> {
-        self.client.as_ref().ok_or(EpochFault::MemberExited(None))
+        self.client.as_deref().ok_or(EpochFault::MemberExited(None))
     }
 }
 
@@ -2330,7 +2331,7 @@ impl NanoHostOpenShellClient {
 
     /// Installs a fixture-owned channel at the external Gateway boundary.
     pub(crate) fn fixture_client(&mut self, client: OpenShellClient) {
-        self.client = Some(client);
+        self.client = Some(Arc::new(client));
     }
 }
 

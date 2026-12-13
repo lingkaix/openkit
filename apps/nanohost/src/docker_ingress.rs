@@ -6,7 +6,10 @@ use std::{
     io,
     os::unix::{fs::PermissionsExt, net::UnixListener},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -41,9 +44,79 @@ struct Incarnation {
     containers: BTreeSet<String>,
 }
 
+struct MarkListenerDead(Arc<AtomicBool>);
+
+impl Drop for MarkListenerDead {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Cloneable lock-free handle to the Epoch's Docker admission state (C6).
+#[derive(Clone)]
+pub(crate) struct DockerIngressHandle {
+    state: Arc<Mutex<State>>,
+    live: Arc<AtomicBool>,
+}
+
+impl DockerIngressHandle {
+    /// Reports whether the fixed Gateway listener task is still live.
+    pub(crate) fn is_live(&self) -> bool {
+        self.live.load(Ordering::Acquire)
+    }
+
+    /// Admits one new name. A stopped name is never admitted again in this Epoch.
+    pub(crate) fn admit(&self, name: &str) -> Result<(), &'static str> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "Docker admission unavailable")?;
+        if !self.is_live()
+            || state.active.contains(STARTUP_OWNER)
+            || state.entries.contains_key(name)
+        {
+            return Err("Docker admission conflicts with the original");
+        }
+        state
+            .entries
+            .insert(name.to_owned(), Incarnation::default());
+        state.active.insert(name.to_owned());
+        Ok(())
+    }
+
+    /// Closes ingress before reporting whether every admitted mutation is joined.
+    pub(crate) fn close(&self, name: &str) -> Result<Option<BTreeSet<String>>, &'static str> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "Docker admission unavailable")?;
+        if !self.is_live() {
+            return Err("Docker admission listener unavailable");
+        }
+        state.active.remove(name);
+        DockerIngress::joined_mutations(&state, name)
+    }
+
+    /// Reads the original closed gate without changing any live admission.
+    pub(crate) fn closed_mutations(
+        &self,
+        name: &str,
+    ) -> Result<Option<BTreeSet<String>>, &'static str> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "Docker admission unavailable")?;
+        if !self.is_live() || state.active.contains(name) {
+            return Err("original Docker admission closure unproved");
+        }
+        DockerIngress::joined_mutations(&state, name)
+    }
+}
+
 /// A sealed listener and the admission state of its one physical Epoch.
 pub(crate) struct DockerIngress {
     state: Arc<Mutex<State>>,
+    live: Arc<AtomicBool>,
     listener: JoinHandle<()>,
     /// Lifecycle bindings owned by the Epoch. Gateway socket tasks only update `state`.
     pub(crate) incarnation_bindings: crate::epoch_coordinator::EpochIncarnationBindings,
@@ -60,10 +133,13 @@ impl DockerIngress {
             entries: BTreeMap::from([(STARTUP_OWNER.to_owned(), Incarnation::default())]),
             ..State::default()
         }));
+        let live = Arc::new(AtomicBool::new(true));
+        let listener_live = Arc::clone(&live);
         let serve_state = state.clone();
         let upstream = Arc::new(upstream.to_path_buf());
         let listener = tokio::net::UnixListener::from_std(listener)?;
         let job = tokio::spawn(async move {
+            let _mark_dead = MarkListenerDead(listener_live);
             let mut jobs = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
@@ -87,14 +163,24 @@ impl DockerIngress {
         });
         Ok(Self {
             state,
+            live,
             listener: job,
             incarnation_bindings: Default::default(),
         })
     }
 
+    /// Returns a cloneable admission handle for off-lock executors (C6).
+    pub(crate) fn handle(&self) -> DockerIngressHandle {
+        DockerIngressHandle {
+            state: Arc::clone(&self.state),
+            live: Arc::clone(&self.live),
+        }
+    }
+
     /// Reports the fixed Gateway listener task, independent of any request.
+    #[cfg(test)]
     pub(crate) fn is_live(&self) -> bool {
-        !self.listener.is_finished()
+        !self.listener.is_finished() && self.live.load(Ordering::Acquire)
     }
 
     /// Revokes stock bootstrap authority as soon as the Gateway proves healthy.
@@ -105,6 +191,7 @@ impl DockerIngress {
     }
 
     /// Admits one new name. A stopped name is never admitted again in this Epoch.
+    #[cfg(test)]
     pub(crate) fn admit(&self, name: &str) -> Result<(), &'static str> {
         let mut state = self
             .state
@@ -137,6 +224,7 @@ impl DockerIngress {
     }
 
     /// Reads the original closed gate without changing any live admission.
+    #[cfg(test)]
     pub(crate) fn closed_mutations(
         &self,
         name: &str,
@@ -165,6 +253,7 @@ impl DockerIngress {
 
 impl Drop for DockerIngress {
     fn drop(&mut self) {
+        self.live.store(false, Ordering::Release);
         self.listener.abort();
     }
 }
