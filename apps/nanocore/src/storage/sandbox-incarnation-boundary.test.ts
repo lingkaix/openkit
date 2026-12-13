@@ -76,6 +76,39 @@ describe('Frozen Core Sandbox identity boundary', () => {
         originPhysicalEpoch: epoch,
         observingPhysicalEpoch: epoch,
       });
+    const proof = stop(incarnationId);
+    // P3/S12 & Contract Evolution: Stop authority is closed and requires canonical sbxi_ identity.
+    // Process groups and top-level attachmentGeneration are not physical Stop credentials.
+    expect(
+      SandboxPhysicalStopResultSchema.safeParse({
+        ...proof,
+        attachmentGeneration: 'pg-u2-a101',
+      }).success
+    ).toBe(false);
+    expect(
+      SandboxPhysicalStopResultSchema.safeParse({
+        ...proof,
+        attachmentGeneration: 1,
+      }).success
+    ).toBe(false);
+    expect(
+      SandboxPhysicalStopResultSchema.safeParse({
+        ...proof,
+        processGroup: 'pg-u2-a101',
+      }).success
+    ).toBe(false);
+    expect(
+      SandboxPhysicalStopResultSchema.safeParse({
+        ...proof,
+        incarnationId: 'pg-u2-a101',
+      }).success
+    ).toBe(false);
+    expect(
+      SandboxPhysicalStopResultSchema.safeParse({
+        ...proof,
+        sandboxId: 'pg-u2-a101',
+      }).success
+    ).toBe(false);
     for (const read of [participant, stop]) {
       expect(read(incarnationId)).toHaveProperty('sandboxId', incarnationId);
       expect(() => read(locator)).toThrow(/Sandbox/);

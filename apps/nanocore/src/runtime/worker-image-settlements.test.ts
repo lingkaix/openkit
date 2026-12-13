@@ -626,6 +626,24 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
     ]);
     expect(receiptAck.completed()).toBe(false);
     expect(coreReceipt.completed()).toBe(false);
+    const desiredWhileHeld = inspectNativeImage(f.db, ({ sqlite }) =>
+      (
+        sqlite
+          .prepare(
+            "SELECT object_id AS id, kind, want, spec_json AS specJson FROM nanohost_desired_objects WHERE kind = 'image' ORDER BY object_id"
+          )
+          .all() as { id: string; kind: string; want: string; specJson: string }[]
+      ).map(({ id, kind, want, specJson }) => ({
+        id,
+        kind,
+        want,
+        operation: (JSON.parse(specJson) as { operation?: string }).operation,
+      }))
+    );
+    expect(
+      desiredWhileHeld,
+      'Held acquire receipt ACK must retain only the acquire object and publish no dependent inspect before ACK.'
+    ).toEqual([{ id: acquire.id, kind: 'image', want: 'run', operation: 'acquire' }]);
     releaseCommit();
     const afterAcquire = await coreReceipt.result;
     expect(afterAcquire.objects).toContainEqual(
@@ -685,6 +703,9 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
     expect(originalRows).toHaveLength(1);
     await f.sync([acquireStatus]);
     await expect(
+      f.settlePreparedImage({ settlement: original!, target: f.target })
+    ).resolves.toBeUndefined();
+    await expect(
       f.settlePreparedImage({
         settlement: {
           ...original!,
@@ -692,7 +713,10 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
         },
         target: f.target,
       })
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({
+      status: 409,
+      message: 'Worker image settlement conflicts with its immutable result.',
+    });
     expect(imageRows(f.db)).toStrictEqual(originalRows);
     expect({
       roots: f.db.sqlite.prepare('SELECT * FROM control_executions').all(),
@@ -775,7 +799,11 @@ it('rolls back the entire image receipt and journal tuple after a real later jou
         result: { digest: imageDigest },
       },
     ])
-  ).rejects.toThrow();
+  ).rejects.toMatchObject({
+    code: 'recovery_required',
+    status: 503,
+    message: 'Worker image settlement persistence is deferred.',
+  });
   expect(readSettlement(f.db, acquire.id)).toBeNull();
   expect({
     roots: f.db.sqlite.prepare('SELECT * FROM control_executions').all(),

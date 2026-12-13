@@ -692,7 +692,11 @@ function readEntrypointSource(): string {
  * Extraction observes its hidden pre-listen responsibility without starting unrelated process owners.
  * Native target discovery, deciding SQL and acknowledgement remain real.
  */
-function evaluateRuntimeTargetBootFence(coreDb: CoreDb, beforeFence?: Promise<void>) {
+function evaluateRuntimeTargetBootFence(
+  coreDb: CoreDb,
+  beforeFence?: Promise<void>,
+  beforeSchedulerRelease?: Promise<void>
+) {
   const sourceFile = createSourceFile(
     'index.ts',
     readEntrypointSource(),
@@ -726,6 +730,7 @@ function evaluateRuntimeTargetBootFence(coreDb: CoreDb, beforeFence?: Promise<vo
   const boundary = new Error('Reached post-fence boot continuation.');
   const continuation = vi.fn();
   const fenceEntered = Promise.withResolvers<void>();
+  const schedulerEntered = Promise.withResolvers<void>();
   const armBootLeaseTimer = vi.fn();
   const nativeFence = vi.fn(
     async (...args: Parameters<typeof transitionAdmittedNanoHostRuntimeTarget>) => {
@@ -768,7 +773,11 @@ function evaluateRuntimeTargetBootFence(coreDb: CoreDb, beforeFence?: Promise<vo
     isRestartHeld: () => false,
     releaseIdentity: {},
     vaultUnlockState: { backend: () => ({}) },
-    runSchedulerRestartRecovery: async () => ({ held: new Map() }),
+    runSchedulerRestartRecovery: async () => {
+      schedulerEntered.resolve();
+      await beforeSchedulerRelease;
+      return { held: new Map() };
+    },
     restartHeld: new Map(),
     runtimeConfigSnapshot: { openKitConfig: {}, agentManifests: [] },
     openAdmittedWorkspaceReadDb: () => {
@@ -789,6 +798,7 @@ function evaluateRuntimeTargetBootFence(coreDb: CoreDb, beforeFence?: Promise<vo
     continuation,
     armBootLeaseTimer,
     fenceEntered: fenceEntered.promise,
+    schedulerEntered: schedulerEntered.promise,
     nativeFence,
     selectedStorage,
     run: async () => {
@@ -1148,6 +1158,49 @@ describe('NanoCore boot RuntimeTarget fencing', () => {
     expect(boot.continuation).toHaveBeenCalledTimes(1);
     expect(boot.selectedStorage()).toMatchObject({ state: 'unavailable', owner: 'nanohost' });
     expect(readBootTarget(fixture.dataRoot)).toEqual(before);
+  });
+
+  it('H1: arms the boot lease timer at Core boot while S7 recovery is held under an advancing monotonic clock', async () => {
+    const fixture = createTargetBootFixture();
+    await retainBootTarget(fixture, true);
+    const before = readBootTarget(fixture.dataRoot);
+    let monotonicNowMs = 1_000;
+    const monoClock = vi.spyOn(performance, 'now').mockImplementation(() => monotonicNowMs);
+    let armedAtMonoMs: number | null = null;
+    const schedulerGate = Promise.withResolvers<void>();
+    const boot = evaluateRuntimeTargetBootFence(fixture.coreDb, undefined, schedulerGate.promise);
+    boot.armBootLeaseTimer.mockImplementation(() => {
+      armedAtMonoMs = performance.now();
+    });
+    const running = boot.run();
+    try {
+      await Promise.race([
+        boot.schedulerEntered,
+        running.then(() => {
+          throw new Error('The boot phase finished without entering S7 scheduler recovery.');
+        }),
+      ]);
+      const afterReset = readBootTarget(fixture.dataRoot);
+      const armsWhileS7Held = boot.armBootLeaseTimer.mock.calls.length;
+      // Advance the monotonic clock past the 60s H1 lease budget while S7 recovery stays blocked.
+      monotonicNowMs += 60_001;
+      expect(afterReset).toMatchObject({
+        ready: false,
+        physicalEpoch: before?.physicalEpoch,
+      });
+      expect(armsWhileS7Held).toBe(1);
+      expect(boot.armBootLeaseTimer).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ targetId: before?.targetId }),
+        afterReset?.observedAt
+      );
+      expect(armedAtMonoMs).toBe(1_000);
+      expect(performance.now() - armedAtMonoMs!).toBeGreaterThan(60_000);
+    } finally {
+      schedulerGate.resolve();
+      await running;
+      monoClock.mockRestore();
+    }
+    expect(boot.armBootLeaseTimer).toHaveBeenCalledTimes(1);
   });
 
   it('S6: readiness refuses legacy 64-hex physicalEpoch', async () => {

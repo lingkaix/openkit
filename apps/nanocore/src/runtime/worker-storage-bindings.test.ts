@@ -1240,6 +1240,23 @@ describe('Worker storage bindings', () => {
         storageRef: binding.storageRef,
         targets: first.targets.map((target) => ({ ...target, initialized: true })),
       });
+      // V1-V3 / docs/core/storage.md: an attached writer blocks even an authorized, reference-free purge.
+      expect(attached.state).toBe('attached');
+      await expect(
+        markWorkerStoragePurgePending(
+          coreDb,
+          {
+            authorizePurge: () => true,
+            expectedRevision: attached.revision,
+            hasSurvivingReferences: () => false,
+            storageRef: attached.storageRef,
+          },
+          requireTestNanoHostOwner(coreDb).reserveStoragePurge
+        )
+      ).rejects.toMatchObject({ code: 'purge_blocked' });
+      expect(
+        getWorkerStorageBinding(bindingDb(coreDb), { storageRef: attached.storageRef })
+      ).toEqual(attached);
       await expect(
         attachment.release({
           attachmentGeneration: attached.attachmentGeneration,
@@ -1455,6 +1472,21 @@ describe('Worker storage bindings', () => {
           owner.reserveStoragePurge
         )
       ).rejects.toThrow('purge is not authorized');
+      await expect(
+        markWorkerStoragePurgePending(
+          coreDb,
+          {
+            authorizePurge: () => true,
+            expectedRevision: purgeable.revision + 1,
+            hasSurvivingReferences: () => false,
+            storageRef: purgeable.storageRef,
+          },
+          owner.reserveStoragePurge
+        )
+      ).rejects.toThrow('revision changed');
+      expect(
+        getWorkerStorageBinding(bindingDb(coreDb), { storageRef: purgeable.storageRef })
+      ).toEqual(purgeable);
       const pending = await markWorkerStoragePurgePending(
         coreDb,
         {
@@ -1475,6 +1507,22 @@ describe('Worker storage bindings', () => {
         owner.workerStorageBinding
       );
       expect(settled.state).toBe('unknown');
+      expect(settled.purgedAt).toBeNull();
+      expect(
+        getWorkerStorageBinding(bindingDb(coreDb), { storageRef: purgeable.storageRef })
+      ).toEqual(settled);
+      await expect(
+        markWorkerStoragePurgePending(
+          coreDb,
+          {
+            authorizePurge: () => true,
+            expectedRevision: settled.revision,
+            hasSurvivingReferences: () => false,
+            storageRef: settled.storageRef,
+          },
+          owner.reserveStoragePurge
+        )
+      ).rejects.toMatchObject({ code: 'purge_blocked' });
       expect(
         getWorkerStorageBinding(bindingDb(coreDb), { storageRef: purgeable.storageRef })
       ).toEqual(settled);
