@@ -273,6 +273,7 @@ function evaluateEntrypointShutdown(effects: {
     nanoHostServer: null,
     nanohostTransportSessionAuthority: { closeAllPhysicalConnections: async () => undefined },
     vaultUnlockState: { lock: () => events.push('vault.lock') },
+    vaultHomes: { close: () => events.push('vault.drained') },
     recordShutdownAuditEvent,
     shutdownControlStoreWorkerClient,
     getControlStoreWorkerClient,
@@ -437,13 +438,21 @@ describe('NanoCore boot phase order', () => {
         lifecycle.events.filter((event) =>
           [
             'audit.acknowledged',
+            'vault.drained',
             'native.closed',
             'core.closed',
             'lock.released',
             'exit:0',
           ].includes(event)
         )
-      ).toEqual(['audit.acknowledged', 'core.closed', 'native.closed', 'lock.released', 'exit:0']);
+      ).toEqual([
+        'audit.acknowledged',
+        'vault.drained',
+        'core.closed',
+        'native.closed',
+        'lock.released',
+        'exit:0',
+      ]);
       expect(lifecycle.shutdownControlStoreWorkerClient).toHaveBeenCalledTimes(1);
       expect(lifecycle.exit).toHaveBeenCalledTimes(1);
       expect(lifecycle.exit).toHaveBeenCalledWith(0);
