@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, readdir, readFile } from 'node:fs/promises';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import {
   type WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS,
   WorkspaceSnapshotReportSchema,
@@ -28,7 +28,6 @@ import {
   inspectWorkspaceSnapshot,
   invokeWorkspaceRecoveryOperation,
   readWorkspaceBackupManifest,
-  readWorkspaceRecoveryBlockers,
   stageWorkspaceBackup,
   WORKSPACE_BACKUP_POLICY,
   type WorkspaceBackupStageInput,
@@ -84,7 +83,6 @@ import {
   readRecoveryExecution,
   recoveryReport,
   refuseRecovery,
-  resumeWorkspaceCaptureOwner,
   withRecoveryRoot,
 } from './workspace-recovery-journal.js';
 import {
@@ -105,7 +103,7 @@ function restoreCommitUnknown(error: unknown): boolean {
   return error instanceof Error && 'commit' in error && error.commit === 'unknown';
 }
 
-function parseRestoreReceipt(receipt: string): WorkspaceSnapshotReport {
+export function parseRestoreReceipt(receipt: string): WorkspaceSnapshotReport {
   const result: unknown = JSON.parse(receipt);
   const rollback = moveRollbackReceipt.safeParse(result);
   if (rollback.success) refuseRecovery(rollback.data.refusal);
@@ -317,7 +315,7 @@ async function publishRestoreInventory(
   return result;
 }
 
-function restoreRequestHash(input: {
+export function restoreRequestHash(input: {
   readonly workspaceId: string;
   readonly backupId: string;
   readonly acknowledgeLostSafety: boolean;
@@ -1107,38 +1105,12 @@ export async function finishWorkspaceRecoveryAtCore(
   });
 }
 
-export interface WorkspaceRecoveryScopePort {
-  readonly refuseScope: (
-    dataRoot: string,
-    failure: {
-      readonly scope: 'workspace' | 'user';
-      readonly id: string;
-      readonly check: 'recovery';
-    }
-  ) => void;
-  readonly scopeAdmissionFailures: (dataRoot: string) => readonly {
-    readonly scope: 'workspace' | 'user';
-    readonly id: string;
-    readonly check: string;
-  }[];
-  readonly settleWorkspaceRecoveryScope: (input: {
-    readonly dataRoot: string;
-    readonly failure: never;
-  }) => void;
-}
-
 /** Abandons an unfinished restore/MOVE via W2 (Archived predecessor), W3 (fresh target), or capture abandon. */
 export async function abandonWorkspaceRecoveryAtCore(
   owned: Pick<
     ReturnType<typeof workspaceSnapshotOperationPolicy>,
     'dataRoot' | 'coreDb' | 'currentAuthority'
-  > & {
-    readonly actor?: Actor;
-    readonly offline?: OfflineRecoveryAuthority;
-    readonly store?: FsStore;
-    readonly runtimeConfigManager?: OperationInvocationDependencies['runtimeConfigManager'];
-    readonly recoveryScope?: WorkspaceRecoveryScopePort;
-  },
+  > & { readonly actor?: Actor; readonly offline?: OfflineRecoveryAuthority },
   input: {
     readonly workspaceId: string;
     readonly selection:
@@ -1148,74 +1120,6 @@ export async function abandonWorkspaceRecoveryAtCore(
 ): Promise<WorkspaceSnapshotReport> {
   const { coreDb, dataRoot, actor } = owned;
   const owner = { coreDb, workspaceId: input.workspaceId };
-  const client = getControlStoreWorkerClient();
-  if (
-    input.selection.kind === 'capture' &&
-    !owned.offline &&
-    client.isWorkspaceMutationClosed(dataRoot, input.workspaceId)
-  ) {
-    const source = readWorkspaceCaptureRecoveryAtCore(coreDb, { ...input, dataRoot });
-    const manager = owned.runtimeConfigManager;
-    const recoveryScope = owned.recoveryScope;
-    if (
-      !owned.store ||
-      !manager ||
-      !recoveryScope ||
-      manager.getDataRoot() === null ||
-      resolve(manager.getDataRoot()!) !== resolve(dataRoot)
-    )
-      refuseRecovery('recovery-required');
-    const inspect = () =>
-      readWorkspaceRecoveryBlockers(
-        { coreDb, store: owned.store!, workspaceId: input.workspaceId, operation: 'restore' },
-        { captureId: source.capture.captureId }
-      );
-    const freeze = resumeWorkspaceCaptureOwner(
-      coreDb,
-      input.workspaceId,
-      source.capture.captureId,
-      inspect
-    );
-    if (freeze.status !== 'frozen')
-      throw workspaceLifecycleConflict('Workspace recovery is not admitted.');
-    try {
-      owned.currentAuthority();
-      const report = abandonWorkspaceCapture(coreDb, { ...input, dataRoot });
-      owned.currentAuthority();
-      const failure = recoveryScope
-        .scopeAdmissionFailures(dataRoot)
-        .find(
-          (row) =>
-            row.scope === 'workspace' && row.id === input.workspaceId && row.check !== 'index'
-        );
-      if (failure && failure.check !== 'recovery') refuseRecovery('recovery-required');
-      try {
-        owned.store.reloadRecoveredWorkspace(input.workspaceId, freeze);
-        await manager.reloadRecoveredWorkspace(input.workspaceId, freeze);
-      } catch {
-        refuseRecovery('recovery-required');
-      }
-      owned.currentAuthority();
-      if (inspect().length) refuseRecovery('recovery-required');
-      owned.store.settleRecoveredWorkspacePublication(input.workspaceId, freeze);
-      if (failure)
-        recoveryScope.settleWorkspaceRecoveryScope({ dataRoot, failure: failure as never });
-      client.reopenWorkspaceMutations(dataRoot, input.workspaceId, 'capture');
-      return WorkspaceSnapshotReportSchema.parse(report);
-    } catch (error) {
-      recoveryScope.refuseScope(dataRoot, {
-        scope: 'workspace',
-        id: input.workspaceId,
-        check: 'recovery',
-      });
-      client.restoreWorkspaceRecoveryClosed(dataRoot, input.workspaceId, {
-        captureId: source.capture.captureId,
-      });
-      throw error;
-    } finally {
-      freeze.release();
-    }
-  }
   return runWorkspaceLifecycleExclusive(owner, async (freeze) => {
     const fact = readWorkspaceLifecycle(coreDb.sqlite, input.workspaceId);
     if (fact?.state === 'restoring' && input.selection.kind === 'admission') {
@@ -1293,8 +1197,7 @@ export async function abandonWorkspaceRecoveryAtCore(
 
 /** Composes same-deployment restore and MOVE recovery through the single Workspace lifecycle owner. */
 export function createWorkspaceRestoreOperationImplementations(
-  dependencies: OperationInvocationDependencies,
-  recoveryScope?: WorkspaceRecoveryScopePort
+  dependencies: OperationInvocationDependencies
 ) {
   type Definitions = typeof WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS;
   type SelectedInput = import('zod').infer<Definitions['workspace.recovery-finish']['inputSchema']>;
@@ -1310,11 +1213,7 @@ export function createWorkspaceRestoreOperationImplementations(
     'workspace.recovery-abandon': (input: SelectedInput, context: AdmittedOperationContext) =>
       invokeWorkspaceRecoveryOperation(() =>
         abandonWorkspaceRecoveryAtCore(
-          {
-            ...workspaceSnapshotOperationPolicy(dependencies, context),
-            runtimeConfigManager: dependencies.runtimeConfigManager,
-            ...(recoveryScope ? { recoveryScope } : {}),
-          },
+          workspaceSnapshotOperationPolicy(dependencies, context),
           input
         )
       ),

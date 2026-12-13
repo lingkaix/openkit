@@ -1,10 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import {
-  WorkspaceMoveW1ReceiptSchema,
-  WorkspaceSnapshotReportSchema,
-} from '@openkit/app-api-schemas';
+import { WorkspaceMoveW1ReceiptSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId, isEntityId } from '@openkit/protocol';
 import { RELEASE_IDENTITY_PATH, readReleaseIdentity } from '../diagnostics/release-identity.js';
 import { ConvergenceRemovedError } from '../operation-error-core.js';
@@ -21,13 +18,15 @@ import { inspectWorkspaceRecovery } from './workspace-move.js';
 import type { WorkspaceMoveMemberMapping } from './workspace-move-mapping.js';
 import { type MoveTarget, type MoveW1Receipt, movePublicKeyPin } from './workspace-move-receipt.js';
 import { WorkspaceRecoveryError } from './workspace-recovery-error.js';
-import { recoveryReport, withRecoveryRoot } from './workspace-recovery-journal.js';
+import { recoveryReport, refuseRecovery, withRecoveryRoot } from './workspace-recovery-journal.js';
 import {
   abandonWorkspaceRecoveryAtCore,
   finishWorkspaceRecoveryAtCore,
   moveInWorkspaceBackup,
+  parseRestoreReceipt,
   readSignedMoveW1Receipt,
   restoreArchivedWorkspace,
+  restoreRequestHash,
 } from './workspace-restore.js';
 
 /** Selects existing capture or admission ownership; this is not a new command journal. */
@@ -377,19 +376,49 @@ export async function runWorkspaceRecoveryCli(
     const result = await withRecoveryRoot(
       args.dataRoot,
       async (coreDb, _admission, readTask, root) => {
-        // WM 389: check an existing committed receipt before rereading a bundle that may have been damaged post-commit.
-        const existingReceipt = readWorkspaceLifecycleReceipt(
-          { coreDb, workspaceId: args.workspaceId },
-          'workspace.backup-restore',
-          args.requestId
-        );
-        let manifest: ReturnType<typeof readWorkspaceBackupManifest> | undefined;
+        let manifest: ReturnType<typeof readWorkspaceBackupManifest>;
         try {
           manifest = readWorkspaceBackupManifest(args.bundleRoot);
         } catch (error) {
-          if (existingReceipt)
-            return WorkspaceSnapshotReportSchema.parse(JSON.parse(existingReceipt));
-          throw error;
+          // WM 389: replay an already committed restore after post-commit manifest damage only
+          // under current authority and after verifying restore identity and the stored input hash.
+          root.assertCurrent();
+          const existingReceipt = readWorkspaceLifecycleReceipt(
+            { coreDb, workspaceId: args.workspaceId },
+            'workspace.backup-restore',
+            args.requestId
+          );
+          if (!existingReceipt) throw error;
+          const original = parseRestoreReceipt(existingReceipt);
+          if (
+            original.command !== 'restore' ||
+            original.disposition !== 'restored' ||
+            original.workspaceId !== args.workspaceId ||
+            !original.capture?.backupId
+          )
+            refuseRecovery('request-conflict');
+          const expectedHash = restoreRequestHash({
+            workspaceId: args.workspaceId,
+            backupId: original.capture.backupId,
+            acknowledgeLostSafety: args.acknowledgeLostSafety,
+          });
+          try {
+            readWorkspaceLifecycleReceipt(
+              { coreDb, workspaceId: args.workspaceId },
+              'workspace.backup-restore',
+              args.requestId,
+              expectedHash
+            );
+          } catch (receiptError) {
+            if (
+              receiptError instanceof Error &&
+              'code' in receiptError &&
+              receiptError.code === 'request-conflict'
+            )
+              refuseRecovery('request-conflict');
+            throw receiptError;
+          }
+          return original;
         }
         return restoreArchivedWorkspace(
           {
