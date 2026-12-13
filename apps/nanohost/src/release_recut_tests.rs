@@ -1,0 +1,578 @@
+//! Release by proof (nanohost-object-contract T06, T10–T23; fault-tolerance).
+//! Exercise the reducer through events and inventory. Use real executors to
+//! produce pre-contact Transfer completion and observe Stop cancellation.
+
+use crate::credential_slots::CredentialSelectionContext;
+use crate::epoch_coordinator::EpochCoordinator;
+use crate::host_kernel::{ExecutorOutcome, HostKernel, KernelAction, KernelEvent};
+use crate::object_contract::{
+    FailureResidue, HostDesiredObject, HostDesiredSet, HostObjectAbsenceProof, HostObjectKind,
+    HostObjectWant::{self, Absent, Forget, Run},
+    HostSessionRef, OBJECT_SCHEMA_VERSION, canonical_json_string,
+};
+use crate::object_executors::ObjectExecutorRuntime;
+use crate::receipt_store::ReceiptStore;
+use crate::session_test_peer::FixtureRoot;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+
+const EPOCH: &str = "hepoch_019af584-0000-7abc-8123-456789abcdef";
+const ORIGINAL: &str = EpochCoordinator::COLLECTION_FIXTURE_ID;
+const OTHER: &str = "sbxi_00000000-0000-7000-8000-000000000002";
+
+fn connected() -> HostKernel {
+    let mut kernel = HostKernel::new(1, 0);
+    kernel.decide(
+        KernelEvent::SessionConnected {
+            physical_epoch: EPOCH.into(),
+            connection_generation: 1,
+            receipt_store_id: "ab".repeat(32),
+        },
+        0,
+    );
+    kernel.note_exchange_sent(0);
+    kernel
+}
+
+fn work(kernel: &mut HostKernel, event: KernelEvent, at: u64) -> Vec<KernelAction> {
+    let mut actions = kernel.decide(event, at);
+    actions.retain(|a| !matches!(a, KernelAction::SendExchange));
+    actions
+}
+
+fn sync(kernel: &mut HostKernel, at: u64, objects: Vec<HostDesiredObject>) -> Vec<KernelAction> {
+    let desired = HostDesiredSet {
+        schema_version: OBJECT_SCHEMA_VERSION,
+        session: HostSessionRef {
+            physical_epoch: EPOCH.into(),
+            connection_generation: 1,
+        },
+        revision: kernel.applied_revision() + 1,
+        objects,
+    };
+    let canonical_bytes = canonical_json_string(&serde_json::to_value(&desired).unwrap());
+    work(
+        kernel,
+        KernelEvent::DesiredReceived {
+            desired,
+            canonical_bytes,
+        },
+        at,
+    )
+}
+
+fn status(kernel: &mut HostKernel, at: u64, id: &str) -> Value {
+    let report = kernel.snapshot_inventory(at).unwrap();
+    report
+        .objects
+        .into_iter()
+        .map(|o| serde_json::to_value(o).unwrap())
+        .find(|o| o["id"] == id)
+        .unwrap_or(Value::Null)
+}
+
+fn sandbox(id: &str, want: HostObjectWant) -> HostDesiredObject {
+    let first = id == ORIGINAL;
+    HostDesiredObject {
+        id: id.into(),
+        kind: HostObjectKind::Sandbox,
+        want,
+        spec: json!({
+            "incarnationId": id, "sandboxId": id, "backendSessionId": id,
+            "attemptId": id, "leaseId": "collection-fixture", "packageSnapshotId": "pkg",
+            "originPhysicalEpoch": EPOCH,
+            "createRequestId": if first { "ab".repeat(32) } else { "cd".repeat(32) },
+            "deleteRequestId": if first { "12".repeat(32) } else { "34".repeat(32) },
+            "imageDigest": format!("sha256:{}", "a".repeat(64)),
+            "sandboxBindingRef": format!("binding-{id}"), "sandboxIntegrationBindingRef": id,
+            "policyIntent": {},
+            "storage": {
+                "attachmentGeneration": 1,
+                "layoutDigest": crate::persistent_volume::tests::stored_layout().layout_digest(),
+                "scopeDigest": format!("sha256:{}", "b".repeat(64)),
+                "storageRef": if first { "storage-one" } else { "storage-two" },
+                "targets": [{"target": "/workspace", "volumeRef": if first { "storage-one-volume" } else { "storage-two-volume" }}]
+            }
+        }),
+    }
+}
+
+fn transfer(id: &str, sandbox_id: &str) -> HostDesiredObject {
+    HostDesiredObject {
+        id: id.into(),
+        kind: HostObjectKind::Transfer,
+        want: Run,
+        spec: json!({
+            "operation":"export", "incarnationId":sandbox_id, "sandboxId":sandbox_id,
+            "slot":"session", "relativePath":"events.jsonl", "presence":"required",
+            "purpose":"terminal", "maxByteLength":65536
+        }),
+    }
+}
+
+fn starts(actions: &[KernelAction]) -> Vec<&str> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            KernelAction::StartObject { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn dispatched(actions: &[KernelAction], id: &str) -> u64 {
+    actions
+        .iter()
+        .find_map(|action| match action {
+            KernelAction::StartObject {
+                id: key, attempt, ..
+            } if key == id => Some(*attempt),
+            _ => None,
+        })
+        .expect("expected an admitted start")
+}
+
+fn finished(id: &str, attempt: u64, outcome: ExecutorOutcome) -> KernelEvent {
+    KernelEvent::ExecutorFinished {
+        id: id.into(),
+        attempt,
+        outcome,
+    }
+}
+
+fn failure(residue: FailureResidue) -> ExecutorOutcome {
+    ExecutorOutcome::Failed {
+        cause: "effect_failed".into(),
+        residue,
+        detail: None,
+    }
+}
+
+fn proof(attempt: u64) -> KernelEvent {
+    finished(
+        ORIGINAL,
+        attempt,
+        ExecutorOutcome::Absent {
+            proof: HostObjectAbsenceProof::ExactStop {
+                incarnation_id: ORIGINAL.into(),
+                sandbox_id: ORIGINAL.into(),
+                origin_physical_epoch: EPOCH.into(),
+                observing_physical_epoch: EPOCH.into(),
+                writer_observation: json!({"state": "detached"}),
+                resource_summary: None,
+            },
+        },
+    )
+}
+
+fn running() -> HostKernel {
+    let mut kernel = connected();
+    let attempt = dispatched(
+        &sync(&mut kernel, 0, vec![sandbox(ORIGINAL, Run)]),
+        ORIGINAL,
+    );
+    let actions = work(
+        &mut kernel,
+        KernelEvent::ExecutorRunning {
+            id: ORIGINAL.into(),
+            attempt,
+            facts: json!({}),
+        },
+        1,
+    );
+    assert!(actions.is_empty());
+    assert_eq!(status(&mut kernel, 1, ORIGINAL)["phase"], "running");
+    kernel
+}
+
+// Keep owner reviews current so only the operation deadline can trigger escalation.
+fn review_until(kernel: &mut HostKernel, from: u64, until: u64) {
+    for at in (from + 5_000..until).step_by(5_000) {
+        assert!(
+            work(kernel, KernelEvent::Tick, at).is_empty(),
+            "early work at {at}"
+        );
+    }
+}
+
+fn stop_attempt(actions: &[KernelAction], deadline: u64) -> u64 {
+    match actions {
+        [
+            KernelAction::StopObject {
+                id,
+                kind: HostObjectKind::Sandbox,
+                spec,
+                attempt,
+                deadline_ms,
+            },
+        ] if id == ORIGINAL
+            && spec == &sandbox(ORIGINAL, Absent).spec
+            && *deadline_ms == deadline =>
+        {
+            *attempt
+        }
+        _ => panic!("expected one exact Stop by {deadline}, got {actions:?}"),
+    }
+}
+
+fn cancel() -> KernelAction {
+    KernelAction::CancelAttempt {
+        id: ORIGINAL.into(),
+        kind: HostObjectKind::Sandbox,
+    }
+}
+
+fn contenders(want: HostObjectWant) -> Vec<HostDesiredObject> {
+    // Independent contenders distinguish slot conservation from writer conservation.
+    vec![
+        sandbox(ORIGINAL, want),
+        sandbox(OTHER, Run),
+        HostDesiredObject {
+            id: "purge".into(),
+            kind: HostObjectKind::Storage,
+            want: Run,
+            spec: json!({"operation":"purge", "storageRef":"storage-one", "attachmentGeneration":1}),
+        },
+    ]
+}
+
+fn pre_contact(withdraw_first: bool) {
+    let mut kernel = connected();
+    let initial = sync(&mut kernel, 0, contenders(Run));
+    assert_eq!(starts(&initial), [ORIGINAL]);
+    let create = dispatched(&initial, ORIGINAL);
+    if withdraw_first {
+        assert_eq!(sync(&mut kernel, 49, contenders(Absent)), [cancel()]);
+    }
+    let mut actions = work(
+        &mut kernel,
+        finished(ORIGINAL, create, failure(FailureResidue::None)),
+        50,
+    );
+    let at = if withdraw_first {
+        50
+    } else {
+        assert_eq!(status(&mut kernel, 50, ORIGINAL)["phase"], "failed");
+        actions.extend(sync(&mut kernel, 100, contenders(Absent)));
+        100
+    };
+    let forget = sync(&mut kernel, at + 1, contenders(Forget));
+    let retained = status(&mut kernel, at + 1, ORIGINAL);
+    assert_eq!(
+        (
+            actions
+                .iter()
+                .filter(|a| matches!(a, KernelAction::StopObject { .. }))
+                .count(),
+            starts(&actions),
+            forget.is_empty(),
+            retained["phase"].as_str()
+        ),
+        (1, Vec::new(), true, Some("releasing")),
+        "T17/T19: residue None is not Stop proof; no reuse or retirement before T20"
+    );
+    let stop = stop_attempt(&actions, at + 120_000);
+    assert_eq!(
+        status(&mut kernel, at + 1, OTHER)["waitsFor"],
+        json!(["slot:sandbox"])
+    );
+    assert_eq!(
+        status(&mut kernel, at + 1, "purge")["waitsFor"],
+        json!(["vol:storage-one"])
+    );
+
+    let released = work(&mut kernel, proof(stop), at + 50);
+    let mut admitted = starts(&released);
+    admitted.sort_unstable();
+    assert_eq!(admitted, ["purge", OTHER]);
+    assert!(status(&mut kernel, at + 50, ORIGINAL).is_null());
+    assert_eq!(released.len(), 3);
+    assert!(
+        released
+            .iter()
+            .any(|a| matches!(a, KernelAction::RetireSandboxReceipts { id, .. } if id == ORIGINAL))
+    );
+}
+
+#[test]
+fn as04_failed_create_then_withdraw_requires_stop_before_reuse_or_forget() {
+    pre_contact(false);
+}
+
+#[test]
+fn as05_withdraw_then_failed_create_requires_stop_before_reuse_or_forget() {
+    pre_contact(true);
+}
+
+fn saturated() -> (HostKernel, KernelEvent) {
+    let mut kernel = running();
+    let busy = |want| {
+        vec![
+            sandbox(ORIGINAL, want),
+            HostDesiredObject {
+                id: "img".into(),
+                kind: HostObjectKind::Image,
+                want: Run,
+                spec: json!({"operation":"acquire", "imageReference": format!("ghcr.io/openkit/worker@sha256:{}", "f".repeat(64))}),
+            },
+            transfer("xf-1", ORIGINAL),
+            transfer("xf-2", OTHER),
+        ]
+    };
+    let launched = sync(&mut kernel, 2, busy(Run));
+    assert_eq!(starts(&launched).len(), 3);
+    let attempt = dispatched(&launched, "xf-1");
+    assert!(sync(&mut kernel, 1_000, busy(Absent)).is_empty());
+    assert_eq!(status(&mut kernel, 1_000, ORIGINAL)["deadlineMs"], 121_000);
+    review_until(&mut kernel, 1_000, 120_000);
+    (
+        kernel,
+        finished(
+            "xf-1",
+            attempt,
+            ExecutorOutcome::Succeeded { result: json!({}) },
+        ),
+    )
+}
+
+fn expires_after_grace(kernel: &mut HostKernel) {
+    let report = status(kernel, 125_000, ORIGINAL);
+    assert_eq!(report["phase"], "releasing");
+    assert_eq!(report["deadlineMs"], 136_000);
+    assert!(work(kernel, KernelEvent::Tick, 125_000).is_empty());
+    review_until(kernel, 125_000, 135_999);
+    assert!(work(kernel, KernelEvent::Tick, 135_999).is_empty());
+    let expired = work(kernel, KernelEvent::Tick, 136_000);
+    assert!(
+        matches!(expired.as_slice(), [KernelAction::EndGeneration { .. }]),
+        "T23: {expired:?}"
+    );
+}
+
+#[test]
+fn as10_expired_queued_stop_cannot_launch_when_capacity_returns() {
+    let (mut kernel, free) = saturated();
+    assert!(work(&mut kernel, KernelEvent::Tick, 120_999).is_empty());
+    // No executor to signal: cancel the queued launch, but still allow join grace.
+    assert_eq!(
+        work(&mut kernel, KernelEvent::Tick, 121_000),
+        [],
+        "T22 queued: no early generation end"
+    );
+    assert!(work(&mut kernel, KernelEvent::Tick, 121_001).is_empty());
+    assert!(work(&mut kernel, free, 125_000).is_empty());
+
+    expires_after_grace(&mut kernel);
+}
+
+#[test]
+fn as11_promoted_stop_cancels_at_original_deadline_then_gets_grace() {
+    let (mut kernel, free) = saturated();
+    stop_attempt(&work(&mut kernel, free, 120_000), 121_000);
+    assert!(work(&mut kernel, KernelEvent::Tick, 120_999).is_empty());
+    assert_eq!(
+        work(&mut kernel, KernelEvent::Tick, 121_000),
+        [cancel()],
+        "T22 running: cancel before generation end"
+    );
+    assert!(work(&mut kernel, KernelEvent::Tick, 121_001).is_empty());
+    expires_after_grace(&mut kernel);
+}
+
+fn after_join() -> (HostKernel, u64, u64) {
+    let mut kernel = connected();
+    let create = dispatched(
+        &sync(&mut kernel, 0, vec![sandbox(ORIGINAL, Run)]),
+        ORIGINAL,
+    );
+    assert_eq!(
+        sync(&mut kernel, 100, vec![sandbox(ORIGINAL, Absent)]),
+        [cancel()]
+    );
+    let joined = finished(ORIGINAL, create, failure(FailureResidue::Present));
+    let stop = stop_attempt(&work(&mut kernel, joined, 120), 120_120);
+    (kernel, create, stop)
+}
+
+#[test]
+fn as16_late_create_cannot_finish_the_stop() {
+    let (mut kernel, create, stop) = after_join();
+    let before = status(&mut kernel, 120, ORIGINAL);
+    assert_eq!(before["phase"], "releasing");
+    let progress = KernelEvent::ExecutorProgress {
+        id: ORIGINAL.into(),
+        attempt: create,
+        step: Some("creating".into()),
+        progress: None,
+        facts: None,
+    };
+    assert!(work(&mut kernel, progress, 130).is_empty());
+    let duplicate = finished(ORIGINAL, create, failure(FailureResidue::Present));
+    assert!(work(&mut kernel, duplicate, 130).is_empty());
+    assert_eq!(
+        status(&mut kernel, 130, ORIGINAL),
+        before,
+        "AS16: stale Create changed the active Stop"
+    );
+    assert!(work(&mut kernel, proof(stop), 140).is_empty());
+    assert_eq!(
+        status(&mut kernel, 140, ORIGINAL)["proof"]["kind"],
+        "exact_stop"
+    );
+}
+
+#[test]
+fn as16_failed_stop_is_unknown_and_keeps_claims() {
+    let (mut kernel, _, stop) = after_join();
+    let refused = finished(ORIGINAL, stop, failure(FailureResidue::Unknown));
+    assert!(work(&mut kernel, refused, 130).is_empty());
+    assert_eq!(
+        status(&mut kernel, 130, ORIGINAL)["phase"],
+        "unknown",
+        "T21: a Stop failure cannot be a Create failure"
+    );
+    assert!(sync(&mut kernel, 131, contenders(Forget)).is_empty());
+    assert_eq!(status(&mut kernel, 131, ORIGINAL)["phase"], "unknown");
+    assert_eq!(status(&mut kernel, 131, OTHER)["phase"], "queued");
+    assert_eq!(status(&mut kernel, 131, "purge")["phase"], "queued");
+}
+
+#[test]
+fn as18_omission_revokes_a_queued_start_even_after_reappearance() {
+    let mut kernel = connected();
+    let both = || vec![transfer("first", ORIGINAL), transfer("queued", ORIGINAL)];
+    let launched = sync(&mut kernel, 0, both());
+    assert_eq!(starts(&launched), ["first"]);
+    let attempt = dispatched(&launched, "first");
+    assert_eq!(status(&mut kernel, 0, "queued")["phase"], "queued");
+    assert!(sync(&mut kernel, 1, vec![]).is_empty());
+    let done = finished(
+        "first",
+        attempt,
+        ExecutorOutcome::Succeeded { result: json!({}) },
+    );
+    assert!(work(&mut kernel, done, 2).is_empty());
+    let mut next = both();
+    // A fresh ID on that same Sandbox must be eligible.
+    next.push(transfer("fresh", ORIGINAL));
+    let actions = sync(&mut kernel, 3, next);
+    assert_eq!(
+        starts(&actions),
+        ["fresh"],
+        "T06: omission permanently revoked queued"
+    );
+}
+
+fn root(suffix: &str) -> FixtureRoot {
+    let root =
+        FixtureRoot(std::env::temp_dir().join(format!("recut-{}-{suffix}", std::process::id())));
+    std::fs::create_dir(&root.0).unwrap();
+    root
+}
+
+fn runtime(root: &FixtureRoot, host: EpochCoordinator) -> ObjectExecutorRuntime {
+    assert_eq!(host.physical_epoch(), EPOCH);
+    let store = ReceiptStore::open(
+        &root.0.join("receipts"),
+        &root.0.join("unused-volumes"),
+        &root.0.join("fence"),
+        &CredentialSelectionContext {
+            identity_id: "identity".into(),
+            deployment_id: "deployment".into(),
+        },
+        EPOCH,
+    )
+    .unwrap();
+    let staging = host.file_staging_root().to_owned();
+    ObjectExecutorRuntime::new(
+        host.image_executor_handle(),
+        Arc::new(Mutex::new(host)),
+        Arc::new(Mutex::new(store)),
+        EPOCH.into(),
+        staging,
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn t12_pre_contact_transfer_join_with_run_wanted_is_failed_not_absent() {
+    let root = root("transfer");
+    let (host, _) = EpochCoordinator::collection_fixture(&root.0);
+    let mut runtime = runtime(&root, host);
+    let mut kernel = connected();
+    let mut launch = sync(&mut kernel, 0, vec![transfer("xf", ORIGINAL)]);
+    let attempt = dispatched(&launch, "xf");
+    // No yield on this thread between spawn and T12. The real executor sees
+    // cancellation before first contact; its own completion drives the reducer.
+    runtime.dispatch_action(launch.remove(0), None, None);
+    review_until(&mut kernel, 0, 300_000);
+    let mut deadline = work(&mut kernel, KernelEvent::Tick, 300_000);
+    assert!(matches!(deadline.as_slice(), [KernelAction::CancelAttempt {id, ..}] if id == "xf"));
+    runtime.dispatch_action(deadline.remove(0), None, None);
+    let join = tokio::time::timeout(Duration::from_secs(2), runtime.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&join, KernelEvent::ExecutorFinished {id, attempt: got, ..} if id == "xf" && *got == attempt)
+    );
+    assert!(work(&mut kernel, join, 300_001).is_empty());
+    let report = status(&mut kernel, 300_001, "xf");
+    assert_eq!(
+        report["phase"], "failed",
+        "T12: the desired transfer still has want=run"
+    );
+    assert_eq!(report["cause"], "cancelled");
+    assert_eq!(report["residue"], "none");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn as14_cancel_reaches_the_running_stop_retry_loop() {
+    use tokio::net::UnixListener;
+    use tokio::time::timeout;
+
+    let root = root("stop");
+    let (mut host, _) = EpochCoordinator::admitted_collection_fixture(&root.0).await;
+    host.fixture_sibling_stop(&root.0);
+    host.fixture_invalidation_reports(&root.0);
+    // Native deletion finished, but the receipt was not settled. A retry must
+    // re-prove absence. Interrupt just that observation, not the Epoch.
+    let native = EpochCoordinator::COLLECTION_FIXTURE_NAME;
+    let deleted = host.stop_incarnation(ORIGINAL, EPOCH, native).unwrap();
+    assert_eq!(deleted.state, "deleted");
+    let socket = root.0.join("d.sock");
+    std::fs::remove_file(&socket).unwrap();
+    let unavailable = UnixListener::bind(socket).unwrap();
+    let mut runtime = runtime(&root, host);
+    let mut kernel = running();
+    let mut actions = sync(&mut kernel, 2, vec![sandbox(ORIGINAL, Absent)]);
+    let stop = stop_attempt(&actions, 120_002);
+    runtime.dispatch_action(actions.remove(0), None, None);
+    // Repeated contact shows the live Stop retrying. Closing the connection
+    // without a response leaves it pending, never a positive absence proof.
+    for _ in 0..2 {
+        let (stream, _) = timeout(Duration::from_secs(5), unavailable.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(stream);
+    }
+    drop(unavailable);
+    assert!(runtime.try_recv().is_none());
+    // Inject the T22 command independently of the reducer's escalation bug.
+    runtime.dispatch_action(cancel(), None, None);
+    let completion = timeout(Duration::from_secs(2), runtime.recv())
+        .await
+        .expect("AS14: cancelled Stop did not join within 2 s of provider refusal")
+        .expect("executor event channel closed");
+    assert!(
+        matches!(&completion, KernelEvent::ExecutorFinished {
+        id, attempt, outcome: ExecutorOutcome::Unknown { .. }
+    } if id == ORIGINAL && *attempt == stop),
+        "unproved Stop: {completion:?}"
+    );
+    assert!(work(&mut kernel, completion, 3).is_empty());
+    assert_eq!(status(&mut kernel, 3, ORIGINAL)["phase"], "unknown");
+}
