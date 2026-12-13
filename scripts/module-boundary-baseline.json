@@ -3387,8 +3387,7 @@
       "apps/nanocore/src/storage/db.ts|readWorkspaceLifecycle": 1
     },
     "apps/nanocore/src/runtime/nanohost-effect-identity.ts": {
-      "apps/nanocore/src/runtime/nanohost-session-dispatch.ts|NanoHostEffectOperation": 1,
-      "apps/nanocore/src/runtime/nanohost-session-dispatch.ts|NanoHostSessionEffectRequest": 1
+      "apps/nanocore/src/runtime/nanohost-session-dispatch.ts|NanoHostEffectOperation": 1
     },
     "apps/nanocore/src/runtime/nanohost-harness-records.ts": {
       "apps/nanocore/src/operation-contract.ts|HarnessLoginReplacement": 1,
@@ -3437,16 +3436,9 @@
       "apps/nanocore/src/runtime/execution-step-journal.ts|ExecutionJournalSpan": 1,
       "apps/nanocore/src/runtime/execution-step-journal.ts|ExecutionStepRef": 1,
       "apps/nanocore/src/runtime/idempotent-command.ts|commandInputHash": 1,
-      "apps/nanocore/src/runtime/nanohost-create-receipt.ts|CREATE_RECEIPT_REPORT_MAX_BYTES": 1,
-      "apps/nanocore/src/runtime/nanohost-create-receipt.ts|CreateReceiptLiveResultSchema": 1,
       "apps/nanocore/src/runtime/nanohost-create-receipt.ts|CreateReceiptOutcome": 1,
-      "apps/nanocore/src/runtime/nanohost-create-receipt.ts|CreateReceiptPollSchema": 1,
-      "apps/nanocore/src/runtime/nanohost-create-receipt.ts|CreateReceiptRecoveryLookup": 1,
-      "apps/nanocore/src/runtime/nanohost-create-receipt.ts|CreateReceiptReportSchema": 1,
       "apps/nanocore/src/runtime/nanohost-create-receipt.ts|NanoHostSha256Schema": 1,
       "apps/nanocore/src/runtime/nanohost-create-receipt.ts|ReadCreateReceiptRecovery": 1,
-      "apps/nanocore/src/runtime/nanohost-create-receipt.ts|liveCreateReceiptOutcome": 1,
-      "apps/nanocore/src/runtime/nanohost-effect-identity.ts|nanoHostIncarnationIdFromBackendSessionId": 1,
       "apps/nanocore/src/runtime/nanohost-harness.ts|AdmittedNanoHostHarnessTurnLifecycle": 1,
       "apps/nanocore/src/runtime/nanohost-harness.ts|NANO_HOST_HARNESS_RESULT_BUDGET_MS": 1,
       "apps/nanocore/src/runtime/nanohost-harness.ts|NanoHostHarnessCommand": 1,
@@ -3456,8 +3448,6 @@
       "apps/nanocore/src/runtime/nanohost-harness.ts|markNanoHostHarnessOperationUnknown": 1,
       "apps/nanocore/src/runtime/nanohost-harness.ts|settleNanoHostHarnessOperation": 1,
       "apps/nanocore/src/runtime/provider-credential-binding.ts|WorkerProviderEffectIntentSchema": 1,
-      "apps/nanocore/src/runtime/worker-backend-session-records.ts|BackendSessionRefusal": 1,
-      "apps/nanocore/src/runtime/worker-backend-session-records.ts|listWorkerBackendSessions": 1,
       "apps/nanocore/src/runtime/worker-governance-backend.ts|NanoHostFileImportSource": 1,
       "apps/nanocore/src/runtime/worker-governance-backend.ts|WorkerSandboxPolicyIntentSchema": 1,
       "apps/nanocore/src/runtime/worker-image-settlements.ts|WorkerImageSettlement": 1,
@@ -9038,10 +9028,8 @@
       "apps/nanocore/src/runtime/execution-step-journal.ts": 1,
       "apps/nanocore/src/runtime/idempotent-command.ts": 1,
       "apps/nanocore/src/runtime/nanohost-create-receipt.ts": 1,
-      "apps/nanocore/src/runtime/nanohost-effect-identity.ts": 1,
       "apps/nanocore/src/runtime/nanohost-harness.ts": 1,
       "apps/nanocore/src/runtime/provider-credential-binding.ts": 1,
-      "apps/nanocore/src/runtime/worker-backend-session-records.ts": 1,
       "apps/nanocore/src/runtime/worker-governance-backend.ts": 1,
       "apps/nanocore/src/runtime/worker-image-settlements.ts": 1,
       "apps/nanocore/src/runtime/worker-release-identity.ts": 1,

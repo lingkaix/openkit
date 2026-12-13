@@ -368,4 +368,190 @@ describe('nanohost desired objects store and exchange', () => {
       coreDb.sqlite.close();
     }
   });
+
+  it('drives Sandbox standing lifecycle (Create, Bridge Open, Close, ExactStop, Forget) through durable objects', async () => {
+    const { coreDb, deploymentId, storage } = await openTestStorage();
+    try {
+      const targetId = 'host-1';
+      const physicalConnection = {};
+      const createReceipts: string[] = [];
+      const stopReceipts: string[] = [];
+      const readiness = {
+        targetId,
+        identityId: 'host-1',
+        deploymentId,
+        connectionGeneration: 1,
+        physicalEpoch: TEST_EPOCH,
+        receiptStoreId: TEST_STORE,
+        nativeStorage: storage,
+      };
+      const exchange = createNanoHostObjectExchange({
+        requireExchangeReadiness: (conn) => {
+          if (conn !== physicalConnection) throw new Error('wrong connection');
+          return readiness;
+        },
+        readCurrentReadiness: () => readiness,
+        readFallbackTargetId: () => targetId,
+        readNativeStorage: () => storage,
+        onHealthySync: () => {},
+        readSettledPreparedImage: async () => null,
+        settlePreparedImage: async () => {},
+        settleSandboxCreateReceipt: async ({ spec, outcome }) => {
+          if (outcome) createReceipts.push(`${spec.createRequestId}:${outcome.kind}`);
+        },
+        settleSandboxStopReceipt: async ({ result }) => {
+          stopReceipts.push(String(result.requestId));
+          return true;
+        },
+        createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+      });
+
+      const incarnationId = 'sbxi_01950000-0000-7000-8000-000000000001';
+      const createReqId = '3'.repeat(64);
+      const deleteReqId = '4'.repeat(64);
+      const startPromise = exchange.startSandboxObject({
+        spec: {
+          incarnationId,
+          sandboxId: incarnationId,
+          attemptId: 'att_1',
+          leaseId: 'att_1',
+          packageSnapshotId: 'pkg_1',
+          backendSessionId: incarnationId,
+          originPhysicalEpoch: TEST_EPOCH,
+          createRequestId: createReqId,
+          deleteRequestId: deleteReqId,
+          imageDigest: TEST_DIGEST,
+          sandboxBindingRef: 'sbx-binding-1',
+          sandboxIntegrationBindingRef: 'integration-binding-1',
+          policyIntent: {},
+          storage: {
+            attachmentGeneration: 1,
+            layoutDigest: TEST_DIGEST,
+            scopeDigest: TEST_DIGEST,
+            storageRef: 'wst_1',
+            targets: [{ target: '/openkit/threads', volumeRef: 'vol_1' }],
+          },
+        },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      const sync1 = await exchange.exchange(
+        physicalConnection,
+        new TextEncoder().encode(
+          JSON.stringify({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: TEST_EPOCH,
+              connectionGeneration: 1,
+              receiptStoreId: TEST_STORE,
+            },
+            seq: 1,
+            appliedRevision: 0,
+            health: { status: 'healthy', ownerReviewLagMs: 10 },
+            objects: [],
+          })
+        )
+      );
+      expect(sync1.objects).toHaveLength(1);
+      expect(sync1.objects[0]).toMatchObject({ id: incarnationId, kind: 'sandbox', want: 'run' });
+
+      // Host reports Running (Create settled + Worker Shim bridge open).
+      const sync2 = await exchange.exchange(
+        physicalConnection,
+        new TextEncoder().encode(
+          JSON.stringify({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: TEST_EPOCH,
+              connectionGeneration: 1,
+              receiptStoreId: TEST_STORE,
+            },
+            seq: 2,
+            appliedRevision: sync1.revision,
+            health: { status: 'healthy', ownerReviewLagMs: 10 },
+            objects: [
+              {
+                id: incarnationId,
+                kind: 'sandbox',
+                phase: 'running',
+                attempt: 1,
+                facts: {
+                  state: 'open',
+                  createState: 'created',
+                  outcomeDigest: TEST_DIGEST,
+                  receiptPhysicalEpoch: TEST_EPOCH,
+                  bridgeOpen: true,
+                  accepted: true,
+                  integrationReady: true,
+                },
+              },
+            ],
+          })
+        )
+      );
+      expect(sync2.objects[0]).toMatchObject({ id: incarnationId, want: 'run' });
+      expect(createReceipts).toContain(`${createReqId}:created`);
+      expect(await startPromise).toMatchObject({ state: 'created', outcomeDigest: TEST_DIGEST });
+      expect(await exchange.awaitSandboxBridgeOpen({ incarnationId })).toEqual({
+        accepted: true,
+        integrationReady: true,
+        state: 'open',
+      });
+
+      // Explicit withdrawal via want=absent -> Host reports ExactStop -> Core settles and sends want=forget.
+      const stopPromise = exchange.stopSandboxObject({
+        incarnationId,
+        sandboxId: incarnationId,
+        deleteRequestId: deleteReqId,
+        originPhysicalEpoch: TEST_EPOCH,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const sync3 = await exchange.exchange(
+        physicalConnection,
+        new TextEncoder().encode(
+          JSON.stringify({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: TEST_EPOCH,
+              connectionGeneration: 1,
+              receiptStoreId: TEST_STORE,
+            },
+            seq: 3,
+            appliedRevision: sync2.revision,
+            health: { status: 'healthy', ownerReviewLagMs: 10 },
+            objects: [
+              {
+                id: incarnationId,
+                kind: 'sandbox',
+                phase: 'absent',
+                proof: {
+                  kind: 'exact_stop',
+                  incarnationId,
+                  sandboxId: incarnationId,
+                  originPhysicalEpoch: TEST_EPOCH,
+                  observingPhysicalEpoch: TEST_EPOCH,
+                  writerObservation: {
+                    state: 'detached',
+                    storageRef: 'wst_1',
+                    scopeDigest: TEST_DIGEST,
+                    attachmentGeneration: 1,
+                  },
+                },
+              },
+            ],
+          })
+        )
+      );
+      expect(stopReceipts).toContain(deleteReqId);
+      expect(sync3.objects[0]).toMatchObject({ id: incarnationId, want: 'forget' });
+      expect(await stopPromise).toMatchObject({
+        state: 'deleted',
+        proofKind: 'exact',
+        incarnationId,
+        sandboxId: incarnationId,
+      });
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
 });

@@ -9,7 +9,7 @@ use crate::object_contract::{
     HostDesiredSet, HostHealth, HostHealthStatus, HostInventorySession, HostObjectAbsenceProof,
     HostObjectInventory, HostObjectKind, HostObjectStatus, HostObjectWant, MAX_OBJECTS,
     OBJECT_SCHEMA_VERSION, OWNER_REVIEW_MAX_INTERVAL_MS, canonical_json_string, class_deadline_ms,
-    parse_image_spec, required_pools_for_object, spec_operation_tag,
+    parse_image_spec, parse_sandbox_spec, required_pools_for_object, spec_operation_tag,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,7 +50,6 @@ pub enum KernelEvent {
     },
     ExchangeFailed,
     Tick,
-    #[allow(dead_code)] // Constructed in Push 2+ (Sandbox/Storage/Transfer executors).
     ExecutorProgress {
         id: String,
         attempt: u64,
@@ -58,7 +57,6 @@ pub enum KernelEvent {
         progress: Option<Value>,
         facts: Option<Value>,
     },
-    #[allow(dead_code)] // Constructed in Push 2 (Sandbox standing lifecycle).
     ExecutorRunning {
         id: String,
         attempt: u64,
@@ -90,7 +88,13 @@ pub enum KernelAction {
         id: String,
         kind: HostObjectKind,
         spec: Value,
+        attempt: u64,
         deadline_ms: u64,
+    },
+    RetireSandboxReceipts {
+        id: String,
+        create_request_id: String,
+        delete_request_id: String,
     },
     EndGeneration {
         reason: &'static str,
@@ -462,17 +466,29 @@ impl HostKernel {
                 }
             }
             KernelEvent::ExecutorRunning { id, attempt, facts } => {
-                if let Some(obj) = self.objects.get_mut(&id)
-                    && let ObjectPhaseState::Attempting {
-                        attempt: current, ..
-                    } = &obj.phase
-                    && *current == attempt
-                {
-                    obj.phase = ObjectPhaseState::Running { attempt, facts };
-                    self.dirty = true;
-                    if obj.want == HostObjectWant::Absent {
-                        self.begin_release_for_running(&id, now_ms, "want_absent", &mut actions);
+                let mut needs_stop = false;
+                if let Some(obj) = self.objects.get_mut(&id) {
+                    let matches = match &obj.phase {
+                        ObjectPhaseState::Attempting {
+                            attempt: current, ..
+                        } => *current == attempt,
+                        ObjectPhaseState::Releasing {
+                            attempt: current,
+                            step,
+                            ..
+                        } if step == "cancel_attempt" => *current == attempt,
+                        _ => false,
+                    };
+                    if matches {
+                        obj.phase = ObjectPhaseState::Running { attempt, facts };
+                        self.dirty = true;
+                        if matches!(obj.want, HostObjectWant::Absent | HostObjectWant::Forget) {
+                            needs_stop = true;
+                        }
                     }
+                }
+                if needs_stop {
+                    self.begin_release_for_sandbox(&id, now_ms, "want_absent", &mut actions);
                 }
                 if self.dirty && self.connected && !self.exchange_in_flight {
                     actions.push(KernelAction::SendExchange);
@@ -483,7 +499,7 @@ impl HostKernel {
                 attempt,
                 outcome,
             } => {
-                self.handle_executor_finished(&id, attempt, outcome);
+                self.handle_executor_finished(&id, attempt, outcome, now_ms, &mut actions);
                 self.schedule(now_ms, &mut actions);
                 if self.dirty && self.connected && !self.exchange_in_flight {
                     actions.push(KernelAction::SendExchange);
@@ -544,7 +560,8 @@ impl HostKernel {
                 {
                     return;
                 }
-            } else if entry.kind == HostObjectKind::Image && parse_image_spec(&entry.spec).is_err()
+            } else if (entry.kind == HostObjectKind::Image && parse_image_spec(&entry.spec).is_err())
+                || (entry.kind == HostObjectKind::Sandbox && parse_sandbox_spec(&entry.spec).is_err())
             {
                 return;
             }
@@ -594,7 +611,20 @@ impl HostKernel {
                         self.dirty = true;
                     }
                     HostObjectWant::Absent => {
-                        // T02: never started -> Absent(NeverStarted).
+                        // T02: never started in this Epoch -> NeverStarted (or EpochReplacement for prior-Epoch Sandbox).
+                        let proof = if entry.kind == HostObjectKind::Sandbox
+                            && let Ok(spec) = parse_sandbox_spec(&entry.spec)
+                            && let Some(session) = &self.session
+                            && spec.origin_physical_epoch != session.physical_epoch
+                        {
+                            HostObjectAbsenceProof::EpochReplacement {
+                                origin_physical_epoch: spec.origin_physical_epoch,
+                                observing_physical_epoch: session.physical_epoch.clone(),
+                                fence_ref: session.physical_epoch.clone(),
+                            }
+                        } else {
+                            HostObjectAbsenceProof::NeverStarted
+                        };
                         let order = self.next_admitted_order;
                         self.next_admitted_order += 1;
                         self.objects.insert(
@@ -606,16 +636,23 @@ impl HostKernel {
                                 spec: entry.spec,
                                 spec_canonical,
                                 admitted_order: order,
-                                phase: ObjectPhaseState::Absent {
-                                    proof: HostObjectAbsenceProof::NeverStarted,
-                                },
+                                phase: ObjectPhaseState::Absent { proof },
                                 held_pools: Vec::new(),
                             },
                         );
                         self.dirty = true;
                     }
                     HostObjectWant::Forget => {
-                        // T03: already absent from Host state.
+                        // T03: already absent from Host state; still retire retained receipts if Sandbox.
+                        if entry.kind == HostObjectKind::Sandbox
+                            && let Ok(spec) = parse_sandbox_spec(&entry.spec)
+                        {
+                            actions.push(KernelAction::RetireSandboxReceipts {
+                                id: entry.id,
+                                create_request_id: spec.create_request_id,
+                                delete_request_id: spec.delete_request_id,
+                            });
+                        }
                     }
                 },
                 Some(existing) => {
@@ -653,6 +690,12 @@ impl HostKernel {
                             ObjectPhaseState::Running { .. } => {
                                 to_release_running.push(entry.id.clone());
                             }
+                            ObjectPhaseState::Failed { residue, .. }
+                                if existing.kind == HostObjectKind::Sandbox
+                                    && *residue != FailureResidue::None =>
+                            {
+                                to_release_running.push(entry.id.clone());
+                            }
                             ObjectPhaseState::Releasing { .. }
                             | ObjectPhaseState::Succeeded { .. }
                             | ObjectPhaseState::Failed { .. }
@@ -660,12 +703,22 @@ impl HostKernel {
                             | ObjectPhaseState::Unknown { .. } => {}
                         },
                         HostObjectWant::Forget => {
-                            if existing.phase.is_terminal()
+                            let has_sandbox_residue = existing.kind == HostObjectKind::Sandbox
+                                && matches!(
+                                    existing.phase,
+                                    ObjectPhaseState::Failed {
+                                        residue: FailureResidue::Present | FailureResidue::Unknown,
+                                        ..
+                                    }
+                                );
+                            if has_sandbox_residue
+                                || matches!(existing.phase, ObjectPhaseState::Running { .. })
+                            {
+                                to_release_running.push(entry.id.clone());
+                            } else if existing.phase.is_terminal()
                                 || matches!(existing.phase, ObjectPhaseState::Queued { .. })
                             {
                                 to_forget.push(entry.id.clone());
-                            } else if matches!(existing.phase, ObjectPhaseState::Running { .. }) {
-                                to_release_running.push(entry.id.clone());
                             } else if let ObjectPhaseState::Attempting { attempt, .. } =
                                 &existing.phase
                             {
@@ -689,16 +742,25 @@ impl HostKernel {
         }
 
         for id in to_release_running {
-            self.begin_release_for_running(&id, now_ms, "want_absent", actions);
+            self.begin_release_for_sandbox(&id, now_ms, "want_absent", actions);
         }
         for id in to_forget {
             self.release_object_pools(&id);
-            self.objects.remove(&id);
+            if let Some(removed) = self.objects.remove(&id)
+                && removed.kind == HostObjectKind::Sandbox
+                && let Ok(spec) = parse_sandbox_spec(&removed.spec)
+            {
+                actions.push(KernelAction::RetireSandboxReceipts {
+                    id: removed.id,
+                    create_request_id: spec.create_request_id,
+                    delete_request_id: spec.delete_request_id,
+                });
+            }
             self.dirty = true;
         }
     }
 
-    fn begin_release_for_running(
+    fn begin_release_for_sandbox(
         &mut self,
         id: &str,
         now_ms: u64,
@@ -708,8 +770,11 @@ impl HostKernel {
         let Some(obj) = self.objects.get_mut(id) else {
             return;
         };
-        let ObjectPhaseState::Running { attempt, .. } = obj.phase else {
-            return;
+        let attempt = match obj.phase {
+            ObjectPhaseState::Running { attempt, .. }
+            | ObjectPhaseState::Failed { attempt, .. }
+            | ObjectPhaseState::Unknown { attempt, .. } => attempt,
+            _ => return,
         };
         let deadline_ms = now_ms.saturating_add(DEADLINE_SANDBOX_RELEASE_MS);
         obj.phase = ObjectPhaseState::Releasing {
@@ -723,30 +788,65 @@ impl HostKernel {
             id: obj.id.clone(),
             kind: obj.kind,
             spec: obj.spec.clone(),
+            attempt,
             deadline_ms,
         });
         self.dirty = true;
     }
 
-    fn handle_executor_finished(&mut self, id: &str, attempt: u64, outcome: ExecutorOutcome) {
-        let Some(existing_attempt) = self.objects.get(id).and_then(|obj| match &obj.phase {
-            ObjectPhaseState::Attempting { attempt, .. }
-            | ObjectPhaseState::Running { attempt, .. }
-            | ObjectPhaseState::Releasing { attempt, .. } => Some(*attempt),
-            _ => None,
-        }) else {
+    fn handle_executor_finished(
+        &mut self,
+        id: &str,
+        attempt: u64,
+        outcome: ExecutorOutcome,
+        now_ms: u64,
+        actions: &mut Vec<KernelAction>,
+    ) {
+        let Some((existing_attempt, was_cancel_attempt, kind, want)) =
+            self.objects.get(id).and_then(|obj| match &obj.phase {
+                ObjectPhaseState::Attempting { attempt, .. } => {
+                    Some((*attempt, false, obj.kind, obj.want))
+                }
+                ObjectPhaseState::Running { attempt, .. } => {
+                    Some((*attempt, false, obj.kind, obj.want))
+                }
+                ObjectPhaseState::Releasing { attempt, step, .. } => {
+                    Some((*attempt, step == "cancel_attempt", obj.kind, obj.want))
+                }
+                _ => None,
+            })
+        else {
             return;
         };
         if existing_attempt != attempt {
             return;
         }
+        // If want=Absent/Forget cancelled an in-flight Sandbox start that left live residue,
+        // immediately transition into StopObject so the Sandbox is physically stopped (R6).
+        let needs_followup_stop = kind == HostObjectKind::Sandbox
+            && matches!(want, HostObjectWant::Absent | HostObjectWant::Forget)
+            && was_cancel_attempt
+            && match &outcome {
+                ExecutorOutcome::Failed { residue, .. } => *residue != FailureResidue::None,
+                ExecutorOutcome::Unknown { .. } => true,
+                _ => false,
+            };
+        if needs_followup_stop {
+            if let Some(obj) = self.objects.get_mut(id) {
+                obj.phase = ObjectPhaseState::Failed {
+                    attempt,
+                    cause: "cancelled_with_residue".to_string(),
+                    residue: FailureResidue::Present,
+                    detail: None,
+                };
+            }
+            self.begin_release_for_sandbox(id, now_ms, "stop_sandbox", actions);
+            return;
+        }
         let release_all = match &outcome {
             ExecutorOutcome::Succeeded { .. } | ExecutorOutcome::Absent { .. } => true,
             ExecutorOutcome::Failed { residue, .. } => *residue == FailureResidue::None,
-            ExecutorOutcome::Unknown { .. } => self
-                .objects
-                .get(id)
-                .is_some_and(|obj| obj.kind != HostObjectKind::Sandbox),
+            ExecutorOutcome::Unknown { .. } => kind != HostObjectKind::Sandbox,
         };
         if release_all {
             self.release_object_pools(id);
@@ -779,7 +879,16 @@ impl HostKernel {
             },
         };
         if obj.want == HostObjectWant::Forget && release_all {
-            self.objects.remove(id);
+            if let Some(removed) = self.objects.remove(id)
+                && removed.kind == HostObjectKind::Sandbox
+                && let Ok(spec) = parse_sandbox_spec(&removed.spec)
+            {
+                actions.push(KernelAction::RetireSandboxReceipts {
+                    id: removed.id,
+                    create_request_id: spec.create_request_id,
+                    delete_request_id: spec.delete_request_id,
+                });
+            }
         }
         self.dirty = true;
     }
@@ -1356,5 +1465,176 @@ mod tests {
         assert!(after_desired
             .iter()
             .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "pull-2")));
+    }
+
+    fn sandbox_obj(id: &str, storage_ref: &str, want: HostObjectWant) -> HostDesiredObject {
+        HostDesiredObject {
+            id: id.to_string(),
+            kind: HostObjectKind::Sandbox,
+            want,
+            spec: serde_json::json!({
+                "incarnationId": id,
+                "sandboxId": id,
+                "attemptId": "att-1",
+                "leaseId": "att-1",
+                "packageSnapshotId": "pkg-1",
+                "backendSessionId": id,
+                "originPhysicalEpoch": TEST_EPOCH,
+                "createRequestId": "1111111111111111111111111111111111111111111111111111111111111111",
+                "deleteRequestId": "2222222222222222222222222222222222222222222222222222222222222222",
+                "imageDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "sandboxBindingRef": "sbx-bind-1",
+                "sandboxIntegrationBindingRef": "integration-bind-1",
+                "policyIntent": {},
+                "storage": {
+                    "attachmentGeneration": 1,
+                    "layoutDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "scopeDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                    "storageRef": storage_ref,
+                    "targets": [{ "target": "/openkit/threads", "volumeRef": "vol-1" }]
+                }
+            }),
+        }
+    }
+
+    #[test]
+    fn sandbox_standing_lifecycle_omission_and_exact_stop() {
+        let mut kernel = connected_kernel(0);
+        let actions = kernel.decide(
+            desired_event(1, vec![sandbox_obj("sbxi_1", "wst_1", HostObjectWant::Run)]),
+            10,
+        );
+        assert!(actions.iter().any(
+            |a| matches!(a, KernelAction::StartObject { id, kind: HostObjectKind::Sandbox, .. } if id == "sbxi_1")
+        ));
+        kernel.note_exchange_sent(10);
+
+        // Create progress followed by Running (bridge open).
+        kernel.decide(
+            KernelEvent::ExecutorProgress {
+                id: "sbxi_1".to_string(),
+                attempt: 1,
+                step: Some("bridge_open".to_string()),
+                progress: None,
+                facts: Some(serde_json::json!({ "state": "created" })),
+            },
+            20,
+        );
+        kernel.decide(
+            KernelEvent::ExecutorRunning {
+                id: "sbxi_1".to_string(),
+                attempt: 1,
+                facts: serde_json::json!({ "bridgeOpen": true, "state": "open" }),
+            },
+            30,
+        );
+        // R6: Omission NEVER releases a running Sandbox.
+        let omitted = kernel.decide(desired_event(2, vec![]), 40);
+        assert!(!omitted
+            .iter()
+            .any(|a| matches!(a, KernelAction::StopObject { .. })));
+        let inv = kernel.snapshot_inventory(40).unwrap();
+        assert!(matches!(inv.objects[0], HostObjectStatus::Running { .. }));
+
+        // Explicit want=Absent triggers StopObject and waits for ExactStop proof.
+        let stop_actions = kernel.decide(
+            desired_event(
+                3,
+                vec![sandbox_obj("sbxi_1", "wst_1", HostObjectWant::Absent)],
+            ),
+            50,
+        );
+        assert!(stop_actions.iter().any(
+            |a| matches!(a, KernelAction::StopObject { id, attempt: 1, .. } if id == "sbxi_1")
+        ));
+
+        kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "sbxi_1".to_string(),
+                attempt: 1,
+                outcome: ExecutorOutcome::Absent {
+                    proof: HostObjectAbsenceProof::ExactStop {
+                        incarnation_id: "sbxi_1".to_string(),
+                        sandbox_id: "sbxi_1".to_string(),
+                        origin_physical_epoch: TEST_EPOCH.to_string(),
+                        observing_physical_epoch: TEST_EPOCH.to_string(),
+                        writer_observation: serde_json::json!({ "state": "detached" }),
+                        resource_summary: None,
+                    },
+                },
+            },
+            60,
+        );
+        let inv_absent = kernel.snapshot_inventory(60).unwrap();
+        assert!(matches!(
+            inv_absent.objects[0],
+            HostObjectStatus::Absent {
+                proof: HostObjectAbsenceProof::ExactStop { .. },
+                ..
+            }
+        ));
+
+        // Explicit want=Forget removes Sandbox and emits RetireSandboxReceipts.
+        let forget_actions = kernel.decide(
+            desired_event(
+                4,
+                vec![sandbox_obj("sbxi_1", "wst_1", HostObjectWant::Forget)],
+            ),
+            70,
+        );
+        assert!(forget_actions.iter().any(|a| matches!(
+            a,
+            KernelAction::RetireSandboxReceipts { id, .. } if id == "sbxi_1"
+        )));
+        assert!(!kernel.has_objects());
+    }
+
+    #[test]
+    fn sandbox_create_proceeds_concurrently_during_image_acquire_and_failed_present_stops() {
+        let mut kernel = connected_kernel(0);
+        // S7: Sandbox Create starts immediately even while an image pull occupies exec:image.
+        let actions = kernel.decide(
+            desired_event(
+                1,
+                vec![
+                    image_acquire_obj("pull-slow", HostObjectWant::Run),
+                    sandbox_obj("sbxi_2", "wst_2", HostObjectWant::Run),
+                ],
+            ),
+            10,
+        );
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "pull-slow")));
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbxi_2")));
+
+        // If bridge_open fails leaving residue=Present, want=Absent must run StopObject.
+        kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "sbxi_2".to_string(),
+                attempt: 1,
+                outcome: ExecutorOutcome::Failed {
+                    cause: "bridge_open_failed".to_string(),
+                    residue: FailureResidue::Present,
+                    detail: None,
+                },
+            },
+            20,
+        );
+        let stop_actions = kernel.decide(
+            desired_event(
+                2,
+                vec![
+                    image_acquire_obj("pull-slow", HostObjectWant::Run),
+                    sandbox_obj("sbxi_2", "wst_2", HostObjectWant::Absent),
+                ],
+            ),
+            30,
+        );
+        assert!(stop_actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::StopObject { id, .. } if id == "sbxi_2")));
     }
 }

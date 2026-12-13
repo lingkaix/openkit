@@ -10,6 +10,8 @@ import {
   type HostObjectNodeDriver,
   type HostObjectStatus,
   type HostObjectWant,
+  type HostSandboxObjectSpec,
+  HostSandboxObjectSpecSchema,
   NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
 } from '@openkit/worker-protocol';
 import {
@@ -90,12 +92,64 @@ export interface HostImageRecoveryRequest {
   readonly signal?: AbortSignal | undefined;
 }
 
+/** Request to start one standing Sandbox incarnation object (Create + Worker Shim bridge). */
+export interface HostSandboxStartRequest {
+  readonly spec: HostSandboxObjectSpec;
+  readonly authorize?: (() => void | Promise<void>) | undefined;
+  readonly consumeResult?:
+    | ((value: Readonly<Record<string, unknown>>) => Promise<void>)
+    | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/** Request to observe bridge readiness on an existing standing Sandbox incarnation object. */
+export interface HostSandboxBridgeOpenRequest {
+  readonly incarnationId: string;
+  readonly authorize?: (() => void | Promise<void>) | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/** Request to initiate teardown (bridge close + stop) on an existing standing Sandbox object. */
+export interface HostSandboxBridgeCloseRequest {
+  readonly incarnationId: string;
+  readonly sandboxId: string;
+  readonly authorize?: (() => void | Promise<void>) | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/** Request to explicitly withdraw a Sandbox incarnation and await exact absence proof (R6). */
+export interface HostSandboxStopRequest {
+  readonly incarnationId: string;
+  readonly sandboxId: string;
+  readonly deleteRequestId: string;
+  readonly originPhysicalEpoch: string;
+  readonly operationLabel?: string | undefined;
+  readonly authorize?: (() => void | Promise<void>) | undefined;
+  readonly idleDeleteReceiptRequired?: true | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/** Recovery request for an already-admitted Sandbox teardown without re-issuing Create. */
+export interface HostSandboxRecoveryRequest {
+  readonly incarnationId: string;
+  readonly sandboxId: string;
+  readonly operation: 'bridge.close' | 'sandbox.delete';
+  readonly originPhysicalEpoch: string;
+  readonly deleteRequestId: string;
+  readonly idleDeleteReceiptRequired?: true | undefined;
+  readonly consumeResult?:
+    | ((value: Readonly<Record<string, unknown>>) => Promise<void>)
+    | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
 /** Domain status observer registered by each kind owner (image, sandbox, storage, transfer). */
 export type HostObjectStatusConsumer = (
   record: StoredNanoHostDesiredObject,
   status: HostObjectStatus,
   readiness: NanoHostExchangeReadiness,
-  observedAt: string
+  observedAt: string,
+  physicalConnection: object
 ) => Promise<{ readonly markSettledAndForget?: boolean } | void>;
 
 /** Dependencies injected into the object exchange engine from Hosts/Execution composition. */
@@ -134,6 +188,31 @@ export interface CreateNanoHostObjectExchangeInput {
     readonly readiness: NanoHostExchangeReadiness;
     readonly originalExecution?: unknown;
   }) => Promise<void>;
+  /** Validates Sandbox spec policyIntent and non-secret credentialBindings at Core admission. */
+  readonly validateSandboxSpec?: (spec: HostSandboxObjectSpec) => void;
+  /** Durably settles a Sandbox Create receipt observed through HostObjectInventory (R5). */
+  readonly settleSandboxCreateReceipt?: (input: {
+    readonly physicalConnection: object;
+    readonly readiness: NanoHostExchangeReadiness;
+    readonly spec: HostSandboxObjectSpec;
+    readonly outcome?:
+      | { readonly kind: 'created'; readonly outcomeDigest: string }
+      | {
+          readonly kind: 'effect_failed';
+          readonly outcomeDigest: string;
+          readonly storageEvidence: unknown;
+        }
+      | undefined;
+    readonly unprovedStatus?: 'admitted' | 'absent' | 'retired' | 'unknown' | undefined;
+  }) => Promise<void>;
+  /** Durably settles an idle Sandbox Stop receipt observed through HostObjectInventory (R5, R6). */
+  readonly settleSandboxStopReceipt?: (input: {
+    readonly physicalConnection: object;
+    readonly readiness: NanoHostExchangeReadiness;
+    readonly resultOnly: boolean;
+    readonly result: Record<string, unknown>;
+    readonly idleDeleteReceiptRequired?: true | undefined;
+  }) => Promise<boolean>;
   /** Throws the exact pre-admission not-enqueued error expected by existing callers. */
   readonly createNotEnqueuedError: (operation: string, objectId: string, message: string) => Error;
   /** Optional clock override for deterministic tests. */
@@ -188,6 +267,16 @@ export interface NanoHostObjectExchange {
   runImageObject(request: HostImageObjectRequest): Promise<Record<string, unknown>>;
   /** Recovers a previously admitted prepared image operation without replaying it (R10). */
   recoverImageObject(request: HostImageRecoveryRequest): Promise<Record<string, unknown>>;
+  /** Admits one standing Sandbox incarnation object and awaits its settled Create outcome. */
+  startSandboxObject(request: HostSandboxStartRequest): Promise<Record<string, unknown>>;
+  /** Observes Worker Shim bridge readiness on a standing Sandbox incarnation object (R10). */
+  awaitSandboxBridgeOpen(request: HostSandboxBridgeOpenRequest): Promise<Record<string, unknown>>;
+  /** Initiates Sandbox teardown (`want = absent`) and awaits bridge release progress. */
+  closeSandboxBridge(request: HostSandboxBridgeCloseRequest): Promise<Record<string, unknown>>;
+  /** Explicitly withdraws a Sandbox (`want = absent`) and awaits exact absence proof (R6). */
+  stopSandboxObject(request: HostSandboxStopRequest): Promise<Record<string, unknown>>;
+  /** Recovers Sandbox cleanup outcome from durable object status without result-only maps. */
+  recoverSandboxObject(request: HostSandboxRecoveryRequest): Promise<Record<string, unknown>>;
   /** Returns a backend-neutral node driver backed by this exchange store (R11). */
   createNodeDriver(targetId: string): HostObjectNodeDriver;
 }
@@ -203,6 +292,8 @@ export function createNanoHostObjectExchange(
   const buildInputs = new Map<string, NanoHostObjectBuildInput>();
   /** Live Core execution step references for administrative image.acquire objects. */
   const imageOriginalExecutions = new Map<string, unknown>();
+  /** Tracks live stop waiters so the durable status consumer distinguishes live vs result-only stops. */
+  const liveSandboxStopWaiters = new Set<string>();
 
   const waiterKey = (targetId: string, objectId: string) => `${targetId}\u0000${objectId}`;
 
@@ -398,6 +489,141 @@ export function createNanoHostObjectExchange(
     return { markSettledAndForget: true };
   });
 
+  // Built-in durable sandbox status consumer: settles Create and Stop receipts idempotently
+  // from HostObjectInventory without separate receipt poll/report routes (compare.md Correction 1, R5, R6).
+  registerStatusConsumer('sandbox', async (record, status, readiness, _observedAt, connection) => {
+    const parsedSpec = HostSandboxObjectSpecSchema.safeParse(record.spec);
+    if (!parsedSpec.success) return;
+    const spec = parsedSpec.data;
+
+    if (
+      status.phase === 'attempting' &&
+      status.facts?.state === 'created' &&
+      typeof status.facts.outcomeDigest === 'string'
+    ) {
+      await deps.settleSandboxCreateReceipt?.({
+        physicalConnection: connection,
+        readiness,
+        spec,
+        outcome: { kind: 'created', outcomeDigest: status.facts.outcomeDigest },
+      });
+      return;
+    }
+
+    if (status.phase === 'running' && typeof status.facts.outcomeDigest === 'string') {
+      await deps.settleSandboxCreateReceipt?.({
+        physicalConnection: connection,
+        readiness,
+        spec,
+        outcome: { kind: 'created', outcomeDigest: status.facts.outcomeDigest },
+      });
+      return;
+    }
+
+    if (status.phase === 'failed') {
+      const detail = status.detail ?? {};
+      if (detail.state === 'created' && typeof detail.outcomeDigest === 'string') {
+        await deps.settleSandboxCreateReceipt?.({
+          physicalConnection: connection,
+          readiness,
+          spec,
+          outcome: { kind: 'created', outcomeDigest: detail.outcomeDigest },
+        });
+      } else if (
+        detail.failureCode === 'effect_failed' &&
+        typeof detail.outcomeDigest === 'string' &&
+        detail.storageEvidence !== undefined
+      ) {
+        await deps.settleSandboxCreateReceipt?.({
+          physicalConnection: connection,
+          readiness,
+          spec,
+          outcome: {
+            kind: 'effect_failed',
+            outcomeDigest: detail.outcomeDigest,
+            storageEvidence: detail.storageEvidence,
+          },
+        });
+      } else if (status.cause === 'prior_epoch_receipt') {
+        const receiptStatus = detail.receiptStatus;
+        const receiptRecord = detail.receiptRecord as
+          | { readonly outcome?: Record<string, unknown> | null }
+          | null
+          | undefined;
+        const outcome = receiptRecord?.outcome;
+        if (
+          receiptStatus === 'settled' &&
+          outcome &&
+          typeof outcome.outcomeDigest === 'string' &&
+          (outcome.kind === 'created' ||
+            (outcome.kind === 'effect_failed' && outcome.storageEvidence !== undefined))
+        ) {
+          await deps.settleSandboxCreateReceipt?.({
+            physicalConnection: connection,
+            readiness,
+            spec,
+            outcome:
+              outcome.kind === 'created'
+                ? { kind: 'created', outcomeDigest: outcome.outcomeDigest }
+                : {
+                    kind: 'effect_failed',
+                    outcomeDigest: outcome.outcomeDigest,
+                    storageEvidence: outcome.storageEvidence,
+                  },
+          });
+        } else if (
+          receiptStatus === 'admitted' ||
+          receiptStatus === 'absent' ||
+          receiptStatus === 'retired' ||
+          receiptStatus === 'unknown'
+        ) {
+          await deps.settleSandboxCreateReceipt?.({
+            physicalConnection: connection,
+            readiness,
+            spec,
+            unprovedStatus: receiptStatus,
+          });
+        }
+      }
+      if (status.residue === 'none') {
+        return { markSettledAndForget: true };
+      }
+      return;
+    }
+
+    if (status.phase === 'absent') {
+      if (status.proof.kind === 'exact_stop') {
+        if (
+          status.proof.observingPhysicalEpoch !== readiness.physicalEpoch ||
+          status.proof.incarnationId !== spec.incarnationId ||
+          status.proof.sandboxId !== spec.sandboxId
+        ) {
+          throw new NanoHostObjectExchangeError(
+            409,
+            'nanohost_object_protocol_fault',
+            'Host Sandbox absence proof conflicts with its original incarnation or authenticated readiness.'
+          );
+        }
+        await deps.settleSandboxStopReceipt?.({
+          physicalConnection: connection,
+          readiness,
+          resultOnly: !liveSandboxStopWaiters.has(record.objectId),
+          result: {
+            requestId: spec.deleteRequestId,
+            state: 'deleted',
+            proofKind: 'exact',
+            sandboxId: status.proof.sandboxId,
+            incarnationId: status.proof.incarnationId,
+            originPhysicalEpoch: status.proof.originPhysicalEpoch,
+            observingPhysicalEpoch: status.proof.observingPhysicalEpoch,
+            writerObservation: status.proof.writerObservation,
+          },
+        });
+      }
+      return { markSettledAndForget: true };
+    }
+  });
+
   async function exchange(physicalConnection: object, body: Uint8Array): Promise<HostDesiredSet> {
     if (body.byteLength > NANOHOST_OBJECT_EXCHANGE_MAX_BYTES) {
       throw new NanoHostObjectExchangeError(
@@ -460,7 +686,13 @@ export function createNanoHostObjectExchange(
       const kindConsumers = consumers.get(update.record.kind) ?? [];
       let shouldForget = false;
       for (const consumer of kindConsumers) {
-        const decision = await consumer(update.record, update.status, readiness, observedAt);
+        const decision = await consumer(
+          update.record,
+          update.status,
+          readiness,
+          observedAt,
+          physicalConnection
+        );
         if (decision?.markSettledAndForget) shouldForget = true;
       }
       if (shouldForget && update.record.want !== 'forget') {
@@ -767,6 +999,282 @@ export function createNanoHostObjectExchange(
     );
   }
 
+  async function startSandboxObject(
+    request: HostSandboxStartRequest
+  ): Promise<Record<string, unknown>> {
+    const spec = HostSandboxObjectSpecSchema.parse(request.spec);
+    deps.validateSandboxSpec?.(spec);
+    const readiness = deps.readCurrentReadiness();
+    if (!readiness || readiness.physicalEpoch !== spec.originPhysicalEpoch) {
+      throw deps.createNotEnqueuedError(
+        'sandbox.create',
+        spec.createRequestId,
+        'NanoHost is not ready on the selected physical Epoch for Sandbox admission.'
+      );
+    }
+    if (request.authorize) {
+      await request.authorize();
+    }
+    try {
+      await upsertDesiredObject(readiness.targetId, {
+        id: spec.incarnationId,
+        kind: 'sandbox',
+        want: 'run',
+        spec,
+      });
+    } catch (error) {
+      if (error instanceof NanoHostObjectExchangeError && error.status === 503) {
+        throw deps.createNotEnqueuedError('sandbox.create', spec.createRequestId, error.message);
+      }
+      throw error;
+    }
+
+    const status = await waitForObjectStatus(
+      readiness.targetId,
+      spec.incarnationId,
+      (observed) => {
+        if (
+          observed.phase === 'attempting' &&
+          observed.facts?.state === 'created' &&
+          typeof observed.facts.outcomeDigest === 'string'
+        ) {
+          return true;
+        }
+        return (
+          observed.phase === 'running' ||
+          observed.phase === 'failed' ||
+          observed.phase === 'unknown' ||
+          observed.phase === 'absent'
+        );
+      },
+      request.signal
+    );
+
+    if (
+      (status.phase === 'attempting' || status.phase === 'running') &&
+      typeof status.facts?.outcomeDigest === 'string'
+    ) {
+      const result: Record<string, unknown> = {
+        state: 'created',
+        outcomeDigest: status.facts.outcomeDigest,
+        receiptPhysicalEpoch:
+          typeof status.facts.receiptPhysicalEpoch === 'string'
+            ? status.facts.receiptPhysicalEpoch
+            : readiness.physicalEpoch,
+      };
+      await request.consumeResult?.(result);
+      return result;
+    }
+    if (status.phase === 'failed') {
+      const detail = status.detail ?? {};
+      if (
+        status.cause === 'bridge_open_failed' &&
+        detail.state === 'created' &&
+        typeof detail.outcomeDigest === 'string'
+      ) {
+        const result: Record<string, unknown> = {
+          state: 'created',
+          outcomeDigest: detail.outcomeDigest,
+          receiptPhysicalEpoch:
+            typeof detail.receiptPhysicalEpoch === 'string'
+              ? detail.receiptPhysicalEpoch
+              : readiness.physicalEpoch,
+        };
+        await request.consumeResult?.(result);
+        return result;
+      }
+      if (
+        detail.failureCode === 'effect_failed' &&
+        typeof detail.outcomeDigest === 'string' &&
+        detail.storageEvidence !== undefined
+      ) {
+        await request.consumeResult?.({
+          failureCode: 'effect_failed',
+          outcomeDigest: detail.outcomeDigest,
+          storageEvidence: detail.storageEvidence,
+          receiptPhysicalEpoch:
+            typeof detail.receiptPhysicalEpoch === 'string'
+              ? detail.receiptPhysicalEpoch
+              : readiness.physicalEpoch,
+        });
+      }
+      throw new NanoHostObjectExchangeError(
+        409,
+        'sandbox_create_failed',
+        'NanoHost Create cannot continue this Turn.'
+      );
+    }
+    throw new NanoHostObjectExchangeError(
+      409,
+      'recovery_required',
+      `NanoHost Sandbox ${spec.incarnationId} Create ended in phase ${status.phase}.`
+    );
+  }
+
+  async function awaitSandboxBridgeOpen(
+    request: HostSandboxBridgeOpenRequest
+  ): Promise<Record<string, unknown>> {
+    const readiness = deps.readCurrentReadiness();
+    if (!readiness) {
+      throw deps.createNotEnqueuedError(
+        'bridge.open',
+        request.incarnationId,
+        'NanoHost is not ready for Sandbox bridge observation.'
+      );
+    }
+    if (request.authorize) {
+      await request.authorize();
+    }
+    const durable = readDesiredObject(readiness.targetId, request.incarnationId);
+    if (!durable || durable.kind !== 'sandbox') {
+      return { accepted: false, integrationReady: false, state: 'binding-conflict' };
+    }
+    const status = await waitForObjectStatus(
+      readiness.targetId,
+      request.incarnationId,
+      (observed) =>
+        observed.phase === 'running' ||
+        observed.phase === 'failed' ||
+        observed.phase === 'releasing' ||
+        observed.phase === 'absent' ||
+        observed.phase === 'unknown',
+      request.signal
+    );
+    if (status.phase === 'running' && status.facts.bridgeOpen === true) {
+      return { accepted: true, integrationReady: true, state: 'open' };
+    }
+    return { accepted: false, integrationReady: false, state: 'binding-conflict' };
+  }
+
+  async function closeSandboxBridge(
+    request: HostSandboxBridgeCloseRequest
+  ): Promise<Record<string, unknown>> {
+    const readiness = deps.readCurrentReadiness();
+    if (!readiness) {
+      throw deps.createNotEnqueuedError(
+        'bridge.close',
+        request.incarnationId,
+        'NanoHost is not ready for Sandbox bridge close.'
+      );
+    }
+    if (request.authorize) {
+      await request.authorize();
+    }
+    const durable = readDesiredObject(readiness.targetId, request.incarnationId);
+    if (!durable || durable.kind !== 'sandbox') {
+      throw deps.createNotEnqueuedError(
+        'bridge.close',
+        request.incarnationId,
+        `NanoHost Sandbox object ${request.incarnationId} is absent from durable desired state.`
+      );
+    }
+    if (durable.want === 'run') {
+      await advanceDesiredWant(readiness.targetId, request.incarnationId, 'absent');
+    }
+    const status = await waitForObjectStatus(
+      readiness.targetId,
+      request.incarnationId,
+      (observed) =>
+        observed.phase === 'releasing' ||
+        observed.phase === 'absent' ||
+        observed.phase === 'failed' ||
+        observed.phase === 'unknown',
+      request.signal
+    );
+    if (status.phase === 'unknown') {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'recovery_required',
+        `NanoHost Sandbox ${request.incarnationId} bridge close ended unknown.`
+      );
+    }
+    return { sandboxId: request.sandboxId, state: 'closed' };
+  }
+
+  async function stopSandboxObject(
+    request: HostSandboxStopRequest
+  ): Promise<Record<string, unknown>> {
+    const readiness = deps.readCurrentReadiness();
+    const opLabel = request.operationLabel ?? 'sandbox.stop';
+    if (!readiness) {
+      throw deps.createNotEnqueuedError(
+        opLabel,
+        request.deleteRequestId,
+        'NanoHost is not ready for Sandbox stop admission.'
+      );
+    }
+    if (request.authorize) {
+      await request.authorize();
+    }
+    const durable = readDesiredObject(readiness.targetId, request.incarnationId);
+    if (!durable || durable.kind !== 'sandbox') {
+      throw deps.createNotEnqueuedError(
+        opLabel,
+        request.deleteRequestId,
+        `NanoHost Sandbox object ${request.incarnationId} is absent from durable desired state.`
+      );
+    }
+    liveSandboxStopWaiters.add(request.incarnationId);
+    try {
+      if (durable.want === 'run') {
+        await advanceDesiredWant(readiness.targetId, request.incarnationId, 'absent');
+      }
+      const status = await waitForObjectStatus(
+        readiness.targetId,
+        request.incarnationId,
+        (observed) =>
+          observed.phase === 'absent' ||
+          observed.phase === 'failed' ||
+          observed.phase === 'unknown',
+        request.signal
+      );
+      return projectSandboxStopStatus(status, request.originPhysicalEpoch);
+    } finally {
+      liveSandboxStopWaiters.delete(request.incarnationId);
+    }
+  }
+
+  async function recoverSandboxObject(
+    request: HostSandboxRecoveryRequest
+  ): Promise<Record<string, unknown>> {
+    const targetId = deps.readCurrentReadiness()?.targetId ?? deps.readFallbackTargetId();
+    if (!targetId) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'recovery_required',
+        'NanoHost target is unavailable for Sandbox cleanup recovery.'
+      );
+    }
+    const durable = readDesiredObject(targetId, request.incarnationId);
+    if (!durable || durable.kind !== 'sandbox') {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'recovery_required',
+        `NanoHost Sandbox recovery has no durable object record for ${request.incarnationId}.`
+      );
+    }
+    const status = await waitForObjectStatus(
+      targetId,
+      request.incarnationId,
+      (observed) =>
+        request.operation === 'bridge.close'
+          ? observed.phase === 'releasing' ||
+            observed.phase === 'absent' ||
+            observed.phase === 'failed' ||
+            observed.phase === 'unknown'
+          : observed.phase === 'absent' ||
+            observed.phase === 'failed' ||
+            observed.phase === 'unknown',
+      request.signal
+    );
+    const result =
+      request.operation === 'bridge.close'
+        ? { sandboxId: request.sandboxId, state: 'closed' }
+        : projectSandboxStopStatus(status, request.originPhysicalEpoch);
+    await request.consumeResult?.(result);
+    return result;
+  }
+
   function createNodeDriver(targetId: string): HostObjectNodeDriver {
     return {
       nodeId: targetId,
@@ -791,8 +1299,53 @@ export function createNanoHostObjectExchange(
     waitForObjectStatus,
     runImageObject,
     recoverImageObject,
+    startSandboxObject,
+    awaitSandboxBridgeOpen,
+    closeSandboxBridge,
+    stopSandboxObject,
+    recoverSandboxObject,
     createNodeDriver,
   };
+}
+
+function projectSandboxStopStatus(
+  status: HostObjectStatus,
+  originPhysicalEpoch: string
+): Record<string, unknown> {
+  if (status.phase === 'absent') {
+    if (status.proof.kind === 'exact_stop') {
+      return {
+        state: 'deleted',
+        proofKind: 'exact',
+        sandboxId: status.proof.sandboxId,
+        incarnationId: status.proof.incarnationId,
+        originPhysicalEpoch: status.proof.originPhysicalEpoch,
+        observingPhysicalEpoch: status.proof.observingPhysicalEpoch,
+        writerObservation: status.proof.writerObservation,
+        ...(status.proof.resourceSummary ? { resourceSummary: status.proof.resourceSummary } : {}),
+      };
+    }
+    throw new NanoHostObjectExchangeError(
+      409,
+      'recovery_required',
+      `NanoHost Sandbox ended absent without exact same-Epoch stop proof (${status.proof.kind}, origin ${originPhysicalEpoch}).`
+    );
+  }
+  if (status.phase === 'failed') {
+    if (status.detail?.failureCode === 'effect_failed') {
+      return { failureCode: 'effect_failed' };
+    }
+    throw new NanoHostObjectExchangeError(
+      500,
+      'effect_failed',
+      `NanoHost Sandbox stop failed: ${status.cause}.`
+    );
+  }
+  throw new NanoHostObjectExchangeError(
+    409,
+    'recovery_required',
+    `NanoHost Sandbox stop outcome is unknown (${status.phase}).`
+  );
 }
 
 function parseImageSettlementMeta(

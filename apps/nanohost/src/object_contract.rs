@@ -144,6 +144,69 @@ pub enum HostImageObjectSpec {
     },
 }
 
+/// Target mount entry inside `HostSandboxStorageSpec`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostSandboxStorageTargetSpec {
+    pub target: String,
+    pub volume_ref: String,
+}
+
+/// Storage attachment specification inside `HostSandboxObjectSpec`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostSandboxStorageSpec {
+    pub attachment_generation: u64,
+    pub layout_digest: String,
+    pub scope_digest: String,
+    pub storage_ref: String,
+    pub targets: Vec<HostSandboxStorageTargetSpec>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub owner_uid: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub owner_gid: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub working_directory: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub platform_os: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub platform_architecture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub layout_family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub layout_version: Option<String>,
+}
+
+/// Strictly typed immutable specification for `kind == "sandbox"` (compare.md Correction 1).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostSandboxObjectSpec {
+    pub incarnation_id: String,
+    pub sandbox_id: String,
+    pub attempt_id: String,
+    pub lease_id: String,
+    pub package_snapshot_id: String,
+    pub backend_session_id: String,
+    pub origin_physical_epoch: String,
+    pub create_request_id: String,
+    pub delete_request_id: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub bridge_open_request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub bridge_close_request_id: Option<String>,
+    pub image_digest: String,
+    pub sandbox_binding_ref: String,
+    pub sandbox_integration_binding_ref: String,
+    pub policy_intent: Value,
+    pub storage: HostSandboxStorageSpec,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub credential_bindings: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub environment: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub create_input: Option<Value>,
+}
+
 /// Kernel-attested health reported on every `Sync` (only `healthy` renews H1 lease).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -366,6 +429,35 @@ pub fn parse_image_spec(value: &Value) -> Result<HostImageObjectSpec, &'static s
                 return Err("image.inspect digest invalid");
             }
         }
+    }
+    Ok(spec)
+}
+
+/// Validates and decodes a sandbox incarnation spec strictly against the closed sandbox contract.
+pub fn parse_sandbox_spec(value: &Value) -> Result<HostSandboxObjectSpec, &'static str> {
+    let spec: HostSandboxObjectSpec =
+        serde_json::from_value(value.clone()).map_err(|_| "sandbox object spec invalid")?;
+    let bounded = |s: &str| !s.is_empty() && s.len() <= 4096 && !s.contains(['\r', '\n', '\0']);
+    if !bounded(&spec.incarnation_id)
+        || !bounded(&spec.sandbox_id)
+        || !bounded(&spec.attempt_id)
+        || !bounded(&spec.lease_id)
+        || !bounded(&spec.package_snapshot_id)
+        || !bounded(&spec.backend_session_id)
+        || !bounded(&spec.origin_physical_epoch)
+        || !bounded(&spec.create_request_id)
+        || !bounded(&spec.delete_request_id)
+        || !is_sha256_digest(&spec.image_digest)
+        || !bounded(&spec.sandbox_binding_ref)
+        || !bounded(&spec.sandbox_integration_binding_ref)
+        || !spec.policy_intent.is_object()
+        || spec.storage.attachment_generation == 0
+        || !is_sha256_digest(&spec.storage.layout_digest)
+        || !is_sha256_digest(&spec.storage.scope_digest)
+        || !bounded(&spec.storage.storage_ref)
+        || spec.storage.targets.is_empty()
+    {
+        return Err("sandbox object spec fields invalid");
     }
     Ok(spec)
 }

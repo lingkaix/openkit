@@ -539,6 +539,14 @@ impl ReceiptStore {
         }
     }
 
+    /// Returns the closed receipt status and optional retained record for one request key (R5).
+    pub(crate) fn lookup_receipt(&self, key: &str) -> (&'static str, Option<ReceiptRecord>) {
+        if self.check_identity().is_err() {
+            return ("unknown", None);
+        }
+        self.lookup(key)
+    }
+
     fn lookup(&self, key: &str) -> (&'static str, Option<ReceiptRecord>) {
         if !hex_id(key) || !matches!(is_missing(&self.staging_path(key)), Ok(true)) {
             return ("unknown", None);

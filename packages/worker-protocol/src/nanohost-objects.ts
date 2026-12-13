@@ -125,11 +125,11 @@ export const HostSandboxStorageSpecSchema = z
     scopeDigest: Sha256DigestSchema,
     storageRef: NonEmptyBoundedStringSchema,
     targets: z.array(HostSandboxStorageTargetSpecSchema).min(1),
-    ownerUid: z.number().int().nonnegative(),
-    ownerGid: z.number().int().nonnegative(),
-    workingDirectory: NonEmptyBoundedStringSchema,
-    platformOs: NonEmptyBoundedStringSchema,
-    platformArchitecture: NonEmptyBoundedStringSchema,
+    ownerUid: z.number().int().nonnegative().optional(),
+    ownerGid: z.number().int().nonnegative().optional(),
+    workingDirectory: NonEmptyBoundedStringSchema.optional(),
+    platformOs: NonEmptyBoundedStringSchema.optional(),
+    platformArchitecture: NonEmptyBoundedStringSchema.optional(),
     layoutFamily: NonEmptyBoundedStringSchema.nullable().optional(),
     layoutVersion: NonEmptyBoundedStringSchema.nullable().optional(),
   })
@@ -145,12 +145,19 @@ export const HostSandboxObjectSpecSchema = z
     backendSessionId: NonEmptyBoundedStringSchema,
     originPhysicalEpoch: PhysicalEpochSchema,
     createRequestId: NonEmptyBoundedStringSchema,
+    deleteRequestId: NonEmptyBoundedStringSchema,
+    bridgeOpenRequestId: NonEmptyBoundedStringSchema.optional(),
+    bridgeCloseRequestId: NonEmptyBoundedStringSchema.optional(),
     imageDigest: Sha256DigestSchema,
     sandboxBindingRef: NonEmptyBoundedStringSchema,
     sandboxIntegrationBindingRef: NonEmptyBoundedStringSchema,
     policyIntent: z.record(z.string(), z.unknown()),
     storage: HostSandboxStorageSpecSchema,
-    /** Additional static non-secret create inputs preserved verbatim for OpenShell rendering. */
+    /** Non-secret runtime credential file mount declarations (R6: never secret bytes). */
+    credentialBindings: z.array(z.record(z.string(), z.unknown())).optional(),
+    /** Non-secret static environment pairs (R6: never secret values). */
+    environment: z.record(z.string(), z.string()).optional(),
+    /** Additional static non-secret create inputs preserved verbatim for ReceiptStore verification. */
     createInput: z.record(z.string(), z.unknown()).optional(),
   })
   .strict();

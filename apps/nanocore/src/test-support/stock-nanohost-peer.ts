@@ -294,22 +294,18 @@ export function withStockIdleDeleteReception(
       return withStockNanoHostStopPeer(
         coreDb,
         { ...target, physicalEpoch },
-        async (dispatch, client) => {
-          // The modeled peer already took the effect. Recover its exact result without another poll.
-          const result = dispatch.expectResultOnly!([
-            { kind: 'sandbox.delete', requestId, originPhysicalEpoch: physicalEpoch },
-          ]);
-          void result.catch(() => undefined);
-          const path = '/api/nanohost/transport/effects/sandbox.delete';
-          expect(
-            (
-              await postStockNanoHost(client, `${path}/result`, {
-                requestId,
-                ...outcome,
-              })
-            ).status
-          ).toBe(204);
-          return (await result).result;
+        async (dispatch, _client) => {
+          if (!dispatch.objectExchange) {
+            throw new Error('NanoHost object exchange is unavailable for stock stop peer.');
+          }
+          const incarnationId = String(request.input.incarnationId ?? '');
+          return dispatch.objectExchange.recoverSandboxObject({
+            incarnationId,
+            sandboxId: incarnationId,
+            operation: 'sandbox.delete',
+            originPhysicalEpoch: physicalEpoch,
+            deleteRequestId: requestId,
+          });
         }
       );
     },
@@ -326,7 +322,7 @@ export function createStockDetachedWriterHost(coreDb: CoreDb) {
     deleted(request: NanoHostSessionEffectRequest, physicalEpoch: string) {
       const proof = stockExactStopProof(request.input, physicalEpoch);
       const incarnationId = request.input.incarnationId;
-      if (!request.idleDeleteReceiptRequired || typeof incarnationId !== 'string') return proof;
+      if (typeof incarnationId !== 'string') return proof;
       const writer = readAdmittedTestNanoHost(coreDb, (sqlite) => {
         const sandboxBindingRef = sqlite
           .prepare(

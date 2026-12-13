@@ -1,38 +1,64 @@
 //! Off-loop executors driven by `HostKernel` actions.
 //!
-//! No executor ever runs blocking I/O or waits on the owner loop: every `StartObject` spawns
-//! an off-loop async/blocking task that communicates progress and outcomes back over an
-//! unbounded channel (`KernelEvent`).
+//! No executor ever runs blocking I/O or waits on the owner loop: every `StartObject`,
+//! `StopObject`, and `RetireSandboxReceipts` action spawns an off-loop async/blocking task
+//! that communicates progress and outcomes back over an unbounded channel (`KernelEvent`).
 
-use crate::epoch_coordinator::ImageExecutorHandle;
+use crate::credential_carrier;
+use crate::epoch_coordinator::{
+    EpochCoordinator, ImageExecutorHandle, ReservedCreate, StopIncarnationError,
+};
 use crate::host_kernel::{ExecutorOutcome, KernelAction, KernelEvent};
 use crate::image_acquisition::BuildDefinition;
 use crate::nanocore_session;
 use crate::object_contract::{
-    FailureResidue, HostImageObjectSpec, HostObjectKind, parse_image_spec,
+    FailureResidue, HostImageObjectSpec, HostObjectAbsenceProof, HostObjectKind,
+    HostSandboxObjectSpec, parse_image_spec, parse_sandbox_spec,
+};
+use crate::openshell_address;
+use crate::openshell_client::{LifecycleEffectKind, LifecycleEffectRequest, WorkerBootstrapRequest};
+use crate::openshell_policy::render_sandbox_policy;
+use crate::persistent_volume::{StorageAttachmentRequest, StorageTargetBinding};
+use crate::receipt_store::{
+    self, CreateAdmission, CreateOutcome, ReceiptStore, StopAdmission, StorageEvidence,
+    outcome_digest,
 };
 use bytes::Bytes;
+use openshell_sdk::SandboxSpec;
+use openshell_sdk::raw::proto::SandboxPolicy;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
-use tokio::sync::{Notify, mpsc};
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, Notify, mpsc};
 
 /// Tracks active off-loop object tasks across outer-session reconnects.
 pub struct ObjectExecutorRuntime {
     image_handle: ImageExecutorHandle,
+    coordinator: Arc<Mutex<EpochCoordinator>>,
+    receipt_store: Arc<Mutex<ReceiptStore>>,
+    physical_epoch: String,
     event_tx: mpsc::UnboundedSender<KernelEvent>,
     event_rx: mpsc::UnboundedReceiver<KernelEvent>,
     cancels: HashMap<String, (Arc<AtomicBool>, Arc<Notify>)>,
 }
 
 impl ObjectExecutorRuntime {
-    /// Creates an executor runtime bound to the Epoch's lock-free handles.
-    pub fn new(image_handle: ImageExecutorHandle) -> Self {
+    /// Creates an executor runtime bound to the Epoch's off-loop handles.
+    pub fn new(
+        image_handle: ImageExecutorHandle,
+        coordinator: Arc<Mutex<EpochCoordinator>>,
+        receipt_store: Arc<Mutex<ReceiptStore>>,
+        physical_epoch: String,
+    ) -> Self {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         Self {
             image_handle,
+            coordinator,
+            receipt_store,
+            physical_epoch,
             event_tx,
             event_rx,
             cancels: HashMap::new(),
@@ -42,7 +68,9 @@ impl ObjectExecutorRuntime {
     /// Non-blockingly drains the next completed/progress event from any off-loop worker.
     pub fn try_recv(&mut self) -> Option<KernelEvent> {
         let event = self.event_rx.try_recv().ok()?;
-        if let KernelEvent::ExecutorFinished { ref id, .. } = event {
+        if let KernelEvent::ExecutorFinished { ref id, .. }
+        | KernelEvent::ExecutorRunning { ref id, .. } = event
+        {
             self.cancels.remove(id);
         }
         Some(event)
@@ -51,7 +79,9 @@ impl ObjectExecutorRuntime {
     /// Waits asynchronously for the next event from any off-loop worker.
     pub async fn recv(&mut self) -> Option<KernelEvent> {
         let event = self.event_rx.recv().await?;
-        if let KernelEvent::ExecutorFinished { ref id, .. } = event {
+        if let KernelEvent::ExecutorFinished { ref id, .. }
+        | KernelEvent::ExecutorRunning { ref id, .. } = event
+        {
             self.cancels.remove(id);
         }
         Some(event)
@@ -88,9 +118,10 @@ impl ObjectExecutorRuntime {
                             sender.cloned(),
                         );
                     }
-                    HostObjectKind::Sandbox
-                    | HostObjectKind::Storage
-                    | HostObjectKind::Transfer => {
+                    HostObjectKind::Sandbox => {
+                        self.spawn_sandbox_start(id, spec, attempt, cancelled);
+                    }
+                    HostObjectKind::Storage | HostObjectKind::Transfer => {
                         let tx = self.event_tx.clone();
                         let _ = tx.send(KernelEvent::ExecutorFinished {
                             id,
@@ -105,11 +136,38 @@ impl ObjectExecutorRuntime {
                     }
                 }
             }
-            KernelAction::CancelAttempt { id, .. } | KernelAction::StopObject { id, .. } => {
+            KernelAction::CancelAttempt { id, .. } => {
                 if let Some((flag, notify)) = self.cancels.get(&id) {
                     flag.store(true, Ordering::SeqCst);
                     notify.notify_waiters();
                 }
+            }
+            KernelAction::StopObject {
+                id,
+                kind,
+                spec,
+                attempt,
+                ..
+            } => {
+                if let Some((flag, notify)) = self.cancels.get(&id) {
+                    flag.store(true, Ordering::SeqCst);
+                    notify.notify_waiters();
+                }
+                if kind == HostObjectKind::Sandbox {
+                    self.spawn_sandbox_stop(id, spec, attempt);
+                }
+            }
+            KernelAction::RetireSandboxReceipts {
+                create_request_id,
+                delete_request_id,
+                ..
+            } => {
+                let receipt_store = Arc::clone(&self.receipt_store);
+                tokio::task::spawn_blocking(move || {
+                    let mut store = receipt_store.blocking_lock();
+                    let _ = store.ack(&create_request_id);
+                    let _ = store.ack(&delete_request_id);
+                });
             }
             KernelAction::SendExchange | KernelAction::EndGeneration { .. } => {}
         }
@@ -184,6 +242,970 @@ impl ObjectExecutorRuntime {
             });
         });
     }
+
+    fn spawn_sandbox_start(
+        &self,
+        id: String,
+        raw_spec: Value,
+        attempt: u64,
+        cancelled: Arc<AtomicBool>,
+    ) {
+        let coordinator = Arc::clone(&self.coordinator);
+        let receipt_store = Arc::clone(&self.receipt_store);
+        let physical_epoch = self.physical_epoch.clone();
+        let tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            let spec = match parse_sandbox_spec(&raw_spec) {
+                Ok(spec) => spec,
+                Err(reason) => {
+                    let _ = tx.send(KernelEvent::ExecutorFinished {
+                        id,
+                        attempt,
+                        outcome: ExecutorOutcome::Failed {
+                            cause: reason.to_string(),
+                            residue: FailureResidue::None,
+                            detail: None,
+                        },
+                    });
+                    return;
+                }
+            };
+            run_sandbox_start(
+                id,
+                spec,
+                attempt,
+                physical_epoch,
+                coordinator,
+                receipt_store,
+                cancelled,
+                tx,
+            )
+            .await;
+        });
+    }
+
+    fn spawn_sandbox_stop(&self, id: String, raw_spec: Value, attempt: u64) {
+        let coordinator = Arc::clone(&self.coordinator);
+        let receipt_store = Arc::clone(&self.receipt_store);
+        let physical_epoch = self.physical_epoch.clone();
+        let tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            let outcome = match parse_sandbox_spec(&raw_spec) {
+                Err(reason) => ExecutorOutcome::Failed {
+                    cause: reason.to_string(),
+                    residue: FailureResidue::Unknown,
+                    detail: None,
+                },
+                Ok(spec) => {
+                    run_sandbox_stop(spec, physical_epoch, coordinator, receipt_store).await
+                }
+            };
+            let _ = tx.send(KernelEvent::ExecutorFinished {
+                id,
+                attempt,
+                outcome,
+            });
+        });
+    }
+}
+
+/// Canonical create command JSON reconstructed from `HostSandboxObjectSpec` for `ReceiptStore`.
+fn canonical_create_input(spec: &HostSandboxObjectSpec) -> Value {
+    if let Some(input) = &spec.create_input {
+        return input.clone();
+    }
+    let mut obj = serde_json::json!({
+        "backendSessionId": spec.backend_session_id,
+        "environment": spec.environment.clone().unwrap_or_default(),
+        "imageDigest": spec.image_digest,
+        "incarnationId": spec.incarnation_id,
+        "leaseId": spec.lease_id,
+        "packageSnapshotId": spec.package_snapshot_id,
+        "policyIntent": spec.policy_intent,
+        "sandboxId": spec.sandbox_id,
+        "storage": {
+            "attachmentGeneration": spec.storage.attachment_generation,
+            "layoutDigest": spec.storage.layout_digest,
+            "scopeDigest": spec.storage.scope_digest,
+            "storageRef": spec.storage.storage_ref,
+            "targets": spec.storage.targets,
+        },
+    });
+    if let Some(bindings) = &spec.credential_bindings {
+        obj["credentialBindings"] = Value::Array(bindings.clone());
+    }
+    obj
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_sandbox_start(
+    id: String,
+    spec: HostSandboxObjectSpec,
+    attempt: u64,
+    physical_epoch: String,
+    coordinator: Arc<Mutex<EpochCoordinator>>,
+    receipt_store: Arc<Mutex<ReceiptStore>>,
+    cancelled: Arc<AtomicBool>,
+    tx: mpsc::UnboundedSender<KernelEvent>,
+) {
+    // R5: A new Epoch adopts no live Sandbox; inspect ReceiptStore for prior-Epoch Create recovery.
+    if spec.origin_physical_epoch != physical_epoch {
+        let create_req_id = spec.create_request_id.clone();
+        let store = Arc::clone(&receipt_store);
+        let looked_up = tokio::task::spawn_blocking(move || {
+            let guard = store.blocking_lock();
+            let (status, record) = guard.lookup_receipt(&create_req_id);
+            (status, record.and_then(|r| serde_json::to_value(r).ok()))
+        })
+        .await;
+        let (receipt_status, receipt_record) = match looked_up {
+            Ok(pair) => pair,
+            Err(_) => ("unknown", None),
+        };
+        let _ = tx.send(KernelEvent::ExecutorFinished {
+            id,
+            attempt,
+            outcome: ExecutorOutcome::Failed {
+                cause: "prior_epoch_receipt".to_string(),
+                residue: FailureResidue::None,
+                detail: Some(serde_json::json!({
+                    "receiptStatus": receipt_status,
+                    "receiptRecord": receipt_record,
+                    "receiptPhysicalEpoch": physical_epoch,
+                    "originPhysicalEpoch": spec.origin_physical_epoch,
+                    "createRequestId": spec.create_request_id,
+                    "incarnationId": spec.incarnation_id,
+                    "sandboxId": spec.sandbox_id,
+                })),
+            },
+        });
+        return;
+    }
+
+    let create_input = canonical_create_input(&spec);
+    let spec_for_create = spec.clone();
+    let epoch_for_create = physical_epoch.clone();
+    let coord_for_create = Arc::clone(&coordinator);
+    let store_for_create = Arc::clone(&receipt_store);
+    let cancelled_for_create = Arc::clone(&cancelled);
+
+    let create_step = tokio::task::spawn_blocking(move || -> Result<CreateOutcome, &'static str> {
+        let admission = {
+            let mut store = store_for_create.blocking_lock();
+            store
+                .admit(
+                    &spec_for_create.create_request_id,
+                    &spec_for_create.origin_physical_epoch,
+                    &create_input,
+                )
+                .map_err(|_| "sandbox Create admission refused")?
+        };
+        match admission {
+            CreateAdmission::Replay(outcome) => Ok(outcome),
+            CreateAdmission::First => {
+                if cancelled_for_create.load(Ordering::SeqCst) {
+                    let outcome = create_failure(StorageEvidence::NotTouched, None)?;
+                    let store = store_for_create.blocking_lock();
+                    let _ = store.settle(&spec_for_create.create_request_id, outcome.clone());
+                    return Ok(outcome);
+                }
+                let outcome = {
+                    let mut coord = coord_for_create.blocking_lock();
+                    execute_sandbox_create(&mut coord, &spec_for_create, &create_input, &epoch_for_create)?
+                };
+                {
+                    let store = store_for_create.blocking_lock();
+                    store
+                        .settle(&spec_for_create.create_request_id, outcome.clone())
+                        .map_err(|_| "sandbox Create receipt settlement unavailable")?;
+                }
+                Ok(outcome)
+            }
+        }
+    })
+    .await;
+
+    let outcome = match create_step {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(reason)) => {
+            let _ = tx.send(KernelEvent::ExecutorFinished {
+                id,
+                attempt,
+                outcome: ExecutorOutcome::Unknown {
+                    what: reason.to_string(),
+                    inspection: "required".to_string(),
+                    detail: None,
+                },
+            });
+            return;
+        }
+        Err(_) => {
+            let _ = tx.send(KernelEvent::ExecutorFinished {
+                id,
+                attempt,
+                outcome: ExecutorOutcome::Unknown {
+                    what: "sandbox create worker panicked".to_string(),
+                    inspection: "required".to_string(),
+                    detail: None,
+                },
+            });
+            return;
+        }
+    };
+
+    let outcome_digest = match outcome {
+        CreateOutcome::EffectFailed {
+            storage_evidence,
+            outcome_digest,
+        } => {
+            let residue = match storage_evidence {
+                StorageEvidence::Unusable => FailureResidue::Unknown,
+                StorageEvidence::NotTouched
+                | StorageEvidence::PriorAvailable
+                | StorageEvidence::DetachedAvailable => FailureResidue::None,
+            };
+            let _ = tx.send(KernelEvent::ExecutorFinished {
+                id,
+                attempt,
+                outcome: ExecutorOutcome::Failed {
+                    cause: "effect_failed".to_string(),
+                    residue,
+                    detail: Some(serde_json::json!({
+                        "failureCode": "effect_failed",
+                        "storageEvidence": storage_evidence,
+                        "outcomeDigest": outcome_digest,
+                        "receiptPhysicalEpoch": physical_epoch,
+                        "createRequestId": spec.create_request_id,
+                        "incarnationId": spec.incarnation_id,
+                        "sandboxId": spec.sandbox_id,
+                    })),
+                },
+            });
+            return;
+        }
+        CreateOutcome::Created { outcome_digest } => outcome_digest,
+    };
+
+    // Report settled Create immediately in Attempting.facts while opening the Worker Shim bridge.
+    let _ = tx.send(KernelEvent::ExecutorProgress {
+        id: id.clone(),
+        attempt,
+        step: Some("bridge_open".to_string()),
+        progress: None,
+        facts: Some(serde_json::json!({
+            "state": "created",
+            "outcomeDigest": outcome_digest,
+            "receiptPhysicalEpoch": physical_epoch,
+            "createRequestId": spec.create_request_id,
+            "incarnationId": spec.incarnation_id,
+            "sandboxId": spec.sandbox_id,
+            "bridgeOpen": false,
+        })),
+    });
+
+    if cancelled.load(Ordering::SeqCst) {
+        let _ = tx.send(KernelEvent::ExecutorFinished {
+            id,
+            attempt,
+            outcome: ExecutorOutcome::Failed {
+                cause: "cancelled_after_create".to_string(),
+                residue: FailureResidue::Present,
+                detail: Some(serde_json::json!({
+                    "state": "created",
+                    "outcomeDigest": outcome_digest,
+                    "receiptPhysicalEpoch": physical_epoch,
+                    "createRequestId": spec.create_request_id,
+                    "incarnationId": spec.incarnation_id,
+                    "sandboxId": spec.sandbox_id,
+                    "bridgeOpen": false,
+                })),
+            },
+        });
+        return;
+    }
+
+    // Fold Worker Shim bridge open into the standing Sandbox object (compare.md Corrections 1 & 4, R10).
+    let spec_for_bridge = spec.clone();
+    let coord_for_bridge = Arc::clone(&coordinator);
+    let bridge_res = tokio::task::spawn_blocking(move || -> Result<bool, &'static str> {
+        let mut coord = coord_for_bridge.blocking_lock();
+        if coord.has_live_incarnation_bridge(&spec_for_bridge.incarnation_id) {
+            return Ok(true);
+        }
+        let reference = coord
+            .can_start_incarnation_bridge(&spec_for_bridge.incarnation_id)
+            .then(|| {
+                coord
+                    .prove_incarnation(
+                        &spec_for_bridge.incarnation_id,
+                        Some(spec_for_bridge.storage.attachment_generation),
+                    )
+                    .ok()
+            })
+            .flatten();
+        let Some(sandbox) = reference else {
+            return Ok(false);
+        };
+        let open_req_id = spec_for_bridge
+            .bridge_open_request_id
+            .clone()
+            .unwrap_or_else(|| spec_for_bridge.create_request_id.clone());
+        let sandbox_name = sandbox.name.clone();
+        let request = LifecycleEffectRequest::new(
+            &open_req_id,
+            &spec_for_bridge.sandbox_integration_binding_ref,
+            &sandbox_name,
+            LifecycleEffectKind::OpenBridge,
+        );
+        let bootstrap = WorkerBootstrapRequest {
+            sandbox_id: sandbox_name,
+            request_id: open_req_id,
+            sandbox_integration_binding_ref: spec_for_bridge
+                .sandbox_integration_binding_ref
+                .clone(),
+            sandbox_binding_ref: spec_for_bridge.sandbox_binding_ref.clone(),
+        };
+        let output = coord.execute_incarnation_bridge(
+            &spec_for_bridge.incarnation_id,
+            &request,
+            Some(bootstrap),
+        )?;
+        Ok(output.state == "open")
+    })
+    .await;
+
+    match bridge_res {
+        Ok(Ok(true)) => {
+            let _ = tx.send(KernelEvent::ExecutorRunning {
+                id,
+                attempt,
+                facts: serde_json::json!({
+                    "state": "open",
+                    "createState": "created",
+                    "outcomeDigest": outcome_digest,
+                    "receiptPhysicalEpoch": physical_epoch,
+                    "createRequestId": spec.create_request_id,
+                    "incarnationId": spec.incarnation_id,
+                    "sandboxId": spec.sandbox_id,
+                    "bridgeOpen": true,
+                    "accepted": true,
+                    "integrationReady": true,
+                }),
+            });
+        }
+        _ => {
+            // Sandbox was created even though bridge open failed: report residue=Present so Core sends want=Absent.
+            let _ = tx.send(KernelEvent::ExecutorFinished {
+                id,
+                attempt,
+                outcome: ExecutorOutcome::Failed {
+                    cause: "bridge_open_failed".to_string(),
+                    residue: FailureResidue::Present,
+                    detail: Some(serde_json::json!({
+                        "state": "created",
+                        "outcomeDigest": outcome_digest,
+                        "receiptPhysicalEpoch": physical_epoch,
+                        "createRequestId": spec.create_request_id,
+                        "incarnationId": spec.incarnation_id,
+                        "sandboxId": spec.sandbox_id,
+                        "bridgeOpen": false,
+                        "accepted": false,
+                        "integrationReady": false,
+                        "bridgeState": "binding-conflict",
+                    })),
+                },
+            });
+        }
+    }
+}
+
+async fn run_sandbox_stop(
+    spec: HostSandboxObjectSpec,
+    physical_epoch: String,
+    coordinator: Arc<Mutex<EpochCoordinator>>,
+    receipt_store: Arc<Mutex<ReceiptStore>>,
+) -> ExecutorOutcome {
+    if spec.origin_physical_epoch != physical_epoch {
+        return ExecutorOutcome::Absent {
+            proof: HostObjectAbsenceProof::EpochReplacement {
+                origin_physical_epoch: spec.origin_physical_epoch,
+                observing_physical_epoch: physical_epoch.clone(),
+                fence_ref: physical_epoch,
+            },
+        };
+    }
+
+    let addr_input = serde_json::json!({
+        "backendSessionId": spec.backend_session_id,
+        "incarnationId": spec.incarnation_id,
+        "packageSnapshotId": spec.package_snapshot_id,
+        "sandboxId": spec.sandbox_id,
+    });
+    let Some((_, locator)) = openshell_address::command_address(&addr_input) else {
+        return ExecutorOutcome::Failed {
+            cause: "effect_failed".to_string(),
+            residue: FailureResidue::Unknown,
+            detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
+        };
+    };
+
+    // Step 1: Close Worker Shim bridge if open (folded into Sandbox teardown, compare.md Correction 1).
+    {
+        let spec_clone = spec.clone();
+        let coord = Arc::clone(&coordinator);
+        let loc = locator.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut guard = coord.blocking_lock();
+            if guard.has_live_incarnation_bridge(&spec_clone.incarnation_id)
+                && guard
+                    .prove_incarnation(
+                        &spec_clone.incarnation_id,
+                        Some(spec_clone.storage.attachment_generation),
+                    )
+                    .is_ok_and(|sandbox| sandbox.name == loc)
+            {
+                let close_req_id = spec_clone
+                    .bridge_close_request_id
+                    .as_deref()
+                    .unwrap_or(&spec_clone.delete_request_id);
+                let request = LifecycleEffectRequest::new(
+                    close_req_id,
+                    &spec_clone.lease_id,
+                    &loc,
+                    LifecycleEffectKind::CloseBridge,
+                );
+                let _ = guard.execute_incarnation_bridge(
+                    &spec_clone.incarnation_id,
+                    &request,
+                    None,
+                );
+            }
+        })
+        .await;
+    }
+
+    // Step 2: Check durable Stop replay or admit Stop in ReceiptStore (R5 unchanged format).
+    let replay_or_admit = {
+        let spec_clone = spec.clone();
+        let epoch_clone = physical_epoch.clone();
+        let coord = Arc::clone(&coordinator);
+        let store = Arc::clone(&receipt_store);
+        tokio::task::spawn_blocking(move || -> Result<Option<StopAdmission>, &'static str> {
+            let mut store_guard = store.blocking_lock();
+            if let Some(existing) = store_guard
+                .lookup_stop_replay(
+                    &spec_clone.delete_request_id,
+                    &epoch_clone,
+                    &spec_clone.sandbox_id,
+                    &spec_clone.incarnation_id,
+                )
+                .map_err(|_| "sandbox Stop receipt lookup refused")?
+            {
+                return Ok(Some(existing));
+            }
+            let storage = {
+                let coord_guard = coord.blocking_lock();
+                coord_guard
+                    .stopped_storage(&spec_clone.incarnation_id, &epoch_clone)
+                    .or_else(|| {
+                        coord_guard.admitted_storage(&spec_clone.incarnation_id, &epoch_clone)
+                    })
+                    .cloned()
+            };
+            if let Some(storage) = storage {
+                let admitted = store_guard
+                    .admit_stop(
+                        &spec_clone.delete_request_id,
+                        &epoch_clone,
+                        &spec_clone.sandbox_id,
+                        &spec_clone.incarnation_id,
+                        &storage.storage_ref,
+                        &storage.scope_digest,
+                        storage.attachment_generation,
+                    )
+                    .map_err(|_| "sandbox Stop admission refused")?;
+                return Ok(Some(admitted));
+            }
+            Ok(None)
+        })
+        .await
+    };
+
+    let stop_admission = match replay_or_admit {
+        Ok(Ok(Some(StopAdmission::Replay {
+            storage_ref,
+            scope_digest,
+            attachment_generation,
+            ..
+        }))) => {
+            return ExecutorOutcome::Absent {
+                proof: HostObjectAbsenceProof::ExactStop {
+                    incarnation_id: spec.incarnation_id,
+                    sandbox_id: spec.sandbox_id,
+                    origin_physical_epoch: physical_epoch.clone(),
+                    observing_physical_epoch: physical_epoch,
+                    writer_observation: stopped_writer_projection(
+                        &storage_ref,
+                        &scope_digest,
+                        attachment_generation,
+                    ),
+                    resource_summary: None,
+                },
+            };
+        }
+        Ok(Ok(admission)) => admission,
+        Ok(Err(reason)) => {
+            return ExecutorOutcome::Unknown {
+                what: reason.to_string(),
+                inspection: "epoch_replacement_required".to_string(),
+                detail: None,
+            };
+        }
+        Err(_) => {
+            return ExecutorOutcome::Unknown {
+                what: "sandbox stop admission panicked".to_string(),
+                inspection: "epoch_replacement_required".to_string(),
+                detail: None,
+            };
+        }
+    };
+
+    // Step 3: Execute physical stop with bounded retry if stop-pending (never blocking owner loop).
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let spec_clone = spec.clone();
+        let epoch_clone = physical_epoch.clone();
+        let loc = locator.clone();
+        let coord = Arc::clone(&coordinator);
+        let store = Arc::clone(&receipt_store);
+        let settle_needed = matches!(stop_admission, Some(StopAdmission::First | StopAdmission::InFlight));
+
+        enum StopStep {
+            Deleted {
+                writer_observation: Value,
+                resource_summary: Option<Value>,
+            },
+            Pending,
+            Refused,
+            EpochFault,
+            SettleError,
+        }
+
+        let step = tokio::task::spawn_blocking(move || -> StopStep {
+            let (stopped_storage, resource_summary) = {
+                let mut coord_guard = coord.blocking_lock();
+                match coord_guard.stop_incarnation(
+                    &spec_clone.incarnation_id,
+                    &spec_clone.origin_physical_epoch,
+                    &loc,
+                ) {
+                    Ok(proof) if proof.state == "deleted" => {
+                        let storage = coord_guard
+                            .stopped_storage(
+                                &spec_clone.incarnation_id,
+                                &spec_clone.origin_physical_epoch,
+                            )
+                            .cloned();
+                        (storage, proof.resource_summary)
+                    }
+                    Ok(_) => return StopStep::Pending,
+                    Err(StopIncarnationError::Refused) => return StopStep::Refused,
+                    Err(StopIncarnationError::Epoch(_)) => return StopStep::EpochFault,
+                }
+            };
+            let Some(storage) = stopped_storage else {
+                return StopStep::Pending;
+            };
+            let writer_observation = stopped_writer_projection(
+                &storage.storage_ref,
+                &storage.scope_digest,
+                storage.attachment_generation,
+            );
+            let proof_json = serde_json::json!({
+                "state": "deleted",
+                "proofKind": "exact",
+                "sandboxId": spec_clone.sandbox_id,
+                "incarnationId": spec_clone.incarnation_id,
+                "originPhysicalEpoch": spec_clone.origin_physical_epoch,
+                "observingPhysicalEpoch": epoch_clone,
+                "writerObservation": writer_observation,
+            });
+            if settle_needed {
+                let store_guard = store.blocking_lock();
+                let settled = receipt_store::stop_outcome_digest(&proof_json)
+                    .and_then(|digest| store_guard.settle_stop(&spec_clone.delete_request_id, &digest));
+                if settled.is_err() {
+                    return StopStep::SettleError;
+                }
+            }
+            StopStep::Deleted {
+                writer_observation,
+                resource_summary,
+            }
+        })
+        .await;
+
+        match step {
+            Ok(StopStep::Deleted {
+                writer_observation,
+                resource_summary,
+            }) => {
+                return ExecutorOutcome::Absent {
+                    proof: HostObjectAbsenceProof::ExactStop {
+                        incarnation_id: spec.incarnation_id,
+                        sandbox_id: spec.sandbox_id,
+                        origin_physical_epoch: spec.origin_physical_epoch,
+                        observing_physical_epoch: physical_epoch,
+                        writer_observation,
+                        resource_summary,
+                    },
+                };
+            }
+            Ok(StopStep::Pending) => {
+                if Instant::now() >= deadline {
+                    return ExecutorOutcome::Unknown {
+                        what: "sandbox_stop_pending_deadline".to_string(),
+                        inspection: "epoch_replacement_required".to_string(),
+                        detail: None,
+                    };
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Ok(StopStep::Refused) => {
+                return ExecutorOutcome::Failed {
+                    cause: "effect_failed".to_string(),
+                    residue: FailureResidue::Unknown,
+                    detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
+                };
+            }
+            Ok(StopStep::EpochFault) => {
+                return ExecutorOutcome::Unknown {
+                    what: "sandbox_stop_epoch_fault".to_string(),
+                    inspection: "epoch_replacement_required".to_string(),
+                    detail: None,
+                };
+            }
+            Ok(StopStep::SettleError) | Err(_) => {
+                return ExecutorOutcome::Unknown {
+                    what: "sandbox_stop_receipt_settlement_unavailable".to_string(),
+                    inspection: "epoch_replacement_required".to_string(),
+                    detail: None,
+                };
+            }
+        }
+    }
+}
+
+/// Parses bounded non-secret environment variables for Sandbox creation.
+pub(crate) fn parse_sandbox_environment(
+    value: Option<&Value>,
+) -> Result<HashMap<String, String>, &'static str> {
+    let Some(value) = value else {
+        return Ok(HashMap::new());
+    };
+    let object = value.as_object().ok_or("sandbox environment invalid")?;
+    if object.len() > 128 {
+        return Err("sandbox environment invalid");
+    }
+    let mut environment = HashMap::with_capacity(object.len());
+    for (name, value) in object {
+        if name.is_empty() || name.len() > 256 {
+            return Err("sandbox environment invalid");
+        }
+        let mut bytes = name.bytes();
+        let first = bytes.next().ok_or("sandbox environment invalid")?;
+        if !(first.is_ascii_alphabetic() || first == b'_')
+            || !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return Err("sandbox environment invalid");
+        }
+        let value = value
+            .as_str()
+            .filter(|value| value.len() <= 65_536 && !value.contains('\0'))
+            .ok_or("sandbox environment invalid")?;
+        environment.insert(name.clone(), value.to_string());
+    }
+    Ok(environment)
+}
+
+/// Parses one Core-owned storage association without admitting host paths.
+pub(crate) fn parse_storage_attachment(
+    value: Option<&Value>,
+) -> Result<StorageAttachmentRequest, &'static str> {
+    let object = value
+        .and_then(Value::as_object)
+        .filter(|object| {
+            object.len() == 5
+                && [
+                    "storageRef",
+                    "scopeDigest",
+                    "attachmentGeneration",
+                    "layoutDigest",
+                    "targets",
+                ]
+                .iter()
+                .all(|key| object.contains_key(*key))
+        })
+        .ok_or("sandbox storage attachment invalid")?;
+    let string = |name| {
+        object
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
+            .map(str::to_string)
+            .ok_or("sandbox storage attachment invalid")
+    };
+    let targets = object
+        .get("targets")
+        .and_then(Value::as_array)
+        .filter(|targets| !targets.is_empty() && targets.len() <= 32)
+        .ok_or("sandbox storage targets invalid")?
+        .iter()
+        .map(|target| {
+            let target = target
+                .as_object()
+                .filter(|target| {
+                    target.len() == 2
+                        && target.contains_key("target")
+                        && target.contains_key("volumeRef")
+                })
+                .ok_or("sandbox storage target invalid")?;
+            Ok(StorageTargetBinding {
+                target: target
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .ok_or("sandbox storage target invalid")?
+                    .to_string(),
+                volume_ref: target
+                    .get("volumeRef")
+                    .and_then(Value::as_str)
+                    .ok_or("sandbox storage target invalid")?
+                    .to_string(),
+            })
+        })
+        .collect::<Result<Vec<_>, &'static str>>()?;
+    Ok(StorageAttachmentRequest {
+        storage_ref: string("storageRef")?,
+        scope_digest: string("scopeDigest")?,
+        attachment_generation: object
+            .get("attachmentGeneration")
+            .and_then(Value::as_u64)
+            .filter(|generation| *generation > 0 && *generation <= 9_007_199_254_740_991)
+            .ok_or("sandbox storage attachment generation invalid")?,
+        layout_digest: string("layoutDigest")?,
+        targets,
+    })
+}
+
+/// Requires every retained mount target to be writable under the admitted policy.
+pub(crate) fn storage_targets_allowed(
+    policy: &SandboxPolicy,
+    storage: &StorageAttachmentRequest,
+) -> bool {
+    policy.filesystem.as_ref().is_some_and(|filesystem| {
+        storage.targets.iter().all(|binding| {
+            filesystem
+                .read_write
+                .iter()
+                .any(|grant| Path::new(&binding.target).starts_with(grant))
+        })
+    })
+}
+
+/// Projects writer absence independently from initialized or readable retained bytes.
+fn stopped_writer_projection(storage_ref: &str, scope_digest: &str, generation: u64) -> Value {
+    serde_json::json!({
+        "state": "detached",
+        "storageRef": storage_ref,
+        "scopeDigest": scope_digest,
+        "attachmentGeneration": generation,
+    })
+}
+
+/// Canonicalizes all observed targets, including retained inactive targets.
+fn create_storage_outcome(
+    storage: &StorageAttachmentRequest,
+    generation: u64,
+    inspection: &Value,
+) -> Value {
+    let mut targets = inspection["targets"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    targets.sort_by(|left, right| {
+        left["target"]
+            .as_str()
+            .unwrap_or_default()
+            .encode_utf16()
+            .cmp(right["target"].as_str().unwrap_or_default().encode_utf16())
+    });
+    serde_json::json!({
+        "storageRef": storage.storage_ref,
+        "attachmentGeneration": generation,
+        "scopeDigest": inspection["scopeDigest"],
+        "layoutDigest": inspection["layoutDigest"],
+        "targets": targets,
+    })
+}
+
+/// Commits the identity of the complete local failure evidence without retaining its target array.
+fn create_failure(
+    evidence: StorageEvidence,
+    storage: Option<Value>,
+) -> Result<CreateOutcome, &'static str> {
+    let mut evidence_body = serde_json::to_value(evidence).expect("closed storage evidence tag");
+    if let Some(storage) = storage {
+        evidence_body["storage"] = storage;
+    }
+    Ok(CreateOutcome::EffectFailed {
+        storage_evidence: evidence,
+        outcome_digest: outcome_digest(&serde_json::json!({
+            "failureCode": "effect_failed",
+            "storageEvidence": evidence_body,
+        }))?,
+    })
+}
+
+/// Classifies a no-Sandbox outcome from exact physical Volume evidence.
+fn inspect_create_failure(
+    coordinator: &EpochCoordinator,
+    sandbox_id: &str,
+    storage: &StorageAttachmentRequest,
+) -> Result<CreateOutcome, &'static str> {
+    if !coordinator.has_no_live_sandbox(sandbox_id) {
+        return create_failure(StorageEvidence::Unusable, None);
+    }
+    let generation = storage.attachment_generation;
+    let inspection = coordinator.inspect_storage(&storage.storage_ref, generation);
+    let state = inspection["state"].as_str();
+    if generation == 1 && state == Some("missing") {
+        return create_failure(StorageEvidence::NotTouched, None);
+    }
+    if state == Some("available")
+        && inspection["attachment"].is_null()
+        && inspection["scopeDigest"] == storage.scope_digest
+        && inspection["layoutDigest"] == storage.layout_digest
+        && inspection["targets"].as_array().is_some_and(|targets| {
+            storage.targets.iter().all(|expected| {
+                targets.iter().any(|target| {
+                    target["target"] == expected.target
+                        && target["volumeRef"] == expected.volume_ref
+                        && target["initialized"] == true
+                })
+            })
+        })
+    {
+        return create_failure(
+            StorageEvidence::DetachedAvailable,
+            Some(create_storage_outcome(storage, generation, &inspection)),
+        );
+    }
+    if generation > 1 && state == Some("conflicted") {
+        let prior = coordinator.inspect_storage(&storage.storage_ref, generation - 1);
+        if prior["state"] == "available"
+            && prior["attachment"].is_null()
+            && prior["scopeDigest"] == storage.scope_digest
+        {
+            return create_failure(
+                StorageEvidence::PriorAvailable,
+                Some(create_storage_outcome(storage, generation - 1, &prior)),
+            );
+        }
+    }
+    create_failure(StorageEvidence::Unusable, None)
+}
+
+/// Enters the Create owners after pure parsing, with a typed definite or uncertain outcome.
+fn execute_sandbox_create(
+    coordinator: &mut EpochCoordinator,
+    spec: &HostSandboxObjectSpec,
+    input: &Value,
+    expected_epoch: &str,
+) -> Result<CreateOutcome, &'static str> {
+    let parsed = (|| {
+        let (_, name) = openshell_address::command_address(input).ok_or("sandbox address invalid")?;
+        if spec.origin_physical_epoch != expected_epoch
+            || expected_epoch != coordinator.physical_epoch()
+        {
+            return Err("sandbox Create scope invalid");
+        }
+        let request = LifecycleEffectRequest::new(
+            &spec.create_request_id,
+            &spec.lease_id,
+            &name,
+            LifecycleEffectKind::CreateSandbox,
+        );
+        let sandbox_spec = SandboxSpec {
+            image: Some(spec.image_digest.clone()),
+            labels: HashMap::new(),
+            environment: parse_sandbox_environment(input.get("environment"))?,
+            providers: Vec::new(),
+            gpu: false,
+            ..Default::default()
+        };
+        let credentials = credential_carrier::parse_bindings(input.get("credentialBindings"))?;
+        let policy = render_sandbox_policy(&spec.policy_intent)?;
+        let storage = parse_storage_attachment(input.get("storage"))?;
+        if !storage_targets_allowed(&policy, &storage) {
+            return Err("sandbox storage targets not writable by policy");
+        }
+        Ok((name, request, sandbox_spec, credentials, policy, storage))
+    })();
+    let Ok((name, request, sandbox_spec, credentials, policy, storage)) = parsed else {
+        return create_failure(StorageEvidence::NotTouched, None);
+    };
+    let sandbox_id = name.as_str();
+    if coordinator
+        .reserve_incarnation(&spec.incarnation_id, &request, &storage)
+        .is_err()
+    {
+        return create_failure(StorageEvidence::NotTouched, None);
+    }
+    let mut mounts = match coordinator.prepare_storage(sandbox_id, &spec.image_digest, &storage) {
+        Ok(mounts) => mounts,
+        Err("persistent storage seed cleanup uncertain") => {
+            return Err("persistent storage seed cleanup uncertain");
+        }
+        Err(_) => {
+            coordinator.retire_unmaterialized_incarnation(&request);
+            return inspect_create_failure(coordinator, sandbox_id, &storage);
+        }
+    };
+    if coordinator
+        .prepare_credentials(sandbox_id, &spec.image_digest, credentials, &mut mounts)
+        .is_err()
+    {
+        if coordinator
+            .release_unsubmitted_storage(sandbox_id, &storage)
+            .is_err()
+        {
+            return create_failure(StorageEvidence::Unusable, None);
+        }
+        coordinator.retire_unmaterialized_incarnation(&request);
+        return inspect_create_failure(coordinator, sandbox_id, &storage);
+    }
+    if let ReservedCreate::Rejected =
+        coordinator.create_reserved_incarnation(&request, sandbox_spec, policy, &mounts)?
+    {
+        return inspect_create_failure(coordinator, sandbox_id, &storage);
+    }
+    let inspection =
+        coordinator.inspect_storage(&storage.storage_ref, storage.attachment_generation);
+    if inspection["state"] != "attached"
+        || inspection["attachment"]["sandboxId"] != sandbox_id
+        || inspection["scopeDigest"] != storage.scope_digest
+        || inspection["layoutDigest"] != storage.layout_digest
+    {
+        return Err("sandbox storage attachment proof unavailable");
+    }
+    let result = serde_json::json!({
+        "sandboxId": spec.sandbox_id,
+        "state": "created",
+        "storage": create_storage_outcome(&storage, storage.attachment_generation, &inspection),
+    });
+    Ok(CreateOutcome::Created {
+        outcome_digest: outcome_digest(&result)?,
+    })
 }
 
 async fn run_image_acquire(

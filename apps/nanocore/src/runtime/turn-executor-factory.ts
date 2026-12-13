@@ -260,6 +260,11 @@ import {
   requireStoredNanoHostPhysicalEpoch,
 } from './nanohost-runtime-target.js';
 import {
+  executeTurnSandboxObject,
+  isTurnSandboxObjectOperation,
+  recoverTurnSandboxCleanup,
+} from './nanohost-sandbox-objects.js';
+import {
   NanoHostEffectNotEnqueuedError,
   type NanoHostSessionDispatch,
   type NanoHostSessionEffectRequest,
@@ -1280,7 +1285,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   private readonly harnessHandleCloseOwners = new Map<string, NanoHostHarnessHandleCloseOwner>();
   private readonly cleanupRecoveryResults = new Map<
     string,
-    ReturnType<NonNullable<NanoHostSessionDispatch['expectResultOnly']>>
+    Promise<{ readonly kind: 'bridge.close' | 'sandbox.delete'; readonly result: unknown }>
   >();
   /** Borrows only the live claim's dispatch right during the existing idle-owner join. */
   private readonly liveClaimedCleanup = new Map<
@@ -4183,8 +4188,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       return;
     }
     if (selection.action === 'result-only') {
-      if (!this.sessionDispatch?.expectResultOnly)
-        throw new Error('NanoHost result-only cleanup dispatcher is unavailable.');
+      if (!this.sessionDispatch?.objectExchange)
+        throw new Error('NanoHost object exchange is unavailable for cleanup recovery.');
       const row = this.coreDb.sqlite
         .prepare(`SELECT schema_version AS schemaVersion,
         parent_step_id AS parentStepId, control_json AS controlJson,
@@ -4222,37 +4227,34 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           span: { ...JSON.parse(row.spanJson), endTimeUnixNano: null, status: { code: 'UNSET' } },
         })
       );
-      const result = this.sessionDispatch.expectResultOnly([
-        {
-          kind: operation,
-          originPhysicalEpoch,
-          requestId: intent.carriage.requestId,
-          ...(operation === 'sandbox.delete' ? { idleDeleteReceiptRequired: true as const } : {}),
-          consumeResult: async (value) => {
-            if (
-              operation === 'sandbox.delete' &&
-              value.failureCode !== 'effect_failed' &&
-              (value.state !== 'deleted' ||
-                value.proofKind !== 'exact' ||
-                value.originPhysicalEpoch !== originPhysicalEpoch ||
-                value.observingPhysicalEpoch !== originPhysicalEpoch ||
-                value.incarnationId !==
-                  nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId) ||
-                value.sandboxId !== value.incarnationId)
-            )
-              throw new Error(
-                'Retained Sandbox delete result disagrees with its original binding.'
-              );
-            if (operation === 'sandbox.delete') return;
-            const { resourceSummary: _diagnostic, stagingPath: _temporary, ...core } = value;
-            await this.settleIdleCleanupJournal(
-              intent,
-              value.failureCode === 'effect_failed' ? 'failed' : 'completed',
-              commandInputHash(core)
-            );
-          },
+      const result = recoverTurnSandboxCleanup(this.sessionDispatch.objectExchange, {
+        identity,
+        operation,
+        originPhysicalEpoch,
+        deleteRequestId: intent.carriage.requestId,
+        ...(operation === 'sandbox.delete' ? { idleDeleteReceiptRequired: true as const } : {}),
+        consumeResult: async (value) => {
+          if (
+            operation === 'sandbox.delete' &&
+            value.failureCode !== 'effect_failed' &&
+            (value.state !== 'deleted' ||
+              value.proofKind !== 'exact' ||
+              value.originPhysicalEpoch !== originPhysicalEpoch ||
+              value.observingPhysicalEpoch !== originPhysicalEpoch ||
+              value.incarnationId !==
+                nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId) ||
+              value.sandboxId !== value.incarnationId)
+          )
+            throw new Error('Retained Sandbox delete result disagrees with its original binding.');
+          if (operation === 'sandbox.delete') return;
+          const { resourceSummary: _diagnostic, stagingPath: _temporary, ...core } = value;
+          await this.settleIdleCleanupJournal(
+            intent,
+            value.failureCode === 'effect_failed' ? 'failed' : 'completed',
+            commandInputHash(core)
+          );
         },
-      ]);
+      });
       this.cleanupRecoveryResults.set(identity.packageSnapshotId, result);
       void result
         .then(
@@ -6797,6 +6799,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       }
       const sandboxResult = await this.effect(identity, attemptId, 'sandbox.create', createInput, {
         journal: outbox,
+        createBinding: {
+          sandboxBindingRef,
+          sandboxIntegrationBindingRef: `integration-binding-${createHash('sha256')
+            .update(`${incarnationId}\0${attemptId}`)
+            .digest('hex')
+            .slice(0, 24)}`,
+        },
         attachment: () =>
           this.storageAttachmentAdmission(
             identity,
@@ -9881,6 +9890,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       | {
           readonly journal: ExecutionJournalIntent;
           readonly attachment: () => AdmittedWorkerStorageAttachment | undefined;
+          readonly createBinding?: {
+            readonly sandboxBindingRef: string;
+            readonly sandboxIntegrationBindingRef: string;
+          };
         },
     signal?: AbortSignal,
     predecessor?: ExecutionCandidate,
@@ -10406,7 +10419,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               await executeTurnImageObject(
                 this.sessionDispatch.objectExchange,
                 operation,
-                request.requestId!,
+                request.requestId,
                 carriage,
                 {
                   authorize: async () => {
@@ -10417,20 +10430,40 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 }
               )
             )
-          : requireNanoHostResultObject(
-              await this.sessionDispatch.effect({
-                ...request,
-                input: carriage,
-                ...(cleanupCarriage ? { cleanupCarriage } : {}),
-                ...(!workspaceScope && operation === 'sandbox.delete'
-                  ? { idleDeleteReceiptRequired: true }
-                  : {}),
-                signal: effectSignal,
-                beforeDelivery,
-                consumeResult,
-                deliveryDeadlineUnixMs: Math.min(deadlineUnixMs, grantDeadlineUnixMs ?? Infinity),
-              })
-            );
+          : isTurnSandboxObjectOperation(operation)
+            ? requireNanoHostResultObject(
+                await executeTurnSandboxObject(this.sessionDispatch.objectExchange, operation, {
+                  identity,
+                  attemptId,
+                  originPhysicalEpoch,
+                  requestId: request.requestId,
+                  carriage,
+                  ...(preparedCreate?.createBinding
+                    ? { createBinding: preparedCreate.createBinding }
+                    : {}),
+                  ...(!workspaceScope && operation === 'sandbox.delete'
+                    ? { idleDeleteReceiptRequired: true as const }
+                    : {}),
+                  authorize: async () => {
+                    const check = await beforeDelivery();
+                    check();
+                  },
+                  consumeResult,
+                  signal: effectSignal,
+                })
+              )
+            : requireNanoHostResultObject(
+                await this.sessionDispatch.effect({
+                  kind: operation,
+                  requestId: request.requestId,
+                  input: carriage,
+                  ...(cleanupCarriage ? { cleanupCarriage } : {}),
+                  signal: effectSignal,
+                  beforeDelivery,
+                  consumeResult,
+                  deliveryDeadlineUnixMs: Math.min(deadlineUnixMs, grantDeadlineUnixMs ?? Infinity),
+                })
+              );
       // Explicit physical peers can return directly; the production dispatcher awaits this same consumer before ACK.
       await consumeResult(result);
       checkDeleteResult(result);
@@ -10494,7 +10527,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     identity: WorkerGovernanceBackendSessionIdentity,
     originPhysicalEpoch: string
   ) {
-    if (!this.sessionDispatch?.expectResultOnly) {
+    if (!this.sessionDispatch?.objectExchange) {
       return null;
     }
     requireStoredNanoHostPhysicalEpoch(originPhysicalEpoch);
@@ -10504,21 +10537,23 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       sandboxId: nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId),
     };
     if (requireSchedulerExecutionAttempt(this.coreDb, attemptId).phase === 'closed') return null;
-    return this.sessionDispatch.expectResultOnly(
-      (['bridge.close', 'sandbox.delete'] as const).map((operation) => {
-        const request = createNanoHostMemberEffectRequest(
-          identity,
-          attemptId,
-          operation,
-          cleanupInput,
-          () =>
-            this.readNanoHost((native) =>
-              readNanoHostCreatorForMember(native, identity.backendSessionId, attemptId)
-            )
-        );
-        return { kind: operation, originPhysicalEpoch, requestId: request.requestId! };
-      })
+    const deleteOp = 'sandbox.delete' as const;
+    const request = createNanoHostMemberEffectRequest(
+      identity,
+      attemptId,
+      deleteOp,
+      cleanupInput,
+      () =>
+        this.readNanoHost((native) =>
+          readNanoHostCreatorForMember(native, identity.backendSessionId, attemptId)
+        )
     );
+    return recoverTurnSandboxCleanup(this.sessionDispatch.objectExchange, {
+      identity,
+      operation: deleteOp,
+      originPhysicalEpoch,
+      deleteRequestId: request.requestId,
+    });
   }
 
   /** Reads the Sandbox of this exact backend incarnation; another binding cannot select its cleanup. */

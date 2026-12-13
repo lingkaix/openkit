@@ -1,19 +1,47 @@
 import { createHash } from 'node:crypto';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { compareCodeUnits, nanoHostIncarnationIdFromBackendSessionId } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
 import { commandInputHash } from '../storage/control-store-input.js';
-import type {
-  NanoHostEffectOperation,
-  NanoHostSessionEffectRequest,
-} from './nanohost-session-dispatch.js';
+import type { NanoHostEffectOperation } from './nanohost-session-dispatch.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
+
+/** Standing Sandbox lifecycle operations owned by the `sandbox` object (compare.md Correction 1). */
+export const NANOHOST_SANDBOX_OBJECT_OPERATIONS = [
+  'sandbox.create',
+  'bridge.open',
+  'bridge.close',
+  'sandbox.delete',
+] as const;
+
+export type NanoHostSandboxObjectOperation = (typeof NANOHOST_SANDBOX_OBJECT_OPERATIONS)[number];
+
+/** Returns whether an operation is owned by the standing Sandbox incarnation object. */
+export function isNanoHostSandboxObjectOperation(
+  operation: string
+): operation is NanoHostSandboxObjectOperation {
+  return (NANOHOST_SANDBOX_OBJECT_OPERATIONS as readonly string[]).includes(operation);
+}
 
 /** All fixed NanoHost operation names used for deterministic object and effect identity derivation. */
 export type NanoHostEffectIdentityOperation =
   | NanoHostEffectOperation
   | 'image.acquire'
   | 'image.build'
-  | 'image.inspect';
+  | 'image.inspect'
+  | 'sandbox.create'
+  | 'sandbox.delete'
+  | 'bridge.open'
+  | 'bridge.close';
+
+/** Deterministic derived identity and canonical input for one NanoHost operation. */
+export interface DerivedNanoHostEffectRequest<
+  Op extends NanoHostEffectIdentityOperation = NanoHostEffectIdentityOperation,
+> {
+  readonly kind: Op;
+  readonly requestId: string;
+  readonly input: Readonly<Record<string, unknown>>;
+}
 
 /** Derives one fixed NanoHost effect request from its original environment command. */
 export function workerEnvironmentEffectRequestId(
@@ -56,13 +84,15 @@ export function createNanoHostEffectRequest(
   attemptId: string,
   operation: 'sandbox.delete',
   input: Readonly<Record<string, unknown>>
-): NanoHostSessionEffectRequest;
-export function createNanoHostEffectRequest(
+): DerivedNanoHostEffectRequest<'sandbox.delete'>;
+export function createNanoHostEffectRequest<
+  Op extends Exclude<NanoHostEffectIdentityOperation, 'sandbox.delete'>,
+>(
   identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'>,
   attemptId: string,
-  operation: Exclude<NanoHostEffectIdentityOperation, 'sandbox.delete'>,
+  operation: Op,
   input: Readonly<Record<string, unknown>>
-): NanoHostSessionEffectRequest;
+): DerivedNanoHostEffectRequest<Op>;
 export function createNanoHostEffectRequest(
   identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'> & {
     readonly attemptId?: string;
@@ -70,7 +100,7 @@ export function createNanoHostEffectRequest(
   attemptId: string,
   operation: NanoHostEffectIdentityOperation,
   input: Readonly<Record<string, unknown>>
-): NanoHostSessionEffectRequest {
+): DerivedNanoHostEffectRequest {
   // Both leaseId keys are retained bytes: Rust reconstructs the Create key and stores its attempt.
   // The incarnation's Delete carries its creator's lease; a member's lease would name another ID.
   if (operation === 'sandbox.delete' && identity.attemptId !== attemptId)
@@ -133,21 +163,52 @@ export function createNanoHostEffectRequest(
  * @param readCreator Reads the acting member's original creator; called only for a Delete.
  * @returns The request of `createNanoHostEffectRequest`; a Delete without a creator throws.
  */
-export function createNanoHostMemberEffectRequest(
+/** Derives the creator-keyed Sandbox stop request ID at Sandbox creation time for `HostSandboxObjectSpec`. */
+export function deriveNanoHostSandboxDeleteRequestId(
   identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'>,
   attemptId: string,
-  operation: NanoHostEffectIdentityOperation,
+  sandboxId: string
+): string {
+  const incarnationId = nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId);
+  const commandInput = {
+    backendSessionId: identity.backendSessionId,
+    incarnationId,
+    leaseId: attemptId,
+    packageSnapshotId: identity.packageSnapshotId,
+    sandboxId,
+  };
+  return sha256Hex(
+    stableNanoHostEffectJson({
+      backendSessionId: identity.backendSessionId,
+      input: commandInput,
+      leaseId: attemptId,
+      operation: 'sandbox.delete',
+      packageSnapshotId: identity.packageSnapshotId,
+    })
+  );
+}
+
+export function createNanoHostMemberEffectRequest<Op extends NanoHostEffectIdentityOperation>(
+  identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'>,
+  attemptId: string,
+  operation: Op,
   input: Readonly<Record<string, unknown>>,
   readCreator: () => NanoHostCreatorSession | null
-): NanoHostSessionEffectRequest {
-  if (operation !== 'sandbox.delete')
-    return createNanoHostEffectRequest(identity, attemptId, operation, input);
+): DerivedNanoHostEffectRequest<Op> {
+  if (operation !== 'sandbox.delete') {
+    return createNanoHostEffectRequest(
+      identity,
+      attemptId,
+      operation as Exclude<NanoHostEffectIdentityOperation, 'sandbox.delete'>,
+      input
+    ) as DerivedNanoHostEffectRequest<Op>;
+  }
   const creator = readCreator();
   if (!creator) throw new Error('NanoHost Delete has no original Sandbox creator.');
-  return createNanoHostEffectRequest(creator, creator.attemptId, operation, {
+  return createNanoHostEffectRequest(creator, creator.attemptId, 'sandbox.delete', {
     ...input,
     attemptId: creator.attemptId,
-  });
+  }) as DerivedNanoHostEffectRequest<Op>;
 }
 
 /** Identifies the first image operation from the immutable Worker package and anchor. */

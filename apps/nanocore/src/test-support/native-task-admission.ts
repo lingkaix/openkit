@@ -469,9 +469,7 @@ export async function createNativeTaskAdmissionFixture(
             for (const binding of harness.values()) binding.state = 'closed';
         const incarnationId = request.input.incarnationId;
         const writer =
-          request.kind === 'sandbox.delete' &&
-          request.idleDeleteReceiptRequired &&
-          typeof incarnationId === 'string'
+          request.kind === 'sandbox.delete' && typeof incarnationId === 'string'
             ? readAdmittedTestNanoHost(coreDb, (sqlite) => {
                 const sandboxBindingRef = sqlite
                   .prepare(

@@ -86,9 +86,6 @@ pub(crate) const NANOHOST_TRANSPORT_REVISION: &str =
 pub(crate) const NANOHOST_TRANSPORT_REVISION_HEADER: &str = "x-openkit-nanohost-transport-revision";
 const REQUEST_ID_HEADER: &str = "x-openkit-request-id";
 const ORIGIN_EPOCH_HEADER: &str = "x-openkit-origin-physical-epoch";
-const RECEIPTS_POLL_PATH: &str = "/api/nanohost/transport/receipts/poll";
-const RECEIPTS_REPORT_PATH: &str = "/api/nanohost/transport/receipts/report";
-const RECEIPTS_REPORT_MAX: usize = 192 * 1024;
 const SLOT_HEADER: &str = "x-openkit-slot";
 const RELATIVE_PATH_HEADER: &str = "x-openkit-relative-path";
 const ENTRY_KIND_HEADER: &str = "x-openkit-entry-kind";
@@ -467,28 +464,8 @@ pub struct RawImportEntry {
 }
 
 /// The remaining legacy command/result pairs carried on the authoritative connection
-/// (image operations migrated to `POST /api/nanohost/transport/objects/exchange`).
-const EFFECT_PATHS: [(&str, &str, RuntimeEffectKind); 9] = [
-    (
-        "/api/nanohost/transport/effects/sandbox.create",
-        "/api/nanohost/transport/effects/sandbox.create/result",
-        RuntimeEffectKind::CreateSandbox,
-    ),
-    (
-        "/api/nanohost/transport/effects/sandbox.delete",
-        "/api/nanohost/transport/effects/sandbox.delete/result",
-        RuntimeEffectKind::DeleteSandbox,
-    ),
-    (
-        "/api/nanohost/transport/effects/bridge.open",
-        "/api/nanohost/transport/effects/bridge.open/result",
-        RuntimeEffectKind::OpenBridge,
-    ),
-    (
-        "/api/nanohost/transport/effects/bridge.close",
-        "/api/nanohost/transport/effects/bridge.close/result",
-        RuntimeEffectKind::CloseBridge,
-    ),
+/// (image and sandbox operations migrated to `POST /api/nanohost/transport/objects/exchange`).
+const EFFECT_PATHS: [(&str, &str, RuntimeEffectKind); 5] = [
     (
         "/api/nanohost/transport/effects/file.export",
         "/api/nanohost/transport/effects/file.export/result",
@@ -2220,15 +2197,8 @@ async fn poll_effect_command_once(
     let (status, body, trace_context, origin_physical_epoch) =
         match send_effect_request(authority, sender, path, b"{}", None).await {
             Ok(response) => response,
-            Err((status, _)) if kind == RuntimeEffectKind::OpenBridge && !live_bridge => {
-                return Err(OuterSessionFailure::terminal(
-                    OuterSessionStage::Poll,
-                    operation,
-                    status.map(|status| status.as_u16()),
-                    "bridge.open command delivery unknown",
-                ));
-            }
             Err((status, error)) => {
+                let _ = live_bridge;
                 let physical_close = matches!(
                     error,
                     "effect connection closed"
@@ -2237,7 +2207,6 @@ async fn poll_effect_command_once(
                         | "effect response failed"
                 );
                 let error = if first_poll
-                    && kind != RuntimeEffectKind::CreateSandbox
                     && matches!(
                         error,
                         "effect request body send failed" | "effect response failed"
@@ -2301,44 +2270,6 @@ async fn poll_effect_command_once(
         .to_string();
     if kind != RuntimeEffectKind::CollectWorkspace {
         let allowed: &[&str] = match kind {
-            RuntimeEffectKind::CreateSandbox => &[
-                "backendSessionId",
-                "credentialBindings",
-                "environment",
-                "imageDigest",
-                "incarnationId",
-                "leaseId",
-                "packageSnapshotId",
-                "policyIntent",
-                "requestId",
-                "sandboxId",
-                "storage",
-            ],
-            RuntimeEffectKind::DeleteSandbox => &[
-                "backendSessionId",
-                "incarnationId",
-                "leaseId",
-                "originalStorage",
-                "packageSnapshotId",
-                "requestId",
-                "sandboxId",
-            ],
-            RuntimeEffectKind::CloseBridge => &[
-                "attachmentGeneration",
-                "backendSessionId",
-                "incarnationId",
-                "leaseId",
-                "packageSnapshotId",
-                "requestId",
-                "sandboxId",
-            ],
-            RuntimeEffectKind::OpenBridge => &[
-                "attachmentGeneration",
-                "incarnationId",
-                "requestId",
-                "sandboxBindingRef",
-                "sandboxIntegrationBindingRef",
-            ],
             RuntimeEffectKind::ExportFile => &[
                 "backendSessionId",
                 "finalStatusAccepted",
@@ -2361,8 +2292,12 @@ async fn poll_effect_command_once(
             }
             RuntimeEffectKind::AcquireImage
             | RuntimeEffectKind::BuildImage
-            | RuntimeEffectKind::InspectImage => {
-                unreachable!("image operations migrated to /objects/exchange")
+            | RuntimeEffectKind::InspectImage
+            | RuntimeEffectKind::CreateSandbox
+            | RuntimeEffectKind::DeleteSandbox
+            | RuntimeEffectKind::OpenBridge
+            | RuntimeEffectKind::CloseBridge => {
+                unreachable!("migrated to /objects/exchange")
             }
             RuntimeEffectKind::ImportReference | RuntimeEffectKind::CollectWorkspace => {
                 unreachable!("separate raw import or additive collection parser")
@@ -2371,44 +2306,6 @@ async fn poll_effect_command_once(
         if object.keys().any(|key| !allowed.contains(&key.as_str())) {
             return Err(terminal("effect command contains forbidden field"));
         }
-        if kind == RuntimeEffectKind::OpenBridge
-            && (object.len() != 5
-                || !object
-                    .get("sandboxBindingRef")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(valid_sandbox_bridge_binding)
-                || !object
-                    .get("sandboxIntegrationBindingRef")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|value| {
-                        !value.is_empty()
-                            && value.len() <= 512
-                            && !value.contains(['\r', '\n', '\0'])
-                    }))
-        {
-            return Err(terminal("static Harness bridge command invalid"));
-        }
-    }
-    let mut input = input;
-    if matches!(
-        kind,
-        RuntimeEffectKind::CreateSandbox | RuntimeEffectKind::DeleteSandbox
-    ) && origin_physical_epoch
-        .as_deref()
-        .is_none_or(|epoch| !is_physical_epoch(epoch))
-    {
-        return Err(OuterSessionFailure::terminal(
-            OuterSessionStage::Poll,
-            operation,
-            Some(StatusCode::CONFLICT.as_u16()),
-            "Sandbox effect origin Epoch invalid",
-        ));
-    }
-    if kind == RuntimeEffectKind::CreateSandbox {
-        input
-            .as_object_mut()
-            .expect("verified Create body")
-            .remove("requestId");
     }
     Ok(Some(PolledEffectCommand {
         kind,
@@ -3461,148 +3358,6 @@ fn decode_hex(byte: u8) -> Result<u8, &'static str> {
 ///
 /// Failures carry the received status, if any, and a fixed non-secret reason;
 /// response-body failure must not erase headers already received.
-/// Transfers one fair page of retained keys and settles one bounded query batch.
-pub(crate) async fn exchange_create_receipts(
-    authority: &str,
-    sender: &mut h2::client::SendRequest<Bytes>,
-    store: &mut crate::receipt_store::ReceiptStore,
-    cursor: &mut Option<String>,
-) -> Result<bool, OuterSessionFailure> {
-    let retained = store.retained_page(cursor).map_err(|_| {
-        receipt_exchange_failure(
-            OuterSessionStage::Poll,
-            None,
-            "receipt inventory unavailable",
-            false,
-        )
-    })?;
-    let body = serde_json::to_vec(&serde_json::json!({"schemaVersion": 1, "retained": retained}))
-        .expect("receipt poll serializable");
-    let (status, response) = receipt_request(authority, sender, RECEIPTS_POLL_PATH, &body).await?;
-    if status == StatusCode::NO_CONTENT && response.is_empty() {
-        return Ok(false);
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct ReceiptPoll {
-        schema_version: u32,
-        queries: Vec<String>,
-        ack_request_ids: Vec<String>,
-    }
-    let poll = serde_json::from_slice::<ReceiptPoll>(&response)
-        .ok()
-        .filter(|poll| {
-            status == StatusCode::OK
-                && poll.schema_version == 1
-                && poll.queries.len() <= 8
-                && poll.ack_request_ids.len() <= 64
-                && poll
-                    .queries
-                    .iter()
-                    .chain(&poll.ack_request_ids)
-                    .all(|key| crate::receipt_store::hex_id(key))
-        })
-        .ok_or_else(|| {
-            receipt_exchange_failure(
-                OuterSessionStage::Poll,
-                Some(status),
-                "receipt poll response invalid",
-                false,
-            )
-        })?;
-    for key in &poll.ack_request_ids {
-        store.ack(key).map_err(|_| {
-            receipt_exchange_failure(
-                OuterSessionStage::Poll,
-                None,
-                "receipt retirement unavailable",
-                false,
-            )
-        })?;
-    }
-    if !poll.queries.is_empty() {
-        let report =
-            serde_json::to_vec(&store.report(&poll.queries)).expect("receipt report serializable");
-        if report.len() > RECEIPTS_REPORT_MAX {
-            return Err(receipt_exchange_failure(
-                OuterSessionStage::Result,
-                None,
-                "receipt report exceeded bound",
-                false,
-            ));
-        }
-        let (status, response) =
-            receipt_request(authority, sender, RECEIPTS_REPORT_PATH, &report).await?;
-        if status != StatusCode::NO_CONTENT || !response.is_empty() {
-            return Err(receipt_exchange_failure(
-                OuterSessionStage::Result,
-                Some(status),
-                "receipt report rejected",
-                false,
-            ));
-        }
-    }
-    Ok(true)
-}
-
-async fn receipt_request(
-    authority: &str,
-    sender: &mut h2::client::SendRequest<Bytes>,
-    path: &str,
-    body: &[u8],
-) -> Result<(StatusCode, BytesMut), OuterSessionFailure> {
-    let stage = if path == RECEIPTS_POLL_PATH {
-        OuterSessionStage::Poll
-    } else {
-        OuterSessionStage::Result
-    };
-    let (status, response, _, _) = send_effect_request(authority, sender, path, body, None)
-        .await
-        .map_err(|(status, reason)| {
-            receipt_exchange_failure(
-                stage,
-                status,
-                reason,
-                matches!(
-                    reason,
-                    "effect connection closed"
-                        | "effect request send failed"
-                        | "effect request body send failed"
-                        | "effect response failed"
-                ),
-            )
-        })?;
-    if status == StatusCode::SERVICE_UNAVAILABLE {
-        return Err(receipt_exchange_failure(
-            stage,
-            Some(status),
-            "receipt exchange deferred",
-            true,
-        ));
-    }
-    Ok((status, response))
-}
-
-fn receipt_exchange_failure(
-    stage: OuterSessionStage,
-    status: Option<StatusCode>,
-    reason: &'static str,
-    reconnect: bool,
-) -> OuterSessionFailure {
-    let status = status.map(|status| status.as_u16());
-    if reconnect {
-        OuterSessionFailure::reconnect(
-            stage,
-            OuterSessionOperation::CreateSandbox,
-            status,
-            reason,
-            None,
-        )
-    } else {
-        OuterSessionFailure::terminal(stage, OuterSessionOperation::CreateSandbox, status, reason)
-    }
-}
-
 async fn send_effect_request(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
