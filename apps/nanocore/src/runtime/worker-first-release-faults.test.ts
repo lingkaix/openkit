@@ -1176,6 +1176,7 @@ async function faultFixture({
         ...dispatchInput,
         agentManifests: [manifest],
         createAttemptId: () => attemptId,
+        createLaunchId: () => testEntityId('launch', `fault-successor-${attemptId}`),
       }),
     nextEnqueue: (operation: keyof typeof enqueued) =>
       new Promise<void>((resolve) => {

@@ -1364,9 +1364,14 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       );
     }
     const selected = this.sessionSelectionTarget(input.agentSetup);
-    const recycle = this.readReleasedSandboxRefusal(input.turn, input.attemptId);
+    const recycle = this.readReleasedSandboxRefusal(
+      input.turn,
+      input.attemptId,
+      input.freshLaunchId
+    );
     if (recycle) {
       const { launchId, workerStorageChoice } = recycle;
+      this.assertFreshLaunchUnused(launchId);
       input = { ...input, workerStorageChoice };
       const sessionPlan = this.selectSessionPlanForTurn(
         workspaceIdForOwner(input.turn.owner),
@@ -1739,13 +1744,21 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       },
       prepared.launchId
     );
-    const recycle = this.readReleasedSandboxRefusal(input.preparation.turn, input.attemptId);
+    const recycle = this.readReleasedSandboxRefusal(
+      input.preparation.turn,
+      input.attemptId,
+      prepared.launchId
+    );
     if (
       recycle &&
       (prepared.launchId !== recycle.launchId ||
+        prepared.launchId === recycle.predecessorLaunchId ||
         !isDeepStrictEqual(prepared.workerStorageChoice, recycle.workerStorageChoice))
     )
       throw new Error('Prepared successor no longer owns the original Volume selection.');
+    if (recycle) {
+      this.assertFreshLaunchUnused(prepared.launchId);
+    }
     const preparationBinding = {
       attemptId: input.attemptId,
       launchId: prepared.launchId,
@@ -2229,10 +2242,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     return committedWorkerStorageChoice;
   }
 
-  /** A released pre-submit attempt can continue only its original Turn and Volume selection. */
+  /** A released pre-submit attempt can continue only with a new launch ID linked to its original Turn and Volume selection. */
   private readReleasedSandboxRefusal(
     turn: PrepareLaunchForTurnInput['turn'],
-    attemptId: string | undefined
+    attemptId: string | undefined,
+    successorLaunchId: string | undefined
   ) {
     if (turn.status !== 'running' || !this.coreDb || !attemptId) return null;
     const core = this.coreDb;
@@ -2240,6 +2254,9 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     if (attempt.phase !== 'open' || attempt.turnId !== turn.id) return null;
     const predecessor = readReleasedSandboxRefusalPredecessor(core, attempt, attemptId);
     if (!predecessor) return null;
+    if (!successorLaunchId || !isEntityId('launch', successorLaunchId)) {
+      throw new Error('Release-refusal successor requires a valid new launch identity.');
+    }
     const scope = {
       workspaceId: workspaceIdForOwner(turn.owner),
       threadId: turn.threadId,
@@ -2248,6 +2265,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     const run = readPublishedTurnRun(workspaceDbPath(core.dataRoot, scope.workspaceId), scope);
     if (!run || run.reservation.attemptId !== predecessor.attemptId)
       throw new Error('No original refusal admission.');
+    if (successorLaunchId === run.launch.launchId || successorLaunchId === predecessor.launchId) {
+      throw new Error(
+        'Participant run reservation cannot reuse a release-refusal predecessor launch identity.'
+      );
+    }
     const storage = run.launch.retainedStorage;
     const { anchor, hold } = requireNanoHostObservation(
       core,
@@ -2260,9 +2282,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     if (
       !anchor ||
       anchor.state !== 'cleaned' ||
+      !anchor.physicalCleanedAt ||
       anchor.launchId !== run.launch.launchId ||
       anchor.packageSnapshotId !== run.launch.packageSnapshotId ||
       predecessor.launchId !== run.launch.launchId ||
+      !predecessor.fenceRef ||
       anchor.threadId !== turn.threadId ||
       anchor.turnId !== turn.id ||
       anchor.workspaceId !== scope.workspaceId ||
@@ -2295,8 +2319,9 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     };
     return {
       predecessor,
-      launchId: run.launch.launchId,
-      packageSnapshotId: `aepsnap_${turn.id}_${run.launch.launchId}_${attemptId}`,
+      predecessorLaunchId: run.launch.launchId,
+      launchId: successorLaunchId,
+      packageSnapshotId: `aepsnap_${turn.id}_${successorLaunchId}_${attemptId}`,
       workerStorageChoice,
     };
   }
@@ -3712,10 +3737,16 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       throw new Error('Governed execution has no prepared attempt binding.');
     context = { ...context, sandboxBindingRef: executionAttempt.bindingRef };
     const turn = store.getTurnById(turnId);
-    const recycle = this.readReleasedSandboxRefusal(turn, executionAttempt.attemptId);
+    const recycle = this.readReleasedSandboxRefusal(
+      turn,
+      executionAttempt.attemptId,
+      context.launchId
+    );
     if (
       recycle &&
       (context.launchId !== recycle.launchId ||
+        context.launchId === recycle.predecessorLaunchId ||
+        executionAttempt.launchId !== recycle.launchId ||
         executionAttempt.inputRef !== recycle.packageSnapshotId ||
         !isDeepStrictEqual(context.workerStorageChoice, recycle.workerStorageChoice))
     )
@@ -3845,9 +3876,10 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       );
       if (
         existingResident &&
-        (existingResident.id !== resolvedLaunchId ||
+        (recycle ||
+          existingResident.id !== resolvedLaunchId ||
           existingResident.agentId !== manifest.id ||
-          (!recycle && existingResident.sessionCompatibilityKey !== launchCompatibilityKey) ||
+          existingResident.sessionCompatibilityKey !== launchCompatibilityKey ||
           !LaunchRetainedStorageSchema.safeParse(existingResident.retainedStorage).success)
       ) {
         launchId = null;
@@ -3857,7 +3889,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           409
         );
       }
-      if (!existingResident && !recycle) {
+      if (!existingResident) {
         this.assertFreshLaunchUnused(resolvedLaunchId);
       }
       const selectedTarget = this.sessionSelectionTarget(context.agentSetup);
@@ -4063,7 +4095,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       }
       if (
         existingResident &&
-        !recycle &&
         existingResident.sessionCompatibilityKey !== sessionWorkspace.compatibilityKey.digest
       ) {
         launchId = null;

@@ -87,12 +87,31 @@ export function launchForTurn(sqlite: Database.Database, turn: PublishedTurnAddr
 /** Before sandbox T1, and for self-checks, use the launch accepted with the original materialization intent. */
 export function readMaterializationLaunch(sqlite: Database.Database, turnId: string) {
   const rows = drizzle(sqlite).all<{
+    executionId: string;
     launchId: string;
-  }>(sql`SELECT DISTINCT json_extract(s.control_json,'$.authorityRefs[1]') AS launchId
+    attemptId: string;
+  }>(sql`SELECT e.id AS executionId,
+    json_extract(s.control_json,'$.authorityRefs[1]') AS launchId,
+    json_extract(s.control_json,'$.attemptId') AS attemptId
  FROM control_executions e JOIN control_execution_steps s ON s.execution_id=e.id
  WHERE e.work_id=${turnId} AND json_extract(s.invocation_json,'$.carriage.operation')='worker.materialize'
  AND json_extract(s.control_json,'$.authorityRefs[0]')=e.work_id
- AND json_extract(s.control_json,'$.authorityRefs[2]')=json_extract(s.control_json,'$.attemptId') LIMIT 2`);
-  if (rows.length > 1) throw new Error('Conflicting materialization launch identities.');
-  return rows.length ? LaunchIdSchema.parse(rows[0]!.launchId) : null;
+ AND json_extract(s.control_json,'$.authorityRefs[2]')=json_extract(s.control_json,'$.attemptId')
+ ORDER BY s.ordinal ASC`);
+  if (rows.length === 0) return null;
+  const distinctLaunches = new Set(rows.map((row) => row.launchId));
+  if (distinctLaunches.size === 1) return LaunchIdSchema.parse(rows[0]!.launchId);
+  // A release-refusal successor lawfully carries a distinct new launch ID only after its predecessor's release fenced with sandbox-release-refusal.
+  if (rows.length === 2 && rows[0]!.executionId === rows[1]!.executionId) {
+    const fenced = drizzle(sqlite).get<{ fenced: number }>(sql`SELECT 1 AS fenced
+      FROM control_execution_steps
+      WHERE execution_id=${rows[0]!.executionId}
+        AND state='completed'
+        AND json_extract(control_json,'$.attemptId')=${rows[0]!.attemptId}
+        AND json_extract(invocation_json,'$.carriage.operation')='worker.release'
+        AND json_extract(control_json,'$.outputRefs[0]') LIKE 'sandbox-release-refusal:%'
+      LIMIT 1`);
+    if (fenced?.fenced === 1) return LaunchIdSchema.parse(rows[1]!.launchId);
+  }
+  throw new Error('Conflicting materialization launch identities.');
 }

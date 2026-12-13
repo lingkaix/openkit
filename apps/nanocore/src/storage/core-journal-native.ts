@@ -4594,11 +4594,12 @@ function requireUndeliveredRefusalSuccessor(
     order.physicalEpoch !== prior.originPhysicalEpoch ||
     predecessor.bindingRef !== prior.sandboxBindingRef ||
     predecessor.inputRef !== prior.packageSnapshotId ||
-    predecessor.launchId !== attempt.launchId ||
+    !predecessor.launchId ||
+    predecessor.launchId === attempt.launchId ||
     prior.workspaceId !== attempt.workspaceId ||
     prior.threadId !== attempt.threadId ||
     prior.turnId !== attempt.turnId ||
-    prior.launchId !== attempt.launchId ||
+    prior.launchId !== predecessor.launchId ||
     !session ||
     session.backendKind !== 'openshell' ||
     session.workspaceId !== attempt.workspaceId ||
@@ -4685,7 +4686,8 @@ function requireUndeliveredRefusalSuccessor(
       SELECT 1 FROM worker_control_sequence_fingerprints WHERE package_snapshot_id=?`)
       .get(attempt.inputRef, attempt.inputRef) ||
     drizzle(native).get(sql`SELECT 1 FROM harness_residency
-      WHERE occupied_attempt_id=${attemptId} OR occupied_turn_id=${attempt.turnId} OR launch_id=${attempt.launchId}`) ||
+      WHERE occupied_attempt_id=${attemptId} OR occupied_turn_id=${attempt.turnId}
+        OR launch_id=${attempt.launchId} OR launch_id=${predecessor.launchId}`) ||
     native
       .prepare(
         "SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND lifecycle_state NOT IN ('allocating', 'stopped')"
@@ -4719,7 +4721,7 @@ function requireUndeliveredRefusalSuccessor(
     snapshot.agent.agentId !== admission.requestedAgentId ||
     !isDeepStrictEqual(snapshot.scope.triggerActor, admission.triggerActor) ||
     run?.reservation.attemptId !== predecessor.attemptId ||
-    run.launch.launchId !== attempt.launchId ||
+    run.launch.launchId !== predecessor.launchId ||
     run.launch.packageSnapshotId !== prior.packageSnapshotId ||
     !retained ||
     reservedGeneration === null ||

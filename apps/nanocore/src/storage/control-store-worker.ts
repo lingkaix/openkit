@@ -1599,14 +1599,16 @@ function requireOriginalWorkspaceTurnOwner(
   const core = openCoreReadDb(db.dataRoot);
   try {
     const attempt = requireSchedulerExecutionAttempt(core, control.attemptId);
-    if (
-      attempt.workspaceId !== db.workspaceId ||
-      attempt.turnId !== execution.workId ||
-      attempt.launchId !== launchId ||
-      !isDeepStrictEqual(control.authorityRefs, [execution.workId, launchId, attempt.attemptId])
-    )
-      throw new Error('Workspace intent does not name the original Worker launch.');
-    if (existing.length === 0) return;
+    if (existing.length === 0) {
+      if (
+        attempt.workspaceId !== db.workspaceId ||
+        attempt.turnId !== execution.workId ||
+        attempt.launchId !== launchId ||
+        !isDeepStrictEqual(control.authorityRefs, [execution.workId, launchId, attempt.attemptId])
+      )
+        throw new Error('Workspace intent does not name the original Worker launch.');
+      return;
+    }
     const prior = readReleasedSandboxRefusalPredecessor(core, attempt, attempt.attemptId);
     const steps = db.sqlite
       .prepare(`SELECT step_id AS id FROM control_execution_steps
@@ -1618,14 +1620,26 @@ function requireOriginalWorkspaceTurnOwner(
     );
     if (
       !prior ||
+      !prior.launchId ||
+      !prior.fenceRef ||
+      prior.workspaceId !== db.workspaceId ||
+      prior.threadId !== attempt.threadId ||
+      prior.turnId !== execution.workId ||
+      prior.launchId !== launchId ||
       attempt.phase !== 'open' ||
       attempt.turnId !== execution.workId ||
       attempt.workspaceId !== db.workspaceId ||
-      attempt.launchId !== launchId ||
-      prior.launchId !== launchId ||
+      !attempt.launchId ||
+      attempt.launchId === prior.launchId ||
+      !isDeepStrictEqual(control.authorityRefs, [
+        execution.workId,
+        attempt.launchId,
+        attempt.attemptId,
+      ]) ||
       !attempt.inputRef ||
       !control.inputRefs.includes(attempt.inputRef) ||
       carriage.bindingRef !== attempt.bindingRef ||
+      attempt.bindingRef === prior.bindingRef ||
       proofs.length !== 2 ||
       !proofs.some(
         (proof) => proof.control.kind === 'terminal-publication' && proof.state === 'cancelled'
