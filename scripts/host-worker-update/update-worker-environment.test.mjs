@@ -6,6 +6,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import {
   AppUpdatePreflightResponseSchema,
+  PrepareWorkerEnvironmentResponseSchema,
   WORKER_ENVIRONMENT_OPERATION_DEFINITIONS,
   workerEnvironmentActivationConfirmation,
 } from '../../packages/app-api-schemas/dist/index.js';
@@ -246,6 +247,16 @@ async function fixture(t, platform) {
         return { ...structuredClone(sampled.runtimeTarget), physicalEpoch: sampled.physicalEpoch };
       }
       if (operation === 'app-update.preflight') return controls.preflight();
+      if (operation === 'turn.read') {
+        // The accepted preparation is observed through its original causation Turn.
+        return {
+          id: input.turnId,
+          owner: { kind: 'workspace', workspaceId: input.workspaceId },
+          status: 'completed',
+          threadId: input.threadId,
+          preparation: { result: controls.prepared(structuredClone(prepared)), state: 'resolved' },
+        };
+      }
       const definition = WORKER_ENVIRONMENT_OPERATION_DEFINITIONS[operation];
       assert.ok(definition, `Unexpected operation: ${operation}`);
       // The real schema consumes the script's serialized request at this boundary.
@@ -289,8 +300,15 @@ async function fixture(t, platform) {
           },
         };
         body.activationConfirmation = workerEnvironmentActivationConfirmation(body);
-        prepared = definition.outputSchema.parse(JSON.parse(JSON.stringify(body)));
-        return controls.prepared(structuredClone(prepared));
+        prepared = PrepareWorkerEnvironmentResponseSchema.parse(JSON.parse(JSON.stringify(body)));
+        return definition.outputSchema.parse(
+          JSON.parse(
+            JSON.stringify({
+              turnId: 'tu_0190f4c8-0000-7000-8000-000000000009',
+              workspaceId: 'ws_0190f4c8-0000-7000-8000-000000000001',
+            })
+          )
+        );
       }
       assert.equal(operation, 'worker-environment.activate');
       const result = definition.outputSchema.parse(

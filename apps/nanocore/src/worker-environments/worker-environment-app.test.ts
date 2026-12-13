@@ -618,9 +618,37 @@ describe('Worker environment App composition', () => {
             }
           )
         );
-        const prepared = (await preparedResponse.json()) as PrepareWorkerEnvironmentResponse;
-
-        expect(preparedResponse.status).toBe(200);
+        expect(preparedResponse.status).toBe(202);
+        const handle = (await preparedResponse.json()) as { turnId: string; workspaceId: string };
+        const readPreparation = async () =>
+          (await (
+            await app.request(
+              ...operationRequest(
+                'turn.read',
+                {},
+                {
+                  method: 'POST',
+                  headers: adminHeaders,
+                  body: JSON.stringify({
+                    threadId: administrationThread.id,
+                    turnId: handle.turnId,
+                    workspaceId: handle.workspaceId,
+                  }),
+                }
+              )
+            )
+          ).json()) as {
+            preparation?: { result?: PrepareWorkerEnvironmentResponse; state: string };
+          };
+        let prepared!: PrepareWorkerEnvironmentResponse;
+        await vi.waitFor(
+          async () => {
+            const view = await readPreparation();
+            expect(view.preparation?.state).toBe('resolved');
+            prepared = view.preparation!.result!;
+          },
+          { timeout: 5000 }
+        );
         expect(prepared).toMatchObject({
           affectedStorage: [],
           configuration: {
@@ -697,14 +725,19 @@ describe('Worker environment App composition', () => {
               { headers: adminHeaders, body: JSON.stringify(input) }
             )
           );
-          expect(response.status).toBe(200);
           const result = await response.json();
-          expect(result).toMatchObject({
-            authoredCandidate: prepared.authoredCandidate,
-            resolvedCandidate: prepared.resolvedCandidate,
-            requestId: input.requestId,
-            replaceNow: null,
-          });
+          if (operation === 'worker-environment.prepare') {
+            expect(response.status).toBe(202);
+            expect(result).toEqual(handle);
+          } else {
+            expect(response.status).toBe(200);
+            expect(result).toMatchObject({
+              authoredCandidate: prepared.authoredCandidate,
+              resolvedCandidate: prepared.resolvedCandidate,
+              requestId: input.requestId,
+              replaceNow: null,
+            });
+          }
           const remote = await app.request('/mcp', {
             method: 'POST',
             headers: { ...adminHeaders, accept: 'application/json, text/event-stream' },

@@ -32,7 +32,7 @@ import {
 
 const actor: Actor = {
   kind: 'token',
-  tokenId: 'token_admin',
+  tokenId: 'tok_00000000-0000-788c-8362-50ad2f3e3257',
   tokenScope: 'server-admin',
   tokenWorkspaceIds: [],
   userId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
@@ -323,6 +323,7 @@ describe('Worker environment preparation', () => {
     const service = fixture.createService();
     const implementations = createWorkerEnvironmentOperationImplementations({
       operations: null,
+      accept: service.accept,
       prepare: service.prepare,
     });
     const context = {
@@ -356,17 +357,32 @@ describe('Worker environment preparation', () => {
       });
       expect(JSON.stringify(normalized)).toBe(JSON.stringify(prior));
       expect(commandInputHash(normalized)).toBe(commandInputHash(prior));
-      const result =
-        operation === 'worker-environment.prepare'
-          ? await implementations[operation](
-              WORKER_ENVIRONMENT_OPERATION_DEFINITIONS[operation].inputSchema.parse(publicInput),
-              context
-            )
-          : await implementations[operation](
-              WORKER_ENVIRONMENT_OPERATION_DEFINITIONS[operation].inputSchema.parse(publicInput),
-              context
-            );
-      expect(result).toEqual(expected);
+      const result = await implementations[operation](
+        WORKER_ENVIRONMENT_OPERATION_DEFINITIONS[operation].inputSchema.parse(publicInput),
+        context
+      );
+      if (operation === 'worker-environment.recover') {
+        expect(result).toEqual(expected);
+        continue;
+      }
+      // Acceptance replay returns the exact original handle; the result is observed, never returned.
+      const authored = fixture.store.getArtifact(
+        fixture.workspace.id,
+        first.authoredCandidate.artifactId
+      );
+      if (authored.origin.kind !== 'turn-output') throw new Error('unexpected origin');
+      expect(result).toEqual({ turnId: authored.origin.turnId, workspaceId: fixture.workspace.id });
+      const observed = service.observe(actor, {
+        threadId: fixture.thread.id,
+        turnId: authored.origin.turnId,
+        workspaceId: fixture.workspace.id,
+      });
+      expect(observed).toEqual({ result: expected, state: 'resolved' });
+      const repeated = await implementations[operation](
+        WORKER_ENVIRONMENT_OPERATION_DEFINITIONS[operation].inputSchema.parse(publicInput),
+        context
+      );
+      expect(repeated).toEqual(result);
     }
     await expect(
       implementations['worker-environment.recover'](

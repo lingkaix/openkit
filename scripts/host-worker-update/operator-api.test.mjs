@@ -138,7 +138,7 @@ test('retained reads cannot call secret or effect operations through annotations
   assert.equal(fetched, false);
 });
 
-test('cold preparation outlives reads but remains bounded without replay', async (t) => {
+test('accepted preparation stays inside the ordinary call bound without replay', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let signal;
   let requests = 0;
@@ -169,10 +169,10 @@ test('cold preparation outlives reads but remains bounded without replay', async
   await Promise.resolve();
   await Promise.resolve();
   assert.equal(requests, 1);
-  t.mock.timers.tick(90_000);
-  assert.equal(signal.aborted, false, 'cold acquisition must outlive ordinary reads');
-  t.mock.timers.tick(1_710_000 - 1);
-  assert.equal(signal.aborted, false);
+  // The accepted preparation returns inside the ordinary call bound; only its
+  // turn.read observation may outlive one read, never the accepting write.
+  t.mock.timers.tick(30_000 - 1);
+  assert.equal(signal.aborted, false, 'the accepted write stays inside the ordinary bound');
   t.mock.timers.tick(1);
   await rejection;
   assert.equal(signal.aborted, true);

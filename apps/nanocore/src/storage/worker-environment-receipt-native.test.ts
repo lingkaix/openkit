@@ -36,6 +36,7 @@ import {
 } from '../test-support/native-environment.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
+import * as preparationOwner from '../worker-environments/worker-environment-preparation.js';
 import {
   ensureUserQuickChatWorkspace,
   publishWorkspaceOwnerMembership,
@@ -309,6 +310,9 @@ async function fixture(kind: Kind) {
       nanoHostSessionDispatch: dispatch,
       store: selectedStore,
     });
+  // The composition-owned preparation service is the same one production startup scans for;
+  // a restart drives resumption through it, never through a test-only back door.
+  const compositions = vi.spyOn(preparationOwner, 'createWorkerEnvironmentPreparation');
   const app = makeApp(store);
   await publishWorkspaceOwnerMembership({
     coreDb,
@@ -353,7 +357,8 @@ async function fixture(kind: Kind) {
       | 'worker-environment.prepare'
       | 'worker-environment.activate'
       | 'worker-environment.recover'
-      | 'worker-environment.purge',
+      | 'worker-environment.purge'
+      | 'turn.read',
     body: object,
     workspaceId?: string
   ) =>
@@ -364,8 +369,32 @@ async function fixture(kind: Kind) {
     );
   const peerId = randomUUID();
   const peerResult = await request(app, 'worker-environment.prepare', prepareInput(peerId));
-  expect(peerResult.status).toBe(200);
-  const prepared = (await peerResult.json()) as PrepareWorkerEnvironmentResponse;
+  expect(peerResult.status).toBe(202);
+  const peerHandle = (await peerResult.json()) as { turnId: string; workspaceId: string };
+  // An accepted preparation resolves inside its causation Turn; the authorized observation is turn.read.
+  const observePreparation = async (
+    selectedApp: typeof app,
+    selected: { turnId: string; workspaceId: string }
+  ) => {
+    const response = await request(selectedApp, 'turn.read', {
+      threadId: thread.id,
+      turnId: selected.turnId,
+      workspaceId: selected.workspaceId,
+    });
+    if (response.status !== 200) throw new Error(`turn.read status ${response.status}`);
+    return (await response.json()) as {
+      preparation?: { result?: PrepareWorkerEnvironmentResponse; state: string };
+    };
+  };
+  let prepared!: PrepareWorkerEnvironmentResponse;
+  await vi.waitFor(
+    async () => {
+      const view = await observePreparation(app, peerHandle);
+      expect(view.preparation?.state).toBe('resolved');
+      prepared = view.preparation!.result!;
+    },
+    { timeout: 10_000 }
+  );
   let binding: bindings.WorkerStorageBinding | undefined;
   if (kind === 'purge') {
     const target = await recordTestNativeRuntimeTarget(coreDb);
@@ -386,6 +415,7 @@ async function fixture(kind: Kind) {
         ...seed,
         authorizeContributor: () => true,
         expectedRevision: created.revision,
+        sandboxBindingRef: 'receipt_fixture_binding',
         storageRef: created.storageRef,
       });
       const attached = activateWorkerStorageAttachment(owner, {
@@ -488,6 +518,13 @@ async function fixture(kind: Kind) {
     recover,
     rows,
     peerId,
+    peerHandle,
+    observePreparation,
+    resumePreparation: async (handle: { turnId: string; workspaceId: string }) => {
+      const service = compositions.mock.results.at(-1)!
+        .value as preparationOwner.WorkerEnvironmentPreparation;
+      await service.resume({ ...handle, threadId: thread.id }, Promise.resolve());
+    },
     prepared,
     effects,
     snapshot,
@@ -534,7 +571,7 @@ it.each(kinds)(
         (artifact) =>
           artifact.origin.kind === 'turn-output' && artifact.origin.requestId === f.requestId
       );
-      expect(results).toHaveLength(kind === 'prepare' ? 2 : 1);
+      expect(results).toHaveLength(1);
       for (const artifact of results) {
         expect(artifact).toMatchObject({
           version: 1,
@@ -543,7 +580,7 @@ it.each(kinds)(
           origin: { kind: 'turn-output', requestId: f.requestId, threadId: f.thread.id },
         });
         expect(retained.turns.find((turn) => turn.id === artifact.turnId)).toMatchObject({
-          status: 'completed',
+          status: kind === 'prepare' ? 'failed' : 'completed',
         });
       }
     }
@@ -555,8 +592,10 @@ it.each(kinds)(
     expect(f.snapshot(cold.store)).toEqual(retained);
     const replay = await f.call(cold.app);
     if (kind === 'prepare') {
-      expect(replay.status).toBe(200);
-      expect(f.rows()).toHaveLength(1);
+      // The retained fragment is not an acceptance: a blind retry fails closed for explicit recovery.
+      expect(replay.status).toBe(409);
+      expect(await replay.json()).toMatchObject({ code: 'recovery_required' });
+      expect(f.rows()).toEqual([]);
     } else {
       expect(replay.status).toBeGreaterThanOrEqual(400);
       expect(f.rows()).toEqual([]);
@@ -578,23 +617,41 @@ it.each(kinds)(
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       vi.setSystemTime(new Date(expiry - 60_000));
-      afterProduct(f, () => {
+      if (kind === 'prepare') {
         f.trigger('DELETE', f.peerId);
         vi.setSystemTime(new Date(expiry + 60_000));
-      });
+      } else {
+        afterProduct(f, () => {
+          f.trigger('DELETE', f.peerId);
+          vi.setSystemTime(new Date(expiry + 60_000));
+        });
+      }
       const result = await f.call();
       const receipt = f.rows();
       expect(receipt).toHaveLength(1);
-      expect(result.status).toBeGreaterThanOrEqual(400);
+      if (kind !== 'prepare') expect(result.status).toBeGreaterThanOrEqual(400);
       expect(faults.sqliteFault || Atomics.load(new Int32Array(faults.gate), 3) === 1).toBe(true);
       expect(f.rows(f.peerId)).toEqual(peer);
+      if (kind === 'prepare') {
+        // The committed receipt authorizes the acceptance even when its separate maintenance stage failed.
+        expect(result.status).toBe(202);
+        const handle = (await result.json()) as { turnId: string; workspaceId: string };
+        await vi.waitFor(
+          async () => {
+            const view = await f.observePreparation(f.app, handle);
+            expect(view.preparation?.state).toBe('resolved');
+          },
+          { timeout: 10_000, interval: 20 }
+        );
+      }
       const product = f.snapshot();
       const effects = f.effects.mock.calls.length;
       f.workspaceDb.sqlite.exec('DROP TRIGGER refuse_environment_receipt');
       vi.restoreAllMocks();
       const cold = await f.cold();
       const replay = await f.call(cold.app);
-      expect(replay.status).toBe(200);
+      // The replayed acceptance returns the same committed handle rather than a synchronous result.
+      expect(replay.status).toBe(kind === 'prepare' ? 202 : 200);
       expect(f.rows()).toEqual(receipt);
       expect(f.snapshot(cold.store)).toEqual(product);
       expect(f.effects).toHaveBeenCalledTimes(effects);
@@ -612,16 +669,29 @@ it('uses the original post-effect clock for Worker environment receipt maintenan
   vi.useFakeTimers({ toFake: ['Date'] });
   try {
     vi.setSystemTime(new Date(expiry - 60_000));
-    let completed = false;
-    afterProduct(f, () => {
-      completed = true;
+    // The receipt maintenance of an accepted preparation runs inside its admission receipt
+    // acknowledgement: the clock is sampled after the acceptance publication, not before it.
+    let published = false;
+    const publish = f.store.publishCommandReceipt.bind(f.store);
+    vi.spyOn(f.store, 'publishCommandReceipt').mockImplementation(async (...args) => {
+      published = true;
       vi.setSystemTime(new Date(expiry + 60_000));
+      return publish(...args);
     });
-    expect((await f.call()).status).toBe(200);
-    expect(completed).toBe(true);
+    const accepted = await f.call();
+    expect(accepted.status).toBe(202);
+    expect(published).toBe(true);
     expect(f.rows()).toHaveLength(1);
     expect(f.rows(f.peerId)).toEqual([]);
     expect(f.snapshot().foreignReceipt).toEqual(f.foreignReceipt);
+    const handle = (await accepted.json()) as { turnId: string; workspaceId: string };
+    await vi.waitFor(
+      async () => {
+        const view = await f.observePreparation(f.app, handle);
+        expect(view.preparation?.state).toBe('resolved');
+      },
+      { timeout: 10_000, interval: 20 }
+    );
   } finally {
     vi.useRealTimers();
   }
@@ -633,8 +703,21 @@ it.each(kinds)(
     const f = await fixture(kind);
     f.queryOnly();
     const result = await f.call();
-    expect(result.status).toBe(200);
+    expect(result.status).toBe(kind === 'prepare' ? 202 : 200);
     const response = await result.json();
+    // The accepted preparation carries only a handle; its authored candidate identity is
+    // proven by the observed resolution rather than by the synchronous response.
+    let preparedResolution: PrepareWorkerEnvironmentResponse | undefined;
+    if (kind === 'prepare') {
+      await vi.waitFor(
+        async () => {
+          const view = await f.observePreparation(f.app, response);
+          expect(view.preparation?.state).toBe('resolved');
+          preparedResolution = view.preparation!.result!;
+        },
+        { timeout: 10_000, interval: 20 }
+      );
+    }
     const receipt = f.rows();
     expect(receipt).toHaveLength(1);
     const activationResults =
@@ -657,7 +740,7 @@ it.each(kinds)(
       response_kind: kind === 'purge' ? 'worker_environment' : 'artifact',
       response_id:
         kind === 'prepare'
-          ? response.resolvedCandidate.artifactId
+          ? preparedResolution!.authoredCandidate.artifactId
           : kind === 'purge'
             ? response.storageRef
             : activationResults[0]!.id,
@@ -674,10 +757,11 @@ it.each(kinds)(
     const retained = f.snapshot();
     const effects = f.effects.mock.calls.length;
     const posts = faults.posts.length;
-    expect((await f.call()).status).toBe(200);
+    // An accepted replay returns the same handle and never repeats its dispatch.
+    expect((await f.call()).status).toBe(kind === 'prepare' ? 202 : 200);
     expect(faults.posts).toHaveLength(posts);
     const cold = await f.cold();
-    expect((await f.call(cold.app)).status).toBe(200);
+    expect((await f.call(cold.app)).status).toBe(kind === 'prepare' ? 202 : 200);
     expect(f.snapshot(cold.store)).toEqual(retained);
     expect(f.rows()).toEqual(receipt);
     expect(f.effects).toHaveBeenCalledTimes(effects);
@@ -710,6 +794,46 @@ it.each(kinds)(
       const outcome = await pending;
       expect(outcome.ok).toBe(true);
       if (!outcome.ok) throw outcome.error;
+      if (kind === 'prepare') {
+        // The committed acceptance verifies back by its original key, so the lost ACK
+        // surface still becomes the exact handle; the killed writer host ends in-process
+        // resolution by design, exactly like the process loss it stands for.
+        expect(outcome.value.status).toBe(202);
+        expect(faults.posts).toHaveLength(posts);
+        expect(f.rows()).toEqual(receipt);
+        release();
+        const handle = (await outcome.value.json()) as { turnId: string; workspaceId: string };
+        const warm = await f.call();
+        expect(warm.status).toBe(202);
+        expect(await warm.json()).toEqual(handle);
+        expect(faults.posts).toHaveLength(posts);
+        expect(f.rows()).toEqual(receipt);
+        const cold = await f.cold();
+        const coldReplay = await f.call(cold.app);
+        expect(coldReplay.status).toBe(202);
+        expect(await coldReplay.json()).toEqual(handle);
+        expect(f.rows()).toEqual(receipt);
+        // The restarted composition resumes the running preparation Turn, the same entry
+        // the production startup scan uses; resolution settles exactly once here.
+        await f.resumePreparation(handle);
+        await vi.waitFor(
+          async () => {
+            const view = await f.observePreparation(cold.app, handle);
+            expect(view.preparation?.state).toBe('resolved');
+          },
+          { timeout: 10_000, interval: 20 }
+        );
+        const settled = f.snapshot(cold.store);
+        const settledEffects = f.effects.mock.calls.length;
+        const settledPosts = faults.posts.length;
+        const again = await f.call(cold.app);
+        expect(again.status).toBe(202);
+        expect(faults.posts).toHaveLength(settledPosts);
+        expect(f.rows()).toEqual(receipt);
+        expect(f.snapshot(cold.store)).toEqual(settled);
+        expect(f.effects).toHaveBeenCalledTimes(settledEffects);
+        continue;
+      }
       expect(outcome.value.status).toBeGreaterThanOrEqual(400);
       expect(faults.posts).toHaveLength(posts);
       expect(f.rows()).toEqual(receipt);

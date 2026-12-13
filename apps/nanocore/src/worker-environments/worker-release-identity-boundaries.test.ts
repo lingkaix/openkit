@@ -29,8 +29,8 @@ import { createNativeTaskAdmissionFixture } from '../test-support/native-task-ad
 import { operationRequest } from '../test-support/operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
-import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
 
 const imageDigest = `sha256:${'d'.repeat(64)}`;
 const mismatch = { sourceCommit: 'b'.repeat(40), releaseTag: null };
@@ -154,12 +154,29 @@ async function administrationFixture() {
         }
       )
     );
+  const readTurn = (handle: { readonly turnId: string; readonly workspaceId: string }) =>
+    app.request(
+      ...operationRequest(
+        'turn.read',
+        {},
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            threadId: thread.id,
+            turnId: handle.turnId,
+            workspaceId: handle.workspaceId,
+          }),
+        }
+      )
+    );
   return {
     app,
     effects,
     initial,
     filePath: join(root, 'config', fileId),
     prepare,
+    readTurn,
     changeImageRelease() {
       releaseIdentity = mismatch;
     },
@@ -170,11 +187,17 @@ it('returns the trusted incompatibility from public preparation before accepting
   const f = await administrationFixture();
   f.changeImageRelease();
   const response = await f.prepare();
-  expect(response.status).toBe(409);
-  expect(await response.json()).toMatchObject({
-    code: 'worker_release_incompatible',
-    message: safeMessage,
-  });
+  expect(response.status).toBe(202);
+  const handle = (await response.json()) as { turnId: string; workspaceId: string };
+  await vi.waitFor(
+    async () =>
+      expect(await (await f.readTurn(handle)).json()).toMatchObject({
+        status: 'failed',
+        preparation: { state: 'failed' },
+        error: { code: 'worker_release_incompatible', message: safeMessage },
+      }),
+    { timeout: 5000 }
+  );
   expect(f.effects.map((effect) => effect.kind)).toEqual(['image.acquire', 'image.inspect']);
   expect(readFileSync(f.filePath, 'utf8')).toBe(f.initial);
 });
@@ -182,8 +205,19 @@ it('returns the trusted incompatibility from public preparation before accepting
 it('returns the trusted incompatibility from public activation after a genuine successful preparation', async () => {
   const f = await administrationFixture();
   const preparation = await f.prepare();
-  const prepared = (await preparation.json()) as PrepareWorkerEnvironmentResponse;
-  expect(preparation.status, JSON.stringify(prepared)).toBe(200);
+  expect(preparation.status).toBe(202);
+  const handle = (await preparation.json()) as { turnId: string; workspaceId: string };
+  let prepared!: PrepareWorkerEnvironmentResponse;
+  await vi.waitFor(
+    async () => {
+      const view = (await (await f.readTurn(handle)).json()) as {
+        preparation?: { result?: PrepareWorkerEnvironmentResponse; state: string };
+      };
+      expect(view.preparation?.state).toBe('resolved');
+      prepared = view.preparation!.result!;
+    },
+    { timeout: 5000 }
+  );
   f.effects.length = 0;
   f.changeImageRelease();
   const response = await f.app.request(

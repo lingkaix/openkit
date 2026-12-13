@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import {
+  PrepareWorkerEnvironmentResponseSchema,
   WORKER_ENVIRONMENT_OPERATION_DEFINITIONS,
   workerEnvironmentActivationConfirmation,
 } from '@openkit/app-api-schemas';
@@ -162,6 +163,7 @@ async function fixture(t) {
     },
   };
   const calls = [];
+  let preparedResult;
   let phase = 'old';
   const source = { tag, sourceCommit, appDigest: digest };
   const idle = () => ({
@@ -301,6 +303,14 @@ async function fixture(t) {
       else if (operation === 'app-update.preflight') out = idle();
       else if (operation === 'thread.read')
         out = { thread: { id: 'retained-thread', content: 'unchanged retained bytes' } };
+      else if (operation === 'turn.read')
+        out = {
+          id: input.turnId,
+          owner: { kind: 'workspace', workspaceId: input.workspaceId },
+          status: 'completed',
+          threadId: input.threadId,
+          preparation: { result: structuredClone(preparedResult), state: 'resolved' },
+        };
       else if (operation === 'app-update.prepare')
         out = {
           requestId: appRequestId,
@@ -366,7 +376,13 @@ async function fixture(t) {
           },
         };
         out.activationConfirmation = workerEnvironmentActivationConfirmation(out);
-        out = definition.outputSchema.parse(out);
+        preparedResult = PrepareWorkerEnvironmentResponseSchema.parse(
+          JSON.parse(JSON.stringify(out))
+        );
+        out = definition.outputSchema.parse({
+          turnId: 'tu_0190f4c8-0000-7000-8000-000000000009',
+          workspaceId: 'ws_0190f4c8-0000-7000-8000-000000000001',
+        });
       } else if (operation === 'worker-environment.activate') {
         const definition = WORKER_ENVIRONMENT_OPERATION_DEFINITIONS[operation];
         const request = definition.inputSchema.parse(input);

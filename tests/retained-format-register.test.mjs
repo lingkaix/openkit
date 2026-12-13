@@ -46,7 +46,7 @@ test('the retained-format register carries the complete SQLite authority table',
     register.source,
     'legacy:docs/specs/20261017-retained_format_register.md#sqlite-authority-families'
   );
-  assert.equal(rows.length, 47, 'all SQLite Authority Families rows are present');
+  assert.equal(rows.length, 48, 'all SQLite Authority Families rows are present');
   assert.deepEqual(register.ownerCodes, {
     L: 'legacy:docs/specs/20260703-storage_layout_record_ownership.md',
     E: 'legacy:docs/specs/20260703-schema_evolution_record_envelope.md',

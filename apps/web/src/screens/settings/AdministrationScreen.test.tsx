@@ -1073,29 +1073,68 @@ describe('Administration', () => {
 
   it('prepares from the exact published Agent manifest without a Workspace-scoped target', async () => {
     const user = userEvent.setup();
-    const prepareWorkerEnvironment = vi.fn().mockImplementation((input) =>
+    const turnId = 'tu_00000000-0000-71df-9e29-90f5b5578e47';
+    // The accepted preparation returns only a handle; the result arrives through the
+    // authorized turn.read observation of its causation Turn.
+    let acceptedRequestId: string | undefined;
+    const prepareWorkerEnvironment = vi.fn().mockImplementation((input) => {
+      acceptedRequestId = input.requestId;
+      return Promise.resolve({ turnId, workspaceId: QUICK_CHAT.id });
+    });
+    const readTurn = vi.fn().mockImplementation((input) =>
       Promise.resolve({
-        affectedStorage: CANDIDATE_PAYLOAD.affectedStorage,
-        activationConfirmation: workerEnvironmentActivationConfirmation({
-          affectedStorage: CANDIDATE_PAYLOAD.affectedStorage,
-          configuration: input.configuration,
-          replaceNow: input.replaceNow,
-          resolvedCandidate: RESOLVED_CANDIDATE,
-          image: CANDIDATE_PAYLOAD.image,
-          target: input.target,
-        }),
-        authoredCandidate: AUTHORED_CANDIDATE,
-        configuration: input.configuration,
-        image: CANDIDATE_PAYLOAD.image,
-        preparedAt: TIMESTAMP,
-        replaceNow: input.replaceNow,
-        requestId: input.requestId,
-        resolvedCandidate: RESOLVED_CANDIDATE,
-        target: input.target,
+        completedAt: TIMESTAMP,
+        configVersion: null,
+        contextPackageDigest: null,
+        durationMs: null,
+        error: null,
+        id: input.turnId,
+        items: [],
+        owner: { kind: 'workspace', workspaceId: QUICK_CHAT.id },
+        preparation: {
+          result: {
+            affectedStorage: CANDIDATE_PAYLOAD.affectedStorage,
+            activationConfirmation: workerEnvironmentActivationConfirmation({
+              affectedStorage: CANDIDATE_PAYLOAD.affectedStorage,
+              configuration: {
+                expectedRevision: CONFIG_REVISION,
+                fileId: 'agents/codex.agent.jsonc',
+              },
+              replaceNow: {
+                prompt: 'Continue from the retained files with the prepared environment.',
+                threadId: 'th_00000000-0000-7661-815f-0101e9c6c0d8',
+                workspaceId: PROJECT.id,
+              },
+              resolvedCandidate: RESOLVED_CANDIDATE,
+              image: CANDIDATE_PAYLOAD.image,
+              target: { agentId: 'codex', kind: 'agent' },
+            }),
+            authoredCandidate: AUTHORED_CANDIDATE,
+            configuration: {
+              expectedRevision: CONFIG_REVISION,
+              fileId: 'agents/codex.agent.jsonc',
+            },
+            image: CANDIDATE_PAYLOAD.image,
+            preparedAt: TIMESTAMP,
+            replaceNow: {
+              prompt: 'Continue from the retained files with the prepared environment.',
+              threadId: 'th_00000000-0000-7661-815f-0101e9c6c0d8',
+              workspaceId: PROJECT.id,
+            },
+            requestId: acceptedRequestId,
+            resolvedCandidate: RESOLVED_CANDIDATE,
+            target: { agentId: 'codex', kind: 'agent' },
+          },
+          state: 'resolved',
+        },
+        startedAt: TIMESTAMP,
+        status: 'completed',
+        threadId: input.threadId,
+        triggerActor: { id: 'usr_00000000-0000-7000-8000-000000000001', kind: 'user' },
       })
     );
     const client = makeClient(
-      { 'worker-environment.prepare': prepareWorkerEnvironment },
+      { 'worker-environment.prepare': prepareWorkerEnvironment, 'turn.read': readTurn },
       {
         'thread.list': vi.fn().mockImplementation(({ workspaceId }) =>
           Promise.resolve({

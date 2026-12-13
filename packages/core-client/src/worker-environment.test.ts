@@ -73,6 +73,74 @@ describe('Worker environment App API client', () => {
             target,
           });
         }
+        if (url.pathname.endsWith('worker-environment.prepare')) {
+          return Response.json(
+            {
+              turnId: 'tu_00000000-0000-71df-9e29-90f5b5578e47',
+              workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+            },
+            { status: 202 }
+          );
+        }
+        if (url.pathname.endsWith('turn.read')) {
+          const result = {
+            activationConfirmation: workerEnvironmentActivationConfirmation({
+              image: {
+                digest: DIGEST,
+                environmentDefaults: {
+                  defaultsDigest:
+                    'sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a',
+                },
+              },
+              affectedStorage,
+              configuration,
+              replaceNow,
+              resolvedCandidate,
+              target,
+            }),
+            affectedStorage,
+            authoredCandidate,
+            configuration,
+            image: {
+              environmentDefaults: {
+                defaultsDigest:
+                  'sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a',
+                names: [],
+                classification: 'unadmitted',
+              },
+              digest: DIGEST,
+              platform: environment.layout.platform,
+              storageLayout: {
+                family: environment.layout.family,
+                gid: environment.layout.gid,
+                targets: environment.layout.targets,
+                uid: environment.layout.uid,
+                version: environment.layout.version,
+                workingDirectory: environment.layout.workingDirectory,
+              },
+            },
+            preparedAt: TIMESTAMP,
+            replaceNow,
+            requestId: REQUEST_ID,
+            resolvedCandidate,
+            target,
+          };
+          return Response.json({
+            completedAt: TIMESTAMP,
+            configVersion: null,
+            contextPackageDigest: null,
+            durationMs: null,
+            error: null,
+            id: 'tu_00000000-0000-71df-9e29-90f5b5578e47',
+            items: [],
+            owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+            preparation: { result, state: 'resolved' },
+            startedAt: TIMESTAMP,
+            status: 'completed',
+            threadId: 'th_00000000-0000-79b7-9009-e76cfeceddee',
+            triggerActor: { id: 'usr_00000000-0000-7000-8000-000000000001', kind: 'user' },
+          });
+        }
         return Response.json({
           activationConfirmation: workerEnvironmentActivationConfirmation({
             image: {
@@ -126,6 +194,11 @@ describe('Worker environment App API client', () => {
       requestId: REQUEST_ID,
       target,
     });
+    await client.operations['turn.read']({
+      threadId: 'th_00000000-0000-79b7-9009-e76cfeceddee',
+      turnId: 'tu_00000000-0000-71df-9e29-90f5b5578e47',
+      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+    });
     await client.operations['worker-environment.recover']({
       administrationThreadId: 'th_00000000-0000-7517-9a5a-1c5686fe112c',
       recoverFrom: authoredCandidate,
@@ -156,11 +229,17 @@ describe('Worker environment App API client', () => {
 
     expect(requests.map(({ path }) => path)).toEqual([
       '/api/app/operations/worker-environment.prepare',
+      '/api/app/operations/turn.read',
       '/api/app/operations/worker-environment.recover',
       '/api/app/operations/worker-environment.activate',
     ]);
     expect(requests[0]?.body).toMatchObject({ target, replaceNow });
     expect(requests[1]?.body).toEqual({
+      threadId: 'th_00000000-0000-79b7-9009-e76cfeceddee',
+      turnId: 'tu_00000000-0000-71df-9e29-90f5b5578e47',
+      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+    });
+    expect(requests[2]?.body).toEqual({
       administrationThreadId: 'th_00000000-0000-7517-9a5a-1c5686fe112c',
       recoverFrom: authoredCandidate,
     });

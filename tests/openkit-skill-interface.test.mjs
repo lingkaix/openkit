@@ -4140,6 +4140,10 @@ test('the bundled CLI sends Worker environment preparation and activation to glo
     resolvedCandidate,
     target,
   };
+  const acceptedHandle = {
+    turnId: 'tu_00000000-0000-71df-9e29-90f5b5578e47',
+    workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+  };
   const prepared = await runCli(
     ['ops', 'call', 'worker-environment.prepare', '--input', '-'],
     {
@@ -4154,8 +4158,8 @@ test('the bundled CLI sends Worker environment preparation and activation to glo
           if (options.method !== 'POST') throw new Error('unexpected method');
           const body = JSON.parse(options.body);
           if (body.workspaceId !== undefined || body.mode !== undefined || body.target?.kind !== 'agent') throw new Error('unexpected body');
-          return new Response(${JSON.stringify(JSON.stringify(preparedResponse))}, {
-            status: 200,
+          return new Response(${JSON.stringify(JSON.stringify(acceptedHandle))}, {
+            status: 202,
             headers: { 'content-type': 'application/json' },
           });
         };
@@ -4163,7 +4167,54 @@ test('the bundled CLI sends Worker environment preparation and activation to glo
     ]
   );
   assert.equal(prepared.code, 0, `${prepared.stdout}\n${prepared.stderr}`);
-  assert.equal(JSON.parse(prepared.stdout).data.activationConfirmation, activationConfirmation);
+  assert.deepEqual(JSON.parse(prepared.stdout).data, acceptedHandle);
+
+  const observedTurn = {
+    id: acceptedHandle.turnId,
+    owner: { kind: 'workspace', workspaceId: acceptedHandle.workspaceId },
+    threadId: prepareInput.administrationThreadId,
+    triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
+    items: [],
+    error: null,
+    status: 'completed',
+    configVersion: null,
+    startedAt: null,
+    completedAt: null,
+    durationMs: null,
+    contextPackageDigest: null,
+    preparation: { result: preparedResponse, state: 'resolved' },
+  };
+  const observed = await runCli(
+    ['ops', 'call', 'turn.read', '--input', '-'],
+    {
+      OPENKIT_NANOCORE_TOKEN: ['okt', 'administrator'].join('_'),
+      OPENKIT_NANOCORE_URL: 'http://nanocore.example',
+    },
+    JSON.stringify({
+      threadId: prepareInput.administrationThreadId,
+      turnId: acceptedHandle.turnId,
+      workspaceId: acceptedHandle.workspaceId,
+    }),
+    [
+      commandModule(`
+        globalThis.fetch = async (url, options) => {
+          if (url !== 'http://nanocore.example/api/app/operations/turn.read') throw new Error('unexpected URL');
+          if (options.method !== 'POST') throw new Error('unexpected method');
+          const body = JSON.parse(options.body);
+          if (body.threadId !== '${prepareInput.administrationThreadId}' || body.turnId !== '${acceptedHandle.turnId}' || body.workspaceId !== '${acceptedHandle.workspaceId}') throw new Error('unexpected body');
+          return new Response(${JSON.stringify(JSON.stringify(observedTurn))}, {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        };
+      `),
+    ]
+  );
+  assert.equal(observed.code, 0, `${observed.stdout}\n${observed.stderr}`);
+  assert.equal(
+    JSON.parse(observed.stdout).data.preparation.result.activationConfirmation,
+    activationConfirmation
+  );
 
   const activateInput = {
     ...activation,
