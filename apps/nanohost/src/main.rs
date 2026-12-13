@@ -80,11 +80,6 @@ use object_executors::{
 use openshell_client::NanoHostOpenShellClient;
 use persistent_volume::PersistentVolumeStore;
 use receipt_store::ReceiptStore;
-#[cfg(test)]
-use sandbox_bridge::{
-    FILE_EFFECT_MAX_BYTES, FileEffectKind, FileEffectPresence, FileEffectRequest,
-    RetainedExportResult,
-};
 use tokio::sync::Mutex;
 
 /// The original attachment could not be selected. No resident received the body.
@@ -209,10 +204,6 @@ fn parse_nanohost_session_inputs(
 enum ExecutedEffectResult {
     /// Existing bounded JSON result, including the exact optional-export absence fact.
     Json(serde_json::Value),
-    /// Complete verified raw export tuple eligible for exact successor resend.
-    FileExport(RetainedExportResult),
-    /// `workspace.collect` file-data result, either exact JSON or the candidate body.
-    WorkspaceCollect(workspace_collect::WorkspaceCollectDelivery),
 }
 
 /// Exit status for a terminal credential hold.
@@ -309,210 +300,6 @@ fn sandbox_lifecycle_result(
 
 #[cfg(test)]
 type EffectExecution = Result<ExecutedEffectResult, &'static str>;
-
-/// Calls the one existing local owner selected by a fixed effect path (legacy test seam only).
-#[cfg(test)]
-fn execute_effect_command(
-    coordinator: &mut EpochCoordinator,
-    command: &mut PolledEffectCommand,
-) -> EffectExecution {
-    let mut observation = telemetry::Observation::start(
-        "nanohost.effect",
-        &command.trace_context,
-        vec![opentelemetry::KeyValue::new(
-            "openkit.operation",
-            OuterSessionOperation::from(command.kind).as_str(),
-        )],
-        Some(coordinator.startup_context()),
-    );
-    command.trace_context = observation.context();
-    // This owner is synchronous. Never retain an attached context across an await.
-    let _active = command.trace_context.clone().attach();
-    if let Some(reason) = command.admission_failure {
-        return Err(reason);
-    }
-    let string = |name: &str| {
-        command
-            .input
-            .get(name)
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.is_empty() && !value.contains(['\r', '\n', '\0']))
-            .ok_or("effect command field invalid")
-    };
-    let result = match command.kind {
-        RuntimeEffectKind::CreateSandbox
-        | RuntimeEffectKind::DeleteSandbox
-        | RuntimeEffectKind::OpenBridge
-        | RuntimeEffectKind::CloseBridge
-        | RuntimeEffectKind::AcquireImage
-        | RuntimeEffectKind::BuildImage
-        | RuntimeEffectKind::InspectImage
-        | RuntimeEffectKind::InspectStorage
-        | RuntimeEffectKind::PurgeStorage => {
-            Err("image, sandbox, and storage operations migrated to object exchange")
-        }
-        RuntimeEffectKind::ExportFile => {
-            let max_byte_length = command
-                .input
-                .get("maxByteLength")
-                .and_then(serde_json::Value::as_u64)
-                .filter(|value| *value >= 1 && *value <= file_transfer::FILE_BYTES + 1)
-                .ok_or("file.export maximum invalid")?;
-            let presence = match string("presence")? {
-                "required" => FileEffectPresence::Required,
-                "optional" => FileEffectPresence::Optional,
-                _ => return Err("file.export presence invalid"),
-            };
-            let live = match command
-                .input
-                .get("purpose")
-                .and_then(serde_json::Value::as_str)
-            {
-                Some("artifact-submission") => true,
-                None | Some("terminal") => false,
-                _ => return Err("file.export purpose invalid"),
-            };
-            if live
-                && (presence != FileEffectPresence::Optional
-                    || max_byte_length > file_transfer::FILE_BYTES + 1
-                    || [
-                        "submissionRequestId",
-                        "turnId",
-                        "launchId",
-                        "packageSnapshotId",
-                        "leaseId",
-                        "backendSessionId",
-                    ]
-                    .iter()
-                    .any(|key| {
-                        command
-                            .input
-                            .get(*key)
-                            .and_then(serde_json::Value::as_str)
-                            .is_none_or(str::is_empty)
-                    })
-                    || command.input.get("terminalBarrierProved").is_some()
-                    || command.input.get("finalStatusAccepted").is_some())
-            {
-                return Err("file.export live admission invalid");
-            }
-            if !live && max_byte_length != FILE_EFFECT_MAX_BYTES {
-                return Err("file.export terminal maximum invalid");
-            }
-            let Some((_, sandbox_id)) = openshell_address::command_address(&command.input)
-                .filter(|(id, name)| coordinator.prove_incarnation(id, None)
-                    .is_ok_and(|sandbox| &sandbox.name == name))
-            else {
-                return Ok(ExecutedEffectResult::Json(serde_json::json!({
-                    "state": "refused", "reasonCode": "binding_conflict",
-                })));
-            };
-            let request = FileEffectRequest {
-                artifact_submission: live,
-                request_id: command.request_id.clone(),
-                sandbox_id,
-                slot: string("slot")?.to_string(),
-                relative_path: PathBuf::from(string("relativePath")?),
-                sha256: String::new(),
-                byte_length: max_byte_length,
-                kind: FileEffectKind::ExportFile,
-                presence,
-            };
-            let terminal_barrier_proved = command
-                .input
-                .get("terminalBarrierProved")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true);
-            let final_status = command
-                .input
-                .get("finalStatusAccepted")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true);
-            Ok(
-                match coordinator.export_file(&request, terminal_barrier_proved, final_status) {
-                    Ok(Some(result)) => ExecutedEffectResult::FileExport(result),
-                    Ok(None) => ExecutedEffectResult::Json(serde_json::json!({"state": "absent"})),
-                    Err("artifact_file_not_regular") if live => ExecutedEffectResult::Json(
-                        serde_json::json!({"state":"refused","reasonCode":"artifact_file_not_regular"}),
-                    ),
-                    Err(error) => return Err(error),
-                },
-            )
-        }
-        RuntimeEffectKind::ImportReference => {
-            // The session owner verifies `content-length`, `x-openkit-request-id`, `x-openkit-relative-path`, `x-openkit-entry-kind`, file-only metadata, and the complete body before exposing this entry to the Sandbox helper.
-            let file_data = command
-                .file_data
-                .as_ref()
-                .ok_or("reference.import raw body missing")?;
-            let sandbox = coordinator
-                .prove_incarnation(
-                    &file_data.incarnation_id,
-                    Some(file_data.attachment_generation),
-                )
-                .map_err(|_| REFERENCE_IMPORT_BINDING_REFUSED)?
-                .clone();
-            if let Some(metadata) = command.input.get("providerBinding") {
-                Ok(ExecutedEffectResult::Json(
-                    coordinator.import_static_provider(
-                        &sandbox,
-                        &command.request_id,
-                        &file_data.relative_path,
-                        &file_data.entry,
-                        metadata,
-                    )?,
-                ))
-            } else {
-                let carriage = coordinator.import_reference(
-                    &sandbox,
-                    &command.request_id,
-                    &file_data.slot,
-                    &file_data.relative_path,
-                    &file_data.entry,
-                )?;
-                let result: Result<serde_json::Value, &'static str> = Ok(serde_json::json!({
-                    "byteLength": carriage.byte_length(),
-                    "reference": carriage.complete()?,
-                }));
-                result.map(|mut result| {
-                    if matches!(
-                        file_data.slot.as_str(),
-                        "runtime-credential" | "runtime-credential-replace"
-                    ) {
-                        result["credentialProtection"] = serde_json::json!({
-                        "ephemeral":true,"outsideRetainedStorage":true,
-                        "excludedFromCapture":true,"excludedFromExport":true});
-                    }
-                    ExecutedEffectResult::Json(result)
-                })
-            }
-        }
-        RuntimeEffectKind::CollectWorkspace => {
-            // Drop runtime-env values before any failure return. The collector keeps them in memory only for the scan.
-            let input = std::mem::replace(&mut command.input, serde_json::json!({}));
-            Ok(ExecutedEffectResult::WorkspaceCollect(
-                workspace_collect::execute_collect(coordinator, &command.request_id, &input),
-            ))
-        }
-    };
-    observation.finish(result.is_ok());
-    result
-}
-
-/// Applies the existing reconnect retention rule to the actual pending-result slot (legacy test seam only).
-#[cfg(test)]
-fn clear_pending_after_failure(
-    pending: &mut Option<(PolledEffectCommand, ExecutedEffectResult)>,
-    failure: &OuterSessionFailure,
-) {
-    let retain = failure.disposition() == OuterSessionDisposition::Reconnect
-        && pending
-            .as_ref()
-            .is_some_and(|(command, _)| !nanocore_session::clear_lost_effect_result(command.kind));
-    if !retain {
-        *pending = None;
-    }
-}
 
 /// Prepares one fresh process attempt after the supervisor proves its predecessor absent.
 ///
@@ -1560,10 +1347,7 @@ mod tests {
         assert!(continuing.is_none());
         let (queued_command, super::ExecutedEffectResult::Json(queued_proof)) = pending
             .take()
-            .expect("completed Stop staged in result slot")
-        else {
-            panic!("staged Stop must have a wire result");
-        };
+            .expect("completed Stop staged in result slot");
         let mut submitted = None;
         let failure = super::submit_stop_before_fault(
             async {
