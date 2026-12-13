@@ -418,19 +418,21 @@ fn preseed_32_escaped_max_targets(
 
 /// One request the Host sent to Core.
 #[derive(Clone, Debug)]
-struct Seen {
+pub(crate) struct Seen {
     /// Zero-based physical connection index.
-    connection: usize,
-    path: String,
-    body: Value,
+    pub(crate) connection: usize,
+    pub(crate) path: String,
+    pub(crate) body: Value,
 }
 
 /// Core's answer to one Host request.
-enum Reply {
+pub(crate) enum Reply {
     /// Empty response with this status.
     Status(u16),
     /// `200` with this JSON body.
     Json(Value),
+    /// Delay one exchange ACK without blocking other HTTP/2 streams.
+    Held(tokio::sync::oneshot::Receiver<()>, Value),
 
     /// Closes the physical connection without an answer: the response is lost.
     Close,
@@ -440,15 +442,17 @@ type Script = Box<dyn FnMut(&Seen, &[Seen]) -> Reply + Send>;
 
 /// Accepts every connection the Host opens, answers admission and readiness, and asks the
 /// script for every other answer.
-struct CorePeer {
-    url: String,
+pub(crate) struct CorePeer {
+    pub(crate) url: String,
     seen: Arc<Mutex<Vec<Seen>>>,
-    version: tokio::sync::watch::Receiver<usize>,
+    pub(crate) version: tokio::sync::watch::Receiver<usize>,
     accept: tokio::task::JoinHandle<()>,
 }
 
 impl CorePeer {
-    async fn start(script: impl FnMut(&Seen, &[Seen]) -> Reply + Send + 'static) -> Self {
+    pub(crate) async fn start(
+        script: impl FnMut(&Seen, &[Seen]) -> Reply + Send + 'static,
+    ) -> Self {
         Self::start_after(0, script).await
     }
 
@@ -487,7 +491,7 @@ impl CorePeer {
         }
     }
 
-    fn seen(&self) -> Vec<Seen> {
+    pub(crate) fn seen(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
     }
 }
@@ -564,6 +568,12 @@ async fn serve_connection(
                     Reply::Close => return true,
                     Reply::Status(status) => (status, None),
                     Reply::Json(body) => (200, Some(body)),
+                    Reply::Held(gate, body) => {
+                        if gate.await.is_err() {
+                            return true;
+                        }
+                        (200, Some(body))
+                    }
                 };
                     let mut response = http::Response::builder().status(status);
                     if path == ADMIT {
@@ -661,7 +671,7 @@ fn describe(waited: &Waited) -> String {
 
 /// R4/R6: the outer ID addresses the incarnation. Create and Stop identities
 /// live inside the immutable spec; neither is an independently pollable command.
-fn sandbox_object(mut input: Value, origin: &str) -> Value {
+pub(crate) fn sandbox_object(mut input: Value, origin: &str) -> Value {
     let q = input.as_object_mut().unwrap().remove("requestId").unwrap();
     let mut spec = input.clone();
     spec["createInput"] = input.clone();
@@ -674,7 +684,7 @@ fn sandbox_object(mut input: Value, origin: &str) -> Value {
     json!({"id":input["incarnationId"], "kind":"sandbox", "want":"run", "spec":spec})
 }
 
-fn exchange(seen: &Seen, revision: u64, objects: &[Value]) -> Reply {
+pub(crate) fn exchange(seen: &Seen, revision: u64, objects: &[Value]) -> Reply {
     assert_eq!(seen.path, EXCHANGE);
     let session = &seen.body["session"];
     assert!(is_hex64(&session["receiptStoreId"]));
@@ -685,7 +695,7 @@ fn exchange(seen: &Seen, revision: u64, objects: &[Value]) -> Reply {
     }))
 }
 
-fn status<'a>(seen: &'a Seen, id: &str) -> Option<&'a Value> {
+pub(crate) fn status<'a>(seen: &'a Seen, id: &str) -> Option<&'a Value> {
     seen.body["objects"]
         .as_array()?
         .iter()
@@ -1754,7 +1764,11 @@ use crate::host_kernel::{ExecutorOutcome, KernelAction, KernelEvent};
 use crate::object_contract::HostObjectKind;
 use crate::object_executors::ObjectExecutorRuntime;
 
-fn executors(root: &Path, receipts: &Path, coordinator: EpochCoordinator) -> ObjectExecutorRuntime {
+pub(crate) fn executors(
+    root: &Path,
+    receipts: &Path,
+    coordinator: EpochCoordinator,
+) -> ObjectExecutorRuntime {
     let inputs = crate::tests::loopback_session_inputs(root, "http://127.0.0.1:1");
     let epoch = coordinator.physical_epoch().to_owned();
     let store = crate::receipt_store::ReceiptStore::open(
