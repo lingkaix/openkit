@@ -16,7 +16,7 @@ type Route = {
   readonly handler?: object;
 };
 const IMAGE_PATH = '/api/nanohost/transport/effects/image.build/input';
-const IMAGE_INPUT = `POST ${IMAGE_PATH}`;
+const BUILD_INPUT_KEY = 'POST /api/nanohost/transport/objects/bytes/build-input';
 /** Bounded mapping of the one real terminal USE handler hidden behind ALL *. */
 function nativeWildcard(route: Route) {
   return (
@@ -131,22 +131,8 @@ function audit(
         common.set(`${method.toUpperCase()} ${path.replace(/\{([A-Za-z0-9_]+)\}/g, ':$1')}`, id);
     }
   }
-  // The actual native handler is selected from this real composition, not by
-  // method/path deduplication. No registration counts or Hono subclass are used.
-  const nativeInputHandler = routes.find(nativeWildcard)?.handler;
   for (const route of routes) {
-    let key = `${route.method === '*' ? 'ALL' : route.method.toUpperCase()} ${route.path}`;
-    const nativeInput = key === 'ALL /*' && nativeWildcard(route);
-    if (nativeInput) {
-      if (route.handler !== nativeInputHandler) {
-        diagnostics.push({
-          entry: IMAGE_INPUT,
-          reason: 'Unresolved terminal wildcard input handler.',
-        });
-        continue;
-      }
-      key = IMAGE_INPUT;
-    }
+    const key = `${route.method === '*' ? 'ALL' : route.method.toUpperCase()} ${route.path}`;
     const id = common.get(key);
     if (id) {
       if (!Object.hasOwn(contracts, id))
@@ -165,14 +151,6 @@ function audit(
       continue;
     }
     if (!check(key, direct[key])) continue;
-    if (nativeInput && exposure(direct[key])?.kind !== 'switchable') {
-      diagnostics.push({
-        entry: key,
-        reason:
-          'Terminal NanoHost input requires switchable native ownership, not global middleware.',
-      });
-      continue;
-    }
     const path = key.slice(key.indexOf(' ') + 1);
     const seam = gateway.has(key)
       ? 'llm-gateway'
@@ -274,40 +252,36 @@ it('does not permit a shared group to capture native Policy recovery', async () 
   );
 });
 
-it('maps the actual native wildcard handler to owned NanoHost input rather than exempt middleware', async () => {
+it('maps the NanoHost object byte input routes to switchable native ownership rather than exempt middleware', async () => {
   const f = await fixture();
-  const actual = f.app.routes.find(nativeWildcard);
-  expect(actual?.handler).toBeDefined();
+  // Transport revision 5 mounts the object byte routes as direct POST handlers: no terminal
+  // use handler hides behind the ALL * wildcard for this surface any more.
+  const objectRouteKeys = [
+    'POST /api/nanohost/transport/objects/exchange',
+    'POST /api/nanohost/transport/objects/bytes/build-input',
+    'POST /api/nanohost/transport/objects/bytes/import',
+    'POST /api/nanohost/transport/objects/bytes/export',
+    'POST /api/nanohost/transport/objects/bytes/collect-checks',
+    'POST /api/nanohost/transport/objects/bytes/collect',
+  ];
+  for (const key of objectRouteKeys) {
+    const [method, ...pathParts] = key.split(' ');
+    const path = pathParts.join(' ');
+    expect(
+      f.app.routes.some((route) => route.method.toUpperCase() === method && route.path === path),
+      `${key} is a direct mounted route`
+    ).toBe(true);
+    expect(NON_API_EXPOSURE_DEFINITIONS[key]).toMatchObject({
+      exposure: { kind: 'switchable', owner: 'nanohost', group: 'nanohost' },
+    });
+  }
+  expect(f.app.routes.find(nativeWildcard)).toBeUndefined();
+
+  // The real audit diagnoses the build-input byte route when its enforcement mapping is removed.
   const missing = Object.fromEntries(
-    Object.entries(NON_API_EXPOSURE_DEFINITIONS).filter(([key]) => key !== IMAGE_INPUT)
+    Object.entries(NON_API_EXPOSURE_DEFINITIONS).filter(([key]) => key !== BUILD_INPUT_KEY)
   );
   expect(audit(f.app.routes, f.ids, OPERATION_REGISTRY, missing)).toEqual(
-    expect.arrayContaining([expect.objectContaining({ entry: IMAGE_INPUT })])
-  );
-  const independentInput = {
-    ...NON_API_EXPOSURE_DEFINITIONS,
-    [IMAGE_INPUT]: { exposure: { kind: 'independent', owner: 'nanohost' } },
-  };
-  expect(audit(f.app.routes, f.ids, OPERATION_REGISTRY, independentInput)).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({
-        entry: IMAGE_INPUT,
-        reason:
-          'Terminal NanoHost input requires switchable native ownership, not global middleware.',
-      }),
-    ])
-  );
-  // A second actual USE callback cannot borrow the original native handler's identity.
-  f.app.use('*', async (c, next) => {
-    if (c.req.path !== '/api/nanohost/transport/effects/image.build/input') return next();
-    return c.body(null, 418);
-  });
-  expect(audit(f.app.routes, f.ids)).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({
-        entry: IMAGE_INPUT,
-        reason: 'Unresolved terminal wildcard input handler.',
-      }),
-    ])
+    expect.arrayContaining([expect.objectContaining({ entry: BUILD_INPUT_KEY })])
   );
 });
