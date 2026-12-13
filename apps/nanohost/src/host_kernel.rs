@@ -115,7 +115,10 @@ enum ReleasingState {
     /// S7 (T13): primary attempt is being cancelled after want >= Absent; waiting for join grace.
     CancellingAttempt { grace_deadline_ms: u64 },
     /// S8 (T15/T17/T19): Sandbox Stop queued in Stop-first FIFO waiting for slots + 2 capacity.
-    StopQueued { order: u64, release_deadline_ms: u64 },
+    StopQueued {
+        order: u64,
+        release_deadline_ms: u64,
+    },
     /// S9: Sandbox Stop dispatched to ObjectExecutorRuntime with a registered cancel handle.
     StopRunning { release_deadline_ms: u64 },
     /// S10a (T22 from S9): running Sandbox Stop passed release_deadline_ms; cancel sent, waiting grace.
@@ -160,10 +163,7 @@ enum ObjectPhaseState {
         facts: Option<Value>,
     },
     /// S4: standing Sandbox live (0 active executors, standing_pools retained).
-    Running {
-        attempt: u64,
-        facts: Value,
-    },
+    Running { attempt: u64, facts: Value },
     /// S7..S10b: wire `phase = "releasing"`.
     Releasing {
         attempt: u64,
@@ -172,10 +172,7 @@ enum ObjectPhaseState {
         state: ReleasingState,
     },
     /// S4_rtc (T09): run-to-completion terminal success (0 pools held).
-    Succeeded {
-        attempt: u64,
-        result: Value,
-    },
+    Succeeded { attempt: u64, result: Value },
     /// S5 (T10): primary attempt failed (for Sandbox, standing_pools stay held and Stop has NOT run, I2/I3).
     Failed {
         attempt: u64,
@@ -198,9 +195,7 @@ enum ObjectPhaseState {
         detail: Option<Value>,
     },
     /// S11 (T02/T05/T17-RTC/T20): proved absent (0 pools held, mandatory HostObjectAbsenceProof, I1).
-    Absent {
-        proof: HostObjectAbsenceProof,
-    },
+    Absent { proof: HostObjectAbsenceProof },
 }
 
 #[derive(Clone, Debug)]
@@ -704,10 +699,14 @@ impl HostKernel {
                 {
                     return;
                 }
-            } else if (entry.kind == HostObjectKind::Image && parse_image_spec(&entry.spec).is_err())
-                || (entry.kind == HostObjectKind::Sandbox && parse_sandbox_spec(&entry.spec).is_err())
-                || (entry.kind == HostObjectKind::Storage && parse_storage_spec(&entry.spec).is_err())
-                || (entry.kind == HostObjectKind::Transfer && parse_transfer_spec(&entry.spec).is_err())
+            } else if (entry.kind == HostObjectKind::Image
+                && parse_image_spec(&entry.spec).is_err())
+                || (entry.kind == HostObjectKind::Sandbox
+                    && parse_sandbox_spec(&entry.spec).is_err())
+                || (entry.kind == HostObjectKind::Storage
+                    && parse_storage_spec(&entry.spec).is_err())
+                || (entry.kind == HostObjectKind::Transfer
+                    && parse_transfer_spec(&entry.spec).is_err())
             {
                 return;
             }

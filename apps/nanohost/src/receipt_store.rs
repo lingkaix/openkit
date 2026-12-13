@@ -532,6 +532,41 @@ impl ReceiptStore {
         self.lookup(key)
     }
 
+    /// Returns true when the exact original Create request durably settled as a definite
+    /// pre-materialization failure (`NotTouched`, `PriorAvailable`, or `DetachedAvailable`)
+    /// in this physical Epoch, so `sandbox.release` can prove absence without an admitted slot.
+    pub(crate) fn is_settled_unmaterialized_create(
+        &self,
+        request_id: &str,
+        origin_physical_epoch: &str,
+        lease_id: &str,
+        sandbox_id: &str,
+        storage_ref: &str,
+        attachment_generation: u64,
+    ) -> bool {
+        match self.lookup_receipt(request_id) {
+            ("settled", Some(record)) => {
+                record.operation == "sandbox.create"
+                    && record.origin_physical_epoch == origin_physical_epoch
+                    && record.origin_physical_epoch == self.identity.current_physical_epoch
+                    && record.attempt_id == lease_id
+                    && record.sandbox_id == sandbox_id
+                    && record.storage_ref == storage_ref
+                    && record.attachment_generation == attachment_generation
+                    && matches!(
+                        record.outcome,
+                        Some(CreateOutcome::EffectFailed {
+                            storage_evidence: StorageEvidence::NotTouched
+                                | StorageEvidence::PriorAvailable
+                                | StorageEvidence::DetachedAvailable,
+                            ..
+                        })
+                    )
+            }
+            _ => false,
+        }
+    }
+
     fn lookup(&self, key: &str) -> (&'static str, Option<ReceiptRecord>) {
         if !hex_id(key) || !matches!(is_missing(&self.staging_path(key)), Ok(true)) {
             return ("unknown", None);

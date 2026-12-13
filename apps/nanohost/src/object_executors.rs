@@ -9,7 +9,7 @@ use crate::epoch_coordinator::{
     EpochCoordinator, ImageExecutorHandle, ReservedCreate, StopIncarnationError,
 };
 use crate::file_transfer;
-use crate::host_kernel::{ExecutorOutcome, KernelAction, KernelEvent};
+use crate::host_kernel::{ExecPhase, ExecutorOutcome, KernelAction, KernelEvent};
 use crate::image_acquisition::BuildDefinition;
 use crate::nanocore_session;
 use crate::object_contract::{
@@ -53,9 +53,10 @@ pub struct ObjectExecutorRuntime {
     physical_epoch: String,
     startup_context: SpanContext,
     file_staging_root: PathBuf,
-    event_tx: mpsc::UnboundedSender<KernelEvent>,
-    event_rx: mpsc::UnboundedReceiver<KernelEvent>,
-    cancels: HashMap<String, (Arc<AtomicBool>, Arc<Notify>)>,
+    origin: Instant,
+    event_tx: mpsc::UnboundedSender<(ExecPhase, KernelEvent)>,
+    event_rx: mpsc::UnboundedReceiver<(ExecPhase, KernelEvent)>,
+    cancels: HashMap<(String, ExecPhase), (Arc<AtomicBool>, Arc<Notify>)>,
 }
 
 /// Starts one content-free local execution span linked to the Epoch's startup span (TRACE-R7).
@@ -95,30 +96,43 @@ impl ObjectExecutorRuntime {
             physical_epoch,
             startup_context,
             file_staging_root,
+            origin: Instant::now(),
             event_tx,
             event_rx,
             cancels: HashMap::new(),
         }
     }
 
+    /// Single enforcement point for I8: registers a live `(AtomicBool, Notify)` cancel handle
+    /// keyed by `(id, ExecPhase)` before spawning any primary Attempt or Release executor.
+    fn register_cancel(&mut self, id: &str, phase: ExecPhase) -> (Arc<AtomicBool>, Arc<Notify>) {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        self.cancels.insert(
+            (id.to_string(), phase),
+            (Arc::clone(&cancelled), Arc::clone(&notify)),
+        );
+        (cancelled, notify)
+    }
+
     /// Non-blockingly drains the next completed/progress event from any off-loop worker.
     pub fn try_recv(&mut self) -> Option<KernelEvent> {
-        let event = self.event_rx.try_recv().ok()?;
+        let (phase, event) = self.event_rx.try_recv().ok()?;
         if let KernelEvent::ExecutorFinished { ref id, .. }
         | KernelEvent::ExecutorRunning { ref id, .. } = event
         {
-            self.cancels.remove(id);
+            self.cancels.remove(&(id.clone(), phase));
         }
         Some(event)
     }
 
     /// Waits asynchronously for the next event from any off-loop worker.
     pub async fn recv(&mut self) -> Option<KernelEvent> {
-        let event = self.event_rx.recv().await?;
+        let (phase, event) = self.event_rx.recv().await?;
         if let KernelEvent::ExecutorFinished { ref id, .. }
         | KernelEvent::ExecutorRunning { ref id, .. } = event
         {
-            self.cancels.remove(id);
+            self.cancels.remove(&(id.clone(), phase));
         }
         Some(event)
     }
@@ -138,10 +152,7 @@ impl ObjectExecutorRuntime {
                 attempt,
                 ..
             } => {
-                let cancelled = Arc::new(AtomicBool::new(false));
-                let notify = Arc::new(Notify::new());
-                self.cancels
-                    .insert(id.clone(), (Arc::clone(&cancelled), Arc::clone(&notify)));
+                let (cancelled, notify) = self.register_cancel(&id, ExecPhase::Attempt);
                 match kind {
                     HostObjectKind::Image => {
                         self.spawn_image_object(
@@ -173,9 +184,11 @@ impl ObjectExecutorRuntime {
                 }
             }
             KernelAction::CancelAttempt { id, .. } => {
-                if let Some((flag, notify)) = self.cancels.get(&id) {
-                    flag.store(true, Ordering::SeqCst);
-                    notify.notify_waiters();
+                for phase in [ExecPhase::Attempt, ExecPhase::Release] {
+                    if let Some((flag, notify)) = self.cancels.get(&(id.clone(), phase)) {
+                        flag.store(true, Ordering::SeqCst);
+                        notify.notify_waiters();
+                    }
                 }
             }
             KernelAction::StopObject {
@@ -183,14 +196,18 @@ impl ObjectExecutorRuntime {
                 kind,
                 spec,
                 attempt,
-                ..
+                deadline_ms,
             } => {
-                if let Some((flag, notify)) = self.cancels.get(&id) {
+                if let Some((flag, notify)) = self.cancels.get(&(id.clone(), ExecPhase::Attempt)) {
                     flag.store(true, Ordering::SeqCst);
                     notify.notify_waiters();
                 }
                 if kind == HostObjectKind::Sandbox {
-                    self.spawn_sandbox_stop(id, spec, attempt);
+                    let (cancelled, notify) = self.register_cancel(&id, ExecPhase::Release);
+                    let now_ms = self.origin.elapsed().as_millis() as u64;
+                    let remaining_budget = Duration::from_secs(90)
+                        .min(Duration::from_millis(deadline_ms.saturating_sub(now_ms)));
+                    self.spawn_sandbox_stop(id, spec, attempt, cancelled, notify, remaining_budget);
                 }
             }
             KernelAction::RetireSandboxReceipts {
@@ -275,11 +292,14 @@ impl ObjectExecutorRuntime {
                 }
             };
             finish_effect_observation(&mut observation, &outcome);
-            let _ = tx.send(KernelEvent::ExecutorFinished {
-                id,
-                attempt,
-                outcome,
-            });
+            let _ = tx.send((
+                ExecPhase::Attempt,
+                KernelEvent::ExecutorFinished {
+                    id,
+                    attempt,
+                    outcome,
+                },
+            ));
         });
     }
 
@@ -302,8 +322,10 @@ impl ObjectExecutorRuntime {
                     residue: FailureResidue::None,
                     detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
                 },
-                Ok(_) if cancelled.load(Ordering::SeqCst) => ExecutorOutcome::Absent {
-                    proof: HostObjectAbsenceProof::NeverStarted,
+                Ok(_) if cancelled.load(Ordering::SeqCst) => ExecutorOutcome::Failed {
+                    cause: "cancelled".to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
                 },
                 Ok(spec) => {
                     let mut coordinator = coordinator.blocking_lock();
@@ -339,11 +361,14 @@ impl ObjectExecutorRuntime {
                 }
             };
             finish_effect_observation(&mut observation, &outcome);
-            let _ = tx.send(KernelEvent::ExecutorFinished {
-                id,
-                attempt,
-                outcome,
-            });
+            let _ = tx.send((
+                ExecPhase::Attempt,
+                KernelEvent::ExecutorFinished {
+                    id,
+                    attempt,
+                    outcome,
+                },
+            ));
         });
     }
 
@@ -369,8 +394,10 @@ impl ObjectExecutorRuntime {
                     residue: FailureResidue::None,
                     detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
                 },
-                Ok(_) if cancelled.load(Ordering::SeqCst) => ExecutorOutcome::Absent {
-                    proof: HostObjectAbsenceProof::NeverStarted,
+                Ok(_) if cancelled.load(Ordering::SeqCst) => ExecutorOutcome::Failed {
+                    cause: "cancelled".to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
                 },
                 Ok(spec) => {
                     run_transfer_object(
@@ -386,11 +413,14 @@ impl ObjectExecutorRuntime {
                 }
             };
             finish_effect_observation(&mut observation, &outcome);
-            let _ = tx.send(KernelEvent::ExecutorFinished {
-                id,
-                attempt,
-                outcome,
-            });
+            let _ = tx.send((
+                ExecPhase::Attempt,
+                KernelEvent::ExecutorFinished {
+                    id,
+                    attempt,
+                    outcome,
+                },
+            ));
         });
     }
 
@@ -440,11 +470,19 @@ impl ObjectExecutorRuntime {
                 }
             );
             observation.finish(returned);
-            let _ = tx.send(event);
+            let _ = tx.send((ExecPhase::Attempt, event));
         });
     }
 
-    fn spawn_sandbox_stop(&self, id: String, raw_spec: Value, attempt: u64) {
+    fn spawn_sandbox_stop(
+        &self,
+        id: String,
+        raw_spec: Value,
+        attempt: u64,
+        cancelled: Arc<AtomicBool>,
+        notify: Arc<Notify>,
+        remaining_budget: Duration,
+    ) {
         let coordinator = Arc::clone(&self.coordinator);
         let receipt_store = Arc::clone(&self.receipt_store);
         let physical_epoch = self.physical_epoch.clone();
@@ -453,21 +491,33 @@ impl ObjectExecutorRuntime {
         tokio::spawn(async move {
             let mut observation = start_effect_observation("sandbox.release", &startup_context);
             let outcome = match parse_sandbox_spec(&raw_spec) {
-                Err(reason) => ExecutorOutcome::Failed {
-                    cause: reason.to_string(),
-                    residue: FailureResidue::Unknown,
-                    detail: None,
+                Err(reason) => ExecutorOutcome::Unknown {
+                    what: "sandbox_release_failed".to_string(),
+                    inspection: "epoch_replacement_required".to_string(),
+                    detail: Some(serde_json::json!({ "cause": reason })),
                 },
                 Ok(spec) => {
-                    run_sandbox_stop(spec, physical_epoch, coordinator, receipt_store).await
+                    run_sandbox_stop(
+                        spec,
+                        physical_epoch,
+                        coordinator,
+                        receipt_store,
+                        cancelled,
+                        notify,
+                        remaining_budget,
+                    )
+                    .await
                 }
             };
             finish_effect_observation(&mut observation, &outcome);
-            let _ = tx.send(KernelEvent::ExecutorFinished {
-                id,
-                attempt,
-                outcome,
-            });
+            let _ = tx.send((
+                ExecPhase::Release,
+                KernelEvent::ExecutorFinished {
+                    id,
+                    attempt,
+                    outcome,
+                },
+            ));
         });
     }
 }
@@ -509,7 +559,7 @@ async fn run_sandbox_start(
     coordinator: Arc<Mutex<EpochCoordinator>>,
     receipt_store: Arc<Mutex<ReceiptStore>>,
     cancelled: Arc<AtomicBool>,
-    tx: &mpsc::UnboundedSender<KernelEvent>,
+    tx: &mpsc::UnboundedSender<(ExecPhase, KernelEvent)>,
 ) -> KernelEvent {
     // R5: A new Epoch adopts no live Sandbox; inspect ReceiptStore for prior-Epoch Create recovery.
     if spec.origin_physical_epoch != physical_epoch {
@@ -646,21 +696,24 @@ async fn run_sandbox_start(
     };
 
     // Report settled Create immediately in Attempting.facts while opening the Worker Shim bridge.
-    let _ = tx.send(KernelEvent::ExecutorProgress {
-        id: id.clone(),
-        attempt,
-        step: Some("bridge_open".to_string()),
-        progress: None,
-        facts: Some(serde_json::json!({
-            "state": "created",
-            "outcomeDigest": outcome_digest,
-            "receiptPhysicalEpoch": physical_epoch,
-            "createRequestId": spec.create_request_id,
-            "incarnationId": spec.incarnation_id,
-            "sandboxId": spec.sandbox_id,
-            "bridgeOpen": false,
-        })),
-    });
+    let _ = tx.send((
+        ExecPhase::Attempt,
+        KernelEvent::ExecutorProgress {
+            id: id.clone(),
+            attempt,
+            step: Some("bridge_open".to_string()),
+            progress: None,
+            facts: Some(serde_json::json!({
+                "state": "created",
+                "outcomeDigest": outcome_digest,
+                "receiptPhysicalEpoch": physical_epoch,
+                "createRequestId": spec.create_request_id,
+                "incarnationId": spec.incarnation_id,
+                "sandboxId": spec.sandbox_id,
+                "bridgeOpen": false,
+            })),
+        },
+    ));
 
     if cancelled.load(Ordering::SeqCst) {
         return KernelEvent::ExecutorFinished {
@@ -780,7 +833,16 @@ async fn run_sandbox_stop(
     physical_epoch: String,
     coordinator: Arc<Mutex<EpochCoordinator>>,
     receipt_store: Arc<Mutex<ReceiptStore>>,
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    remaining_budget: Duration,
 ) -> ExecutorOutcome {
+    let cancelled_outcome = || ExecutorOutcome::Unknown {
+        what: "sandbox_stop_cancelled".to_string(),
+        inspection: "epoch_replacement_required".to_string(),
+        detail: None,
+    };
+
     if spec.origin_physical_epoch != physical_epoch {
         return ExecutorOutcome::Absent {
             proof: HostObjectAbsenceProof::EpochReplacement {
@@ -798,12 +860,16 @@ async fn run_sandbox_stop(
         "sandboxId": spec.sandbox_id,
     });
     let Some((_, locator)) = openshell_address::command_address(&addr_input) else {
-        return ExecutorOutcome::Failed {
-            cause: "effect_failed".to_string(),
-            residue: FailureResidue::Unknown,
+        return ExecutorOutcome::Unknown {
+            what: "sandbox_release_failed".to_string(),
+            inspection: "epoch_replacement_required".to_string(),
             detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
         };
     };
+
+    if cancelled.load(Ordering::SeqCst) {
+        return cancelled_outcome();
+    }
 
     // Step 1: Close Worker Shim bridge if open (folded into Sandbox teardown, compare.md Correction 1).
     {
@@ -882,6 +948,29 @@ async fn run_sandbox_stop(
                     .map_err(|_| "sandbox Stop admission refused")?;
                 return Ok(Some(admitted));
             }
+            // I3: If Create settled pre-materialization (e.g. cancelled at NotTouched prior to
+            // reserve_incarnation or retired unmaterialized), admit Stop from spec.storage.
+            if store_guard.is_settled_unmaterialized_create(
+                &spec_clone.create_request_id,
+                &epoch_clone,
+                &spec_clone.lease_id,
+                &spec_clone.sandbox_id,
+                &spec_clone.storage.storage_ref,
+                spec_clone.storage.attachment_generation,
+            ) {
+                let admitted = store_guard
+                    .admit_stop(
+                        &spec_clone.delete_request_id,
+                        &epoch_clone,
+                        &spec_clone.sandbox_id,
+                        &spec_clone.incarnation_id,
+                        &spec_clone.storage.storage_ref,
+                        &spec_clone.storage.scope_digest,
+                        spec_clone.storage.attachment_generation,
+                    )
+                    .map_err(|_| "sandbox Stop admission refused")?;
+                return Ok(Some(admitted));
+            }
             Ok(None)
         })
         .await
@@ -926,15 +1015,25 @@ async fn run_sandbox_stop(
         }
     };
 
-    // Step 3: Execute physical stop with bounded retry if stop-pending (never blocking owner loop).
-    let deadline = Instant::now() + Duration::from_secs(90);
+    if cancelled.load(Ordering::SeqCst) {
+        return cancelled_outcome();
+    }
+
+    // Step 3: Execute physical stop bounded by remaining release deadline and interruptible via Notify (I7, I8).
+    let deadline = Instant::now() + remaining_budget;
     loop {
+        if cancelled.load(Ordering::SeqCst) {
+            return cancelled_outcome();
+        }
         let spec_clone = spec.clone();
         let epoch_clone = physical_epoch.clone();
         let loc = locator.clone();
         let coord = Arc::clone(&coordinator);
         let store = Arc::clone(&receipt_store);
-        let settle_needed = matches!(stop_admission, Some(StopAdmission::First | StopAdmission::InFlight));
+        let settle_needed = matches!(
+            stop_admission,
+            Some(StopAdmission::First | StopAdmission::InFlight)
+        );
 
         enum StopStep {
             Deleted {
@@ -948,7 +1047,7 @@ async fn run_sandbox_stop(
         }
 
         let step = tokio::task::spawn_blocking(move || -> StopStep {
-            let (stopped_storage, resource_summary) = {
+            let (storage_tuple, resource_summary) = {
                 let mut coord_guard = coord.blocking_lock();
                 match coord_guard.stop_incarnation(
                     &spec_clone.incarnation_id,
@@ -956,30 +1055,78 @@ async fn run_sandbox_stop(
                     &loc,
                 ) {
                     Ok(proof) if proof.state == "deleted" => {
-                        let storage = coord_guard
+                        // I3: Fall back to spec.storage when stopped_storage is absent.
+                        let tuple = coord_guard
                             .stopped_storage(
                                 &spec_clone.incarnation_id,
                                 &spec_clone.origin_physical_epoch,
                             )
-                            .cloned();
-                        (storage, proof.resource_summary)
+                            .map(|s| {
+                                (
+                                    s.storage_ref.clone(),
+                                    s.scope_digest.clone(),
+                                    s.attachment_generation,
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                (
+                                    spec_clone.storage.storage_ref.clone(),
+                                    spec_clone.storage.scope_digest.clone(),
+                                    spec_clone.storage.attachment_generation,
+                                )
+                            });
+                        (Some(tuple), proof.resource_summary)
                     }
                     Ok(_) => return StopStep::Pending,
-                    Err(StopIncarnationError::Refused) => return StopStep::Refused,
+                    Err(StopIncarnationError::Refused) => {
+                        let unmaterialized = coord_guard
+                            .admitted_storage(
+                                &spec_clone.incarnation_id,
+                                &spec_clone.origin_physical_epoch,
+                            )
+                            .is_none()
+                            && coord_guard
+                                .stopped_storage(
+                                    &spec_clone.incarnation_id,
+                                    &spec_clone.origin_physical_epoch,
+                                )
+                                .is_none()
+                            && coord_guard.has_no_live_sandbox(&loc);
+                        if unmaterialized {
+                            (None, None)
+                        } else {
+                            return StopStep::Refused;
+                        }
+                    }
                     Err(StopIncarnationError::Epoch(fault)) => {
                         eprintln!("nanohost sandbox stop epoch fault: {fault:?}");
                         return StopStep::EpochFault;
                     }
                 }
             };
-            let Some(storage) = stopped_storage else {
-                return StopStep::Pending;
+            let (storage_ref, scope_digest, attachment_generation) = match storage_tuple {
+                Some(tuple) => tuple,
+                None => {
+                    let store_guard = store.blocking_lock();
+                    if !store_guard.is_settled_unmaterialized_create(
+                        &spec_clone.create_request_id,
+                        &spec_clone.origin_physical_epoch,
+                        &spec_clone.lease_id,
+                        &spec_clone.sandbox_id,
+                        &spec_clone.storage.storage_ref,
+                        spec_clone.storage.attachment_generation,
+                    ) {
+                        return StopStep::Refused;
+                    }
+                    (
+                        spec_clone.storage.storage_ref.clone(),
+                        spec_clone.storage.scope_digest.clone(),
+                        spec_clone.storage.attachment_generation,
+                    )
+                }
             };
-            let writer_observation = stopped_writer_projection(
-                &storage.storage_ref,
-                &storage.scope_digest,
-                storage.attachment_generation,
-            );
+            let writer_observation =
+                stopped_writer_projection(&storage_ref, &scope_digest, attachment_generation);
             let proof_json = serde_json::json!({
                 "state": "deleted",
                 "proofKind": "exact",
@@ -991,8 +1138,9 @@ async fn run_sandbox_stop(
             });
             if settle_needed {
                 let store_guard = store.blocking_lock();
-                let settled = receipt_store::stop_outcome_digest(&proof_json)
-                    .and_then(|digest| store_guard.settle_stop(&spec_clone.delete_request_id, &digest));
+                let settled = receipt_store::stop_outcome_digest(&proof_json).and_then(|digest| {
+                    store_guard.settle_stop(&spec_clone.delete_request_id, &digest)
+                });
                 if settled.is_err() {
                     return StopStep::SettleError;
                 }
@@ -1021,19 +1169,35 @@ async fn run_sandbox_stop(
                 };
             }
             Ok(StopStep::Pending) => {
-                if Instant::now() >= deadline {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if cancelled.load(Ordering::SeqCst) {
+                    return cancelled_outcome();
+                }
+                let now = Instant::now();
+                if now >= deadline {
                     return ExecutorOutcome::Unknown {
                         what: "sandbox_stop_pending_deadline".to_string(),
                         inspection: "epoch_replacement_required".to_string(),
                         detail: None,
                     };
                 }
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                let wait = Duration::from_millis(250).min(deadline.saturating_duration_since(now));
+                tokio::select! {
+                    biased;
+                    () = &mut notified => {
+                        if cancelled.load(Ordering::SeqCst) {
+                            return cancelled_outcome();
+                        }
+                    }
+                    () = tokio::time::sleep(wait) => {}
+                }
             }
             Ok(StopStep::Refused) => {
-                return ExecutorOutcome::Failed {
-                    cause: "effect_failed".to_string(),
-                    residue: FailureResidue::Unknown,
+                return ExecutorOutcome::Unknown {
+                    what: "sandbox_release_failed".to_string(),
+                    inspection: "epoch_replacement_required".to_string(),
                     detail: Some(serde_json::json!({ "failureCode": "effect_failed" })),
                 };
             }
@@ -1575,8 +1739,10 @@ async fn run_transfer_object(
                 }
             };
             if cancelled.load(Ordering::SeqCst) {
-                return ExecutorOutcome::Absent {
-                    proof: HostObjectAbsenceProof::NeverStarted,
+                return ExecutorOutcome::Failed {
+                    cause: "cancelled".to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
                 };
             }
             if file_data.incarnation_id != incarnation_id
@@ -1859,8 +2025,10 @@ async fn run_transfer_object(
                 serde_json::json!({ "runtimeEnv": [], "loopbackDigests": [] })
             };
             if cancelled.load(Ordering::SeqCst) {
-                return ExecutorOutcome::Absent {
-                    proof: HostObjectAbsenceProof::NeverStarted,
+                return ExecutorOutcome::Failed {
+                    cause: "cancelled".to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
                 };
             }
             let mut collect_input = serde_json::json!({
