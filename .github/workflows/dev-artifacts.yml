@@ -58,7 +58,7 @@ jobs:
           ARCHITECTURE: arm64
           IMAGES: build
         run: |
-          node scripts/install-security-tools.mjs --tool cargo-auditable --directory "$RUNNER_TEMP/bin"
+          node scripts/install-security-tools.mjs --all --directory "$RUNNER_TEMP/bin"
           (cd apps/nanohost && PATH="$RUNNER_TEMP/bin:$PATH" cargo auditable build --locked --release)
           pnpm install --frozen-lockfile --ignore-scripts --filter .
           node tests/support/golden-path.mjs package

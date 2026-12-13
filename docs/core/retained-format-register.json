@@ -273,6 +273,16 @@
       "gapOrLimit": "The extension stores hash-only transport metadata. Deployment alone selects no Host. The configured default still determines the enrollment and runtime-target operations."
     },
     {
+      "family": "NanoHost desired-object exchange and build-input blobs",
+      "predecessorLocation": "`server/extensions/nanohost/state.sqlite`: `nanohost_desired_revisions`, `nanohost_desired_objects`, `nanohost_object_blobs`",
+      "predecessorOwner": "NanoHost Object Exchange owner (docs/decisions/20261213-nanohost_object_exchange.md; docs/core/nanohost-object-contract.json); NanoHost extension physical owner (C/storage/nanohost-store-descriptor.ts); docs/core/runtime-model.md",
+      "class": "canonical desired-set revision, monotonic object want and non-secret build-input blobs",
+      "versionMarkerOrIdentity": "J(extensions/nanohost); FORMAT-01..03 in docs/decisions/20261213-nanohost_object_exchange.md; exact spec digest and monotonic want",
+      "readerBoundary": "C/storage/nanohost-desired-objects-native.ts validates closed kind/want/status shapes, immutable spec digests, monotonic want transitions (run -> absent -> forget), the 64-object desired-set cap, and the 256 KiB non-secret build-input blob bound. Bulk and secret transfer payloads never enter these tables.",
+      "fixtureSources": "C/runtime/nanohost-object-exchange.test.ts; C/storage/migrate.test.ts",
+      "gapOrLimit": "Fresh-install v0.2.0 format pending engineer format sign-off before v0.2.0 final; no prerelease carriage migration applies."
+    },
+    {
       "family": "Notification attention and delivery attempts",
       "predecessorLocation": "`server/db/core.sqlite`",
       "predecessorOwner": "docs/core/communication.md; legacy:docs/specs/20260930-pending_requests.md",
