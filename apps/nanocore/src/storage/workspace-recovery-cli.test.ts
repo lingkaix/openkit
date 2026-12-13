@@ -1,17 +1,8 @@
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { acquireDataRootLock } from '../bootstrap/lock.js';
-import { ConvergenceRemovedError } from '../operation-error.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -165,30 +156,6 @@ describe('D0-4: strict offline command grammar (WM Operator Contract)', () => {
       },
     },
     {
-      name: 'move-out exact revision',
-      argv: [
-        'move-out',
-        '--data-root',
-        '/source',
-        '--workspace-id',
-        workspaceId,
-        '--backup-id',
-        backupId,
-        '--bundle-root',
-        '/bundle',
-        '--expected-revision',
-        '7',
-      ],
-      expected: {
-        command: 'move-out',
-        dataRoot: '/source',
-        workspaceId,
-        backupId,
-        bundleRoot: '/bundle',
-        expectedRevision: 7,
-      },
-    },
-    {
       name: 'move-in has no inferred members',
       argv: moveIn,
       expected: {
@@ -259,19 +226,6 @@ describe('D0-4: strict offline command grammar (WM Operator Contract)', () => {
         },
       },
     ]),
-    {
-      name: 'reactivate requires both acknowledgements and admits revision zero',
-      argv: reactivate,
-      expected: {
-        command: 'reactivate',
-        dataRoot: '/source',
-        workspaceId,
-        backupId,
-        expectedRevision: 0,
-        acknowledgeTargetFenced: true,
-        acknowledgeCopiesRetired: true,
-      },
-    },
   ];
   it.each(accepted)('D0 grammar: $name', ({ argv, expected }) => {
     expect(parseWorkspaceRecoveryArgs(argv)).toEqual(expected);
@@ -283,7 +237,6 @@ describe('D0-4: strict offline command grammar (WM Operator Contract)', () => {
     { name: 'second command', argv: ['verify', '--bundle-root', '/bundle', 'capture'] },
     { name: 'unknown flag', argv: [...capture, '--verified'] },
     { name: 'duplicate scalar', argv: [...capture, '--workspace-id', workspaceId] },
-    { name: 'duplicate boolean', argv: [...reactivate, '--acknowledge-copies-retired'] },
     { name: 'missing flag value', argv: ['verify', '--bundle-root'] },
     { name: 'empty path', argv: ['verify', '--bundle-root', ''] },
     { name: 'both capture sources', argv: [...capture, '--source-backup-root', '/parent'] },
@@ -336,18 +289,6 @@ describe('D0-4: strict offline command grammar (WM Operator Contract)', () => {
       name: 'neither selection',
       argv: ['finish', '--data-root', '/source', '--workspace-id', workspaceId],
     },
-    {
-      name: 'missing fenced acknowledgement',
-      argv: reactivate.filter((value) => value !== '--acknowledge-target-fenced'),
-    },
-    {
-      name: 'missing retired acknowledgement',
-      argv: reactivate.filter((value) => value !== '--acknowledge-copies-retired'),
-    },
-    ...['-1', '1.5', '9007199254740992', 'NaN'].map((number) => ({
-      name: `invalid revision ${number}`,
-      argv: reactivate.map((value) => (value === '0' ? number : value)),
-    })),
     ...['--release', '--build-id', '--required-feature', '--supported-database-format'].map(
       (flag) => ({
         name: `forbidden policy override ${flag}`,
@@ -376,6 +317,32 @@ describe('D0-4: strict offline command grammar (WM Operator Contract)', () => {
       expect.objectContaining({ name: 'WorkspaceRecoveryError', code: 'invalid-arguments' })
     );
   });
+  // convergence_d3_b1_workspace_restore: the MOVE verbs are removed. move-out leaves the closed
+  // grammar entirely; reactivate keeps its exact B-1 refusal before any flag is read.
+  it('D0 grammar refuses the removed move-out verb as unknown', () => {
+    expect(() =>
+      parseWorkspaceRecoveryArgs([
+        'move-out',
+        '--data-root',
+        '/source',
+        '--workspace-id',
+        workspaceId,
+        '--backup-id',
+        backupId,
+        '--bundle-root',
+        '/bundle',
+        '--expected-revision',
+        '7',
+      ])
+    ).toThrowError(
+      expect.objectContaining({ name: 'WorkspaceRecoveryError', code: 'invalid-arguments' })
+    );
+  });
+  it('D0 grammar refuses the removed reactivate verb with convergence B-1', () => {
+    expect(() => parseWorkspaceRecoveryArgs(reactivate)).toThrowError(
+      expect.objectContaining({ code: 'convergence_removed', mechanism: 'B-1' })
+    );
+  });
 
   it('WM existing-only boundary: parsing a missing path creates nothing', () => {
     const absent = join(root(), 'must-stay-absent');
@@ -384,35 +351,6 @@ describe('D0-4: strict offline command grammar (WM Operator Contract)', () => {
       bundleRoot: absent,
     });
     expect(existsSync(absent)).toBe(false);
-  });
-});
-
-describe('convergence_d3_b1_workspace_restore', () => {
-  it('capture --purpose move refuses before staging or opening the source', async () => {
-    const parent = root();
-    const source = join(parent, 'source');
-    const bundleRoot = join(parent, 'bundle');
-    const error: unknown = await runCli(
-      [
-        'capture',
-        '--source-data-root',
-        source,
-        '--workspace-id',
-        workspaceId,
-        '--expected-source-deployment-id',
-        deploymentId,
-        '--bundle-root',
-        bundleRoot,
-        '--purpose',
-        'move',
-      ],
-      () => {}
-    ).catch((value: unknown) => value);
-    expect(error).toBeInstanceOf(ConvergenceRemovedError);
-    expect(error).toMatchObject({ code: 'convergence_removed', mechanism: 'B-1' });
-    expect(existsSync(source)).toBe(false);
-    expect(existsSync(bundleRoot)).toBe(false);
-    expect(readdirSync(parent).some((name) => name.startsWith('.workspace-recovery-'))).toBe(false);
   });
 });
 
