@@ -5452,10 +5452,10 @@ mod tests {
         assert!(failure.to_string().contains("operation=sandbox.delete"));
     }
 
-    /// Uses real native H2 carriage and the local storage owner, without a deployed host.
-    /// The process-global tracer needs an exact-test child so parallel tests cannot add spans or replace its provider.
+    /// TRACE-R7: retain local execution timing and startup lineage after carriage removal.
+    /// The process-global tracer needs an exact-test child so unrelated spans cannot affect counts.
     /// Keep the complete span count, including incorrectly unparented delivery spans, rather than filtering traces.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_trace_context_bounds_execution_and_survives_result_redelivery() {
         const CHILD_MARKER: &str = "OPENKIT_TEST_NATIVE_TRACE_CHILD";
         if std::env::var_os(CHILD_MARKER).is_none() {
@@ -5476,7 +5476,7 @@ mod tests {
             );
             return;
         }
-        use bytes::Bytes;
+        use crate::create_receipt_witness_tests::{CorePeer, exchange, status};
         use opentelemetry::trace::TraceContextExt;
         use opentelemetry::{Context, global};
         use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
@@ -5487,7 +5487,10 @@ mod tests {
             .build();
         global::set_tracer_provider(provider.clone());
         let root = std::env::temp_dir().join(format!("nanohost-tracing-{}", std::process::id()));
-        let (mut coordinator, _) = super::EpochCoordinator::collection_fixture(&root);
+        let (mut coordinator, _) =
+            super::EpochCoordinator::admitted_collection_fixture(&root).await;
+        coordinator.fixture_invalidation_reports(&root);
+        coordinator.fixture_image_probe("/usr/bin/true".into());
         let mut startup = crate::telemetry::Observation::start(
             "nanohost.epoch.start",
             &Context::new(),
@@ -5497,142 +5500,83 @@ mod tests {
         startup.finish(true);
         coordinator.startup_context = startup.context().span().span_context().clone();
         let startup_context = coordinator.startup_context.clone();
-        let remote = "00-11111111111111111111111111111111-2222222222222222-01";
-        let (client, server) = tokio::io::duplex(4096);
-        let (mut sender, driver) = h2::client::handshake(client).await.unwrap();
-        let driver = tokio::spawn(driver);
-        let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let requests = observed.clone();
-        let server = tokio::spawn(async move {
-            let mut connection = h2::server::handshake(server).await.unwrap();
-            while let Some(request) = connection.accept().await {
-                let (request, mut respond) = request.unwrap();
-                let is_result = request.uri().path().ends_with("/result");
-                let headers = request.headers().clone();
-                let mut body = request.into_body();
-                let mut bytes = Vec::new();
-                while let Some(chunk) = body.data().await {
-                    let chunk = chunk.unwrap();
-                    body.flow_control().release_capacity(chunk.len()).unwrap();
-                    bytes.extend_from_slice(&chunk);
-                }
-                if is_result {
-                    requests.lock().unwrap().push((headers, bytes));
-                    respond
-                        .send_response(
-                            http::Response::builder().status(204).body(()).unwrap(),
-                            true,
-                        )
-                        .unwrap();
-                } else {
-                    assert!(
-                        !headers.contains_key("traceparent"),
-                        "poll context is not effect parentage"
-                    );
-                    let mut stream = respond
-                        .send_response(
-                            http::Response::builder()
-                                .status(200)
-                                .header("traceparent", remote)
-                                .header("tracestate", "test=value")
-                                .body(())
-                                .unwrap(),
-                            false,
-                        )
-                        .unwrap();
-                    stream.send_data(Bytes::from(serde_json::to_vec(&serde_json::json!({
-                        "requestId": "a".repeat(64), "storageRef": "storage-one", "attachmentGeneration": 1,
-                    })).unwrap()), true).unwrap();
-                }
-            }
+        let id = "a".repeat(64);
+        let object = serde_json::json!({
+            "id":id, "kind":"storage", "want":"run",
+            "spec":{"operation":"inspect","storageRef":"storage-one","attachmentGeneration":1},
         });
-        let mut cursor = 9;
-        let mut command = crate::nanocore_session::poll_effect_command(
-            "http://nanocore.test",
-            &mut sender,
-            &mut cursor,
-            false,
-            &root,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            command
-                .trace_context
-                .span()
-                .span_context()
-                .trace_id()
-                .to_string(),
-            "11111111111111111111111111111111",
-            "command response must carry the initiating parent"
+        let counts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut peer = CorePeer::start({
+            let counts = counts.clone();
+            let exporter = exporter.clone();
+            let id = id.clone();
+            move |seen, _| {
+                if status(seen, &id).is_some_and(|entry| entry["phase"] == "succeeded") {
+                    counts
+                        .lock()
+                        .unwrap()
+                        .push(exporter.get_finished_spans().unwrap().len());
+                }
+                exchange(seen, 1, std::slice::from_ref(&object))
+            }
+        })
+        .await;
+        let inputs = crate::tests::loopback_session_inputs(&root, &peer.url);
+        let host = crate::run_sessions_fixture(
+            inputs,
+            coordinator,
+            None,
+            tokio::time::Instant::now() + crate::STARTUP_READINESS_HARD_LIMIT,
         );
-        let original_input = command.input.clone();
-        let result = match crate::execute_effect_command(&mut coordinator, &mut command).unwrap() {
-            crate::ExecutedEffectResult::Json(result) => result,
-            _ => panic!("storage inspection returns JSON"),
-        };
-        assert_eq!(
-            command.input, original_input,
-            "trace context must not enter effect identity"
-        );
+        tokio::pin!(host);
+        tokio::select! {
+            end = &mut host => panic!("Host ended before status publication: {}", end.unwrap_err()),
+            result = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                while counts.lock().unwrap().len() < 2 {
+                    peer.version.changed().await.unwrap();
+                }
+            }) => result.expect("repeated complete inventory"),
+        }
+        let seen = peer.seen();
+        let deliveries: Vec<_> = seen
+            .iter()
+            .filter_map(|s| status(s, &id))
+            .filter(|v| v["phase"] == "succeeded")
+            .collect();
+        assert!(deliveries.len() >= 2);
+        assert_eq!(deliveries[0]["attempt"], 1);
+        assert_eq!(deliveries[0]["result"]["state"], "attached");
+        assert!(deliveries.iter().all(|entry| entry == &deliveries[0]));
+        let wire = deliveries[0].to_string();
+        assert!(!wire.contains("traceparent") && !wire.contains("tracestate"));
         let spans = exporter.get_finished_spans().unwrap();
+        let exported = format!("{spans:?}");
+        assert!(!exported.contains("storage-one"));
+        assert!(!exported.contains(root.to_str().unwrap()));
+        let finished = counts.lock().unwrap().clone();
+        drop(peer);
+        std::fs::remove_dir_all(root).unwrap();
+        global::set_tracer_provider(opentelemetry::trace::noop::NoopTracerProvider::new());
+        provider.shutdown().unwrap();
+        // A snapshot can describe several independent effects; the exchange
+        // itself is not their parent. Require one local span, linked to startup.
+        assert!(
+            finished.iter().all(|count| *count == 2),
+            "expected startup and one completed effect before each inventory: {finished:?}"
+        );
+        assert_eq!(spans.len(), 2, "redelivery must not open more spans");
         let effect = spans
             .iter()
             .find(|span| span.name == "nanohost.effect")
-            .expect("local span must end before any result delivery");
-        assert_eq!(effect.parent_span_id.to_string(), "2222222222222222");
+            .expect("local execution span");
         assert_eq!(effect.links.links.len(), 1);
         assert_eq!(effect.links.links[0].span_context, startup_context);
-        assert_eq!(
-            command.trace_context.span().span_context(),
-            &effect.span_context
-        );
         assert_eq!(effect.status, opentelemetry::trace::Status::Unset);
         assert!(
             effect
                 .attributes
                 .contains(&opentelemetry::KeyValue::new("openkit.outcome", "returned"))
         );
-        for _ in 0..2 {
-            crate::nanocore_session::submit_effect_result(
-                "http://nanocore.test",
-                &mut sender,
-                &command,
-                result.clone(),
-            )
-            .await
-            .unwrap();
-        }
-        let requests = observed.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(
-            requests[0], requests[1],
-            "redelivery preserves context and exact result identity"
-        );
-        assert_eq!(
-            crate::telemetry::extract(&requests[0].0)
-                .span()
-                .span_context()
-                .span_id(),
-            effect.span_context.span_id()
-        );
-        assert_eq!(requests[0].0["tracestate"], "test=value");
-        assert_eq!(
-            exporter.get_finished_spans().unwrap().len(),
-            2,
-            "delivery must not retain or create execution spans"
-        );
-        let exported = format!("{spans:?}");
-        assert!(!exported.contains("storage-one"));
-        assert!(!exported.contains(root.to_str().unwrap()));
-        drop(requests);
-        driver.abort();
-        server.abort();
-        drop(coordinator);
-        std::fs::remove_dir_all(root).unwrap();
-        global::set_tracer_provider(opentelemetry::trace::noop::NoopTracerProvider::new());
-        provider.shutdown().unwrap();
     }
 
     use std::collections::{BTreeMap, BTreeSet};
@@ -6034,24 +5978,22 @@ mod tests {
             "publication checkpoint joins fence acknowledgement"
         );
 
-        // The runtime oracle above proves the barrier; this checks its actual caller binding.
-        let main = include_str!("main.rs")
-            .split_once("#[cfg(test)]")
-            .expect("main production")
+        // R7: member failure has priority over publishing a ready inventory.
+        // The failure branch awaits the same coordinator before returning.
+        let publication = include_str!("main.rs")
+            .split_once("async fn run_object_exchange(")
+            .unwrap()
+            .1
+            .split_once("res = nanocore_session::exchange_objects(")
+            .unwrap()
             .0;
-        let effect = main
-            .find("execute_effect_command(coordinator, &mut command)")
-            .expect("synchronous effect caller");
-        let checkpoint = main[effect..]
-            .find("coordinator.check_member_liveness()")
-            .expect("effect result checkpoint");
-        let publication = main[effect..]
-            .find("let result = match executed")
-            .expect("result classification before publication");
-        assert!(
-            checkpoint < publication,
-            "caller must complete the fence before accepting an effect result"
-        );
+        let select = publication.split_once("biased;").unwrap().1;
+        let checkpoint = select.split_once("member_failure.cancelled()").unwrap().1;
+        let (joined, failure) = checkpoint
+            .split_once("return Err(attach_member_failure(")
+            .unwrap();
+        assert!(joined.contains("coordinator.lock().await.wait().await"));
+        assert!(failure.contains("nanohost epoch member failed"));
     }
 
     /// Stops every short-lived shell child when the observation test returns.
@@ -8788,14 +8730,14 @@ mod tests {
         ));
         assert!(definite_deletion.contains("if !exact_current_sandbox"));
         let build = source
-            .split_once("pub fn execute_image_build(")
+            .split_once("pub(crate) fn build_image_blocking(")
             .expect("attempt-local image build owner")
             .1
-            .split_once("/// Imports one verified file or declared directory")
+            .split_once("let acquired_at = SystemTime::now()")
             .expect("end of image build owner")
             .0;
         let context_ref = build
-            .find("&definition.context_ref")
+            .find("definition.context_ref != EMPTY_BUILD_CONTEXT_REF")
             .expect("resolved empty-context reference carriage");
         let request_validation = build
             .find("request.validate()")
@@ -9087,7 +9029,13 @@ mod tests {
         coordinator.current_sandbox = None;
         assert_eq!(
             coordinator.provider_capture_check_values(&command),
-            Err("Provider check epoch unproved")
+            Err("Provider check Sandbox unproved")
+        );
+        let missing =
+            crate::workspace_collect::execute_collect(&coordinator, &command.request_id, &raw);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&missing.body()).unwrap(),
+            serde_json::json!({"requestId": command.request_id, "outcome": "effect_failed"})
         );
         assert!(!coordinator.collection_scan_root.exists());
         drop(coordinator);
