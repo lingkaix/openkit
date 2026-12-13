@@ -409,11 +409,11 @@ impl HostKernel {
             }
             KernelEvent::DesiredReceived {
                 desired,
-                canonical_bytes,
+                canonical_bytes: _,
             } => {
                 self.exchange_in_flight = false;
                 self.last_review_at_ms = now_ms;
-                self.handle_desired(desired, canonical_bytes, now_ms, &mut actions);
+                self.handle_desired(desired, now_ms, &mut actions);
                 self.schedule(now_ms, &mut actions);
                 if self.dirty && self.connected && !self.exchange_in_flight {
                     actions.push(KernelAction::SendExchange);
@@ -513,10 +513,20 @@ impl HostKernel {
         actions
     }
 
+    fn canonical_desired_content(desired: &HostDesiredSet) -> String {
+        // R2: Compare equal-revision desired content independently of connection_generation
+        // so reconnects delivering the same revision remain healthy.
+        canonical_json_string(&serde_json::json!({
+            "schemaVersion": desired.schema_version,
+            "physicalEpoch": desired.session.physical_epoch,
+            "revision": desired.revision,
+            "objects": desired.objects,
+        }))
+    }
+
     fn handle_desired(
         &mut self,
         desired: HostDesiredSet,
-        canonical_bytes: String,
         now_ms: u64,
         actions: &mut Vec<KernelAction>,
     ) {
@@ -534,16 +544,17 @@ impl HostKernel {
         if desired.revision < self.applied_revision {
             return;
         }
-        // Equal revision must match canonical bytes byte-for-byte (R2).
+        let content_canonical = Self::canonical_desired_content(&desired);
+        // Equal revision must match desired content byte-for-byte independent of session generation (R2).
         if desired.revision == self.applied_revision {
             if let Some(prev) = &self.last_desired_canonical {
-                if prev != &canonical_bytes {
+                if prev != &content_canonical {
                     self.ending_cause = Some("desired_revision_conflict");
                     self.dirty = true;
                     return;
                 }
             } else {
-                self.last_desired_canonical = Some(canonical_bytes);
+                self.last_desired_canonical = Some(content_canonical);
             }
             self.awaiting_first_desired = false;
             return;
@@ -575,7 +586,7 @@ impl HostKernel {
         }
 
         self.applied_revision = desired.revision;
-        self.last_desired_canonical = Some(canonical_bytes);
+        self.last_desired_canonical = Some(content_canonical);
         self.awaiting_first_desired = false;
 
         // T06 + R6: Omission NEVER cancels or releases started objects, and revokes future starts
