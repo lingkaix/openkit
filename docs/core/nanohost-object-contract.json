@@ -51,6 +51,7 @@
     "transfer.collect": 300000
   },
   "resourcePools": {
+    "exec:aggregate": { "capacity": "configured_slots + 2" },
     "exec:image": { "capacity": 1 },
     "exec:storage": { "capacity": 1 },
     "exec:transfer": { "capacity": 2 },
@@ -107,7 +108,7 @@
       "event": "omitted_from_desired",
       "guard": "never_started",
       "to": "queued",
-      "actions": ["revoke_future_start"]
+      "actions": ["revoke_future_start_permanently"]
     },
     {
       "id": "T07",
@@ -144,7 +145,12 @@
       "event": "effect_done_failed",
       "guard": "matching_attempt",
       "to": "failed",
-      "actions": ["release_non_residual_claims", "schedule_pending", "send_sync"]
+      "actions": [
+        "retain_standing_claims",
+        "release_transient_executors",
+        "schedule_pending",
+        "send_sync"
+      ]
     },
     {
       "id": "T11",
@@ -168,7 +174,11 @@
       "event": "desired_absent",
       "guard": "attempt_in_flight",
       "to": "releasing",
-      "actions": ["cancel_attempt", "arm_cancel_grace", "send_sync"]
+      "actions": [
+        "cancel_attempt_if_not_yet_cancelling",
+        "arm_cancel_grace_if_unarmed",
+        "send_sync"
+      ]
     },
     {
       "id": "T14",
@@ -184,7 +194,7 @@
       "event": "desired_absent",
       "guard": "standing_object_present",
       "to": "releasing",
-      "actions": ["start_release", "send_sync"]
+      "actions": ["queue_release", "schedule_pending", "send_sync"]
     },
     {
       "id": "T16",
@@ -196,11 +206,19 @@
     },
     {
       "id": "T17",
-      "from": "succeeded|failed|unknown",
+      "from": "failed|unknown",
       "event": "desired_absent",
-      "guard": "terminal_or_ambiguous_object",
-      "to": "releasing|absent",
-      "actions": ["start_release_or_record_absent", "send_sync"]
+      "guard": "standing_kind_pre_release_and_want_advances_to_absent",
+      "to": "releasing",
+      "actions": ["queue_release", "schedule_pending", "send_sync"]
+    },
+    {
+      "id": "T17b",
+      "from": "succeeded|failed",
+      "event": "desired_absent",
+      "guard": "run_to_completion_and_want_advances_to_absent",
+      "to": "absent",
+      "actions": ["record_never_started_absence", "send_sync"]
     },
     {
       "id": "T18",
@@ -213,10 +231,23 @@
     {
       "id": "T19",
       "from": "releasing",
-      "event": "effect_done_cancelled_join",
-      "guard": "matching_attempt",
+      "event": "effect_done_cancelled_join|effect_done_running|effect_done_failed|effect_done_unknown",
+      "guard": "matching_attempt_and_standing_kind_cancelling_attempt",
       "to": "releasing",
-      "actions": ["release_transient_executors", "start_release", "send_sync"]
+      "actions": ["release_transient_executors", "queue_release", "schedule_pending", "send_sync"]
+    },
+    {
+      "id": "T19b",
+      "from": "releasing",
+      "event": "effect_done_cancelled_join|effect_done_succeeded|effect_done_failed|effect_done_unknown",
+      "guard": "matching_attempt_and_run_to_completion_cancelling_attempt",
+      "to": "absent|unknown",
+      "actions": [
+        "release_transient_executors",
+        "record_absent_or_unknown",
+        "schedule_pending",
+        "send_sync"
+      ]
     },
     {
       "id": "T20",
@@ -232,7 +263,12 @@
       "event": "effect_done_release_unknown",
       "guard": "matching_attempt",
       "to": "unknown",
-      "actions": ["retain_standing_claims", "send_sync"]
+      "actions": [
+        "retain_standing_claims",
+        "release_transient_executors",
+        "schedule_pending",
+        "send_sync"
+      ]
     },
     {
       "id": "T22",
