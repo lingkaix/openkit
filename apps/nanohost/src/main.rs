@@ -3067,69 +3067,391 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wp5_f6_returns_the_bounded_session_error_after_coordinator_teardown() {
-        let production = include_str!("main.rs")
-            .split_once("\n#[cfg(test)]\nasync fn run_sessions_fixture(")
-            .expect("main production section")
-            .0;
-        let run = production
-            .split_once("async fn run()")
-            .expect("NanoHost async run path")
-            .1
-            .split_once("\nfn main()")
-            .expect("end of NanoHost run path")
-            .0;
-        let coordinator = run
-            .find("let coordinator = EpochCoordinator::start(")
-            .expect("Runtime Epoch coordinator creation");
-        let session = run
-            .find("nanocore_session::run_outer_session(")
-            .expect("post-readiness outer session");
-        let classified = run
-            .find("match failure.disposition()")
-            .expect("classified outer-session disposition");
-        let reconnect = run[classified..]
-            .find("OuterSessionDisposition::Reconnect")
-            .map(|offset| classified + offset)
-            .expect("silent reconnect disposition");
-        let terminal = run[classified..]
-            .find("OuterSessionDisposition::Terminal => {")
-            .map(|offset| classified + offset)
-            .expect("original terminal classification return");
-        assert!(coordinator < session && session < classified);
-        assert!(classified <= reconnect && reconnect < terminal);
-        assert!(run[reconnect..terminal].contains("reconnect_after = failure.reconnect_after();"));
-        let terminal_path = &run[terminal..];
-        assert!(terminal_path.contains("coordinator.lock().await.invalidate_startup();"));
-        assert!(terminal_path.contains("coordinator.lock().await.invalidate_terminal_session();"));
-        assert!(terminal_path.contains("return Err(failure.into());"));
-        assert!(!run[reconnect..terminal].contains("eprintln!"));
-        assert!(!run.contains("nanohost outer session failed"));
-        assert!(!run.contains("std::mem::forget(coordinator)"));
+    #[tokio::test]
+    async fn wp5_f6_returns_the_bounded_session_error_after_coordinator_teardown() {
+        use crate::epoch_coordinator::EpochCoordinator;
+        use crate::nanocore_session::OuterSessionDisposition;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+        use tokio::net::{TcpListener, TcpStream};
 
-        let run_failure_display = production
-            .split_once("impl std::fmt::Display for NanoHostRunFailure")
-            .expect("bounded run failure display")
-            .1
-            .split_once("\n/// Projects lifecycle state")
-            .expect("end of run failure display")
-            .0;
-        assert!(
-            run_failure_display.contains(
-                "Self::OuterSession(failure) => {\n                std::fmt::Display::fmt(failure, formatter)"
-            )
+        struct FixtureRoot(std::path::PathBuf);
+        impl Drop for FixtureRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        struct LiveMemberGuard {
+            pid: u32,
+            stdin: Option<ChildStdin>,
+            stdout: Option<BufReader<ChildStdout>>,
+        }
+        impl Drop for LiveMemberGuard {
+            fn drop(&mut self) {
+                // Closing stdin lets the shell exit cleanly if an assertion failed early.
+                self.stdin.take();
+            }
+        }
+        impl LiveMemberGuard {
+            fn spawn() -> (Child, Self) {
+                let mut child = Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        "while IFS= read -r line; do printf '%s\\n' \"$line\"; done",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn supervised fixture member");
+                let pid = child.id();
+                let stdin = child.stdin.take().expect("member stdin");
+                let stdout = BufReader::new(child.stdout.take().expect("member stdout"));
+                (
+                    child,
+                    Self {
+                        pid,
+                        stdin: Some(stdin),
+                        stdout: Some(stdout),
+                    },
+                )
+            }
+
+            async fn assert_alive(&mut self, token: &str) {
+                let stdin = self.stdin.as_mut().expect("open member stdin");
+                writeln!(stdin, "{token}").expect("write ping to member");
+                stdin.flush().expect("flush ping to member");
+                let mut stdout = self.stdout.take().expect("member stdout");
+                let (stdout, line) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::task::spawn_blocking(move || {
+                        let mut line = String::new();
+                        stdout.read_line(&mut line).expect("read ping reply");
+                        (stdout, line)
+                    }),
+                )
+                .await
+                .expect("supervised member must remain responsive")
+                .expect("member echo task");
+                self.stdout = Some(stdout);
+                assert_eq!(line, format!("{token}\n"));
+            }
+
+            async fn assert_terminated_while_stdin_open(&mut self) {
+                assert!(
+                    self.stdin.is_some(),
+                    "stdin stays open so only coordinator teardown can end the member"
+                );
+                let mut stdout = self.stdout.take().expect("member stdout");
+                let bytes = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::task::spawn_blocking(move || {
+                        let mut buf = [0u8; 1];
+                        stdout.read(&mut buf)
+                    }),
+                )
+                .await
+                .expect("supervised member stdout must reach EOF after coordinator teardown")
+                .expect("member EOF task")
+                .expect("member stdout read");
+                assert_eq!(
+                    bytes, 0,
+                    "supervised member must already be terminated before returning"
+                );
+                #[cfg(target_os = "linux")]
+                assert!(
+                    !std::path::Path::new(&format!("/proc/{}", self.pid)).exists(),
+                    "supervised member must already be reaped before returning"
+                );
+            }
+        }
+
+        fn fresh_root(label: &str) -> FixtureRoot {
+            let root = FixtureRoot(std::env::temp_dir().join(format!(
+                "nanohost-wp5-f6-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )));
+            std::fs::create_dir_all(&root.0).unwrap();
+            root
+        }
+
+        async fn serve_post_readiness_connection(
+            socket: TcpStream,
+            generation: u64,
+            expected_epoch: String,
+            exchange_status: u16,
+            gate: Option<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+        ) {
+            let mut connection = h2::server::handshake(socket).await.unwrap();
+            let mut admitted = false;
+            let mut ready = false;
+            let mut gate = gate;
+            while let Some(Ok((request, mut respond))) = connection.accept().await {
+                let path = request.uri().path().to_string();
+                let mut body = request.into_body();
+                let Some(bytes) = crate::s5_h2_fixture_witness_tests::read_session_fixture_body(
+                    &mut connection,
+                    &mut body,
+                    false,
+                )
+                .await
+                .unwrap() else {
+                    return;
+                };
+                if path == "/api/nanohost/transport/session/admit" {
+                    assert!(!admitted);
+                    admitted = true;
+                    assert_eq!(bytes, b"{}");
+                    let payload = serde_json::json!({
+                        "connectionGeneration": generation,
+                        "deploymentId": "deployment-main",
+                        "identityId": "integration_nanohost_main",
+                        "mayCarryWork": true,
+                        "role": "authoritative"
+                    });
+                    let mut response = respond
+                        .send_response(
+                            http::Response::builder()
+                                .status(200)
+                                .header(
+                                    crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
+                                    crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
+                                )
+                                .body(())
+                                .unwrap(),
+                            false,
+                        )
+                        .unwrap();
+                    response
+                        .send_data(
+                            bytes::Bytes::from(serde_json::to_vec(&payload).unwrap()),
+                            true,
+                        )
+                        .unwrap();
+                } else if path == "/api/nanohost/transport/session/readiness" {
+                    assert!(admitted && !ready);
+                    ready = true;
+                    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(body["physicalEpoch"], expected_epoch);
+                    respond
+                        .send_response(
+                            http::Response::builder().status(204).body(()).unwrap(),
+                            true,
+                        )
+                        .unwrap();
+                } else {
+                    assert!(ready, "exchange follows readiness");
+                    assert_eq!(path, "/api/nanohost/transport/objects/exchange");
+                    let inventory: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(inventory["session"]["physicalEpoch"], expected_epoch);
+                    assert_eq!(inventory["session"]["connectionGeneration"], generation);
+                    if let Some((arrived_tx, release_rx)) = gate.take() {
+                        let _ = arrived_tx.send(());
+                        let _ = release_rx.await;
+                    }
+                    let mut response = respond
+                        .send_response(
+                            http::Response::builder()
+                                .status(exchange_status)
+                                .body(())
+                                .unwrap(),
+                            false,
+                        )
+                        .unwrap();
+                    let _ = response.send_data(
+                        bytes::Bytes::from_static(
+                            br#"{"detail":"okt_FAKE_4930 body-must-stay-hidden"}"#,
+                        ),
+                        true,
+                    );
+                }
+            }
+        }
+
+        // Case 1: reconnectable 503 preserves the Epoch and its live supervised member, then
+        // a post-readiness terminal 400 fences and reaps the member before returning the bounded error.
+        let root = fresh_root("post-readiness");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
+        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+        let physical_epoch = coordinator.physical_epoch().to_string();
+        let marker = root.0.join("fence-started");
+        let (child, mut member) = LiveMemberGuard::spawn();
+        member.assert_alive("before-session").await;
+        coordinator.fixture_invalidation_reports_with_members(&root.0, marker.clone(), vec![child]);
+        let signal = coordinator.member_failure_signal();
+
+        let host = super::run_sessions_fixture(
+            inputs,
+            coordinator,
+            None,
+            tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
         );
+        tokio::pin!(host);
+        let (socket_1, _) = tokio::select! {
+            result = &mut host => panic!("Host ended before generation 1: {}", result.unwrap_err()),
+            accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => accepted.unwrap().unwrap(),
+        };
+        let peer_1 = tokio::spawn(serve_post_readiness_connection(
+            socket_1,
+            1,
+            physical_epoch.clone(),
+            503,
+            None,
+        ));
+        let (socket_2, _) = tokio::select! {
+            result = &mut host => panic!("Host failed to reconnect after 503: {}", result.unwrap_err()),
+            accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => accepted.unwrap().unwrap(),
+        };
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let peer_2 = tokio::spawn(serve_post_readiness_connection(
+            socket_2,
+            2,
+            physical_epoch,
+            400,
+            Some((arrived_tx, release_rx)),
+        ));
+        tokio::select! {
+            result = &mut host => panic!("Host ended before generation 2 exchange: {}", result.unwrap_err()),
+            arrived = tokio::time::timeout(Duration::from_secs(5), arrived_rx) => arrived.expect("generation 2 exchange").unwrap(),
+        };
+        assert!(
+            !signal.is_failed(),
+            "reconnectable 503 must not fence the coordinator"
+        );
+        assert!(
+            !marker.exists(),
+            "reconnectable 503 must not write a fence marker"
+        );
+        member.assert_alive("after-reconnect").await;
+        release_tx.send(()).unwrap();
 
-        let main = production
-            .split_once("let result = runtime.block_on(run());")
-            .expect("saved Tokio runtime result")
-            .1;
-        let (shutdown, main) = main
-            .split_once("if let Err(message) = result")
-            .expect("Tokio runtime failure branch");
-        assert!(shutdown.contains("telemetry::shutdown(telemetry);"));
-        assert!(main.contains("eprintln!(\"{message}\")"));
+        let terminal = tokio::time::timeout(Duration::from_secs(5), &mut host)
+            .await
+            .expect("post-readiness terminal exchange")
+            .expect_err("HTTP 400 exchange rejection is terminal");
+        assert!(
+            signal.is_failed(),
+            "post-readiness terminal failure must fence the coordinator before returning"
+        );
+        assert!(
+            marker.is_file(),
+            "post-readiness terminal failure must record fence-started before returning"
+        );
+        member.assert_terminated_while_stdin_open().await;
+        assert_eq!(terminal.process_exit_status(), 1);
+        let super::NanoHostRunFailure::OuterSession(failure) = terminal else {
+            panic!("expected bounded outer-session failure");
+        };
+        assert_eq!(failure.disposition(), OuterSessionDisposition::Terminal);
+        assert_eq!(failure.reason(), "object exchange rejected");
+        assert_eq!(failure.status(), Some(400));
+        assert_eq!(failure.reconnect_after(), Some(2));
+        let rendered = super::NanoHostRunFailure::OuterSession(failure).to_string();
+        assert_eq!(
+            rendered,
+            "nanohost outer session failure: disposition=terminal stage=poll operation=none status=400\nnanohost outer session cause: kind=object_exchange_rejected message=\"object exchange rejected\""
+        );
+        assert!(!rendered.contains("body-must-stay-hidden"));
+        assert!(!rendered.contains("okt_FAKE_4930"));
+        peer_1.await.unwrap();
+        peer_2.abort();
+        let _ = peer_2.await;
+
+        // Case 2: pre-readiness terminal admission refusal fences and reaps the live supervised
+        // member via invalidate_startup before returning the credential-held bounded error.
+        let startup_root = fresh_root("pre-readiness");
+        let startup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let startup_address = startup_listener.local_addr().unwrap();
+        let startup_inputs =
+            loopback_session_inputs(&startup_root.0, &format!("http://{startup_address}"));
+        let (mut startup_coordinator, _) = EpochCoordinator::collection_fixture(&startup_root.0);
+        let startup_marker = startup_root.0.join("fence-started");
+        let (startup_child, mut startup_member) = LiveMemberGuard::spawn();
+        startup_member.assert_alive("before-startup-refusal").await;
+        startup_coordinator.fixture_invalidation_reports_with_members(
+            &startup_root.0,
+            startup_marker.clone(),
+            vec![startup_child],
+        );
+        let startup_signal = startup_coordinator.member_failure_signal();
+
+        let startup_host = super::run_sessions_fixture(
+            startup_inputs,
+            startup_coordinator,
+            None,
+            tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
+        );
+        tokio::pin!(startup_host);
+        let (startup_socket, _) = tokio::select! {
+            result = &mut startup_host => panic!("Host ended before admission: {}", result.unwrap_err()),
+            accepted = tokio::time::timeout(Duration::from_secs(5), startup_listener.accept()) => accepted.unwrap().unwrap(),
+        };
+        let startup_peer = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(startup_socket).await.unwrap();
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            assert_eq!(
+                request.uri().path(),
+                "/api/nanohost/transport/session/admit"
+            );
+            let mut body = request.into_body();
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.unwrap();
+                body.flow_control().release_capacity(chunk.len()).unwrap();
+            }
+            respond
+                .send_response(
+                    http::Response::builder().status(401).body(()).unwrap(),
+                    true,
+                )
+                .unwrap();
+            let _ = connection.accept().await;
+        });
+
+        let startup_terminal = tokio::time::timeout(Duration::from_secs(5), &mut startup_host)
+            .await
+            .expect("pre-readiness admission refusal")
+            .expect_err("HTTP 401 admission refusal is terminal");
+        assert!(
+            startup_signal.is_failed(),
+            "pre-readiness terminal failure must fence the coordinator before returning"
+        );
+        assert!(
+            startup_marker.is_file(),
+            "pre-readiness terminal failure must record fence-started before returning"
+        );
+        startup_member.assert_terminated_while_stdin_open().await;
+        assert_eq!(
+            startup_terminal.process_exit_status(),
+            CREDENTIAL_HELD_EXIT_STATUS
+        );
+        let super::NanoHostRunFailure::OuterSession(startup_failure) = startup_terminal else {
+            panic!("expected bounded outer-session failure on admission refusal");
+        };
+        assert_eq!(
+            startup_failure.disposition(),
+            OuterSessionDisposition::Terminal
+        );
+        assert_eq!(startup_failure.reason(), "outer-session admission rejected");
+        assert_eq!(startup_failure.status(), Some(401));
+        assert_eq!(startup_failure.reconnect_after(), None);
+        let startup_rendered = super::NanoHostRunFailure::OuterSession(startup_failure).to_string();
+        assert_eq!(
+            startup_rendered,
+            "nanohost outer session failure: disposition=terminal stage=admission operation=none status=401\nnanohost outer session cause: kind=outer-session_admission_rejected message=\"outer-session admission rejected\""
+        );
+        assert!(!startup_rendered.contains("okt_FAKE_4930"));
+        startup_peer.await.unwrap();
     }
 
     #[test]
