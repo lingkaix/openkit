@@ -8,6 +8,7 @@ import {
   openNanoHostHarnessHandle,
 } from '../runtime/nanohost-harness.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { vaultEpochMayAuthorizeWriter } from './command-request-records.js';
 import {
@@ -234,7 +235,7 @@ describe('Vault credential writer native transitions', () => {
         freshEmpty: true,
       });
       if (!target?.ready) throw new Error('Expected the admitted RuntimeTarget.');
-      await createNanoHostHarnessRuntime(admitted.owner, {
+      await createTestHarnessOnReadySandbox(db, admitted.owner, {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         maxActiveTurns: 1,
