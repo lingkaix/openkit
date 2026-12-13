@@ -498,6 +498,8 @@ impl HostKernel {
                 if needs_stop {
                     self.begin_release_for_sandbox(&id, now_ms, "want_absent", &mut actions);
                 }
+                // T08: transition to Running releases transient executor concurrency; schedule queued work.
+                self.schedule(now_ms, &mut actions);
                 if self.dirty && self.connected && !self.exchange_in_flight {
                     actions.push(KernelAction::SendExchange);
                 }
@@ -1044,17 +1046,25 @@ impl HostKernel {
             .collect();
         queued.sort_by_key(|(order, _)| *order);
 
+        let aggregate_limit = self.max_concurrent_executors();
+        let mut active_executors = self.active_executor_count();
+
         for (_, id) in queued {
             let (kind, spec) = {
                 let obj = &self.objects[&id];
                 (obj.kind, obj.spec.clone())
             };
             let pools = required_pools_for_object(&id, kind, &spec);
-            let busy: Vec<String> = pools
+            let mut busy: Vec<String> = pools
                 .iter()
                 .filter(|pool| self.pool_used(pool) >= self.pool_capacity(pool))
                 .cloned()
                 .collect();
+            // R7: enforce aggregate concurrent executor cap (configured Sandbox slots + 2),
+            // including read-only image and storage inspections.
+            if active_executors >= aggregate_limit {
+                busy.push("exec:aggregate".to_string());
+            }
             if !busy.is_empty() {
                 if let Some(obj) = self.objects.get_mut(&id)
                     && let ObjectPhaseState::Queued { waits_for, .. } = &mut obj.phase
@@ -1080,6 +1090,7 @@ impl HostKernel {
                     progress: None,
                     facts: None,
                 };
+                active_executors += 1;
                 self.dirty = true;
                 actions.push(KernelAction::StartObject {
                     id: obj.id.clone(),
@@ -1090,6 +1101,22 @@ impl HostKernel {
                 });
             }
         }
+    }
+
+    fn max_concurrent_executors(&self) -> usize {
+        self.max_sandbox_slots.saturating_add(2)
+    }
+
+    fn active_executor_count(&self) -> usize {
+        self.objects
+            .values()
+            .filter(|obj| {
+                matches!(
+                    obj.phase,
+                    ObjectPhaseState::Attempting { .. } | ObjectPhaseState::Releasing { .. }
+                )
+            })
+            .count()
     }
 
     fn pool_capacity(&self, pool: &str) -> usize {
