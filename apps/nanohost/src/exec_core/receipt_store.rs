@@ -2014,6 +2014,7 @@ fn receipt_key_request_id(key: &ReceiptKey) -> &str {
 #[derive(Clone)]
 pub struct SharedReceiptStore {
     latest: tokio::sync::watch::Receiver<Arc<ReceiptIndexSnapshot>>,
+    #[cfg_attr(not(test), allow(dead_code))]
     committed_version: Arc<AtomicU64>,
     writer_tx: tokio::sync::mpsc::UnboundedSender<ReceiptWriterCmd>,
 }
