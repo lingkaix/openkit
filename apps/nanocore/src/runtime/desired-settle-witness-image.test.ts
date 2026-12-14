@@ -1,0 +1,595 @@
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { connect as connectHttp2, createServer as createHttp2Server } from 'node:http2';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import Database from 'better-sqlite3';
+import { expect, it, onTestFinished, vi } from 'vitest';
+import { settlePreparedNanoHostImage } from '../app.js';
+import {
+  createNanoHostTransportSessionAuthority,
+  readNanoHostPhysicalConnectionContext,
+} from '../auth/nanohost-transport-session.js';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { openCoreDb, serverStoragePath } from '../storage/db.js';
+import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { applyMigrations } from '../storage/migrate.js';
+import {
+  mutateAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
+import { heldCommit, releaseCommit } from '../test-support/control-native-transport.js';
+import { ensureLocalUser } from '../test-support/local-user.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
+import { transitionTestNativeRuntimeTargetFields } from '../test-support/native-environment.js';
+import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
+import {
+  createTestServerThread,
+  createTestServerWorkStore,
+} from '../test-support/server-work-store.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
+import { shutdownTestStoreWorker } from '../test-support/store.js';
+import type { ExecutionStepControl } from './execution-step-journal.js';
+import { commandInputHash } from './idempotent-command.js';
+import {
+  createNanoHostSessionDispatch,
+  type SettleNanoHostPreparedImage,
+} from './nanohost-session-dispatch.js';
+import { createWorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
+import { readWorkerImageSettlement } from './worker-image-settlements.js';
+
+// The shared hook preserves the actual Worker and its SQLite COMMIT.
+vi.mock('node:worker_threads', async (load) => {
+  const actual = await load<typeof import('node:worker_threads')>();
+  const { nativeCommitWorker } = await import('../test-support/control-native-transport.js');
+  return { ...actual, Worker: nativeCommitWorker(actual.Worker) };
+});
+
+const imageDigest = `sha256:${'d'.repeat(64)}`;
+const _environment = {
+  imageDigest,
+  defaultsDigest: 'sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a',
+  values: {},
+};
+const identity = {
+  authoredArtifactId: 'ar_00000000-0000-7ce7-b2d8-9d02176fb5b5',
+  authoredArtifactVersion: 1 as const,
+  authoredContentDigest: `sha256:${'a'.repeat(64)}`,
+  inputDigest: `sha256:${'b'.repeat(64)}`,
+};
+const settlement = {
+  ...identity,
+  requestId: '1'.repeat(64),
+  operation: 'image.acquire' as const,
+  outcome: { kind: 'success' as const, imageDigest },
+};
+
+// Deliberate read-only observation of committed bytes while the owner ACK is held.
+function inspectNativeImage<T>(
+  db: { dataRoot: string },
+  inspect: (owner: { sqlite: Database.Database }) => T
+): T {
+  const sqlite = new Database(serverStoragePath(db.dataRoot, 'nanohost'), {
+    readonly: true,
+    fileMustExist: true,
+  });
+  try {
+    return inspect({ sqlite });
+  } finally {
+    sqlite.close();
+  }
+}
+const readSettlement = (db: { dataRoot: string }, requestId: string) =>
+  inspectNativeImage(db, (owner) => readWorkerImageSettlement(owner, requestId));
+
+async function preparationFixture() {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-preparation-settlement-'));
+  let db = openCoreDb(root);
+  const authority = createNanoHostTransportSessionAuthority();
+  let accept!: (physical: object) => void;
+  const connected = new Promise<object>((resolve) => {
+    accept = resolve;
+  });
+  const server = createHttp2Server((request, response) => {
+    const physical = readNanoHostPhysicalConnectionContext(request);
+    if (physical) accept(physical);
+    response.writeHead(204).end();
+  });
+  let client: ReturnType<typeof connectHttp2> | undefined;
+  onTestFinished(async () => {
+    client?.destroy();
+    if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+    releaseCommit();
+    await shutdownTestStoreWorker();
+    if (db.sqlite.open) db.sqlite.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  applyMigrations(db);
+  let storage = await openAdmittedTestNanoHost(db);
+  let receiptHold: PromiseWithResolvers<Awaited<ReturnType<typeof heldCommit<void>>>> | undefined;
+  const settlePreparedImage: SettleNanoHostPreparedImage = (input) => {
+    const hold = receiptHold;
+    receiptHold = undefined;
+    if (!hold) return settlePreparedNanoHostImage(db, storage, input);
+    const actual = storage.value.owner;
+    return settlePreparedNanoHostImage(
+      db,
+      {
+        ...storage,
+        value: {
+          ...storage.value,
+          owner: {
+            ...actual,
+            // The Core image-result has already acknowledged. Hold only the following Native FULL.
+            async settlePreparedImage(result) {
+              try {
+                const receipt = await heldCommit(2, () => actual.settlePreparedImage(result));
+                hold.resolve(receipt);
+                await receipt.result;
+              } catch (error) {
+                hold.reject(error);
+                throw error;
+              }
+            },
+          },
+        },
+      },
+      input
+    ).catch((error: unknown) => {
+      hold.reject(error);
+      throw error;
+    });
+  };
+  const composeDispatch = () =>
+    createNanoHostSessionDispatch({
+      coreDb: db,
+      nativeStorage: storage,
+      sessionAuthority: authority,
+      settlePreparedImage,
+    });
+  let dispatch = composeDispatch();
+  const target = {
+    deploymentId: readDataRootLayoutMarker(root).deploymentId,
+    identityId: 'independent-host',
+    targetId: 'independent-host',
+  };
+  await transitionTestNativeRuntimeTargetFields('allocate', db, {
+    ...target,
+    observedAt: new Date().toISOString(),
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string')
+    throw new Error('Missing preparation fixture address.');
+  client = connectHttp2(`http://127.0.0.1:${address.port}`);
+  client.request({ ':method': 'POST', ':path': '/' }).end();
+  const physical = await connected;
+  authority.admit({
+    connectionGeneration: 1,
+    identityId: target.identityId,
+    physicalConnection: physical,
+  });
+  await dispatch.readiness!(
+    physical,
+    Buffer.from(
+      JSON.stringify(
+        testNanoHostReadiness(
+          'hepoch_019af584-0000-7abc-8123-456789abcdef',
+          1,
+          TEST_CREATE_RECEIPT_STORE_ID
+        )
+      )
+    ),
+    { coreDb: db, ...target, nativeStorage: storage.value }
+  );
+  return {
+    root,
+    physical,
+    settlePreparedImage,
+    target: {
+      ...target,
+      connectionGeneration: 1,
+      physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+    },
+    get db() {
+      return db;
+    },
+    get dispatch() {
+      return dispatch;
+    },
+    get effects() {
+      return createWorkerEnvironmentRuntimeEffects(dispatch, TEST_WORKER_RELEASE_IDENTITY);
+    },
+    holdNextNativeReceipt() {
+      if (receiptHold) throw new Error('The next image receipt is already held.');
+      receiptHold = Promise.withResolvers<Awaited<ReturnType<typeof heldCommit<void>>>>();
+      return receiptHold.promise;
+    },
+    async reopen() {
+      await shutdownTestStoreWorker();
+      db.sqlite.close();
+      db = openCoreDb(root);
+      storage = await openAdmittedTestNanoHost(db);
+      dispatch = composeDispatch();
+      await dispatch.readiness!(
+        physical,
+        Buffer.from(
+          JSON.stringify(
+            testNanoHostReadiness(
+              'hepoch_019af584-0000-7abc-8123-456789abcdef',
+              2,
+              TEST_CREATE_RECEIPT_STORE_ID
+            )
+          )
+        ),
+        { coreDb: db, ...target, nativeStorage: storage.value }
+      );
+    },
+  };
+}
+
+function desiredTables(sqlite: { prepare: (q: string) => { all: () => unknown } }) {
+  return JSON.stringify([
+    sqlite.prepare('SELECT * FROM host_desired_revisions').all(),
+    sqlite.prepare('SELECT * FROM host_desired_objects').all(),
+  ]);
+}
+
+function imageSteps(sqlite: { prepare: (q: string) => { pluck: () => { all: () => unknown } } }) {
+  return sqlite
+    .prepare(
+      "SELECT state FROM control_execution_steps WHERE json_extract(invocation_json,'$.carriage.operation')='image.acquire'"
+    )
+    .pluck()
+    .all();
+}
+
+async function authorizeImage(mode: 'sent' | 'keep') {
+  const f = await preparationFixture();
+  const actor: ExecutionStepControl['actor'] = { kind: 'user', id: ensureLocalUser(f.db) };
+  const store = await createTestServerWorkStore(f.db);
+  const thread = await createTestServerThread(store, f.db, 'Image scope', 'conversation');
+  const turn = await store.createServerTurn(thread.id, 'Prepare image', actor);
+  const objectId = settlement.requestId;
+  const exchange = f.dispatch.objectExchange!;
+  const client = getControlStoreWorkerClient();
+  const post = client.coreJournal.bind(client);
+  let published: { revision: number; objects: Array<{ id: string; want: string }> } | undefined;
+  let exposure: unknown;
+  const spy = vi.spyOn(client, 'coreJournal').mockImplementation(async (...args) => {
+    const ack = await post(...args);
+    const input = args[1] as { kind?: string };
+    if (input.kind === 'image-intent' && mode === 'sent') {
+      published = await exchange.exchange(
+        f.physical,
+        Buffer.from(
+          JSON.stringify({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: f.target.physicalEpoch,
+              connectionGeneration: 1,
+              receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+            },
+            seq: 1,
+            appliedRevision: 0,
+            health: { status: 'healthy', ownerReviewLagMs: 0 },
+            objects: [],
+          })
+        )
+      );
+      exposure = f.db.sqlite
+        .prepare('SELECT ever_contacted FROM host_desired_objects WHERE object_id = ?')
+        .pluck()
+        .get(objectId);
+    }
+    return ack;
+  });
+  const res = await exchange
+    .admitImageObject({
+      objectId,
+      operation: 'image.acquire',
+      spec: { operation: 'acquire', imageReference: imageDigest },
+      settlementMeta: {
+        ...identity,
+        operation: 'image.acquire',
+        inputDigest: commandInputHash({ kind: 'reference', pullPolicy: 'never', ref: imageDigest }),
+      },
+      imageExecution: {
+        actor,
+        workId: turn.id,
+        authorize: () => mode === 'keep' || imageSteps(f.db.sqlite).length === 0,
+      },
+    })
+    .catch((error: unknown) => error)
+    .finally(() => spy.mockRestore());
+  const snapshot = await exchange.exchange(
+    f.physical,
+    Buffer.from(
+      JSON.stringify({
+        schemaVersion: 1,
+        session: {
+          physicalEpoch: f.target.physicalEpoch,
+          connectionGeneration: 1,
+          receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+        },
+        seq: published ? 2 : 1,
+        appliedRevision: 0,
+        health: { status: 'healthy', ownerReviewLagMs: 0 },
+        objects: [],
+      })
+    )
+  );
+  return { f, exchange, objectId, res, snapshot, published, exposure };
+}
+
+it('S1 a Run listed in a served Sync records exposure before the response is returned', async () => {
+  const { published, exposure, objectId } = await authorizeImage('sent');
+  expect(published?.objects).toMatchObject([{ id: objectId, want: 'run' }]);
+  expect(exposure).toBe(1);
+});
+
+it('S2 a Run listed in a served Sync is never settled cancelled after authorization ends', async () => {
+  const { res, snapshot, published, objectId, f } = await authorizeImage('sent');
+  expect(published?.objects).toMatchObject([{ id: objectId, want: 'run' }]);
+  expect(res).toBeInstanceOf(Error);
+  expect(imageSteps(f.db.sqlite)).toEqual(['unknown']);
+  expect(snapshot.objects.filter((entry) => entry.want === 'run')).toEqual([]);
+});
+
+it('S1 retained authorization keeps the listed image intent running', async () => {
+  const { snapshot, objectId, f } = await authorizeImage('keep');
+  expect(imageSteps(f.db.sqlite)).toEqual(['intent']);
+  expect(snapshot.objects).toMatchObject([{ id: objectId, want: 'run' }]);
+});
+
+async function settleImage(mode: 'acquire' | 'acquire-ok' | 'build' | 'build-ok') {
+  const f = await preparationFixture();
+  const exchange = f.dispatch.objectExchange!;
+  const objectId = settlement.requestId;
+  const actor: ExecutionStepControl['actor'] = { kind: 'user', id: ensureLocalUser(f.db) };
+  const store = await createTestServerWorkStore(f.db);
+  const thread = await createTestServerThread(store, f.db, 'Image scope', 'conversation');
+  const turn = await store.createServerTurn(thread.id, 'Prepare image', actor);
+  const dockerfileBody = Buffer.from('FROM scratch\n');
+  const dockerfileDigest = `sha256:${createHash('sha256').update(dockerfileBody).digest('hex')}`;
+  const admitted = mode.startsWith('acquire')
+    ? await exchange.admitImageObject({
+        objectId,
+        operation: 'image.acquire',
+        spec: { operation: 'acquire', imageReference: imageDigest },
+        settlementMeta: {
+          ...identity,
+          operation: 'image.acquire',
+          inputDigest: commandInputHash({
+            kind: 'reference',
+            pullPolicy: 'never',
+            ref: imageDigest,
+          }),
+        },
+        imageExecution: { actor, workId: turn.id, authorize: () => true },
+      })
+    : await exchange.admitImageObject({
+        objectId,
+        operation: 'image.build',
+        dockerfileBody,
+        spec: {
+          operation: 'build',
+          contextRef: 'source',
+          contextDigest: imageDigest,
+          dockerfileDigest,
+          dockerfileByteLength: dockerfileBody.length,
+          arguments: {},
+          argumentsDigest: imageDigest,
+          egress: [],
+          layerLimit: 4,
+          outputLimitBytes: 1048576,
+          timeLimitSeconds: 60,
+        },
+        settlementMeta: { ...identity, operation: 'image.build' },
+      });
+  const before = desiredTables(f.db.sqlite);
+  const wire = Buffer.from(
+    JSON.stringify({
+      schemaVersion: 1,
+      session: {
+        physicalEpoch: f.target.physicalEpoch,
+        connectionGeneration: 1,
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+      },
+      seq: 1,
+      appliedRevision: admitted.revision,
+      health: { status: 'healthy', ownerReviewLagMs: 0 },
+      objects: [
+        {
+          id: objectId,
+          kind: 'image',
+          phase: 'succeeded',
+          attempt: 1,
+          result: { digest: imageDigest },
+        },
+      ],
+    })
+  );
+  if (mode === 'acquire') {
+    f.db.sqlite.exec(
+      "CREATE TRIGGER reject_outcome BEFORE UPDATE ON control_execution_steps BEGIN SELECT RAISE(ABORT,'review outcome write failed'); END"
+    );
+  }
+  if (mode === 'build') {
+    mutateAdmittedTestNanoHost(f.db, (sqlite) =>
+      sqlite.exec(
+        "CREATE TRIGGER reject_build BEFORE INSERT ON worker_image_settlements BEGIN SELECT RAISE(ABORT,'review receipt write failed'); END"
+      )
+    );
+  }
+  const first = await exchange.exchange(f.physical, wire).catch((error: unknown) => error);
+  if (mode === 'acquire') f.db.sqlite.exec('DROP TRIGGER reject_outcome');
+  if (mode === 'build') {
+    mutateAdmittedTestNanoHost(f.db, (sqlite) => sqlite.exec('DROP TRIGGER reject_build'));
+  }
+  const row = f.db.sqlite
+    .prepare(
+      'SELECT want, last_observed_seq, settled_at IS NOT NULL AS settled FROM host_desired_objects'
+    )
+    .get() as { want: string; last_observed_seq: number | null; settled: number };
+  const again = await exchange.exchange(f.physical, wire).catch((error: unknown) => error);
+  return {
+    f,
+    objectId,
+    before,
+    first,
+    again,
+    row,
+    unchanged: before === desiredTables(f.db.sqlite),
+  };
+}
+
+it('S8 an aborted image outcome write rolls the decision back and the identical replay completes', async () => {
+  const { f, objectId, first, again, row, unchanged } = await settleImage('acquire');
+  expect(first).toBeInstanceOf(Error);
+  expect(unchanged).toBe(true);
+  expect(row).toMatchObject({ want: 'run', last_observed_seq: null, settled: 0 });
+  expect(imageSteps(f.db.sqlite)).toEqual(['intent']);
+  expect(readSettlement(f.db, objectId)).toBeFalsy();
+  expect(again).not.toBeInstanceOf(Error);
+  expect(readSettlement(f.db, objectId)).toBeTruthy();
+  expect(imageSteps(f.db.sqlite)).toEqual(['completed']);
+});
+
+it('S8 an aborted image build receipt rolls the decision back and the identical replay completes', async () => {
+  const { f, objectId, first, again, row, unchanged } = await settleImage('build');
+  expect(first).toBeInstanceOf(Error);
+  expect(unchanged).toBe(true);
+  expect(row).toMatchObject({ want: 'run', last_observed_seq: null, settled: 0 });
+  expect(readSettlement(f.db, objectId)).toBeFalsy();
+  expect(again).not.toBeInstanceOf(Error);
+  expect(readSettlement(f.db, objectId)).toBeTruthy();
+});
+
+it('S3 an ordinary image acquisition settles the receipt and the step', async () => {
+  const { f, objectId, first } = await settleImage('acquire-ok');
+  expect(first).not.toBeInstanceOf(Error);
+  expect(readSettlement(f.db, objectId)).toBeTruthy();
+  expect(imageSteps(f.db.sqlite)).toEqual(['completed']);
+});
+
+it('S4 a build with a short request ID is refused at admission', async () => {
+  const f = await preparationFixture();
+  const exchange = f.dispatch.objectExchange!;
+  const before = desiredTables(f.db.sqlite);
+  const dockerfileBody = Buffer.from('FROM scratch\n');
+  const dockerfileDigest = `sha256:${createHash('sha256').update(dockerfileBody).digest('hex')}`;
+  await expect(
+    exchange.admitImageObject({
+      objectId: 'short',
+      operation: 'image.build',
+      dockerfileBody,
+      spec: {
+        operation: 'build',
+        contextRef: 'source',
+        contextDigest: imageDigest,
+        dockerfileDigest,
+        dockerfileByteLength: dockerfileBody.length,
+        arguments: {},
+        argumentsDigest: imageDigest,
+        egress: [],
+        layerLimit: 4,
+        outputLimitBytes: 1048576,
+        timeLimitSeconds: 60,
+      },
+      settlementMeta: { ...identity, operation: 'image.build' },
+    })
+  ).rejects.toThrow();
+  expect(desiredTables(f.db.sqlite)).toBe(before);
+  expect(
+    f.db.sqlite
+      .prepare('SELECT object_id FROM host_desired_objects WHERE object_id = ?')
+      .get('short')
+  ).toBeUndefined();
+});
+
+it('S5 an exact stop of another Sandbox does not discharge an image', async () => {
+  const f = await preparationFixture();
+  const exchange = f.dispatch.objectExchange!;
+  const objectId = settlement.requestId;
+  const admitted = await exchange.admitImageObject({
+    objectId,
+    operation: 'image.acquire',
+    spec: { operation: 'acquire', imageReference: imageDigest },
+  });
+  await exchange.advanceDesiredWant(admitted.targetId, objectId, 'absent');
+  const sandboxId = 'sbxi_01950000-0000-7000-8000-0000000000a3';
+  const reply = await exchange
+    .exchange(
+      f.physical,
+      Buffer.from(
+        JSON.stringify({
+          schemaVersion: 1,
+          session: {
+            physicalEpoch: f.target.physicalEpoch,
+            connectionGeneration: 1,
+            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+          },
+          seq: 1,
+          appliedRevision: 2,
+          health: { status: 'healthy', ownerReviewLagMs: 0 },
+          objects: [
+            {
+              id: objectId,
+              kind: 'image',
+              phase: 'absent',
+              proof: {
+                kind: 'exact_stop',
+                originPhysicalEpoch: f.target.physicalEpoch,
+                observingPhysicalEpoch: f.target.physicalEpoch,
+                incarnationId: sandboxId,
+                sandboxId,
+                writerObservation: {},
+              },
+            },
+          ],
+        })
+      )
+    )
+    .catch((error: unknown) => error);
+  expect(reply).toBeInstanceOf(Error);
+  expect(exchange.readDesiredObject(admitted.targetId, objectId)?.want).toBe('absent');
+});
+
+it.each(['upsert', 'patch'] as const)(
+  'S5 an undefined original execution ref on the public %s route keeps the original link',
+  async (route) => {
+    const { exchange, objectId, snapshot, f } = await authorizeImage('keep');
+    const read = () =>
+      exchange.readDesiredObject(f.target.targetId, objectId)?.settlementMeta?.originalExecutionRef;
+    const before = read();
+    expect(before).toEqual(
+      f.db.sqlite
+        .prepare(
+          "SELECT execution_id AS executionId, step_id AS stepId FROM control_execution_steps WHERE json_extract(invocation_json,'$.carriage.operation')='image.acquire'"
+        )
+        .get()
+    );
+    const same = await exchange.advanceDesiredWant(f.target.targetId, objectId, 'run', {
+      originalExecutionRef: before,
+    });
+    expect(same).toBe(snapshot.revision);
+    expect(read()).toEqual(before);
+    for (const originalExecutionRef of [
+      before,
+      { executionId: 'other', stepId: 'other' },
+      null,
+      undefined,
+    ]) {
+      await (route === 'patch'
+        ? exchange.advanceDesiredWant(f.target.targetId, objectId, 'run', { originalExecutionRef })
+        : exchange.upsertDesiredObject(f.target.targetId, snapshot.objects[0]!, {
+            originalExecutionRef,
+          })
+      ).catch(() => undefined);
+      expect(read()).toEqual(before);
+    }
+  }
+);

@@ -55,6 +55,33 @@ const SRC_ROOT = fileURLToPath(new URL('../', import.meta.url));
 
 const tempDirs: string[] = [];
 
+/** One refused Host report for an object and sequence. S7 records that evidence and does not Forget. */
+function refusedEvidenceRows(
+  sqlite: ReturnType<typeof openCoreDb>['sqlite'],
+  objectId: string,
+  seq: number
+) {
+  return sqlite
+    .prepare(
+      `SELECT object_id AS objectId, last_observed_seq AS seq
+       FROM host_desired_objects
+       WHERE object_id = ? AND last_observed_seq = ?
+         AND instr(last_status_json, 'never_started') > 0`
+    )
+    .all(objectId, seq);
+}
+
+function executionStepState(
+  sqlite: ReturnType<typeof openCoreDb>['sqlite'],
+  executionId: string,
+  stepId: string
+) {
+  return sqlite
+    .prepare('SELECT state FROM control_execution_steps WHERE execution_id = ? AND step_id = ?')
+    .pluck()
+    .get(executionId, stepId);
+}
+
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
@@ -214,7 +241,7 @@ async function writeOpenCoreIdleDeleteIntent(
 }
 
 describe('W1-U3 deciding invariants: discharge only inside owner transaction', () => {
-  it('ever_contacted rejects never_started with zero durable trace and zero H1 renewal', async () => {
+  it('S7 a never_started after the Host reported the object does not fail the exchange', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u3-contact-'));
     tempDirs.push(dir);
     const coreDb = openCoreDb(dir);
@@ -278,7 +305,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       const revBefore = readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
       expect(before?.want).toBe('absent');
 
-      // Sync 2: Host lies with absent/never_started after contact -> MUST fail 409 atomically.
+      // Sync 2: never_started after the Host already reported this object is a per-object non-proof.
       const forgedSync2 = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
@@ -287,24 +314,26 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [{ id: s1, kind: 'sandbox', phase: 'absent', proof: { kind: 'never_started' } }],
       });
-      await expect(
-        exchange.exchange(conn, Buffer.from(JSON.stringify(forgedSync2), 'utf8'))
-      ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
+      const refused = await exchange.exchange(
+        conn,
+        Buffer.from(JSON.stringify(forgedSync2), 'utf8')
+      );
+      expect(refused.revision).toBe(revBefore);
 
-      // Zero durable trace and zero H1 lease renewal.
-      const afterReject = readNanoHostDesiredObject(coreDb.sqlite, targetId, s1);
-      expect(afterReject?.lastStatus).toEqual(before?.lastStatus);
-      expect(afterReject?.lastObservedSeq).toBe(1);
-      expect(afterReject?.want).toBe('absent');
-      expect(afterReject?.settledAt).toBeNull();
+      // Refused evidence once for this object and sequence; the withdrawal stays open; one renewal.
+      expect(refusedEvidenceRows(coreDb.sqlite, s1, 2)).toHaveLength(1);
+      const afterRefusal = readNanoHostDesiredObject(coreDb.sqlite, targetId, s1);
+      expect(afterRefusal?.want).toBe('absent');
+      expect(afterRefusal?.settledAt).toBeNull();
+      expect(afterRefusal?.forgottenAt).toBeNull();
       expect(readNanoHostDesiredSet(coreDb.sqlite, targetId).revision).toBe(revBefore);
-      expect(leaseRenewals).toBe(1);
+      expect(leaseRenewals).toBe(2);
 
-      // Corrected Sync with same seq=2 and exact_stop succeeds, discharges want->forget, bumps rev once.
+      // The next sequence's exact_stop still discharges want->forget and bumps rev once.
       const validSync2 = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
-        seq: 2,
+        seq: 3,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [
@@ -329,13 +358,13 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       );
       expect(desired.revision).toBe(revBefore + 1);
       expect(desired.objects[0]).toMatchObject({ id: s1, want: 'forget' });
-      expect(leaseRenewals).toBe(2);
+      expect(leaseRenewals).toBe(3);
     } finally {
       coreDb.sqlite.close();
     }
   });
 
-  it('A5+A6 witness: open Core idle-delete obligation re-read inside apply-sync vetoes never_started and settles receipt+forget+revision in one commit', async () => {
+  it('S2 a mark-zero withdrawal forgets and cancels, and S7 never_started stays a per-object non-proof', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u3-a5a6-'));
     tempDirs.push(dir);
     const coreDb = openCoreDb(dir);
@@ -374,12 +403,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       const attemptId = 'attempt_01950000-0000-7000-8000-000000000302';
       const spec = makeSandboxSpec(s1, delId, attemptId);
       await exchange.admitSandboxObject({ spec });
-      // Withdraw WITHOUT setting idleDeleteReceiptRequired in settlementMeta (R5 A5 #2 + A6).
-      await exchange.withdrawSandboxObject({ incarnationId: s1, deleteRequestId: delId });
-      const revBefore = readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
-      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, s1)?.everContacted).toBe(false);
-
-      // Attach an open Core idle-delete obligation in core.sqlite at the SAME desiredRevision.
+      // The idle-delete step is open before the mark-zero withdrawal, so that withdrawal can settle it.
       await writeOpenCoreIdleDeleteIntent(coreDb, {
         targetId,
         deploymentId,
@@ -388,8 +412,18 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         attemptId,
         sandboxBindingRef: spec.sandboxBindingRef,
       });
+      // Withdraw WITHOUT setting idleDeleteReceiptRequired in settlementMeta (R5 A5 #2 + A6).
+      await exchange.withdrawSandboxObject({ incarnationId: s1, deleteRequestId: delId });
+      const revBefore = readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
+      const withdrawn = readNanoHostDesiredObject(coreDb.sqlite, targetId, s1);
+      expect(withdrawn?.everContacted).toBe(false);
+      // S2: mark 0 goes straight to forget and cancels the step.
+      expect(withdrawn?.want).toBe('forget');
+      expect(executionStepState(coreDb.sqlite, `idle-cleanup:${delId}`, `effect:${delId}`)).toBe(
+        'cancelled'
+      );
 
-      // Host sends absent/never_started -> MUST be rejected by re-reading open Core obligation!
+      // never_started does not fail the exchange, does not Forget again, and renews once.
       const forgedNeverStarted = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
@@ -398,14 +432,18 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [{ id: s1, kind: 'sandbox', phase: 'absent', proof: { kind: 'never_started' } }],
       });
-      await expect(
-        exchange.exchange(conn, Buffer.from(JSON.stringify(forgedNeverStarted), 'utf8'))
-      ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
-
-      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, s1)?.want).toBe('absent');
-      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, s1)?.lastStatus).toBeNull();
+      const refused = await exchange.exchange(
+        conn,
+        Buffer.from(JSON.stringify(forgedNeverStarted), 'utf8')
+      );
+      expect(refused.revision).toBe(revBefore);
+      expect(refusedEvidenceRows(coreDb.sqlite, s1, 1)).toHaveLength(1);
+      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, s1)?.want).toBe('forget');
+      expect(executionStepState(coreDb.sqlite, `idle-cleanup:${delId}`, `effect:${delId}`)).toBe(
+        'cancelled'
+      );
       expect(readNanoHostDesiredSet(coreDb.sqlite, targetId).revision).toBe(revBefore);
-      expect(leaseRenewals).toBe(0);
+      expect(leaseRenewals).toBe(1);
 
       // Count coreJournal host-desired-objects transactions to prove receipt settlement + discharge + revision bump are ONE commit.
       const workerClient = getControlStoreWorkerClient();
@@ -415,7 +453,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       const validExactStop = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
-        seq: 1,
+        seq: 2,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
         objects: [
@@ -444,7 +482,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       journalSpy.mockRestore();
       expect(desired.revision).toBe(revBefore + 1);
       expect(desired.objects[0]).toMatchObject({ id: s1, want: 'forget' });
-      expect(leaseRenewals).toBe(1);
+      expect(leaseRenewals).toBe(2);
 
       // Exactly ONE host-desired-objects worker transaction occurred during the entire exchange.
       expect(txCalls).toHaveLength(1);
