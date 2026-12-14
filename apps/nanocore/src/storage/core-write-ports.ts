@@ -122,58 +122,6 @@ export type CoreWriteSubmitResult<Result> =
       readonly outcome: CoreWriteClassifiedOutcome;
     };
 
-/**
- * Single typed constructor for successful `CoreWriteSubmitResult` values without `as` casts (A-P4, D16).
- * Returns `null` if the ACK does not validly prove a committed product write, audit-only commit, or verified no-write.
- */
-export function buildCoreWriteSuccessResult<Result>(
-  ack: CommandFinalAck,
-  value: Result
-): Extract<CoreWriteSubmitResult<Result>, { readonly ok: true }> | null {
-  if (ack.decisionState === 'COMMITTED' && ack.productWritten === true) {
-    return {
-      ok: true,
-      writeDisposition: 'committed',
-      ack: {
-        ...ack,
-        decisionState: 'COMMITTED',
-        productWritten: true,
-      },
-      value,
-    };
-  }
-  if (
-    ack.decisionState === 'COMMITTED' &&
-    ack.productWritten === false &&
-    ack.auditWritten === true
-  ) {
-    return {
-      ok: true,
-      writeDisposition: 'audit-only-committed',
-      ack: {
-        ...ack,
-        decisionState: 'COMMITTED',
-        productWritten: false,
-        auditWritten: true,
-      },
-      value,
-    };
-  }
-  if (ack.decisionState === 'NOT_COMMITTED' && ack.productWritten === false) {
-    return {
-      ok: true,
-      writeDisposition: 'no-write-verified',
-      ack: {
-        ...ack,
-        decisionState: 'NOT_COMMITTED',
-        productWritten: false,
-      },
-      value,
-    };
-  }
-  return null;
-}
-
 /** Single constructor guaranteeing `CoreWriteSubmitResult` failure outcomes are consistent with ACK + stage evidence (A12). */
 export function buildCoreWriteFailureResult<Result = never>(input: {
   readonly originalKey: CoreWriteOriginalKey;

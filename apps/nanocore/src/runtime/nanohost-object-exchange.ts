@@ -22,6 +22,7 @@ import {
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import {
   freezeCoreWriteCommand,
+  freezeEntry,
   freezePlainEntryValue,
   projectFrozenCommandPayloadCopy,
 } from '../storage/core-write-command.js';
@@ -747,6 +748,19 @@ export function createNanoHostObjectExchange(
     if (record.desiredRevision > prevRev) {
       committedRevisionByTarget.set(record.targetId, record.desiredRevision);
     }
+    const existingSet = committedObjectsByTarget.get(record.targetId);
+    if (existingSet) {
+      const nextSet = existingSet.filter((obj) => obj.id !== record.objectId);
+      if (record.forgottenAt === null) {
+        nextSet.push({
+          id: record.objectId,
+          kind: record.kind,
+          want: record.want,
+          spec: record.spec,
+        } as HostDesiredObject);
+      }
+      committedObjectsByTarget.set(record.targetId, nextSet);
+    }
   }
 
   function cacheCommittedSet(
@@ -834,14 +848,17 @@ export function createNanoHostObjectExchange(
   function buildHostTenureBinding(
     readiness: NanoHostExchangeReadiness | null | undefined
   ): HostTenureBinding | null {
-    if (!readiness || !readiness.connectionId) return null;
+    if (!readiness) return null;
+    const connectionId =
+      readiness.connectionId ??
+      `${readiness.targetId}:${readiness.physicalEpoch}:${readiness.connectionGeneration}`;
     return {
       targetId: readiness.targetId,
       deploymentId: readiness.deploymentId,
       identityId: readiness.identityId,
       physicalEpoch: readiness.physicalEpoch,
       connectionGeneration: readiness.connectionGeneration,
-      connectionId: readiness.connectionId,
+      connectionId,
       receiptStoreId: readiness.receiptStoreId,
     };
   }
@@ -2303,6 +2320,7 @@ export function createNanoHostObjectExchange(
   async function admitImageObject(
     rawRequest: HostImageAdmitRequest
   ): Promise<HostImageAdmitResult> {
+    rawRequest = freezeEntry(rawRequest);
     // X1 / D1-W1 (B04): Freeze and copy all plain data fields (including imageExecution actor + workId)
     // and byte slices synchronously at entry before any `await`.
     const frozenEntry = freezeCoreWriteCommand({
@@ -2605,6 +2623,7 @@ export function createNanoHostObjectExchange(
   }
 
   async function runImageObject(request: HostImageObjectRequest): Promise<Record<string, unknown>> {
+    request = freezeEntry(request);
     const admitted = await admitImageObject(request);
     if (admitted.alreadySettled) {
       return { digest: admitted.alreadySettled.digest };
@@ -2621,6 +2640,7 @@ export function createNanoHostObjectExchange(
   async function recoverImageObject(
     request: HostImageRecoveryRequest
   ): Promise<Record<string, unknown>> {
+    request = freezeEntry(request);
     const known = await deps.readSettledPreparedImage(request.objectId, request.settlementMeta);
     if (known) return { digest: known.digest };
     const targetId = resolveTargetId();
@@ -2650,6 +2670,7 @@ export function createNanoHostObjectExchange(
   async function admitSandboxObject(
     rawRequest: HostSandboxAdmitRequest
   ): Promise<HostObjectAdmitResult> {
+    rawRequest = freezeEntry(rawRequest);
     // B-P3 / D05: Freeze spec, targetId, commitAllocationDecision, signal, and readiness synchronously
     // BEFORE any await or caller callback (`authorize`).
     const frozenInput = freezePlainEntryValue({
@@ -2767,6 +2788,7 @@ export function createNanoHostObjectExchange(
   async function withdrawSandboxObject(
     rawRequest: HostSandboxWithdrawRequest
   ): Promise<{ readonly targetId: string; readonly objectId: string; readonly revision: number }> {
+    rawRequest = freezeEntry(rawRequest);
     // B-P3 / D06: Synchronously freeze ALL plain withdrawal inputs and original connection tenure
     // BEFORE `await authorize()` so a delayed withdrawal never adopts a successor Ready connection.
     const frozen = freezePlainEntryValue({
@@ -2907,6 +2929,7 @@ export function createNanoHostObjectExchange(
   async function startSandboxObject(
     request: HostSandboxStartRequest
   ): Promise<Record<string, unknown>> {
+    request = freezeEntry(request);
     const admitted = await admitSandboxObject(request);
     const readiness = deps.readCurrentReadiness();
     const spec = request.spec;
@@ -2996,6 +3019,7 @@ export function createNanoHostObjectExchange(
   async function awaitSandboxBridgeOpen(
     request: HostSandboxBridgeOpenRequest
   ): Promise<Record<string, unknown>> {
+    request = freezeEntry(request);
     const readiness = deps.readCurrentReadiness();
     if (!readiness) {
       throw deps.createNotEnqueuedError(
@@ -3035,6 +3059,7 @@ export function createNanoHostObjectExchange(
   async function closeSandboxBridge(
     request: HostSandboxBridgeCloseRequest
   ): Promise<Record<string, unknown>> {
+    request = freezeEntry(request);
     const withdrawn = await withdrawSandboxObject({
       incarnationId: request.incarnationId,
       stopMode: 'live',
@@ -3066,6 +3091,7 @@ export function createNanoHostObjectExchange(
   async function stopSandboxObject(
     rawRequest: HostSandboxStopRequest
   ): Promise<Record<string, unknown>> {
+    rawRequest = freezeEntry(rawRequest);
     const frozen = freezePlainEntryValue({
       incarnationId: rawRequest.incarnationId,
       sandboxId: rawRequest.sandboxId,
@@ -3137,6 +3163,7 @@ export function createNanoHostObjectExchange(
   async function recoverSandboxObject(
     request: HostSandboxRecoveryRequest
   ): Promise<Record<string, unknown>> {
+    request = freezeEntry(request);
     const targetId = resolveTargetId();
     if (!targetId) {
       throw new NanoHostObjectExchangeError(
@@ -3163,6 +3190,7 @@ export function createNanoHostObjectExchange(
   async function admitStorageObject(
     rawRequest: HostStorageAdmitRequest
   ): Promise<HostObjectAdmitResult> {
+    rawRequest = freezeEntry(rawRequest);
     // B-P3 / D09: Synchronously freeze ALL plain inputs, deadline, signal, and readiness at entry
     // before awaiting `authorize()` and `beforeDelivery()`, rechecking abort after every step.
     const frozen = freezePlainEntryValue({
@@ -3285,6 +3313,7 @@ export function createNanoHostObjectExchange(
   async function runStorageObject(
     request: HostStorageRunRequest
   ): Promise<Record<string, unknown>> {
+    request = freezeEntry(request);
     const admitted = await admitStorageObject(request);
     if (admitted.status) {
       if (admitted.status.phase === 'succeeded') {
@@ -3356,6 +3385,7 @@ export function createNanoHostObjectExchange(
   async function admitTransferObject(
     rawRequest: HostTransferAdmitRequest
   ): Promise<HostObjectAdmitResult> {
+    rawRequest = freezeEntry(rawRequest);
     // B-P3 / D08 / B21 / B22: Synchronously freeze objectId, operation, targetId, spec, deadline,
     // signal, and connection tenure BEFORE `await authorize()` or `await beforeDelivery()`.
     const frozen = freezePlainEntryValue({
@@ -3544,6 +3574,7 @@ export function createNanoHostObjectExchange(
   async function runTransferObject(
     request: HostTransferRunRequest
   ): Promise<Record<string, unknown>> {
+    request = freezeEntry(request);
     const admitted = await admitTransferObject(request);
     const existingRecord = readDesiredObject(admitted.targetId, admitted.objectId);
     if (admitted.status) {

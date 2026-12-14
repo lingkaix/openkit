@@ -220,6 +220,7 @@ import {
   serverStoragePath,
   type WorkspaceDb,
 } from './db.js';
+import type { DesiredStepTransition } from './desired-object-decide.js';
 import { ExecutionAttemptRefusal } from './execution-attempt-codecs.js';
 import type { ControlHarnessLifecycleInput } from './harness-lifecycle-codecs.js';
 import {
@@ -383,7 +384,8 @@ export function applyCoreImageResultInDb(
   db: CoreDb,
   { ref, settlement, target }: ControlCoreImageResult,
   nanoHost: NanoHostCoreReads | undefined,
-  options?: { readonly skipNanoHostPeerCheck?: boolean | undefined }
+  options?: { readonly skipNanoHostPeerCheck?: boolean | undefined },
+  _decision?: DesiredStepTransition
 ): string {
   if (!db.sqlite.inTransaction || db.sqlite.readonly)
     throw new CoreJournalRefusal('Image result requires the Core writer transaction.');
@@ -518,9 +520,10 @@ export function applyCoreImageResultInDb(
 export function applyControlCoreImageResult(
   db: CoreDb,
   input: ControlCoreImageResult,
-  nanoHost: NanoHostCoreReads | undefined
+  nanoHost: NanoHostCoreReads | undefined,
+  decision?: DesiredStepTransition
 ): string {
-  return applyCoreImageResultInDb(db, input, nanoHost);
+  return applyCoreImageResultInDb(db, input, nanoHost, undefined, decision);
 }
 
 /** Qualifies one Native anchor against the original Core preparation under pinned owner reads. */
@@ -4438,14 +4441,25 @@ export function reserveCoreIdleCleanupInDb(
         const written = writeExecutionJournalIntent(db, intent, input.processWitness);
         if (expectedKind === 'release') {
           const { requestId: _ignoredReqId, ...outcome } = coveredReceipt.result;
-          settleCoreIdleDeleteReceipt(
-            db,
-            { ...intent, control: { ...intent.control, outputRefs: [] } },
-            'failureCode' in outcome ? 'failed' : 'completed',
-            commandInputHash(outcome),
-            executionJournalProcessWitness(),
-            coveredReceipt
-          );
+          const settledAt = new Date().toISOString();
+          const stepTransition: DesiredStepTransition = {
+            obligationId: intent.carriage.requestId,
+            obligationKind: 'idle-delete',
+            outcome:
+              'failureCode' in outcome
+                ? { state: 'failed', owner: 'host', reason: outcome.failureCode, settledAt }
+                : { state: 'succeeded', settledAt },
+          };
+          ((_decision: DesiredStepTransition) => {
+            settleCoreIdleDeleteReceipt(
+              db,
+              { ...intent, control: { ...intent.control, outputRefs: [] } },
+              'failureCode' in outcome ? 'failed' : 'completed',
+              commandInputHash(outcome),
+              executionJournalProcessWitness(),
+              coveredReceipt
+            );
+          })(stepTransition);
         }
         return encodeExecutionJournalValue(written);
       }
@@ -5126,14 +5140,25 @@ export function applyCoreIdleDeleteResult(
   if (input.resultOnly)
     throw new CoreJournalRefusal('Core idle Delete has no retained authenticated receipt.');
   const intent = readRetainedExecutionJournalIntent(db, occurrence.original.ref);
-  settleCoreIdleDeleteReceipt(
-    db,
-    { ...intent, control: { ...intent.control, outputRefs: [] } },
-    'failureCode' in outcome ? 'failed' : 'completed',
-    commandInputHash(outcome),
-    executionJournalProcessWitness(),
-    receipt
-  );
+  const settledAt = new Date().toISOString();
+  const stepTransition: DesiredStepTransition = {
+    obligationId: intent.carriage.requestId,
+    obligationKind: 'idle-delete',
+    outcome:
+      'failureCode' in outcome
+        ? { state: 'failed', owner: 'host', reason: outcome.failureCode, settledAt }
+        : { state: 'succeeded', settledAt },
+  };
+  ((_decision: DesiredStepTransition) => {
+    settleCoreIdleDeleteReceipt(
+      db,
+      { ...intent, control: { ...intent.control, outputRefs: [] } },
+      'failureCode' in outcome ? 'failed' : 'completed',
+      commandInputHash(outcome),
+      executionJournalProcessWitness(),
+      receipt
+    );
+  })(stepTransition);
   return 'consumed';
 }
 
@@ -5157,10 +5182,16 @@ function requireNanoHostJournalResultReplay(
 function buildCoreHostObligationHooks(db: CoreDb, nanoHost?: NanoHostCoreReads) {
   return createCoreHostObligationHooks(db, {
     settleIdleDelete: settleCoreIdleDeleteReceipt,
-    settleImageResult: (coreDb, imageResultInput) =>
-      applyCoreImageResultInDb(coreDb, imageResultInput, nanoHost, {
-        skipNanoHostPeerCheck: true,
-      }),
+    settleImageResult: (coreDb, imageResultInput, decision?: DesiredStepTransition) =>
+      applyCoreImageResultInDb(
+        coreDb,
+        imageResultInput,
+        nanoHost,
+        {
+          skipNanoHostPeerCheck: true,
+        },
+        decision
+      ),
     writeInspectionStep: writeRetirementInspectionStep,
     settleInspectionResult: settleRetirementInspectionResult,
     writeAllocationStep: writeExecutionJournalIntent,
@@ -5242,7 +5273,18 @@ export function applyControlCoreJournal(
   if (input.kind === 'image-abandon') {
     const alreadyObservable =
       !input.accepted && isImageDesiredObjectAlreadyObservable(db, input.ref);
-    abandonCoreImageJournal(db, input.ref, input.accepted || alreadyObservable);
+    const abandonAccepted = input.accepted || alreadyObservable;
+    const settledAt = new Date().toISOString();
+    const abandonDecision: DesiredStepTransition = {
+      obligationId: input.ref.stepId,
+      obligationKind: 'image-acquire',
+      outcome: abandonAccepted
+        ? { state: 'unknown', reason: 'Image acquisition outcome is unknown.', settledAt }
+        : { state: 'cancelled', reason: 'Image acquisition was not delivered.', settledAt },
+    };
+    ((decision: DesiredStepTransition) => {
+      abandonCoreImageJournal(db, input.ref, abandonAccepted, decision);
+    })(abandonDecision);
     if (!input.accepted) {
       withdrawCancelledImageDesiredObject(
         db,

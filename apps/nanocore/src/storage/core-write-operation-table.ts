@@ -2,7 +2,11 @@ import type {
   ControlWorkerCommand,
   NanoHostOwnerMutation,
 } from './control-store-worker-protocol.js';
-import type { ControlCoreJournalInput } from './core-journal-codecs.js';
+import type {
+  ControlCoreImageResult,
+  ControlCoreJournalInput,
+  ControlCoreNanoHostResultInput,
+} from './core-journal-codecs.js';
 import type { CoreWriteCommitStageKind, DecisionCellRef } from './core-write-decision-word.js';
 import type { OpeningGeneration } from './core-write-lifecycle.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
@@ -92,8 +96,13 @@ export type CoreWriteTopLevelMutationKey = Exclude<
   'core-journal' | 'nanohost-owner'
 >;
 
+export type CoreWriteAllJournalInput =
+  | ControlCoreJournalInput
+  | ControlCoreImageResult
+  | ControlCoreNanoHostResultInput;
+
 export type CoreWriteJournalMutationKey =
-  | `core-journal.${Exclude<ControlCoreJournalInput['kind'], 'host-desired-objects'>}`
+  | `core-journal.${Exclude<CoreWriteAllJournalInput['kind'], 'host-desired-objects'>}`
   | `core-journal.host-desired-objects.${ControlNanoHostDesiredObjectsInput['kind']}`;
 
 export type CoreWriteNanoHostOwnerMutationKey =
@@ -112,7 +121,7 @@ export type CoreWriteMutationPayloadForKey<K extends CoreWriteMutationKey> =
     : K extends `core-journal.host-desired-objects.${infer SubKind}`
       ? Extract<ControlNanoHostDesiredObjectsInput, { readonly kind: SubKind }>
       : K extends `core-journal.${infer JournalKind}`
-        ? Extract<ControlCoreJournalInput, { readonly kind: JournalKind }>
+        ? Extract<CoreWriteAllJournalInput, { readonly kind: JournalKind }>
         : K extends `nanohost-owner.runtime-target.${infer TargetKind}`
           ? Extract<ControlRuntimeTargetInput, { readonly kind: TargetKind }>
           : K extends `nanohost-owner.${infer OwnerKind}`
@@ -147,6 +156,7 @@ export type CoreWritePermissionVerdict =
   | {
       readonly ok: false;
       readonly code:
+        | 'missing_tenure'
         | 'worker_binding_mismatch'
         | 'worker_sequence_rejected'
         | 'close_occurrence_mismatch'
@@ -227,9 +237,324 @@ export interface CoreWriteEntryWrapper {
   ): FrozenEntryEnvelope<Op>;
 }
 
-/** Resolves a concrete `ControlWorkerCommand` to its exact exhaustive `CoreWriteMutationKey` (F2). */
-export function resolveCoreWriteMutationKey(_command: ControlWorkerCommand): CoreWriteMutationKey {
-  throw new Error('not built');
+function extractDirectTarget(mutation: unknown): string | null {
+  if (mutation === null || typeof mutation !== 'object') return null;
+  const record = mutation as Record<string, unknown>;
+  if (typeof record.targetId === 'string' && record.targetId.length > 0) return record.targetId;
+  const target = record.target;
+  if (target !== null && typeof target === 'object') {
+    const targetId = (target as Record<string, unknown>).targetId;
+    if (typeof targetId === 'string' && targetId.length > 0) return targetId;
+  }
+  return null;
+}
+
+function noHostPermission<K extends CoreWriteMutationKey>(): CoreWritePermissionDefinition<K> {
+  return {
+    permissionKind: 'no-host',
+    selectTarget: () => null,
+    evaluate: () => ({ ok: true }),
+  };
+}
+
+function lifecycleStagePermission<K extends CoreWriteMutationKey>(
+  requiredStagePermit: CoreWriteStagePermitKind
+): CoreWritePermissionDefinition<K> {
+  return {
+    permissionKind: 'lifecycle-stage-permit',
+    requiredStagePermit,
+    selectTarget: () => null,
+    evaluate: ({ stagePermit }) =>
+      stagePermit !== null && stagePermit.permitKind === requiredStagePermit
+        ? { ok: true }
+        : {
+            ok: false,
+            code: 'missing_stage_permit',
+            reason: `Lifecycle operation requires an explicit "${requiredStagePermit}" stage permit.`,
+          },
+  };
+}
+
+function liveHostPermission<K extends CoreWriteMutationKey>(): CoreWritePermissionDefinition<K> {
+  return {
+    permissionKind: 'live-host-action',
+    selectTarget: (mutation) => extractDirectTarget(mutation),
+    evaluate: ({ extractedTargetId, expectedTenure, currentReady }) => {
+      if (!expectedTenure) {
+        return {
+          ok: false,
+          code: 'missing_tenure',
+          reason: 'Live Host mutation requires an authenticated HostTenureBinding.',
+        };
+      }
+      if (extractedTargetId !== null && extractedTargetId !== expectedTenure.targetId) {
+        return {
+          ok: false,
+          code: 'tenure_mismatch',
+          reason: `Mutation target (${extractedTargetId}) disagrees with expected tenure target (${expectedTenure.targetId}).`,
+        };
+      }
+      if (!currentReady || !currentReady.ready) {
+        return {
+          ok: false,
+          code: 'target_not_ready',
+          reason: `Host target ${expectedTenure.targetId} is not currently Ready.`,
+        };
+      }
+      if (
+        currentReady.targetId !== expectedTenure.targetId ||
+        currentReady.deploymentId !== expectedTenure.deploymentId ||
+        currentReady.identityId !== expectedTenure.identityId ||
+        currentReady.physicalEpoch !== expectedTenure.physicalEpoch ||
+        currentReady.connectionGeneration !== expectedTenure.connectionGeneration
+      ) {
+        return {
+          ok: false,
+          code: 'tenure_mismatch',
+          reason: `Host tenure mismatch for target ${expectedTenure.targetId}.`,
+        };
+      }
+      return { ok: true };
+    },
+  };
+}
+
+function workerControlPermission<
+  K extends CoreWriteMutationKey,
+>(): CoreWritePermissionDefinition<K> {
+  return {
+    permissionKind: 'worker-control',
+    selectTarget: () => null,
+    evaluate: ({ workerControlEvidence }) =>
+      workerControlEvidence !== null
+        ? { ok: true }
+        : {
+            ok: false,
+            code: 'worker_binding_mismatch',
+            reason: 'Worker-control mutation requires authenticated Worker binding evidence.',
+          },
+  };
+}
+
+function originalConnectionClosePermission<
+  K extends CoreWriteMutationKey,
+>(): CoreWritePermissionDefinition<K> {
+  return {
+    permissionKind: 'original-connection-close',
+    selectTarget: (mutation) => extractDirectTarget(mutation),
+    evaluate: ({ closeIdentity }) => {
+      if (!closeIdentity) {
+        return {
+          ok: false,
+          code: 'close_occurrence_mismatch',
+          reason: 'Runtime target close requires an ExactCloseIdentity.',
+        };
+      }
+      if (
+        closeIdentity.originalOccurrenceKey.length === 0 ||
+        !Number.isInteger(closeIdentity.closedGeneration)
+      ) {
+        return {
+          ok: false,
+          code: 'close_occurrence_mismatch',
+          reason:
+            'ExactCloseIdentity must carry a valid originalOccurrenceKey and closedGeneration.',
+        };
+      }
+      return { ok: true };
+    },
+  };
+}
+
+function originalRecordPermission<
+  K extends CoreWriteMutationKey,
+>(): CoreWritePermissionDefinition<K> {
+  return {
+    permissionKind: 'original-record-or-allocation',
+    selectTarget: (mutation) => extractDirectTarget(mutation),
+    evaluate: ({ extractedTargetId, expectedTenure }) => {
+      if (
+        expectedTenure !== null &&
+        extractedTargetId !== null &&
+        extractedTargetId !== expectedTenure.targetId
+      ) {
+        return {
+          ok: false,
+          code: 'tenure_mismatch',
+          reason: `Original record target (${extractedTargetId}) disagrees with expected target (${expectedTenure.targetId}).`,
+        };
+      }
+      return { ok: true };
+    },
+  };
+}
+
+/**
+ * Single compile-time exhaustive permission definition table covering EVERY member of
+ * `CoreWriteMutationKey` with ZERO defaults and ZERO type assertions (A-P3, Static Rule A3).
+ */
+export const CORE_WRITE_PERMISSION_TABLE: CoreWritePermissionTable =
+  Object.freeze<CoreWritePermissionTable>({
+    'access-token-lifecycle': noHostPermission(),
+    'access-token-verification': noHostPermission(),
+    'admin-recovery': noHostPermission(),
+    'app-kernel': noHostPermission(),
+    'automation-scanner': noHostPermission(),
+    'backend-session': originalRecordPermission(),
+    'better-auth': noHostPermission(),
+    'boot-audit': noHostPermission(),
+    'bootstrap-consume': noHostPermission(),
+    'bootstrap-ensure': noHostPermission(),
+    capability: noHostPermission(),
+    checkpoint: lifecycleStagePermission('checkpoint'),
+    close: lifecycleStagePermission('close'),
+    'communication-kernel': noHostPermission(),
+    'communication-owner': noHostPermission(),
+    'core-journal.containment-cancel': originalRecordPermission(),
+    'core-journal.containment-check': originalRecordPermission(),
+    'core-journal.containment-inspect': originalRecordPermission(),
+    'core-journal.containment-intent': originalRecordPermission(),
+    'core-journal.containment-outcome': originalRecordPermission(),
+    'core-journal.containment-review': originalRecordPermission(),
+    'core-journal.containment-settle': originalRecordPermission(),
+    'core-journal.containment-stop': originalRecordPermission(),
+    'core-journal.containment-stop-outcome': originalRecordPermission(),
+    'core-journal.host-desired-objects.admit-sandbox-allocation': liveHostPermission(),
+    'core-journal.host-desired-objects.advance-want': originalRecordPermission(),
+    'core-journal.host-desired-objects.apply-sync': liveHostPermission(),
+    'core-journal.host-desired-objects.complete-handoff': originalRecordPermission(),
+    'core-journal.host-desired-objects.upsert': liveHostPermission(),
+    'core-journal.host-desired-objects.withdraw-core-sandbox-allocation':
+      originalRecordPermission(),
+    'core-journal.idle-delete-result': originalRecordPermission(),
+    'core-journal.idle-delete-scope': originalRecordPermission(),
+    'core-journal.idle-intent': originalRecordPermission(),
+    'core-journal.idle-settle': originalRecordPermission(),
+    'core-journal.image-abandon': originalRecordPermission(),
+    'core-journal.image-intent': liveHostPermission(),
+    'core-journal.image-result': originalRecordPermission(),
+    'core-journal.read-original-allocation': originalRecordPermission(),
+    'core-journal.read-original-create-workspace': originalRecordPermission(),
+    'core-journal.read-original-stop-workspace': originalRecordPermission(),
+    'core-journal.retirement-inspection-intent': originalRecordPermission(),
+    'core-journal.retirement-inspection-result': originalRecordPermission(),
+    'core-journal.retirement-inspection-scope': originalRecordPermission(),
+    'core-journal.sandbox-release-refusal': originalRecordPermission(),
+    'core-journal.sandbox-release-refusal-handoff': originalRecordPermission(),
+    'core-journal.undelivered-refusal-successor': originalRecordPermission(),
+    'core-sharing': noHostPermission(),
+    'evaluation-candidate': noHostPermission(),
+    event: noHostPermission(),
+    'execution-attempt': noHostPermission(),
+    'generative-presentation': noHostPermission(),
+    goal: noHostPermission(),
+    'harness-lifecycle': originalRecordPermission(),
+    item: noHostPermission(),
+    journal: noHostPermission(),
+    'local-identity': noHostPermission(),
+    material: noHostPermission(),
+    'nanohost-epoch-kernel': originalRecordPermission(),
+    'nanohost-first-submission': noHostPermission(),
+    'nanohost-owner.backend-session': originalRecordPermission(),
+    'nanohost-owner.backend-session-materialize': originalRecordPermission(),
+    'nanohost-owner.begin-retirement': originalRecordPermission(),
+    'nanohost-owner.cleanup-only-classification': originalRecordPermission(),
+    'nanohost-owner.harness-idle-sandbox': originalRecordPermission(),
+    'nanohost-owner.harness-lifecycle': originalRecordPermission(),
+    'nanohost-owner.harness-turn-lifecycle': originalRecordPermission(),
+    'nanohost-owner.prepared-image-result': originalRecordPermission(),
+    'nanohost-owner.recovery-classification': originalRecordPermission(),
+    'nanohost-owner.runtime-target.allocate': originalRecordPermission(),
+    'nanohost-owner.runtime-target.close': originalConnectionClosePermission(),
+    'nanohost-owner.runtime-target.fence': originalRecordPermission(),
+    'nanohost-owner.runtime-target.lease-expired': originalRecordPermission(),
+    'nanohost-owner.runtime-target.ready': originalRecordPermission(),
+    'nanohost-owner.runtime-target.restart': originalRecordPermission(),
+    'nanohost-owner.sandbox-release-refusal-detach': originalRecordPermission(),
+    'nanohost-owner.sandbox-release-refusal-drain': originalRecordPermission(),
+    'nanohost-owner.settle-invalidation': originalRecordPermission(),
+    'nanohost-owner.stage-invalidation': originalRecordPermission(),
+    'nanohost-owner.task-ingress-close': originalRecordPermission(),
+    'nanohost-owner.transport': originalRecordPermission(),
+    'nanohost-owner.undelivered-refusal-successor': originalRecordPermission(),
+    'nanohost-owner.worker-image': originalRecordPermission(),
+    'nanohost-owner.worker-storage-binding': originalRecordPermission(),
+    'nanohost-owner.worker-storage-purge': originalRecordPermission(),
+    'nanohost-terminal-release': noHostPermission(),
+    'nanohost-transport': originalRecordPermission(),
+    observation: noHostPermission(),
+    open: lifecycleStagePermission('open-probe'),
+    pending: noHostPermission(),
+    'private-workspace': noHostPermission(),
+    products: noHostPermission(),
+    'project-cleanup': noHostPermission(),
+    provenance: noHostPermission(),
+    publication: noHostPermission(),
+    reclaim: lifecycleStagePermission('reclaim'),
+    'recovery-capture': noHostPermission(),
+    'recovery-capture-pin': noHostPermission(),
+    'recovery-cleanup': noHostPermission(),
+    'recovery-history': noHostPermission(),
+    'recovery-move-out': noHostPermission(),
+    'recovery-safety': noHostPermission(),
+    'recovery-seal': noHostPermission(),
+    'recovery-source-reactivation': noHostPermission(),
+    'recovery-target-preparation': noHostPermission(),
+    'recovery-target-registration': noHostPermission(),
+    'remote-mcp-audit': noHostPermission(),
+    'repair-kernel': noHostPermission(),
+    'resolved-agent-setup': noHostPermission(),
+    review: noHostPermission(),
+    'runtime-policy-publication': lifecycleStagePermission('policy-transition'),
+    'runtime-target': originalRecordPermission(),
+    'schema-application': noHostPermission(),
+    'scoped-notebook-sql': noHostPermission(),
+    'security-trigger': noHostPermission(),
+    'server-admin-token-default': noHostPermission(),
+    'server-work-kernel': noHostPermission(),
+    'server-work-owner': noHostPermission(),
+    shutdown: noHostPermission(),
+    'shutdown-readers': noHostPermission(),
+    'standalone-audit': noHostPermission(),
+    terminal: noHostPermission(),
+    'thread-read-membership': noHostPermission(),
+    transition: noHostPermission(),
+    vault: noHostPermission(),
+    'worker-control-evidence': noHostPermission(),
+    'worker-control-final-status': workerControlPermission(),
+    'worker-control-heartbeat': workerControlPermission(),
+    'worker-control-record': workerControlPermission(),
+    'worker-image': originalRecordPermission(),
+    'worker-storage-binding': originalRecordPermission(),
+    'workspace-apply-plan': noHostPermission(),
+    'workspace-backend-handoff': noHostPermission(),
+    'workspace-baseline': noHostPermission(),
+    'workspace-capture': noHostPermission(),
+    'workspace-deletion': noHostPermission(),
+    'workspace-queue-input': noHostPermission(),
+    'workspace-recovery-decision': noHostPermission(),
+    'workspace-review-decision': noHostPermission(),
+    'workspace-review-finish': noHostPermission(),
+    'workspace-stage-review': noHostPermission(),
+    'workspace-takeover': noHostPermission(),
+    write: noHostPermission(),
+  });
+
+/** Resolves a concrete `ControlWorkerCommand` to its exact exhaustive `CoreWriteMutationKey`. */
+export function resolveCoreWriteMutationKey(command: ControlWorkerCommand): CoreWriteMutationKey {
+  if (command.operation === 'core-journal') {
+    if (command.input.kind === 'host-desired-objects') {
+      return `core-journal.host-desired-objects.${command.input.mutation.kind}`;
+    }
+    return `core-journal.${command.input.kind}`;
+  }
+  if (command.operation === 'nanohost-owner') {
+    if (command.mutation.kind === 'runtime-target') {
+      return `nanohost-owner.runtime-target.${command.mutation.input.input.kind}`;
+    }
+    return `nanohost-owner.${command.mutation.kind}`;
+  }
+  return command.operation;
 }
 
 /** Single synchronous entry freeze stub (implemented in F1). */

@@ -33,8 +33,8 @@ import {
   createTestStore,
   createTestWorkspaceDb,
 } from './test-support/store.js';
-import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
 
 /** Observes only genuine native frames and the actual SQLite commit; it holds no credential payload. */
 const schemaBoundary = vi.hoisted(() => ({

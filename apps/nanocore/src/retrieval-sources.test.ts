@@ -19,8 +19,8 @@ import { openWorkspaceDb } from './storage/db.js';
 import { applyScopedMigrations } from './storage/migrate.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser } from './test-support/local-user.js';
-import { createWorkspaceMaterial, saveWorkspaceMaterialRevision } from './workspace-materials.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import { createWorkspaceMaterial, saveWorkspaceMaterialRevision } from './workspace-materials.js';
 
 const stamp = '2026-10-15T00:00:00.000Z';
 const actor = { userId: 'usr_00000000-0000-7000-8000-000000000001', kind: 'local' as const };

@@ -240,40 +240,6 @@ export type HostTenurePredicateRegistry = {
 };
 
 /**
- * Validates and freezes a complete `HostTenurePredicateRegistry`.
- * Inspects OWN enumerable properties on `registry` and validates the final frozen table (refusing prototype-inherited entries) (A11).
- */
-export function defineHostTenurePredicateRegistry(
-  registry: HostTenurePredicateRegistry
-): HostTenurePredicateRegistry {
-  if (registry === null || typeof registry !== 'object') {
-    throw new TypeError('HostTenurePredicateRegistry must be a non-null object.');
-  }
-  const built = Object.create(null) as Record<HostAuthorityWriteFamily, HostTenurePredicate>;
-  for (const family of HOST_AUTHORITY_WRITE_FAMILIES) {
-    if (!Object.hasOwn(registry, family)) {
-      throw new Error(
-        `Missing own mandatory tenure predicate for Host-authority operation: ${family}`
-      );
-    }
-    const predicate = registry[family];
-    if (typeof predicate !== 'function') {
-      throw new Error(
-        `Invalid non-function tenure predicate for Host-authority operation: ${family}`
-      );
-    }
-    built[family] = predicate as HostTenurePredicate;
-  }
-  const frozen = Object.freeze(built) as HostTenurePredicateRegistry;
-  for (const family of HOST_AUTHORITY_WRITE_FAMILIES) {
-    if (!Object.hasOwn(frozen, family) || typeof frozen[family] !== 'function') {
-      throw new Error(`Final tenure registry failed own-property verification for: ${family}`);
-    }
-  }
-  return frozen;
-}
-
-/**
  * Cold-open writer-host placement contract (D1-W5):
  * `core.sqlite` and the NanoHost extension database both cold-open on host 0; no hot move of open handles.
  */

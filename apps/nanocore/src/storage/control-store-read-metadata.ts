@@ -1,7 +1,55 @@
 import { type Item, readRetainedV1 } from '@openkit/protocol';
+import type Database from 'better-sqlite3';
+import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from './db.js';
 import { StoredServerEventV1Schema } from './retained-server-work-v1.js';
 import { StoredEventV1Schema } from './retained-work-events-v1.js';
 import { StoredItemV1Schema } from './retained-work-items-v1.js';
+
+/** Runs a deferred read transaction over a single SQLite connection. */
+export function runDeferredSqliteRead<Value>(sqlite: Database.Database, read: () => Value): Value {
+  return sqlite.transaction(read).deferred();
+}
+
+/** Opens an admitted Workspace read handle for terminal release evidence verification. */
+export function openWorkspaceReleaseReadDb(dataRoot: string, workspaceId: string): WorkspaceDb {
+  return openAdmittedWorkspaceReadDb(dataRoot, workspaceId);
+}
+
+/** Lists up to 2 execution IDs matching `workId` inside a Workspace DB. */
+export function listWorkspaceExecutionIdsByWorkId(
+  db: WorkspaceDb,
+  workId: string
+): readonly { readonly id: string }[] {
+  return db.sqlite
+    .prepare('SELECT id FROM control_executions WHERE work_id=? LIMIT 2')
+    .all(workId) as { readonly id: string }[];
+}
+
+/** Reads the single Sandbox runtime resident matching integration + sandbox binding refs. */
+export function readSandboxResidentByBindingRefs(
+  sqlite: Database.Database,
+  integrationBindingRef: string,
+  sandboxBindingRef: string
+): { readonly targetId: string; readonly epoch: string; readonly bindingRef: string } | undefined {
+  return sqlite
+    .prepare(
+      `SELECT runtime_target_id AS targetId, origin_physical_epoch AS epoch,
+              sandbox_binding_ref AS bindingRef FROM sandbox_runtime_records
+       WHERE sandbox_integration_binding_ref=? AND sandbox_binding_ref=?`
+    )
+    .get(integrationBindingRef, sandboxBindingRef) as
+    | { readonly targetId: string; readonly epoch: string; readonly bindingRef: string }
+    | undefined;
+}
+
+/** Returns whether an execution step exists in Core `control_execution_steps`. */
+export function hasCoreExecutionStep(db: CoreDb, executionId: string, stepId: string): boolean {
+  return (
+    db.sqlite
+      .prepare('SELECT 1 FROM control_execution_steps WHERE execution_id = ? AND step_id = ?')
+      .get(executionId, stepId) !== undefined
+  );
+}
 
 function readEvent(value: unknown) {
   return readRetainedV1(value, () =>

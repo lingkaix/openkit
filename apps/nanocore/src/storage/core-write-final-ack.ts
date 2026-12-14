@@ -1,8 +1,13 @@
 import type { ControlWorkerCommand } from './control-store-worker-protocol.js';
-import type { CoreWriteCommitStageKind, StageCommitOutcome } from './core-write-decision-word.js';
+import type {
+  CommandFinalAck,
+  CoreWriteCommitStageKind,
+  StageCommitOutcome,
+} from './core-write-decision-word.js';
 import type { OpeningGeneration } from './core-write-lifecycle.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
 import type { CoreWriteClassifiedOutcome, UnknownOutcomeReason } from './core-write-outcomes.js';
+import type { CoreWriteSubmitResult } from './core-write-ports.js';
 import type { AbsoluteMonotonicDeadline, MonotonicMs } from './core-write-time.js';
 
 /**
@@ -199,7 +204,69 @@ export interface HostIncarnationSupervisor {
 export function settleAttemptFromFinalAck<
   Value,
   Op extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
->(ack: CoreWriteFinalAck<Op>, value?: Value): CoreWriteSettlementResult<Value, Op> {
+>(ack: CoreWriteFinalAck<Op>, value?: Value): CoreWriteSettlementResult<Value, Op>;
+export function settleAttemptFromFinalAck<Value>(
+  ack: { readonly kind: 'command-final-ack'; readonly ack: CommandFinalAck },
+  value: Value
+): Extract<CoreWriteSubmitResult<Value>, { readonly ok: true }> | null;
+export function settleAttemptFromFinalAck<
+  Value,
+  Op extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
+>(
+  ack:
+    | CoreWriteFinalAck<Op>
+    | { readonly kind: 'command-final-ack'; readonly ack: CommandFinalAck },
+  value?: Value
+):
+  | CoreWriteSettlementResult<Value, Op>
+  | Extract<CoreWriteSubmitResult<Value>, { readonly ok: true }>
+  | null {
+  if (!('ackKind' in ack)) {
+    const commandAck = ack.ack;
+    if (value === undefined) return null;
+    if (commandAck.decisionState === 'COMMITTED' && commandAck.productWritten === true) {
+      return {
+        ok: true,
+        writeDisposition: 'committed',
+        ack: {
+          ...commandAck,
+          decisionState: 'COMMITTED',
+          productWritten: true,
+        },
+        value,
+      };
+    }
+    if (
+      commandAck.decisionState === 'COMMITTED' &&
+      commandAck.productWritten === false &&
+      commandAck.auditWritten === true
+    ) {
+      return {
+        ok: true,
+        writeDisposition: 'audit-only-committed',
+        ack: {
+          ...commandAck,
+          decisionState: 'COMMITTED',
+          productWritten: false,
+          auditWritten: true,
+        },
+        value,
+      };
+    }
+    if (commandAck.decisionState === 'NOT_COMMITTED' && commandAck.productWritten === false) {
+      return {
+        ok: true,
+        writeDisposition: 'no-write-verified',
+        ack: {
+          ...commandAck,
+          decisionState: 'NOT_COMMITTED',
+          productWritten: false,
+        },
+        value,
+      };
+    }
+    return null;
+  }
   switch (ack.ackKind) {
     case 'product-committed':
       if (value === undefined) {

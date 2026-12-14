@@ -250,9 +250,20 @@ class ControlStore implements CoreWriteControlStoreDecisionPort {
    */
   commitWithDecisionWord<Result>(
     input: ControlStoreDecisionCommitInput<Result>
+  ): ControlStoreDecisionCommitResult<Result>;
+  commitWithDecisionWord<Result>(
+    input: Omit<ControlStoreDecisionCommitInput<Result>, 'apply'>,
+    apply: (sqlite: Database.Database) => Result
+  ): ControlStoreDecisionCommitResult<Result>;
+  commitWithDecisionWord<Result>(
+    input:
+      | ControlStoreDecisionCommitInput<Result>
+      | Omit<ControlStoreDecisionCommitInput<Result>, 'apply'>,
+    applyArg?: (sqlite: Database.Database) => Result
   ): ControlStoreDecisionCommitResult<Result> {
     this.assertIdle();
-    const { cell, deadline, stage, originalKey, apply, recheckStillRevocableAuthority } = input;
+    const { cell, deadline, stage, originalKey, recheckStillRevocableAuthority } = input;
+    const apply = applyArg ?? (input as ControlStoreDecisionCommitInput<Result>).apply;
     const finalizePreDecidingNotCommitted = (): void => {
       if (!sealDecisionFinal(cell, 'OPEN', 'NOT_COMMITTED')) {
         sealDecisionFinal(cell, 'REVOKED', 'NOT_COMMITTED');

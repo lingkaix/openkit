@@ -27,8 +27,8 @@ import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { testServerWorkOptions } from '../test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
-import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import {
   type KnowledgeMaintenanceDependencies,
   maintainKnowledgeAgent,

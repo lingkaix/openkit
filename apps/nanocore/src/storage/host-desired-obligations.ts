@@ -15,7 +15,6 @@ import {
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   CORE_SANDBOX_ALLOCATION_EXECUTION_DEFINITION,
   CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION,
-  encodeExecutionJournalValue,
   executionJournalProcessWitness,
   readExecutionJournalInvocation,
   readExecutionJournalLinkedInspections,
@@ -43,6 +42,10 @@ import {
   RetirementInspectionReceiptSchema,
 } from './core-journal-codecs.js';
 import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
+import type {
+  DesiredAllocationTransition,
+  DesiredStepTransition,
+} from './desired-object-decide.js';
 import {
   applyNanoHostDesiredObjectsMutation,
   doesRetainedExactStopCoverSandboxRequest,
@@ -196,7 +199,8 @@ export function commitRetirementInspectionSettlementInDb(
   core: CoreDb,
   original: NonNullable<ReturnType<typeof readRetirementInspectionIntentForSync>>,
   receipt: z.output<typeof RetirementInspectionReceiptSchema>,
-  writers: Pick<CoreHostJournalWriters, 'writeInspectionStep' | 'settleInspectionResult'>
+  writers: Pick<CoreHostJournalWriters, 'writeInspectionStep' | 'settleInspectionResult'>,
+  _decision?: DesiredStepTransition
 ): void {
   const { root, step } = original;
   const { span } = readRetainedExecutionJournalIntent(core, step.ref);
@@ -336,7 +340,7 @@ export function createCoreHostObligationHooks(
         throw error;
       }
     },
-    cancelOpenIdleDeleteObligation(deleteRequestId) {
+    cancelOpenIdleDeleteObligation(deleteRequestId, _decision?: DesiredStepTransition) {
       let occurrence: ReturnType<typeof readCoreIdleDeleteOccurrenceForSync>;
       try {
         occurrence = readCoreIdleDeleteOccurrenceForSync(db, deleteRequestId);
@@ -538,10 +542,11 @@ export function createCoreHostObligationHooks(
       if (step.state !== 'intent' || root.phase === 'closed') {
         return null;
       }
-      return () => {
+      return (_decision?: DesiredStepTransition) => {
         const { span } = readRetainedExecutionJournalIntent(db, step.ref);
         const nowNs = BigInt(Date.now()) * 1_000_000n;
         const endNs = maxBigInt(nowNs, span.startTimeUnixNano);
+        // S7: A read-only inspection holds zero physical exclusion; close its root atomically via its journal owner.
         writers.settleInspectionResult(db, {
           ref: step.ref,
           expectedExecutionRevision: root.revision,
@@ -552,30 +557,10 @@ export function createCoreHostObligationHooks(
             endTimeUnixNano: endNs,
             status: { code: 'ERROR' },
           },
-          nextPhase: 'open',
-          terminalCause: null,
+          nextPhase: 'closed',
+          terminalCause: 'unknown',
           exclusionRefs: [],
         });
-        // S7: A read-only inspection holds zero physical exclusion; close its root in the same tx.
-        const updatedRoot = readExecutionJournalRoot(db, step.ref.execution);
-        const rootEndNs = maxBigInt(endNs, updatedRoot.span.startTimeUnixNano);
-        const closedRootSpan = {
-          ...updatedRoot.span,
-          endTimeUnixNano: rootEndNs,
-          status: { code: 'ERROR' as const },
-        };
-        db.sqlite
-          .prepare(
-            `UPDATE control_executions
-             SET phase = 'closed', revision = revision + 1, terminal_cause = 'unknown',
-                 exclusion_refs_json = '[]', span_json = ?
-             WHERE id = ? AND revision = ?`
-          )
-          .run(
-            encodeExecutionJournalValue(closedRootSpan),
-            step.ref.execution.executionId,
-            updatedRoot.revision
-          );
         return true;
       };
     },
@@ -733,7 +718,11 @@ export function createCoreHostObligationHooks(
       const entry = readImageAcquireStepFromMeta(db, meta);
       return Boolean(entry && entry.root.phase !== 'closed' && entry.step.state === 'intent');
     },
-    cancelOpenImageAcquireObligation(meta) {
+    cancelOpenImageAcquireObligation(
+      meta,
+      _observedAt?: string,
+      _decision?: DesiredStepTransition
+    ) {
       const entry = readImageAcquireStepFromMeta(db, meta);
       if (!entry || entry.root.phase === 'closed' || entry.step.state !== 'intent') {
         return false;
@@ -775,7 +764,10 @@ export function createCoreHostObligationHooks(
       }
       return true;
     },
-    cancelOrSettleCoreSandboxAllocation({ createRequestId, targetId, incarnationId, state }) {
+    cancelOrSettleCoreSandboxAllocation(
+      { createRequestId, targetId, incarnationId, state },
+      _transition?: DesiredAllocationTransition
+    ) {
       const record = readCoreSandboxAllocationByCreateKey(db, createRequestId, targetId);
       if (!record || record.rootPhase === 'closed' || record.stepState !== 'intent') {
         return false;
@@ -989,7 +981,10 @@ export function withdrawCoreOnlySandboxAllocationInDb(
           (!occurrence || found.incarnationId === occurrence.incarnationId)
       );
     },
-    cancelOrSettleCoreSandboxAllocation({ createRequestId, targetId, incarnationId, state }) {
+    cancelOrSettleCoreSandboxAllocation(
+      { createRequestId, targetId, incarnationId, state },
+      _transition?: DesiredAllocationTransition
+    ) {
       const found = readCoreSandboxAllocationByCreateKey(db, createRequestId, targetId);
       if (
         !found ||

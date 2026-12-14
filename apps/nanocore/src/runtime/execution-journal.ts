@@ -1884,6 +1884,9 @@ export function settleExecutionJournalStep(
     hasUnknown &&
     !qualifiedRelease &&
     releaseAuthority !== verifiedKernelRelease &&
+    !(
+      releaseAuthority === verifiedRetirementInspection && stored.root.exclusionRefs.length === 0
+    ) &&
     (input.nextPhase === 'closed' ||
       stored.root.exclusionRefs.some((ref) => !exclusionRefs.includes(ref)))
   ) {
@@ -1893,7 +1896,11 @@ export function settleExecutionJournalStep(
     input.nextPhase === 'closed' &&
     (stored.root.openSteps.some((ref) => ref.stepId !== input.ref.stepId) ||
       exclusionRefs.length !== 0 ||
-      outcome === 'unknown')
+      (outcome === 'unknown' &&
+        !(
+          releaseAuthority === verifiedRetirementInspection &&
+          stored.root.exclusionRefs.length === 0
+        )))
   )
     throw new Error('Execution cannot close with unresolved work.');
   // Preserve additive retained fields on the only permitted control update.

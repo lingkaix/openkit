@@ -27,10 +27,8 @@ import {
 } from './core-write-ports.js';
 import type { CoreWriteReadQueryMap } from './core-write-reads.js';
 import {
-  defineHostTenurePredicateRegistry,
   HOST_AUTHORITY_WRITE_FAMILIES,
   type HostTenureBinding,
-  type HostTenurePredicateRegistry,
   resolveHostAuthorityWriteFamily,
 } from './core-write-tenure.js';
 import {
@@ -445,20 +443,7 @@ describe('core-write C0 shared interfaces (R1 + R2 + R3 A1-A17)', () => {
     });
     expect(syncCmd.hostAuthorityFamily).toBe('core-journal.host-desired-objects.apply-sync');
     expect(syncCmd.expectedTenure?.connectionId).toBe('conn-1');
-
-    // Prototype-inherited registry MUST fail; own-property registry succeeds.
-    const proto = Object.fromEntries(
-      HOST_AUTHORITY_WRITE_FAMILIES.map((family) => [family, () => ({ ok: true as const })])
-    );
-    expect(() =>
-      defineHostTenurePredicateRegistry(Object.create(proto) as HostTenurePredicateRegistry)
-    ).toThrow(/Missing own mandatory tenure predicate/);
-
-    const fullOwn = Object.fromEntries(
-      HOST_AUTHORITY_WRITE_FAMILIES.map((family) => [family, () => ({ ok: true as const })])
-    ) as unknown as HostTenurePredicateRegistry;
-    const defined = defineHostTenurePredicateRegistry(fullOwn);
-    expect(Object.keys(defined)).toHaveLength(HOST_AUTHORITY_WRITE_FAMILIES.length);
+    expect(HOST_AUTHORITY_WRITE_FAMILIES.length).toBeGreaterThan(0);
   });
 
   it('A2 + A12 + A1 + A5 + A16 + A17: validates wire envelopes strictly, enforces ACK precedence, and types barriers/replies/no-write success', () => {

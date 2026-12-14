@@ -19,8 +19,8 @@ import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { createTestQueueEntry } from './test-support/scheduler-admissions.js';
 import { createTestCoreDb, disposeTestStore } from './test-support/store.js';
-import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
 
 type RowKind = 'covered' | 'no-scoped-identifier' | 'skipped';
 

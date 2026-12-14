@@ -1,7 +1,7 @@
 import { createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import {
-  WorkspaceMoveW1ReceiptSchema,
   type WorkspaceMoveTargetSchema,
+  WorkspaceMoveW1ReceiptSchema,
 } from '@openkit/app-api-schemas';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { z } from 'zod';

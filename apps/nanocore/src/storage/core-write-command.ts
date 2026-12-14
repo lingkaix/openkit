@@ -1075,3 +1075,111 @@ export function freezeBarrierEntry<Entry extends WorkerBarrierEntry>(
   }
   return Object.freeze(result) as unknown as Entry;
 }
+
+/** Alias matching the static entry-copy vocabulary for barrier inputs. */
+export const freezeBarrierInput = freezeBarrierEntry;
+
+const LIVE_HANDLE_METHOD_NAMES = new Set<string>([
+  'close',
+  'dispose',
+  'destroy',
+  'write',
+  'read',
+  'submitWrite',
+  'publish',
+  'emit',
+  'send',
+  'open',
+  'transitionRuntimeTarget',
+  'applySync',
+  'readSnapshot',
+  'awaitPublished',
+  'revokeSessionSynchronously',
+  'readTarget',
+]);
+
+function isLiveRuntimeHandlePlainObject(value: Record<PropertyKey, unknown>): boolean {
+  let fnCount = 0;
+  for (const key of Reflect.ownKeys(value)) {
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (!desc || 'get' in desc || 'set' in desc || !('value' in desc)) {
+      return false;
+    }
+    const v = desc.value;
+    if (key === 'sqlite' && v !== null && typeof v === 'object') return true;
+    if (key === 'inFlightReads' && v instanceof Set) return true;
+    if (key === 'hold' && v !== null && typeof v === 'object') return true;
+    if (key === 'binding' && v !== null && typeof v === 'object') return true;
+    if (key === 'buffer' && typeof v === 'object' && v !== null && types.isSharedArrayBuffer(v)) {
+      return true;
+    }
+    if (typeof v === 'function') {
+      fnCount += 1;
+      if (fnCount >= 2 || (typeof key === 'string' && LIVE_HANDLE_METHOD_NAMES.has(key))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function freezeEntryInner(value: unknown, seen: WeakSet<object>): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  if (types.isProxy(value)) {
+    throw new CoreWriteEntryError('accessor_or_proxy', 'Entry input must not be a Proxy.');
+  }
+  if (isFrozenCoreWriteCommand(value)) return value;
+  if (seen.has(value)) return value;
+
+  if (Array.isArray(value)) {
+    seen.add(value);
+    const out: unknown[] = new Array(value.length);
+    for (let i = 0; i < value.length; i += 1) {
+      if (!Object.hasOwn(value, i)) continue;
+      const desc = Object.getOwnPropertyDescriptor(value, i);
+      if (!desc || 'get' in desc || 'set' in desc || !('value' in desc)) {
+        throw new CoreWriteEntryError(
+          'accessor_or_proxy',
+          `Entry array element [${i}] must be a plain data property.`
+        );
+      }
+      out[i] = freezeEntryInner(desc.value, seen);
+    }
+    return Object.freeze(out);
+  }
+
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    // Non-plain runtime instances (AbortSignal, Uint8Array, Buffer, Map, Set, class instances).
+    return value;
+  }
+
+  const record = value as Record<PropertyKey, unknown>;
+  if (isLiveRuntimeHandlePlainObject(record)) {
+    return value;
+  }
+
+  seen.add(value);
+  const copy: Record<PropertyKey, unknown> = proto === null ? Object.create(null) : {};
+  for (const key of Reflect.ownKeys(record)) {
+    const desc = Object.getOwnPropertyDescriptor(record, key);
+    if (!desc || 'get' in desc || 'set' in desc || !('value' in desc)) {
+      throw new CoreWriteEntryError(
+        'accessor_or_proxy',
+        `Entry property "${String(key)}" must be a plain data property.`
+      );
+    }
+    if (!desc.enumerable) continue;
+    copy[key] = freezeEntryInner(desc.value, seen);
+  }
+  return Object.freeze(copy);
+}
+
+/**
+ * Synchronously copies and deeply freezes caller-supplied plain data structures at public entry
+ * before any `await`, refusing Proxies and accessors without executing getters while preserving
+ * non-plain instances and live runtime handles (A-P1, Static Rule A1).
+ */
+export function freezeEntry<T>(value: T): T {
+  return freezeEntryInner(value, new WeakSet<object>()) as T;
+}

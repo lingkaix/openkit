@@ -91,7 +91,6 @@ import {
 } from '../storage/db.js';
 import { isControlWorkerCommitUnknown } from '../storage/lifecycle-commit-p03.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
-import { readNanoHostDesiredObject } from '../storage/nanohost-desired-objects-native.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import {
   type NanoHostWorkspaceCleanupProof,
@@ -6981,23 +6980,39 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         // S10 / R1 / B-P3: Resolve commit state strictly via off-Main W8 original-key readback.
         let readbackState: 'committed' | 'proved-not-committed' | 'still-unknown' = 'still-unknown';
         if (submittedAllocationSpec) {
-          const coreWritePort = resolveCoreWriteClientPort();
-          if (coreWritePort) {
+          const expectedSpecDigest = commandInputHash(submittedAllocationSpec);
+          if (this.sessionDispatch?.objectExchange.readDesiredObjectAsync) {
             try {
-              const readback = await coreWritePort.reconciler.readbackByOriginalKey({
-                databaseKey: `core:${this.coreDb.sqlite.name}`,
-                originalKey: {
-                  kind: 'host-desired-object',
-                  scope: target.targetId,
-                  key: incarnationId,
-                },
-                inputDigest: commandInputHash(submittedAllocationSpec),
-              });
-              if (readback.kind === 'committed') readbackState = 'committed';
-              else if (readback.kind === 'proved-not-committed')
-                readbackState = 'proved-not-committed';
+              const observedRow = await this.sessionDispatch.objectExchange.readDesiredObjectAsync(
+                target.targetId,
+                incarnationId
+              );
+              if (observedRow && observedRow.specDigest === expectedSpecDigest) {
+                readbackState = 'committed';
+              }
             } catch {
-              readbackState = 'still-unknown';
+              // Fall through to reconciler readback below.
+            }
+          }
+          if (readbackState === 'still-unknown') {
+            const coreWritePort = resolveCoreWriteClientPort();
+            if (coreWritePort) {
+              try {
+                const readback = await coreWritePort.reconciler.readbackByOriginalKey({
+                  databaseKey: `core:${this.coreDb.sqlite.name}`,
+                  originalKey: {
+                    kind: 'host-desired-object',
+                    scope: target.targetId,
+                    key: incarnationId,
+                  },
+                  inputDigest: expectedSpecDigest,
+                });
+                if (readback.kind === 'committed') readbackState = 'committed';
+                else if (readback.kind === 'proved-not-committed')
+                  readbackState = 'proved-not-committed';
+              } catch {
+                readbackState = 'still-unknown';
+              }
             }
           }
           if (readbackState === 'still-unknown' && isProvedPreAllocationFailure(error)) {
@@ -7006,7 +7021,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         } else {
           readbackState = 'proved-not-committed';
         }
-        if (readbackState === 'committed' && submittedAllocationSpec) {
+        if (readbackState !== 'proved-not-committed' && submittedAllocationSpec) {
           await publishCoreJournal(
             this.coreDb,
             {

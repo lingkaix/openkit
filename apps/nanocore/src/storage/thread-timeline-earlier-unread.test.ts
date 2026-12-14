@@ -11,9 +11,9 @@ import { createApp } from '../test-support/app.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { markThreadRead, readThreadReceiptMembership } from '../thread-read-state.js';
 import { readThreadTimeline } from '../thread-timeline.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import * as immutableOwner from './immutable-content.js';
 import type { ThreadTimelineSnapshot } from './workspace-file-records.js';
 

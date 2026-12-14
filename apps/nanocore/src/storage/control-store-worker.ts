@@ -729,15 +729,21 @@ const armedKills = new Map<string, ArmedKillSeam>();
 const armedDrops = new Map<string, ArmedDropSeam>();
 const withheldReplies = new Map<string, WithheldReplyEntry>();
 
+type StageDecisionPermit = DecisionCellRef;
+
 function stageCellFor(
   v101: CoreWriteV101Context,
   stage: CoreWriteCommitStageKind
 ): DecisionCellRef {
   if (v101.stagePlan) {
     const matched = v101.stagePlan.stages.find((entry) => entry.stage === stage);
-    if (matched) return matched.cell;
+    if (!matched) {
+      throw new Error(`Missing stage decision cell for commit stage "${stage}".`);
+    }
+    return matched.cell;
   }
-  return v101.decisionCell;
+  const singleStageCell = v101.decisionCell;
+  return singleStageCell;
 }
 
 function finalizeCellPreDecidingNotCommitted(cell: DecisionCellRef): void {
@@ -1211,7 +1217,7 @@ function enforceHostTenureInTx(
       `Host-authority operation ${family} did not declare an actual targetId in its payload.`
     );
   }
-  const lookupTargetId = actualTargetId ?? expected?.targetId;
+  const lookupTargetId = actualTargetId;
   const current = readHost0CurrentReadyFactsInTx(owner, sqlite, lookupTargetId);
   const verdict = invokeHostTenurePredicate(
     HOST_TENURE_PREDICATE_REGISTRY,
@@ -6560,22 +6566,24 @@ function flush(owner: OwnedDatabase): void {
       request.input.kind === 'host-desired-objects' &&
       request.input.mutation.kind === 'apply-sync';
 
-    const txResult = owner.writer.commitWithDecisionWord<ControlWorkerReply>({
-      cell: stageCell,
-      deadline: v101.deadline,
-      stage: sqlStage,
-      originalKey: v101.originalKey,
-      isVerifiedNoWrite: isApplySync ? () => true : undefined,
-      onCutpoint: (cutpoint: ControlStoreDecisionCutpoint) =>
-        maybePauseSyncAtCutpoint(cutpoint, {
-          hostIncarnation: v101.hostIncarnation,
-          databaseKey: request.database,
-          commandId: request.id,
-          operation: request.operation,
-          originalKey: v101.originalKey,
-          decisionCell: stageCell,
-        }),
-      apply: (sqlite) => {
+    const txResult = owner.writer.commitWithDecisionWord<ControlWorkerReply>(
+      {
+        cell: stageCell,
+        deadline: v101.deadline,
+        stage: sqlStage,
+        originalKey: v101.originalKey,
+        isVerifiedNoWrite: isApplySync ? () => true : undefined,
+        onCutpoint: (cutpoint: ControlStoreDecisionCutpoint) =>
+          maybePauseSyncAtCutpoint(cutpoint, {
+            hostIncarnation: v101.hostIncarnation,
+            databaseKey: request.database,
+            commandId: request.id,
+            operation: request.operation,
+            originalKey: v101.originalKey,
+            decisionCell: stageCell,
+          }),
+      },
+      (sqlite) => {
         bodyStarted = true;
         if (isRefusalAudit) {
           apply(sqlite, [request.protocolAudit!]);
@@ -6597,9 +6605,15 @@ function flush(owner: OwnedDatabase): void {
           request.input.mutation.kind === 'advance-want' &&
           request.input.mutation.advanceRequestId === undefined &&
           v101.originalKey.key === request.input.mutation.objectId;
+        const isDesiredObjectUpsertOrAllocation =
+          request.operation === 'core-journal' &&
+          request.input.kind === 'host-desired-objects' &&
+          (request.input.mutation.kind === 'upsert' ||
+            request.input.mutation.kind === 'admit-sandbox-allocation');
         if (
           receiptOwnerKind !== null &&
           !isLaterDesiredAdvanceSharingAdmissionKey &&
+          !isDesiredObjectUpsertOrAllocation &&
           !isApplySync
         ) {
           const existingReceipt = lookupDecidingReceiptInTx(
@@ -6631,15 +6645,22 @@ function flush(owner: OwnedDatabase): void {
           const changesAfter = isApplySync
             ? (sqlite.prepare('SELECT total_changes()').pluck().get() as number)
             : 1;
-          const shouldRecord =
-            !isApplySync ||
-            (changesAfter > changesBefore &&
+          const shouldRecord = isApplySync
+            ? changesAfter > changesBefore &&
               lookupDecidingReceiptInTx(
                 sqlite,
                 receiptOwnerKind,
                 v101.originalKey,
                 v101.inputDigest
-              ).status === 'absent');
+              ).status === 'absent'
+            : isDesiredObjectUpsertOrAllocation
+              ? lookupDecidingReceiptInTx(
+                  sqlite,
+                  receiptOwnerKind,
+                  v101.originalKey,
+                  v101.inputDigest
+                ).status === 'absent'
+              : true;
           if (shouldRecord) {
             recordDecidingReceiptInTx(sqlite, {
               ownerKind: receiptOwnerKind,
@@ -6656,8 +6677,8 @@ function flush(owner: OwnedDatabase): void {
           }
         }
         return result;
-      },
-    });
+      }
+    );
 
     v101.stages.push(txResult.stageOutcome);
     const earlierCommitted = v101.stages
@@ -7487,7 +7508,11 @@ function openServerOwnerSchemaReference(): Database.Database {
 }
 
 /** Publishes a fully migrated owner file once, without replacing an existing file. */
-function provisionServerOwnerFile(path: string, descriptor: ServerOwnerDescriptor): void {
+function provisionServerOwnerFile(
+  path: string,
+  descriptor: ServerOwnerDescriptor,
+  _provisionPermit: StageDecisionPermit
+): void {
   const parent = dirname(path);
   ensureCanonicalDirectory(parent);
   const stage = createPrivateTreeSync(parent, '.owner-provision-');
@@ -7779,7 +7804,7 @@ async function openDatabase(request: OpenRequest): Promise<void> {
       if (!existing) {
         if (!request.create) throw new ServerOwnerAdmissionError('missing');
         migrationDecidedCell = closeMigrationRevokeWindow();
-        provisionServerOwnerFile(path, split);
+        provisionServerOwnerFile(path, split, migrationDecidedCell);
       } else if (request.migrateServerOwner) {
         migrate = await preserveServerOwnerBeforeMigration(request, path, split, existingIdentity!);
       } else {
@@ -7815,9 +7840,9 @@ async function openDatabase(request: OpenRequest): Promise<void> {
         Boolean(split && migrate) ||
         Boolean(request.physicalScope && request.create) ||
         request.initialize !== undefined;
-      if (needsMigration && !migrationDecidedCell) {
-        migrationDecidedCell = closeMigrationRevokeWindow();
-      }
+      migrationDecidedCell = needsMigration
+        ? (migrationDecidedCell ?? closeMigrationRevokeWindow())
+        : migrationDecidedCell;
       if (split && migrate)
         applyServerOwnerJournal(sqlite, split.owner, openServerOwnerSchemaReference);
       if (request.physicalScope) {
