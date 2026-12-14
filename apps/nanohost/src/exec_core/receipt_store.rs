@@ -136,18 +136,72 @@ pub enum GuardedReceiptSettlement {
     },
 }
 
+/// RAII ownership release sent back to the single receipt writer thread when a `SettlementPermit`
+/// or `RecoveryPermit` ends without settling (U9 / H3).
+#[derive(Debug)]
+struct OwnerReleaseGuard {
+    req_id: String,
+    owner_id: u64,
+    release_tx: Option<tokio::sync::mpsc::WeakUnboundedSender<ReceiptWriterCmd>>,
+}
+
+impl OwnerReleaseGuard {
+    fn new(
+        req_id: String,
+        owner_id: u64,
+        release_tx: tokio::sync::mpsc::WeakUnboundedSender<ReceiptWriterCmd>,
+    ) -> Self {
+        Self {
+            req_id,
+            owner_id,
+            release_tx: Some(release_tx),
+        }
+    }
+
+    fn take_owner_id(&mut self) -> u64 {
+        self.release_tx = None;
+        self.owner_id
+    }
+}
+
+impl Drop for OwnerReleaseGuard {
+    fn drop(&mut self) {
+        if let Some(weak) = self.release_tx.take()
+            && let Some(tx) = weak.upgrade()
+        {
+            let _ = tx.send(ReceiptWriterCmd::ReleaseOwner {
+                req_id: std::mem::take(&mut self.req_id),
+                owner_id: self.owner_id,
+            });
+        }
+    }
+}
+
 /// Unforgeable settlement right minted ONLY by the receipt writer on `First` admission (U9).
 ///
 /// Non-`Clone`, non-`Default`, non-`Deserialize`, private fields. Consumed by settlement.
 #[derive(Debug)]
 pub struct SettlementPermit {
     key: ReceiptKey,
+    owner_guard: Option<OwnerReleaseGuard>,
     _sealed: (),
 }
 
 impl SettlementPermit {
     fn new(key: ReceiptKey) -> Self {
-        Self { key, _sealed: () }
+        Self {
+            key,
+            owner_guard: None,
+            _sealed: (),
+        }
+    }
+
+    fn attach_owner(&mut self, guard: OwnerReleaseGuard) {
+        self.owner_guard = Some(guard);
+    }
+
+    fn take_owner_id(&mut self) -> Option<u64> {
+        self.owner_guard.as_mut().map(OwnerReleaseGuard::take_owner_id)
     }
 
     pub fn key(&self) -> &ReceiptKey {
@@ -162,12 +216,25 @@ impl SettlementPermit {
 #[derive(Debug)]
 pub struct RecoveryPermit {
     key: ReceiptKey,
+    owner_guard: Option<OwnerReleaseGuard>,
     _sealed: (),
 }
 
 impl RecoveryPermit {
     fn new(key: ReceiptKey) -> Self {
-        Self { key, _sealed: () }
+        Self {
+            key,
+            owner_guard: None,
+            _sealed: (),
+        }
+    }
+
+    fn attach_owner(&mut self, guard: OwnerReleaseGuard) {
+        self.owner_guard = Some(guard);
+    }
+
+    fn take_owner_id(&mut self) -> Option<u64> {
+        self.owner_guard.as_mut().map(OwnerReleaseGuard::take_owner_id)
     }
 
     pub fn key(&self) -> &ReceiptKey {
@@ -1953,6 +2020,12 @@ enum ReceiptWriterCmd {
     SubscribeDriverIndex {
         tx: tokio::sync::mpsc::UnboundedSender<Arc<ReceiptIndexSnapshot>>,
     },
+    /// Releases live-owner responsibility when a `SettlementPermit` or `RecoveryPermit` drops
+    /// without settling (U9 / H3).
+    ReleaseOwner {
+        req_id: String,
+        owner_id: u64,
+    },
 }
 
 fn receipt_key_request_id(key: &ReceiptKey) -> &str {
@@ -1996,9 +2069,12 @@ impl SharedReceiptStore {
         let committed_version_writer = Arc::clone(&committed_version);
         let (writer_tx, mut writer_rx) =
             tokio::sync::mpsc::unbounded_channel::<ReceiptWriterCmd>();
+        let writer_tx_weak = writer_tx.downgrade();
         let _ = super::exec_ctx::spawn_epoch_thread("nanohost-receipt-writer", move || {
             let mut driver_subs: Vec<tokio::sync::mpsc::UnboundedSender<Arc<ReceiptIndexSnapshot>>> =
                 Vec::new();
+            let mut live_owners: HashMap<String, u64> = HashMap::new();
+            let mut next_owner_id: u64 = 1;
             let publish_snapshot = |current: &mut ReceiptIndexSnapshot,
                                     watch_tx: &tokio::sync::watch::Sender<Arc<ReceiptIndexSnapshot>>,
                                     driver_subs: &mut Vec<
@@ -2042,9 +2118,17 @@ impl SharedReceiptStore {
                             reply.send(Ok(Err(reason)));
                             continue;
                         }
-                        let res = store.guarded_write_admitted(&key);
-                        if matches!(res, Ok(GuardedReceiptAdmission::First(_))) {
+                        let mut res = store.guarded_write_admitted(&key);
+                        if let Ok(GuardedReceiptAdmission::First(ref mut permit)) = res {
                             let req_id = receipt_key_request_id(&key);
+                            let owner_id = next_owner_id;
+                            next_owner_id = next_owner_id.saturating_add(1);
+                            live_owners.insert(req_id.to_owned(), owner_id);
+                            permit.attach_owner(OwnerReleaseGuard::new(
+                                req_id.to_owned(),
+                                owner_id,
+                                writer_tx_weak.clone(),
+                            ));
                             if let Ok(record) = store.read_record(req_id) {
                                 current.records.insert(req_id.to_owned(), record);
                                 current.staged_keys.remove(req_id);
@@ -2060,14 +2144,19 @@ impl SharedReceiptStore {
                         reply.send(res.map(Ok));
                     }
                     ReceiptWriterCmd::WriteSettled {
-                        permit,
+                        mut permit,
                         settlement,
                         reply,
                     } => {
                         let key = permit.key().clone();
+                        let req_id = receipt_key_request_id(&key);
+                        if let Some(owner_id) = permit.take_owner_id()
+                            && live_owners.get(req_id) == Some(&owner_id)
+                        {
+                            live_owners.remove(req_id);
+                        }
                         let res = store.guarded_write_settled(&key, settlement);
                         if res.is_ok() {
-                            let req_id = receipt_key_request_id(&key);
                             if let Ok(record) = store.read_record(req_id) {
                                 current.records.insert(req_id.to_owned(), record);
                                 current.staged_keys.remove(req_id);
@@ -2090,6 +2179,14 @@ impl SharedReceiptStore {
                             continue;
                         }
                         let req_id = receipt_key_request_id(&key);
+                        // U9 / H3: refuse recovery while the original submit, Stop, or an active
+                        // recovery owner still holds responsibility for this key.
+                        if live_owners.contains_key(req_id) {
+                            reply.send(Err(
+                                "receipt key still has an active live owner".to_owned()
+                            ));
+                            continue;
+                        }
                         // Re-verify from the original record on disk (including quarantined keys, U9).
                         match store.guarded_readback(&key) {
                             Ok(ReadbackEvidence::PendingAdmitted) => {
@@ -2103,7 +2200,16 @@ impl SharedReceiptStore {
                                         &committed_version_writer,
                                     );
                                 }
-                                reply.send(Ok(Ok(RecoveryPermit::new(key))));
+                                let owner_id = next_owner_id;
+                                next_owner_id = next_owner_id.saturating_add(1);
+                                live_owners.insert(req_id.to_owned(), owner_id);
+                                let mut permit = RecoveryPermit::new(key);
+                                permit.attach_owner(OwnerReleaseGuard::new(
+                                    req_id.to_owned(),
+                                    owner_id,
+                                    writer_tx_weak.clone(),
+                                ));
+                                reply.send(Ok(Ok(permit)));
                             }
                             Ok(ReadbackEvidence::Settled(_)) => {
                                 if let Ok(record) = store.read_record(req_id) {
@@ -2127,14 +2233,19 @@ impl SharedReceiptStore {
                         }
                     }
                     ReceiptWriterCmd::WriteSettledRecovered {
-                        permit,
+                        mut permit,
                         settlement,
                         reply,
                     } => {
                         let key = permit.key().clone();
+                        let req_id = receipt_key_request_id(&key);
+                        if let Some(owner_id) = permit.take_owner_id()
+                            && live_owners.get(req_id) == Some(&owner_id)
+                        {
+                            live_owners.remove(req_id);
+                        }
                         let res = store.guarded_write_settled(&key, settlement);
                         if res.is_ok() {
-                            let req_id = receipt_key_request_id(&key);
                             if let Ok(record) = store.read_record(req_id) {
                                 current.records.insert(req_id.to_owned(), record);
                                 current.staged_keys.remove(req_id);
@@ -2231,6 +2342,11 @@ impl SharedReceiptStore {
                     ReceiptWriterCmd::SubscribeDriverIndex { tx } => {
                         let _ = tx.send(Arc::new(current.clone()));
                         driver_subs.push(tx);
+                    }
+                    ReceiptWriterCmd::ReleaseOwner { req_id, owner_id } => {
+                        if live_owners.get(&req_id) == Some(&owner_id) {
+                            live_owners.remove(&req_id);
+                        }
                     }
                 }
             }
