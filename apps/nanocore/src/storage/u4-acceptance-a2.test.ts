@@ -184,22 +184,28 @@ it('D4 overlapping conflicting submissions keep the committed command digest', a
 }, 12000);
 
 it('D5 direct journal releases confirmed commands while the database stays open', async () => {
-  const { f, client, owner } = await setup();
-  let nextId = 912300;
+  const { f, client } = await setup();
+  const commands = await import('./core-write-command.js');
   async function one(key: string) {
     const { input, options } = f.admission(key);
-    const frozenCommand = freezeCoreWriteCommand({
-      family: 'host-desired-objects',
-      operation: 'core-journal',
-      commandId: ++nextId,
-      owner,
-      ...options,
-      payload: { database: f.database, operation: 'core-journal' as const, input },
-    });
-    const weak = new WeakRef(frozenCommand);
-    await client.coreJournal(f.database, input, { ...options, frozenCommand });
-    expect(f.object(key)?.want).toBe('run');
-    return weak;
+    const freeze = vi.spyOn(commands, 'freezeCoreWriteCommand');
+    try {
+      await client.coreJournal(f.database, input, options);
+      expect(f.object(key)?.want).toBe('run');
+      for (const result of freeze.mock.results) {
+        if (
+          result.type === 'return' &&
+          result.value.operation === 'core-journal' &&
+          result.value.originalKey.key === key
+        ) {
+          return new WeakRef(result.value);
+        }
+      }
+      throw new Error(`No frozen journal command for ${key}`);
+    } finally {
+      // Release the spy's strong references before forcing collection.
+      freeze.mockRestore();
+    }
   }
   const refs: WeakRef<object>[] = [];
   for (let i = 0; i < 8; i++) refs.push(await one(`retention-${i}`));

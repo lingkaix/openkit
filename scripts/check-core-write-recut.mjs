@@ -38,6 +38,7 @@ const rules = {
   A10: 'Carry lifecycle permits through execution',
   A11: 'Keep synchronous Native reads off the C1 Main client',
   A12: 'Bind readback exit evidence to the original worker incarnation',
+  A13: 'Keep frozen commands and submission callbacks out of public write options',
   B1: 'Apply desired rows and steps through the decision',
   B2: 'Keep SQLite off the exchange and dispatch threads',
 };
@@ -602,6 +603,25 @@ function checkFile(path, text) {
     ((path === client || path === c1) && inMethod(node, ['settlePostedAttempt']));
   const writeSide = path === worker || path === 'storage/control-store.ts';
   walk(source, (node) => {
+    if (
+      path === client &&
+      (ts.isPropertySignature(node) || ts.isMethodSignature(node)) &&
+      ['frozenCommand', 'beforeSubmit'].includes(nameOf(node)) &&
+      inside(node, (p) =>
+        ts.isParameter(p)
+          ? ['coreJournal', 'vault'].includes(nameOf(p.parent))
+          : (ts.isInterfaceDeclaration(p) || ts.isTypeAliasDeclaration(p)) &&
+            nameOf(p) === 'CoreWriteCallOptions'
+      )
+    )
+      fail('A13', node, `public write options still accept ${nameOf(node)}`);
+    if (
+      path === client &&
+      ts.isFunctionTypeNode(node) &&
+      inside(node, (p) => ts.isParameter(p) && nameOf(p.parent) === 'vault') &&
+      !inside(node, ts.isPropertySignature)
+    )
+      fail('A13', node, 'vault still accepts a standalone submission callback');
     if (main && ts.isCallExpression(node)) {
       const call = callee(node);
       if (
@@ -1639,6 +1659,26 @@ const samples = [
     reconciler,
     'function readbackByOriginalKey(input) { const id = exits.get(hostIndex); return id !== undefined }',
     'function readbackByOriginalKey(input) { const id = exits.get(hostIndex); return id === input.originalHostIncarnation }',
+  ],
+  // DA01: a caller cannot pair a journal body with a different frozen command.
+  [
+    'A13',
+    client,
+    'interface CoreWriteCallOptions { readonly frozenCommand?: FrozenCoreWriteCommand }',
+    'interface CoreWriteCallOptions { readonly deadline?: Deadline } interface Pending { frozenCommand: FrozenCoreWriteCommand }',
+  ],
+  // DA21: neither form of the old Vault callback is part of admission.
+  [
+    'A13',
+    client,
+    'class Client { vault(options?: CoreWriteCallOptions & { readonly beforeSubmit?: () => void }) {} }',
+    'class Client { vault(options?: CoreWriteCallOptions) {} }',
+  ],
+  [
+    'A13',
+    client,
+    'class Client { vault(options?: (() => void) | CoreWriteCallOptions) {} }',
+    'class Client { vault(options?: CoreWriteCallOptions | undefined) {} }',
   ],
 ];
 
