@@ -26,7 +26,7 @@ import {
   nowMonotonicMs,
 } from './core-write-time.js';
 
-// Built-in unforgeable intrinsic prototype getters captured once at module load (A8).
+// Built-in unforgeable intrinsic prototype getters captured once at module load (A8, A18).
 const arrayBufferByteLengthGetter = Object.getOwnPropertyDescriptor(
   ArrayBuffer.prototype,
   'byteLength'
@@ -41,6 +41,20 @@ const typedArrayByteLengthGetter = Object.getOwnPropertyDescriptor(
   typedArrayPrototype,
   'byteLength'
 )!.get!;
+const FORBIDDEN_TYPED_ARRAY_OWN_PROPS: readonly string[] = [
+  'buffer',
+  'byteLength',
+  'byteOffset',
+  'length',
+  'BYTES_PER_ELEMENT',
+  'slice',
+  'subarray',
+  'set',
+  'constructor',
+  'valueOf',
+  'toString',
+  'toJSON',
+];
 
 /** Top-level command classes accepted by the off-Main owner worker FIFO (W1, W3, W6). */
 export type CoreWriteCommandClass = 'write' | 'read' | 'lifecycle-barrier';
@@ -182,12 +196,15 @@ export interface FrozenBytesSummary {
   readonly sha256: string;
 }
 
-/** Publicly exposed frozen payload projection mapping `ArrayBuffer | Uint8Array` to `FrozenBytesSummary` (A15). */
+/**
+ * Publicly exposed frozen payload projection mapping `ArrayBuffer | Uint8Array` to `FrozenBytesSummary`,
+ * preserving readonly mapped fields on named interfaces and exact positions on tuples (A15, A19).
+ */
 export type FrozenPublicPayload<T> = T extends ArrayBuffer | Uint8Array
   ? FrozenBytesSummary
-  : T extends readonly (infer U)[]
-    ? readonly FrozenPublicPayload<U>[]
-    : T extends Record<string, unknown>
+  : T extends (...args: never[]) => unknown
+    ? T
+    : T extends object
       ? { readonly [K in keyof T]: FrozenPublicPayload<T[K]> }
       : T;
 
@@ -386,8 +403,10 @@ function copyGenuineArrayBuffer(
 }
 
 /**
- * Copies a genuine `Uint8Array` (or Node `Buffer`) using intrinsic prototype getters without invoking user getters.
- * Rejects custom own properties/accessors/methods on the view or its backing `ArrayBuffer`, and rejects `SharedArrayBuffer` (A8, A15).
+ * Copies a genuine `Uint8Array` (or Node `Buffer`) using intrinsic prototype getters without invoking user getters
+ * or enumerating integer indices (A8, A15, A18).
+ * Enforces single and total byte caps BEFORE allocating or copying, rejects overridden own fields/symbols in O(1)
+ * without calling caller code, and rejects `SharedArrayBuffer` or tampered backing buffers.
  */
 function copyGenuineUint8Array(
   value: Uint8Array,
@@ -418,19 +437,28 @@ function copyGenuineUint8Array(
       'Tampered backing ArrayBuffer is refused at command entry.'
     );
   }
+  // A18: read length and offset from intrinsic getters and enforce caps BEFORE any copy or allocation.
   const byteOffset = typedArrayByteOffsetGetter.call(value) as number;
   const byteLength = typedArrayByteLengthGetter.call(value) as number;
-  // Genuine Uint8Array own keys are strictly its `byteLength` integer indices; any custom property/getter/method increases ownKeys.length.
-  if (Reflect.ownKeys(value).length !== byteLength) {
-    throw new CoreWriteEntryError(
-      'accessor_or_proxy',
-      'Custom properties, accessors, or methods on Uint8Array are refused at command entry.'
-    );
-  }
   if (byteLength > caps.maxByteLength) {
     throw new CoreWriteEntryError('cap_exceeded', 'Uint8Array exceeded maxByteLength before copy.');
   }
   chargeBytes(counters, byteLength + 16, caps);
+  // A18: O(1) refusal of custom symbols or overridden view fields without enumerating 0..byteLength-1 or invoking getters.
+  if (Object.getOwnPropertySymbols(value).length > 0) {
+    throw new CoreWriteEntryError(
+      'accessor_or_proxy',
+      'Custom symbol properties on Uint8Array are refused at command entry.'
+    );
+  }
+  for (const prop of FORBIDDEN_TYPED_ARRAY_OWN_PROPS) {
+    if (Object.hasOwn(value, prop)) {
+      throw new CoreWriteEntryError(
+        'accessor_or_proxy',
+        `Overridden property "${prop}" on Uint8Array is refused at command entry.`
+      );
+    }
+  }
   const privateCopy = new Uint8Array(byteLength);
   privateCopy.set(new Uint8Array(backingBuffer, byteOffset, byteLength));
   const summary: FrozenBytesSummary = Object.freeze({

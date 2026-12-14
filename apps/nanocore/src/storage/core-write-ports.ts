@@ -11,6 +11,7 @@ import type {
 import {
   type CommandFinalAck,
   type CoreWriteCommitStageKind,
+  DECISION_CELL_BYTES,
   type DecisionCellRef,
   MAX_DECISION_GENERATION,
   type MultiStageDecisionPlan,
@@ -183,18 +184,72 @@ const VALID_ORIGINAL_KEY_KINDS: ReadonlySet<string> = new Set<CoreWriteOriginalK
   'transport-occurrence',
 ]);
 
+const sharedArrayBufferByteLengthGetter = Object.getOwnPropertyDescriptor(
+  SharedArrayBuffer.prototype,
+  'byteLength'
+)!.get!;
+
+const VALID_COMMIT_STAGE_KINDS: ReadonlySet<string> = new Set<CoreWriteCommitStageKind>([
+  'outer-core-sql',
+  'vault-tenant-sql',
+  'app-candidate-commit',
+  'app-final-file-replace',
+  'migration',
+  'history-publication',
+  'policy-state',
+  'refusal-audit',
+  'nanohost-native-sql',
+  'workspace-sql',
+]);
+
+function validDecisionBackingSlotCount(buffer: unknown): number | null {
+  if (!types.isSharedArrayBuffer(buffer)) return null;
+  const byteLength = sharedArrayBufferByteLengthGetter.call(buffer) as number;
+  if (
+    typeof byteLength !== 'number' ||
+    !Number.isSafeInteger(byteLength) ||
+    byteLength <= 0 ||
+    byteLength % DECISION_CELL_BYTES !== 0
+  ) {
+    return null;
+  }
+  return byteLength / DECISION_CELL_BYTES;
+}
+
 function isValidDecisionCellRef(value: unknown): value is DecisionCellRef {
   if (value === null || typeof value !== 'object') return false;
   const rec = value as Record<string, unknown>;
+  const slotCount = validDecisionBackingSlotCount(rec.buffer);
+  if (slotCount === null) return false;
   return (
-    types.isSharedArrayBuffer(rec.buffer) &&
     typeof rec.index === 'number' &&
     Number.isSafeInteger(rec.index) &&
     rec.index >= 0 &&
+    rec.index < slotCount &&
     typeof rec.generation === 'bigint' &&
     rec.generation > 0n &&
     rec.generation <= MAX_DECISION_GENERATION
   );
+}
+
+function isValidMultiStageDecisionPlan(value: unknown): value is MultiStageDecisionPlan {
+  if (value === null || typeof value !== 'object') return false;
+  const rec = value as Record<string, unknown>;
+  if (validDecisionBackingSlotCount(rec.buffer) === null) return false;
+  if (!Array.isArray(rec.stages) || rec.stages.length === 0) return false;
+  for (const entry of rec.stages) {
+    if (entry === null || typeof entry !== 'object') return false;
+    const stageRec = entry as Record<string, unknown>;
+    if (
+      typeof stageRec.stage !== 'string' ||
+      !VALID_COMMIT_STAGE_KINDS.has(stageRec.stage) ||
+      !isValidDecisionCellRef(stageRec.cell) ||
+      stageRec.cell.buffer !== rec.buffer
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function isValidCrossPortOrder(value: unknown): value is CoreWriteCrossPortOrder {
@@ -266,6 +321,9 @@ export function isCoreWriteWireCommandEnvelope(
     !isValidOriginalKey(rec.originalKey) ||
     !isValidDeadline(rec.deadline) ||
     !isValidDecisionCellRef(rec.decisionCell) ||
+    (rec.stagePlan !== null &&
+      rec.stagePlan !== undefined &&
+      !isValidMultiStageDecisionPlan(rec.stagePlan)) ||
     rec.command === null ||
     typeof rec.command !== 'object'
   ) {
