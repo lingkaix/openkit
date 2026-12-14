@@ -1,0 +1,470 @@
+//! Host fix delta A. Internal regression tests at the production control/runtime seams.
+//! Install as a sibling of host_acceptance_a_tests in the nanohost binary test crate.
+use crate::SessionControlLoop;
+use crate::attempt_runtime::{AttemptWorkResult, SpawnOutcome};
+use crate::create_receipt_witness_tests::{admit, collection_facts, desired, open_session, resident};
+use crate::epoch_coordinator::EpochCoordinator;
+use crate::exec_ctx::Clock;
+use crate::host_control::{
+    AttemptGrant, AttemptOp, AttemptResidue, AttemptReturns, ControlAction, ControlEvent,
+    PublicationDecision, PublicationProposal,
+};
+use crate::host_kernel::ExecutorOutcome;
+use crate::object_contract::{
+    HostDesiredObject, HostDesiredSet, HostObjectAbsenceProof, HostObjectWant::{Absent, Forget, Run},
+    HostSessionRef, OBJECT_SCHEMA_VERSION, canonical_json_string,
+};
+use crate::release_recut_tests::{sandbox, transfer};
+use crate::sandbox_bridge::OpenSandboxBridge;
+use crate::session_test_peer::FixtureRoot;
+use serde_json::{Value, json};
+use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
+
+const ID: &str = EpochCoordinator::COLLECTION_FIXTURE_ID;
+const OTHER: &str = "sbxi_00000000-0000-7000-8000-000000000002";
+const EPOCH: &str = "hepoch_019af584-0000-7abc-8123-456789abcdef";
+const PRIOR: &str = "hepoch_019af583-ffff-7abc-8123-456789abcdef";
+
+fn setup(tag: &str) -> (FixtureRoot, EpochCoordinator, SessionControlLoop) {
+    let path = std::env::temp_dir().join(format!("delta-a-{}-{tag}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let root = FixtureRoot(path);
+    let (mut host, _) = EpochCoordinator::collection_fixture(&root.0);
+    host.fixture_invalidation_reports(&root.0);
+    let session = open_session(&root.0, &root.0.join("receipts"), &host);
+    (root, host, session)
+}
+
+fn send(s: &mut SessionControlLoop, generation: u64, revision: u64, objects: Vec<HostDesiredObject>)
+    -> Vec<ControlAction>
+{
+    let desired = HostDesiredSet {
+        schema_version: OBJECT_SCHEMA_VERSION,
+        session: HostSessionRef { physical_epoch: EPOCH.into(), connection_generation: generation },
+        revision, objects,
+    };
+    let canonical_bytes = canonical_json_string(&json!(desired));
+    s.control.step(ControlEvent::DesiredReceived {
+        desired, canonical_bytes, core_remaining_ms: Default::default(),
+    }, s.clock.now())
+}
+
+fn status(s: &mut SessionControlLoop, id: &str) -> Value {
+    let i = json!(s.control.snapshot_inventory(s.clock.now_ms()).unwrap());
+    i["objects"].as_array().unwrap().iter().find(|v| v["id"] == id).unwrap().clone()
+}
+
+fn stop(s: &mut SessionControlLoop) -> AttemptGrant {
+    let actions = desired(s, sandbox(ID, Absent), s.clock.now());
+    actions.into_iter().find_map(|a| match a {
+        ControlAction::SpawnAttempt { grant, .. } if grant.op == AttemptOp::StopObject => Some(grant),
+        _ => None,
+    }).expect("resident must enter Stop")
+}
+
+// H-P1: no Tick or completion at the elapsed time. Only a refused input arrived.
+#[tokio::test(start_paused = true)]
+async fn stale_snapshot_cannot_run_t24() {
+    let (_root, _host, mut s) = setup("t24");
+    let _busy = admit(&mut s, sandbox(ID, Run));
+    send(&mut s, 1, 2, vec![sandbox(ID, Run), transfer("queued", ID)]);
+    assert_eq!(status(&mut s, "queued")["phase"], "queued");
+    s.control.step(ControlEvent::SessionConnected {
+        physical_epoch: EPOCH.into(), connection_generation: 2,
+        receipt_store_id: s.shared_receipts.instance_id().unwrap(),
+    }, s.clock.now());
+    tokio::time::advance(Duration::from_secs(301)).await;
+    let actions = send(&mut s, 1, 3, vec![sandbox(ID, Absent)]);
+    let phase = status(&mut s, "queued")["phase"].clone();
+    s.control.step(ControlEvent::Tick, s.clock.now());
+    assert_eq!(status(&mut s, "queued")["phase"], "failed");
+    assert_eq!((phase, actions.len()), (json!("queued"), 0), "refused input ran T24 before Tick");
+}
+
+#[tokio::test]
+async fn disconnected_session_cannot_withdraw() {
+    let (_root, _host, mut s) = setup("offline");
+    let (grant, _) = admit(&mut s, sandbox(ID, Run));
+    s.control.step(ControlEvent::SessionDisconnected, s.clock.now());
+    assert!(grant.ctx.check().is_ok());
+    send(&mut s, 1, 2, vec![sandbox(ID, Absent)]);
+    let revision = s.control.snapshot_inventory(s.clock.now_ms()).unwrap().applied_revision;
+    assert_eq!((revision, grant.ctx.check().is_ok()), (1, true), "offline withdrawal committed");
+}
+
+// H-P2. Keep generation, scope, and both IDs correct. Observe the actual reconnect input.
+#[tokio::test]
+async fn wrong_layout_must_not_replace_admitted_layout() {
+    let (_root, _host, mut s) = setup("layout");
+    let (grant, _) = admit(&mut s, sandbox(ID, Run));
+    let mut facts = collection_facts("native-a".into());
+    assert_eq!(grant.spec["storage"]["layoutDigest"], facts.storage.layout_digest);
+    facts.storage.layout_digest = format!("sha256:{}", "d".repeat(64));
+    assert_ne!(grant.spec["storage"]["layoutDigest"], facts.storage.layout_digest);
+    let decision = s.control.publish(grant.key, PublicationProposal::NewSandboxFacts {
+        sandbox_id: ID.into(), facts, carrier: None,
+    }, s.clock.now());
+    let known = s.control.readiness_known_sandboxes();
+    assert!(matches!(decision, PublicationDecision::Revoked(_)) && known.is_empty(),
+        "wrong layout: {decision:?}, readiness layouts {:?}",
+        known.iter().map(|k| &k.storage.layout_digest).collect::<Vec<_>>());
+}
+
+fn bridge(target: &str) -> OpenSandboxBridge {
+    OpenSandboxBridge::new(tokio::spawn(std::future::pending()), String::new(), target.into(), true)
+}
+
+#[tokio::test]
+async fn bootstrap_cannot_cross_targets() {
+    let (_root, _host, mut s) = setup("bootstrap");
+    resident(&mut s, "native-a".into());
+    let (other, _) = admit(&mut s, sandbox(OTHER, Run));
+    let route = bridge(OTHER);
+    let monitor = crate::openshell_client::WorkerBootstrapMonitor::from_test_task(
+        tokio::spawn(std::future::pending()), route.task_handle());
+    let decision = s.control.attach_standing_bootstrap(&other.key, ID, monitor, s.clock.now());
+    // A Stop is the only operation that can retrieve A's monitor.
+    let release = stop(&mut s);
+    let attached = s.control.take_standing_bootstrap_for_attempt(&release.key);
+    let wrong_owner = attached.is_some();
+    if let Some(m) = attached { m.discard_after_sandbox_deletion(); }
+    assert!(matches!(decision, PublicationDecision::Revoked(_)) && !wrong_owner,
+        "another Create installed a monitor: {decision:?}, attached={wrong_owner}");
+}
+
+// Exercise a real joined exit. The grant and key name B, the return names A.
+#[tokio::test]
+async fn joined_return_cannot_install_another_targets_bridge() {
+    let (_root, _host, mut s) = setup("return");
+    resident(&mut s, "native-a".into());
+    let (other, loans) = admit(&mut s, sandbox(OTHER, Run));
+    let spawn = s.attempt_runtime.spawn(other, loans, |_, _, _| async {
+        AttemptWorkResult {
+            outcome: ExecutorOutcome::Unknown {
+                what: "unproved".into(), inspection: "required".into(), detail: None,
+            },
+            returns: AttemptReturns {
+                sandbox_id: Some(ID.into()), bridge: Some(bridge(OTHER)), ..Default::default()
+            },
+            residue: AttemptResidue::Unknown, proof: None,
+        }
+    });
+    assert!(matches!(spawn, SpawnOutcome::Registered { .. }));
+    let notice = s.attempt_done_rx.recv().await.unwrap();
+    assert_eq!(notice.key.object_id, OTHER);
+    assert!(s.handle_attempt_exit(notice, None, None).is_ok());
+    let now = s.clock.now();
+    let actions = desired(&mut s, sandbox(ID, Absent), now);
+    let loans = actions.into_iter().find_map(|a| match a {
+        ControlAction::SpawnAttempt { grant, loans } if grant.op == AttemptOp::StopObject => Some(loans),
+        _ => None,
+    }).unwrap();
+    assert!(loans.bridge.is_none(), "A Stop borrowed B's returned bridge");
+}
+
+// T03 for an unrelated object has no authority to retire a live owner's record.
+#[tokio::test]
+async fn forget_cannot_retire_by_another_objects_sandbox_id() {
+    let (_root, _host, mut s) = setup("retire");
+    let mut live = sandbox(ID, Run);
+    live.id = "owner-a".into();
+    let (grant, _) = admit(&mut s, live.clone());
+    crate::create_receipt_witness_tests::join_fixture_create(&mut s, grant.key,
+        json!({"state":"created"}), Some(collection_facts("native-a".into())));
+    assert!(s.control.sandbox_facts(ID).is_some());
+    let mut unrelated = sandbox(OTHER, Forget);
+    unrelated.id = ID.into();
+    send(&mut s, 1, 2, vec![live, unrelated]);
+    assert_eq!(status(&mut s, "owner-a")["phase"], "running");
+    assert!(s.control.sandbox_facts(ID).is_some(), "T03 removed another live target");
+}
+
+// T02 cannot infer a physical fence solely from two unequal epoch strings.
+#[tokio::test]
+async fn first_absent_does_not_invent_a_fence() {
+    let (_root, _host, mut s) = setup("prior");
+    let mut old = sandbox(ID, Absent);
+    old.spec["originPhysicalEpoch"] = json!(PRIOR);
+    assert!(s.shared_receipts.lookup_receipt(&"ab".repeat(32)).1.is_none());
+    send(&mut s, 1, 1, vec![old]);
+    let obj = status(&mut s, ID);
+    assert_ne!(obj["proof"]["kind"], "epoch_replacement", "no fence supplied: {obj}");
+}
+
+async fn stop_with_observation(tag: &str, observation: Value) {
+    let (_root, _host, mut s) = setup(tag);
+    resident(&mut s, "native-a".into());
+    let grant = stop(&mut s);
+    let proof = HostObjectAbsenceProof::ExactStop {
+        incarnation_id: ID.into(), sandbox_id: ID.into(),
+        origin_physical_epoch: EPOCH.into(), observing_physical_epoch: EPOCH.into(),
+        writer_observation: observation, resource_summary: None,
+    };
+    let spawn = s.attempt_runtime.spawn(grant, Default::default(), |_, _, _| async move {
+        AttemptWorkResult::simple(ExecutorOutcome::Absent { proof }, AttemptResidue::None)
+    });
+    assert!(matches!(spawn, SpawnOutcome::Registered { .. }));
+    let notice = s.attempt_done_rx.recv().await.unwrap();
+    assert!(s.handle_attempt_exit(notice, None, None).is_ok());
+    let obj = status(&mut s, ID);
+    let mut next = sandbox(OTHER, Run);
+    next.spec["storage"] = sandbox(ID, Run).spec["storage"].clone();
+    let admitted = send(&mut s, 1, 3, vec![next]).iter()
+        .any(|a| matches!(a, ControlAction::SpawnAttempt { .. }));
+    assert!(obj["phase"] == "unknown" && !admitted,
+        "expected T21 with claims pinned, got {obj}, same volume admitted={admitted}");
+}
+
+#[tokio::test]
+async fn t20_requires_generation() {
+    stop_with_observation("writer-gen", json!({
+        "state":"detached", "storageRef":"storage-one",
+        "scopeDigest":format!("sha256:{}", "b".repeat(64))
+    })).await;
+}
+
+#[tokio::test]
+async fn t20_requires_detached_writer() {
+    stop_with_observation("writer-state", json!({
+        "state":"attached", "storageRef":"storage-one", "attachmentGeneration":1,
+        "scopeDigest":format!("sha256:{}", "b".repeat(64))
+    })).await;
+}
+
+// Ruling 8. The owner has the only copy of the message before withdrawal.
+// No second LatePhysicalEvidence message and no duplicate ID in the worker return.
+#[tokio::test]
+async fn queued_mark_running_preserves_native_for_cleanup() {
+    let (_root, _host, mut s) = setup("late-mark");
+    let (grant, loans) = admit(&mut s, sandbox(ID, Run));
+    let owner = s.owner_bridge.clone();
+    let spawn = s.attempt_runtime.spawn(grant, loans, move |g, _, _| async move {
+        let _ = owner.mark_running(g.key, json!({"state":"open"}),
+            Some(collection_facts("late-a".into())), None, &g.ctx).await;
+        AttemptWorkResult::simple(ExecutorOutcome::Unknown {
+            what: "cancelled".into(), inspection: "required".into(), detail: None,
+        }, AttemptResidue::Unknown)
+    });
+    assert!(matches!(spawn, SpawnOutcome::Registered { .. }));
+    let pending = s.owner_rx.recv().await.unwrap();
+    send(&mut s, 1, 2, vec![sandbox(ID, Absent)]);
+    assert!(s.handle_owner_msg(pending, None, None).is_ok());
+    assert!(s.control.sandbox_facts(ID).is_none());
+    let notice = s.attempt_done_rx.recv().await.unwrap();
+    let actions = s.control.exited(notice.key, notice.outcome, notice.returns,
+        notice.residue, notice.proof, s.clock.now());
+    let release = actions.into_iter().find_map(|a| match a {
+        ControlAction::SpawnAttempt { grant, .. } if grant.op == AttemptOp::StopObject => Some(grant),
+        _ => None,
+    }).expect("T19 dispatch");
+    assert_eq!(release.sandbox_facts.unwrap().native_id.as_deref(), Some("late-a"));
+}
+
+// H-P3. Same metadata helper as Stop and credential mount observation.
+// A local fixture closes its pipes and exits while a descendant waits for the actual exit notice.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn metadata_descendant_cannot_write_after_join() {
+    let (root, _host, mut s) = setup("metadata");
+    let binary = root.0.join("metadata");
+    std::fs::write(&binary, r#"#!/usr/bin/env python3
+import os, time
+os.chdir(os.path.dirname(__file__))
+if os.fork() == 0:
+    for fd in (0, 1, 2):
+        os.close(fd)
+    open('ready', 'w').close()
+    for _ in range(200):
+        if os.path.exists('exit'):
+            open('late', 'w').close()
+            break
+        time.sleep(.01)
+    os._exit(0)
+for _ in range(100):
+    if os.path.exists('ready'): break
+    time.sleep(.01)
+"#).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (grant, loans) = admit(&mut s, transfer("metadata", ID));
+    let dir = root.0.clone();
+    let spawn = s.attempt_runtime.spawn(grant, loans, move |_, _, _| async move {
+        let _ = crate::resource_summary::observe_from_sources(
+            &dir.join("fixture.sock"), "native-a", "fixture", &binary, &dir, &dir).await;
+        AttemptWorkResult::simple(ExecutorOutcome::Succeeded { result: json!({}) }, AttemptResidue::None)
+    });
+    assert!(matches!(spawn, SpawnOutcome::Registered { .. }));
+    let _notice = tokio::time::timeout(Duration::from_secs(5), s.attempt_done_rx.recv()).await.unwrap().unwrap();
+    assert!(root.0.join("ready").exists(), "fixture child never started");
+    std::fs::write(root.0.join("exit"), b"").unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!root.0.join("late").exists(), "metadata descendant acted after AttemptExited");
+}
+
+// H-P3. A separate test parent delays waitpid on one short-lived member of the managed
+// group. It is already a zombie, so the test observes the ESRCH requirement precisely.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn unproved_group_must_keep_responsibility_until_esrch() {
+    use std::process::Command;
+    let (root, _host, mut s) = setup("esrch");
+    let (grant, loans) = admit(&mut s, transfer("group", ID));
+    let dir = root.0.clone();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let spawn = s.attempt_runtime.spawn(grant, loans, move |g, _, h| async move {
+        let result = h.run_blocking("group", move || {
+            let mut cmd = Command::new("python3");
+            cmd.current_dir(dir).args(["-c", r#"
+import os,time
+for _ in range(500):
+    if os.path.exists("member"): break
+    time.sleep(.01)
+"#]);
+            let child = g.ctx.spawn_pgid(&mut cmd).unwrap().unwrap();
+            started.send(child.pid()).unwrap();
+            child.wait_blocking()
+        }).await.unwrap();
+        match result {
+            Ok(_) => AttemptWorkResult::simple(ExecutorOutcome::Succeeded { result: json!({}) }, AttemptResidue::None),
+            Err(_) => AttemptWorkResult::simple(ExecutorOutcome::Unknown {
+                what: "group unproved".into(), inspection: "required".into(), detail: None,
+            }, AttemptResidue::Unknown),
+        }
+    });
+    assert!(matches!(spawn, SpawnOutcome::Registered { .. }));
+    let group = ready.await.unwrap();
+    let mut fixture = Command::new("python3").current_dir(&root.0).arg("-c").arg(r#"
+import os,sys,time
+pid = os.fork()
+if pid == 0:
+    os.setpgid(0, int(sys.argv[1]))
+    os._exit(0)
+os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+assert os.getpgid(pid) == int(sys.argv[1])
+open('member','w').close()
+for _ in range(1000):
+    if os.path.exists('reap'): break
+    time.sleep(.01)
+os.waitpid(pid, 0)
+"#).arg(group.to_string()).spawn().unwrap();
+    let early = tokio::time::timeout(Duration::from_secs(7), s.attempt_done_rx.recv()).await;
+    let group_present = unsafe { libc::kill(-group, 0) } == 0;
+    let active = s.attempt_runtime.active_attempt_count();
+    let healthy = s.control.is_epoch_healthy();
+    std::fs::write(root.0.join("reap"), b"").unwrap();
+    assert!(fixture.wait().unwrap().success() && root.0.join("member").exists());
+    assert!(early.is_err() || !group_present || !healthy,
+        "AttemptExited while group present, active={active}, healthy={healthy}");
+}
+
+// H-P1/H-P3: a legitimately finished success can wait in the channel across T12.
+// The kernel and control must agree about whether there is a Running object to monitor.
+#[tokio::test(start_paused = true)]
+async fn t12_before_join_cannot_disable_t16() {
+    let (_root, _host, mut s) = setup("t16");
+    let (grant, loans) = admit(&mut s, sandbox(ID, Run));
+    let key = grant.key.clone();
+    let facts = json!({"state":"open"});
+    let route = bridge(ID);
+    let response = tokio::spawn(std::future::pending());
+    let lost = response.abort_handle();
+    let monitor = crate::openshell_client::WorkerBootstrapMonitor::from_test_task(
+        response, route.task_handle());
+    assert_eq!(s.control.publish(key.clone(), PublicationProposal::NewSandboxFacts {
+        sandbox_id: ID.into(), facts: collection_facts("native-a".into()), carrier: None,
+    }, s.clock.now()), PublicationDecision::Accepted);
+    assert_eq!(s.control.publish(key.clone(), PublicationProposal::AdoptStandingService {
+        sandbox_id: ID.into(),
+        service: crate::host_control::StandingServiceRecord {
+            kind: crate::host_control::StandingServiceKind::Bridge,
+            incarnation_id: ID.into(), service_id: "fixture".into(),
+        },
+        bridge: Some(route),
+    }, s.clock.now()), PublicationDecision::Accepted);
+    assert_eq!(s.control.attach_standing_bootstrap(&key, ID, monitor, s.clock.now()),
+        PublicationDecision::Accepted);
+    s.control.step(ControlEvent::AttemptRunning {
+        key, facts: facts.clone(), sandbox_facts: None, carrier: None,
+    }, s.clock.now());
+    assert!(s.control.poll_standing_health_losses().is_empty());
+    let spawn = s.attempt_runtime.spawn(grant, loans, move |_, _, _| async move {
+        AttemptWorkResult::simple(ExecutorOutcome::Succeeded { result: facts }, AttemptResidue::None)
+    });
+    assert!(matches!(spawn, SpawnOutcome::Registered { .. }));
+    let notice = s.attempt_done_rx.recv().await.unwrap();
+    tokio::time::advance(Duration::from_secs(301)).await;
+    assert!(s.handle_tick(None, None).is_ok());
+    assert_eq!(status(&mut s, ID)["step"], "deadline_exceeded");
+    assert!(s.handle_attempt_exit(notice, None, None).is_ok());
+    lost.abort();
+    tokio::task::yield_now().await;
+    assert_eq!(s.control.poll_standing_health_losses().len(), 1);
+    assert!(s.handle_tick(None, None).is_ok());
+    let after = status(&mut s, ID);
+    assert_ne!(after["phase"], "running", "lost monitor ignored by T16: {after}");
+}
+
+// H-P2 / D2: T22 can cancel the receiver after the request was put on the owner queue.
+#[tokio::test(start_paused = true)]
+async fn lost_stop_reply_keeps_monitor_owned_or_aborted() {
+    let (_root, _host, mut s) = setup("custody");
+    let (grant, _) = admit(&mut s, sandbox(ID, Run));
+    let route = bridge(ID);
+    let response = tokio::spawn(std::future::pending());
+    let probe = response.abort_handle();
+    let monitor = crate::openshell_client::WorkerBootstrapMonitor::from_test_task(
+        response, route.task_handle());
+    assert_eq!(s.control.attach_standing_bootstrap(&grant.key, ID, monitor, s.clock.now()),
+        PublicationDecision::Accepted);
+    crate::create_receipt_witness_tests::join_fixture_create(&mut s, grant.key,
+        json!({"state":"created"}), Some(collection_facts("native-a".into())));
+    let release = stop(&mut s);
+    let owner = s.owner_bridge.clone();
+    let stop_key = release.key.clone();
+    let waiting = tokio::spawn(async move {
+        owner.take_standing_bootstrap(release.key, &release.ctx).await
+    });
+    let pending = s.owner_rx.recv().await.unwrap();
+    tokio::time::advance(Duration::from_secs(121)).await;
+    assert!(s.handle_tick(None, None).is_ok());
+    assert!(waiting.await.unwrap().is_none());
+    assert!(s.handle_owner_msg(pending, None, None).is_ok());
+    tokio::task::yield_now().await;
+    let retained = s.control.take_standing_bootstrap_for_attempt(&stop_key);
+    let aborted = probe.is_finished();
+    probe.abort();
+    assert!(retained.is_some() || aborted, "cancelled reply lost the only handle to a live monitor");
+}
+
+// H-P2 / D7. A valid late proof must be preserved until the joined exit.
+// The worker reports no additional conclusion after its response was lost.
+#[tokio::test]
+async fn accepted_late_proof_reaches_join() {
+    let (_root, _host, mut s) = setup("proof");
+    resident(&mut s, "native-a".into());
+    let grant = stop(&mut s);
+    let proof = HostObjectAbsenceProof::ExactStop {
+        incarnation_id: ID.into(), sandbox_id: ID.into(),
+        origin_physical_epoch: EPOCH.into(), observing_physical_epoch: EPOCH.into(),
+        writer_observation: crate::sandbox_worker::stopped_writer_projection(
+            "storage-one", &format!("sha256:{}", "b".repeat(64)), 1),
+        resource_summary: None,
+    };
+    let owner = s.owner_bridge.clone();
+    let spawn = s.attempt_runtime.spawn(grant, Default::default(), move |g, _, _| async move {
+        let accepted = owner.publish_late_evidence(g.key, ID.into(), None, None, Some(proof)).await;
+        assert_eq!(accepted, PublicationDecision::Accepted);
+        AttemptWorkResult::simple(ExecutorOutcome::Unknown {
+            what: "reply lost".into(), inspection: "required".into(), detail: None,
+        }, AttemptResidue::Unknown)
+    });
+    assert!(matches!(spawn, SpawnOutcome::Registered { .. }));
+    let msg = s.owner_rx.recv().await.unwrap();
+    assert!(s.handle_owner_msg(msg, None, None).is_ok());
+    assert_eq!(status(&mut s, ID)["phase"], "releasing");
+    let notice = s.attempt_done_rx.recv().await.unwrap();
+    assert!(matches!(notice.outcome, ExecutorOutcome::Unknown { .. }));
+    assert!(s.handle_attempt_exit(notice, None, None).is_ok());
+    let obj = status(&mut s, ID);
+    assert_eq!(obj["proof"]["kind"], "exact_stop", "owner silently dropped accepted proof: {obj}");
+}
