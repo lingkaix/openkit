@@ -51,7 +51,7 @@ fn spawn_failure(key: AttemptKey) {
 
 fn settlement(store: &SharedReceiptStore, request: &str) {
     let _status = store.lookup_receipt(request);
-    let _finish = SharedReceiptStore::write_settled_async; //~ B08 E0599 write_settled_async
+    let _finish = SharedReceiptStore::write_settled_async; //~ B08 E0624 write_settled_async
 }
 
 fn copy(view: &RevocableView) {

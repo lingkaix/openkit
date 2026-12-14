@@ -601,7 +601,7 @@ async fn docker_first_forward_distinguishes_connection_failure_from_lost_result(
 mod provider {
     use super::*;
     use crate::exec_core::FileStage;
-    use crate::workers::{self, TransferImportFetcher};
+    use crate::workers::TransferImportFetcher;
     use crate::session::RawImportEntry;
 
     use std::io::Write;

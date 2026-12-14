@@ -392,6 +392,7 @@ pub(super) async fn metadata_session(
     let peer = crate::host_u3_cases_b_tests::gateway(&mut host, false).await;
     let mut s = fixture::open_session(dir, &dir.join("receipts"), &host);
     if let Some(monitor) = monitor {
+        let monitor = s.sandbox_deps.vault.store_bootstrap(monitor);
         let (grant, _) = fixture::admit(&mut s, sandbox(ID, Run));
         assert_eq!(
             s.control

@@ -127,7 +127,8 @@ function imports(text) {
 
 const core = new Set([
   'host_control.rs',
-  'host_kernel.rs',
+  'kernel.rs',
+  'capabilities.rs',
   'attempt_runtime.rs',
   'exec_ctx.rs',
   'guarded_mutation.rs',
@@ -141,7 +142,8 @@ function check(pathname, source) {
   const text = production(source);
   const aliases = imports(text);
   const base = file.split('/').at(-1);
-  const owner = base === 'host_control.rs' || base === 'host_kernel.rs';
+  const kernel = pathname === 'exec_core/kernel.rs';
+  const owner = base === 'host_control.rs' || kernel;
   const runtime = base === 'attempt_runtime.rs';
   const epoch = base === 'epoch_coordinator.rs';
   const context = base === 'exec_ctx.rs';
@@ -225,8 +227,8 @@ function check(pathname, source) {
     }
   }
   reject('SC2', /\bstruct\s+AttemptId\s*\(\s*pub\b/g, 'public AttemptId constructor');
-  if (base !== 'host_control.rs')
-    reject('SC2', /\bstruct\s+AttemptId\b/g, 'AttemptId belongs to host_control');
+  if (pathname !== 'exec_core/capabilities.rs')
+    reject('SC2', /\bstruct\s+AttemptId\b/g, 'AttemptId belongs to exec_core/capabilities');
   // SC2. Keep the joined exit private even before a caller uses a new constructor.
   const isNotice = (name) =>
     (aliases.get(name) ?? name)?.split('::').at(-1) === 'AttemptExitNotice';
@@ -292,7 +294,6 @@ function check(pathname, source) {
   // SC2 follows the two dispatch points. A fact message shares step() with
   // AttemptExited, so checking the enclosing function alone is insufficient.
   const dispatch = [];
-  const kernel = base === 'host_kernel.rs';
   const control = base === 'host_control.rs';
   const inArm = (i, event) =>
     dispatch.some(([kind, start, end]) => kind === event && start < i && i < end);
@@ -313,7 +314,7 @@ function check(pathname, source) {
       flag('SC2', i, 'AttemptExitNotice constructor outside attempt_runtime');
     const event =
       /^(?:AttemptRunning|AttemptExited|SpawnFailed|ExecutorRunning|ExecutorFinished)$/.test(name);
-    if (event && /^\s*[\{(]/.test(after) && !/\bstruct\s*$/.test(before)) {
+    if (event && /^\s*[{(]/.test(after) && !/\bstruct\s*$/.test(before)) {
       const openIdx = text.indexOf(after.trimStart()[0], i);
       const close = closing(text, openIdx);
       const following = text.slice(close + 1);
@@ -469,12 +470,12 @@ function check(pathname, source) {
     if (!receipt && /(?:^|::)MutationDisposition$/.test(path) && /^\s*\{/.test(after))
       flag('SC4', i, 'direct mutation disposition');
     if (
-      base !== 'host_kernel.rs' &&
+      !kernel &&
       name === 'DEADLINE_SANDBOX_RELEASE_MS' &&
       !/\bconst\s*$/.test(before) &&
       !/\buse\s+[^;]*$/.test(before)
     ) {
-      flag('SC5', i, 'release deadline belongs to host_kernel');
+      flag('SC5', i, 'release deadline belongs to exec_core/kernel');
     }
     if (/(?:^|::)tokio::process::Command\b/.test(path)) {
       flag('SC7', i, 'tokio::process::Command bypasses ExecCtx::spawn_pgid');
@@ -562,6 +563,27 @@ const samples = [
   ],
   [
     'SC1',
+    'exec_core/kernel.rs',
+    'async fn decide() {}',
+    'session/kernel.rs',
+    'async fn observe() {}',
+  ],
+  [
+    'SC2',
+    'session/capabilities.rs',
+    'struct AttemptId(u64);',
+    'exec_core/capabilities.rs',
+    'pub(crate) struct AttemptId(u64);',
+  ],
+  [
+    'SC2',
+    'exec_core/capabilities.rs',
+    'pub(crate) struct AttemptId(pub(crate) u64);',
+    'exec_core/capabilities.rs',
+    'impl AttemptId { fn as_u64(&self) -> u64 { self.0 } }',
+  ],
+  [
+    'SC1',
     'host_control.rs',
     'use std::sync::{RwLock as Lock}; fn step() { Lock::new(1); }',
     'host_control.rs',
@@ -619,21 +641,21 @@ const samples = [
   ],
   [
     'SC2',
-    'host_kernel.rs',
+    'exec_core/kernel.rs',
     'fn forget_object() { self.release_transient_pools\n(id); }',
-    'host_kernel.rs',
+    'exec_core/kernel.rs',
     'fn handle_executor_finished() { self.release_transient_pools(id); }',
   ],
   [
     'SC2',
-    'host_kernel.rs',
+    'exec_core/kernel.rs',
     'fn decide() { match e { KernelEvent::Progress {..} => { self.handle_executor_running(id); } } }',
-    'host_kernel.rs',
+    'exec_core/kernel.rs',
     'fn decide() { match e { KernelEvent::ExecutorRunning {..} => { self.handle_executor_running(id); } } } fn handle_executor_running() { self.release_transient_pools(id); }',
   ],
   [
     'SC2',
-    'host_kernel.rs',
+    'exec_core/kernel.rs',
     'fn attach() { obj.phase = ObjectPhaseState::Running { facts }; }',
     'worker.rs',
     'fn mark_running() { send(OwnerControlMsg::MarkRunning {}); send(ControlEvent::AttemptRunning {}); }',
@@ -727,7 +749,7 @@ const samples = [
     'SC5',
     'host_control.rs',
     'fn stop() { now.saturating_add(DEADLINE_SANDBOX_RELEASE_MS); }',
-    'host_kernel.rs',
+    'exec_core/kernel.rs',
     'fn stop() { now.saturating_add(DEADLINE_SANDBOX_RELEASE_MS); }',
   ],
   [
