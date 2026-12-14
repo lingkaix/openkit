@@ -5091,7 +5091,7 @@ mod tests {
         // The failure branch awaits the same coordinator before returning.
         let main_src = include_str!("../main.rs");
         let driver = main_src
-            .split_once("async fn drive_while<")
+            .split_once("async fn await_io_result<")
             .unwrap()
             .1
             .split_once("fn drain_object_events(")

@@ -1128,32 +1128,52 @@ impl SessionControlLoop {
     }
 }
 
-/// Interruption returned when `SessionControlLoop::drive_while` observes an Epoch or control fault.
+/// Interruption returned when `SessionControlLoop::await_io_result` observes an Epoch,
+/// connection-close, or control fault (U8).
 enum DriveInterrupt {
     MemberFailed,
+    ConnectionClosed(OuterSessionFailure),
     ControlFailure(OuterSessionFailure),
 }
 
 impl SessionControlLoop {
-    /// Drives `owner_rx`, `attempt_done_rx`, and `review_tick` continuously while `fut` runs
-    /// off the control loop (H-P6: single resident driver across connect, reconnect, census,
-    /// handshake, readiness commit, and object exchange).
-    async fn drive_while<Fut, T>(
+    /// Receives one bounded off-driver task result (`oneshot::Receiver<T>`) while continuously
+    /// servicing receipt index updates, owner publications, attempt exits, and review ticks (U8).
+    ///
+    /// Never polls an I/O future on the driver task; every session I/O operation (connect,
+    /// census, handshake/establish, readiness write, object exchange, close watch) runs on its
+    /// own spawned task and posts a bounded result here.
+    async fn await_io_result<T>(
         &mut self,
         member_failure: &MemberFailureSignal,
         authority: Option<&str>,
         sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
-        fut: Fut,
-    ) -> Result<(T, bool), DriveInterrupt>
-    where
-        Fut: Future<Output = T>,
-    {
-        tokio::pin!(fut);
+        mut close_rx: Option<&mut tokio::sync::oneshot::Receiver<OuterSessionFailure>>,
+        mut rx: tokio::sync::oneshot::Receiver<T>,
+    ) -> Result<(T, bool), DriveInterrupt> {
         let mut should_exchange = false;
         loop {
             tokio::select! {
                 biased;
                 () = member_failure.cancelled() => return Err(DriveInterrupt::MemberFailed),
+                closed = async {
+                    match close_rx.as_mut() {
+                        Some(rx) => rx.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let failure = match closed {
+                        Ok(failure) => failure,
+                        Err(_) => OuterSessionFailure::reconnect(
+                            OuterSessionStage::Connect,
+                            OuterSessionOperation::None,
+                            None,
+                            "outer-session physical connection closed",
+                            None,
+                        ),
+                    };
+                    return Err(DriveInterrupt::ConnectionClosed(failure));
+                }
                 Some(snap) = self.driver_index_rx.recv() => {
                     self.control.update_receipt_index(snap);
                 }
@@ -1175,7 +1195,20 @@ impl SessionControlLoop {
                         Err(failure) => return Err(DriveInterrupt::ControlFailure(failure)),
                     }
                 }
-                res = &mut fut => return Ok((res, should_exchange)),
+                res = &mut rx => match res {
+                    Ok(value) => return Ok((value, should_exchange)),
+                    Err(_) => {
+                        return Err(DriveInterrupt::ControlFailure(
+                            OuterSessionFailure::reconnect(
+                                OuterSessionStage::Poll,
+                                OuterSessionOperation::None,
+                                None,
+                                "outer-session task closed without result",
+                                None,
+                            ),
+                        ));
+                    }
+                },
             }
         }
     }
@@ -1219,22 +1252,30 @@ async fn run_object_exchange(
     session_loop.control.note_exchange_sent(now_ms);
     let worker_sender = established.sender.clone();
     let mut exchange_sender = established.sender.clone();
-    let exchange_or_close = async {
-        let exchange_fut =
-            session::exchange_objects(authority, &mut exchange_sender, &inventory);
-        tokio::pin!(exchange_fut);
-        tokio::select! {
-            biased;
-            res = &mut exchange_fut => res,
-            closed = established.wait_closed() => Err(closed),
-        }
-    };
-    let (exchanged, mut should_exchange) = match session_loop
-        .drive_while(
+    let authority_owned = authority.to_owned();
+    let mf = member_failure.clone();
+    let (ex_tx, ex_rx) = tokio::sync::oneshot::channel();
+    let _exchange_task = exec_core::spawn_epoch_standing_task("session.exchange", async move {
+        #[cfg(test)]
+        exec_core::test_points::record_exchange_task_id();
+        let res = session::scope_member_failure(
+            mf,
+            Box::pin(session::exchange_objects(
+                &authority_owned,
+                &mut exchange_sender,
+                &inventory,
+            )),
+        )
+        .await;
+        let _ = ex_tx.send((generation, res));
+    });
+    let ((result_gen, exchanged), mut should_exchange) = match session_loop
+        .await_io_result(
             member_failure,
             Some(authority),
             Some(&worker_sender),
-            exchange_or_close,
+            Some(established.close_rx_mut()),
+            ex_rx,
         )
         .await
     {
@@ -1252,10 +1293,16 @@ async fn run_object_exchange(
                 fault,
             ));
         }
+        Err(DriveInterrupt::ConnectionClosed(closed)) => {
+            return Err(closed.with_reconnect_after(Some(generation)));
+        }
         Err(DriveInterrupt::ControlFailure(failure)) => {
             return Err(failure.with_reconnect_after(Some(generation)));
         }
     };
+    if result_gen != generation {
+        return Ok(should_exchange);
+    }
     match exchanged {
         Ok((desired, canonical_bytes)) => {
             let actions = session_loop.control.step(
@@ -1292,6 +1339,8 @@ async fn run_sessions(
     mut fence_started: Option<SystemTime>,
     initial_startup_deadline: tokio::time::Instant,
 ) -> Result<(), NanoHostRunFailure> {
+    #[cfg(test)]
+    exec_core::test_points::record_driver_task_id();
     // r15: advertise the same two slots that Create admits on this Epoch.
     coordinator.set_max_slots(2);
     let physical_epoch = coordinator.physical_epoch().to_string();
@@ -1357,11 +1406,10 @@ async fn run_sessions(
             session::select_and_present_credential(&slot_paths, &sel_ctx)
         });
         let presentation = match session_loop
-            .drive_while(&member_failure, None, None, cred_rx)
+            .await_io_result(&member_failure, None, None, None, cred_rx)
             .await
         {
-            Ok((Ok(pres), _)) => pres,
-            Ok((Err(_), _)) => session::CredentialPresentationOutcome::NonReady,
+            Ok((pres, _)) => pres,
             Err(DriveInterrupt::MemberFailed) => {
                 let fault = coordinator.lock().await.wait().await;
                 let _ = session_loop.control.close_epoch("nanohost epoch member failed");
@@ -1371,7 +1419,8 @@ async fn run_sessions(
                 )
                 .into());
             }
-            Err(DriveInterrupt::ControlFailure(failure)) => {
+            Err(DriveInterrupt::ConnectionClosed(failure))
+            | Err(DriveInterrupt::ControlFailure(failure)) => {
                 if initial_startup_deadline.is_some() {
                     coordinator.lock().await.invalidate_startup();
                 } else {
@@ -1389,13 +1438,23 @@ async fn run_sessions(
                 coordinator.lock().await.invalidate_startup();
                 return Err(terminal_connect("outer-session startup hard bound exceeded").into());
             }
-            let connect_fut = session::connect_verified_session_transport(
-                &session_inputs.rendezvous_url,
-                &session_inputs.transport,
-                startup_deadline,
-            );
+            let connect_url = session_inputs.rendezvous_url.clone();
+            let connect_transport = session_inputs.transport.clone();
+            let (conn_tx, conn_rx) = tokio::sync::oneshot::channel();
+            let _connect_task =
+                exec_core::spawn_epoch_standing_task("session.connect", async move {
+                    #[cfg(test)]
+                    exec_core::test_points::record_connect_task_id();
+                    let res = session::connect_verified_session_transport(
+                        &connect_url,
+                        &connect_transport,
+                        startup_deadline,
+                    )
+                    .await;
+                    let _ = conn_tx.send(res);
+                });
             let (connected, _) = match session_loop
-                .drive_while(&member_failure, None, None, connect_fut)
+                .await_io_result(&member_failure, None, None, None, conn_rx)
                 .await
             {
                 Ok(pair) => pair,
@@ -1408,7 +1467,8 @@ async fn run_sessions(
                     )
                     .into());
                 }
-                Err(DriveInterrupt::ControlFailure(failure)) => {
+                Err(DriveInterrupt::ConnectionClosed(failure))
+                | Err(DriveInterrupt::ControlFailure(failure)) => {
                     if initial_startup_deadline.is_some() {
                         coordinator.lock().await.invalidate_startup();
                     } else {
@@ -1447,13 +1507,14 @@ async fn run_sessions(
                     };
                     let retry_bound =
                         exec_core::ExecDeadline::from_std_deadline(retry_deadline.into_std());
+                    let (backoff_tx, backoff_rx) = tokio::sync::oneshot::channel();
+                    let _backoff_task =
+                        exec_core::spawn_epoch_standing_task("session.retry_backoff", async move {
+                            let _ = retry_bound.wait_until_aborted().await;
+                            let _ = backoff_tx.send(());
+                        });
                     match session_loop
-                        .drive_while(
-                            &member_failure,
-                            None,
-                            None,
-                            retry_bound.wait_until_aborted(),
-                        )
+                        .await_io_result(&member_failure, None, None, None, backoff_rx)
                         .await
                     {
                         Ok(_) => {}
@@ -1466,7 +1527,8 @@ async fn run_sessions(
                             )
                             .into());
                         }
-                        Err(DriveInterrupt::ControlFailure(failure)) => {
+                        Err(DriveInterrupt::ConnectionClosed(failure))
+                        | Err(DriveInterrupt::ControlFailure(failure)) => {
                             if initial_startup_deadline.is_some() {
                                 coordinator.lock().await.invalidate_startup();
                             } else {
@@ -1502,12 +1564,21 @@ async fn run_sessions(
                     Err(reason) => Err(reason),
                     Ok(None) => Ok(()),
                     Ok(Some(input)) => {
-                        let readiness_fut = EpochCoordinator::execute_readiness_check_shared(
-                            input,
-                            shared_receipts.clone(),
+                        let receipts_for_check = shared_receipts.clone();
+                        let (rc_tx, rc_rx) = tokio::sync::oneshot::channel();
+                        let _readiness_task = exec_core::spawn_epoch_standing_task(
+                            "session.readiness_census",
+                            async move {
+                                let res = EpochCoordinator::execute_readiness_check_shared(
+                                    input,
+                                    receipts_for_check,
+                                )
+                                .await;
+                                let _ = rc_tx.send(res);
+                            },
                         );
                         let checked = match session_loop
-                            .drive_while(&member_failure, None, None, readiness_fut)
+                            .await_io_result(&member_failure, None, None, None, rc_rx)
                             .await
                         {
                             Ok((res, _)) => res,
@@ -1516,7 +1587,8 @@ async fn run_sessions(
                                 let _ = session_loop.control.close_epoch("nanohost epoch member failed");
                                 return Err(attach_member_failure(readiness_member_failure(), fault));
                             }
-                            Err(DriveInterrupt::ControlFailure(failure)) => {
+                            Err(DriveInterrupt::ConnectionClosed(failure))
+                            | Err(DriveInterrupt::ControlFailure(failure)) => {
                                 return Err(failure.with_reconnect_after(reconnect_after));
                             }
                         };
@@ -1569,45 +1641,63 @@ async fn run_sessions(
                     session_loop.clock.now(),
                 );
 
-                // H-P6: HTTP/2 handshake, admission, and readiness HTTP run as an independent I/O
-                // future while the resident driver continuously services exits, ticks, and owner events.
-                let establish_fut = session::establish_outer_session(
-                    io,
-                    &session_inputs.rendezvous_url,
-                    &selection_context,
-                    &presentation,
-                    reconnect_after,
-                    (
-                        &physical_epoch,
-                        &receipt_store_id,
-                        startup_deadline,
-                        inspection_state.clone(),
-                        move || {
-                            let Some(started) = readiness_fence else {
-                                return Ok(None);
-                            };
-                            SystemTime::now()
-                                .duration_since(started)
-                                .ok()
-                                .filter(|elapsed| measure_fence_to_ready(*elapsed, true).ready)
-                                .and_then(|elapsed| REBUILD_HARD_LIMIT.checked_sub(elapsed))
-                                .and_then(|remaining| {
-                                    tokio::time::Instant::now().checked_add(remaining)
-                                })
-                                .map(Some)
-                                .ok_or_else(|| {
-                                    OuterSessionFailure::terminal(
-                                        OuterSessionStage::Readiness,
-                                        OuterSessionOperation::None,
-                                        None,
-                                        "epoch rebuild hard bound exceeded",
-                                    )
-                                })
-                        },
-                    ),
-                );
+                // U8: HTTP/2 handshake, admission, and readiness HTTP run on an independent spawned
+                // task while the driver loop only receives bounded results.
+                let hs_url = session_inputs.rendezvous_url.clone();
+                let hs_sel = selection_context.clone();
+                let hs_pres = presentation.clone();
+                let hs_epoch = physical_epoch.clone();
+                let hs_store_id = receipt_store_id.clone();
+                let hs_insp = inspection_state.clone();
+                let hs_mf = member_failure.clone();
+                let (hs_tx, hs_rx) = tokio::sync::oneshot::channel();
+                let _handshake_task =
+                    exec_core::spawn_epoch_standing_task("session.handshake", async move {
+                        #[cfg(test)]
+                        exec_core::test_points::record_handshake_task_id();
+                        let res = session::scope_member_failure(
+                            hs_mf,
+                            Box::pin(session::establish_outer_session(
+                                io,
+                                &hs_url,
+                                &hs_sel,
+                                &hs_pres,
+                                reconnect_after,
+                                (
+                                    &hs_epoch,
+                                    &hs_store_id,
+                                    startup_deadline,
+                                    hs_insp,
+                                    move || {
+                                        let Some(started) = readiness_fence else {
+                                            return Ok(None);
+                                        };
+                                        SystemTime::now()
+                                            .duration_since(started)
+                                            .ok()
+                                            .filter(|elapsed| measure_fence_to_ready(*elapsed, true).ready)
+                                            .and_then(|elapsed| REBUILD_HARD_LIMIT.checked_sub(elapsed))
+                                            .and_then(|remaining| {
+                                                tokio::time::Instant::now().checked_add(remaining)
+                                            })
+                                            .map(Some)
+                                            .ok_or_else(|| {
+                                                OuterSessionFailure::terminal(
+                                                    OuterSessionStage::Readiness,
+                                                    OuterSessionOperation::None,
+                                                    None,
+                                                    "epoch rebuild hard bound exceeded",
+                                                )
+                                            })
+                                    },
+                                ),
+                            )),
+                        )
+                        .await;
+                        let _ = hs_tx.send(res);
+                    });
                 let mut established = match session_loop
-                    .drive_while(&member_failure, None, None, establish_fut)
+                    .await_io_result(&member_failure, None, None, None, hs_rx)
                     .await
                 {
                     Ok((res, _)) => res?,
@@ -1619,18 +1709,24 @@ async fn run_sessions(
                             fault,
                         ));
                     }
-                    Err(DriveInterrupt::ControlFailure(failure)) => {
+                    Err(DriveInterrupt::ConnectionClosed(failure))
+                    | Err(DriveInterrupt::ControlFailure(failure)) => {
                         return Err(failure.with_reconnect_after(reconnect_after));
                     }
                 };
                 let generation = established.generation;
                 let authority = session_inputs.rendezvous_url.as_str();
 
-                // H-P6: record_readiness runs on ReceiptStore's dedicated writer thread while the
-                // resident driver keeps servicing exits and timers.
-                let readiness_write_fut = shared_receipts.record_readiness_async(generation);
+                // U8: record_readiness runs on ReceiptStore's dedicated writer thread, awaited off-driver.
+                let receipts_for_ready = shared_receipts.clone();
+                let (rw_tx, rw_rx) = tokio::sync::oneshot::channel();
+                let _rw_task =
+                    exec_core::spawn_epoch_standing_task("session.readiness_write", async move {
+                        let res = receipts_for_ready.record_readiness_async(generation).await;
+                        let _ = rw_tx.send(res);
+                    });
                 match session_loop
-                    .drive_while(&member_failure, None, None, readiness_write_fut)
+                    .await_io_result(&member_failure, None, None, None, rw_rx)
                     .await
                 {
                     Ok((Ok(()), _)) => {}
@@ -1651,7 +1747,8 @@ async fn run_sessions(
                             fault,
                         ));
                     }
-                    Err(DriveInterrupt::ControlFailure(failure)) => {
+                    Err(DriveInterrupt::ConnectionClosed(failure))
+                    | Err(DriveInterrupt::ControlFailure(failure)) => {
                         return Err(failure.with_reconnect_after(Some(generation)));
                     }
                 }
@@ -1741,21 +1838,18 @@ async fn run_sessions(
                     }
                 });
                 match session_loop
-                    .drive_while(&member_failure, None, None, commit_rx)
+                    .await_io_result(&member_failure, None, None, None, commit_rx)
                     .await
                 {
-                    Ok((Ok(Ok(())), _)) => {
+                    Ok((Ok(()), _)) => {
                         fence_started = None;
                         initial_startup_deadline = None;
                     }
-                    Ok((Ok(Err((err, maybe_proof))), _)) => {
+                    Ok((Err((err, maybe_proof)), _)) => {
                         if let Some(proof) = maybe_proof {
                             coordinator.lock().await.restore_renewed_writer_proof(proof);
                         }
                         return Err(err.with_reconnect_after(Some(generation)));
-                    }
-                    Ok((Err(_), _)) => {
-                        return Err(readiness_member_failure().with_reconnect_after(Some(generation)));
                     }
                     Err(DriveInterrupt::MemberFailed) => {
                         let fault = coordinator.lock().await.wait().await;
@@ -1765,7 +1859,8 @@ async fn run_sessions(
                             fault,
                         ));
                     }
-                    Err(DriveInterrupt::ControlFailure(failure)) => {
+                    Err(DriveInterrupt::ConnectionClosed(failure))
+                    | Err(DriveInterrupt::ControlFailure(failure)) => {
                         return Err(failure.with_reconnect_after(Some(generation)));
                     }
                 }
@@ -1916,13 +2011,16 @@ async fn run_sessions(
                     let reconnect_bound = exec_core::ExecDeadline::from_std_deadline(
                         (tokio::time::Instant::now() + OUTER_SESSION_RECONNECT_DELAY).into_std(),
                     );
+                    let (rb_tx, rb_rx) = tokio::sync::oneshot::channel();
+                    let _rb_task = exec_core::spawn_epoch_standing_task(
+                        "session.reconnect_backoff",
+                        async move {
+                            let _ = reconnect_bound.wait_until_aborted().await;
+                            let _ = rb_tx.send(());
+                        },
+                    );
                     match session_loop
-                        .drive_while(
-                            &member_failure,
-                            None,
-                            None,
-                            reconnect_bound.wait_until_aborted(),
-                        )
+                        .await_io_result(&member_failure, None, None, None, rb_rx)
                         .await
                     {
                         Ok(_) => {}
@@ -1937,7 +2035,8 @@ async fn run_sessions(
                             .with_reconnect_after(reconnect_after)
                             .into());
                         }
-                        Err(DriveInterrupt::ControlFailure(failure)) => {
+                        Err(DriveInterrupt::ConnectionClosed(failure))
+                        | Err(DriveInterrupt::ControlFailure(failure)) => {
                             if initial_startup_deadline.is_some() {
                                 coordinator.lock().await.invalidate_startup();
                             } else {
