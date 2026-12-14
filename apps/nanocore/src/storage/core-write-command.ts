@@ -15,7 +15,9 @@ import type { CoreWriteOriginalKey } from './core-write-original-key.js';
 import {
   type HostAuthorityWriteFamily,
   type HostTenureBinding,
+  isHostAuthorityWriteFamily,
   requiresCurrentReadyTenure,
+  resolveHostAuthorityWriteFamily,
 } from './core-write-tenure.js';
 import {
   type AbsoluteMonotonicDeadline,
@@ -23,6 +25,22 @@ import {
   narrowDeadline,
   nowMonotonicMs,
 } from './core-write-time.js';
+
+// Built-in unforgeable intrinsic prototype getters captured once at module load (A8).
+const arrayBufferByteLengthGetter = Object.getOwnPropertyDescriptor(
+  ArrayBuffer.prototype,
+  'byteLength'
+)!.get!;
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype) as object;
+const typedArrayBufferGetter = Object.getOwnPropertyDescriptor(typedArrayPrototype, 'buffer')!.get!;
+const typedArrayByteOffsetGetter = Object.getOwnPropertyDescriptor(
+  typedArrayPrototype,
+  'byteOffset'
+)!.get!;
+const typedArrayByteLengthGetter = Object.getOwnPropertyDescriptor(
+  typedArrayPrototype,
+  'byteLength'
+)!.get!;
 
 /** Top-level command classes accepted by the off-Main owner worker FIFO (W1, W3, W6). */
 export type CoreWriteCommandClass = 'write' | 'read' | 'lifecycle-barrier';
@@ -153,29 +171,41 @@ export interface OriginalSlotContinuation {
 }
 
 /**
- * Immutable public placeholder for copied byte buffers inside `FrozenCoreWriteCommand.payload` (A8).
- * Actual private `Uint8Array` bytes are owned exclusively by `core-write-command.ts` and extracted only
- * via `projectFrozenCommandPayloadCopy` for worker transfer so callers cannot mutate the posted bytes after freeze.
+ * Immutable public placeholder for copied binary buffers inside `FrozenCoreWriteCommand.payload` (A8, A15).
+ * Preserves the exact original binary kind (`'arraybuffer' | 'uint8array'`). Actual private bytes live
+ * out-of-band in `core-write-command.ts` and are extracted only via `projectFrozenCommandPayloadCopy`.
  */
 export interface FrozenBytesSummary {
   readonly __frozenBytes: true;
+  readonly binaryKind: 'arraybuffer' | 'uint8array';
   readonly byteLength: number;
   readonly sha256: string;
 }
 
+/** Publicly exposed frozen payload projection mapping `ArrayBuffer | Uint8Array` to `FrozenBytesSummary` (A15). */
+export type FrozenPublicPayload<T> = T extends ArrayBuffer | Uint8Array
+  ? FrozenBytesSummary
+  : T extends readonly (infer U)[]
+    ? readonly FrozenPublicPayload<U>[]
+    : T extends Record<string, unknown>
+      ? { readonly [K in keyof T]: FrozenPublicPayload<T[K]> }
+      : T;
+
 /**
- * Immutable, deeply frozen plain-data command produced exclusively by `freezeCoreWriteCommand` (W1, D1-W1, A8).
+ * Immutable, deeply frozen plain-data command produced exclusively by `freezeCoreWriteCommand` (W1, D1-W1, A8, A11, A15).
  * Contains zero functions, accessors, proxies, `AbortSignal` instances, or mutable byte views.
  * Constructor identity is tracked in a Main-local `WeakSet` (not a copyable property).
  */
 export interface FrozenCoreWriteCommand<
   Family extends CoreWriteFamily = CoreWriteFamily,
   Payload = unknown,
-  Operation extends string = ControlWorkerCommand['operation'] | HostAuthorityWriteFamily,
+  Operation extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
 > {
   readonly commandClass: 'write';
   readonly family: Family;
   readonly operation: Operation;
+  /** Uniquely derived Host-authority predicate key from the real operation + subkind, or `null` for non-Host writes (A11). */
+  readonly hostAuthorityFamily: HostAuthorityWriteFamily | null;
   readonly commandId: number;
   readonly databaseKey: string;
   readonly owner: CoreWriteOwnerRef;
@@ -186,18 +216,18 @@ export interface FrozenCoreWriteCommand<
   readonly decisionCell: DecisionCellRef;
   readonly stagePlan: MultiStageDecisionPlan | null;
   readonly continuation: OriginalSlotContinuation | null;
-  /** Publicly inspectable frozen summary view (byte buffers appear as immutable `FrozenBytesSummary`). */
-  readonly payload: Readonly<Payload>;
+  /** Publicly inspectable frozen summary view (binary fields accurately typed as `FrozenBytesSummary`). */
+  readonly payload: FrozenPublicPayload<Payload>;
 }
 
-/** Input accepted by the sole entry constructor `freezeCoreWriteCommand` (W1, D1-W1, A3, A8, A11). */
+/** Input accepted by the sole entry constructor `freezeCoreWriteCommand` (W1, D1-W1, A3, A8-A11, A14-A15). */
 export interface FreezeCoreWriteCommandInput<
   Family extends CoreWriteFamily = CoreWriteFamily,
   Payload = unknown,
-  Operation extends string = ControlWorkerCommand['operation'] | HostAuthorityWriteFamily,
+  Operation extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
 > {
   readonly family: Family;
-  /** Real storage operation or Host-authority sub-operation (checked against `HOST_AUTHORITY_OPERATION_DISCIPLINE`). */
+  /** Real `ControlWorkerCommand['operation']` from `control-store-worker-protocol.ts` (A11). */
   readonly operation: Operation;
   readonly commandId: number;
   readonly owner: CoreWriteOwnerRef;
@@ -214,16 +244,16 @@ export interface FreezeCoreWriteCommandInput<
   readonly liveControl?: CoreWriteLiveControl | undefined;
 }
 
-interface FreezeBudgetState {
+/** Single cumulative budget shared across ALL metadata and payload in one command freeze (A9). */
+interface FreezeBudgetCounters {
   keysVisited: number;
   bytesVisited: number;
-  readonly seen: Set<object>;
 }
 
 /** Main-local constructor identity table; spread copies and structured clones are NOT members (A2, A8). */
 const MINTED_FROZEN_COMMANDS = new WeakSet<object>();
 
-/** Private owned deep payload (with private `Uint8Array` copies) inaccessible for mutation via public properties (A8). */
+/** Private owned deep payload (preserving `ArrayBuffer` vs `Uint8Array`) inaccessible via public properties (A8, A15). */
 const PRIVATE_FROZEN_PAYLOADS = new WeakMap<object, unknown>();
 
 function isPlainObjectPrototype(value: object): boolean {
@@ -231,9 +261,13 @@ function isPlainObjectPrototype(value: object): boolean {
   return proto === Object.prototype || proto === null;
 }
 
-function chargeBytes(state: FreezeBudgetState, delta: number, caps: CoreWriteEntryCaps): void {
-  state.bytesVisited += delta;
-  if (state.bytesVisited > caps.maxTotalBytes) {
+function chargeBytes(
+  counters: FreezeBudgetCounters,
+  delta: number,
+  caps: CoreWriteEntryCaps
+): void {
+  counters.bytesVisited += delta;
+  if (counters.bytesVisited > caps.maxTotalBytes) {
     throw new CoreWriteEntryError('cap_exceeded', 'Command payload exceeded maxTotalBytes.');
   }
 }
@@ -311,25 +345,109 @@ function resolveValidatedCaps(rawCaps: unknown): CoreWriteEntryCaps {
   return Object.freeze(resolved);
 }
 
-function assertNotSharedBuffer(buffer: ArrayBufferLike): void {
-  if (typeof SharedArrayBuffer !== 'undefined' && buffer instanceof SharedArrayBuffer) {
+interface ClonedPair {
+  readonly privateValue: unknown;
+  readonly publicValue: unknown;
+}
+
+/**
+ * Copies a genuine `ArrayBuffer` using intrinsic prototype getters and byte-by-byte Uint8Array copy (never `ab.slice()`).
+ * Rejects any custom own properties, accessors, methods, or subclasses on the `ArrayBuffer` (A8, A15).
+ */
+function copyGenuineArrayBuffer(
+  value: ArrayBuffer,
+  caps: CoreWriteEntryCaps,
+  counters: FreezeBudgetCounters
+): ClonedPair {
+  if (Object.getPrototypeOf(value) !== ArrayBuffer.prototype || Reflect.ownKeys(value).length > 0) {
+    throw new CoreWriteEntryError(
+      'accessor_or_proxy',
+      'Custom properties, accessors, or overridden methods on ArrayBuffer are refused at command entry.'
+    );
+  }
+  const byteLength = arrayBufferByteLengthGetter.call(value) as number;
+  if (byteLength > caps.maxByteLength) {
+    throw new CoreWriteEntryError(
+      'cap_exceeded',
+      'ArrayBuffer exceeded maxByteLength before copy.'
+    );
+  }
+  chargeBytes(counters, byteLength + 16, caps);
+  const privateAb = new ArrayBuffer(byteLength);
+  const dstView = new Uint8Array(privateAb);
+  dstView.set(new Uint8Array(value, 0, byteLength));
+  const summary: FrozenBytesSummary = Object.freeze({
+    __frozenBytes: true,
+    binaryKind: 'arraybuffer',
+    byteLength,
+    sha256: createHash('sha256').update(dstView).digest('hex'),
+  });
+  return { privateValue: privateAb, publicValue: summary };
+}
+
+/**
+ * Copies a genuine `Uint8Array` (or Node `Buffer`) using intrinsic prototype getters without invoking user getters.
+ * Rejects custom own properties/accessors/methods on the view or its backing `ArrayBuffer`, and rejects `SharedArrayBuffer` (A8, A15).
+ */
+function copyGenuineUint8Array(
+  value: Uint8Array,
+  caps: CoreWriteEntryCaps,
+  counters: FreezeBudgetCounters
+): ClonedPair {
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Uint8Array.prototype && proto !== Buffer.prototype) {
+    throw new CoreWriteEntryError(
+      'accessor_or_proxy',
+      'Subclassed Uint8Array views are refused at command entry.'
+    );
+  }
+  const backingBuffer = typedArrayBufferGetter.call(value) as ArrayBufferLike;
+  if (types.isSharedArrayBuffer(backingBuffer)) {
     throw new CoreWriteEntryError(
       'shared_mutable_body',
       'Shared mutable SharedArrayBuffer views are refused at command entry.'
     );
   }
-}
-
-interface ClonedPair {
-  readonly privateValue: unknown;
-  readonly publicValue: unknown;
+  if (
+    !types.isArrayBuffer(backingBuffer) ||
+    Object.getPrototypeOf(backingBuffer) !== ArrayBuffer.prototype ||
+    Reflect.ownKeys(backingBuffer).length > 0
+  ) {
+    throw new CoreWriteEntryError(
+      'accessor_or_proxy',
+      'Tampered backing ArrayBuffer is refused at command entry.'
+    );
+  }
+  const byteOffset = typedArrayByteOffsetGetter.call(value) as number;
+  const byteLength = typedArrayByteLengthGetter.call(value) as number;
+  // Genuine Uint8Array own keys are strictly its `byteLength` integer indices; any custom property/getter/method increases ownKeys.length.
+  if (Reflect.ownKeys(value).length !== byteLength) {
+    throw new CoreWriteEntryError(
+      'accessor_or_proxy',
+      'Custom properties, accessors, or methods on Uint8Array are refused at command entry.'
+    );
+  }
+  if (byteLength > caps.maxByteLength) {
+    throw new CoreWriteEntryError('cap_exceeded', 'Uint8Array exceeded maxByteLength before copy.');
+  }
+  chargeBytes(counters, byteLength + 16, caps);
+  const privateCopy = new Uint8Array(byteLength);
+  privateCopy.set(new Uint8Array(backingBuffer, byteOffset, byteLength));
+  const summary: FrozenBytesSummary = Object.freeze({
+    __frozenBytes: true,
+    binaryKind: 'uint8array',
+    byteLength,
+    sha256: createHash('sha256').update(privateCopy).digest('hex'),
+  });
+  return { privateValue: privateCopy, publicValue: summary };
 }
 
 function cloneAndFreezePlainValue(
   value: unknown,
   depth: number,
   caps: CoreWriteEntryCaps,
-  state: FreezeBudgetState
+  counters: FreezeBudgetCounters,
+  seen: Set<object>
 ): ClonedPair {
   if (depth > caps.maxDepth) {
     throw new CoreWriteEntryError(
@@ -338,7 +456,7 @@ function cloneAndFreezePlainValue(
     );
   }
   if (value === null || value === undefined || typeof value === 'boolean') {
-    chargeBytes(state, 4, caps);
+    chargeBytes(counters, 4, caps);
     return { privateValue: value, publicValue: value };
   }
   if (typeof value === 'number') {
@@ -348,7 +466,7 @@ function cloneAndFreezePlainValue(
         'Non-finite numbers are refused at command entry.'
       );
     }
-    chargeBytes(state, 8, caps);
+    chargeBytes(counters, 8, caps);
     return { privateValue: value, publicValue: value };
   }
   if (typeof value === 'string') {
@@ -359,12 +477,12 @@ function cloneAndFreezePlainValue(
         'String field exceeded maxStringBytes before copy.'
       );
     }
-    chargeBytes(state, byteLength + 4, caps);
+    chargeBytes(counters, byteLength + 4, caps);
     return { privateValue: value, publicValue: value };
   }
   if (typeof value === 'bigint') {
     const byteCost = 16 + Math.ceil(value.toString(16).length / 2);
-    chargeBytes(state, byteCost, caps);
+    chargeBytes(counters, byteCost, caps);
     return { privateValue: value, publicValue: value };
   }
   if (typeof value === 'function' || typeof value === 'symbol') {
@@ -382,70 +500,39 @@ function cloneAndFreezePlainValue(
       'Proxy objects are refused at command entry.'
     );
   }
-  if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) {
+  if (types.isSharedArrayBuffer(value)) {
     throw new CoreWriteEntryError(
       'shared_mutable_body',
       'SharedArrayBuffer is refused inside command payloads.'
     );
   }
-
-  // Strictly accept only ArrayBuffer and Uint8Array; refuse multi-byte TypedArrays (Uint16Array, DataView, etc.) so runtime types never silently mutate (A8).
-  if (value instanceof ArrayBuffer) {
-    if (value.byteLength > caps.maxByteLength) {
-      throw new CoreWriteEntryError(
-        'cap_exceeded',
-        'ArrayBuffer exceeded maxByteLength before copy.'
-      );
-    }
-    chargeBytes(state, value.byteLength + 16, caps);
-    const privateCopy = new Uint8Array(value.slice(0));
-    const summary: FrozenBytesSummary = Object.freeze({
-      __frozenBytes: true,
-      byteLength: privateCopy.byteLength,
-      sha256: createHash('sha256').update(privateCopy).digest('hex'),
-    });
-    return { privateValue: privateCopy, publicValue: summary };
+  if (types.isArrayBuffer(value)) {
+    return copyGenuineArrayBuffer(value, caps, counters);
   }
   if (ArrayBuffer.isView(value)) {
-    assertNotSharedBuffer(value.buffer);
-    if (!(value instanceof Uint8Array)) {
+    if (!types.isUint8Array(value)) {
       throw new CoreWriteEntryError(
         'forbidden_value',
         `Unsupported typed-array view "${value.constructor.name}"; only Uint8Array and ArrayBuffer are accepted.`
       );
     }
-    if (value.byteLength > caps.maxByteLength) {
-      throw new CoreWriteEntryError(
-        'cap_exceeded',
-        'Uint8Array exceeded maxByteLength before copy.'
-      );
-    }
-    chargeBytes(state, value.byteLength + 16, caps);
-    const privateCopy = new Uint8Array(value.byteLength);
-    privateCopy.set(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
-    const summary: FrozenBytesSummary = Object.freeze({
-      __frozenBytes: true,
-      byteLength: privateCopy.byteLength,
-      sha256: createHash('sha256').update(privateCopy).digest('hex'),
-    });
-    return { privateValue: privateCopy, publicValue: summary };
+    return copyGenuineUint8Array(value, caps, counters);
   }
 
-  // Keep every visited container in `state.seen` for the entire freeze (no delete on exit) so aliased/DAG repeats are rejected (A9).
-  if (state.seen.has(value)) {
+  // Keep every visited container in `seen` for this traversal (no delete on exit) so cycles & DAG repeats are rejected (A9).
+  if (seen.has(value)) {
     throw new CoreWriteEntryError(
       'shared_mutable_body',
       'Cyclic or repeated aliased object references are refused at command entry.'
     );
   }
-  state.seen.add(value);
+  seen.add(value);
 
   if (Array.isArray(value)) {
     if (value.length > caps.maxArrayLength) {
       throw new CoreWriteEntryError('cap_exceeded', 'Array exceeded maxArrayLength before copy.');
     }
-    // Charge container + slot overhead BEFORE allocating output arrays (A9).
-    chargeBytes(state, 8 + value.length * 4, caps);
+    chargeBytes(counters, 8 + value.length * 4, caps);
     const privOut: unknown[] = new Array(value.length);
     const pubOut: unknown[] = new Array(value.length);
     for (let i = 0; i < value.length; i++) {
@@ -456,7 +543,13 @@ function cloneAndFreezePlainValue(
           'Getter/setter accessors on arrays are refused at command entry.'
         );
       }
-      const pair = cloneAndFreezePlainValue(desc ? desc.value : undefined, depth + 1, caps, state);
+      const pair = cloneAndFreezePlainValue(
+        desc ? desc.value : undefined,
+        depth + 1,
+        caps,
+        counters,
+        seen
+      );
       privOut[i] = pair.privateValue;
       pubOut[i] = pair.publicValue;
     }
@@ -478,12 +571,11 @@ function cloneAndFreezePlainValue(
     );
   }
   const keys = Object.keys(value);
-  state.keysVisited += keys.length;
-  if (state.keysVisited > caps.maxKeys) {
+  counters.keysVisited += keys.length;
+  if (counters.keysVisited > caps.maxKeys) {
     throw new CoreWriteEntryError('cap_exceeded', 'Command payload exceeded maxKeys before copy.');
   }
-  chargeBytes(state, 8, caps);
-  // Charge every key name against both maxStringBytes and maxTotalBytes BEFORE copying (A9).
+  chargeBytes(counters, 8, caps);
   for (const key of keys) {
     const keyBytes = Buffer.byteLength(key, 'utf8');
     if (keyBytes > caps.maxStringBytes) {
@@ -492,7 +584,7 @@ function cloneAndFreezePlainValue(
         'Object key exceeded maxStringBytes before copy.'
       );
     }
-    chargeBytes(state, keyBytes + 8, caps);
+    chargeBytes(counters, keyBytes + 8, caps);
   }
 
   const privOut: Record<string, unknown> = Object.create(null);
@@ -505,7 +597,7 @@ function cloneAndFreezePlainValue(
         `Accessor property "${key}" is refused at command entry.`
       );
     }
-    const pair = cloneAndFreezePlainValue(desc.value, depth + 1, caps, state);
+    const pair = cloneAndFreezePlainValue(desc.value, depth + 1, caps, counters, seen);
     privOut[key] = pair.privateValue;
     pubOut[key] = pair.publicValue;
   }
@@ -513,10 +605,9 @@ function cloneAndFreezePlainValue(
 }
 
 /**
- * Collision-free, injective tagged encoding for canonical SHA-256 input digesting (A10).
- * Every JS value domain (`null`, `undef`, `bool`, `num`, `bigint`, `str`, `bytes`, `arr`, `obj`) occupies a
- * disjoint tagged tuple, so `Uint8Array.of(1)` can NEVER collide with `{ __bytesBase64: 'AQ==' }` and
- * `1n` can NEVER collide with `{ __bigint: '1' }`.
+ * Collision-free, injective tagged encoding for canonical SHA-256 input digesting (A10, A15).
+ * Every JS value domain (`null`, `undef`, `bool`, `num`, `bigint`, `str`, `arraybuffer`, `bytes`, `arr`, `obj`)
+ * occupies a disjoint tagged tuple.
  */
 function encodeCanonicalTaggedValue(value: unknown): unknown {
   if (value === null) return ['null'];
@@ -525,7 +616,12 @@ function encodeCanonicalTaggedValue(value: unknown): unknown {
   if (typeof value === 'number') return ['num', Object.is(value, -0) ? '-0' : value];
   if (typeof value === 'bigint') return ['bigint', value.toString()];
   if (typeof value === 'string') return ['str', value];
-  if (value instanceof Uint8Array) return ['bytes', Buffer.from(value).toString('base64')];
+  if (types.isArrayBuffer(value)) {
+    return ['arraybuffer', Buffer.from(new Uint8Array(value)).toString('base64')];
+  }
+  if (types.isUint8Array(value)) {
+    return ['bytes', Buffer.from(value).toString('base64')];
+  }
   if (Array.isArray(value)) {
     return ['arr', value.map((item) => encodeCanonicalTaggedValue(item))];
   }
@@ -540,7 +636,13 @@ function encodeCanonicalTaggedValue(value: unknown): unknown {
 }
 
 function deepCopyPrivatePayload(value: unknown): unknown {
-  if (value instanceof Uint8Array) {
+  if (types.isArrayBuffer(value)) {
+    const len = arrayBufferByteLengthGetter.call(value) as number;
+    const copyAb = new ArrayBuffer(len);
+    new Uint8Array(copyAb).set(new Uint8Array(value, 0, len));
+    return copyAb;
+  }
+  if (types.isUint8Array(value)) {
     const copy = new Uint8Array(value.byteLength);
     copy.set(value);
     return copy;
@@ -585,18 +687,17 @@ function validateHostTenureBinding(tenure: HostTenureBinding): void {
 }
 
 /**
- * Sole entry constructor that mints a `FrozenCoreWriteCommand` at the outermost public boundary (W1, D1-W1, A3, A8-A11).
+ * Sole entry constructor that mints a `FrozenCoreWriteCommand` at the outermost public boundary (W1, D1-W1, A3, A8-A11, A14-A15).
  * - Validates outer input descriptors and reads each metadata field strictly once (no double-read getters).
- * - Enforces pre-copy size/structure caps (including keys, arrays, nulls, and aliased repeats) before allocating.
- * - Narrows deadline against `continuation.parentDeadline` before expiry check (A3).
- * - Enforces mandatory `HostTenureBinding` (including `connectionId`) for `current-ready-and-connection` operations (A11).
- * - Stores private copied byte buffers out-of-band so callers cannot mutate posted bytes after freeze (A8).
- * - Computes an injective tagged SHA-256 `inputDigest` (A10) and registers Main-local identity in a `WeakSet` (A8).
+ * - Enforces ONE cumulative pre-copy budget across ALL metadata (`family`, `operation`, `owner`, `originalKey`, `deadline`, `continuation`, `expectedTenure`) and `payload` (A9).
+ * - Projects immutable metadata structs by value so reusing a frozen `deadline` or `originalKey` as `parentDeadline`/`parentOriginalKey` is allowed while payload cycles/DAG repeats remain refused (A14).
+ * - Preserves `ArrayBuffer` vs `Uint8Array` in private copies without invoking user `.slice`/getters so `transferList` works cleanly (A8, A15).
+ * - Uniquely derives `hostAuthorityFamily` from real `Q` `operation` + `payload` subkind and enforces mandatory `HostTenureBinding` for `current-ready-and-connection` operations (incl. first empty Sync) (A11).
  */
 export function freezeCoreWriteCommand<
   Family extends CoreWriteFamily,
   Payload,
-  Operation extends string = ControlWorkerCommand['operation'] | HostAuthorityWriteFamily,
+  Operation extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
 >(
   input: FreezeCoreWriteCommandInput<Family, Payload, Operation>
 ): FrozenCoreWriteCommand<Family, Payload, Operation> {
@@ -647,13 +748,28 @@ export function freezeCoreWriteCommand<
   }
 
   const caps = resolveValidatedCaps(rawCaps);
-  const metaState: FreezeBudgetState = { keysVisited: 0, bytesVisited: 0, seen: new Set() };
-  const deadlineObj = cloneAndFreezePlainValue(rawDeadline, 0, caps, metaState)
+  // A9: ONE cumulative budget shared by ALL metadata + operation/family + payload.
+  const counters: FreezeBudgetCounters = { keysVisited: 0, bytesVisited: 0 };
+
+  const familyBytes = Buffer.byteLength(rawFamily, 'utf8');
+  if (familyBytes > caps.maxStringBytes) {
+    throw new CoreWriteEntryError('cap_exceeded', 'Command family exceeded maxStringBytes.');
+  }
+  chargeBytes(counters, familyBytes + 4, caps);
+
+  const opBytes = Buffer.byteLength(rawOperation, 'utf8');
+  if (opBytes > caps.maxStringBytes) {
+    throw new CoreWriteEntryError('cap_exceeded', 'Command operation exceeded maxStringBytes.');
+  }
+  chargeBytes(counters, opBytes + 4 + 8, caps);
+
+  // A14: each immutable metadata value gets its own cycle-detection Set so reusing a frozen deadline/originalKey succeeds while still charging into `counters`.
+  const deadlineObj = cloneAndFreezePlainValue(rawDeadline, 0, caps, counters, new Set())
     .privateValue as AbsoluteMonotonicDeadline;
   const continuation =
     rawContinuation === undefined || rawContinuation === null
       ? null
-      : (cloneAndFreezePlainValue(rawContinuation, 0, caps, metaState)
+      : (cloneAndFreezePlainValue(rawContinuation, 0, caps, counters, new Set())
           .privateValue as OriginalSlotContinuation);
 
   // A3: narrow effective deadline against parentDeadline BEFORE checking expiry so a follow-up can never reset its budget.
@@ -664,22 +780,38 @@ export function freezeCoreWriteCommand<
     throw new CoreWriteEntryError('expired_before_entry', 'Command deadline expired before entry.');
   }
 
-  const owner = cloneAndFreezePlainValue(rawOwner, 0, caps, metaState)
+  const owner = cloneAndFreezePlainValue(rawOwner, 0, caps, counters, new Set())
     .privateValue as CoreWriteOwnerRef;
-  const originalKey = cloneAndFreezePlainValue(rawOriginalKey, 0, caps, metaState)
+  const originalKey = cloneAndFreezePlainValue(rawOriginalKey, 0, caps, counters, new Set())
     .privateValue as CoreWriteOriginalKey;
   const expectedTenure =
     rawExpectedTenure === undefined || rawExpectedTenure === null
       ? null
-      : (cloneAndFreezePlainValue(rawExpectedTenure, 0, caps, metaState)
+      : (cloneAndFreezePlainValue(rawExpectedTenure, 0, caps, counters, new Set())
           .privateValue as HostTenureBinding);
 
-  // A11: enforce mandatory live tenure binding for current-ready-and-connection Host-authority operations (incl. first empty Sync).
-  if (requiresCurrentReadyTenure(rawOperation)) {
+  // Payload keeps ONE `seen` set for its entire traversal (blocking cycles and aliased DAG repeats) while sharing `counters` (A9, A14).
+  const payloadPair = cloneAndFreezePlainValue(rawPayload, 0, caps, counters, new Set());
+
+  // A11: derive the canonical Host-authority predicate key from the REAL `operation` + `payload` subkind.
+  const payloadObj =
+    payloadPair.privateValue !== null &&
+    typeof payloadPair.privateValue === 'object' &&
+    !Array.isArray(payloadPair.privateValue)
+      ? (payloadPair.privateValue as Record<string, unknown>)
+      : null;
+  const hostAuthorityFamily: HostAuthorityWriteFamily | null =
+    resolveHostAuthorityWriteFamily({
+      operation: rawOperation,
+      input: payloadObj?.input,
+      mutation: payloadObj?.mutation,
+    }) ?? (isHostAuthorityWriteFamily(rawOperation) ? rawOperation : null);
+
+  if (hostAuthorityFamily !== null && requiresCurrentReadyTenure(hostAuthorityFamily)) {
     if (expectedTenure === null) {
       throw new CoreWriteEntryError(
         'missing_tenure',
-        `Host-authority operation "${rawOperation}" requires an authenticated HostTenureBinding.`
+        `Host-authority operation "${hostAuthorityFamily}" requires an authenticated HostTenureBinding.`
       );
     }
     validateHostTenureBinding(expectedTenure);
@@ -687,13 +819,11 @@ export function freezeCoreWriteCommand<
     validateHostTenureBinding(expectedTenure);
   }
 
-  const payloadState: FreezeBudgetState = { keysVisited: 0, bytesVisited: 0, seen: new Set() };
-  const payloadPair = cloneAndFreezePlainValue(rawPayload, 0, caps, payloadState);
-
   const inputDigest = sha256CanonicalJson(
     encodeCanonicalTaggedValue({
       family: rawFamily,
       operation: rawOperation,
+      hostAuthorityFamily,
       databaseKey: owner.databaseKey,
       originalKey,
       expectedTenure,
@@ -709,6 +839,7 @@ export function freezeCoreWriteCommand<
     commandClass: 'write' as const,
     family: rawFamily as Family,
     operation: rawOperation as Operation,
+    hostAuthorityFamily,
     commandId: rawCommandId,
     databaseKey: owner.databaseKey,
     owner,
@@ -722,7 +853,7 @@ export function freezeCoreWriteCommand<
     decisionCell,
     stagePlan,
     continuation,
-    payload: payloadPair.publicValue as Readonly<Payload>,
+    payload: payloadPair.publicValue as FrozenPublicPayload<Payload>,
   });
 
   MINTED_FROZEN_COMMANDS.add(frozen);
@@ -739,8 +870,9 @@ export function isFrozenCoreWriteCommand(value: unknown): value is FrozenCoreWri
 }
 
 /**
- * Extracts a fresh copy of the private owned payload (including private `Uint8Array` bytes) exclusively for a
- * `FrozenCoreWriteCommand` minted on Main (A8). Mutating the returned copy never affects the command's stored bytes.
+ * Extracts a fresh copy of the private owned payload (preserving genuine transferable `ArrayBuffer` and `Uint8Array`
+ * instances) exclusively for a `FrozenCoreWriteCommand` minted on Main (A8, A15).
+ * Mutating the returned copy never affects the command's stored private bytes.
  */
 export function projectFrozenCommandPayloadCopy<Payload>(
   command: FrozenCoreWriteCommand<CoreWriteFamily, Payload>

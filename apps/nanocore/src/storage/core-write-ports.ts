@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 import type Database from 'better-sqlite3';
 import type { ControlWorkerCommand, ControlWorkerReply } from './control-store-worker-protocol.js';
 import type {
@@ -7,17 +8,23 @@ import type {
   FrozenCoreWriteCommand,
   OriginalSlotMessage,
 } from './core-write-command.js';
-import type {
-  CommandFinalAck,
-  CoreWriteCommitStageKind,
-  DecisionCellRef,
-  MultiStageDecisionPlan,
-  StageCommitOutcome,
+import {
+  type CommandFinalAck,
+  type CoreWriteCommitStageKind,
+  type DecisionCellRef,
+  MAX_DECISION_GENERATION,
+  type MultiStageDecisionPlan,
+  type StageCommitOutcome,
 } from './core-write-decision-word.js';
-import type { WorkerBarrierEntry, WorkerBarrierReply } from './core-write-lifecycle.js';
+import type {
+  WorkerBarrierEntry,
+  WorkerBarrierKind,
+  WorkerBarrierReply,
+} from './core-write-lifecycle.js';
 import type {
   CoreWriteLostAckReconciler,
   CoreWriteOriginalKey,
+  CoreWriteOriginalKeyKind,
 } from './core-write-original-key.js';
 import {
   type CoreWriteClassifiedOutcome,
@@ -37,27 +44,62 @@ import type {
   HostTenurePredicateRegistry,
 } from './core-write-tenure.js';
 import type { AbsoluteMonotonicDeadline } from './core-write-time.js';
+import type { StorageResult } from './storage-owner.js';
 
-/** Typed map from real `ControlWorkerCommand['operation']` to its wire command & ok reply shapes from `Q` (A1, A2). */
+/** Typed map from real `ControlWorkerCommand['operation']` to its wire command shape from `Q` (A1, A2). */
 export type CoreWriteOperationCommand<
   Op extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
 > = Extract<ControlWorkerCommand, { readonly operation: Op }>;
 
-export type CoreWriteOperationOkReply<
-  Op extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
-> = Extract<ControlWorkerReply, { readonly status: 'ok'; readonly operation: Op }>;
+type OkControlWorkerReplyMember = Extract<ControlWorkerReply, { readonly status: 'ok' }>;
 
 /**
- * Consistent result returned to Main callers from `CoreWriteClientPort.submitWrite` (A12).
- * Success strictly guarantees `decisionState === 'COMMITTED'` and `productWritten === true`.
- * Failure is formed through `buildCoreWriteSubmitResult` so `ack` and `outcome` can never contradict.
+ * Distributes across `ControlWorkerReply` ok members whose `operation` is a union (such as `products`,
+ * `publication`, `worker-control-evidence`, `boot-audit` at `Q:1894-1908`) so EVERY operation in
+ * `ControlWorkerCommand['operation']` maps to a non-`never` ok reply shape (A16).
+ */
+export type CoreWriteOperationOkReply<
+  Op extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
+> = OkControlWorkerReplyMember extends infer Member
+  ? Member extends { readonly operation: infer MemberOp }
+    ? Op extends MemberOp
+      ? Omit<Member, 'operation'> & { readonly operation: Op }
+      : never
+    : never
+  : never;
+
+// Compile-time guard proving NO operation in `ControlWorkerCommand['operation']` evaluates to `never` (A16).
+type _AssertAllOperationsHaveOkReply = {
+  [Op in ControlWorkerCommand['operation']]: CoreWriteOperationOkReply<Op> extends never
+    ? ['MISSING_OK_REPLY_FOR_OPERATION', Op]
+    : true;
+}[ControlWorkerCommand['operation']];
+const _ALL_OPERATIONS_HAVE_OK_REPLY: _AssertAllOperationsHaveOkReply = true;
+void _ALL_OPERATIONS_HAVE_OK_REPLY;
+
+/**
+ * Consistent result returned to Main callers from `CoreWriteClientPort.submitWrite` (A12, A17).
+ * - `'committed'`: durable write committed (`decisionState: 'COMMITTED'`, `productWritten: true`).
+ * - `'no-write-verified'`: verified W10 no-change Sync or exact replay that legitimately skipped writing
+ *   (`decisionState: 'NOT_COMMITTED'`, `productWritten: false`), preserving original result & stage evidence.
+ * - `ok: false`: formed via `buildCoreWriteFailureResult` so `ack` and `outcome` can never contradict.
  */
 export type CoreWriteSubmitResult<Result> =
   | {
       readonly ok: true;
+      readonly writeDisposition: 'committed';
       readonly ack: CommandFinalAck & {
         readonly decisionState: 'COMMITTED';
         readonly productWritten: true;
+      };
+      readonly value: Result;
+    }
+  | {
+      readonly ok: true;
+      readonly writeDisposition: 'no-write-verified';
+      readonly ack: CommandFinalAck & {
+        readonly decisionState: 'NOT_COMMITTED';
+        readonly productWritten: false;
       };
       readonly value: Result;
     }
@@ -84,8 +126,8 @@ export function buildCoreWriteFailureResult<Result = never>(input: {
 export type CoreWritePortKind = 'ordinary' | 'nanohost-result';
 
 /**
- * Common causal ordering metadata shared across ordinary and private result ports (A2, check §1 row 6).
- * Prevents cross-port reordering relative to same-lane commands or active barriers.
+ * Common causal ordering metadata shared across ordinary and private result ports and aligned with
+ * `WorkerBarrierEntry.sequenceOrder.barrierEpoch` (A2, check §1 row 6).
  */
 export interface CoreWriteCrossPortOrder {
   readonly causalLaneKey: string;
@@ -132,37 +174,115 @@ export interface CoreWriteWireReplyEnvelope<
   readonly outcome?: CoreWriteClassifiedOutcome | undefined;
 }
 
-/** Worker-side structural validator for cross-thread `CoreWriteWireCommandEnvelope` messages (A2). */
+const VALID_ORIGINAL_KEY_KINDS: ReadonlySet<string> = new Set<CoreWriteOriginalKeyKind>([
+  'receipt',
+  'business-key',
+  'revision',
+  'execution-step',
+  'host-desired-object',
+  'transport-occurrence',
+]);
+
+function isValidDecisionCellRef(value: unknown): value is DecisionCellRef {
+  if (value === null || typeof value !== 'object') return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    types.isSharedArrayBuffer(rec.buffer) &&
+    typeof rec.index === 'number' &&
+    Number.isSafeInteger(rec.index) &&
+    rec.index >= 0 &&
+    typeof rec.generation === 'bigint' &&
+    rec.generation > 0n &&
+    rec.generation <= MAX_DECISION_GENERATION
+  );
+}
+
+function isValidCrossPortOrder(value: unknown): value is CoreWriteCrossPortOrder {
+  if (value === null || typeof value !== 'object') return false;
+  const rec = value as Record<string, unknown>;
+  const pred = rec.predecessorCommandId;
+  return (
+    typeof rec.causalLaneKey === 'string' &&
+    rec.causalLaneKey.length > 0 &&
+    typeof rec.barrierEpoch === 'number' &&
+    Number.isSafeInteger(rec.barrierEpoch) &&
+    rec.barrierEpoch >= 0 &&
+    (pred === undefined ||
+      pred === null ||
+      (typeof pred === 'number' && Number.isSafeInteger(pred) && pred >= 0))
+  );
+}
+
+function isValidOriginalKey(value: unknown): value is CoreWriteOriginalKey {
+  if (value === null || typeof value !== 'object') return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    typeof rec.kind === 'string' &&
+    VALID_ORIGINAL_KEY_KINDS.has(rec.kind) &&
+    typeof rec.scope === 'string' &&
+    rec.scope.length > 0 &&
+    typeof rec.key === 'string' &&
+    rec.key.length > 0
+  );
+}
+
+function isValidDeadline(value: unknown): value is AbsoluteMonotonicDeadline {
+  if (value === null || typeof value !== 'object') return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    typeof rec.deadlineMs === 'number' &&
+    Number.isFinite(rec.deadlineMs) &&
+    typeof rec.originBudgetMs === 'number' &&
+    Number.isFinite(rec.originBudgetMs) &&
+    rec.originBudgetMs >= 0
+  );
+}
+
+/**
+ * Worker-side structural validator for cross-thread `CoreWriteWireCommandEnvelope` messages (A2).
+ * Enforces outer `operation === command.operation`, valid `crossPortOrder`, `originalKey`, `deadline`, and `decisionCell`.
+ */
 export function isCoreWriteWireCommandEnvelope(
   value: unknown
 ): value is CoreWriteWireCommandEnvelope {
   if (value === null || typeof value !== 'object') return false;
   const rec = value as Record<string, unknown>;
-  return (
-    rec.kind === 'core-write-command' &&
-    typeof rec.protocolVersion === 'number' &&
-    typeof rec.hostIncarnation === 'string' &&
-    rec.hostIncarnation.length > 0 &&
-    typeof rec.id === 'number' &&
-    Number.isSafeInteger(rec.id) &&
-    rec.id >= 0 &&
-    typeof rec.operation === 'string' &&
-    (rec.portKind === 'ordinary' || rec.portKind === 'nanohost-result') &&
-    rec.originalKey !== null &&
-    typeof rec.originalKey === 'object' &&
-    typeof rec.inputDigest === 'string' &&
-    rec.deadline !== null &&
-    typeof rec.deadline === 'object' &&
-    rec.decisionCell !== null &&
-    typeof rec.decisionCell === 'object' &&
-    rec.command !== null &&
-    typeof rec.command === 'object'
-  );
+  if (
+    rec.kind !== 'core-write-command' ||
+    typeof rec.protocolVersion !== 'number' ||
+    !Number.isSafeInteger(rec.protocolVersion) ||
+    rec.protocolVersion <= 0 ||
+    typeof rec.hostIncarnation !== 'string' ||
+    rec.hostIncarnation.length === 0 ||
+    typeof rec.id !== 'number' ||
+    !Number.isSafeInteger(rec.id) ||
+    rec.id < 0 ||
+    typeof rec.operation !== 'string' ||
+    rec.operation.length === 0 ||
+    (rec.portKind !== 'ordinary' && rec.portKind !== 'nanohost-result') ||
+    typeof rec.inputDigest !== 'string' ||
+    rec.inputDigest.length === 0 ||
+    !isValidCrossPortOrder(rec.crossPortOrder) ||
+    !isValidOriginalKey(rec.originalKey) ||
+    !isValidDeadline(rec.deadline) ||
+    !isValidDecisionCellRef(rec.decisionCell) ||
+    rec.command === null ||
+    typeof rec.command !== 'object'
+  ) {
+    return false;
+  }
+  const innerOp = (rec.command as Record<string, unknown>).operation;
+  return typeof innerOp === 'string' && innerOp === rec.operation;
 }
+
+/** Callable C1 -> C3 binding constructor returning the admitted `AdmittedNanoHostOwnerV2` (A1). */
+export type BindAdmittedNanoHostOwnerV2 = (
+  input: BindAdmittedNanoHostOwnerV2Input
+) => Promise<StorageResult<'nanohost', AdmittedNanoHostOwnerV2>>;
 
 /**
  * Main-thread client submission boundary implemented by **C1** (`control-store-worker-client.ts`)
- * and consumed by **C3** (runtime, auth, transport, routes) (A1).
+ * and consumed by **C3** (runtime, auth, transport, routes) (A1, A5, A16, A17).
  */
 export interface CoreWriteClientPort {
   submitWrite<Op extends ControlWorkerCommand['operation'], Family extends CoreWriteFamily>(
@@ -170,10 +290,13 @@ export interface CoreWriteClientPort {
     liveControl?: CoreWriteLiveControl
   ): Promise<CoreWriteSubmitResult<CoreWriteOperationOkReply<Op>>>;
 
-  submitBarrier(
-    barrier: WorkerBarrierEntry,
+  submitBarrier<Kind extends WorkerBarrierKind>(
+    barrier: Extract<WorkerBarrierEntry, { readonly barrierKind: Kind }>,
     liveControl?: CoreWriteLiveControl
-  ): Promise<WorkerBarrierReply>;
+  ): Promise<WorkerBarrierReply<Kind>>;
+
+  /** Callable V2 NanoHost owner binding implemented by C1 and consumed by C3 (A1). */
+  bindAdmittedNanoHostOwnerV2: BindAdmittedNanoHostOwnerV2;
 
   /** Registers an in-flight command cell under `connectionId` before posting so C3 session revocation can revoke it synchronously (A1, D1-W5). */
   registerConnectionCommand(

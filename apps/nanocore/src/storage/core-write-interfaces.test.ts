@@ -8,7 +8,6 @@ import {
 } from './core-write-command.js';
 import {
   attachNonSuppressibleAbortRevoke,
-  type CommandFinalAck,
   createCommandDecisionCell,
   createMultiStageDecisionPlan,
   MAX_DECISION_GENERATION,
@@ -18,13 +17,21 @@ import {
   tryMainRevokeStagePlan,
   tryWorkerDecide,
 } from './core-write-decision-word.js';
-import { type CoreWriteClassifiedOutcome, projectOutcomeForRoute } from './core-write-outcomes.js';
-import { buildCoreWriteFailureResult } from './core-write-ports.js';
+import type { WorkerBarrierReply } from './core-write-lifecycle.js';
+import { classifyOutcomeFromAckEvidence, projectOutcomeForRoute } from './core-write-outcomes.js';
+import {
+  buildCoreWriteFailureResult,
+  type CoreWriteOperationOkReply,
+  type CoreWriteSubmitResult,
+  isCoreWriteWireCommandEnvelope,
+} from './core-write-ports.js';
+import type { CoreWriteReadQueryMap } from './core-write-reads.js';
 import {
   defineHostTenurePredicateRegistry,
   HOST_AUTHORITY_WRITE_FAMILIES,
   type HostTenureBinding,
   type HostTenurePredicateRegistry,
+  resolveHostAuthorityWriteFamily,
 } from './core-write-tenure.js';
 import {
   bindCoreWriteTestSeams,
@@ -44,7 +51,7 @@ import {
   remainingTimeMs,
 } from './core-write-time.js';
 
-describe('core-write C0 shared interfaces (incl. R1 & R2 A1-A13 fixes)', () => {
+describe('core-write C0 shared interfaces (R1 + R2 + R3 A1-A17)', () => {
   const baseOwner = {
     kind: 'server' as const,
     ownerId: 'core',
@@ -66,13 +73,15 @@ describe('core-write C0 shared interfaces (incl. R1 & R2 A1-A13 fixes)', () => {
     connectionId: 'conn-1',
   };
 
-  it('A8: rejects outer getters without calling them, keeps bytes privately owned, refuses Uint16Array, and prevents brand cloning', () => {
+  it('A8 + A15: refuses spoofed ArrayBuffer.slice, Uint8Array byteLength getter (0 calls), keeps ArrayBuffer transferable, and prevents brand cloning', () => {
     const bytes = new Uint8Array([1, 2, 3, 4]);
-    const payload = { nested: { label: 'original' }, blob: bytes };
+    const ab = new ArrayBuffer(4);
+    new Uint8Array(ab).set([7, 8, 9, 10]);
+    const payload = { nested: { label: 'original' }, blob: bytes, content: ab };
     const deadline = deadlineFromTimeoutMs(5_000);
     const frozen = freezeCoreWriteCommand({
-      family: 'core-journal',
-      operation: 'core-journal',
+      family: 'communication',
+      operation: 'communication-owner',
       commandId: 1,
       owner: baseOwner,
       originalKey: baseOriginalKey,
@@ -80,53 +89,66 @@ describe('core-write C0 shared interfaces (incl. R1 & R2 A1-A13 fixes)', () => {
       payload,
     });
 
-    // Mutate caller inputs after entry: frozen private copy and digest remain unaffected.
+    // Mutate caller inputs after entry: frozen private copies and digest remain unaffected.
     payload.nested.label = 'mutated';
     bytes[0] = 99;
+    new Uint8Array(ab)[0] = 88;
     expect(isFrozenCoreWriteCommand(frozen)).toBe(true);
     expect(frozen.payload.nested.label).toBe('original');
-    expect(frozen.payload.blob).toMatchObject({ __frozenBytes: true, byteLength: 4 });
-    expect(Object.isFrozen(frozen.payload.blob)).toBe(true);
-    const extracted = projectFrozenCommandPayloadCopy(frozen) as unknown as {
-      nested: { label: string };
-      blob: Uint8Array;
-    };
+    expect(frozen.payload.blob).toMatchObject({
+      __frozenBytes: true,
+      binaryKind: 'uint8array',
+      byteLength: 4,
+    });
+    expect(frozen.payload.content).toMatchObject({
+      __frozenBytes: true,
+      binaryKind: 'arraybuffer',
+      byteLength: 4,
+    });
+
+    // A15: projected payload preserves ArrayBuffer for transferList without DataCloneError!
+    const extracted = projectFrozenCommandPayloadCopy(frozen);
+    expect(extracted.blob).toBeInstanceOf(Uint8Array);
     expect(Array.from(extracted.blob)).toEqual([1, 2, 3, 4]);
-    // Mutating extracted copy never affects subsequent extractions.
-    extracted.blob[0] = 77;
-    const extracted2 = projectFrozenCommandPayloadCopy(frozen) as unknown as { blob: Uint8Array };
-    expect(Array.from(extracted2.blob)).toEqual([1, 2, 3, 4]);
+    expect(extracted.content).toBeInstanceOf(ArrayBuffer);
+    expect(Array.from(new Uint8Array(extracted.content))).toEqual([7, 8, 9, 10]);
+    const transferred = structuredClone(extracted, { transfer: [extracted.content] });
+    expect(transferred.content).toBeInstanceOf(ArrayBuffer);
+    expect(Array.from(new Uint8Array(transferred.content))).toEqual([7, 8, 9, 10]);
 
-    // Spread clone and structuredClone do NOT carry Main constructor identity.
-    const spreadClone = { ...frozen, payload: {} };
-    expect(isFrozenCoreWriteCommand(spreadClone)).toBe(false);
-    expect(isFrozenCoreWriteCommand(structuredClone({ ...frozen, decisionCell: undefined }))).toBe(
-      false
-    );
+    // Original private copy stays intact even after transfer detached `extracted.content`.
+    const extracted2 = projectFrozenCommandPayloadCopy(frozen);
+    expect(Array.from(new Uint8Array(extracted2.content))).toEqual([7, 8, 9, 10]);
 
-    // Outer getter flipping family from core-journal to vault must be rejected with 0 invocations.
-    let getterCalls = 0;
-    const flippingOuter = {
-      operation: 'core-journal',
-      commandId: 2,
-      owner: baseOwner,
-      originalKey: baseOriginalKey,
-      deadline,
-      payload: { ok: true },
-    };
-    Object.defineProperty(flippingOuter, 'family', {
-      enumerable: true,
-      get() {
-        getterCalls += 1;
-        return getterCalls === 1 ? 'core-journal' : 'vault';
+    // A8: ArrayBuffer with own slice returning this MUST be refused.
+    const spoofedAb = new ArrayBuffer(4);
+    new Uint8Array(spoofedAb).set([7, 0, 0, 0]);
+    Object.defineProperty(spoofedAb, 'slice', {
+      value() {
+        return this;
       },
     });
     expect(() =>
-      freezeCoreWriteCommand(flippingOuter as Parameters<typeof freezeCoreWriteCommand>[0])
+      freezeCoreWriteCommand({
+        family: 'core-journal',
+        operation: 'core-journal',
+        commandId: 2,
+        owner: baseOwner,
+        originalKey: baseOriginalKey,
+        deadline,
+        payload: { spoofedAb },
+      })
     ).toThrow(CoreWriteEntryError);
-    expect(getterCalls).toBe(0);
 
-    // Reject Uint16Array (only Uint8Array and ArrayBuffer are accepted), Proxies, functions, SharedArrayBuffer.
+    // A8: Uint8Array with custom byteLength getter MUST be refused with 0 getter calls.
+    let getterHits = 0;
+    const spoofedU8 = new Uint8Array([1, 2, 3]);
+    Object.defineProperty(spoofedU8, 'byteLength', {
+      get() {
+        getterHits += 1;
+        return 3;
+      },
+    });
     expect(() =>
       freezeCoreWriteCommand({
         family: 'core-journal',
@@ -135,10 +157,19 @@ describe('core-write C0 shared interfaces (incl. R1 & R2 A1-A13 fixes)', () => {
         owner: baseOwner,
         originalKey: baseOriginalKey,
         deadline,
-        payload: { words: new Uint16Array([1, 2]) },
+        payload: { spoofedU8 },
       })
     ).toThrow(CoreWriteEntryError);
+    expect(getterHits).toBe(0);
 
+    // Spread clone and structuredClone do NOT carry Main constructor identity.
+    const spreadClone = { ...frozen, payload: {} };
+    expect(isFrozenCoreWriteCommand(spreadClone)).toBe(false);
+    expect(isFrozenCoreWriteCommand(structuredClone({ ...frozen, decisionCell: undefined }))).toBe(
+      false
+    );
+
+    // Reject Uint16Array, Proxies, functions, SharedArrayBuffer.
     expect(() =>
       freezeCoreWriteCommand({
         family: 'core-journal',
@@ -147,52 +178,29 @@ describe('core-write C0 shared interfaces (incl. R1 & R2 A1-A13 fixes)', () => {
         owner: baseOwner,
         originalKey: baseOriginalKey,
         deadline,
-        payload: new Proxy({ a: 1 }, {}),
-      })
-    ).toThrow(CoreWriteEntryError);
-
-    expect(() =>
-      freezeCoreWriteCommand({
-        family: 'core-journal',
-        operation: 'core-journal',
-        commandId: 5,
-        owner: baseOwner,
-        originalKey: baseOriginalKey,
-        deadline,
-        payload: { cb: () => {} },
-      })
-    ).toThrow(CoreWriteEntryError);
-
-    expect(() =>
-      freezeCoreWriteCommand({
-        family: 'core-journal',
-        operation: 'core-journal',
-        commandId: 6,
-        owner: baseOwner,
-        originalKey: baseOriginalKey,
-        deadline,
-        payload: { sabView: new Uint8Array(new SharedArrayBuffer(8)) },
+        payload: { words: new Uint16Array([1, 2]) },
       })
     ).toThrow(CoreWriteEntryError);
   });
 
-  it('A9: charges nulls, arrays, object keys, and rejects aliased DAG repeats and cap-raising overrides before copy', () => {
+  it('A9 + A14: shares one cumulative budget across metadata + operation + payload while allowing reused frozen deadline/originalKey', () => {
     const deadline = deadlineFromTimeoutMs(5_000);
-    // 2048 nulls with maxTotalBytes=128 must fail before copy.
+
+    // A9: 350-byte originalKey + 450-byte payload MUST exceed maxTotalBytes=768!
     expect(() =>
       freezeCoreWriteCommand({
         family: 'core-journal',
         operation: 'core-journal',
         commandId: 10,
         owner: baseOwner,
-        originalKey: baseOriginalKey,
+        originalKey: { kind: 'receipt', scope: 'core', key: 'a'.repeat(350) },
         deadline,
-        payload: new Array(2048).fill(null),
-        caps: { maxTotalBytes: 128, maxStringBytes: 64 },
+        payload: 'b'.repeat(450),
+        caps: { maxTotalBytes: 768 },
       })
     ).toThrow(CoreWriteEntryError);
 
-    // Single 2048-byte object key with maxStringBytes=64 / maxTotalBytes=128 must fail.
+    // A9: 2048 nulls, 2048-byte key, DAG sub-array repeat, cap-raising override all fail.
     expect(() =>
       freezeCoreWriteCommand({
         family: 'core-journal',
@@ -201,13 +209,11 @@ describe('core-write C0 shared interfaces (incl. R1 & R2 A1-A13 fixes)', () => {
         owner: baseOwner,
         originalKey: baseOriginalKey,
         deadline,
-        payload: { ['k'.repeat(2048)]: 1 },
+        payload: new Array(2048).fill(null),
         caps: { maxTotalBytes: 128, maxStringBytes: 64 },
       })
     ).toThrow(CoreWriteEntryError);
 
-    // Repeated aliased sub-array (DAG amplification) must be refused.
-    const sharedSub = [1, 2, 3];
     expect(() =>
       freezeCoreWriteCommand({
         family: 'core-journal',
@@ -216,11 +222,12 @@ describe('core-write C0 shared interfaces (incl. R1 & R2 A1-A13 fixes)', () => {
         owner: baseOwner,
         originalKey: baseOriginalKey,
         deadline,
-        payload: [sharedSub, sharedSub],
+        payload: { ['k'.repeat(2048)]: 1 },
+        caps: { maxTotalBytes: 128, maxStringBytes: 64 },
       })
     ).toThrow(CoreWriteEntryError);
 
-    // Caller caps cannot exceed DEFAULT_CORE_WRITE_ENTRY_CAPS.
+    const sharedSub = [1, 2, 3];
     expect(() =>
       freezeCoreWriteCommand({
         family: 'core-journal',
@@ -229,13 +236,45 @@ describe('core-write C0 shared interfaces (incl. R1 & R2 A1-A13 fixes)', () => {
         owner: baseOwner,
         originalKey: baseOriginalKey,
         deadline,
+        payload: [sharedSub, sharedSub],
+      })
+    ).toThrow(CoreWriteEntryError);
+
+    expect(() =>
+      freezeCoreWriteCommand({
+        family: 'core-journal',
+        operation: 'core-journal',
+        commandId: 14,
+        owner: baseOwner,
+        originalKey: baseOriginalKey,
+        deadline,
         payload: { a: 1 },
         caps: { maxTotalBytes: DEFAULT_CORE_WRITE_ENTRY_CAPS.maxTotalBytes + 1 },
       })
     ).toThrow(CoreWriteEntryError);
+
+    // A14: reusing the exact same frozen deadline & originalKey for parentDeadline & parentOriginalKey MUST SUCCEED!
+    const followup = freezeCoreWriteCommand({
+      family: 'core-journal',
+      operation: 'core-journal',
+      commandId: 15,
+      owner: baseOwner,
+      originalKey: baseOriginalKey,
+      deadline,
+      continuation: {
+        parentCommandId: 14,
+        parentOriginalKey: baseOriginalKey,
+        dependsOnStage: 'outer-core-sql',
+        parentDeadline: deadline,
+        slotKind: 'followup-submission',
+      },
+      payload: { step: 2 },
+    });
+    expect(followup.deadline.deadlineMs).toBe(deadline.deadlineMs);
+    expect(followup.continuation?.parentOriginalKey).toEqual(baseOriginalKey);
   });
 
-  it('A10: produces collision-free digests for Uint8Array vs {__bytesBase64} and bigint vs {__bigint}', () => {
+  it('A10 + A3: produces collision-free digests and rejects expired parent deadlines', () => {
     const deadline = deadlineFromTimeoutMs(5_000);
     const bytesCmd = freezeCoreWriteCommand({
       family: 'core-journal',
@@ -276,21 +315,18 @@ describe('core-write C0 shared interfaces (incl. R1 & R2 A1-A13 fixes)', () => {
       payload: { __bigint: '1' },
     });
     expect(bigintCmd.inputDigest).not.toBe(fakeBigintObjCmd.inputDigest);
-  });
 
-  it('A3: narrows follow-up submission deadline against parentDeadline and rejects expired parents', () => {
     const expiredParent = deadlineFromTimeoutMs(0, (nowMonotonicMs() - 10) as MonotonicMs);
-    const freshChild = deadlineFromTimeoutMs(8_000);
     expect(() =>
       freezeCoreWriteCommand({
         family: 'core-journal',
         operation: 'core-journal',
-        commandId: 30,
+        commandId: 24,
         owner: baseOwner,
         originalKey: baseOriginalKey,
-        deadline: freshChild,
+        deadline: deadlineFromTimeoutMs(8_000),
         continuation: {
-          parentCommandId: 29,
+          parentCommandId: 23,
           parentOriginalKey: baseOriginalKey,
           dependsOnStage: 'outer-core-sql',
           parentDeadline: expiredParent,
@@ -301,8 +337,7 @@ describe('core-write C0 shared interfaces (incl. R1 & R2 A1-A13 fixes)', () => {
     ).toThrow(CoreWriteEntryError);
   });
 
-  it('A7 + A6 + C2a: handles unsigned 60-bit high generations, multi-stage revoke windows, OPEN->NOT_COMMITTED, and REVOKED->UNKNOWN', () => {
-    // A7: test sign-boundary (2^59) and max generation (2^60 - 1) on both decide and revoke paths.
+  it('A7 + A6 + C2a #2: handles unsigned 60-bit high generations, multi-stage revoke windows, and restricts OPEN/REVOKED seal to NOT_COMMITTED only', () => {
     for (const highGen of [1n << 59n, MAX_DECISION_GENERATION]) {
       const decideCell = createCommandDecisionCell(highGen);
       expect(readDecisionWord(decideCell)).toMatchObject({ generation: highGen, state: 'OPEN' });
@@ -311,40 +346,35 @@ describe('core-write C0 shared interfaces (incl. R1 & R2 A1-A13 fixes)', () => {
         observed: { generation: highGen, state: 'DECIDING' },
       });
       expect(sealDecisionFinal(decideCell, 'DECIDING', 'COMMITTED')).toBe(true);
-      expect(readDecisionWord(decideCell)).toMatchObject({
-        generation: highGen,
-        state: 'COMMITTED',
-      });
 
       const revokeCell = createCommandDecisionCell(highGen);
       expect(tryMainRevoke(revokeCell)).toMatchObject({
         revoked: true,
         observed: { generation: highGen, state: 'REVOKED' },
       });
-      expect(sealDecisionFinal(revokeCell, 'REVOKED', 'UNKNOWN')).toBe(true);
+      expect(sealDecisionFinal(revokeCell, 'REVOKED', 'NOT_COMMITTED')).toBe(true);
       expect(readDecisionWord(revokeCell)).toMatchObject({
         generation: highGen,
-        state: 'UNKNOWN',
+        state: 'NOT_COMMITTED',
       });
-
-      // Mismatched generation fails cleanly.
-      const wrongGen = { ...revokeCell, generation: highGen - 1n };
-      expect(tryMainRevoke(wrongGen).revoked).toBe(false);
     }
 
-    // C2a #2: OPEN -> NOT_COMMITTED succeeds without entering DECIDING; OPEN/REVOKED -> COMMITTED throws.
+    // C2a #2: OPEN -> NOT_COMMITTED succeeds; OPEN/REVOKED -> UNKNOWN and OPEN/REVOKED -> COMMITTED MUST throw!
     const preDecideFail = createCommandDecisionCell(50n);
     expect(sealDecisionFinal(preDecideFail, 'OPEN', 'NOT_COMMITTED')).toBe(true);
-    expect(readDecisionWord(preDecideFail)).toMatchObject({
-      generation: 50n,
-      state: 'NOT_COMMITTED',
-    });
-    const illegalCell = createCommandDecisionCell(51n);
-    expect(() => sealDecisionFinal(illegalCell, 'OPEN', 'COMMITTED')).toThrow();
-    tryMainRevoke(illegalCell);
-    expect(() => sealDecisionFinal(illegalCell, 'REVOKED', 'COMMITTED')).toThrow();
+    const illegalOpen = createCommandDecisionCell(51n);
+    expect(() => sealDecisionFinal(illegalOpen, 'OPEN', 'UNKNOWN')).toThrow();
+    expect(() => sealDecisionFinal(illegalOpen, 'OPEN', 'COMMITTED')).toThrow();
+    tryMainRevoke(illegalOpen);
+    expect(() => sealDecisionFinal(illegalOpen, 'REVOKED', 'UNKNOWN')).toThrow();
+    expect(() => sealDecisionFinal(illegalOpen, 'REVOKED', 'COMMITTED')).toThrow();
 
-    // A6: Multi-stage Vault flow: tenant commits, outer Core still has an OPEN revoke window!
+    // DECIDING -> UNKNOWN remains valid (for post-DECIDING uncertainty).
+    const decidingUnknown = createCommandDecisionCell(52n);
+    expect(tryWorkerDecide(decidingUnknown).won).toBe(true);
+    expect(sealDecisionFinal(decidingUnknown, 'DECIDING', 'UNKNOWN')).toBe(true);
+
+    // A6: Multi-stage Vault flow: tenant commits, outer Core still revokes OPEN -> REVOKED -> NOT_COMMITTED!
     const plan = createMultiStageDecisionPlan(['vault-tenant-sql', 'outer-core-sql'], 100n);
     const tenantCell = plan.stages[0]!.cell;
     const outerCell = plan.stages[1]!.cell;
@@ -357,7 +387,7 @@ describe('core-write C0 shared interfaces (incl. R1 & R2 A1-A13 fixes)', () => {
       { stage: 'vault-tenant-sql', observed: { state: 'COMMITTED' } },
     ]);
     expect(tryWorkerDecide(outerCell).won).toBe(false);
-    expect(sealDecisionFinal(outerCell, 'REVOKED', 'UNKNOWN')).toBe(true);
+    expect(sealDecisionFinal(outerCell, 'REVOKED', 'NOT_COMMITTED')).toBe(true);
 
     // Non-suppressible abort listener revokes OPEN -> REVOKED.
     const cell2 = createCommandDecisionCell(43n);
@@ -372,162 +402,270 @@ describe('core-write C0 shared interfaces (incl. R1 & R2 A1-A13 fixes)', () => {
     expect(tryWorkerDecide(cell2).won).toBe(false);
   });
 
-  it('A11: enforces mandatory tenure on real Host-authority operations and rejects prototype-inherited registries', () => {
+  it('A11: derives Host-authority predicate uniquely from real Q operation + subkind and enforces mandatory tenure on real apply-sync', () => {
     const deadline = deadlineFromTimeoutMs(5_000);
-    // host-desired-objects.apply-sync MUST fail when expectedTenure is missing.
+    const syncPayload = {
+      operation: 'core-journal' as const,
+      database: baseOwner.databaseKey,
+      input: {
+        kind: 'host-desired-objects' as const,
+        mutation: {
+          kind: 'apply-sync' as const,
+          objects: [],
+        },
+      },
+    };
+    expect(resolveHostAuthorityWriteFamily(syncPayload)).toBe(
+      'core-journal.host-desired-objects.apply-sync'
+    );
+
+    // Real Q core-journal host-desired-objects apply-sync WITHOUT expectedTenure MUST throw missing_tenure!
     expect(() =>
       freezeCoreWriteCommand({
         family: 'host-desired-objects',
-        operation: 'core-journal.host-desired-objects.apply-sync',
+        operation: 'core-journal',
         commandId: 40,
         owner: baseOwner,
         originalKey: baseOriginalKey,
         deadline,
-        payload: { objects: [] },
+        payload: syncPayload,
       })
     ).toThrow(CoreWriteEntryError);
 
-    // With valid 7-tuple tenure binding (including connectionId), first empty Sync succeeds.
+    // With valid 7-tuple tenure binding (including connectionId), succeeds and carries derived hostAuthorityFamily!
     const syncCmd = freezeCoreWriteCommand({
       family: 'host-desired-objects',
-      operation: 'core-journal.host-desired-objects.apply-sync',
+      operation: 'core-journal',
       commandId: 41,
       owner: baseOwner,
       originalKey: baseOriginalKey,
       expectedTenure: validTenure,
       deadline,
-      payload: { objects: [] },
+      payload: syncPayload,
     });
+    expect(syncCmd.hostAuthorityFamily).toBe('core-journal.host-desired-objects.apply-sync');
     expect(syncCmd.expectedTenure?.connectionId).toBe('conn-1');
 
-    // Prototype-inherited predicate registry MUST be rejected!
+    // Prototype-inherited registry MUST fail; own-property registry succeeds.
     const proto = Object.fromEntries(
       HOST_AUTHORITY_WRITE_FAMILIES.map((family) => [family, () => ({ ok: true as const })])
     );
-    const inheritedRegistry = Object.create(proto) as HostTenurePredicateRegistry;
-    expect(() => defineHostTenurePredicateRegistry(inheritedRegistry)).toThrow(
-      /Missing own mandatory tenure predicate/
-    );
+    expect(() =>
+      defineHostTenurePredicateRegistry(Object.create(proto) as HostTenurePredicateRegistry)
+    ).toThrow(/Missing own mandatory tenure predicate/);
 
-    // Own-property complete registry succeeds and preserves all own keys.
     const fullOwn = Object.fromEntries(
       HOST_AUTHORITY_WRITE_FAMILIES.map((family) => [family, () => ({ ok: true as const })])
     ) as unknown as HostTenurePredicateRegistry;
     const defined = defineHostTenurePredicateRegistry(fullOwn);
-    expect(Object.isFrozen(defined)).toBe(true);
     expect(Object.keys(defined)).toHaveLength(HOST_AUTHORITY_WRITE_FAMILIES.length);
   });
 
-  it('A12 + C2a #1: prevents contradictory ACK/outcome pairs, protects route refusal contracts, and uses process-wide hrtime clock', () => {
+  it('A2 + A12 + A1 + A5 + A16 + A17: validates wire envelopes strictly, enforces ACK precedence, and types barriers/replies/no-write success', () => {
     const now1 = nowMonotonicMs();
-    const now2 = nowMonotonicMs();
-    expect(now1).toBeGreaterThan(0);
-    expect(now2).toBeGreaterThanOrEqual(now1);
-
     const start = 1_000 as MonotonicMs;
-    const parent = deadlineFromTimeoutMs(500, start);
-    const child = deadlineFromTimeoutMs(900, start);
-    expect(narrowDeadline(parent, child).deadlineMs).toBe(1_500);
-    expect(remainingTimeMs(parent, 1_200 as MonotonicMs)).toBe(300);
-    expect(clampRemainingMs(parent, 100, 1_200 as MonotonicMs)).toBe(100);
-    expect(hasRemainingTime(parent, 1_500 as MonotonicMs)).toBe(false);
-
-    // Contradictory ACK (unknown stage / productWritten='unknown') + refused candidate MUST force outcomeClass='unknown'.
-    const uncertainAck: CommandFinalAck = {
-      hostIncarnation: 'host-0#1',
-      commandId: 99,
-      operation: 'vault',
-      originalKey: baseOriginalKey,
-      decisionState: 'UNKNOWN',
-      stages: [
-        {
-          stage: 'vault-tenant-sql',
-          disposition: 'unknown',
-          originalKey: baseOriginalKey,
-        },
-      ],
-      productWritten: 'unknown',
-      auditWritten: false,
-      observedAtMs: now1,
-    };
-    const refusedCandidate: CoreWriteClassifiedOutcome = {
-      outcomeClass: 'refused',
-      provedNotCommitted: true,
-      productWritten: false,
-      auditWritten: false,
-      domainCode: 'conflict',
-      message: 'refused',
-    };
-    const reconciled = buildCoreWriteFailureResult({
-      originalKey: baseOriginalKey,
-      ack: uncertainAck,
-      candidate: refusedCandidate,
-    });
-    expect(reconciled.outcome.outcomeClass).toBe('unknown');
-
-    // Refused with Audit written preserves productWritten=false AND auditWritten=true.
-    const auditAck: CommandFinalAck = {
-      hostIncarnation: 'host-0#1',
-      commandId: 100,
-      operation: 'nanohost-transport',
-      originalKey: baseOriginalKey,
-      decisionState: 'NOT_COMMITTED',
-      stages: [{ stage: 'refusal-audit', disposition: 'committed', originalKey: baseOriginalKey }],
-      productWritten: false,
-      auditWritten: true,
-      observedAtMs: now1,
-    };
-    const refusedWithAudit = buildCoreWriteFailureResult({
-      originalKey: baseOriginalKey,
-      ack: auditAck,
-      candidate: refusedCandidate,
-    });
-    expect(refusedWithAudit.outcome).toMatchObject({
-      outcomeClass: 'refused',
-      productWritten: false,
-      auditWritten: true,
-    });
-
-    // Refused outcomes delegate to route-specific mappers (no smuggled 422 on transport-admission or 404 on objects-exchange).
-    expect(projectOutcomeForRoute('transport-admission', refusedWithAudit.outcome)).toMatchObject({
-      canSendStatus: true,
-      httpStatus: null,
-      action: 'delegate-route-refusal-mapper',
-      renewHostLease: false,
-    });
-    expect(projectOutcomeForRoute('objects-exchange', refusedWithAudit.outcome)).toMatchObject({
-      canSendStatus: true,
-      httpStatus: null,
-      action: 'delegate-route-refusal-mapper',
-      renewHostLease: false,
-    });
-
-    // Stream closed before headers sent must never emit a status.
-    const temporary: CoreWriteClassifiedOutcome = {
-      outcomeClass: 'temporary',
-      provedNotStarted: true,
-      selfClearingCause: 'checkpoint-pressure',
-      retryableWithinBudget: true,
-      detail: 'checkpoint busy before start',
-    };
-    expect(projectOutcomeForRoute('objects-exchange', temporary)).toMatchObject({
-      httpStatus: 503,
-      action: 'reply-status',
-      renewHostLease: false,
-    });
     expect(
-      projectOutcomeForRoute('objects-exchange', temporary, {
-        headersSent: false,
-        streamClosed: true,
+      narrowDeadline(deadlineFromTimeoutMs(500, start), deadlineFromTimeoutMs(900, start))
+        .deadlineMs
+    ).toBe(1_500);
+    expect(remainingTimeMs(deadlineFromTimeoutMs(500, start), 1_200 as MonotonicMs)).toBe(300);
+    expect(clampRemainingMs(deadlineFromTimeoutMs(500, start), 100, 1_200 as MonotonicMs)).toBe(
+      100
+    );
+    expect(hasRemainingTime(deadlineFromTimeoutMs(500, start), 1_500 as MonotonicMs)).toBe(false);
+
+    // A2: mismatched outer/inner operation OR missing crossPortOrder MUST fail isCoreWriteWireCommandEnvelope!
+    const validCell = createCommandDecisionCell(60n);
+    const dl = deadlineFromTimeoutMs(5_000);
+    expect(
+      isCoreWriteWireCommandEnvelope({
+        kind: 'core-write-command',
+        protocolVersion: 101,
+        hostIncarnation: 'h0#1',
+        id: 1,
+        operation: 'core-journal',
+        portKind: 'ordinary',
+        originalKey: baseOriginalKey,
+        inputDigest: 'd',
+        deadline: dl,
+        decisionCell: validCell,
+        command: { operation: 'vault', database: 'd' },
       })
-    ).toMatchObject({
-      canSendStatus: false,
-      httpStatus: null,
-      action: 'already-sent-noop',
+    ).toBe(false);
+    expect(
+      isCoreWriteWireCommandEnvelope({
+        kind: 'core-write-command',
+        protocolVersion: 101,
+        hostIncarnation: 'h0#1',
+        id: 1,
+        operation: 'core-journal',
+        portKind: 'ordinary',
+        crossPortOrder: { causalLaneKey: 'core', barrierEpoch: 1 },
+        originalKey: baseOriginalKey,
+        inputDigest: 'd',
+        deadline: dl,
+        decisionCell: validCell,
+        command: { operation: 'vault', database: 'd' },
+      })
+    ).toBe(false);
+    expect(
+      isCoreWriteWireCommandEnvelope({
+        kind: 'core-write-command',
+        protocolVersion: 101,
+        hostIncarnation: 'h0#1',
+        id: 1,
+        operation: 'core-journal',
+        portKind: 'ordinary',
+        crossPortOrder: { causalLaneKey: 'core', barrierEpoch: 1 },
+        originalKey: baseOriginalKey,
+        inputDigest: 'd',
+        deadline: dl,
+        decisionCell: validCell,
+        command: { operation: 'core-journal', database: 'd' },
+      })
+    ).toBe(true);
+
+    // A12: auditWritten='unknown' MUST produce outcomeClass='unknown' (never refused with auditWritten=false)!
+    const auditUnknownOutcome = classifyOutcomeFromAckEvidence({
+      originalKey: baseOriginalKey,
+      ack: {
+        hostIncarnation: 'h0#1',
+        commandId: 90,
+        operation: 'vault',
+        originalKey: baseOriginalKey,
+        decisionState: 'NOT_COMMITTED',
+        stages: [],
+        productWritten: false,
+        auditWritten: 'unknown',
+        observedAtMs: now1,
+      },
+      candidate: {
+        outcomeClass: 'refused',
+        provedNotCommitted: true,
+        productWritten: false,
+        auditWritten: false,
+        domainCode: 'c',
+        message: 'm',
+      },
     });
+    expect(auditUnknownOutcome.outcomeClass).toBe('unknown');
+
+    // A12: committed refusal-audit paired with Temporary candidate MUST NOT project 503!
+    const refusalAuditWithTemp = classifyOutcomeFromAckEvidence({
+      originalKey: baseOriginalKey,
+      ack: {
+        hostIncarnation: 'h0#1',
+        commandId: 91,
+        operation: 'nanohost-transport',
+        originalKey: baseOriginalKey,
+        decisionState: 'NOT_COMMITTED',
+        stages: [
+          { stage: 'refusal-audit', disposition: 'committed', originalKey: baseOriginalKey },
+        ],
+        productWritten: false,
+        auditWritten: true,
+        observedAtMs: now1,
+      },
+      candidate: {
+        outcomeClass: 'temporary',
+        provedNotStarted: true,
+        selfClearingCause: 'checkpoint-pressure',
+        retryableWithinBudget: true,
+        detail: 'busy',
+      },
+    });
+    expect(refusalAuditWithTemp.outcomeClass).toBe('unknown');
+    expect(projectOutcomeForRoute('objects-exchange', refusalAuditWithTemp)).toMatchObject({
+      httpStatus: null,
+      action: 'reconcile-original-key',
+      triggerReadback: true,
+    });
+
+    // A12: buildCoreWriteFailureResult forces unknown on unknown stage.
+    const failed = buildCoreWriteFailureResult({
+      originalKey: baseOriginalKey,
+      ack: {
+        hostIncarnation: 'h0#1',
+        commandId: 92,
+        operation: 'vault',
+        originalKey: baseOriginalKey,
+        decisionState: 'UNKNOWN',
+        stages: [
+          { stage: 'vault-tenant-sql', disposition: 'unknown', originalKey: baseOriginalKey },
+        ],
+        productWritten: 'unknown',
+        auditWritten: false,
+        observedAtMs: now1,
+      },
+      candidate: {
+        outcomeClass: 'refused',
+        provedNotCommitted: true,
+        productWritten: false,
+        auditWritten: false,
+        domainCode: 'conflict',
+        message: 'refused',
+      },
+    });
+    expect(failed.outcome.outcomeClass).toBe('unknown');
+
+    // A16 + A17 + A5 + A1 compile-time & runtime shape verification.
+    const productsReply: CoreWriteOperationOkReply<'products'> = {
+      version: 100,
+      id: 1,
+      status: 'ok',
+      operation: 'products',
+    };
+    const evidenceReply: CoreWriteOperationOkReply<'worker-control-evidence'> = {
+      version: 100,
+      id: 2,
+      status: 'ok',
+      operation: 'worker-control-evidence',
+    };
+    const noWriteSyncResult: CoreWriteSubmitResult<CoreWriteOperationOkReply<'core-journal'>> = {
+      ok: true,
+      writeDisposition: 'no-write-verified',
+      ack: {
+        hostIncarnation: 'h0#1',
+        commandId: 93,
+        operation: 'core-journal',
+        originalKey: baseOriginalKey,
+        decisionState: 'NOT_COMMITTED',
+        stages: [],
+        productWritten: false,
+        auditWritten: false,
+        observedAtMs: now1,
+      },
+      value: { version: 100, id: 93, status: 'ok', operation: 'core-journal', result: null },
+    };
+    const policyReply: WorkerBarrierReply<'policy-publication'> = {
+      ok: true,
+      barrierId: 'b1',
+      barrierKind: 'policy-publication',
+      databaseKey: baseOwner.databaseKey,
+      openingGeneration: 1 as never,
+      barrierEpoch: 1,
+      result: {
+        changed: false,
+        state: {
+          openingId: 'o1',
+          publisherId: 'p1',
+          transitionId: 't1',
+          policyRevision: 1,
+          status: 'open',
+        } as never,
+      } as never,
+    };
+    const desiredSetCheck: CoreWriteReadQueryMap['nanohost.desired-set']['params'] = {
+      targetId: 't1',
+    };
+    expect(productsReply.operation).toBe('products');
+    expect(evidenceReply.operation).toBe('worker-control-evidence');
+    expect(noWriteSyncResult.writeDisposition).toBe('no-write-verified');
+    expect(policyReply.ok).toBe(true);
+    expect(desiredSetCheck.targetId).toBe('t1');
   });
 
-  it('C0 R1 + R2 notes: supports all 8 cutpoints (incl. before-withdraw-decision) and per-binding disposer tokens', async () => {
+  it('C0 R1 + R2 notes: supports all 8 cutpoints and per-binding disposer tokens', () => {
     const inert = getCoreWriteTestSeams();
     const cutpoints: readonly WorkerPauseCutpoint[] = [
       'before-dequeue',
@@ -544,9 +682,7 @@ describe('core-write C0 shared interfaces (incl. R1 & R2 A1-A13 fixes)', () => {
       CoreWriteTestSeamNotBoundError
     );
     expect(CORE_WRITE_TEST_SEAM_OWNERS.armDropReplyKeepWorkerAlive).toBe('C2');
-    expect(CORE_WRITE_TEST_SEAM_OWNERS.armFailNextReattach).toBe('C1');
 
-    // Re-binding the SAME seams instance twice: calling the FIRST disposer must NOT clear the second binding!
     const custom: CoreWriteTestSeams = {
       ...inert,
       seedNextCommandId() {

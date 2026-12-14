@@ -1,11 +1,28 @@
 import type { NanoHostTransportTokenRecord } from '../auth/nanohost-transport-token-store.js';
+import type {
+  NanoHostHarnessContinuityInspection,
+  NanoHostParticipantOwner,
+  NanoHostSealedInspectionSlot,
+} from '../runtime/nanohost-harness-records.js';
+import type { PriorEpochQualification } from '../runtime/nanohost-prior-epoch.js';
 import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
+import type {
+  NanoHostSubmissionPlacement,
+  WorkerBackendSessionRecord,
+} from '../runtime/worker-backend-session-records.js';
+import type { AcceptedWorkerFinalStatus } from '../runtime/worker-control-final-receipt.js';
+import type { WorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
 import type { VerifiedWorkspaceCapture } from '../runtime/workspace-reconciliation-read.js';
 import type { NanoHostCaptureGateInput } from './control-store-worker-protocol.js';
 import type { OpeningGeneration, ReaderGeneration } from './core-write-lifecycle.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
 import type { AbsoluteMonotonicDeadline } from './core-write-time.js';
+import type {
+  readNanoHostDesiredSet,
+  StoredNanoHostDesiredObject,
+} from './nanohost-desired-objects-native.js';
 import type { NanoHostEpochPlacement } from './nanohost-epoch-invalidation.js';
+import type { NanoHostEpochInvalidation } from './nanohost-port.js';
 
 /** Closed reasons why an off-Main bounded snapshot read could not produce a verified value or proved absence (W6). */
 export type AsyncReadUnavailableKind =
@@ -43,38 +60,117 @@ export type AsyncReadResult<Value> =
       readonly originalKey?: CoreWriteOriginalKey | undefined;
     };
 
+/** Typed summary of one active sandbox runtime row returned by off-Main bounded snapshot queries (A1). */
+export interface SandboxRuntimeSnapshotRow {
+  readonly targetId: string;
+  readonly sandboxBindingRef: string;
+  readonly incarnationId: string;
+  readonly physicalEpoch: string;
+  readonly ingressSealed: boolean;
+}
+
 /**
- * Closed typed catalog of off-Main NanoHost/Core bounded snapshot queries linking query name -> (params, result) (A1, W6).
- * Prevents C1 and C3 from disagreeing on parameter or return shapes across a query name.
+ * Closed typed catalog of all off-Main NanoHost/Core bounded snapshot queries shared by C1, C2a, and C3 (A1, W6, `c3-plan.md:165`).
+ * Zero `unknown` result types: every query name fixes both its params and concrete return shape.
  */
 export interface CoreWriteReadQueryMap {
+  // 1. Runtime targets
   readonly 'nanohost.runtime-target': {
-    readonly params: { readonly targetId: string };
+    readonly params: { readonly targetId?: string | undefined };
     readonly result: NanoHostRuntimeTargetRecord | null;
   };
-  readonly 'nanohost.ingress-sealed': {
-    readonly params: { readonly incarnationId: string };
-    readonly result: boolean;
-  };
-  readonly 'nanohost.pending-epoch-retirement': {
-    readonly params: Record<string, never>;
-    readonly result: NanoHostEpochPlacement | null;
+  // 2. Transport tokens
+  readonly 'nanohost.transport-token': {
+    readonly params:
+      | { readonly mode: 'by-id'; readonly tokenId: string }
+      | { readonly mode: 'verify-prepare'; readonly tokenHash: string }
+      | { readonly mode: 'identity-active'; readonly identityId: string };
+    readonly result: NanoHostTransportTokenRecord | null;
   };
   readonly 'nanohost.transport-tokens': {
     readonly params: Record<string, never>;
     readonly result: readonly NanoHostTransportTokenRecord[];
   };
+  // 3. Desired object & desired set on core.sqlite (missing Core -> proved-absent)
+  readonly 'nanohost.desired-object': {
+    readonly params: { readonly targetId: string; readonly objectKey: string };
+    readonly result: StoredNanoHostDesiredObject | null;
+  };
+  readonly 'nanohost.desired-set': {
+    readonly params: { readonly targetId: string; readonly physicalEpoch?: string | undefined };
+    readonly result: ReturnType<typeof readNanoHostDesiredSet>;
+  };
+  // 4. Capture gate (A4)
   readonly 'nanohost.capture-gate': {
     readonly params: NanoHostCaptureGateInput;
     readonly result: readonly VerifiedWorkspaceCapture[];
   };
-  readonly 'nanohost.worker-completion': {
-    readonly params: { readonly attemptId: string };
-    readonly result: unknown;
+  // 5. Backend session
+  readonly 'nanohost.backend-session': {
+    readonly params: { readonly attemptId: string } | { readonly packageSnapshotId: string };
+    readonly result: WorkerBackendSessionRecord | null;
   };
-  readonly 'nanohost.observation-projection': {
-    readonly params: { readonly projectionKind: string; readonly key: string };
-    readonly result: unknown;
+  readonly 'nanohost.backend-session-placement': {
+    readonly params: { readonly attemptId: string };
+    readonly result: {
+      readonly originalPlacement: NanoHostSubmissionPlacement | null;
+      readonly creatorUserId: string | null;
+    };
+  };
+  // 6. Sandbox runtime records & ingress-sealed
+  readonly 'nanohost.sandbox-runtime-records': {
+    readonly params: { readonly targetId: string };
+    readonly result: readonly SandboxRuntimeSnapshotRow[];
+  };
+  readonly 'nanohost.ingress-sealed': {
+    readonly params: { readonly incarnationId: string };
+    readonly result: boolean;
+  };
+  // 7. Worker storage binding
+  readonly 'nanohost.worker-storage-binding': {
+    readonly params: { readonly workspaceId: string; readonly bindingRef?: string | undefined };
+    readonly result: readonly WorkerStorageBinding[];
+  };
+  // 8. Harness records
+  readonly 'nanohost.harness-records': {
+    readonly params:
+      | { readonly mode: 'continuity'; readonly attemptId: string }
+      | { readonly mode: 'participant-owner'; readonly sandboxBindingRef: string }
+      | { readonly mode: 'sealed-inspection-slot'; readonly sandboxBindingRef: string };
+    readonly result:
+      | NanoHostHarnessContinuityInspection
+      | NanoHostParticipantOwner
+      | NanoHostSealedInspectionSlot
+      | null;
+  };
+  // 9. Worker control
+  readonly 'nanohost.worker-control': {
+    readonly params: { readonly attemptId: string };
+    readonly result: {
+      readonly acceptedFinalStatus: AcceptedWorkerFinalStatus | null;
+      readonly cleanupOnly: boolean;
+    };
+  };
+  // 10. Epoch history & retirement
+  readonly 'nanohost.epoch-history': {
+    readonly params: { readonly targetId: string; readonly physicalEpoch?: string | undefined };
+    readonly result: {
+      readonly pendingRetirement: NanoHostEpochPlacement | null;
+      readonly invalidation: NanoHostEpochInvalidation | null;
+      readonly priorEpoch: PriorEpochQualification | null;
+    };
+  };
+  readonly 'nanohost.pending-epoch-retirement': {
+    readonly params: Record<string, never>;
+    readonly result: NanoHostEpochPlacement | null;
+  };
+  // 11. Workspace reconciliation & context authorities
+  readonly 'nanohost.workspace-reconciliation': {
+    readonly params: { readonly workspaceId: string; readonly attemptId?: string | undefined };
+    readonly result: {
+      readonly hasActiveResident: boolean;
+      readonly verifiedCaptures: readonly VerifiedWorkspaceCapture[];
+    };
   };
 }
 
@@ -107,7 +203,7 @@ export interface CaptureGateReadRequest {
 }
 
 /**
- * Off-Main bounded WAL snapshot reader contract implemented across C1 (posting) and C2 (execution).
+ * Off-Main bounded WAL snapshot reader contract implemented across C1 (posting) and C2a (execution).
  * Reads execute on dedicated bounded query-only connections bound to verified openings and drained on close.
  */
 export interface BoundedSnapshotReader {

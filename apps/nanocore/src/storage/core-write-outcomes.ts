@@ -93,8 +93,13 @@ export interface RouteOutcomeProjection {
 
 /**
  * Single authoritative consistency builder producing a `CoreWriteClassifiedOutcome` from ACK + stage evidence (A12).
- * Enforces that any unknown stage, unknown product write, or uncertain rollback is ALWAYS classified as `unknown`
- * (never contradicted by a `provedNotCommitted` refusal), while preserving `productWritten: false` + `auditWritten: true`.
+ * Enforces ACK evidence precedence:
+ * - Any unknown stage, `productWritten === 'unknown'`, `auditWritten === 'unknown'`, or `decisionState === 'UNKNOWN'`
+ *   ALWAYS produces `outcomeClass: 'unknown'` (requires W8 original-key readback).
+ * - `temporary` (`provedNotStarted: true`) is permitted ONLY when `decisionState === 'NOT_COMMITTED'`,
+ *   `productWritten === false`, `auditWritten === false`, and ZERO stages committed (including `refusal-audit`).
+ *   A committed `refusal-audit` can NEVER project a `temporary` / `503` outcome.
+ * - Clean refusals preserve both `productWritten: false` and `auditWritten: boolean`.
  */
 export function classifyOutcomeFromAckEvidence(input: {
   readonly originalKey: CoreWriteOriginalKey;
@@ -105,7 +110,6 @@ export function classifyOutcomeFromAckEvidence(input: {
   if (ack === null) {
     if (candidate.outcomeClass === 'unknown') return candidate;
     if (candidate.outcomeClass === 'temporary') return candidate;
-    // Without a final ACK proving non-commit, refuse cannot claim provedNotCommitted unless pre-post proved; caller must supply ACK or use pre-post temporary/unknown.
     return {
       outcomeClass: 'unknown',
       reason: 'lost-ack',
@@ -116,12 +120,14 @@ export function classifyOutcomeFromAckEvidence(input: {
     };
   }
   const hasUnknownStage = ack.stages.some((stage) => stage.disposition === 'unknown');
+  const hasAnyCommittedStage = ack.stages.some((stage) => stage.disposition === 'committed');
   const hasCommittedProductStage = ack.stages.some(
     (stage) => stage.disposition === 'committed' && stage.stage !== 'refusal-audit'
   );
   if (
     ack.decisionState === 'UNKNOWN' ||
     ack.productWritten === 'unknown' ||
+    ack.auditWritten === 'unknown' ||
     hasUnknownStage ||
     (candidate.outcomeClass !== 'unknown' &&
       (ack.decisionState === 'COMMITTED' ||
@@ -130,7 +136,10 @@ export function classifyOutcomeFromAckEvidence(input: {
   ) {
     return {
       outcomeClass: 'unknown',
-      reason: hasUnknownStage ? 'partial-stage-unknown' : 'post-deciding-error',
+      reason:
+        hasUnknownStage || ack.auditWritten === 'unknown'
+          ? 'partial-stage-unknown'
+          : 'post-deciding-error',
       originalKey: ack.originalKey,
       stages: ack.stages,
       productWritten: ack.productWritten,
@@ -139,6 +148,23 @@ export function classifyOutcomeFromAckEvidence(input: {
         ? { driverCode: candidate.driverCode }
         : {}),
     };
+  }
+  if (candidate.outcomeClass === 'temporary') {
+    if (
+      ack.auditWritten === true ||
+      hasAnyCommittedStage ||
+      ack.decisionState !== 'NOT_COMMITTED'
+    ) {
+      return {
+        outcomeClass: 'unknown',
+        reason: 'post-deciding-error',
+        originalKey: ack.originalKey,
+        stages: ack.stages,
+        productWritten: ack.productWritten,
+        auditWritten: ack.auditWritten,
+      };
+    }
+    return candidate;
   }
   if (candidate.outcomeClass === 'refused') {
     return {

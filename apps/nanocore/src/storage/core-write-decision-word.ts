@@ -266,17 +266,18 @@ export function tryWorkerDecide(cell: DecisionCellRef): {
 /**
  * Worker-thread finalization:
  * - From `DECIDING` -> `COMMITTED | NOT_COMMITTED | UNKNOWN`.
- * - From `OPEN` -> `NOT_COMMITTED | UNKNOWN` (pre-DECIDING failure without entering DECIDING; never `COMMITTED`).
- * - From `REVOKED` -> `NOT_COMMITTED | UNKNOWN` (clean rollback -> `NOT_COMMITTED`; unproved rollback or unknown prior stage -> `UNKNOWN`; never `COMMITTED`).
- * Matches `(generation, fromState)` atomically via unsigned 64-bit CAS (A6, A7, C2a).
+ * - From `OPEN` or `REVOKED` -> ONLY `NOT_COMMITTED` (pre-DECIDING failure or clean revoke without entering DECIDING).
+ *   If rollback is unproved or an earlier stage is unknown, the command/stage outcome reports `UNKNOWN` on
+ *   `StageCommitOutcome` / `CommandFinalAck.decisionState` rather than mutating an `OPEN`/`REVOKED` cell to `UNKNOWN`.
+ * Matches `(generation, fromState)` atomically via unsigned 64-bit CAS (A6, A7, C2a #2).
  */
 export function sealDecisionFinal(
   cell: DecisionCellRef,
   fromState: 'OPEN' | 'REVOKED' | 'DECIDING',
   finalState: DecisionWordFinalStateName
 ): boolean {
-  if ((fromState === 'OPEN' || fromState === 'REVOKED') && finalState === 'COMMITTED') {
-    throw new Error(`A ${fromState} decision cell can never finalize to COMMITTED.`);
+  if ((fromState === 'OPEN' || fromState === 'REVOKED') && finalState !== 'NOT_COMMITTED') {
+    throw new Error(`A ${fromState} decision cell can only finalize to NOT_COMMITTED.`);
   }
   const view = new BigUint64Array(cell.buffer);
   const expected = packDecisionWord(cell.generation, DECISION_WORD_STATE[fromState]);

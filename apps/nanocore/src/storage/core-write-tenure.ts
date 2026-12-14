@@ -106,6 +106,70 @@ export function isHostAuthorityWriteFamily(family: string): family is HostAuthor
   return Object.hasOwn(HOST_AUTHORITY_OPERATION_DISCIPLINE, family);
 }
 
+/**
+ * Uniquely derives the `HostAuthorityWriteFamily` predicate key from a real `ControlWorkerCommand` shape
+ * (`operation` + inner `input`/`mutation` subkind) so C1, C2a, C2b, and C3 always agree on one canonical mapping (A11).
+ * Returns `null` only for operations outside Host-authority write families.
+ */
+export function resolveHostAuthorityWriteFamily(command: {
+  readonly operation: string;
+  readonly input?: unknown;
+  readonly mutation?: unknown;
+}): HostAuthorityWriteFamily | null {
+  const op = command.operation;
+  if (op === 'worker-control-heartbeat') return 'worker-control-heartbeat';
+  if (op === 'worker-control-record') return 'worker-control-record';
+  if (op === 'worker-control-final-status') return 'worker-control-final-status';
+  if (op === 'nanohost-epoch-kernel') return 'nanohost-epoch-kernel.transition';
+  if (op === 'runtime-target') return 'nanohost-owner.runtime-target';
+  if (op === 'nanohost-transport') return 'nanohost-owner.transport';
+  if (op === 'harness-lifecycle') return 'nanohost-owner.harness-lifecycle';
+  if (op === 'worker-storage-binding') return 'nanohost-owner.worker-storage-binding';
+  if (op === 'backend-session') return 'nanohost-owner.backend-session';
+  if (op === 'worker-image') return 'nanohost-owner.worker-image';
+
+  if (op === 'core-journal') {
+    const input =
+      command.input !== null && typeof command.input === 'object'
+        ? (command.input as Record<string, unknown>)
+        : null;
+    const kind = typeof input?.kind === 'string' ? input.kind : null;
+    if (kind === 'host-desired-objects') {
+      const mutation =
+        input?.mutation !== null && typeof input?.mutation === 'object'
+          ? (input.mutation as Record<string, unknown>)
+          : null;
+      const mutKind = typeof mutation?.kind === 'string' ? mutation.kind : null;
+      if (mutKind === 'apply-sync') return 'core-journal.host-desired-objects.apply-sync';
+      if (mutKind === 'upsert') return 'core-journal.host-desired-objects.upsert';
+      if (mutKind === 'advance-want') return 'core-journal.host-desired-objects.advance-want';
+      if (mutKind === 'admit-sandbox-allocation')
+        return 'core-journal.host-desired-objects.admit-sandbox-allocation';
+      return null;
+    }
+    if (kind !== null) {
+      const candidate = `core-journal.${kind}`;
+      if (isHostAuthorityWriteFamily(candidate)) return candidate;
+    }
+    return null;
+  }
+
+  if (op === 'nanohost-owner') {
+    const mutation =
+      command.mutation !== null && typeof command.mutation === 'object'
+        ? (command.mutation as Record<string, unknown>)
+        : null;
+    const kind = typeof mutation?.kind === 'string' ? mutation.kind : null;
+    if (kind !== null) {
+      const candidate = `nanohost-owner.${kind}`;
+      if (isHostAuthorityWriteFamily(candidate)) return candidate;
+    }
+    return null;
+  }
+
+  return null;
+}
+
 /** Closed refusal reasons returned by an in-transaction tenure predicate. */
 export type HostTenureFailureCode =
   | 'tenure_mismatch'
