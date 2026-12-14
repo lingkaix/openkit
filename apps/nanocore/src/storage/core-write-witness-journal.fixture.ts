@@ -8,6 +8,10 @@ import type { CoreWriteOriginalKey } from './core-write-original-key.js';
 import { isCoreWriteWireCommandEnvelope } from './core-write-ports.js';
 import type { HostTenureBinding } from './core-write-tenure.js';
 import {
+  type CoreWriteDecisionTransitionEvent,
+  observeCoreWriteDecisionTransitions,
+} from './core-write-test-points.js';
+import {
   CoreWriteTestSeamNotBoundError,
   type CoreWriteTestSeams,
   getCoreWriteTestSeams,
@@ -167,4 +171,61 @@ export function journal(
   }
   const pause = () => client.pauseForDataRootBackup(database);
   return { pause, database, target, admission, submit, lock, observePosts, object: f.object };
+}
+
+/** Observe a single owner-issued attempt. The worker may finish after the caller returns. */
+export function watchDecision(databaseKey: string, operation: string) {
+  const events: CoreWriteDecisionTransitionEvent[] = [];
+  onTestFinished(
+    observeCoreWriteDecisionTransitions((e) => {
+      if (e.databaseKey === databaseKey && e.operation === operation) events.push(e);
+    })
+  );
+  return async (attemptId: number) => {
+    const states = () => events.filter((e) => e.attemptId === attemptId).map((e) => e.state);
+    await vi.waitFor(() => expect(states().at(-1)).toMatch(/^(NOT_COMMITTED|COMMITTED)$/), {
+      timeout: 5000,
+    });
+    expect.soft(states()).toEqual(['OPEN', 'REVOKED', 'NOT_COMMITTED']);
+  };
+}
+
+// Hold a real earlier Core operation at the CAS. Open and close are lifecycle
+// requests and do not pass through the ordinary before-dequeue pause.
+export async function abortPending(
+  f: ReturnType<typeof journal>,
+  databaseKey: string,
+  operation: string,
+  submit: (signal: AbortSignal) => Promise<unknown>
+) {
+  const id = 'hold-' + operation;
+  const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target(id)));
+  const hold = f.submit(id, undefined, 12000);
+  const controller = new AbortController();
+  try {
+    await within(pause.reached);
+    const verify = watchDecision(databaseKey, operation);
+    const opened = Promise.withResolvers<number>();
+    const stop = observeCoreWriteDecisionTransitions((e) => {
+      if (e.databaseKey === databaseKey && e.operation === operation && e.state === 'OPEN')
+        opened.resolve(e.attemptId);
+    });
+    const pending = observe(submit(controller.signal));
+    try {
+      const attempt = await within(opened.promise);
+      controller.abort();
+      pause.release();
+      expect((await within(pending)).ok).toBe(false);
+      await verify(attempt);
+    } finally {
+      stop();
+      controller.abort();
+      pause.release();
+      await within(pending);
+    }
+  } finally {
+    pause.release();
+    pause.disarm();
+    await within(hold);
+  }
 }

@@ -17,9 +17,16 @@ import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { CONTROL_WORKER_VERSION } from './control-store-worker-protocol.js';
 import { type CommandFinalAck, createCommandDecisionCell } from './core-write-decision-word.js';
 import type { OpeningGeneration } from './core-write-lifecycle.js';
+import { observeCoreWriteDecisionTransitions } from './core-write-test-points.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { host, inventory, targetId } from './core-write-witness-host.fixture.js';
-import { arm, journal, observe, within } from './core-write-witness-journal.fixture.js';
+import {
+  arm,
+  journal,
+  observe,
+  watchDecision,
+  within,
+} from './core-write-witness-journal.fixture.js';
 import { openCoreDb, openWorkspaceReadDb, serverStoragePath } from './db.js';
 import { readNanoHostDesiredObject } from './nanohost-desired-objects-native.js';
 import { readbackNanoHostNativeByOriginalKey } from './nanohost-epoch-invalidation-native.js';
@@ -88,6 +95,48 @@ it('A3 a stale opening cannot consume the live backup pause token', async () => 
   }
   expect((await f.submit('live-resume')).ok).toBe(true);
 });
+
+it('A4 revoked policy close cannot publish after the database closes', async () => {
+  const { client, h, f, state, inspect } = await setup();
+  const operation = 'runtime-policy-publication';
+  const verify = watchDecision(f.database, operation);
+  const pause = arm((s) =>
+    s.pauseWorkerAt('before-dequeue', { databaseKey: f.database, operation })
+  );
+  const entered = Promise.withResolvers<void>();
+  const stop = observeCoreWriteDecisionTransitions((e) => {
+    if (e.operation === 'close' && e.databaseKey === f.database && e.state === 'OPEN')
+      entered.resolve();
+  });
+  const pending = observe(
+    client.runtimePolicyPublication(h.core, {
+      kind: 'close',
+      openingId: state.openingId,
+      expectedTransitionId: state.transitionId,
+      transitionId: randomUUID(),
+      publisherId: randomUUID(),
+    })
+  );
+  try {
+    const attempt = await within(pause.reached);
+    const closing = observe(client.close(f.database));
+    await within(entered.promise);
+    pause.release();
+    const result = await within(pending);
+    expect(await within(closing)).toMatchObject({ ok: true });
+    const after = await inspect();
+    const { openingId, ...before } = state;
+    const { openingId: nextId, ...rest } = after;
+    expect(nextId).not.toBe(openingId);
+    expect.soft({ ok: result.ok, after: rest }).toEqual({ ok: false, after: before });
+    await verify(attempt.commandId);
+  } finally {
+    stop();
+    pause.release();
+    pause.disarm();
+    await within(pending);
+  }
+}, 15000);
 
 it('A5 readback does not certify a different input for the same object', async () => {
   const { client, f } = await setup();

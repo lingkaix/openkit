@@ -19,7 +19,13 @@ import type { OpeningGeneration } from './core-write-lifecycle.js';
 import { type CoreWriteEntryObservation, observeCoreWriteEntry } from './core-write-test-points.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { host, inventory, physicalEpoch, targetId } from './core-write-witness-host.fixture.js';
-import { arm, journal, observe, within } from './core-write-witness-journal.fixture.js';
+import {
+  abortPending,
+  arm,
+  journal,
+  observe,
+  within,
+} from './core-write-witness-journal.fixture.js';
 
 function observeEntries() {
   const events: CoreWriteEntryObservation[] = [];
@@ -218,7 +224,9 @@ it('RA13 a second stage plan cannot replace the revoked decision of a journal su
   const result = await observe(
     client.coreJournal(f.database, input, { ...options, signal: abort.signal })
   );
-  expect(abort.signal.aborted).toBe(true);
+  await abortPending(f, f.database, 'core-journal', (signal) =>
+    client.coreJournal(f.database, input, { ...options, signal })
+  );
   expect({
     ok: result.ok,
     revoked: abort.signal.aborted,
