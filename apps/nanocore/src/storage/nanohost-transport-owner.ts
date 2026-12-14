@@ -39,7 +39,6 @@ import {
 import type { ControlHarnessLifecycleInputSchema } from './harness-lifecycle-codecs.js';
 import type { NanoHostRuntimeTargetEpochKernel } from './nanohost-epoch-invalidation.js';
 import type { NanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-codecs.js';
-import { prepareNanoHostRuntimeTargetTransition } from './nanohost-epoch-transition-prep.js';
 import {
   type ControlRuntimeTargetInput,
   type ControlRuntimeTargetResult,
@@ -582,6 +581,10 @@ export interface AdmittedNanoHostTransportStorage {
             { kind: 'sandbox.retire-unused-turn' }
           >
     ): Promise<void | string>;
+    prepareRuntimeTarget?(
+      input: ControlRuntimeTargetInput,
+      occurrenceId: string
+    ): Promise<StorageResult<'nanohost', NanoHostRuntimeTargetTransition>>;
     transitionRuntimeTarget(
       kernel: NanoHostRuntimeTargetEpochKernel,
       original: NanoHostRuntimeTargetTransition
@@ -673,9 +676,15 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
         reason: 'recovery-required' as const,
       };
     }
-    const original = owner.read((sqlite) =>
-      prepareNanoHostRuntimeTargetTransition(sqlite, input, occurrenceId)
-    );
+    if (!owner.prepareRuntimeTarget) {
+      if (input.kind === 'close') throw new ControlStoreWorkerError('unavailable', 'not-committed');
+      return {
+        state: 'unavailable' as const,
+        owner: 'nanohost' as const,
+        reason: 'recovery-required' as const,
+      };
+    }
+    const original = await owner.prepareRuntimeTarget(input, occurrenceId);
     if (original.state === 'ready') return owner.transitionRuntimeTarget(kernel, original.value);
     // This close could not prepare a post. Its refusal says nothing about an earlier write.
     if (input.kind === 'close') throw new ControlStoreWorkerError('unavailable', 'not-committed');

@@ -457,9 +457,10 @@ import {
   type RuntimePolicyPublicationResult,
   RuntimePolicyPublicationResultSchema,
 } from './runtime-policy-publication.js';
-import type {
-  ControlRuntimeTargetInput,
-  ControlRuntimeTargetResult,
+import {
+  type ControlRuntimeTargetInput,
+  type ControlRuntimeTargetResult,
+  RuntimeTargetRefusal,
 } from './runtime-target-codecs.js';
 import type { ControlScopedNotebookSqlInput } from './scoped-notebook-sql-codecs.js';
 import {
@@ -4718,16 +4719,24 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           const coreKey = `core:${serverStoragePath(root, 'control-kernel')}`;
           const core = this.openings.get(coreKey);
           const originalCoreOpening = core?.acknowledged ? core : undefined;
-          const prepare = (facts: ControlRuntimeTargetInput, owedClose?: () => boolean) =>
-            readCurrent(
-              (handle) =>
-                readers.prepareNanoHostRuntimeTargetTransition(handle, facts, randomUUID()),
-              false,
-              owedClose
-            );
+          const prepare = async (facts: ControlRuntimeTargetInput, owedClose?: () => boolean) => {
+            readCurrent(() => undefined, false, owedClose);
+            const prepared = await this.reader.readSnapshot({
+              databaseKey: database,
+              commandClass: 'read',
+              expectedOpeningGeneration: opening.openingGeneration,
+              queryName: 'nanohost.prepare-runtime-target-transition',
+              params: { input: facts, occurrenceKey: randomUUID() },
+              deadline: deadlineFromTimeoutMs(5_000),
+            });
+            if (prepared.state === 'value') return prepared.value;
+            if (prepared.state === 'failed-verification')
+              throw new RuntimeTargetRefusal(prepared.reason);
+            throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+          };
           const { observedAt } = input;
-          const allocation = await passThroughSignal(() =>
-            transitionTarget(kernel, prepare(input))
+          const allocation = await passThroughSignal(async () =>
+            transitionTarget(kernel, await prepare(input))
           );
           if (allocation.state !== 'ready' || !allocation.value)
             throw new ControlStoreWorkerError('owner-recovery-required', 'unknown');
@@ -4746,7 +4755,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               consumed = true;
               const owedClose = () => producer.active && closed();
               const result = await passThroughSignal(async () => {
-                const original = prepare(
+                const original = await prepare(
                   {
                     kind: 'close',
                     targetId,
@@ -5241,10 +5250,26 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 .value;
             });
           },
-          prepareRuntimeTarget: async (input, occurrenceId) =>
-            read((handle) =>
-              readers.prepareNanoHostRuntimeTargetTransition(handle, input, occurrenceId)
-            ),
+          prepareRuntimeTarget: async (input, occurrenceId) => {
+            try {
+              if (!gate.enabled()) return disabled;
+              readCurrent(() => undefined);
+              const prepared = await this.reader.readSnapshot({
+                databaseKey: database,
+                commandClass: 'read',
+                expectedOpeningGeneration: opening.openingGeneration,
+                queryName: 'nanohost.prepare-runtime-target-transition',
+                params: { input, occurrenceKey: occurrenceId },
+                deadline: deadlineFromTimeoutMs(5_000),
+              });
+              if (prepared.state === 'value') return { state: 'ready', value: prepared.value };
+              if (prepared.state === 'failed-verification')
+                throw new RuntimeTargetRefusal(prepared.reason);
+              return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
+            } catch (error) {
+              return serverOwnerUnavailable(owner, error);
+            }
+          },
           transitionRuntimeTarget: (kernel, original) => transitionTarget(kernel, original),
           beginEpochRetirement: epoch.beginEpochRetirement,
           stageEpochInvalidation: epoch.stageEpochInvalidation,
