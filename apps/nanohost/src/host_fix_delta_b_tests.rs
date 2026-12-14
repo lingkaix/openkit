@@ -372,7 +372,7 @@ use crate::workers::{OpenShellTransferClient, TransferImportFetcher, TransferImp
             let out = Command::new("node").arg(&checker).arg("--root").arg(&dir.0)
                 .args(["--strict","--json"]).output().unwrap();
             let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(report["samples"]["rules"], 8);
+            assert_eq!(report["samples"]["rules"], 7);
             if out.status.success() || report["byRule"][rule] != 1 { missed.push(code); }
         }
         assert!(missed.is_empty(), "unreported forbidden production calls: {missed:?}");

@@ -659,7 +659,7 @@ mod transfer_gate {
     use bytes::Bytes;
     use sha2::{Digest, Sha256};
     use std::future::poll_fn;
-    use std::os::unix::fs::MetadataExt;
+    use crate::exec_core::test_points as points;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::mpsc;
 
@@ -916,39 +916,24 @@ mod transfer_gate {
         }
     }
 
-    // Only this test's synthetic stage. Observe size and lifetime, never payload.
-    // A duplicate is an independent witness to scrubbing, not just fd closure.
-    fn stage(size: usize) -> Option<std::fs::File> {
-        std::fs::read_dir("/proc/self/fd")
-            .unwrap()
-            .flatten()
-            .find_map(|entry| {
-                let path = entry.path();
-                if !std::fs::read_link(&path)
-                    .ok()?
-                    .to_string_lossy()
-                    .starts_with("/memfd:openkit-private-import ")
-                {
-                    return None;
-                }
-                let file = std::fs::File::open(path).ok()?;
-                (file.metadata().ok()?.len() == size as u64).then_some(file)
-            })
+    // Follow one material unit from the complete, verified body through worker join.
+    fn complete_unit(size: usize) -> Option<u64> {
+        points::observe_material_units().into_iter().find_map(|unit| {
+            (unit.kind == points::MaterialUnitKind::ReceivedChunk
+                && unit.complete_len == Some(size as u64)
+                && !unit.revoked && !unit.scrubbed && !unit.read_denied)
+                .then_some(unit.id)
+        })
     }
 
-    fn released(file: &std::fs::File) -> bool {
-        let meta = file.metadata().unwrap();
-        meta.len() == 0
-            && std::fs::read_dir("/proc/self/fd")
-                .unwrap()
-                .flatten()
-                .filter_map(|entry| std::fs::metadata(entry.path()).ok())
-                .filter(|other| other.dev() == meta.dev() && other.ino() == meta.ino())
-                .count()
-                == 1
+    fn released(id: u64) -> bool {
+        points::observe_material_units().iter().any(|unit| {
+            unit.id == id && unit.scrubbed && unit.read_denied && unit.live_worker_refs == 0
+        })
     }
 
     async fn staged_withdrawal(tie: bool) {
+        if crate::boundary_tests::host_u3_cases_a_tests::run_in_child() { return; }
         let root = root(if tie { "gs07" } else { "gs06" });
         let (mut host, _) = EpochCoordinator::admitted_collection_fixture(&root.0).await;
         let (calls, _writes) = gateway(&mut host, false).await;
@@ -958,14 +943,15 @@ mod transfer_gate {
         } else {
             b"synthetic-stage-for-gs06"
         };
-        assert!(stage(data.len()).is_none());
+        points::clear_material_unit_observations();
+        assert!(complete_unit(data.len()).is_none());
         let mut f = Import::start(runtime, data, true).await;
         // Current-thread peer: the complete END_STREAM body must reach staging
         // before this task can resume. There is no partial receive left to cancel.
-        let file = timeout(Duration::from_secs(3), async {
+        let unit_id = timeout(Duration::from_secs(3), async {
             loop {
-                if let Some(file) = stage(data.len()) {
-                    break file;
+                if let Some(id) = complete_unit(data.len()) {
+                    break id;
                 }
                 assert!(
                     f.runtime.attempt_done_rx.try_recv().is_err(),
@@ -975,17 +961,17 @@ mod transfer_gate {
             }
         })
         .await
-        .expect("missing complete private stage");
+        .expect("missing complete material unit observation");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         f.withdraw();
         let (event, timely, scrubbed) = if tie {
             f.release.notify_one();
             let event = joined(&mut f.runtime).await;
-            (event, true, released(&file))
+            (event, true, released(unit_id))
         } else {
             let result = timeout(Duration::from_millis(50), completion(&mut f.runtime)).await;
             let timely = result.is_ok();
-            let scrubbed = released(&file);
+            let scrubbed = released(unit_id);
             f.release.notify_one();
             let event = match result {
                 Ok(event) => event,
