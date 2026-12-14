@@ -219,14 +219,6 @@ impl DockerImageBackend {
         }
     }
 
-    /// Points presence probes at a fixture program and a short deadline.
-    #[cfg(test)]
-    pub(super) fn with_probe_fixture(mut self, program: PathBuf, probe_budget: Duration) -> Self {
-        self.program = program;
-        self.probe_budget = probe_budget;
-        self
-    }
-
     /// Returns the exact epoch-private Docker socket used by image effects.
     pub fn docker_socket(&self) -> &Path {
         &self.docker_socket
@@ -290,43 +282,8 @@ impl DockerImageBackend {
 
 }
 
-/// Races one bounded async backend call against both an absolute `deadline` and optional `cancel` (G4, G8).
 #[cfg(test)]
-pub(super) async fn race_cancel_deadline<F, T>(
-    fut: F,
-    deadline: Instant,
-    cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
-) -> Result<T, &'static str>
-where
-    F: std::future::Future<Output = T>,
-{
-    if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst)) {
-        return Err("cancelled");
-    }
-    if Instant::now() >= deadline {
-        return Err("deadline exceeded");
-    }
-    let bound = crate::exec_core::ExecDeadline::from_std_deadline(deadline);
-    if let Some((flag, notify)) = cancel {
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if flag.load(Ordering::SeqCst) {
-            return Err("cancelled");
-        }
-        tokio::select! {
-            biased;
-            () = &mut notified => Err("cancelled"),
-            _ = bound.wait_until_aborted() => Err("deadline exceeded"),
-            value = fut => Ok(value),
-        }
-    } else {
-        bound
-            .run_cancellable(fut)
-            .await
-            .map_err(|_| "deadline exceeded")
-    }
-}
+mod fixtures;
 
 /// Aborts local archive validation promptly when cancellation is signalled before backend contact (G8).
 struct CancellableReadSeek<'a, R> {

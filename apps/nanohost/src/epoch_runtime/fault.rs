@@ -23,12 +23,6 @@ use crate::contract::{
     StorageAttachmentRequest,
 };
 use crate::exec_core::EpochCancelToken;
-#[cfg(test)]
-use openshell_sdk::SandboxRef;
-#[cfg(test)]
-use super::openshell_client::WorkerBootstrapMonitor;
-#[cfg(test)]
-use super::sandbox_bridge::OpenSandboxBridge;
 
 pub const OPENKIT_NANOHOST_SLICE: &str = "openkit-nanohost.slice";
 pub const STARTUP_READINESS_HARD_LIMIT: Duration = Duration::from_secs(120);
@@ -120,24 +114,6 @@ pub struct CreateUncertainty {
     pub(super) elapsed_ms: u64,
 }
 
-impl CreateUncertainty {
-    /// Captures only the specification-owned create invalidation fields.
-    #[cfg(test)]
-    pub fn new(
-        certainty_loss: CreateCertaintyLossPoint,
-        sandbox_lineage: &str,
-        attempt_lineage: &str,
-        elapsed: Duration,
-    ) -> Self {
-        Self {
-            certainty_loss,
-            sandbox_lineage: sandbox_lineage.to_string(),
-            attempt_lineage: attempt_lineage.to_string(),
-            elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-        }
-    }
-}
-
 /// Maps a proved exit onto the closed code or signal range.
 ///
 /// A status outside those ranges is a wait proof failure, not a guessed code.
@@ -205,17 +181,6 @@ pub struct EpochIncarnationBindings {
     pub(super) stopped: BTreeMap<String, SandboxIncarnation>,
 }
 
-/// Stop refusals before observation or at the terminal Epoch boundary.
-#[cfg(test)]
-#[derive(Debug)]
-pub(crate) enum StopIncarnationError {
-    /// The request cannot act on the admitted original.
-    Refused,
-    /// The original remains unproved and the Epoch must end without a Stop result.
-    #[allow(dead_code)]
-    Epoch(EpochFault),
-}
-
 /// One Epoch-local original reservation, held even when the provider reply is lost.
 #[derive(Clone)]
 pub struct SandboxIncarnation {
@@ -225,27 +190,6 @@ pub struct SandboxIncarnation {
     pub storage: StorageAttachmentRequest,
     pub native_id: Option<String>,
     pub stop_deadline: Option<Instant>,
-}
-
-#[cfg(test)]
-#[derive(Default)]
-pub(crate) struct IncarnationResources {
-    pub sandbox: Option<SandboxRef>,
-    pub bridge: Option<OpenSandboxBridge>,
-    pub bootstrap: Option<WorkerBootstrapMonitor>,
-    pub credentials: Option<super::credential_carrier::CredentialCarrier>,
-    pub credential_view: Option<super::credential_carrier::CredentialMountView>,
-    pub providers: Vec<crate::contract::StaticProviderBinding>,
-}
-
-#[cfg(test)]
-pub(super) const INCARNATION_STOP_ALLOWANCE: Duration = Duration::from_secs(90);
-
-/// The Create either bound a ready resident or proved and cleaned up a rejection.
-#[cfg(test)]
-pub(crate) enum ReservedCreate {
-    Ready,
-    Rejected,
 }
 
 /// Wakes the outer session when the member monitor or control owner closes the Epoch (R7 / B3).
@@ -267,11 +211,6 @@ impl MemberFailureSignal {
             commit_gate: Arc::new(Mutex::new(())),
             epoch_cancel,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new() -> Self {
-        Self::with_cancel_token(crate::exec_core::EpochCancelToken::new())
     }
 
     pub fn epoch_cancel_token(&self) -> crate::exec_core::EpochCancelToken {
@@ -510,3 +449,6 @@ fn record_task_outcome(member: MemberFailureSubject, outcome: &str, error_kind: 
         member.token()
     );
 }
+
+#[cfg(test)]
+mod fixtures;

@@ -351,23 +351,6 @@ impl RegistryAcquisition {
             .await
     }
 
-    /// Test-only helper retrieving one anonymous exact-digest image graph under a default deadline.
-    #[cfg(test)]
-    pub(crate) async fn acquire(
-        &self,
-        staging_root: &Path,
-        store: &ImageStore,
-        acquired_at: u64,
-    ) -> Result<String, AcquisitionError> {
-        let deadline = ExecDeadline::from_budget(
-            OwnerBudget::new(REGISTRY_MAX_TIME.as_millis() as u64, None, None),
-            Arc::new(SystemClock::new()),
-            EpochCancelToken::new(),
-        );
-        self.acquire_with_deadline(&deadline, staging_root, store, acquired_at)
-            .await
-    }
-
     async fn acquire_with_deadline(
         &self,
         deadline: &ExecDeadline,
@@ -3651,8 +3634,8 @@ fn json_string(input: &str, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-#[cfg(all(test, target_os = "linux"))]
-pub use tests::session_registry;
+#[cfg(test)]
+mod fixtures;
 
 #[cfg(test)]
 mod tests {

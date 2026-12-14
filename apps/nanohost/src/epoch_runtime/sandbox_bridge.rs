@@ -32,6 +32,8 @@ use crate::contract::{
 };
 use crate::exec_core::{FileStage, ImportEntry, VerifiedFile};
 use super::fault::{WatchedTask, record_task_abort};
+#[cfg(test)]
+use super::route_projection::OuterRouteProjection;
 
 pub const FORWARD_FRAME_CHANNEL_CAPACITY: usize = 4;
 const PRODUCED_FACT_CAPACITY_BYTES: usize = 8 * 1024 * 1024;
@@ -974,7 +976,7 @@ mod tests {
     async fn cancelled_nested_control_releases_forwarding_and_family_permits() {
         for relay_started in [false, true] {
             tokio::time::timeout(Duration::from_secs(5), async {
-                let projection = super::super::route_projection::OuterRouteProjection::new();
+                let projection = super::OuterRouteProjection::new();
                 let (outer_client_io, outer_server_io) = tokio::io::duplex(256 * 1024);
                 let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
                 let (reset_tx, mut reset_rx) = mpsc::unbounded_channel();

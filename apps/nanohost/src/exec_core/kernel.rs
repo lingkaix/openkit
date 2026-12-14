@@ -31,7 +31,7 @@ pub(super) trait SettledStopLookup {
 
 /// Empty lookup used by pure reducer tests that do not seed a receipt index.
 #[cfg(test)]
-pub(super) struct EmptySettledStopLookup;
+struct EmptySettledStopLookup;
 
 #[cfg(test)]
 impl SettledStopLookup for EmptySettledStopLookup {
@@ -107,7 +107,7 @@ impl ExactStopProof {
     }
 
     #[cfg(test)]
-    pub(super) fn for_kernel_test(proof: HostObjectAbsenceProof) -> Self {
+    fn for_kernel_test(proof: HostObjectAbsenceProof) -> Self {
         assert!(
             matches!(proof, HostObjectAbsenceProof::ExactStop { .. }),
             "for_kernel_test requires ExactStop"
@@ -547,7 +547,7 @@ impl HostKernel {
 
     /// Returns whether the kernel has at least one active or retained object.
     #[cfg(test)]
-    pub(super) fn has_objects(&self) -> bool {
+    fn has_objects(&self) -> bool {
         !self.objects.is_empty()
     }
 
@@ -558,14 +558,8 @@ impl HostKernel {
 
     /// Returns whether the kernel is waiting for the first Desired snapshot after connect.
     #[cfg(test)]
-    pub(super) fn awaiting_first_desired(&self) -> bool {
+    fn awaiting_first_desired(&self) -> bool {
         self.awaiting_first_desired
-    }
-
-    /// Returns the last accepted Desired revision.
-    #[cfg(test)]
-    pub(super) fn applied_revision(&self) -> u64 {
-        self.applied_revision
     }
 
     /// Single-truth publication gate query for `HostControl` (H-P1): returns
@@ -728,13 +722,6 @@ impl HostKernel {
         self.exchange_in_flight = true;
         self.last_exchange_sent_ms = now_ms;
         self.dirty = false;
-    }
-
-    /// Pure deterministic transition step implementing rows `T01`..`T25`.
-    #[cfg(test)]
-    pub(super) fn decide(&mut self, event: KernelEvent, now_ms: u64) -> Vec<KernelAction> {
-        let empty = EmptySettledStopLookup;
-        self.decide_with_index(event, now_ms, &empty)
     }
 
     /// Pure deterministic transition step with driver-owned read-only receipt index (U2 / U8).
@@ -2514,12 +2501,18 @@ impl HostKernel {
 }
 
 #[cfg(test)]
+mod fixtures;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::contract::{
         DEADLINE_IMAGE_ACQUIRE_MS, DEADLINE_IMAGE_BUILD_MS, DEADLINE_IMAGE_INSPECT_MS,
-        HostDesiredObject, HostSessionRef, NANOHOST_OBJECT_CONTRACT_JSON,
+        HostDesiredObject, HostSessionRef,
     };
+
+    const NANOHOST_OBJECT_CONTRACT_JSON: &str =
+        include_str!("../../../../docs/core/nanohost-object-contract.json");
 
     const TEST_EPOCH: &str = "hepoch_01950000-0000-7000-8000-000000000001";
     const TEST_STORE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

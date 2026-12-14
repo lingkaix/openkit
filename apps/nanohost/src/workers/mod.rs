@@ -7,6 +7,8 @@ mod file_transfer;
 mod image_acquisition;
 mod sandbox_worker;
 mod workspace_collect;
+#[cfg(test)]
+mod fixtures;
 
 pub(crate) use file_transfer::{
     H2TransferExportUploader, H2TransferImportFetcher, OpenShellTransferClient, ProvedSandbox,
@@ -23,8 +25,6 @@ pub(crate) use image_acquisition::{
     run_image_attempt, run_image_build_attempt, run_image_inspect_attempt,
     stage_registry_layout, 
 };
-#[cfg(test)]
-pub(crate) use image_acquisition::session_registry;
 pub(crate) use sandbox_worker::{
     ControlPublicationMsg, OwnerControlBridge, SandboxWorkerDeps, build_sandbox_worker_deps,
     canonical_create_input, finish_effect_observation,
@@ -40,4 +40,7 @@ pub(crate) use workspace_collect::{
 };
 
 #[cfg(test)]
-pub(crate) use workspace_collect::execute_collect;
+pub(crate) use fixtures::execute_collect;
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+pub(crate) use fixtures::session_registry;

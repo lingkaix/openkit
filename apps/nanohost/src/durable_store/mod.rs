@@ -8,6 +8,8 @@ mod image_backend;
 mod image_store;
 mod oci_archive;
 mod persistent_volume;
+#[cfg(test)]
+mod fixtures;
 
 #[allow(unused_imports)]
 pub(crate) use collect_staging::{
@@ -28,9 +30,6 @@ pub(crate) use image_store::{
     open_archive_nofollow,
 };
 
-#[cfg(test)]
-#[allow(unused_imports)]
-pub(crate) use oci_archive::test_oci_archive;
 #[allow(unused_imports)]
 pub(crate) use oci_archive::{
     ResolvedImport, SelectedPlatformManifest, import_projection_size, resolve_import_archive, select_host_platform_manifest, write_import_projection,
@@ -52,13 +51,7 @@ pub(crate) use persistent_volume::{
     run_storage_inspect_attempt, run_storage_purge_attempt,
 };
 #[cfg(test)]
-#[allow(unused_imports)]
-pub(crate) use persistent_volume::tests as persistent_volume_tests;
-
-#[cfg(test)]
-pub(crate) use oci_archive::oci_manifest_digest;
-
-#[cfg(test)]
-pub(crate) use oci_archive::{append_test_tar_directory, append_test_tar_entry, append_test_tar_member};
-#[cfg(test)]
-pub(crate) use persistent_volume::tests;
+pub(crate) use fixtures::{
+    append_test_tar_directory, append_test_tar_entry, append_test_tar_member, oci_manifest_digest,
+    test_oci_archive, tests,
+};

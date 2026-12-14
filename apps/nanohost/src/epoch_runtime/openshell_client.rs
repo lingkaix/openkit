@@ -36,7 +36,10 @@ use tower::{Service, ServiceExt, service_fn};
 
 use super::environment_provider::{AbsenceProof, Absent, EnvironmentProvider, ProviderInventory};
 #[cfg(test)]
-use super::environment_provider::{KeepAbsent, KeepPresent, LifecycleEffectError, Present};
+use super::fixtures::{
+    KeepAbsent, KeepPresent, LifecycleEffectError, Present, fixture_finished_watched_task,
+    storage_driver_config, tests as gateway_fixtures,
+};
 use super::fault::{
     CreateCertaintyLossPoint, EpochFault, WatchedTask,
     record_task_abort, record_task_return,
@@ -117,13 +120,7 @@ fn classify_ready_observation(
     }
 }
 
-/// Builds the sole NanoHost-generated Docker bind envelope for retained volumes.
-#[cfg(test)]
-pub(crate) fn storage_driver_config(mounts: &[StorageMount]) -> Result<Option<Struct>, EpochFault> {
-    storage_driver_config_for_projection(mounts, None)
-}
-
-fn storage_driver_config_for_projection(
+pub(super) fn storage_driver_config_for_projection(
     mounts: &[StorageMount],
     projection: Option<&Path>,
 ) -> Result<Option<Struct>, EpochFault> {
@@ -447,11 +444,6 @@ impl WorkerBootstrapMonitor {
     }
 
     /// Shares completion proofs and diagnostic join ownership with the existing monitor.
-    #[cfg(test)]
-    pub(crate) fn task_handles(&self) -> Option<HarnessTaskHandles> {
-        Some((self.response.clone(), self.bridge_route.clone()?))
-    }
-
     /// Stops the process-local response task after exact Sandbox absence fenced its worker.
     pub fn discard_after_sandbox_deletion(self) {
         record_task_abort(MemberFailureSubject::HarnessResponse);
@@ -1016,14 +1008,6 @@ impl NanoHostOpenShellClient {
     }
 
     /// Removes only known private projections after exact Sandbox absence, never while a Worker can use them.
-    #[cfg(test)]
-    pub(crate) async fn remove_static_providers(
-        &self,
-        bindings: &[crate::contract::StaticProviderBinding],
-    ) -> Result<(), EpochFault> {
-        self.remove_static_providers_inner(bindings).await
-    }
-
     async fn remove_static_providers_inner(
         &self,
         bindings: &[crate::contract::StaticProviderBinding],
@@ -1065,7 +1049,7 @@ impl NanoHostOpenShellClient {
     /// Returns proved native cleanup for a definite create failure. Identity mismatch,
     /// ambiguous creation, and unproved cleanup remain Epoch faults.
     #[cfg(test)]
-    pub async fn create_sandbox(
+    async fn create_sandbox_inner(
         &self,
         spec: SandboxSpec,
         policy: SandboxPolicy,
@@ -1251,11 +1235,6 @@ impl NanoHostOpenShellClient {
     ///
     /// Returns an epoch-invalidating fault when the request fails or identity differs.
     /// Provider behavior tests call this. The production session loop does not.
-    #[cfg(test)]
-    pub async fn get_sandbox(&self, name: &str) -> Result<SandboxRef, EpochFault> {
-        self.get_sandbox_inner(name).await
-    }
-
     async fn get_sandbox_inner(&self, name: &str) -> Result<SandboxRef, EpochFault> {
         let sandbox = self
             .connected()?
@@ -1310,7 +1289,7 @@ impl NanoHostOpenShellClient {
     /// Returns delete uncertainty unless a native acknowledgement or NotFound
     /// is followed by a separate terminal-absence proof through the typed SDK.
     #[cfg(test)]
-    pub async fn delete_sandbox(
+    async fn delete_sandbox_inner(
         &self,
         name: &str,
         expected_native_id: Option<&str>,
@@ -1350,7 +1329,7 @@ impl NanoHostOpenShellClient {
     ///
     /// Returns delete uncertainty when terminal absence is not proved.
     #[cfg(test)]
-    pub async fn wait_deleted(&self, name: &str, timeout: Duration) -> Result<(), EpochFault> {
+    async fn wait_deleted_inner(&self, name: &str, timeout: Duration) -> Result<(), EpochFault> {
         self.connected()?
             .wait_deleted(name, timeout, None)
             .await
@@ -1388,31 +1367,6 @@ impl NanoHostOpenShellClient {
     ///
     /// Returns an epoch-invalidating fault when authorization, identity validation,
     /// initialization, or the stock forward RPC fails.
-    #[cfg(test)]
-    pub async fn open_sandbox_bridge(
-        &self,
-        sandbox_name: &str,
-        sandbox_id: &str,
-        sandbox_integration_binding_ref: String,
-        sandbox_binding_ref: String,
-        route_projection: OuterRouteProjection,
-    ) -> Result<(OpenSandboxBridge, WatchedTask<Result<(), h2::Error>>), EpochFault> {
-        let deadline = ExecDeadline::from_budget(
-            OwnerBudget::new(BRIDGE_REESTABLISH_HARD_BOUND.as_millis() as u64, None, None),
-            Arc::new(SystemClock::new()),
-            EpochCancelToken::new(),
-        );
-        self.open_sandbox_bridge_inner(
-            &deadline,
-            sandbox_name,
-            sandbox_id,
-            sandbox_integration_binding_ref,
-            sandbox_binding_ref,
-            route_projection,
-        )
-        .await
-    }
-
     async fn open_sandbox_bridge_inner(
         &self,
         deadline: &ExecDeadline,
@@ -1619,7 +1573,7 @@ impl NanoHostOpenShellClient {
     /// Returns an epoch-invalidating fault when the connected Gateway does not
     /// accept the revocation request.
     #[cfg(test)]
-    pub async fn close_sandbox_bridge(&self, bridge: OpenSandboxBridge) -> Result<(), EpochFault> {
+    async fn close_sandbox_bridge(&self, bridge: OpenSandboxBridge) -> Result<(), EpochFault> {
         self.close_sandbox_bridge_inner(bridge).await
     }
 
@@ -1714,7 +1668,7 @@ impl NanoHostOpenShellClient {
     /// Returns an identity fault for malformed or mismatched input and otherwise
     /// preserves the existing lifecycle owner's fail-stop error.
     #[cfg(test)]
-    pub async fn execute_lifecycle_effect(
+    async fn execute_lifecycle_effect_inner(
         &self,
         request: &LifecycleEffectRequest,
         create: Option<(SandboxSpec, SandboxPolicy, Vec<StorageMount>)>,
@@ -1816,28 +1770,6 @@ impl NanoHostOpenShellClient {
     /// terminal event, a missing or duplicate exit status, an exit other than
     /// the file-helper success statuses zero and two, or an unclean RPC end.
     /// The caller interprets status two only for an optional export.
-    #[cfg(test)]
-    pub async fn exec_sandbox_interactive(
-        &self,
-        sandbox_name: &str,
-        command: &[String],
-        stdin: &mut (dyn Read + Send),
-        stdin_length: usize,
-        stdout: &mut (dyn Write + Send),
-        output_limit: usize,
-    ) -> Result<ExecSandboxInteractiveResult, EpochFault> {
-        self.exec_sandbox_interactive_inner(
-            None,
-            sandbox_name,
-            command,
-            stdin,
-            stdin_length,
-            stdout,
-            output_limit,
-        )
-        .await
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn exec_sandbox_interactive_inner(
         &self,
@@ -2003,16 +1935,6 @@ impl NanoHostOpenShellClient {
     ///
     /// Rejects malformed static lineage, request admission failure, a
     /// missing or malformed entry marker, and any unclean terminal response.
-    #[cfg(test)]
-    pub async fn exec_sandbox_worker_bootstrap(
-        &self,
-        request: WorkerBootstrapRequest,
-        sandbox_name: &str,
-    ) -> Result<WorkerBootstrapMonitor, EpochFault> {
-        self.exec_sandbox_worker_bootstrap_inner(None, request, sandbox_name)
-            .await
-    }
-
     async fn exec_sandbox_worker_bootstrap_inner(
         &self,
         deadline: Option<&ExecDeadline>,
@@ -2184,17 +2106,7 @@ pub(super) async fn dormant_provider_import_with_ctx(
         .map_err(|_| crate::contract::ProviderRefusal::NativeUnproved)?
 }
 
-/// Imports an already-projected non-secret profile through the pinned SDK only.
-#[cfg(test)]
-pub(crate) async fn dormant_provider_import(
-    client: &OpenShellClient,
-    deployment: &str,
-    profile: openshell_sdk::raw::proto::ProviderProfile,
-) -> Result<(), crate::contract::ProviderRefusal> {
-    dormant_provider_import_inner(client, deployment, profile).await
-}
-
-async fn dormant_provider_import_inner(
+pub(super) async fn dormant_provider_import_inner(
     client: &OpenShellClient,
     deployment: &str,
     profile: openshell_sdk::raw::proto::ProviderProfile,
@@ -2246,17 +2158,7 @@ pub(super) async fn dormant_provider_create_with_ctx(
         .map_err(|_| crate::contract::ProviderRefusal::NativeUnproved)?
 }
 
-/// Supplies transient credential material directly to native instance creation.
-#[cfg(test)]
-pub(crate) async fn dormant_provider_create(
-    client: &OpenShellClient,
-    deployment: &str,
-    provider: openshell_sdk::raw::proto::Provider,
-) -> Result<serde_json::Value, crate::contract::ProviderRefusal> {
-    dormant_provider_create_inner(client, deployment, provider).await
-}
-
-async fn dormant_provider_create_inner(
+pub(super) async fn dormant_provider_create_inner(
     client: &OpenShellClient,
     deployment: &str,
     provider: openshell_sdk::raw::proto::Provider,
@@ -2375,14 +2277,6 @@ impl NanoHostOpenShellClient {
     }
 
     /// Reads the original operation address only. A miss leaves delivery unknown.
-    #[cfg(test)]
-    pub(crate) async fn inspect_incarnation(
-        &self,
-        bound: &BoundAddress<'_, '_>,
-    ) -> Result<Option<SandboxRef>, AddressError> {
-        self.inspect_incarnation_inner(bound).await
-    }
-
     async fn inspect_incarnation_inner(
         &self,
         bound: &BoundAddress<'_, '_>,
@@ -2435,34 +2329,6 @@ impl NanoHostOpenShellClient {
     }
 
     /// Submits the already-authorized original create once. Recovery calls inspect.
-    #[cfg(test)]
-    pub(crate) async fn create_incarnation(
-        &self,
-        bound: &BoundAddress<'_, '_>,
-        original_intent: &str,
-        spec: SandboxSpec,
-        policy: SandboxPolicy,
-        mounts: &[StorageMount],
-        deadline: tokio::time::Instant,
-    ) -> Result<SandboxRef, AddressError> {
-        match self
-            .create_projected_incarnation(
-                bound,
-                original_intent,
-                spec,
-                policy,
-                (mounts, None),
-                deadline,
-            )
-            .await
-        {
-            Ok(IncarnationCreate::Ready(sandbox)) => Ok(sandbox),
-            Err(IncarnationCreateFailure::Unproved(error, _)) => Err(error),
-            Ok(IncarnationCreate::Rejected(_))
-            | Err(IncarnationCreateFailure::ObservationUnproved(_)) => Err(AddressError::Unknown),
-        }
-    }
-
     /// Sends the original Create with only the Epoch-owned daemon projections under `ExecCtx` (D5).
     pub async fn create_projected_incarnation_with_ctx(
         &self,
@@ -2475,29 +2341,6 @@ impl NanoHostOpenShellClient {
     ) -> Result<IncarnationCreate, IncarnationCreateFailure> {
         self.create_projected_incarnation_inner(
             ctx.as_deadline(),
-            bound,
-            original_intent,
-            spec,
-            policy,
-            storage,
-        )
-        .await
-    }
-
-    /// Sends the original Create with only the Epoch-owned daemon projections.
-    #[cfg(test)]
-    pub(crate) async fn create_projected_incarnation(
-        &self,
-        bound: &BoundAddress<'_, '_>,
-        original_intent: &str,
-        spec: SandboxSpec,
-        policy: SandboxPolicy,
-        storage: (&[StorageMount], Option<&Path>),
-        deadline: tokio::time::Instant,
-    ) -> Result<IncarnationCreate, IncarnationCreateFailure> {
-        let deadline = ExecDeadline::from_std_deadline(deadline.into_std());
-        self.create_projected_incarnation_inner(
-            &deadline,
             bound,
             original_intent,
             spec,
@@ -2655,14 +2498,6 @@ impl NanoHostOpenShellClient {
     }
 
     /// Reads the complete workspace census for a finished Create and verifies its original identity.
-    #[cfg(test)]
-    pub(crate) async fn observe_create_rejection_scope(
-        &self,
-        bound: &BoundAddress<'_, '_>,
-    ) -> Result<Option<SandboxRef>, &'static str> {
-        self.observe_create_rejection_scope_inner(bound).await
-    }
-
     async fn observe_create_rejection_scope_inner(
         &self,
         bound: &BoundAddress<'_, '_>,
@@ -2718,17 +2553,6 @@ impl NanoHostOpenShellClient {
     }
 
     /// Validates complete stock inventory against the admitted incarnation map.
-    #[cfg(test)]
-    pub(crate) async fn inventory_incarnations(
-        &self,
-        scope: ProviderScope<'_>,
-        rows: &[IncarnationRow<'_>],
-        page_size: i32,
-    ) -> Result<ProviderInventory<SandboxRef>, AddressError> {
-        self.inventory_incarnations_inner(scope, rows, page_size)
-            .await
-    }
-
     async fn inventory_incarnations_inner(
         &self,
         scope: ProviderScope<'_>,
@@ -2777,24 +2601,6 @@ impl NanoHostOpenShellClient {
 
     /// Dispatches name-addressed Delete under the caller's held row, then reads back absence.
     /// Stock inventory cannot join all accepted work, so release requires epoch renewal.
-    #[cfg(test)]
-    pub(crate) async fn delete_incarnation(
-        &self,
-        bound: &BoundAddress<'_, '_>,
-        original_native_id: &str,
-        original_attachment_generation: u64,
-        deadline: tokio::time::Instant,
-    ) -> Result<Absent, AddressError> {
-        let deadline = ExecDeadline::from_std_deadline(deadline.into_std());
-        self.delete_incarnation_inner(
-            &deadline,
-            bound,
-            original_native_id,
-            original_attachment_generation,
-        )
-        .await
-    }
-
     async fn delete_incarnation_inner(
         &self,
         deadline: &ExecDeadline,
@@ -2943,85 +2749,13 @@ impl EnvironmentProvider for NanoHostOpenShellClient {
 }
 
 #[cfg(test)]
-impl NanoHostOpenShellClient {
-    /// Reports the actual accepted identity before readiness polling in the stock fixture.
-    pub fn fixture_track_accepted_create(
-        &mut self,
-    ) -> mpsc::UnboundedReceiver<(String, String)> {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        self.fixture_accepted_create = Some(sender);
-        receiver
-    }
-
-    /// Authenticates the stock provider's admitted identity before its delayed provisioning ends.
-    pub(super) async fn fixture_dispatch_pending_create(
-        &self,
-        bound: &BoundAddress<'_, '_>,
-        original_intent: &str,
-        mut spec: SandboxSpec,
-        policy: SandboxPolicy,
-        mounts: &[StorageMount],
-        projection: &Path,
-    ) -> Result<String, AddressError> {
-        bound.create_labels(original_intent, &mut spec.labels)?;
-        let request = Self::sandbox_create_request(
-            spec,
-            policy,
-            (mounts, Some(projection)),
-            bound.name().to_owned(),
-            bound.scope().workspace,
-        )
-        .map_err(|_| AddressError::Conflict)?;
-        let response = self
-            .connected()
-            .map_err(|_| AddressError::Unknown)?
-            .raw_grpc()
-            .create_sandbox(request)
-            .await
-            .map_err(|_| AddressError::Unknown)?;
-        let meta = response
-            .into_inner()
-            .sandbox
-            .and_then(|sandbox| sandbox.metadata)
-            .ok_or(AddressError::Unknown)?;
-        bound.observe(&meta.workspace, &meta.name, &meta.id, &meta.labels)?;
-        Ok(meta.id)
-    }
-
-    /// Observes real Create dispatches, including refused provider calls.
-    pub fn fixture_track_create_dispatch(&mut self) -> mpsc::UnboundedReceiver<String> {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        self.fixture_create_dispatch = Some(sender);
-        receiver
-    }
-
-    /// Shortens only the test caller's accepted-Create readiness deadline.
-    pub(super) fn fixture_create_ready_timeout(&mut self, timeout: Duration) {
-        self.ready_timeout = timeout;
-    }
-
-    /// Installs a fixture-owned channel at the external Gateway boundary.
-    pub fn fixture_client(&mut self, client: OpenShellClient) {
-        self.client = Some(Arc::new(client));
-    }
-}
+impl NanoHostOpenShellClient {}
 
 #[cfg(test)]
-impl WorkerBootstrapMonitor {
-    /// Creates a real response-task monitor for coordinator lifecycle regressions.
-    pub fn from_test_task(
-        response: JoinHandle<Result<WorkerBootstrapCompletion, EpochFault>>,
-        bridge_route: WatchedTask<Result<(), h2::Error>>,
-    ) -> Self {
-        Self {
-            response: WatchedTask::new(response),
-            bridge_route: Some(bridge_route),
-        }
-    }
-}
+mod fixtures;
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use std::path::PathBuf;
 
     use openshell_sdk::SandboxPhase;
@@ -3035,289 +2769,17 @@ pub(crate) mod tests {
     use tonic::Status;
 
     use super::{
-        AbortOnDropJoin, CompiledOpenShellClient, LifecycleEffectKind, LifecycleEffectRequest,
-        ReadinessFailure, TypedOpenShellLifecycleClient, WorkerBootstrapMonitor,
-        classify_ready_observation, monitor_worker_bootstrap, storage_driver_config,
+        AbortOnDropJoin, CompiledOpenShellClient, CreateCertaintyLossPoint, LifecycleEffectKind,
+        LifecycleEffectRequest, ReadinessFailure, StorageMount, TypedOpenShellLifecycleClient,
+        WorkerBootstrapMonitor, classify_ready_observation, monitor_worker_bootstrap,
+        storage_driver_config,
     };
-    use super::super::fault::CreateCertaintyLossPoint;
-    use super::super::credential_carrier::StorageMount;
+    use super::gateway_fixtures::{
+        create_gateway_fixture, create_gateway_fixture_for, on_create_fixture_stack,
+    };
 
     /// Exact fixed worker-entry vocabulary accepted from stdout.
     const WORKER_ENTRY_MARKER: &[u8] = b"OPENKIT_WORKER_SHIM_ENTRY_V1\n";
-
-    /// Gives the composed debug SDK/session fixture enough stack without changing production.
-    pub(crate) fn on_create_fixture_stack(test: impl FnOnce() + Send + 'static) {
-        if let Err(panic) = std::thread::Builder::new()
-            .name("native-create-fixture".into())
-            .stack_size(16 * 1024 * 1024)
-            .spawn(test)
-            .expect("create fixture thread")
-            .join()
-        {
-            std::panic::resume_unwind(panic);
-        }
-    }
-
-    /// Shares RPC observations between the fixture peer and its assertions.
-    type GatewayCalls = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
-
-    /// Records only fixture-owned RPC methods and request bytes for exact-name cleanup checks.
-    pub(crate) struct CreateGatewayFixture {
-        pub peer: tokio::task::JoinHandle<()>,
-        pub calls: GatewayCalls,
-    }
-
-    /// Encodes a length-delimited fixture field in the pinned protobuf.
-    fn field(tag: u8, value: &[u8]) -> Vec<u8> {
-        let mut len = value.len();
-        let mut bytes = vec![tag];
-        while len >= 128 {
-            bytes.push((len as u8 & 0x7f) | 0x80);
-            len >>= 7;
-        }
-        bytes.push(len as u8);
-        bytes.extend_from_slice(value);
-        bytes
-    }
-
-    /// Encodes one pinned SandboxResponse without introducing another protobuf dependency.
-    fn sandbox_response(
-        id: &str,
-        name: &str,
-        phase: u8,
-        identity: Option<(&str, &str)>,
-    ) -> Vec<u8> {
-        // openshell.proto: response.sandbox=1; sandbox.metadata=1, status=3.
-        // datamodel.proto: metadata.id=1, name=2, labels=4, workspace=7; SandboxStatus.phase=6.
-        let mut metadata = [field(0x0a, id.as_bytes()), field(0x12, name.as_bytes())].concat();
-        if let Some((incarnation, epoch)) = identity {
-            for (label, value) in [
-                (crate::contract::INCARNATION_LABEL, incarnation),
-                (crate::contract::EPOCH_LABEL, epoch),
-            ] {
-                if value.is_empty() {
-                    continue;
-                }
-                let entry = [field(0x0a, label.as_bytes()), field(0x12, value.as_bytes())].concat();
-                metadata.extend(field(0x22, &entry));
-            }
-            metadata.extend(field(0x3a, b"default"));
-        }
-        field(
-            0x0a,
-            &[field(0x0a, &metadata), field(0x1a, &[0x30, phase])].concat(),
-        )
-    }
-
-    /// Runs only the external gRPC peer; the production SDK and lifecycle mapping stay intact.
-    pub(crate) async fn create_gateway_fixture(
-        case: &'static str,
-    ) -> (openshell_sdk::OpenShellClient, CreateGatewayFixture) {
-        create_gateway_fixture_for(case, "sandbox-one", None).await
-    }
-
-    /// Runs the scripted Gateway with the original provider name and immutable lineage.
-    pub(crate) async fn create_gateway_fixture_for(
-        case: &'static str,
-        sandbox: &str,
-        identity: Option<(&str, &str)>,
-    ) -> (openshell_sdk::OpenShellClient, CreateGatewayFixture) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let observed = calls.clone();
-        let sandbox = sandbox.to_owned();
-        let identity =
-            identity.map(|(incarnation, epoch)| (incarnation.to_owned(), epoch.to_owned()));
-        let peer = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut connection = h2::server::handshake(socket).await.unwrap();
-            let mut handlers = tokio::task::JoinSet::new();
-            let deleted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            loop {
-                tokio::select! {
-                    completion = handlers.join_next(), if !handlers.is_empty() => {
-                        completion.unwrap().expect("Gateway handler assertions");
-                    }
-                    stream = connection.accept() => {
-                        let Some(stream) = stream else { break };
-                        let (request, mut respond) = stream.expect("Gateway H2 stream");
-                        let method = request.uri().path().rsplit('/').next().unwrap().to_string();
-                        let observed = observed.clone();
-                        let deleted = deleted.clone();
-                        let sandbox = sandbox.clone();
-                        let identity = identity.clone();
-                        handlers.spawn(async move {
-                            let sandbox = sandbox.as_str();
-                            let identity = identity
-                                .as_ref()
-                                .map(|(incarnation, epoch)| (incarnation.as_str(), epoch.as_str()));
-                            let mut body = request.into_body();
-                            let mut bytes = Vec::new();
-                            // Interactive execution keeps stdin open until the exit event.
-                            // Read its initial gRPC frame, not EOF, before supplying file bytes.
-                            if method == "ExecSandboxInteractive" && case == "ready-export" {
-                                while bytes.len() < 5 || bytes.len() < 5 + u32::from_be_bytes(
-                                    bytes[1..5].try_into().unwrap()
-                                ) as usize {
-                                    let chunk = body.data().await.unwrap().unwrap();
-                                    body.flow_control().release_capacity(chunk.len()).unwrap();
-                                    bytes.extend_from_slice(&chunk);
-                                }
-                                assert!(bytes.windows(sandbox.len()).any(|v| v == sandbox.as_bytes()));
-                                observed.lock().unwrap().push((method, bytes));
-                                let mut output = respond.send_response(
-                                    http::Response::builder().status(200)
-                                        .header("content-type", "application/grpc").body(()).unwrap(),
-                                    false,
-                                ).unwrap();
-                                // ExecSandboxEvent: stdout.data, then exit with status 0.
-                                for event in [field(0x0a, &field(0x0a, b"proof\n")), field(0x1a, &[])] {
-                                    let mut frame = vec![0];
-                                    frame.extend_from_slice(&(event.len() as u32).to_be_bytes());
-                                    frame.extend_from_slice(&event);
-                                    output.send_data(bytes::Bytes::from(frame), false).unwrap();
-                                }
-                                let mut trailers = http::HeaderMap::new();
-                                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
-                                output.send_trailers(trailers).unwrap();
-                                return;
-                            }
-                            while let Some(chunk) = body.data().await {
-                                let chunk = chunk.unwrap();
-                                body.flow_control().release_capacity(chunk.len()).unwrap();
-                                bytes.extend_from_slice(&chunk);
-                            }
-                            if matches!(method.as_str(), "GetSandbox" | "DeleteSandbox") {
-                                // Name is the pinned native lookup key for both deletion and NotFound proof.
-                                let name = sandbox.as_bytes();
-                                let mut expected = vec![0, 0, 0, 0, (name.len() + 13) as u8, 0x0a, name.len() as u8];
-                                expected.extend_from_slice(name);
-                                expected.extend_from_slice(b"\x12\x09\x0a\x07default");
-                                assert_eq!(bytes, expected, "native cleanup must address the exact expected name in the default workspace");
-                            }
-                            if method == "ListSandboxes" && identity.is_some() {
-                                let expected = field(0x22, &field(0x0a, b"default"));
-                                assert_eq!(&bytes[5..], expected, "rejection listing must cover the complete original workspace");
-                            }
-                            let first_rejection_listing = {
-                                let mut calls = observed.lock().unwrap();
-                                let first = !calls.iter().any(|(previous, _)| previous == "ListSandboxes");
-                                calls.push((method.clone(), bytes));
-                                first
-                            };
-                            if method == "CreateSandbox" && case == "create-reply-lost" {
-                                respond.send_reset(h2::Reason::NO_ERROR);
-                                return;
-                            }
-                            let absent = deleted.load(std::sync::atomic::Ordering::SeqCst);
-                            if (method == "DeleteSandbox" && case == "delete-stalled")
-                                || (method == "GetSandbox" && absent && case == "absence-stalled")
-                                || (method == "GetSandbox" && !absent && case == "ready-stalled") {
-                                std::future::pending::<()>().await;
-                            }
-                            let (code, payload) = match method.as_str() {
-                                "ListSandboxes" if case == "fresh-empty" => ("0", Vec::new()),
-                                "ListSandboxes" if case == "fresh-present" => ("0", sandbox_response("native-id", sandbox, 2, identity)),
-                                "ListSandboxes" if identity.is_some() => match case {
-                                    "rejected-present" => ("0", sandbox_response("native-id", sandbox, 2, identity)),
-                                    "rejected-reproof-conflict" if first_rejection_listing => ("0", Vec::new()),
-                                    "rejected-reproof-conflict" => ("0", sandbox_response("different-native-id", sandbox, 2, identity)),
-                                    "rejected-foreign" => ("0", sandbox_response("foreign-id", "foreign-sandbox", 2, identity)),
-                                    "rejected-conflicting-name" => ("0", sandbox_response("foreign-id", sandbox, 2,
-                                        identity.map(|(_, epoch)| ("sbxi_019af584-1234-7abc-8123-456789abcdee", epoch)))),
-                                    "rejected-missing-label" => ("0", sandbox_response("foreign-id", sandbox, 2, Some(("", identity.unwrap().1)))),
-                                    "invalid-argument" | "invalid-argument-delete-not-found"
-                                    | "failed-precondition" | "resource-exhausted" => ("0", Vec::new()),
-                                    _ => ("14", Vec::new()),
-                                },
-                                "CreateSandbox" => match case {
-                                    "invalid-argument" | "invalid-argument-delete-not-found"
-                                        | "rejected-present" | "rejected-foreign"
-                                        | "rejected-conflicting-name" | "rejected-missing-label"
-                                        | "rejected-reproof-conflict"
-                                        | "delete-not-found-unproved" | "delete-unproved" | "absence-error"
-                                        | "absence-unproved" | "delete-stalled" | "absence-stalled" => ("3", Vec::new()),
-                                    "failed-precondition" => ("9", Vec::new()),
-                                    "resource-exhausted" => ("8", Vec::new()),
-                                    "unavailable" => ("14", Vec::new()),
-                                    "deadline" => ("4", Vec::new()),
-                                    "aborted" => ("10", Vec::new()),
-                                    "already-exists" => ("6", Vec::new()),
-                                    "invalid-response" => ("0", Vec::new()),
-                                    "wrong-name" => ("0", sandbox_response("native-id", "other-name", 1, identity)),
-                                    _ => ("0", sandbox_response("native-id", sandbox, 1, identity)),
-                                },
-                                "GetSandbox" if absent && matches!(case, "absence-error" | "delete-not-found-unproved") => ("14", Vec::new()),
-                                "GetSandbox" if absent && case != "absence-unproved" => ("5", Vec::new()),
-                                "GetSandbox" => match case {
-                                    "observation-unproved" => ("14", Vec::new()),
-                                    "wrong-id" => ("0", sandbox_response("other-id", sandbox, 2, identity)),
-                                    "wrong-error-id" => ("0", sandbox_response("other-id", sandbox, 3, identity)),
-                                    "wrong-pending-name" => ("0", sandbox_response("native-id", "other-name", 1, identity)),
-                                    "timeout" => ("0", sandbox_response("native-id", sandbox, 1, identity)),
-                                    "foreign-delete-completed" | "foreign-delete-accepted" | "ready-collection" | "ready-export" => ("0", sandbox_response("native-id", sandbox, 2, identity)),
-                                    _ => ("0", sandbox_response("native-id", sandbox, 3, identity)),
-                                },
-                                "DeleteSandbox" => {
-                                    deleted.store(true, std::sync::atomic::Ordering::SeqCst);
-                                    (match case {
-                                        "delete-unproved" => "14",
-                                        "invalid-argument-delete-not-found" | "delete-not-found-unproved" => "5",
-                                        _ => "0",
-                                    }, match case {
-                                        "foreign-delete-completed" => b"\x10\x01\x1a\x08other-id".to_vec(),
-                                        "foreign-delete-accepted" => b"\x10\x02\x1a\x08other-id".to_vec(),
-                                        _ => b"\x10\x01\x1a\x09native-id".to_vec(),
-                                    })
-                                }
-                                // Receipt witnesses deliberately have no Worker Shim endpoint.
-                            "ExecSandbox" if case == "foreign-delete-completed" => ("14", Vec::new()),
-                            _ => panic!("unexpected Gateway method {method}"),
-                            };
-                            if code != "0" && case == "rejected-present" && method == "CreateSandbox" {
-                                let mut stream = respond.send_response(http::Response::builder().status(200)
-                                    .header("content-type", "application/grpc")
-                                    .body(()).unwrap(), false).unwrap();
-                                let mut trailers = http::HeaderMap::new();
-                                trailers.insert("grpc-status", http::HeaderValue::from_static(code));
-                                stream.send_trailers(trailers).unwrap();
-                            } else if code != "0" {
-                                respond.send_response(http::Response::builder().status(200)
-                                    .header("content-type", "application/grpc")
-                                    .header("grpc-status", code).body(()).unwrap(), true).unwrap();
-                            } else {
-                                let mut stream = respond.send_response(http::Response::builder().status(200)
-                                    .header("content-type", "application/grpc").body(()).unwrap(), false).unwrap();
-                                let mut frame = vec![0];
-                                frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-                                frame.extend_from_slice(&payload);
-                                stream.send_data(bytes::Bytes::from(frame), false).unwrap();
-                                let mut trailers = http::HeaderMap::new();
-                                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
-                                stream.send_trailers(trailers).unwrap();
-                            }
-                        });
-                    }
-                }
-            }
-            while let Some(completion) = handlers.join_next().await {
-                completion.expect("Gateway handler assertions");
-            }
-        });
-        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
-        (
-            openshell_sdk::OpenShellClient::from_parts(
-                channel,
-                openshell_sdk::EdgeAuthInterceptor::noop(),
-            ),
-            CreateGatewayFixture { peer, calls },
-        )
-    }
 
     /// Both the ready deadline and failed absence proof use the production bounded cleanup path.
     #[test]
@@ -3424,7 +2886,7 @@ pub(crate) mod tests {
                             matches!(
                                 result,
                                 Err(super::LifecycleEffectError::Epoch(
-                                    super::super::fault::EpochFault::CreateOutcomeUncertain(_)
+                                    super::EpochFault::CreateOutcomeUncertain(_)
                                 ))
                             ),
                             "case={case}: accepted Create timeout or incomplete cleanup must fence the epoch"
@@ -3575,7 +3037,7 @@ pub(crate) mod tests {
         assert!(
             matches!(
                 result,
-                Err(super::super::fault::EpochFault::MemberExited(None))
+                Err(super::EpochFault::MemberExited(None))
             ),
             "worker monitor accepted {label}"
         );
@@ -3871,7 +3333,7 @@ pub(crate) mod tests {
 
     /// Drives the real response producer and completion classifier for each actual Tokio outcome.
     async fn task_outcome_fixture(kind: &str) {
-        use crate::epoch_runtime::{WatchedTask, fixture_finished_watched_task};
+        use super::{WatchedTask, fixture_finished_watched_task};
         let (events, incoming) = mpsc::channel(4);
         let mut keepalive = Some(events);
         match kind {
@@ -3992,7 +3454,7 @@ pub(crate) mod tests {
         });
         let abort = response.abort_handle();
         WorkerBootstrapMonitor {
-            response: crate::epoch_runtime::WatchedTask::new(response),
+            response: super::WatchedTask::new(response),
             bridge_route: None,
         }
         .discard_after_sandbox_deletion();
@@ -4369,7 +3831,7 @@ pub(crate) mod tests {
             .expect("OpenShell client production section")
             .0;
         let create_owner = production
-            .split_once("pub async fn create_sandbox")
+            .split_once("async fn create_sandbox_inner")
             .expect("sandbox create owner")
             .1
             .split_once("/// Gets one sandbox")

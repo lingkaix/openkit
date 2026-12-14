@@ -3,6 +3,8 @@
 use super::openshell_policy::render_sandbox_policy;
 use super::openshell_provider::{profile_digest, project_profile};
 use super::openshell_provider_policy::ProviderRefusal;
+#[cfg(test)]
+use super::openshell_provider_policy::verify_effective_policy;
 use openshell_sdk::raw::proto::{ProviderProfile, SandboxPolicy};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -246,7 +248,7 @@ mod tests {
             binding.base_policy.network_policies.len() + 1
         );
         let digest =
-            super::super::openshell_provider_policy::verify_effective_policy(&expected, &expected)
+            super::verify_effective_policy(&expected, &expected)
                 .unwrap();
         let proof = static_protection_proof(&binding, &digest, "0.1.10").unwrap();
         assert_eq!(proof["receiptId"], "receipt");
@@ -262,7 +264,7 @@ mod tests {
             .endpoints[0]
             .host = "other.example.com".into();
         assert!(
-            super::super::openshell_provider_policy::verify_effective_policy(&expected, &widened).is_err()
+            super::verify_effective_policy(&expected, &widened).is_err()
         );
         let mut nonuniform = intent();
         nonuniform["accessShape"]["endpoints"].as_array_mut().unwrap().push(json!({"name":"other_api","host":"other.example.com","port":443,"binaries":["/usr/bin/python3"]}));

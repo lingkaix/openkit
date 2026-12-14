@@ -8,19 +8,10 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-#[cfg(test)]
-use std::fs::OpenOptions;
 use std::io::ErrorKind;
-#[cfg(test)]
-use std::io::Write;
 use std::os::unix::fs::FileExt;
-#[cfg(test)]
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-#[cfg(test)]
-use sha2::{Digest, Sha256};
 
 use crate::contract::{
     CollectHeader, CollectMode, NANOHOST_CONTROL_IN_FLIGHT_BYTES, SnapshotPair,
@@ -169,37 +160,6 @@ impl CandidateBody {
         self.0.file.read_exact_at(&mut bytes, offset)?;
         Ok(bytes)
     }
-    #[cfg(test)]
-    pub(crate) fn bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        while (bytes.len() as u64) < self.len() {
-            bytes.extend(self.chunk(bytes.len() as u64, 65536).unwrap());
-        }
-        bytes
-    }
-    #[cfg(test)]
-    pub fn fixture(bytes: Vec<u8>) -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "openkit-candidate-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .unwrap();
-        file.write_all(&bytes).unwrap();
-        Self(Arc::new(StagedCandidate {
-            file,
-            path,
-            len: bytes.len() as u64,
-            digest: format!("sha256:{:x}", Sha256::digest(&bytes)),
-        }))
-    }
 }
 
 impl WorkspaceCollectDelivery {
@@ -234,15 +194,10 @@ impl WorkspaceCollectDelivery {
             Self::Candidate(candidate) => candidate.body.chunk(offset, maximum),
         }
     }
-
-    #[cfg(test)]
-    pub fn body(&self) -> Vec<u8> {
-        match self {
-            Self::Json { body, .. } => body.clone(),
-            Self::Candidate(candidate) => candidate.body.bytes(),
-        }
-    }
 }
+
+#[cfg(test)]
+mod fixtures;
 
 /// Headers for one collect result. JSON results carry no snapshot-pair headers.
 pub fn delivery_headers(delivery: &WorkspaceCollectDelivery) -> Vec<CollectHeader> {

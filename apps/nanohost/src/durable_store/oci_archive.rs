@@ -636,7 +636,7 @@ impl VerifiedArchiveMember {
 
 #[cfg(test)]
 /// Byte-slice adapter retained only for compact test fixtures.
-pub(crate) fn oci_manifest_digest(content: &[u8]) -> Result<String, AcquisitionError> {
+fn oci_manifest_digest(content: &[u8]) -> Result<String, AcquisitionError> {
     let mut archive = std::io::Cursor::new(content);
     verify_oci_archive(&mut archive, None).map(|verified| verified.digest)
 }
@@ -882,7 +882,7 @@ pub fn tar_text(bytes: &[u8]) -> Result<String, AcquisitionError> {
 }
 /// Produces one compact OCI archive for cross-module store tests.
 #[cfg(test)]
-pub(crate) fn test_oci_archive(payload: &[u8]) -> Vec<u8> {
+fn test_oci_archive(payload: &[u8]) -> Vec<u8> {
     let config = format!(
         "{{\"architecture\":\"arm64\",\"os\":\"linux\",\"label\":\"{:x}\"}}",
         Sha256::digest(payload)
@@ -931,17 +931,17 @@ pub(crate) fn test_oci_archive(payload: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
-pub(crate) fn append_test_tar_member(archive: &mut Vec<u8>, name: &str, contents: &[u8]) {
+fn append_test_tar_member(archive: &mut Vec<u8>, name: &str, contents: &[u8]) {
     append_test_tar_entry(archive, name, contents, b'0');
 }
 
 #[cfg(test)]
-pub(crate) fn append_test_tar_directory(archive: &mut Vec<u8>, name: &str) {
+fn append_test_tar_directory(archive: &mut Vec<u8>, name: &str) {
     append_test_tar_entry(archive, name, &[], b'5');
 }
 
 #[cfg(test)]
-pub(crate) fn append_test_tar_entry(archive: &mut Vec<u8>, name: &str, contents: &[u8], type_flag: u8) {
+fn append_test_tar_entry(archive: &mut Vec<u8>, name: &str, contents: &[u8], type_flag: u8) {
     let mut header = [0_u8; 512];
     header[..name.len()].copy_from_slice(name.as_bytes());
     write_tar_octal(&mut header[100..108], 0o600).unwrap();
@@ -1427,7 +1427,7 @@ pub(super) fn regular_tar_header(name: &str, contents_len: u64) -> Result<[u8; 5
     Ok(header)
 }
 
-fn write_tar_octal(field: &mut [u8], value: u64) -> Result<(), AcquisitionError> {
+pub(super) fn write_tar_octal(field: &mut [u8], value: u64) -> Result<(), AcquisitionError> {
     let encoded = format!("{value:0width$o}\0", width = field.len() - 1);
     if encoded.len() != field.len() {
         return Err(AcquisitionError::InvalidOciResult);

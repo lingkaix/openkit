@@ -29,6 +29,8 @@ use crate::exec_core::{ExecAbortReason, ExecCtx, ExecDeadline, RegisteredChild};
 #[cfg(test)]
 use crate::exec_core::{EpochCancelToken, OwnerBudget, SystemClock};
 use super::file_transfer::SandboxTransferClient;
+#[cfg(test)]
+use super::file_transfer::{ProvedSandbox, TransferExecError};
 use crate::exec_core::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
 use crate::exec_core::ExecutorOutcome;
 use crate::contract::{
@@ -77,57 +79,6 @@ const CORE_MEMBERS: &[&str] = &[
     "checkValues",
 ];
 
-
-/// Runs the production scan for one polled command.
-///
-/// Failures, including a missing worktree or an unavailable Git binary, become
-/// the two-member `effect_failed` result. The scan does not start for an invalid command.
-#[cfg(test)]
-pub fn execute_collect(
-    coordinator: &crate::epoch_runtime::EpochCoordinator,
-    request_id: &str,
-    input: &serde_json::Value,
-) -> WorkspaceCollectDelivery {
-    let started = Instant::now();
-    let mut command = match validate_collect_value(input) {
-        Ok(command) if command.request_id == request_id => command,
-        _ => return effect_failed(request_id),
-    };
-    // The gate checks the original reservation and storage attachment before opening a worktree.
-    let Ok(name) = crate::contract::sandbox_name(&command.sandbox_id) else {
-        return effect_failed(request_id);
-    };
-    command.sandbox_id = name;
-    let resolved = match coordinator.resolve_collection(&command) {
-        Ok(resolved) => resolved,
-        Err(_) => return effect_failed(request_id),
-    };
-    command.native_provider_values = match coordinator.provider_capture_check_values(&command) {
-        Ok(values) => values,
-        Err(_) => return effect_failed(request_id),
-    };
-    let git_bin = match pinned_git() {
-        Ok(path) => path,
-        Err(()) => return effect_failed(request_id),
-    };
-    let store = store_directory(
-        coordinator.collection_scan_root(),
-        &command.storage_ref,
-        &resolved.volume_ref,
-        &command.work_slot,
-    );
-    let mut collector = match WorkspaceCollector::open_with_fd_started(
-        &git_bin,
-        &store,
-        resolved.worktree,
-        started,
-    ) {
-        Ok(collector) => collector,
-        Err(()) => return effect_failed(request_id),
-    };
-    collector.started = started;
-    collector.collect(&command)
-}
 
 /// Runs `workspace.collect` directly from immutable worker inputs and `RevocableView` provider secrets
 /// without `CollectPlan` or `ExecutionContext` (D2, D5, D8).
@@ -791,7 +742,7 @@ fn is_regular_nonlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
 }
 
-fn effect_failed(request_id: &str) -> WorkspaceCollectDelivery {
+pub(super) fn effect_failed(request_id: &str) -> WorkspaceCollectDelivery {
     json_delivery(
         request_id,
         &format!(r#"{{"requestId":"{request_id}","outcome":"effect_failed"}}"#),
@@ -907,7 +858,7 @@ impl CollectLimits {
 }
 
 #[derive(Clone)]
-enum CollectCancelCtx {
+pub(super) enum CollectCancelCtx {
     Exec(ExecDeadline),
 }
 
@@ -999,13 +950,13 @@ fn test_boundary(label: &'static str) -> Result<(), ScanFault> {
     Ok(())
 }
 
-struct WorkspaceCollector {
+pub(super) struct WorkspaceCollector {
     git: GitStore,
     store: PathBuf,
     worktree_fd: OwnedFd,
     state: Option<ChainState>,
     cursor_tree: BTreeMap<Vec<u8>, TreeObject>,
-    started: Instant,
+    pub(super) started: Instant,
     limits: CollectLimits,
     attempt: bool,
     attempt_bytes: u64,
@@ -1035,7 +986,7 @@ impl WorkspaceCollector {
         Self::open_with_fd_started_ctx(git_bin, store, worktree_fd, started, None)
     }
 
-    fn open_with_fd_started_ctx(
+    pub(super) fn open_with_fd_started_ctx(
         git_bin: &Path,
         store: &Path,
         worktree_fd: OwnedFd,
@@ -1069,7 +1020,7 @@ impl WorkspaceCollector {
         Ok(collector)
     }
 
-    fn collect(&mut self, command: &CollectCommand) -> WorkspaceCollectDelivery {
+    pub(super) fn collect(&mut self, command: &CollectCommand) -> WorkspaceCollectDelivery {
         self.collect_between(command, || {})
     }
 
@@ -3952,7 +3903,7 @@ mod tests {
             Box<
                 dyn Future<
                         Output = Result<
-                            super::super::file_transfer::ProvedSandbox,
+                            super::ProvedSandbox,
                             crate::contract::AddressError,
                         >,
                     > + Send
@@ -3964,7 +3915,7 @@ mod tests {
                 .unwrap_or_else(|_| "nh-test".to_string());
             Box::pin(async move {
                 if ok {
-                    Ok(super::super::file_transfer::ProvedSandbox {
+                    Ok(super::ProvedSandbox {
                         id: "native-1".to_string(),
                         name,
                         raw: None,
@@ -3978,7 +3929,7 @@ mod tests {
         fn activate_static_provider<'a>(
             &'a self,
             _ctx: &'a ExecCtx,
-            _sandbox: &'a super::super::file_transfer::ProvedSandbox,
+            _sandbox: &'a super::ProvedSandbox,
             _prior: &'a [crate::contract::StaticProviderBinding],
             _binding: &'a crate::contract::StaticProviderBinding,
             _material: &'a crate::exec_core::RevocableView,
@@ -4021,12 +3972,12 @@ mod tests {
             _expected_len: usize,
         ) -> Pin<
             Box<
-                dyn Future<Output = Result<(i32, Vec<u8>), super::super::file_transfer::TransferExecError>>
+                dyn Future<Output = Result<(i32, Vec<u8>), super::TransferExecError>>
                     + Send
                     + 'a,
             >,
         > {
-            Box::pin(async move { Err(super::super::file_transfer::TransferExecError::BackendFailed) })
+            Box::pin(async move { Err(super::TransferExecError::BackendFailed) })
         }
 
         fn exec_import_entry<'a>(
@@ -4039,12 +3990,12 @@ mod tests {
             _expected_len: usize,
         ) -> Pin<
             Box<
-                dyn Future<Output = Result<(i32, Vec<u8>), super::super::file_transfer::TransferExecError>>
+                dyn Future<Output = Result<(i32, Vec<u8>), super::TransferExecError>>
                     + Send
                     + 'a,
             >,
         > {
-            Box::pin(async move { Err(super::super::file_transfer::TransferExecError::BackendFailed) })
+            Box::pin(async move { Err(super::TransferExecError::BackendFailed) })
         }
 
         fn exec_export_file<'a>(
@@ -4056,12 +4007,12 @@ mod tests {
             _output_limit: usize,
         ) -> Pin<
             Box<
-                dyn Future<Output = Result<(i32, usize), super::super::file_transfer::TransferExecError>>
+                dyn Future<Output = Result<(i32, usize), super::TransferExecError>>
                     + Send
                     + 'a,
             >,
         > {
-            Box::pin(async move { Err(super::super::file_transfer::TransferExecError::BackendFailed) })
+            Box::pin(async move { Err(super::TransferExecError::BackendFailed) })
         }
     }
 

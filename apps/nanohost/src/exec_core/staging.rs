@@ -570,13 +570,6 @@ impl SecretBuf {
             .with_unsealed_bytes(|bytes| std::str::from_utf8(bytes).is_ok())
     }
 
-    /// Compares unsealed UTF-8 content against an exact expected string without copying bytes (U7).
-    #[cfg(test)]
-    pub(crate) fn equals_utf8(&self, expected: &str) -> Result<bool, SecretBufError> {
-        self.slot
-            .with_unsealed_bytes(|bytes| std::str::from_utf8(bytes) == Ok(expected))
-    }
-
     /// Seals and transfers the secret bytes once at the final delivery gate.
     ///
     /// The returned `SealedSecret` scrubs its bytes on drop; the source `SecretBuf`
@@ -918,22 +911,6 @@ impl SecretWipeObserver {
     /// Returns true if a real controlled read on this slot would currently be denied (12:39Z SUP-ANSWER).
     pub fn is_read_denied(&self) -> bool {
         self.slot.is_revoked() || self.slot.is_sealed()
-    }
-
-    /// Returns `Some(length)` once `VerifiedFile::from_secret` has completed after digest verification (15:00Z).
-    #[cfg(test)]
-    pub(super) fn complete_len(&self) -> Option<u64> {
-        if self.slot.verified_complete.load(Ordering::SeqCst) {
-            Some(self.slot.complete_length.load(Ordering::SeqCst))
-        } else {
-            None
-        }
-    }
-
-    /// Returns the live worker owner reference count (`MaterialUnit` + `SecretBuf` + `RevocableView`) (15:00Z).
-    #[cfg(test)]
-    pub(super) fn live_worker_refs(&self) -> usize {
-        self.slot.live_worker_refs.load(Ordering::SeqCst)
     }
 }
 
@@ -1469,14 +1446,6 @@ impl VerifiedFile {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn stage_directory_for_test(&self) -> Option<&Path> {
-        match &self.backing {
-            VerifiedBacking::File(stage) => stage.directory.as_deref(),
-            VerifiedBacking::Secret { .. } => None,
-        }
-    }
-
     /// Reopens and rehashes the same single-link regular file before each delivery attempt.
     pub fn reader(&self) -> io::Result<File> {
         if self.revoked.load(Ordering::SeqCst) {
@@ -1601,6 +1570,9 @@ fn require_file_stage_capacity(directory: &File, reserved: u64) -> io::Result<()
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod fixtures;
 
 #[cfg(test)]
 #[path = "u3_material_port_tests.rs"]

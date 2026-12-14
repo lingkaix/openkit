@@ -248,18 +248,6 @@ impl DockerIngress {
         })
     }
 
-    /// Test-only helper starting `DockerIngress` with default clock/epoch.
-    #[cfg(test)]
-    pub(crate) fn start(path: &Path, upstream: &Path) -> io::Result<Self> {
-        Self::start_with_ctx(
-            path,
-            upstream,
-            Arc::new(SystemClock::new()),
-            EpochCancelToken::new(),
-            None,
-        )
-    }
-
     /// Returns a cloneable admission handle for off-lock executors (C6).
     pub fn handle(&self) -> DockerIngressHandle {
         DockerIngressHandle {
@@ -268,36 +256,10 @@ impl DockerIngress {
         }
     }
 
-    /// Reports the fixed Gateway listener task, independent of any request.
-    #[cfg(test)]
-    pub(crate) fn is_live(&self) -> bool {
-        !self.listener.is_finished() && self.live.load(Ordering::Acquire)
-    }
-
     /// Revokes stock bootstrap authority as soon as the Gateway proves healthy.
     pub fn finish_startup(&self) -> Result<(), &'static str> {
         self.close(STARTUP_OWNER)?
             .ok_or("Docker bootstrap mutations remain unproved")?;
-        Ok(())
-    }
-
-    /// Admits one new name. A stopped name is never admitted again in this Epoch.
-    #[cfg(test)]
-    pub(crate) fn admit(&self, name: &str) -> Result<(), &'static str> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| "Docker admission unavailable")?;
-        if self.listener.is_finished()
-            || state.active.contains(STARTUP_OWNER)
-            || state.entries.contains_key(name)
-        {
-            return Err("Docker admission conflicts with the original");
-        }
-        state
-            .entries
-            .insert(name.to_owned(), Incarnation::default());
-        state.active.insert(name.to_owned());
         Ok(())
     }
 
@@ -311,22 +273,6 @@ impl DockerIngress {
             return Err("Docker admission listener unavailable");
         }
         state.active.remove(name);
-        Self::joined_mutations(&state, name)
-    }
-
-    /// Reads the original closed gate without changing any live admission.
-    #[cfg(test)]
-    pub(crate) fn closed_mutations(
-        &self,
-        name: &str,
-    ) -> Result<Option<BTreeSet<String>>, &'static str> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| "Docker admission unavailable")?;
-        if !self.is_live() || state.active.contains(name) {
-            return Err("original Docker admission closure unproved");
-        }
         Self::joined_mutations(&state, name)
     }
 
@@ -962,6 +908,9 @@ fn pinned_startup_pull(query: &str) -> bool {
 fn impossible(error: Infallible) -> BoxError {
     match error {}
 }
+
+#[cfg(test)]
+mod fixtures;
 
 #[cfg(test)]
 mod tests {

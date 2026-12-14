@@ -7,11 +7,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Embedded machine-readable contract as data shared with NanoCore and `@openkit/worker-protocol`.
-#[cfg(test)]
-pub const NANOHOST_OBJECT_CONTRACT_JSON: &str =
-    include_str!("../../../../docs/core/nanohost-object-contract.json");
-
 pub const OBJECT_SCHEMA_VERSION: u32 = 1;
 pub const MAX_SNAPSHOT_BYTES: usize = 524_288;
 pub const MAX_OBJECTS: usize = 64;

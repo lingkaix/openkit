@@ -249,20 +249,6 @@ impl CredentialCarrier {
         Ok(carrier)
     }
 
-    /// Test-only initial carrier with empty bindings for scenario setup (TW NEEDS-POINT).
-    #[cfg(test)]
-    pub(crate) fn empty_for_test(root: &Path, sandbox_id: &str) -> Self {
-        Self {
-            namespace: None,
-            root: root.to_path_buf(),
-            sandbox_id: sandbox_id.to_owned(),
-            bindings: Vec::new(),
-            mount_points: Vec::new(),
-            projection: None,
-            staged_secrets: Mutex::new(Vec::new()),
-        }
-    }
-
     /// Returns only root-derived sources for the pinned OpenShell mount envelope.
     pub fn mounts(&self) -> Vec<StorageMount> {
         self.bindings
@@ -349,64 +335,6 @@ impl CredentialCarrier {
         }
         let mount =
             self.write_secret_binding(sandbox_id, address, secret, expected_digest, true)?;
-        self.bindings[index].3 = Some(receipt.to_string());
-        Ok(mount)
-    }
-
-    /// Test-only helper importing directly from a `VerifiedFile`.
-    #[cfg(test)]
-    pub fn import(
-        &mut self,
-        sandbox_id: &str,
-        relative: &Path,
-        source: &crate::exec_core::VerifiedFile,
-    ) -> Result<CredentialMount, &'static str> {
-        self.write_binding(sandbox_id, relative, source, false)
-    }
-
-    /// Replaces a delivered file in place. The host retains the same writable
-    /// descriptor and inode; consumer quiescence and reload belong to its profile.
-    /// A failed write must close or fence the Sandbox before consumer work resumes.
-    #[cfg(test)]
-    pub fn rewrite(
-        &mut self,
-        sandbox_id: &str,
-        relative: &Path,
-        source: &crate::exec_core::VerifiedFile,
-    ) -> Result<CredentialMount, &'static str> {
-        self.write_binding(sandbox_id, relative, source, true)
-    }
-
-    /// Test-only helper replacing directly from a `VerifiedFile`.
-    #[cfg(test)]
-    pub fn replace(
-        &mut self,
-        sandbox_id: &str,
-        address: &Path,
-        expected_receipt: &str,
-        receipt: &str,
-        source: &crate::exec_core::VerifiedFile,
-    ) -> Result<CredentialMount, &'static str> {
-        let index = self
-            .bindings
-            .iter()
-            .position(|(binding, _, _, _)| {
-                serde_json::to_vec(&[
-                    &binding.declaration_id,
-                    &binding.plan_id,
-                    &binding.receipt_id,
-                ])
-                .is_ok_and(|bytes| {
-                    address.to_str() == Some(format!("{:x}", Sha256::digest(bytes)).as_str())
-                })
-            })
-            .ok_or(INVALID)?;
-        if self.bindings[index].3.as_deref() != Some(expected_receipt)
-            || expected_receipt == receipt
-        {
-            return Err(INVALID);
-        }
-        let mount = self.write_binding(sandbox_id, address, source, true)?;
         self.bindings[index].3 = Some(receipt.to_string());
         Ok(mount)
     }
@@ -848,6 +776,9 @@ pub fn remove_fenced_epoch_carriers(run_root: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod fixtures;
 
 #[cfg(test)]
 mod tests {

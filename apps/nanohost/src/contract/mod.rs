@@ -92,6 +92,3 @@ pub(crate) use shared_values::{
     valid_collection_identity, valid_sandbox_bridge_binding, validate_digest, validate_opaque_ref,
     validate_credential_target,
 };
-
-#[cfg(test)]
-pub(crate) use object_contract::NANOHOST_OBJECT_CONTRACT_JSON;

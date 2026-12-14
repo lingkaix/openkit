@@ -13,22 +13,28 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
+#[cfg(test)]
+use super::attempt_runtime::AttemptResidue;
 use super::attempt_runtime::{
-    AttemptExitNotice, AttemptGrant, AttemptLoans, AttemptProof, AttemptResidue, AttemptReturns,
+    AttemptExitNotice, AttemptGrant, AttemptLoans, AttemptProof, AttemptReturns,
 };
 use super::capabilities::{
     AttemptId, AttemptKey, AttemptOp, RetainedCleanupFacts, SandboxFacts, SandboxStorageTuple,
     StandingCustodyHandle, StandingCustodyId, StandingServiceKind, StandingServiceRecord,
 };
 use super::exec_ctx::{AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, OwnerBudget};
+#[cfg(test)]
+use super::exec_ctx::ManualClock;
 use super::kernel::{
     ExactStopProof, ExecutorOutcome, HostKernel, KernelAction, KernelEvent,
     T24_DEADLINE_BEFORE_START_CAUSE,
 };
 use super::receipt_store::ReceiptIndexSnapshot;
-use super::staging::{MaterialRevocationScope, RevocableView, SecretBuf};
+use super::staging::{MaterialRevocationScope, SecretBuf};
+#[cfg(test)]
+use super::staging::RevocableView;
 use crate::contract::{
-    FailureResidue, HostDesiredSet, HostObjectAbsenceProof, HostObjectInventory, HostObjectKind,
+    FailureResidue, HostDesiredSet, HostObjectInventory, HostObjectKind,
     HostObjectStatus, HostObjectWant, HostTransferObjectSpec, StaticProviderBinding,
     StorageTargetBinding, class_deadline_ms, parse_image_spec, parse_sandbox_spec,
     parse_transfer_spec, sandbox_name,
@@ -719,81 +725,6 @@ mod target_table {
             }
         }
 
-        #[cfg(test)]
-        pub(super) fn test_standing_bootstrap_count(&self) -> usize {
-            self.sandbox_state
-                .values()
-                .filter(|owned| owned.bootstrap.is_some())
-                .count()
-        }
-
-        #[cfg(test)]
-        pub(super) fn test_has_standing_bootstrap(&self, sandbox_id: &str) -> bool {
-            self.sandbox_state
-                .get(sandbox_id)
-                .is_some_and(|owned| owned.bootstrap.is_some())
-        }
-
-        #[cfg(test)]
-        #[allow(clippy::too_many_arguments)]
-        pub(super) fn test_seed_standing_resident(
-            &mut self,
-            object_id: &str,
-            sandbox_id: &str,
-            incarnation_id: &str,
-            origin_physical_epoch: &str,
-            storage: SandboxStorageTuple,
-            monitor: Option<StandingCustodyHandle>,
-            binding: Option<(StaticProviderBinding, SecretBuf)>,
-            carrier: Option<(StandingCustodyHandle, Option<StandingCustodyId>)>,
-        ) {
-            let sbx_name = sandbox_name(incarnation_id)
-                .unwrap_or_else(|_| incarnation_id.to_owned());
-            let mut static_provider_names = Vec::new();
-            if let Some((b, secret)) = binding {
-                let _ = secret.promote_to_standing();
-                static_provider_names.push(b.provider_name.clone());
-                self.provider_material
-                    .entry(sandbox_id.to_owned())
-                    .or_default()
-                    .push(ProviderMaterialEntry { binding: b, secret });
-            }
-            let (carrier_handle, view_custody) = match carrier {
-                Some((h, v)) => (Some(h), v),
-                None => (None, None),
-            };
-            let facts = SandboxFacts {
-                incarnation_id: incarnation_id.to_owned(),
-                sandbox_id: sandbox_id.to_owned(),
-                sandbox_binding_ref: format!("sbind:{sandbox_id}"),
-                sandbox_integration_binding_ref: format!("sibind:{sandbox_id}"),
-                origin_physical_epoch: origin_physical_epoch.to_owned(),
-                native_id: None,
-                storage,
-                credential_view_custody: view_custody,
-                bridge_open: false,
-                static_provider_names,
-                standing_services: Vec::new(),
-                cleanup_facts: None,
-            };
-            self.sandbox_state.insert(
-                sandbox_id.to_owned(),
-                OwnedSandboxState {
-                    object_id: object_id.to_owned(),
-                    sandbox_name: sbx_name,
-                    original_request: String::new(),
-                    lease_id: String::new(),
-                    storage_targets: Vec::new(),
-                    published: true,
-                    facts,
-                    carrier: carrier_handle,
-                    bridge: None,
-                    bootstrap: monitor,
-                    stop_in_progress: false,
-                },
-            );
-        }
-
         pub(super) fn wipe_all_provider_material(&mut self) {
             for entries in self.provider_material.values() {
                 for entry in entries {
@@ -867,55 +798,10 @@ mod target_table {
                 })
                 .collect()
         }
-
-        #[cfg(test)]
-        pub(super) fn test_sandbox_facts(&self, sandbox_id: &str) -> Option<&SandboxFacts> {
-            self.sandbox_state
-                .get(sandbox_id)
-                .filter(|s| s.published)
-                .map(|s| &s.facts)
-        }
-
-        #[cfg(test)]
-        pub(super) fn test_provider_material_count(&self, sandbox_id: &str) -> usize {
-            self.provider_material.get(sandbox_id).map_or(0, Vec::len)
-        }
-
-        #[cfg(test)]
-        pub(super) fn test_seed_sandbox_create_request(
-            &mut self,
-            sandbox_id: &str,
-            create_request_id: String,
-        ) {
-            if let Some(owned) = self.sandbox_state.get_mut(sandbox_id) {
-                owned.original_request = create_request_id;
-            }
-        }
-
-        #[cfg(test)]
-        pub(super) fn test_static_provider_bindings(
-            &self,
-            sandbox_id: &str,
-        ) -> Vec<StaticProviderBinding> {
-            self.provider_material
-                .get(sandbox_id)
-                .map(|entries| entries.iter().map(|entry| entry.binding.clone()).collect())
-                .unwrap_or_default()
-        }
-
-        #[cfg(test)]
-        pub(super) fn test_provider_secret_views(&self, sandbox_id: &str) -> Vec<RevocableView> {
-            self.provider_material
-                .get(sandbox_id)
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .map(|entry| entry.secret.revocable_view())
-                        .collect()
-                })
-                .unwrap_or_default()
-        }
     }
+
+    #[cfg(test)]
+    mod fixtures;
 }
 
 use target_table::TargetTable;
@@ -1904,18 +1790,6 @@ impl HostControl {
         matches!(self.epoch_health, EpochHealth::Healthy) && !self.epoch_cancel.is_invalidated()
     }
 
-    /// Test-only read-only observer of standing Sandbox facts (only after publication).
-    #[cfg(test)]
-    pub(crate) fn sandbox_facts(&self, sandbox_id: &str) -> Option<&SandboxFacts> {
-        self.targets.test_sandbox_facts(sandbox_id)
-    }
-
-    /// Test-only read-only observer of active provider material count (without exposing bytes).
-    #[cfg(test)]
-    pub(crate) fn provider_material_count(&self, sandbox_id: &str) -> usize {
-        self.targets.test_provider_material_count(sandbox_id)
-    }
-
     /// Returns whether the control owner currently considers Host readiness established.
     pub fn is_ready(&self) -> bool {
         self.readiness_ready
@@ -1962,13 +1836,6 @@ impl HostControl {
         Some(AttemptKey::new(object_id, attempt_id))
     }
 
-    /// Test-only seeding helper for frozen acceptance fixture setup (09:56Z SUP-ANSWER).
-    #[cfg(test)]
-    pub(crate) fn set_sandbox_create_request(&mut self, sandbox_id: &str, create_request_id: String) {
-        self.targets
-            .test_seed_sandbox_create_request(sandbox_id, create_request_id);
-    }
-
     /// Attaches a standing bootstrap monitor custody handle under the D7 publication gate via R1 (A08).
     pub fn attach_standing_bootstrap(
         &mut self,
@@ -2001,73 +1868,6 @@ impl HostControl {
         self.targets.incarnation_by_sandbox_name()
     }
 
-    /// Test-only read-only observer of active static provider bindings (09:56Z SUP-ANSWER).
-    #[cfg(test)]
-    pub(crate) fn static_provider_bindings(&self, sandbox_id: &str) -> Vec<StaticProviderBinding> {
-        self.targets.test_static_provider_bindings(sandbox_id)
-    }
-
-    /// Test-only read-only observer of active static provider secret views (09:56Z SUP-ANSWER).
-    #[cfg(test)]
-    pub(crate) fn provider_secret_views(&self, sandbox_id: &str) -> Vec<RevocableView> {
-        self.targets.test_provider_secret_views(sandbox_id)
-    }
-
-    /// Test-only read-only observer of live Sandbox name presence (09:56Z SUP-ANSWER).
-    #[cfg(test)]
-    pub(crate) fn has_live_sandbox_named(&self, sandbox_name: &str) -> bool {
-        self.targets.has_live_sandbox_named(sandbox_name)
-    }
-
-    /// Read-only observer for `test_points`: count of owned standing bootstrap monitors.
-    #[cfg(test)]
-    pub(super) fn standing_bootstrap_count_for_test(&self) -> usize {
-        self.targets.test_standing_bootstrap_count()
-    }
-
-    /// Read-only observer for `test_points`: whether `sandbox_id` holds a standing bootstrap monitor.
-    #[cfg(test)]
-    pub(super) fn has_standing_bootstrap_for_test(&self, sandbox_id: &str) -> bool {
-        self.targets.test_has_standing_bootstrap(sandbox_id)
-    }
-
-    /// Read-only observer for `test_points`: current driver-owned receipt index version.
-    #[cfg(test)]
-    pub(super) fn driver_index_version_for_test(&self) -> u64 {
-        self.driver_index.version()
-    }
-
-    /// Read-only observer for `test_points`: number of standing bindings admitted for `object_id`.
-    #[cfg(test)]
-    pub(super) fn last_admitted_binding_count_for_test(&self, object_id: &str) -> Option<usize> {
-        self.last_admitted_binding_counts.get(object_id).copied()
-    }
-
-    /// Before-scenario seed helper for `test_points` (12:07Z + 12:08Z SUP-ANSWER).
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn seed_standing_resident_for_test(
-        &mut self,
-        object_id: &str,
-        sandbox_id: &str,
-        incarnation_id: &str,
-        origin_physical_epoch: &str,
-        storage: SandboxStorageTuple,
-        monitor: Option<StandingCustodyHandle>,
-        binding: Option<(StaticProviderBinding, SecretBuf)>,
-        carrier: Option<(StandingCustodyHandle, Option<StandingCustodyId>)>,
-    ) {
-        self.targets.test_seed_standing_resident(
-            object_id,
-            sandbox_id,
-            incarnation_id,
-            origin_physical_epoch,
-            storage,
-            monitor,
-            binding,
-            carrier,
-        );
-    }
 
     /// Pure snapshot of tracked Sandboxes from T04 target records for off-loop readiness census (O1, H-P2).
     pub fn readiness_known_sandboxes(&self) -> Vec<ReadinessSandboxSnapshot> {
@@ -2114,9 +1914,11 @@ fn status_id_ref(status: &HostObjectStatus) -> &str {
 }
 
 #[cfg(test)]
+mod fixtures;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::exec_ctx::ManualClock;
     use crate::contract::{HostDesiredObject, HostSessionRef, canonical_json_string};
 
     fn make_control() -> (HostControl, Arc<ManualClock>) {
@@ -2438,7 +2240,7 @@ mod tests {
         clock.advance_ms(1_500);
         // Finish obj-a; Delta 1 D12 checks expiry on every scheduling pass so obj-b MUST NOT spawn!
         let exit_actions = ctrl.step(
-            ControlEvent::AttemptExited(super::super::attempt_runtime::AttemptExitNotice::for_unit_test(
+            ControlEvent::AttemptExited(super::AttemptExitNotice::for_unit_test(
                 spawned_a.key,
                 ExecutorOutcome::Succeeded {
                     result: json!({ "digest": "sha256:aaaa" }),
@@ -2635,7 +2437,7 @@ mod tests {
         );
         // Simulate the Create attempt worker exiting cleanly after transitioning Sandbox to Running.
         let _ = ctrl.step(
-            ControlEvent::AttemptExited(super::super::attempt_runtime::AttemptExitNotice::for_unit_test(
+            ControlEvent::AttemptExited(super::AttemptExitNotice::for_unit_test(
                 key.clone(),
                 ExecutorOutcome::Succeeded { result: json!({}) },
                 AttemptReturns::default(),
@@ -2733,7 +2535,7 @@ mod tests {
             PublicationDecision::Accepted
         );
         let _ = ctrl.step(
-            ControlEvent::AttemptExited(super::super::attempt_runtime::AttemptExitNotice::for_unit_test(
+            ControlEvent::AttemptExited(super::AttemptExitNotice::for_unit_test(
                 create_key,
                 ExecutorOutcome::Succeeded {
                     result: json!({ "sandboxId": "sbx-o3" }),
@@ -2780,7 +2582,7 @@ mod tests {
         // Invalidate Epoch (O3 / F129): unproved Unknown Stop result must be suppressed (phase stays Releasing).
         let _ = ctrl.close_epoch("member_failed");
         let suppressed_actions = ctrl.step(
-            ControlEvent::AttemptExited(super::super::attempt_runtime::AttemptExitNotice::for_unit_test(
+            ControlEvent::AttemptExited(super::AttemptExitNotice::for_unit_test(
                 stop_key,
                 ExecutorOutcome::Unknown {
                     what: "stop_uncertain".to_owned(),

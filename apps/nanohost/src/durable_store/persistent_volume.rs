@@ -30,10 +30,14 @@ use crate::exec_core::ExecDeadline;
 use crate::exec_core::{DispositionKind, GuardedMutation, IssueResult, ValidateDecision};
 use crate::exec_core::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
 use crate::exec_core::ExecutorOutcome;
+#[cfg(test)]
+use super::collect_staging::{store_directory, validate_collect_command};
+#[cfg(test)]
+use super::oci_archive::host_oci_platform as host_oci_platform_for_test;
 use crate::contract::{
     CredentialBinding, FailureResidue, HostStorageOperation, PERSISTENT_VOLUME_ROOT,
     StorageAttachmentRequest, StorageTargetBinding, VolumeMount, parse_storage_spec,
-    valid_collection_identity, validate_credential_target, validate_digest, validate_opaque_ref,
+    validate_credential_target, validate_digest, validate_opaque_ref,
 };
 
 
@@ -66,7 +70,7 @@ const VERSION_LABEL: &str = "org.openkit.storage.version";
 pub struct ImageStorageLayout {
     pub digest: String,
     /// Immutable OCI build provenance, distinct from storage layout and its digest.
-    release_identity: Value,
+    pub(super) release_identity: Value,
     pub family: Option<String>,
     pub version: Option<String>,
     pub uid: u32,
@@ -75,12 +79,12 @@ pub struct ImageStorageLayout {
     pub os: String,
     pub architecture: String,
     pub targets: Vec<String>,
-    environment_defaults: EnvironmentDefaults,
+    pub(super) environment_defaults: EnvironmentDefaults,
 }
 
 /// Bounded literal defaults from verified Config.Env; Debug never exposes values.
 #[derive(Clone, PartialEq, Eq)]
-struct EnvironmentDefaults {
+pub(super) struct EnvironmentDefaults {
     defaults_digest: String,
     values: BTreeMap<String, String>,
 }
@@ -197,13 +201,6 @@ impl PersistentVolumeStore {
     /// Opens retained metadata without settling any existing writer.
     pub fn open_fixed(docker_socket: PathBuf) -> Result<Self, &'static str> {
         Self::open_at(PathBuf::from(PERSISTENT_VOLUME_ROOT), docker_socket, 0)
-    }
-
-    /// Test-only constructor bound to the current process UID.
-    #[cfg(test)]
-    pub(crate) fn open_for_test(root: PathBuf, docker_socket: PathBuf) -> Self {
-        Self::open_at(root, docker_socket, unsafe { libc::geteuid() })
-            .expect("open test persistent volume store")
     }
 
     fn open_at(
@@ -494,147 +491,6 @@ impl PersistentVolumeStore {
                 target: binding.target.clone(),
             })
             .collect())
-    }
-
-    /// Reads one exact locally installed image without acquisition or build.
-    #[cfg(test)]
-    pub fn inspect_image(&self, digest: &str) -> Result<ImageStorageLayout, &'static str> {
-        validate_digest(digest)?;
-        let output = self.docker_output(&["image", "inspect", "--format", "{{json .}}", digest])?;
-        parse_image_inspect(digest, &output)
-    }
-
-    /// Initializes only new targets, records attachment, and returns fixed mounts.
-    #[cfg(test)]
-    pub fn attach(
-        &mut self,
-        sandbox_id: &str,
-        request: &StorageAttachmentRequest,
-        layout: &ImageStorageLayout,
-    ) -> Result<Vec<VolumeMount>, &'static str> {
-        validate_attachment_request(sandbox_id, request, layout)?;
-        verify_private_directory(&self.root, self.owner_uid)
-            .map_err(|_| "persistent volume root identity invalid")?;
-        let association = self.association_path(&request.storage_ref);
-        if path_present_nofollow(&self.purging_path(&request.storage_ref))
-            .map_err(|_| "persistent storage purge lookup unavailable")?
-        {
-            return Err("persistent storage purge outcome unknown");
-        }
-        let previous = path_present_nofollow(&association)
-            .map_err(|_| "persistent storage association lookup unavailable")?
-            .then(|| self.read_metadata(&association))
-            .transpose()?;
-        let (available_bytes, _) = filesystem_capacity(&self.root)
-            .map_err(|_| "persistent storage capacity unavailable")?;
-        if available_bytes == 0 {
-            return Err("persistent storage capacity unavailable");
-        }
-        if let Some(metadata) = &previous {
-            if metadata.storage_ref != request.storage_ref
-                || metadata.scope_digest != request.scope_digest
-                || metadata.uid != layout.uid
-                || metadata.gid != layout.gid
-                || metadata.family != layout.family
-                || metadata.version != layout.version
-                || metadata.os != layout.os
-                || metadata.architecture != layout.architecture
-                || metadata.state == "unknown"
-                || (metadata.attachment.is_none()
-                    && request.attachment_generation <= metadata.attachment_generation)
-                || metadata.attachment.as_ref().is_some_and(|attachment| {
-                    attachment.generation != request.attachment_generation
-                        || attachment.sandbox_id != sandbox_id
-                        || metadata.layout_digest != request.layout_digest
-                })
-            {
-                return Err("persistent storage identity conflict");
-            }
-            for target in &metadata.targets {
-                if !target.initialized {
-                    return Err("persistent storage initialization incomplete");
-                }
-                verify_volume_directory(
-                    &self.volume_path(&association, &target.volume_ref),
-                    metadata.uid,
-                    metadata.gid,
-                )
-                .map_err(|_| "persistent storage target unavailable")?;
-            }
-            if request.targets.iter().any(|binding| {
-                metadata.targets.iter().any(|stored| {
-                    (stored.target == binding.target) != (stored.volume_ref == binding.volume_ref)
-                })
-            }) {
-                return Err("persistent storage target identity conflict");
-            }
-        }
-        let mut metadata = match previous {
-            Some(metadata) => metadata,
-            None => self.create_association(&association, request, layout)?,
-        };
-        // The first initializing write also fences purge requests for the old generation.
-        metadata.layout_digest = request.layout_digest.clone();
-        metadata.attachment_generation = request.attachment_generation;
-        for binding in &request.targets {
-            if metadata
-                .targets
-                .iter()
-                .any(|stored| stored.target == binding.target)
-            {
-                continue;
-            }
-            metadata.state = "initializing".to_string();
-            metadata.targets.push(StoredTarget {
-                extensions: serde_json::Map::new(),
-                target: binding.target.clone(),
-                volume_ref: binding.volume_ref.clone(),
-                initialized: false,
-            });
-            metadata
-                .targets
-                .sort_by(|left, right| left.target.cmp(&right.target));
-            self.write_metadata(&association, &metadata)?;
-            self.seed_target(
-                &association,
-                &layout.digest,
-                binding,
-                layout.uid,
-                layout.gid,
-            )?;
-            metadata
-                .targets
-                .iter_mut()
-                .find(|stored| stored.target == binding.target)
-                .expect("new target retained")
-                .initialized = true;
-            self.write_metadata(&association, &metadata)?;
-        }
-        metadata.state = "attached".to_string();
-        metadata.attachment = Some(StoredAttachment {
-            // Existing attachments were identity-checked above; a retry preserves their observations.
-            extensions: metadata
-                .attachment
-                .as_ref()
-                .map(|attachment| attachment.extensions.clone())
-                .unwrap_or_default(),
-            generation: request.attachment_generation,
-            sandbox_id: sandbox_id.to_string(),
-        });
-        self.write_metadata(&association, &metadata)?;
-        request
-            .targets
-            .iter()
-            .map(|binding| {
-                let source = self.volume_path(&association, &binding.volume_ref);
-                verify_volume_directory(&source, layout.uid, layout.gid)
-                    .map_err(|_| "persistent storage target unavailable")?;
-                Ok(VolumeMount {
-                    source,
-                    target: binding.target.clone(),
-                    })
-            })
-            .collect()
     }
 
     /// Creates only empty single-file mount points after image seeding.
@@ -1078,18 +934,6 @@ impl PersistentVolumeStore {
             sync_purge_directory(&self.root)?;
             Ok("purged")
         })())
-    }
-
-    /// Purges one exact detached association, fencing partial removal by rename.
-    #[cfg(test)]
-    pub fn purge(&mut self, storage_ref: &str, expected_generation: u64) -> Value {
-        if validate_opaque_ref(storage_ref).is_err() || expected_generation == 0 {
-            return json!({"storageRef": storage_ref, "state": "retained"});
-        }
-        let state = self
-            .purge_detached_association(storage_ref, expected_generation)
-            .unwrap_or("unknown");
-        json!({"storageRef": storage_ref, "state": state})
     }
 
     #[cfg(test)]
@@ -3156,7 +3000,10 @@ fn wait_child(child: &mut Child, limit: Duration) -> Result<(), &'static str> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod fixtures;
+
+#[cfg(test)]
+mod tests {
     use super::*;
     use std::io::Cursor;
     use std::os::unix::fs::symlink;
@@ -3202,18 +3049,18 @@ pub(crate) mod tests {
         ))
     }
 
-    pub(crate) fn test_store(root: &Path) -> PersistentVolumeStore {
+    pub(super) fn test_store(root: &Path) -> PersistentVolumeStore {
         let uid = unsafe { libc::geteuid() };
         PersistentVolumeStore::open_at(root.to_path_buf(), PathBuf::from("/missing"), uid).unwrap()
     }
 
     /// Returns the observed layout of the controlled registry fixture for the Core peer.
     #[cfg(target_os = "linux")]
-    pub(crate) fn prepared_layout(digest: &str) -> ImageStorageLayout {
+    fn prepared_layout(digest: &str) -> ImageStorageLayout {
         ImageStorageLayout {
             digest: digest.to_owned(),
             release_identity: json!({"sourceCommit": "a".repeat(40), "releaseTag": null}),
-            architecture: super::super::oci_archive::host_oci_platform()
+            architecture: super::host_oci_platform_for_test()
                 .unwrap()
                 .1
                 .into(),
@@ -3222,7 +3069,7 @@ pub(crate) mod tests {
     }
 
     /// Returns the image facts used by the admitted retained-volume fixture.
-    pub(crate) fn stored_layout() -> ImageStorageLayout {
+    pub(super) fn stored_layout() -> ImageStorageLayout {
         let uid = unsafe { libc::geteuid() };
         let gid = unsafe { libc::getegid() };
         ImageStorageLayout {
@@ -3240,7 +3087,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn stored_association(
+    pub(super) fn stored_association(
         store: &PersistentVolumeStore,
         storage_ref: &str,
         sandbox_id: &str,
@@ -4829,7 +4676,7 @@ pub(crate) mod tests {
             "acceptedBase": null, "previousHead": null,
             "checkValues": {"runtimeEnv": [], "loopbackDigests": ["c".repeat(64), "d".repeat(64)]}
         });
-        let command = crate::durable_store::validate_collect_command(
+        let command = super::validate_collect_command(
             &serde_json::to_vec(&input).unwrap(),
         )
         .unwrap();
@@ -4895,7 +4742,7 @@ pub(crate) mod tests {
         fs::create_dir(&tomb).unwrap();
         assert!(store.resolve_collection(&command).is_err());
         fs::remove_dir(&tomb).unwrap();
-        let before = crate::durable_store::store_directory(
+        let before = super::store_directory(
             &root,
             "storage-a",
             &resolved.volume_ref,
@@ -4910,7 +4757,7 @@ pub(crate) mod tests {
         let reattached = store.resolve_collection(&next).unwrap();
         assert_eq!(
             before,
-            crate::durable_store::store_directory(
+            super::store_directory(
                 &root,
                 "storage-a",
                 &reattached.volume_ref,
@@ -4919,7 +4766,7 @@ pub(crate) mod tests {
         );
         assert_ne!(
             before,
-            crate::durable_store::store_directory(
+            super::store_directory(
                 &root,
                 "storage-b",
                 "storage-b-volume",

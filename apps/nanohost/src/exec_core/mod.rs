@@ -14,6 +14,8 @@ mod host_control;
 mod kernel;
 mod receipt_store;
 mod staging;
+#[cfg(test)]
+mod fixtures;
 
 #[cfg(test)]
 pub(crate) mod test_points;
@@ -86,7 +88,4 @@ pub(crate) use staging::{
 };
 
 #[cfg(test)]
-pub(crate) use credential_slots::{select_usable_credential, write_credential_slot};
-
-#[cfg(test)]
-pub(crate) use receipt_store::ReconnectGateHook;
+pub(crate) use fixtures::{ReconnectGateHook, write_credential_slot};

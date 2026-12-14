@@ -4,6 +4,8 @@
 //! `durable_store` (3), and `epoch_runtime` (4).
 
 mod nanocore_session;
+#[cfg(test)]
+mod fixtures;
 
 pub(crate) use nanocore_session::{
     AsyncRustlsClientStream, CredentialPresentationOutcome, EstablishedOuterSession,
@@ -22,9 +24,4 @@ pub(crate) use nanocore_session::{
 };
 
 #[cfg(test)]
-pub(crate) use nanocore_session::{
-    EFFECT_OPERATION_COUNT, OuterSessionEnvelope, OuterSessionState, clear_lost_effect_result,
-    effect_cursor_start, effect_kind_for_cursor, fetch_transfer_import_bytes,
-    poll_effect_command, run_outer_session, submit_effect_result, submit_file_export_result,
-    submit_workspace_collect_result, upload_transfer_collect_candidate,
-};
+pub(crate) use fixtures::{fetch_transfer_import_bytes, run_outer_session};

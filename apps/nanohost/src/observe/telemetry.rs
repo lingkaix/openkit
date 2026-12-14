@@ -1,11 +1,9 @@
 //! Optional, content-free local observations and W3C native effect carriage.
 
-#[cfg(test)]
-use opentelemetry::propagation::{Extractor, Injector, TextMapPropagator};
 use opentelemetry::trace::{Link, SpanContext, Status, TraceContextExt, Tracer};
 use opentelemetry::{Context, KeyValue, global};
 #[cfg(test)]
-use opentelemetry_sdk::propagation::TraceContextPropagator;
+use super::fixtures::{extract, inject};
 
 /// One bounded local operation; early returns close it with a safe failure status.
 pub struct Observation {
@@ -61,49 +59,6 @@ impl Drop for Observation {
     fn drop(&mut self) {
         self.finish(false);
     }
-}
-
-/// Adapts only stock W3C trace fields, never arbitrary native metadata or baggage.
-#[cfg(test)]
-struct TraceHeaders<'a>(&'a http::HeaderMap);
-
-#[cfg(test)]
-impl Extractor for TraceHeaders<'_> {
-    fn get(&self, key: &str) -> Option<&str> {
-        self.0.get(key)?.to_str().ok()
-    }
-
-    fn keys(&self) -> Vec<&str> {
-        vec!["traceparent", "tracestate"]
-    }
-}
-
-/// Writes only the fields emitted by the stock W3C trace-context propagator.
-#[cfg(test)]
-struct TraceHeadersMut<'a>(&'a mut http::HeaderMap);
-
-#[cfg(test)]
-impl Injector for TraceHeadersMut<'_> {
-    fn set(&mut self, key: &str, value: String) {
-        if let (Ok(name), Ok(value)) = (
-            http::header::HeaderName::from_bytes(key.as_bytes()),
-            http::HeaderValue::from_str(&value),
-        ) {
-            self.0.insert(name, value);
-        }
-    }
-}
-
-/// Extracts from an empty base so a poll cannot supply unrelated ambient parentage.
-#[cfg(test)]
-pub(crate) fn extract(headers: &http::HeaderMap) -> Context {
-    TraceContextPropagator::new().extract_with_context(&Context::new(), &TraceHeaders(headers))
-}
-
-/// Injects diagnostic context without changing the command/result body or identity.
-#[cfg(test)]
-pub(crate) fn inject(context: &Context, headers: &mut http::HeaderMap) {
-    TraceContextPropagator::new().inject_context(context, &mut TraceHeadersMut(headers));
 }
 
 /// Reads only the existing standard exporter controls at normal service entry.

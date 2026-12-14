@@ -3,59 +3,9 @@
 //! See docs/core/runtime-model.md, Environment Provider And Worker Shim.
 //! Physical mutations use BoundAddress. Unbound orders exist only in provider fixtures.
 
-#[cfg(test)]
-use std::time::Duration;
-
 use super::fault::EpochFault;
-
-/// Separates native absence after a failed create from an Epoch-invalidating fault.
 #[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LifecycleEffectError {
-    /// The existing fail-stop fault still owns the complete Epoch.
-    Epoch(EpochFault),
-    /// Native absence is proved; the coordinator exposes this only after credential and attachment cleanup.
-    CreateCleanupProved,
-}
-
-#[cfg(test)]
-impl From<EpochFault> for LifecycleEffectError {
-    fn from(fault: EpochFault) -> Self {
-        Self::Epoch(fault)
-    }
-}
-
-/// Keep present folds the template, envelope, Volume writer and carrier into
-/// one contract. The current wire stages these two parts of the same order.
-#[cfg(test)]
-pub(crate) enum KeepPresent<T, E, A, C> {
-    Provision {
-        template: T,
-        envelope: E,
-        attachment: A,
-    },
-    Carry(C),
-}
-
-/// Physical readiness and shim readiness have different observations on the
-/// current wire. A provision result has no proof about the carrier.
-#[cfg(test)]
-pub(crate) enum Present<S, B, M> {
-    Provisioned(S),
-    Carried { bridge: B, monitor: M },
-}
-
-/// The current wire orders carrier close separately from physical deletion.
-/// The Sandbox name is an opaque address from the admitted incarnation.
-#[cfg(test)]
-pub(crate) enum KeepAbsent<'a, B> {
-    Carrier(B),
-    Sandbox {
-        name: &'a str,
-        expected_native_id: &'a str,
-        timeout: Duration,
-    },
-}
+use super::fixtures::{KeepAbsent, KeepPresent, LifecycleEffectError, Present};
 
 /// The immediate outcome of a keep-absent order. Only the owner of the stop
 /// unit can settle physical absence and authorize release.

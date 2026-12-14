@@ -11,6 +11,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use super::oci_archive::{AcquisitionError, ImageIoFailure, ImageIoStage};
+#[cfg(test)]
+use super::fixtures::{oci_manifest_digest, test_oci_archive};
 
 /// Default content ceiling for one NanoHost Image Store.
 pub const IMAGE_STORE_DEFAULT_CAPACITY_BYTES: u64 = 200 * 1024 * 1024 * 1024;
@@ -507,26 +509,6 @@ impl ImageStore {
         }
         let lock = self.try_lock()?;
         let result = self.open_verified_locked_with_deadline(digest, Some(ctx.as_deadline()));
-        drop(lock);
-        result
-    }
-
-    /// Opens and re-verifies one retained archive before an absolute build deadline.
-    ///
-    /// The returned descriptor is rewound and the store lock is released.
-    ///
-    /// # Errors
-    ///
-    /// Preserves retained bytes and reports unavailable state when the deadline expires.
-    #[cfg(test)]
-    pub fn read_verified_before(
-        &self,
-        digest: &str,
-        deadline: Instant,
-    ) -> Result<File, StoreError> {
-        validate_digest(digest)?;
-        let lock = self.try_lock()?;
-        let result = self.open_verified_locked(digest, Some(deadline));
         drop(lock);
         result
     }
@@ -1150,6 +1132,9 @@ fn sync_dir(path: &Path) -> Result<(), StoreError> {
 }
 
 #[cfg(test)]
+mod fixtures;
+
+#[cfg(test)]
 mod tests {
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Read, Write};
@@ -1158,7 +1143,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
-    use super::super::oci_archive::{AcquisitionError, ImageIoFailure, ImageIoStage};
+    use super::{AcquisitionError, ImageIoFailure, ImageIoStage};
 
     use super::{
         IMAGE_STORE_DEFAULT_CAPACITY_BYTES, ImageStore, StoreEntry, StoreEntryStatus, StoreError,
@@ -1185,8 +1170,8 @@ mod tests {
     }
 
     fn archive(root: &Path, label: &str) -> (File, String, Vec<u8>) {
-        let bytes = super::super::oci_archive::test_oci_archive(label.as_bytes());
-        let digest = super::super::oci_archive::oci_manifest_digest(&bytes).expect("fixture digest");
+        let bytes = super::test_oci_archive(label.as_bytes());
+        let digest = super::oci_manifest_digest(&bytes).expect("fixture digest");
         let path = root.join(format!(
             "archive-{}.tar",
             NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)

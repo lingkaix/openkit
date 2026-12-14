@@ -11,6 +11,8 @@ mod environment_provider;
 mod epoch_coordinator;
 mod epoch_evidence;
 mod fault;
+#[cfg(test)]
+mod fixtures;
 mod mount_ops;
 mod openshell_client;
 mod route_projection;
@@ -38,7 +40,11 @@ pub(crate) use docker_ingress::{DockerIngress, DockerIngressHandle};
 #[allow(unused_imports)]
 pub(crate) use environment_provider::{AbsenceProof, Absent, EnvironmentProvider, ProviderInventory};
 #[cfg(test)]
-pub(crate) use environment_provider::{KeepAbsent, KeepPresent, LifecycleEffectError, Present};
+pub(crate) use fixtures::{
+    IncarnationResources, KeepAbsent, KeepPresent, LifecycleEffectError, LifecycleEffectOutput,
+    Present, ReservedCreate, StopIncarnationError, dormant_provider_create,
+    dormant_provider_import, storage_driver_config, tests,
+};
 
 #[allow(unused_imports)]
 pub(crate) use epoch_coordinator::{
@@ -66,9 +72,6 @@ pub(crate) use mount_ops::{
     mount_present, require_no_mounts, require_prior_mounts_absent, unmount,
 };
 
-#[cfg(test)]
-#[allow(unused_imports)]
-pub(crate) use openshell_client::tests;
 #[allow(unused_imports)]
 pub(crate) use openshell_client::{
     IncarnationCreate, IncarnationCreateFailure, LifecycleEffectKind, LifecycleEffectRequest,
@@ -99,15 +102,3 @@ pub(crate) use start_barrier::require_previous_failure_group_gone;
 
 #[allow(unused_imports)]
 pub(crate) use stop_verifier::StopContainers;
-
-#[cfg(test)]
-pub(crate) use epoch_coordinator::LifecycleEffectOutput;
-#[cfg(test)]
-pub(crate) use fault::{IncarnationResources, ReservedCreate, StopIncarnationError};
-#[cfg(test)]
-pub(crate) use openshell_client::{
-    dormant_provider_create, dormant_provider_import, storage_driver_config,
-};
-
-#[cfg(test)]
-pub(crate) use epoch_coordinator::fixture_finished_watched_task;

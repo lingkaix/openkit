@@ -20,6 +20,10 @@ use std::sync::Arc;
 
 use super::capabilities::CredentialSelectionContext;
 use super::kernel::ExactStopProof;
+#[cfg(test)]
+use super::fixtures::ReconnectGateHook;
+#[cfg(test)]
+use super::kernel::{HostKernel, KernelAction, KernelEvent};
 use crate::contract::{
     HostObjectAbsenceProof, HostSandboxObjectSpec, PERSISTENT_VOLUME_ROOT,
     StorageAttachmentRequest, hex_id, is_incarnation, is_physical_epoch,
@@ -135,13 +139,6 @@ pub enum GuardedReceiptSettlement {
     },
 }
 
-/// Test-only missing-Stop observation hook (no dependency on external test modules, U10 MG1).
-#[cfg(test)]
-pub(crate) trait ReconnectGateHook: Send + Sync {
-    fn missing_stop(&self);
-    fn successor(&self);
-}
-
 /// Unforgeable settlement right minted ONLY by the receipt writer on `First` admission (U9).
 ///
 /// Non-`Clone`, non-`Default`, non-`Deserialize`, private fields. Consumed by settlement.
@@ -250,14 +247,14 @@ pub struct ReceiptRecord {
 
 /// Admission either authorizes a first effect or returns an already settled decision.
 #[cfg(test)]
-pub(super) enum CreateAdmission {
+enum CreateAdmission {
     First,
     Replay(CreateOutcome),
 }
 
 /// Durable stop admission either authorizes first teardown, reports in-flight, or replays (G5).
 #[cfg(test)]
-pub(super) enum StopAdmission {
+enum StopAdmission {
     First,
     InFlight,
     Replay {
@@ -289,7 +286,7 @@ pub struct ReceiptStore {
     _lock: File,
     identity: StoreIdentity,
     #[cfg(test)]
-    pub(crate) reconnect_gate: Option<Arc<dyn ReconnectGateHook>>,
+    pub reconnect_gate: Option<Arc<dyn ReconnectGateHook>>,
 }
 
 impl ReceiptStore {
@@ -426,7 +423,7 @@ impl ReceiptStore {
 
     /// Checks original command identity and commits admission before any local effect.
     #[cfg(test)]
-    pub(crate) fn admit(
+    fn admit(
         &mut self,
         request_id: &str,
         origin_epoch: &str,
@@ -891,7 +888,7 @@ impl ReceiptStore {
 
     #[cfg(test)]
     /// Commits durable Stop retirement admission keyed by original tuple before mutation (r07, G5).
-    pub(crate) fn admit_stop(
+    fn admit_stop(
         &mut self,
         request_id: &str,
         origin_epoch: &str,
@@ -968,7 +965,7 @@ impl ReceiptStore {
 
     #[cfg(test)]
     /// Persists proved Stop retirement evidence before replying on any connection (r07, G5).
-    pub(crate) fn settle_stop(&self, request_id: &str, outcome_digest: &str) -> io::Result<()> {
+    fn settle_stop(&self, request_id: &str, outcome_digest: &str) -> io::Result<()> {
         self.check_identity()?;
         if self.identity.retired_in_current_epoch.contains(request_id) {
             return Err(invalid());
@@ -992,7 +989,7 @@ impl ReceiptStore {
 
     #[cfg(test)]
     /// Persists a proved outcome before the caller can publish it on any connection.
-    pub(crate) fn settle(&self, request_id: &str, outcome: CreateOutcome) -> io::Result<()> {
+    fn settle(&self, request_id: &str, outcome: CreateOutcome) -> io::Result<()> {
         self.check_identity()?;
         if self.identity.retired_in_current_epoch.contains(request_id) {
             return Err(invalid());
@@ -1010,7 +1007,7 @@ impl ReceiptStore {
 
     /// Forms one bounded attestation with a closed disposition for each requested key.
     #[cfg(test)]
-    pub(crate) fn report(&self, request_ids: &[String]) -> Value {
+    fn report(&self, request_ids: &[String]) -> Value {
         let intact = self.check_identity().is_ok();
         let reports: Vec<_> = request_ids
             .iter()
@@ -1054,7 +1051,7 @@ impl ReceiptStore {
 
     /// Advances a wrapping ASCII cursor without letting unreadable or retained keys starve later keys.
     #[cfg(test)]
-    pub(crate) fn retained_page(&self, cursor: &mut Option<String>) -> io::Result<Vec<Value>> {
+    fn retained_page(&self, cursor: &mut Option<String>) -> io::Result<Vec<Value>> {
         let mut keys = Vec::new();
         for entry in fs::read_dir(&self.root)? {
             let name = entry?.file_name();
@@ -1468,7 +1465,7 @@ fn valid_id(value: &str) -> bool {
 
 /// Reads a bounded receipt or historical Stop identifier carried by Core.
 #[cfg(test)]
-pub(super) fn required_id<'a>(value: &'a Value, name: &str) -> io::Result<&'a str> {
+fn required_id<'a>(value: &'a Value, name: &str) -> io::Result<&'a str> {
     value
         .get(name)
         .and_then(Value::as_str)
@@ -2216,48 +2213,6 @@ impl SharedReceiptStore {
         (initial, rx)
     }
 
-    /// Read-only observer of the writer's committed version (for `test_points`).
-    #[cfg(test)]
-    pub(super) fn committed_version_for_test(&self) -> u64 {
-        self.committed_version.load(AtomicOrdering::SeqCst)
-    }
-
-    /// Test-only before-scenario seeding admission (SUP-HOST-CFGTEST-BOUNDARY-1214).
-    #[cfg(test)]
-    pub(crate) fn seed_admitted_for_test(
-        &self,
-        key: &ReceiptKey,
-    ) -> Result<GuardedReceiptAdmission, String> {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        self.writer_tx
-            .send(ReceiptWriterCmd::SeedAdmittedForTest {
-                key: key.clone(),
-                reply: WriterReply::Sync(tx),
-            })
-            .map_err(|_| "receipt writer thread unavailable".to_owned())?;
-        rx.recv()
-            .map_err(|_| "receipt writer thread unavailable".to_owned())?
-    }
-
-    /// Test-only before-scenario seeding settlement (SUP-HOST-CFGTEST-BOUNDARY-1214).
-    #[cfg(test)]
-    pub(crate) fn seed_settled_for_test(
-        &self,
-        key: &ReceiptKey,
-        settlement: GuardedReceiptSettlement,
-    ) -> Result<(), String> {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        self.writer_tx
-            .send(ReceiptWriterCmd::SeedSettledForTest {
-                key: key.clone(),
-                settlement,
-                reply: WriterReply::Sync(tx),
-            })
-            .map_err(|_| "receipt writer thread unavailable".to_owned())?;
-        rx.recv()
-            .map_err(|_| "receipt writer thread unavailable".to_owned())?
-    }
-
     /// Returns the store pin for authenticated readiness from the latest immutable snapshot.
     pub fn instance_id(&self) -> Result<String, String> {
         Ok(self.snapshot().instance_id().to_owned())
@@ -2564,6 +2519,9 @@ impl SharedReceiptStore {
         self.snapshot().readback(key)
     }
 }
+
+#[cfg(test)]
+mod fixtures;
 
 #[cfg(test)]
 mod tests {
@@ -2996,7 +2954,7 @@ mod tests {
 
         // R6: the kernel owns physical dispatch now. An accepted newer
         // snapshot may repeat absent while the same Stop is still pending.
-        use super::super::kernel::{HostKernel, KernelAction, KernelEvent};
+        use super::{HostKernel, KernelAction, KernelEvent};
         use crate::contract::{HostDesiredSet, canonical_json_string};
         let mut input = Fixture::command();
         input["imageDigest"] = json!(format!("sha256:{}", "d".repeat(64)));

@@ -396,118 +396,15 @@ fn kernel_metadata(path: &std::path::Path, deadline: tokio::time::Instant) -> Op
 }
 
 #[cfg(test)]
-pub(crate) mod collector_tests {
+use super::fixtures::collector_tests::Fixture;
+
+#[cfg(test)]
+mod tests {
+    use super::Fixture;
     use super::observe_from_sources_with_ctx;
     use serde_json::json;
     use std::path::PathBuf;
     use std::time::Duration;
-
-    /// Owns all fake backend commands and kernel files used by collector/race tests.
-    pub(crate) struct Fixture {
-        pub(crate) root: PathBuf,
-        pub(crate) binary: PathBuf,
-        pub(crate) socket: PathBuf,
-        pub(crate) proc_root: PathBuf,
-        pub(crate) cgroup_root: PathBuf,
-        pub(crate) id: String,
-    }
-
-    impl Fixture {
-        /// Creates a private executable that cannot address a real Docker socket.
-        pub(crate) fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
-                "resource-summary-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            std::fs::create_dir(&root).unwrap();
-            let fixture = Self {
-                binary: root.join("docker-fixture"),
-                socket: root.join("private.sock"),
-                proc_root: root.join("proc"),
-                cgroup_root: root.join("cgroup"),
-                root,
-                id: "a".repeat(64),
-            };
-            let inspect = json!([{"Id":fixture.id,"State":{"Pid":42,"Status":"running","OOMKilled":false},
-                "Config":{"Labels":{"openshell.ai/managed-by":"openshell", "openshell.ai/sandbox-namespace":"default",
-                    "openshell.ai/sandbox-id":"sandbox-id", "openshell.ai/sandbox-name":"sandbox-name"}}}]);
-            std::fs::write(fixture.root.join("inspect.json"), inspect.to_string()).unwrap();
-            fixture.script(&format!("case \"$4\" in\nls) printf '%s\\n' '{}' ;;\ninspect) cat '{}/inspect.json' ;;\n*) exit 1 ;;\nesac\n", fixture.id, fixture.root.display()));
-            fixture
-        }
-
-        /// Installs an attempt-local fake command, checking private connection arguments.
-        pub(crate) fn script(&self, body: &str) {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::write(&self.binary, format!("#!/bin/sh\nset -eu\n[ \"$1\" = --host ]\n[ \"$2\" = 'unix://{}' ]\n[ \"$3\" = container ]\nprintf '%s\\n' \"$4\" >> '{}/events'\n{}", self.socket.display(), self.root.display(), body)).unwrap();
-            std::fs::set_permissions(&self.binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-
-        /// Runs the actual bounded collector against this fixture's sources.
-        pub(crate) async fn observe(&self) -> Option<serde_json::Value> {
-            let ctx = crate::exec_core::ExecCtx::bind_deadline(
-                crate::exec_core::AttemptId::for_test(1),
-                std::time::Instant::now() + Duration::from_secs(5),
-                std::sync::Arc::new(crate::exec_core::SystemClock::new()),
-                crate::exec_core::AttemptCancelHandle::new(),
-                crate::exec_core::EpochCancelToken::new(),
-            );
-            observe_from_sources_with_ctx(
-                &ctx,
-                &self.socket,
-                "sandbox-id",
-                "sandbox-name",
-                &self.binary,
-                &self.proc_root,
-                &self.cgroup_root,
-            )
-            .await
-        }
-
-        /// Waits for proof that the fake private command actually started.
-        pub(crate) async fn child_pid(&self) -> i32 {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    if let Ok(raw) = std::fs::read_to_string(self.root.join("child.pid"))
-                        && let Ok(pid) = raw.trim().parse()
-                    {
-                        return pid;
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("fixture child started")
-        }
-
-        /// Requires the owned child to be killed and reaped, not merely abandoned.
-        pub(crate) async fn assert_reaped(&self, pid: i32) {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    // SAFETY: signal zero only probes existence of this fixture's child.
-                    if unsafe { libc::kill(pid, 0) } == -1
-                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-                    {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("collector child killed and reaped");
-        }
-    }
-
-    impl Drop for Fixture {
-        /// Releases only this fixture's local files after command containment checks.
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
 
     #[tokio::test]
     async fn resource_summary_independent_source_containment_excludes_parent_and_symlink() {
@@ -695,12 +592,8 @@ pub(crate) mod collector_tests {
             fixture.assert_reaped(pid).await;
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
     use super::summary_from_observation;
-    use serde_json::json;
 
     #[test]
     fn projects_only_the_seven_resource_fields_with_literal_units_and_bounds() {

@@ -187,26 +187,6 @@ impl InspectionState {
         (guard.host_sequence > 0).then(|| guard.clone())
     }
 
-    /// Publishes only the actual allocated connection after its complete ACK.
-    #[cfg(test)]
-    pub(crate) fn admit(&self, identity: &str, deployment: &str, generation: u64) {
-        if let Ok(mut current) = self.current.lock() {
-            Self::advance(&mut current);
-            if current.alive
-                && !identity.is_empty()
-                && !deployment.is_empty()
-                && generation > 0
-                && generation <= 9_007_199_254_740_991
-            {
-                current.binding = Some(Binding {
-                    identity: identity.into(),
-                    deployment: deployment.into(),
-                    generation,
-                });
-            }
-        }
-    }
-
     /// Clears availability before reconnect; the Epoch itself stays unchanged.
     pub fn clear(&self) {
         if let Ok(mut current) = self.current.lock() {
@@ -400,25 +380,6 @@ impl InspectionServer {
             state,
             task: task.abort_handle(),
         })
-    }
-
-    /// Substitutes only owner-permitted fixture sources and entry admission.
-    #[cfg(test)]
-    pub(crate) fn start_fixture(
-        state: Arc<InspectionState>,
-        fixture: test_support::Fixture,
-    ) -> Result<Self, Failure> {
-        Self::bind(
-            state,
-            &fixture.endpoint,
-            fixture.allowed_uid,
-            Sources {
-                machine: fixture.machine_id,
-                unit: fixture.unit_file,
-                observer: Some(fixture.unit_observer),
-                after_pin: fixture.after_pin,
-            },
-        )
     }
 }
 
@@ -1298,27 +1259,5 @@ pub fn cli() -> Result<(), Failure> {
     )
 }
 
-/// Verification substitutes observations while retaining actual IPC and process reads.
 #[cfg(test)]
-pub(crate) mod test_support {
-    use super::*;
-    /// Fixture-owned entry, admission and observed files; absent in production.
-    pub(crate) struct Fixture {
-        pub endpoint: Vec<u8>,
-        pub allowed_uid: u32,
-        pub machine_id: PathBuf,
-        pub unit_file: PathBuf,
-        pub unit_observer: Arc<dyn Fn() -> Result<String, Failure> + Send + Sync>,
-        pub after_pin: Option<Arc<dyn Fn() + Send + Sync>>,
-    }
-    /// Applies the same complete client, including deadline and peer credentials.
-    pub(crate) async fn inspect_at(
-        nonce: &str,
-        endpoint: &[u8],
-        allowed_uid: u32,
-    ) -> Result<Value, Failure> {
-        tokio::time::timeout(CLI_LIMIT, super::inspect_at(nonce, endpoint, allowed_uid))
-            .await
-            .map_err(|_| Failure::MeasurementUnavailable)?
-    }
-}
+mod fixtures;

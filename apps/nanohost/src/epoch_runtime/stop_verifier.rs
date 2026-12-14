@@ -24,6 +24,8 @@ use sha2::{Digest, Sha256};
 use super::docker_ingress::container_id;
 use super::credential_carrier::in_mount_namespace;
 use super::source_projection::{CGROUP_ROOT, ContainerState, daemon_client, daemon_inventory, inspect_container};
+#[cfg(test)]
+use super::source_projection::observe_readiness_containers;
 
 /// Single process-wide `StopVerifierMintKey` owned exclusively by `epoch_runtime::stop_verifier`
 /// (U3 / U10 R5: `stop_verifier` is named ONLY by `epoch_runtime/mod.rs`).
@@ -317,53 +319,6 @@ impl StopContainers {
         Ok(())
     }
 
-    /// Freezes every extant original group and observes frozen state before source withdrawal.
-    #[cfg(test)]
-    pub(crate) fn freeze(&self, deadline: Instant) -> Result<(), &'static str> {
-        for group in &self.groups {
-            if cgroup_state(group, &self.cgroup_root)?.is_some() {
-                write_control(group, &self.cgroup_root, "cgroup.freeze", b"1")?;
-                wait_state(group, &self.cgroup_root, deadline, |(_, frozen)| frozen)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Joins the original tasks, then clears the freezer before container removal.
-    #[cfg(test)]
-    pub(crate) fn kill_join(&self, deadline: Instant) -> Result<(), &'static str> {
-        for group in &self.groups {
-            if let Some((populated, frozen)) = cgroup_state(group, &self.cgroup_root)? {
-                if populated && !frozen {
-                    return Err("Sandbox cgroup is no longer frozen");
-                }
-                if populated {
-                    write_control(group, &self.cgroup_root, "cgroup.kill", b"1")?;
-                    wait_state(group, &self.cgroup_root, deadline, |(populated, _)| {
-                        !populated
-                    })?;
-                }
-                if cgroup_state(group, &self.cgroup_root)?.is_some() {
-                    write_control(group, &self.cgroup_root, "cgroup.freeze", b"0")?;
-                    wait_state(group, &self.cgroup_root, deadline, |(populated, frozen)| {
-                        !populated && !frozen
-                    })?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Removes exact stopped daemon records and checks that no original appeared again.
-    #[cfg(test)]
-    pub(crate) async fn remove_and_prove(
-        &self,
-        deadline: Instant,
-    ) -> Result<(), Cow<'static, str>> {
-        let bound = crate::exec_core::ExecDeadline::from_std_deadline(deadline);
-        self.remove_and_prove_bound(&bound).await
-    }
-
     /// Removes exact stopped daemon records and proves absence under an attempt `ExecCtx`.
     #[allow(dead_code)]
     pub async fn remove_and_prove_with_ctx(
@@ -629,6 +584,9 @@ fn wait_state(
 }
 
 #[cfg(test)]
+mod fixtures;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -768,7 +726,7 @@ mod tests {
                 stream.write_all(bytes.as_bytes()).await.unwrap();
             }
         });
-        let observed = super::super::source_projection::observe_readiness_containers(&path).await;
+        let observed = super::observe_readiness_containers(&path).await;
         peer.await.unwrap();
         fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();

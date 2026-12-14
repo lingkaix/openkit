@@ -149,7 +149,7 @@ pub fn select_usable_credential_secret(
 /// Test-only helper returning selected credential text. Production callers use
 /// `select_usable_credential_secret` (`SecretBuf`).
 #[cfg(test)]
-pub fn select_usable_credential(
+fn select_usable_credential(
     paths: &SlotPairPaths,
     context: &CredentialSelectionContext,
 ) -> SelectedCredential {
@@ -523,7 +523,7 @@ fn cleanup_stage_dirs(
 
 /// Test-only helper writing raw secret and companion metadata into one declared slot.
 #[cfg(test)]
-pub fn write_credential_slot(
+fn write_credential_slot(
     paths: &SlotPairPaths,
     slot: CredentialSlot,
     material: &SlotWriteMaterial,
@@ -800,6 +800,9 @@ pub fn clear_credential_slot(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod fixtures;
 
 #[cfg(all(test, unix))]
 mod tests {

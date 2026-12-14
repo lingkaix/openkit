@@ -20,12 +20,6 @@ impl AttemptId {
     pub const fn as_u64(self) -> u64 {
         self.0
     }
-
-    /// Test-only constructor for pure unit tests.
-    #[cfg(test)]
-    pub(crate) const fn for_test(id: u64) -> Self {
-        Self(id)
-    }
 }
 
 /// Exact attempt target key tying one `AttemptId` to its owning `object_id`.
@@ -97,12 +91,10 @@ impl<'a> WriterAbsenceProof<'a> {
     pub fn is_renewal(&self) -> bool {
         self.0.is_none()
     }
-
-    #[cfg(test)]
-    pub(crate) fn fixture(original: Option<&'a str>) -> Self {
-        Self(original)
-    }
 }
+
+#[cfg(test)]
+mod fixtures;
 
 static NEXT_STANDING_CUSTODY_ID: AtomicU64 = AtomicU64::new(1);
 

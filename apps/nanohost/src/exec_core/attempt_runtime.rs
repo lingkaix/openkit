@@ -30,13 +30,15 @@ use super::capabilities::{
     AttemptKey, AttemptOp, RetainedCleanupFacts, SandboxFacts, StandingCustodyHandle,
     StandingServiceRecord,
 };
+#[cfg(test)]
+use super::capabilities::{AttemptId, StandingServiceKind};
 use super::exec_ctx::{ExecCtx, OwnerBudget};
+#[cfg(test)]
+use super::exec_ctx::{AttemptCancelHandle, Clock, EpochCancelToken, ManualClock};
 use super::kernel::{ExactStopProof, ExecutorOutcome};
 use super::receipt_store::StorageEvidence;
 use super::staging::{MaterialRevocationScope, RevocableView, StagedTempDir};
-use crate::contract::{
-    FailureResidue, HostObjectAbsenceProof, HostObjectKind, StaticProviderBinding,
-};
+use crate::contract::{FailureResidue, HostObjectKind, StaticProviderBinding};
 
 /// Immutable per-attempt grant passed by value into `AttemptRuntime::spawn` (U1 / U4).
 ///
@@ -82,35 +84,6 @@ impl AttemptGrant {
             ctx,
             sandbox_facts,
             material_scope,
-            _sealed: (),
-        }
-    }
-
-    /// Unit-test fixture constructor for isolated worker tests (SUP-HOST-CFGTEST-BOUNDARY-1214).
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn for_unit_test(
-        key: AttemptKey,
-        kind: HostObjectKind,
-        op: AttemptOp,
-        spec: Value,
-        budget: OwnerBudget,
-        admitted_at: Instant,
-        deadline_at: Instant,
-        ctx: ExecCtx,
-        sandbox_facts: Option<SandboxFacts>,
-    ) -> Self {
-        Self {
-            key,
-            kind,
-            op,
-            spec,
-            budget,
-            admitted_at,
-            deadline_at,
-            ctx,
-            sandbox_facts,
-            material_scope: MaterialRevocationScope::standalone(),
             _sealed: (),
         }
     }
@@ -287,13 +260,6 @@ impl AttemptExitNotice {
         self.proof.as_ref()
     }
 
-    /// Test point 14: read-only check that the returned standing bridge handle exists and its
-    /// harness is ready without exposing the bridge handle.
-    #[cfg(test)]
-    pub(crate) fn returned_bridge_ready_for_test(&self) -> bool {
-        self.returns.bridge.as_ref().is_some_and(|b| b.is_alive())
-    }
-
     pub(super) fn into_parts(
         self,
     ) -> (
@@ -310,18 +276,6 @@ impl AttemptExitNotice {
             self.residue,
             self.proof,
         )
-    }
-
-    /// Test-double constructor for pure `HostControl` unit tests (SUP-HOST-CFGTEST-BOUNDARY-1214).
-    #[cfg(test)]
-    pub(crate) fn for_unit_test(
-        key: AttemptKey,
-        outcome: ExecutorOutcome,
-        returns: AttemptReturns,
-        residue: AttemptResidue,
-        proof: Option<AttemptProof>,
-    ) -> Self {
-        Self::new(key, outcome, returns, residue, proof)
     }
 }
 
@@ -1698,12 +1652,11 @@ pub const fn attempt_residue_from_failure(residue: FailureResidue) -> AttemptRes
 }
 
 #[cfg(test)]
+mod fixtures;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::exec_ctx::{
-        AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget,
-    };
-    use super::super::capabilities::{AttemptId, StandingServiceKind};
     use crate::contract::HostObjectKind;
     use serde_json::json;
 

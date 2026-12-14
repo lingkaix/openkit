@@ -155,12 +155,12 @@ const EFFECT_PATHS: [(&str, &str, RuntimeEffectKind); 3] = [
 ];
 /// Fixed effect count used to retain the round-robin start after a successor result delivery.
 #[cfg(test)]
-pub const EFFECT_OPERATION_COUNT: usize = EFFECT_PATHS.len();
+const EFFECT_OPERATION_COUNT: usize = EFFECT_PATHS.len();
 const FIRST_EFFECT_POLL_RESPONSE_LOST: &str = "first effect poll response lost";
 
 /// Returns the effect polling cursor start for one physical outer session.
 #[cfg(test)]
-pub fn effect_cursor_start(has_retained_result: bool) -> usize {
+fn effect_cursor_start(has_retained_result: bool) -> usize {
     if has_retained_result {
         EFFECT_OPERATION_COUNT
     } else {
@@ -170,13 +170,13 @@ pub fn effect_cursor_start(has_retained_result: bool) -> usize {
 
 /// Returns the fixed effect owner selected by one fair polling cursor.
 #[cfg(test)]
-pub fn effect_kind_for_cursor(cursor: usize) -> RuntimeEffectKind {
+fn effect_kind_for_cursor(cursor: usize) -> RuntimeEffectKind {
     EFFECT_PATHS[cursor % EFFECT_PATHS.len()].2
 }
 
 /// Returns whether a lost result is dropped instead of replayed on the successor.
 #[cfg(test)]
-pub fn clear_lost_effect_result(kind: RuntimeEffectKind) -> bool {
+fn clear_lost_effect_result(kind: RuntimeEffectKind) -> bool {
     matches!(
         kind,
         RuntimeEffectKind::InspectImage
@@ -1878,7 +1878,7 @@ where
 ///
 /// Returns one bounded closed classification when the fixed session cannot continue.
 #[cfg(test)]
-pub async fn run_outer_session<IO, R, D, F>(
+async fn run_outer_session<IO, R, D, F>(
     io: IO,
     authority: &str,
     context: &CredentialSelectionContext,
@@ -1939,7 +1939,7 @@ where
 /// import admission refusal returns only its identity and local failure reason
 /// for the existing typed effect result, without exposing unverified content.
 #[cfg(test)]
-pub async fn poll_effect_command(
+async fn poll_effect_command(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
     cursor: &mut usize,
@@ -2465,7 +2465,7 @@ pub async fn fetch_transfer_import_bytes_with_ctx(
 /// Fetches and completely verifies one active `transfer.import` object's payload and optional
 /// provider-binding prefix under `POST /api/nanohost/transport/objects/bytes/import` (R6).
 #[cfg(test)]
-pub async fn fetch_transfer_import_bytes(
+async fn fetch_transfer_import_bytes(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
     object_id: &str,
@@ -2976,7 +2976,7 @@ pub async fn upload_transfer_collect_candidate_with_ctx(
 
 /// Streams a workspace collection candidate archive under `POST /api/nanohost/transport/objects/bytes/collect`.
 #[cfg(test)]
-pub async fn upload_transfer_collect_candidate(
+async fn upload_transfer_collect_candidate(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
     object_id: &str,
@@ -3396,7 +3396,7 @@ async fn poll_reference_import(
 /// redelivers the same result once per second without ending the epoch. Callers retain a result for a successor rather
 /// than re-executing the accepted local effect.
 #[cfg(test)]
-pub async fn submit_effect_result(
+async fn submit_effect_result(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
     command: &PolledEffectCommand,
@@ -3503,7 +3503,7 @@ pub async fn submit_effect_result(
 /// resend the unchanged retained tuple. Any received non-204 status is a
 /// definitive rejection and must not be retried.
 #[cfg(test)]
-pub async fn submit_file_export_result(
+async fn submit_file_export_result(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
     command: &PolledEffectCommand,
@@ -3628,7 +3628,7 @@ pub async fn submit_file_export_result(
 /// A reconnect failure leaves collection delivery unknown; the successor polls
 /// for a new Core request. Any received non-204 status is a definitive rejection.
 #[cfg(test)]
-pub async fn submit_workspace_collect_result(
+async fn submit_workspace_collect_result(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
     command: &PolledEffectCommand,
@@ -3957,7 +3957,7 @@ async fn collect_effect_response_body(
 /// Test-only bounded request used to prove predecessor and replay fencing.
 #[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OuterSessionEnvelope {
+struct OuterSessionEnvelope {
     nanohost_id: String,
     connection_generation: u64,
     request_id: String,
@@ -3992,7 +3992,7 @@ impl OuterSessionEnvelope {
 
 /// Test-only predecessor-fenced state for one connection generation.
 #[cfg(test)]
-pub struct OuterSessionState {
+struct OuterSessionState {
     nanohost_id: String,
     connection_generation: u64,
     predecessor_generation: Option<u64>,
@@ -4090,6 +4090,9 @@ impl OuterSessionState {
 }
 
 
+
+#[cfg(test)]
+mod fixtures;
 
 #[cfg(test)]
 mod tests {
