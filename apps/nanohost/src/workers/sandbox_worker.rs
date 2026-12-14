@@ -823,6 +823,7 @@ async fn run_sandbox_start_inner(
         spec.create_request_id.clone(),
         spec.lease_id.clone(),
         spec.sandbox_id.clone(),
+        spec.incarnation_id.clone(),
         spec.storage.storage_ref.clone(),
         spec.storage.attachment_generation,
     );
@@ -2804,6 +2805,7 @@ async fn issue_sandbox_stop(
             &spec.origin_physical_epoch,
             &spec.lease_id,
             &spec.sandbox_id,
+            &spec.incarnation_id,
             &spec.storage.storage_ref,
             spec.storage.attachment_generation,
         );
@@ -3354,6 +3356,7 @@ mod tests {
                 .to_owned(),
             attempt_id: "lease-1".to_owned(),
             sandbox_id: inc.to_owned(),
+            incarnation_id: inc.to_owned(),
             storage_ref: "vol-1".to_owned(),
             attachment_generation: 1,
         };

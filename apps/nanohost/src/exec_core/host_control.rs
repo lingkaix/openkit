@@ -1106,8 +1106,8 @@ pub enum ControlAction {
     RetireSandboxReceipts {
         object_id: String,
         origin_physical_epoch: String,
-        create_key: super::receipt_store::ReceiptKey,
-        stop_key: super::receipt_store::ReceiptKey,
+        create_key: Option<super::receipt_store::ReceiptKey>,
+        stop_key: Option<super::receipt_store::ReceiptKey>,
     },
     EpochInvalidated {
         reason: String,
@@ -2197,27 +2197,36 @@ impl HostControl {
                     attachment_generation,
                     create_request_id,
                     delete_request_id,
+                    retire_create,
+                    retire_stop,
                 } => {
                     self.targets.retire_owned_by_object(&id);
                     self.object_revoked.remove(&id);
-                    let create_key = super::receipt_store::ReceiptStore::create_key(
-                        create_request_id,
-                        lease_id,
-                        sandbox_id.clone(),
-                        storage_ref,
-                        attachment_generation,
-                    );
-                    let stop_key = super::receipt_store::ReceiptStore::stop_key(
-                        delete_request_id,
-                        sandbox_id,
-                        incarnation_id,
-                    );
-                    out.push(ControlAction::RetireSandboxReceipts {
-                        object_id: id,
-                        origin_physical_epoch,
-                        create_key,
-                        stop_key,
+                    let create_key = retire_create.then(|| {
+                        super::receipt_store::ReceiptStore::create_key(
+                            create_request_id,
+                            lease_id,
+                            sandbox_id.clone(),
+                            incarnation_id.clone(),
+                            storage_ref,
+                            attachment_generation,
+                        )
                     });
+                    let stop_key = retire_stop.then(|| {
+                        super::receipt_store::ReceiptStore::stop_key(
+                            delete_request_id,
+                            sandbox_id,
+                            incarnation_id,
+                        )
+                    });
+                    if create_key.is_some() || stop_key.is_some() {
+                        out.push(ControlAction::RetireSandboxReceipts {
+                            object_id: id,
+                            origin_physical_epoch,
+                            create_key,
+                            stop_key,
+                        });
+                    }
                 }
                 KernelAction::EndGeneration { reason } => {
                     let invalidations = self.close_epoch(reason);

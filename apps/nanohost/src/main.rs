@@ -982,10 +982,14 @@ impl SessionControlLoop {
                     create_key,
                     stop_key,
                 } => {
-                    self.shared_receipts
-                        .enqueue_ack_verified(create_key, origin_physical_epoch.clone());
-                    self.shared_receipts
-                        .enqueue_ack_verified(stop_key, origin_physical_epoch);
+                    if let Some(create_key) = create_key {
+                        self.shared_receipts
+                            .enqueue_ack_verified(create_key, origin_physical_epoch.clone());
+                    }
+                    if let Some(stop_key) = stop_key {
+                        self.shared_receipts
+                            .enqueue_ack_verified(stop_key, origin_physical_epoch);
+                    }
                 }
                 ControlAction::RetireStandingCustody { custody_ids } => {
                     let vault = self.sandbox_deps.vault.clone();
@@ -1095,10 +1099,14 @@ impl SessionControlLoop {
                     create_key,
                     stop_key,
                 } => {
-                    self.shared_receipts
-                        .enqueue_ack_verified(create_key, origin_physical_epoch.clone());
-                    self.shared_receipts
-                        .enqueue_ack_verified(stop_key, origin_physical_epoch);
+                    if let Some(create_key) = create_key {
+                        self.shared_receipts
+                            .enqueue_ack_verified(create_key, origin_physical_epoch.clone());
+                    }
+                    if let Some(stop_key) = stop_key {
+                        self.shared_receipts
+                            .enqueue_ack_verified(stop_key, origin_physical_epoch);
+                    }
                 }
                 ControlAction::RetireStandingCustody { custody_ids } => {
                     let vault = self.sandbox_deps.vault.clone();

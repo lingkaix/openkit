@@ -353,6 +353,8 @@ pub(super) enum KernelAction {
         attachment_generation: u64,
         create_request_id: String,
         delete_request_id: String,
+        retire_create: bool,
+        retire_stop: bool,
     },
     SettledStopRetired {
         id: String,
@@ -576,6 +578,16 @@ struct ManagedObject {
     standing_pools: Vec<String>,
     /// Transient executor/operation claims released when the active executor task joins (I2, I4).
     transient_pools: Vec<String>,
+    /// R2-1: per-object receipt operation ownership (only operations this object dispatched or
+    /// adopted may be retired on Forget; `Absent { NeverStarted }` has both false).
+    create_receipt_owned: bool,
+    stop_receipt_owned: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RequestIdOwner {
+    object_id: String,
+    incarnation_id: String,
 }
 
 impl ManagedObject {
@@ -701,6 +713,9 @@ pub(super) struct HostKernel {
     dirty: bool,
     ending_cause: Option<&'static str>,
     generation_ended: bool,
+    /// R2-1: admission-time single-owner registry mapping each Sandbox `createRequestId` /
+    /// `deleteRequestId` to its owning `(object_id, incarnation_id)`.
+    request_id_owners: BTreeMap<String, RequestIdOwner>,
 }
 
 impl HostKernel {
@@ -726,6 +741,7 @@ impl HostKernel {
             dirty: false,
             ending_cause: None,
             generation_ended: false,
+            request_id_owners: BTreeMap::new(),
         }
     }
 
@@ -1128,6 +1144,7 @@ impl HostKernel {
                         )
                         .is_ok();
                         if ok {
+                            obj.stop_receipt_owned = true;
                             self.dirty = true;
                         }
                         (ok, obj.want == HostObjectWant::Forget && Self::can_forget(obj))
@@ -1157,6 +1174,8 @@ impl HostKernel {
             }
             KernelEvent::PriorEpochOmissionConfirmed { id } => {
                 if let Some(mut removed) = self.objects.remove(&id) {
+                    self.request_id_owners
+                        .retain(|_, owner| owner.object_id != id);
                     let standing = std::mem::take(&mut removed.standing_pools);
                     let transient = std::mem::take(&mut removed.transient_pools);
                     self.decrement_pools(standing);
@@ -1613,6 +1632,8 @@ impl HostKernel {
                     actions.push(KernelAction::PreparePriorEpochOmissionCleanup { id });
                 }
             } else if let Some(mut removed) = self.objects.remove(&id) {
+                self.request_id_owners
+                    .retain(|_, owner| owner.object_id != id);
                 let standing = std::mem::take(&mut removed.standing_pools);
                 let transient = std::mem::take(&mut removed.transient_pools);
                 self.decrement_pools(standing);
@@ -1630,15 +1651,75 @@ impl HostKernel {
             match self.objects.get_mut(&entry.id) {
                 None => match entry.want {
                     HostObjectWant::Run => {
-                        // T01: admit new object into Queued with admission deadline bound (D5, T24).
+                        // T01 / R2-1: decide request-id ownership at admission; a second object
+                        // reusing an owned createRequestId or deleteRequestId with another identity
+                        // receives a typed conflict without touching the existing owner.
                         let order = self.next_admitted_order;
                         self.next_admitted_order += 1;
-                        let base_budget_ms = Self::admission_budget_ms(entry.kind, &entry.spec);
-                        let effective_ms = core_remaining_ms
-                            .get(&entry.id)
-                            .copied()
-                            .map_or(base_budget_ms, |core| base_budget_ms.min(core));
-                        let deadline_ms = now_ms.saturating_add(effective_ms);
+                        let mut admission_conflict: Option<(String, RequestIdOwner)> = None;
+                        let mut claimed_request_ids: Option<(String, Vec<String>)> = None;
+                        if entry.kind == HostObjectKind::Sandbox
+                            && let Ok(spec) =
+                                crate::contract::Contract::parse_sandbox_spec(&entry.spec)
+                        {
+                            let mut candidate_ids = Vec::new();
+                            if !spec.create_request_id.is_empty() {
+                                candidate_ids.push(spec.create_request_id.clone());
+                            }
+                            if !spec.delete_request_id.is_empty()
+                                && spec.delete_request_id != spec.create_request_id
+                            {
+                                candidate_ids.push(spec.delete_request_id.clone());
+                            }
+                            for req_id in &candidate_ids {
+                                if let Some(existing_owner) = self.request_id_owners.get(req_id)
+                                    && (existing_owner.object_id != entry.id
+                                        || existing_owner.incarnation_id != spec.incarnation_id)
+                                {
+                                    admission_conflict =
+                                        Some((req_id.clone(), existing_owner.clone()));
+                                    break;
+                                }
+                            }
+                            if admission_conflict.is_none() {
+                                claimed_request_ids = Some((spec.incarnation_id, candidate_ids));
+                            }
+                        }
+                        let phase = if let Some((conflict_req_id, owner)) = admission_conflict {
+                            ObjectPhaseState::Failed {
+                                attempt: 1,
+                                cause: "receipt_request_id_conflict".to_owned(),
+                                residue: FailureResidue::None,
+                                detail: Some(serde_json::json!({
+                                    "requestId": conflict_req_id,
+                                    "ownerObjectId": owner.object_id,
+                                    "ownerIncarnationId": owner.incarnation_id,
+                                })),
+                            }
+                        } else {
+                            if let Some((incarnation_id, req_ids)) = claimed_request_ids {
+                                for req_id in req_ids {
+                                    self.request_id_owners.insert(
+                                        req_id,
+                                        RequestIdOwner {
+                                            object_id: entry.id.clone(),
+                                            incarnation_id: incarnation_id.clone(),
+                                        },
+                                    );
+                                }
+                            }
+                            let base_budget_ms = Self::admission_budget_ms(entry.kind, &entry.spec);
+                            let effective_ms = core_remaining_ms
+                                .get(&entry.id)
+                                .copied()
+                                .map_or(base_budget_ms, |core| base_budget_ms.min(core));
+                            let deadline_ms = now_ms.saturating_add(effective_ms);
+                            ObjectPhaseState::Queued {
+                                waits_for: Vec::new(),
+                                start_allowed: true,
+                                deadline_ms,
+                            }
+                        };
                         self.objects.insert(
                             entry.id.clone(),
                             ManagedObject {
@@ -1650,13 +1731,11 @@ impl HostKernel {
                                 admitted_order: order,
                                 admitted_at_ms: now_ms,
                                 release_deadline_ms: None,
-                                phase: ObjectPhaseState::Queued {
-                                    waits_for: Vec::new(),
-                                    start_allowed: true,
-                                    deadline_ms,
-                                },
+                                phase,
                                 standing_pools: Vec::new(),
                                 transient_pools: Vec::new(),
+                                create_receipt_owned: false,
+                                stop_receipt_owned: false,
                             },
                         );
                         self.dirty = true;
@@ -1696,6 +1775,8 @@ impl HostKernel {
                                 phase,
                                 standing_pools: Vec::new(),
                                 transient_pools: Vec::new(),
+                                create_receipt_owned: false,
+                                stop_receipt_owned: false,
                             },
                         );
                         self.dirty = true;
@@ -2011,21 +2092,29 @@ impl HostKernel {
                 .is_none_or(|obj| obj.transient_pools.is_empty()),
             "terminal forgettable object must already have released transient pools on exit"
         );
-        if let Some(removed) = self.objects.remove(id)
-            && removed.kind == HostObjectKind::Sandbox
-            && let Ok(spec) = crate::contract::Contract::parse_sandbox_spec(&removed.spec)
-        {
-            actions.push(KernelAction::RetireSandboxReceipts {
-                id: removed.id,
-                sandbox_id: spec.sandbox_id,
-                origin_physical_epoch: spec.origin_physical_epoch,
-                incarnation_id: spec.incarnation_id,
-                lease_id: spec.lease_id,
-                storage_ref: spec.storage.storage_ref,
-                attachment_generation: spec.storage.attachment_generation,
-                create_request_id: spec.create_request_id,
-                delete_request_id: spec.delete_request_id,
-            });
+        if let Some(removed) = self.objects.remove(id) {
+            self.request_id_owners
+                .retain(|_, owner| owner.object_id != id);
+            // R2-1 / H1: an object retires ONLY the receipt operations it actually dispatched or
+            // adopted (`Absent { NeverStarted }` and admission-conflict objects own neither).
+            if removed.kind == HostObjectKind::Sandbox
+                && (removed.create_receipt_owned || removed.stop_receipt_owned)
+                && let Ok(spec) = crate::contract::Contract::parse_sandbox_spec(&removed.spec)
+            {
+                actions.push(KernelAction::RetireSandboxReceipts {
+                    id: removed.id,
+                    sandbox_id: spec.sandbox_id,
+                    origin_physical_epoch: spec.origin_physical_epoch,
+                    incarnation_id: spec.incarnation_id,
+                    lease_id: spec.lease_id,
+                    storage_ref: spec.storage.storage_ref,
+                    attachment_generation: spec.storage.attachment_generation,
+                    create_request_id: spec.create_request_id,
+                    delete_request_id: spec.delete_request_id,
+                    retire_create: removed.create_receipt_owned,
+                    retire_stop: removed.stop_receipt_owned,
+                });
+            }
         }
         self.dirty = true;
     }
@@ -2690,6 +2779,9 @@ impl HostKernel {
                     exec_id,
                     release_deadline_ms,
                 };
+                if obj.kind == HostObjectKind::Sandbox {
+                    obj.stop_receipt_owned = true;
+                }
                 active_executors += 1;
                 self.dirty = true;
                 actions.push(KernelAction::StopObject {
@@ -2803,6 +2895,9 @@ impl HostKernel {
                     progress: None,
                     facts: None,
                 };
+                if obj.kind == HostObjectKind::Sandbox {
+                    obj.create_receipt_owned = true;
+                }
                 active_executors += 1;
                 self.dirty = true;
                 actions.push(KernelAction::StartObject {

@@ -27,13 +27,14 @@ use crate::contract::StorageAttachmentRequest;
 #[cfg(test)]
 use crate::contract::receipt_binding;
 
-/// Host-side receipt keys — strictly scoped to `Create` and `Stop` (Delta 1 D6).
+/// Host-side receipt keys — strictly scoped to `Create` and `Stop` (Delta 1 D6 / R2-1).
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum ReceiptKey {
     Create {
         request_id: String,
         attempt_id: String,
         sandbox_id: String,
+        incarnation_id: String,
         storage_ref: String,
         attachment_generation: u64,
     },
@@ -264,6 +265,7 @@ pub struct ReceiptRecord {
     deployment_id: String,
     origin_physical_epoch: String,
     sandbox_id: String,
+    incarnation_id: String,
     storage_ref: String,
     attachment_generation: u64,
     #[serde(deserialize_with = "Deserialize::deserialize")]
@@ -473,6 +475,7 @@ impl ReceiptStore {
             deployment_id: self.identity.deployment_id.clone(),
             origin_physical_epoch: origin_epoch.to_owned(),
             sandbox_id: required_id(input, "sandboxId")?.to_owned(),
+            incarnation_id: required_id(input, "incarnationId")?.to_owned(),
             storage_ref: required_id(&input["storage"], "storageRef")?.to_owned(),
             attachment_generation: input["storage"]["attachmentGeneration"]
                 .as_u64()
@@ -523,12 +526,14 @@ impl ReceiptStore {
                 request_id,
                 attempt_id,
                 sandbox_id,
+                incarnation_id,
                 storage_ref,
                 attachment_generation,
             } => {
                 if !crate::contract::Contract::hex_id(request_id)
                     || !valid_id(attempt_id)
                     || !crate::contract::Contract::is_incarnation(sandbox_id)
+                    || !crate::contract::Contract::is_incarnation(incarnation_id)
                     || !valid_id(storage_ref)
                     || !(1..=9_007_199_254_740_991).contains(attachment_generation)
                     || self.identity.retired_in_current_epoch.contains(request_id)
@@ -545,6 +550,7 @@ impl ReceiptStore {
                     deployment_id: self.identity.deployment_id.clone(),
                     origin_physical_epoch: self.identity.current_physical_epoch.clone(),
                     sandbox_id: sandbox_id.clone(),
+                    incarnation_id: incarnation_id.clone(),
                     storage_ref: storage_ref.clone(),
                     attachment_generation: *attachment_generation,
                     outcome: None,
@@ -557,6 +563,7 @@ impl ReceiptStore {
                                 != self.identity.current_physical_epoch
                             || previous.attempt_id != *attempt_id
                             || previous.sandbox_id != *sandbox_id
+                            || previous.incarnation_id != *incarnation_id
                             || previous.storage_ref != *storage_ref
                             || previous.attachment_generation != *attachment_generation
                         {
@@ -586,7 +593,7 @@ impl ReceiptStore {
             } => {
                 if !crate::contract::Contract::hex_id(delete_request_id)
                     || !crate::contract::Contract::is_incarnation(sandbox_id)
-                    || sandbox_id != incarnation_id
+                    || !crate::contract::Contract::is_incarnation(incarnation_id)
                     || self
                         .identity
                         .retired_in_current_epoch
@@ -601,6 +608,7 @@ impl ReceiptStore {
                             || previous.origin_physical_epoch
                                 != self.identity.current_physical_epoch
                             || previous.sandbox_id != *sandbox_id
+                            || previous.incarnation_id != *incarnation_id
                             || previous.attempt_id != *incarnation_id
                         {
                             return Err("stop receipt key mismatch".to_owned());
@@ -640,6 +648,7 @@ impl ReceiptStore {
                             deployment_id: self.identity.deployment_id.clone(),
                             origin_physical_epoch: self.identity.current_physical_epoch.clone(),
                             sandbox_id: sandbox_id.clone(),
+                            incarnation_id: incarnation_id.clone(),
                             storage_ref: STOP_PENDING_STORAGE_REF.to_owned(),
                             attachment_generation: 1,
                             outcome: None,
@@ -667,40 +676,17 @@ impl ReceiptStore {
             .map_err(|_| "receipt store identity invalid".to_owned())?;
         match (key, settlement) {
             (
-                ReceiptKey::Create {
-                    request_id,
-                    attempt_id,
-                    sandbox_id,
-                    storage_ref,
-                    attachment_generation,
-                },
+                ReceiptKey::Create { .. },
                 GuardedReceiptSettlement::CreateCreated { outcome_digest },
-            ) => self.guarded_settle_create_record(
-                request_id,
-                attempt_id,
-                sandbox_id,
-                storage_ref,
-                *attachment_generation,
-                CreateOutcome::Created { outcome_digest },
-            ),
+            ) => self.guarded_settle_create_record(key, CreateOutcome::Created { outcome_digest }),
             (
-                ReceiptKey::Create {
-                    request_id,
-                    attempt_id,
-                    sandbox_id,
-                    storage_ref,
-                    attachment_generation,
-                },
+                ReceiptKey::Create { .. },
                 GuardedReceiptSettlement::CreatePreDispatchFailed {
                     storage_evidence,
                     outcome_digest,
                 },
             ) => self.guarded_settle_create_record(
-                request_id,
-                attempt_id,
-                sandbox_id,
-                storage_ref,
-                *attachment_generation,
+                key,
                 CreateOutcome::EffectFailed {
                     storage_evidence,
                     outcome_digest,
@@ -740,6 +726,7 @@ impl ReceiptStore {
                 if record.operation != "sandbox.delete"
                     || record.origin_physical_epoch != self.identity.current_physical_epoch
                     || record.sandbox_id != *sandbox_id
+                    || record.incarnation_id != *incarnation_id
                     || record.attempt_id != *incarnation_id
                 {
                     return Err("stop receipt settlement key mismatch".to_owned());
@@ -788,13 +775,20 @@ impl ReceiptStore {
 
     fn guarded_settle_create_record(
         &self,
-        request_id: &str,
-        attempt_id: &str,
-        sandbox_id: &str,
-        storage_ref: &str,
-        attachment_generation: u64,
+        key: &ReceiptKey,
         outcome: CreateOutcome,
     ) -> Result<(), String> {
+        let ReceiptKey::Create {
+            request_id,
+            attempt_id,
+            sandbox_id,
+            incarnation_id,
+            storage_ref,
+            attachment_generation,
+        } = key
+        else {
+            return Err("receipt settlement kind does not match receipt key".to_owned());
+        };
         if !crate::contract::Contract::hex_id(request_id)
             || !outcome.is_valid()
             || self.identity.retired_in_current_epoch.contains(request_id)
@@ -807,10 +801,11 @@ impl ReceiptStore {
             .map_err(|e| format!("create receipt read failed: {e}"))?;
         if record.operation != "sandbox.create"
             || record.origin_physical_epoch != self.identity.current_physical_epoch
-            || record.attempt_id != attempt_id
-            || record.sandbox_id != sandbox_id
-            || record.storage_ref != storage_ref
-            || record.attachment_generation != attachment_generation
+            || record.attempt_id != *attempt_id
+            || record.sandbox_id != *sandbox_id
+            || record.incarnation_id != *incarnation_id
+            || record.storage_ref != *storage_ref
+            || record.attachment_generation != *attachment_generation
             || record.outcome.is_some()
         {
             return Err("create receipt settlement key or state mismatch".to_owned());
@@ -856,6 +851,7 @@ impl ReceiptStore {
             ReceiptKey::Create {
                 attempt_id,
                 sandbox_id,
+                incarnation_id,
                 storage_ref,
                 attachment_generation,
                 ..
@@ -864,6 +860,7 @@ impl ReceiptStore {
                     || record.origin_physical_epoch != self.identity.current_physical_epoch
                     || record.attempt_id != *attempt_id
                     || record.sandbox_id != *sandbox_id
+                    || record.incarnation_id != *incarnation_id
                     || record.storage_ref != *storage_ref
                     || record.attachment_generation != *attachment_generation
                 {
@@ -884,6 +881,7 @@ impl ReceiptStore {
                 if record.operation != "sandbox.delete"
                     || record.origin_physical_epoch != self.identity.current_physical_epoch
                     || record.sandbox_id != *sandbox_id
+                    || record.incarnation_id != *incarnation_id
                     || record.attempt_id != *incarnation_id
                 {
                     return Err("stop receipt readback key mismatch".to_owned());
@@ -929,7 +927,7 @@ impl ReceiptStore {
         if origin_epoch != self.identity.current_physical_epoch
             || !crate::contract::Contract::hex_id(request_id)
             || !crate::contract::Contract::is_incarnation(sandbox_id)
-            || sandbox_id != incarnation_id
+            || !crate::contract::Contract::is_incarnation(incarnation_id)
             || !valid_id(storage_ref)
             || !(1..=9_007_199_254_740_991).contains(&attachment_generation)
             || self.identity.retired_in_current_epoch.contains(request_id)
@@ -951,6 +949,7 @@ impl ReceiptStore {
             deployment_id: self.identity.deployment_id.clone(),
             origin_physical_epoch: origin_epoch.to_owned(),
             sandbox_id: sandbox_id.to_owned(),
+            incarnation_id: incarnation_id.to_owned(),
             storage_ref: storage_ref.to_owned(),
             attachment_generation,
             outcome: None,
@@ -1120,34 +1119,42 @@ impl ReceiptStore {
         }
         match self.read_record(request_id) {
             Ok(record) => {
-                let matches = match key {
-                    ReceiptKey::Create {
-                        request_id,
-                        attempt_id,
-                        sandbox_id,
-                        storage_ref,
-                        attachment_generation,
-                    } => {
-                        record.request_id == *request_id
-                            && record.operation == "sandbox.create"
-                            && record.origin_physical_epoch == expected_origin_epoch
-                            && record.sandbox_id == *sandbox_id
-                            && record.attempt_id == *attempt_id
-                            && record.storage_ref == *storage_ref
-                            && record.attachment_generation == *attachment_generation
-                    }
-                    ReceiptKey::Stop {
-                        delete_request_id,
-                        sandbox_id,
-                        incarnation_id,
-                    } => {
-                        record.request_id == *delete_request_id
-                            && record.operation == "sandbox.delete"
-                            && record.origin_physical_epoch == expected_origin_epoch
-                            && record.sandbox_id == *sandbox_id
-                            && record.attempt_id == *incarnation_id
-                    }
-                };
+                // R2-1 / H1: never retire an unsettled same-Epoch receipt (prior-Epoch crash
+                // residue retired after Epoch rollover is allowed only with full exact identity).
+                let settled_or_prior_epoch = record.outcome.is_some()
+                    || record.origin_physical_epoch != self.identity.current_physical_epoch;
+                let matches = settled_or_prior_epoch
+                    && match key {
+                        ReceiptKey::Create {
+                            request_id,
+                            attempt_id,
+                            sandbox_id,
+                            incarnation_id,
+                            storage_ref,
+                            attachment_generation,
+                        } => {
+                            record.request_id == *request_id
+                                && record.operation == "sandbox.create"
+                                && record.origin_physical_epoch == expected_origin_epoch
+                                && record.sandbox_id == *sandbox_id
+                                && record.incarnation_id == *incarnation_id
+                                && record.attempt_id == *attempt_id
+                                && record.storage_ref == *storage_ref
+                                && record.attachment_generation == *attachment_generation
+                        }
+                        ReceiptKey::Stop {
+                            delete_request_id,
+                            sandbox_id,
+                            incarnation_id,
+                        } => {
+                            record.request_id == *delete_request_id
+                                && record.operation == "sandbox.delete"
+                                && record.origin_physical_epoch == expected_origin_epoch
+                                && record.sandbox_id == *sandbox_id
+                                && record.incarnation_id == *incarnation_id
+                                && record.attempt_id == *incarnation_id
+                        }
+                    };
                 if !matches {
                     return Err(invalid());
                 }
@@ -1307,7 +1314,8 @@ impl ReceiptStore {
             || !crate::contract::Contract::is_physical_epoch(&record.origin_physical_epoch)
             || !valid_id(&record.attempt_id)
             || !crate::contract::Contract::is_incarnation(&record.sandbox_id)
-            || (record.operation == "sandbox.delete" && record.attempt_id != record.sandbox_id)
+            || !crate::contract::Contract::is_incarnation(&record.incarnation_id)
+            || (record.operation == "sandbox.delete" && record.attempt_id != record.incarnation_id)
             || !valid_id(&record.storage_ref)
             || !(1..=9_007_199_254_740_991).contains(&record.attachment_generation)
             || record
@@ -1440,6 +1448,7 @@ impl ReceiptStore {
         request_id: String,
         attempt_id: String,
         sandbox_id: String,
+        incarnation_id: String,
         storage_ref: String,
         attachment_generation: u64,
     ) -> ReceiptKey {
@@ -1447,6 +1456,7 @@ impl ReceiptStore {
             request_id,
             attempt_id,
             sandbox_id,
+            incarnation_id,
             storage_ref,
             attachment_generation,
         }
@@ -1796,6 +1806,7 @@ impl ReceiptIndexSnapshot {
             ReceiptKey::Create {
                 attempt_id,
                 sandbox_id,
+                incarnation_id,
                 storage_ref,
                 attachment_generation,
                 ..
@@ -1804,6 +1815,7 @@ impl ReceiptIndexSnapshot {
                     || record.origin_physical_epoch != self.identity.current_physical_epoch
                     || record.attempt_id != *attempt_id
                     || record.sandbox_id != *sandbox_id
+                    || record.incarnation_id != *incarnation_id
                     || record.storage_ref != *storage_ref
                     || record.attachment_generation != *attachment_generation
                 {
@@ -1824,6 +1836,7 @@ impl ReceiptIndexSnapshot {
                 if record.operation != "sandbox.delete"
                     || record.origin_physical_epoch != self.identity.current_physical_epoch
                     || record.sandbox_id != *sandbox_id
+                    || record.incarnation_id != *incarnation_id
                     || record.attempt_id != *incarnation_id
                 {
                     return Err("stop receipt readback key mismatch".to_owned());
@@ -1874,12 +1887,14 @@ impl ReceiptIndexSnapshot {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn settled_unmaterialized_create_evidence(
         &self,
         request_id: &str,
         origin_physical_epoch: &str,
         lease_id: &str,
         sandbox_id: &str,
+        incarnation_id: &str,
         storage_ref: &str,
         attachment_generation: u64,
     ) -> Option<StorageEvidence> {
@@ -1890,6 +1905,7 @@ impl ReceiptIndexSnapshot {
                     && record.origin_physical_epoch == self.identity.current_physical_epoch
                     && record.attempt_id == lease_id
                     && record.sandbox_id == sandbox_id
+                    && record.incarnation_id == incarnation_id
                     && record.storage_ref == storage_ref
                     && record.attachment_generation == attachment_generation =>
             {
@@ -2494,12 +2510,14 @@ impl SharedReceiptStore {
     }
 
     /// Returns settled `StorageEvidence` when a Create request settled as an unmaterialized failure.
+    #[allow(clippy::too_many_arguments)]
     pub fn settled_unmaterialized_create_evidence(
         &self,
         request_id: &str,
         origin_physical_epoch: &str,
         lease_id: &str,
         sandbox_id: &str,
+        incarnation_id: &str,
         storage_ref: &str,
         attachment_generation: u64,
     ) -> Option<StorageEvidence> {
@@ -2508,18 +2526,21 @@ impl SharedReceiptStore {
             origin_physical_epoch,
             lease_id,
             sandbox_id,
+            incarnation_id,
             storage_ref,
             attachment_generation,
         )
     }
 
     /// Checks whether a Create request settled as an unmaterialized pre-dispatch failure.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn is_settled_unmaterialized_create(
         &self,
         request_id: &str,
         origin_physical_epoch: &str,
         lease_id: &str,
         sandbox_id: &str,
+        incarnation_id: &str,
         storage_ref: &str,
         attachment_generation: u64,
     ) -> bool {
@@ -2528,6 +2549,7 @@ impl SharedReceiptStore {
             origin_physical_epoch,
             lease_id,
             sandbox_id,
+            incarnation_id,
             storage_ref,
             attachment_generation,
         )
@@ -2889,6 +2911,7 @@ mod tests {
             request_id: q.clone(),
             attempt_id: original["leaseId"].as_str().unwrap().to_owned(),
             sandbox_id: original["sandboxId"].as_str().unwrap().to_owned(),
+            incarnation_id: original["incarnationId"].as_str().unwrap().to_owned(),
             storage_ref: original["storage"]["storageRef"]
                 .as_str()
                 .unwrap()
@@ -2982,6 +3005,7 @@ mod tests {
             request_id: key.clone(),
             attempt_id: input["leaseId"].as_str().unwrap().to_owned(),
             sandbox_id: input["sandboxId"].as_str().unwrap().to_owned(),
+            incarnation_id: input["incarnationId"].as_str().unwrap().to_owned(),
             storage_ref: input["storage"]["storageRef"]
                 .as_str()
                 .unwrap()
@@ -3358,6 +3382,7 @@ mod tests {
             request_id: req_id.clone(),
             attempt_id: "lease-9".to_owned(),
             sandbox_id: sandbox_id.to_owned(),
+            incarnation_id: sandbox_id.to_owned(),
             storage_ref: "vol-9".to_owned(),
             attachment_generation: 1,
         };
@@ -3376,7 +3401,7 @@ mod tests {
             )
             .unwrap();
         assert!(store.is_settled_unmaterialized_create(
-            &req_id, EPOCH_1, "lease-9", sandbox_id, "vol-9", 1
+            &req_id, EPOCH_1, "lease-9", sandbox_id, sandbox_id, "vol-9", 1
         ));
         assert!(store.confirm_live_creates(&[]).unwrap().is_empty());
     }
