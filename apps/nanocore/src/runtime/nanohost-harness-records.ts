@@ -1330,7 +1330,7 @@ export function openNanoHostHarnessHandle(
   }
   if (hasParticipantLaunchOriginalCommit(owner.sqlite, input.launchId)) {
     throw new Error(
-      'Participant run reservation cannot reuse an existing or closed launch identity.'
+      'Participant run reservation conflicts with an existing or closed launch identity.'
     );
   }
 
@@ -1607,7 +1607,7 @@ export function queueNanoHostHarnessOperation(
         hasParticipantLaunchOriginalCommit(owner.sqlite, command.body.launchId)
       ) {
         throw new Error(
-          'Participant run reservation cannot reuse an existing or closed launch identity.'
+          'Participant run reservation conflicts with an existing or closed launch identity.'
         );
       }
     }

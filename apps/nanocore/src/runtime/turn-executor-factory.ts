@@ -7255,7 +7255,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         )
       ) {
         throw new Error(
-          'Participant run reservation cannot reuse an existing or closed launch identity.'
+          'Participant run reservation conflicts with an existing or closed launch identity.'
         );
       }
       await yieldToMain();

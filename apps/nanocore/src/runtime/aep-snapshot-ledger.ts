@@ -14,7 +14,6 @@ export {
 import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { lstat as lstatAsync, readdir as readdirAsync } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { setImmediate as yieldToMain } from 'node:timers/promises';
 import {
   type AgentEnvironmentPackage,
   AgentEnvironmentPackageSchema,
@@ -104,78 +103,6 @@ export function recordAgentEnvironmentPackageSnapshot(
   }
 
   return writeSnapshotRecord(workspaceDb, record);
-}
-
-/** Control-loop friendly async variant of {@link recordAgentEnvironmentPackageSnapshot}. */
-export async function recordAgentEnvironmentPackageSnapshotAsync(
-  workspaceDb: WorkspaceDb,
-  input: RecordAgentEnvironmentPackageSnapshotInput
-): Promise<AgentEnvironmentPackageSnapshotRecord> {
-  let record: AgentEnvironmentPackageSnapshotRecord;
-  try {
-    const snapshot = AgentEnvironmentPackageSchema.parse(
-      redactAgentEnvironmentPackageSnapshot(input.environmentPackage)
-    );
-    await yieldToMain();
-    record = validateSnapshotRecord(workspaceDb, {
-      snapshotId: snapshot.snapshotId,
-      workspaceId: snapshot.scope.workspaceId,
-      turnId: snapshot.scope.turnId,
-      threadId: snapshot.scope.threadId,
-      launchId: snapshot.scope.launchId,
-      agentId: snapshot.agent.agentId,
-      packageId: snapshot.packageId,
-      runtimeKind: snapshot.agent.runtimeKind,
-      backendKind: snapshot.backend.preferred,
-      contentDigest: snapshotDigest(snapshot),
-      snapshot,
-      createdAt: input.createdAt,
-    });
-  } catch (cause) {
-    throw new AgentEnvironmentSnapshotPreparationError(cause);
-  }
-
-  await yieldToMain();
-  const path = snapshotPath(workspaceDb, record.launchId, record.snapshotId);
-  if (await lstatOrNullAsync(path)) {
-    return await requireMatchingSnapshotRecordAsync(workspaceDb, path, record);
-  }
-  try {
-    writeFileAtomic(
-      path,
-      `${JSON.stringify(writeRetainedV1({ ...record, snapshot: 'retainedSnapshot' in record ? record.retainedSnapshot : record.snapshot }), null, 2)}\n`,
-      undefined,
-      'create'
-    );
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    return await requireMatchingSnapshotRecordAsync(workspaceDb, path, record);
-  }
-  await yieldToMain();
-  return await readSnapshotRecordAsync(workspaceDb, path, record.launchId, record.snapshotId);
-}
-
-async function requireMatchingSnapshotRecordAsync(
-  workspaceDb: WorkspaceDb,
-  path: string,
-  expected: AgentEnvironmentPackageSnapshotRecord
-): Promise<AgentEnvironmentPackageSnapshotRecord> {
-  const existing = await readSnapshotRecordAsync(
-    workspaceDb,
-    path,
-    expected.launchId,
-    expected.snapshotId
-  );
-  if (
-    existing.contentDigest === expected.contentDigest &&
-    JSON.stringify(existing.retainedSnapshot) ===
-      JSON.stringify('retainedSnapshot' in expected ? expected.retainedSnapshot : expected.snapshot)
-  ) {
-    syncCanonicalTree(path);
-    syncCanonicalDirectory(dirname(path));
-    return existing;
-  }
-  throw new Error(`Agent environment package snapshot conflict: ${expected.snapshotId}`);
 }
 
 /**

@@ -806,7 +806,7 @@ export function joinSandboxParticipantInTransaction(
         }
         if (readDurableOriginalCommitByKey(db, launchOriginalKey)) {
           throw new Error(
-            'Participant run reservation cannot reuse an existing or closed launch identity.'
+            'Participant run reservation conflicts with an existing or closed launch identity.'
           );
         }
         if (
@@ -975,7 +975,7 @@ export function joinSandboxParticipantInTransaction(
       error.message.includes('lifecycle_original_commits')
     ) {
       throw new Error(
-        'Participant run reservation cannot reuse an existing or closed launch identity.'
+        'Participant run reservation conflicts with an existing or closed launch identity.'
       );
     }
     throw error;

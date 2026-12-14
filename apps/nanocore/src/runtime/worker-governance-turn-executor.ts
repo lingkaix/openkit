@@ -158,7 +158,7 @@ import {
 import {
   AgentEnvironmentSnapshotReadError,
   findNamedAgentEnvironmentPackageSnapshotAtDataRoot,
-  recordAgentEnvironmentPackageSnapshotAsync,
+  recordAgentEnvironmentPackageSnapshot,
   requireAgentEnvironmentPackageSnapshot,
   sessionCompatibilityKeyFromPackage,
 } from './aep-snapshot-ledger.js';
@@ -1384,9 +1384,21 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         )
       ) {
         throw new Error(
-          'Participant run reservation cannot reuse an existing or closed launch identity.'
+          'Participant run reservation conflicts with an existing or closed launch identity.'
         );
       }
+    };
+    const attachPreparedSessionPlan = (
+      prepared: Omit<PreparedLaunchForTurn, 'sessionPlan'>,
+      plan: ExecutableThreadSessionPlan | undefined
+    ): PreparedLaunchForTurn => {
+      if (!plan) return prepared;
+      Object.defineProperty(prepared, 'sessionPlan', {
+        value: plan,
+        enumerable: false,
+        configurable: true,
+      });
+      return prepared as PreparedLaunchForTurn;
     };
     const selected = sessionSelectionTargetFromSetup(input.agentSetup);
     const recycle = this.readReleasedSandboxRefusal(
@@ -1401,14 +1413,20 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       const { sessionPlan } = await this.selectContinuationStorage(input, workerStorageChoice);
       const recyclePreview = await this.previewAgentEnvironmentPackage(launchId, input);
       await this.requireMaterializationCapacity(launchId, input, recyclePreview);
-      return {
-        launchId,
-        workerStorageChoice,
-        currentResident: null,
-        replacementRequired: false,
-        sessionCompatibilityKey: sessionCompatibilityKeyFromPackage(recyclePreview),
-        ...(sessionPlan ? { sessionPlan } : {}),
-      };
+      return attachPreparedSessionPlan(
+        {
+          launchId,
+          workerStorageChoice,
+          currentResident: null,
+          replacementRequired: false,
+          sessionCompatibilityKey: await this.previewSessionCompatibilityKey(
+            launchId,
+            input,
+            recyclePreview
+          ),
+        },
+        sessionPlan
+      );
     }
     const scope = {
       workspaceId: workspaceIdForOwner(input.turn.owner),
@@ -1572,7 +1590,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         input.freshLaunchId,
         input
       );
-      const sessionCompatibilityKey = sessionCompatibilityKeyFromPackage(environmentPackage);
+      const sessionCompatibilityKey = await this.previewSessionCompatibilityKey(
+        input.freshLaunchId,
+        input,
+        environmentPackage
+      );
       await yieldToMain();
       await this.requireMaterializationCapacity(input.freshLaunchId, input, environmentPackage);
       checkLogin(input.freshLaunchId);
@@ -1603,15 +1625,17 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           409
         );
       }
-      return {
-        ...(workerStorageChoice ? { workerStorageChoice } : {}),
-        ...(harnessLoginSelection ? { harnessLoginSelection } : {}),
-        ...(sessionPlan ? { sessionPlan } : {}),
-        launchId: input.freshLaunchId,
-        currentResident: null,
-        replacementRequired: false,
-        sessionCompatibilityKey,
-      };
+      return attachPreparedSessionPlan(
+        {
+          ...(workerStorageChoice ? { workerStorageChoice } : {}),
+          ...(harnessLoginSelection ? { harnessLoginSelection } : {}),
+          launchId: input.freshLaunchId,
+          currentResident: null,
+          replacementRequired: false,
+          sessionCompatibilityKey,
+        },
+        sessionPlan
+      );
     }
     await yieldToMain();
     const currentEnvironmentPackage = loginReplacement
@@ -1619,7 +1643,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       : await this.previewAgentEnvironmentPackage(current.id, input);
     const currentCompatibilityKey = loginReplacement
       ? current.sessionCompatibilityKey
-      : sessionCompatibilityKeyFromPackage(currentEnvironmentPackage);
+      : await this.previewSessionCompatibilityKey(current.id, input, currentEnvironmentPackage);
     if (!currentCompatibilityKey)
       throw new TurnStartValidationError(
         'recovery_required',
@@ -1699,15 +1723,17 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             bindLiveResidentToSessionPlan(sessionPlan, selected, bindResidentFromReleased(current))
           )
         : undefined;
-      return {
-        ...(workerStorageChoice ? { workerStorageChoice } : {}),
-        ...(harnessLoginSelection ? { harnessLoginSelection } : {}),
-        ...(bindPlan ? { sessionPlan: bindPlan } : {}),
-        launchId: current.id,
-        currentResident,
-        replacementRequired: false,
-        sessionCompatibilityKey: currentCompatibilityKey,
-      };
+      return attachPreparedSessionPlan(
+        {
+          ...(workerStorageChoice ? { workerStorageChoice } : {}),
+          ...(harnessLoginSelection ? { harnessLoginSelection } : {}),
+          launchId: current.id,
+          currentResident,
+          replacementRequired: false,
+          sessionCompatibilityKey: currentCompatibilityKey,
+        },
+        bindPlan
+      );
     }
     if (
       !['reusable', 'replacement-required', 'sandbox-replacement-required', 'absent'].includes(
@@ -1727,19 +1753,25 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       input.freshLaunchId,
       input
     );
-    const freshCompatibilityKey = sessionCompatibilityKeyFromPackage(freshPreviewPackage);
+    const freshCompatibilityKey = await this.previewSessionCompatibilityKey(
+      input.freshLaunchId,
+      input,
+      freshPreviewPackage
+    );
     await yieldToMain();
     await this.requireMaterializationCapacity(input.freshLaunchId, input, freshPreviewPackage);
     checkLogin(input.freshLaunchId);
-    return {
-      ...(workerStorageChoice ? { workerStorageChoice } : {}),
-      ...(harnessLoginSelection ? { harnessLoginSelection } : {}),
-      ...(sessionPlan ? { sessionPlan } : {}),
-      launchId: input.freshLaunchId,
-      currentResident,
-      replacementRequired: true,
-      sessionCompatibilityKey: freshCompatibilityKey,
-    };
+    return attachPreparedSessionPlan(
+      {
+        ...(workerStorageChoice ? { workerStorageChoice } : {}),
+        ...(harnessLoginSelection ? { harnessLoginSelection } : {}),
+        launchId: input.freshLaunchId,
+        currentResident,
+        replacementRequired: true,
+        sessionCompatibilityKey: freshCompatibilityKey,
+      },
+      sessionPlan
+    );
   }
 
   /** Revalidates one preview after dispatch and commits exact predecessor replacement. */
@@ -1781,7 +1813,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       )
     ) {
       throw new Error(
-        'Participant run reservation cannot reuse an existing or closed launch identity.'
+        'Participant run reservation conflicts with an existing or closed launch identity.'
       );
     }
     const preparationBinding = {
@@ -2036,7 +2068,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         prepared.launchId,
         preparation
       );
-      const freshCompatibilityKey = sessionCompatibilityKeyFromPackage(freshEnvironmentPackage);
+      const freshCompatibilityKey = await this.previewSessionCompatibilityKey(
+        prepared.launchId,
+        preparation,
+        freshEnvironmentPackage
+      );
       await yieldToMain();
       if (freshCompatibilityKey !== prepared.sessionCompatibilityKey) {
         throw new TurnStartValidationError(
@@ -2103,7 +2139,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       : await this.previewAgentEnvironmentPackage(current.id, preparation);
     const currentCompatibilityKey = loginReplacement
       ? current.sessionCompatibilityKey
-      : sessionCompatibilityKeyFromPackage(currentEnvironmentPackage);
+      : await this.previewSessionCompatibilityKey(
+          current.id,
+          preparation,
+          currentEnvironmentPackage
+        );
     if (!currentCompatibilityKey)
       throw new TurnStartValidationError(
         'recovery_required',
@@ -2163,7 +2203,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       prepared.launchId,
       preparation
     );
-    const freshCompatibilityKey = sessionCompatibilityKeyFromPackage(freshEnvironmentPackage);
+    const freshCompatibilityKey = await this.previewSessionCompatibilityKey(
+      prepared.launchId,
+      preparation,
+      freshEnvironmentPackage
+    );
     await yieldToMain();
     if (freshCompatibilityKey !== prepared.sessionCompatibilityKey) {
       throw new TurnStartValidationError(
@@ -2473,6 +2517,17 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     if (capacity === 'capacity-saturated') {
       throw new WorkerGovernanceCapacityUnavailableError();
     }
+  }
+
+  /** Computes the metadata-only compatibility key used by admission and full launch. */
+  private async previewSessionCompatibilityKey(
+    launchId: string,
+    input: PrepareLaunchForTurnInput,
+    previewPackage?: AgentEnvironmentPackagePreview
+  ): Promise<string> {
+    return sessionCompatibilityKeyFromPackage(
+      previewPackage ?? (await this.previewAgentEnvironmentPackage(launchId, input))
+    );
   }
 
   /** Reads durable admission before preview or dispatch; missing history cannot become default-off. */
@@ -3862,7 +3917,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         )
       ) {
         throw new Error(
-          'Participant run reservation cannot reuse an existing or closed launch identity.'
+          'Participant run reservation conflicts with an existing or closed launch identity.'
         );
       }
       const selectedTarget = sessionSelectionTargetFromSetup(context.agentSetup);
@@ -4147,7 +4202,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         }
         await yieldToMain();
         if (workspaceDb) {
-          await recordAgentEnvironmentPackageSnapshotAsync(workspaceDb, {
+          recordAgentEnvironmentPackageSnapshot(workspaceDb, {
             createdAt: preparedWorkerContext ? timestamp : this.currentTime(),
             environmentPackage: launchPackage,
           });

@@ -1220,7 +1220,7 @@
             "findNamedAgentEnvironmentPackageSnapshotAsync",
             "findNamedAgentEnvironmentPackageSnapshotAtDataRootAsync",
             "requireAgentEnvironmentPackageSnapshotAsync",
-            "recordAgentEnvironmentPackageSnapshotAsync",
+            "recordAgentEnvironmentPackageSnapshot",
             "sessionCompatibilityKeyFromPackage",
             "listExportableAgentEnvironmentPackageSnapshots"
           ]

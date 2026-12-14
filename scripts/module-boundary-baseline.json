@@ -2097,7 +2097,6 @@
       "apps/nanocore/src/lib/store.ts|TerminalTurnPublication": 1,
       "apps/nanocore/src/lib/store.ts|commandRequestExpiresAt": 1,
       "apps/nanocore/src/operation-error.ts|OperationError": 1,
-      "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|recordAgentEnvironmentPackageSnapshot": 1,
       "apps/nanocore/src/runtime/agent-environment.ts|resolveAgentEnvironmentPackage": 1,
       "apps/nanocore/src/runtime/agent-environment.ts|resolveSessionCompatibilityKey": 1,
       "apps/nanocore/src/runtime/openkit-work-mcp.ts|dispatchOpenkitWorkTool": 1,

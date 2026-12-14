@@ -485,26 +485,20 @@ it.each(['same-digest-replacement', 'report-between-selection-and-reservation'] 
 
       const backend = native.executor.executionBackend as WorkerGovernanceBackend;
       const origPrepareLaunch = backend.prepareLaunch.bind(backend);
-      const origSelectResume = nativeResumeSelection.selectThreadSessionPlan;
+      const origSelectResume = nativeResumeSelection.selectThreadSessionPlanAsync;
       let injected = false;
-      let inPrepareLaunch = false;
       const prepareSpy = vi.spyOn(backend, 'prepareLaunch').mockImplementation(async (...args) => {
-        inPrepareLaunch = true;
         if (mode === 'same-digest-replacement' && !injected) {
           injected = true;
           delayed!.reportLate();
         }
-        try {
-          return await origPrepareLaunch(...args);
-        } finally {
-          inPrepareLaunch = false;
-        }
+        return await origPrepareLaunch(...args);
       });
       const selectResumeSpy = vi
-        .spyOn(nativeResumeSelection, 'selectThreadSessionPlan')
-        .mockImplementation((...args) => {
-          const result = origSelectResume(...args);
-          if (mode === 'report-between-selection-and-reservation' && inPrepareLaunch && !injected) {
+        .spyOn(nativeResumeSelection, 'selectThreadSessionPlanAsync')
+        .mockImplementation(async (...args) => {
+          const result = await origSelectResume(...args);
+          if (mode === 'report-between-selection-and-reservation' && !injected) {
             injected = true;
             delayed!.reportLate();
           }
