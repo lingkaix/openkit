@@ -36,6 +36,7 @@ import { seedSandbox } from '../test-support/sandbox-setup.js';
 import { createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { commandInputHash } from './control-store-input.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import type { ControlCoreJournalInput } from './core-journal-codecs.js';
 import {
   host,
@@ -297,9 +298,10 @@ async function idleResident(existing?: Awaited<ReturnType<typeof host>>) {
           )
           .get(sandboxId, sandboxBindingRef) as { drain: string; claimedAt: string }
     );
+  // Capture the rollback authority at the original drain, before either writer runs.
+  const before = currentDrain();
+  expect(before.drain).toBe('draining');
   async function restoreAdmission() {
-    const before = currentDrain();
-    expect(before.drain).toBe('draining');
     await restoreNanoHostSandboxAdmissionIfSafe(
       core,
       { sandboxRuntimeId: sandboxId },
@@ -317,7 +319,6 @@ async function idleResident(existing?: Awaited<ReturnType<typeof host>>) {
         },
       }
     );
-    expect(currentDrain().drain).toBe('accepting');
   }
   async function rebind() {
     const successor = allocateEntityId('sbxi');
@@ -359,6 +360,7 @@ async function idleResident(existing?: Awaited<ReturnType<typeof host>>) {
     command,
     rebind,
     restoreAdmission,
+    currentDrain,
     decision,
     sandboxId,
     original,
@@ -506,6 +508,7 @@ it('X8 W11 withdrawal committed before rebind retains the original idle delete r
 it('X8 W11 real Native drain restoration before public idle intent refuses withdrawal without a pause', async () => {
   const f = await idleResident();
   await f.restoreAdmission();
+  expect(f.currentDrain().drain).toBe('accepting');
   await expect(publishCoreJournal(f.core, f.command)).rejects.toThrow(
     /idle cleanup resident is stale/i
   );
@@ -514,4 +517,29 @@ it('X8 W11 real Native drain restoration before public idle intent refuses withd
   await f.exchange.exchange(f.connection, inventory());
   expect(f.object(f.sandboxId)?.want).toBe('run');
   expect(f.object(f.sandboxId)?.settlementMeta?.idleDeleteReceiptRequired).not.toBe(true);
+});
+
+it('X8 W11 a Native restore cannot reopen admission after the public idle decision commits', async () => {
+  const f = await idleResident();
+  await publishCoreJournal(f.core, f.command);
+  const decision = f.decision();
+  expect(decision).toBeDefined();
+  const withdrawn = f.object(f.sandboxId);
+  expect(withdrawn).toMatchObject({
+    want: 'absent',
+    settlementMeta: { idleDeleteReceiptRequired: true },
+  });
+  expect(f.currentDrain().drain).toBe('draining');
+  // The same rollback authority succeeds in the opposite order above.
+  const [restore] = await Promise.allSettled([f.restoreAdmission()]);
+  expect.soft(restore).toMatchObject({
+    status: 'rejected',
+    reason: expect.any(ControlStoreWorkerError),
+  });
+  if (restore.status === 'rejected') {
+    expect(restore.reason).toMatchObject({ code: 'precondition', commit: 'not-committed' });
+  }
+  expect(f.decision()).toEqual(decision);
+  expect(f.object(f.sandboxId)).toEqual(withdrawn);
+  expect(f.currentDrain().drain).toBe('draining');
 });
