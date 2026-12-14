@@ -54,7 +54,7 @@ export const HOST_AUTHORITY_OPERATION_DISCIPLINE = Object.freeze({
   'core-journal.host-desired-objects.admit-sandbox-allocation': 'current-ready-and-connection',
   'core-journal.host-desired-objects.withdraw-core-sandbox-allocation':
     'original-record-or-allocation',
-  'core-journal.host-desired-objects.complete-handoff': 'original-record-or-allocation',
+  'core-journal.complete-native-handoff-outbox': 'original-record-or-allocation',
   'core-journal.image-intent': 'current-ready-and-connection',
   'core-journal.image-result': 'original-record-or-allocation',
   'core-journal.image-abandon': 'original-record-or-allocation',
@@ -175,8 +175,6 @@ export function resolveHostAuthorityWriteFamily(command: {
         return 'core-journal.host-desired-objects.admit-sandbox-allocation';
       if (mutKind === 'withdraw-core-sandbox-allocation')
         return 'core-journal.host-desired-objects.withdraw-core-sandbox-allocation';
-      if (mutKind === 'complete-handoff')
-        return 'core-journal.host-desired-objects.complete-handoff';
       return null;
     }
     if (kind !== null) {

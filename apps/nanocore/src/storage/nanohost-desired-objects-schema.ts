@@ -56,3 +56,27 @@ export const hostObjectBlobs = sqliteTable('host_object_blobs', {
   createdAt: text('created_at').notNull(),
   schemaVersion: integer('schema_version').notNull().default(writeRetainedV1({}).schemaVersion),
 });
+
+/**
+ * Durable Core-to-Native handoff outbox written atomically inside the deciding Core transaction (R8, S4).
+ * Carries the full committed projection so Native verifies both Core decision existence and full input/output binding.
+ */
+export const hostNativeHandoffOutbox = sqliteTable(
+  'host_native_handoff_outbox',
+  {
+    handoffId: text('handoff_id').primaryKey().notNull(),
+    targetId: text('target_id').notNull(),
+    objectId: text('object_id').notNull(),
+    handoffKind: text('handoff_kind')
+      .$type<'image-prepared' | 'sandbox-runtime' | 'storage-binding'>()
+      .notNull(),
+    originalKey: text('original_key').notNull(),
+    resultDigest: text('result_digest').notNull(),
+    projectionJson: text('projection_json').notNull(),
+    state: text('state').$type<'pending' | 'completed'>().notNull().default('pending'),
+    createdAt: text('created_at').notNull(),
+    completedAt: text('completed_at'),
+    schemaVersion: integer('schema_version').notNull().default(writeRetainedV1({}).schemaVersion),
+  },
+  (table) => [index('host_native_handoff_outbox_pending_idx').on(table.state, table.createdAt)]
+);

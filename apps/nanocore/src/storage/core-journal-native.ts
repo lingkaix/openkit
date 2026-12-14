@@ -240,6 +240,7 @@ import {
 import { createNanoHostCoreReads } from './nanohost-core-reads-factory.js';
 import {
   applyNanoHostDesiredObjectsMutation,
+  completeNativeHandoffOutboxInTx,
   readNanoHostDesiredObject,
 } from './nanohost-desired-objects-native.js';
 import {
@@ -5078,6 +5079,24 @@ export function applyControlCoreJournal(
       applyNanoHostDesiredObjectsMutation(
         db.sqlite,
         input.mutation,
+        buildCoreHostObligationHooksForJournal(
+          db,
+          {
+            settleIdleDelete: settleCoreIdleDeleteReceipt,
+            writeInspectionStep: writeRetirementInspectionStep,
+            settleInspectionResult: settleRetirementInspectionResult,
+          },
+          nanoHost,
+          hooks
+        )
+      )
+    );
+  }
+  if (input.kind === 'complete-native-handoff-outbox') {
+    return JSON.stringify(
+      completeNativeHandoffOutboxInTx(
+        db.sqlite,
+        input.outbox,
         buildCoreHostObligationHooksForJournal(
           db,
           {

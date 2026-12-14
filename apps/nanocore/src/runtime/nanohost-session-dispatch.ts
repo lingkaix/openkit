@@ -94,7 +94,6 @@ import {
   type NanoHostObjectExchange,
   NanoHostObjectExchangeError,
   type NanoHostObjectTransferImportStream,
-  readClassifiedWriteInputDigest,
   validateImageSettlementRequestId,
   validatePreparedImageAdmission,
 } from './nanohost-object-exchange.js';
@@ -2523,7 +2522,7 @@ export async function projectClassifiedRouteError(
   route: CoreWriteRouteKind,
   error: unknown,
   outgoing?: Http2ServerResponse,
-  storage?: AdmittedNanoHostTransportStorage
+  _storage?: AdmittedNanoHostTransportStorage
 ): Promise<Response> {
   const responseState: RouteResponseWritability = outgoing
     ? {
@@ -2556,17 +2555,6 @@ export async function projectClassifiedRouteError(
       case 'keep-existing-route-failure':
         return refuseNativeEffect(outgoing, error);
       case 'reconcile-original-key': {
-        if (projection.triggerReadback && error.outcome.outcomeClass === 'unknown' && storage?.v2) {
-          try {
-            await storage.v2.client.reconciler.readbackByOriginalKey({
-              databaseKey: storage.v2.coreOpening.databaseKey,
-              originalKey: error.outcome.originalKey,
-              inputDigest: readClassifiedWriteInputDigest(error),
-            });
-          } catch {
-            // Readback failure remains fail-closed without inventing a new public status.
-          }
-        }
         if (responseState.headersSent || responseState.streamClosed || responseState.destroyed) {
           if (outgoing && !outgoing.stream.closed && !outgoing.stream.destroyed) {
             outgoing.stream.close(http2Constants.NGHTTP2_INTERNAL_ERROR);

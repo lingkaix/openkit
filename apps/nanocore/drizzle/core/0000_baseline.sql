@@ -117,6 +117,22 @@ CREATE TABLE `host_object_blobs` (
 	`schema_version` integer DEFAULT 1 NOT NULL CHECK (`schema_version` = 1)
 );
 --> statement-breakpoint
+CREATE TABLE `host_native_handoff_outbox` (
+	`handoff_id` text PRIMARY KEY NOT NULL,
+	`target_id` text NOT NULL,
+	`object_id` text NOT NULL,
+	`handoff_kind` text NOT NULL CHECK (`handoff_kind` IN ('image-prepared', 'sandbox-runtime', 'storage-binding')),
+	`original_key` text NOT NULL,
+	`result_digest` text NOT NULL,
+	`projection_json` text NOT NULL CHECK (json_valid(`projection_json`) AND json_type(`projection_json`) = 'object'),
+	`state` text DEFAULT 'pending' NOT NULL CHECK (`state` IN ('pending', 'completed')),
+	`created_at` text NOT NULL,
+	`completed_at` text,
+	`schema_version` integer DEFAULT 1 NOT NULL CHECK (`schema_version` = 1)
+);
+--> statement-breakpoint
+CREATE INDEX `host_native_handoff_outbox_pending_idx` ON `host_native_handoff_outbox` (`state`, `created_at`);
+--> statement-breakpoint
 CREATE TABLE `idempotency_requests` (
   `request_key` text PRIMARY KEY NOT NULL,
   `command_name` text NOT NULL,

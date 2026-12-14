@@ -543,6 +543,16 @@
       "gapOrLimit": "Fresh-install v0.2.0 format (`ENG-RC-DATA-1213`; rc data disposable; no migration path)."
     },
     {
+      "family": "Host Native handoff outbox",
+      "predecessorLocation": "Core SQLite: `host_native_handoff_outbox`",
+      "predecessorOwner": "C/storage/nanohost-desired-objects-native.ts",
+      "class": "canonical Core-to-Native cross-store handoff outbox",
+      "versionMarkerOrIdentity": "SQL schema_version 1; J(core); `handoff_id`, `handoff_kind`, `original_key`, `result_digest`, full `projection_json`, and `state` (`pending` | `completed`)",
+      "readerBoundary": "C/storage/nanohost-desired-objects-native.ts writes pending outbox rows in the same Core SQLite transaction as the deciding Sync/object transition regardless of Sync options. Native `prepared-image-result` fails closed unless a matching committed outbox/Core projection exists with identical full input and output identity. Outbox completion requires matching committed Native evidence.",
+      "fixtureSources": "C/runtime/w1-u3-acceptance-b.test.ts; C/runtime/host-desired-objects-u3.test.ts",
+      "gapOrLimit": "Fresh-install v0.2.0 format (`ENG-RC-DATA-1213`; rc data disposable; no migration path)."
+    },
+    {
       "family": "Native migration journals",
       "predecessorLocation": "`__drizzle_migrations` in each Core/User/Workspace/App database",
       "predecessorOwner": "L",

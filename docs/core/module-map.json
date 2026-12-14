@@ -390,7 +390,11 @@
             "StoredHostDesiredSyncCoordinates",
             "HostDesiredSyncObserver",
             "readbackHostDesiredObjectByOriginalKey",
-            "readbackHostDesiredSyncByOriginalKey"
+            "readbackHostDesiredSyncByOriginalKey",
+            "readHostNativeHandoffOutboxRow",
+            "completeNativeHandoffOutboxInTx",
+            "CompleteNativeHandoffOutboxInput",
+            "CompleteNativeHandoffOutboxResult"
           ]
         },
         {
@@ -1267,6 +1271,7 @@
             "executeCaptureGateRead",
             "executeProductReadback",
             "matchesNativeImageSettlementReceipt",
+            "matchesNativeSandboxStopReceipt",
             "readCurrentHostReadyFactsFromNative"
           ]
         },

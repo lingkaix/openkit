@@ -72,9 +72,13 @@ import { serverStoragePath } from './db.js';
 import { coreDbPath } from './fs-layout.js';
 import {
   matchesNativeImageSettlementReceipt,
+  matchesNativeSandboxStopReceipt,
   readCurrentHostReadyFactsFromNative,
 } from './nanohost-core-reads.js';
-import { readNanoHostDesiredObject } from './nanohost-desired-objects-native.js';
+import {
+  readHostNativeHandoffOutboxRow,
+  readNanoHostDesiredObject,
+} from './nanohost-desired-objects-native.js';
 import { HOST_TENURE_PREDICATE_REGISTRY } from './nanohost-epoch-invalidation-native.js';
 
 export const ALWAYS_TRUE = (): true => true;
@@ -1260,31 +1264,57 @@ function withOptionalPeerRead<Value>(
   }
 }
 
-/** Verifies Core's committed image handoff before Native records a prepared-image receipt (WB3 / DB14). */
+/** Verifies Core's committed image handoff before Native records a prepared-image receipt (WB3 / RB04 / RB05). */
 export function isCoreCommittedImageHandoffValid(
   openPeerRead: OpenReadOnlyPeerFn,
   dataRoot: string,
   targetId: string,
   settlement: {
     readonly requestId: string;
+    readonly operation: string;
+    readonly authoredArtifactId: string;
+    readonly authoredArtifactVersion: number;
+    readonly authoredContentDigest: string;
+    readonly inputDigest: string;
     readonly outcome:
       | { readonly kind: 'success'; readonly imageDigest: string }
       | { readonly kind: 'failure' };
   }
 ): boolean {
-  const coreCheck = withOptionalPeerRead(openPeerRead, coreDbPath(dataRoot), (coreSqlite) =>
-    readNanoHostDesiredObject(coreSqlite, targetId, settlement.requestId)
-  );
-  if (!coreCheck.ok || coreCheck.value === null) {
-    return true;
+  const coreCheck = withOptionalPeerRead(openPeerRead, coreDbPath(dataRoot), (coreSqlite) => ({
+    outbox: readHostNativeHandoffOutboxRow(
+      coreSqlite,
+      targetId,
+      settlement.requestId,
+      'image-prepared'
+    ),
+    desired: readNanoHostDesiredObject(coreSqlite, targetId, settlement.requestId),
+  }));
+  // RB04: Fail closed whenever Core decision or desired object is missing or unreadable.
+  if (!coreCheck.ok || coreCheck.value.desired === null) {
+    return false;
   }
-  const desired = coreCheck.value;
+  const { outbox, desired } = coreCheck.value;
   const expectedDigest =
     settlement.outcome.kind === 'success'
       ? settlement.outcome.imageDigest
       : 'failure:effect_failed';
   const meta = desired.settlementMeta ?? {};
-  const matches = (candidate: unknown): boolean => {
+  // RB05: Verify FULL committed build/acquire input projection as well as output digest.
+  const projectionMatches = (proj: Record<string, unknown>): boolean =>
+    proj.operation === settlement.operation &&
+    proj.authoredArtifactId === settlement.authoredArtifactId &&
+    proj.authoredArtifactVersion === settlement.authoredArtifactVersion &&
+    proj.authoredContentDigest === settlement.authoredContentDigest &&
+    proj.inputDigest === settlement.inputDigest;
+  if (outbox !== null) {
+    return (
+      outbox.originalKey === settlement.requestId &&
+      outbox.resultDigest === expectedDigest &&
+      projectionMatches(outbox.projection)
+    );
+  }
+  const matchesHandoff = (candidate: unknown): boolean => {
     if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) {
       return false;
     }
@@ -1295,7 +1325,10 @@ export function isCoreCommittedImageHandoffValid(
       h.resultDigest === expectedDigest
     );
   };
-  return matches(meta.pendingNativeHandoff) || matches(meta.completedNativeHandoff);
+  return (
+    (matchesHandoff(meta.pendingNativeHandoff) || matchesHandoff(meta.completedNativeHandoff)) &&
+    projectionMatches(meta)
+  );
 }
 
 /** Builds Core-journal hooks for authoritative target epoch and Native handoff receipt verification (WB3 / WB4). */
@@ -1307,6 +1340,8 @@ export function createCoreJournalHandoffHooks(
   readonly verifyNativeHandoffReceipt: (
     dataRoot: string,
     handoffInput: {
+      readonly targetId: string;
+      readonly objectId: string;
       readonly handoffKind: string;
       readonly originalKey: string;
       readonly resultDigest: string;
@@ -1314,12 +1349,29 @@ export function createCoreJournalHandoffHooks(
     }
   ) => boolean;
 } {
+  const verifyOnSqlite = (
+    nativeSqlite: Database.Database,
+    handoffInput: {
+      readonly targetId: string;
+      readonly objectId: string;
+      readonly handoffKind: string;
+      readonly originalKey: string;
+      readonly resultDigest: string;
+      readonly meta: Record<string, unknown>;
+    }
+  ): boolean => {
+    if (handoffInput.handoffKind === 'image-prepared') {
+      return matchesNativeImageSettlementReceipt(nativeSqlite, handoffInput);
+    }
+    if (handoffInput.handoffKind === 'sandbox-runtime') {
+      return matchesNativeSandboxStopReceipt(nativeSqlite, handoffInput);
+    }
+    return false;
+  };
   if (boundNativeSqlite) {
     return {
-      verifyNativeHandoffReceipt: (_dataRoot, handoffInput) => {
-        if (handoffInput.handoffKind !== 'image-prepared') return true;
-        return matchesNativeImageSettlementReceipt(boundNativeSqlite, handoffInput);
-      },
+      verifyNativeHandoffReceipt: (_dataRoot, handoffInput) =>
+        verifyOnSqlite(boundNativeSqlite, handoffInput),
     };
   }
   return {
@@ -1335,11 +1387,10 @@ export function createCoreJournalHandoffHooks(
       return res.ok ? res.value : null;
     },
     verifyNativeHandoffReceipt: (dataRoot, handoffInput) => {
-      if (handoffInput.handoffKind !== 'image-prepared') return true;
       const res = withOptionalPeerRead(
         openPeerRead,
         serverStoragePath(dataRoot, 'nanohost'),
-        (ro) => matchesNativeImageSettlementReceipt(ro, handoffInput)
+        (ro) => verifyOnSqlite(ro, handoffInput)
       );
       return res.ok && res.value;
     },

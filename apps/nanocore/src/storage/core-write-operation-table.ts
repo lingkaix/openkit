@@ -426,10 +426,10 @@ export const CORE_WRITE_PERMISSION_TABLE: CoreWritePermissionTable =
     'core-journal.host-desired-objects.admit-sandbox-allocation': liveHostPermission(),
     'core-journal.host-desired-objects.advance-want': originalRecordPermission(),
     'core-journal.host-desired-objects.apply-sync': liveHostPermission(),
-    'core-journal.host-desired-objects.complete-handoff': originalRecordPermission(),
     'core-journal.host-desired-objects.upsert': liveHostPermission(),
     'core-journal.host-desired-objects.withdraw-core-sandbox-allocation':
       originalRecordPermission(),
+    'core-journal.complete-native-handoff-outbox': originalRecordPermission(),
     'core-journal.idle-delete-result': originalRecordPermission(),
     'core-journal.idle-delete-scope': originalRecordPermission(),
     'core-journal.idle-intent': originalRecordPermission(),

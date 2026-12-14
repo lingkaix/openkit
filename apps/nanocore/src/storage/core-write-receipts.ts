@@ -556,11 +556,13 @@ export function recordDecidingReceiptInTx(
 function advanceReceiptPruneHorizonInTx(
   sqlite: Database.Database,
   maxDeletedSeq: number,
-  nowIso: string
+  maxDeletedCreatedAtMs: number
 ): void {
   if (!hasReceiptOwnerTable(sqlite, 'receipt_prune_horizon')) return;
-  const parsedMs = Date.parse(nowIso);
-  const prunedThroughMs = Number.isFinite(parsedMs) ? Math.floor(parsedMs) : Date.now();
+  const prunedThroughMs =
+    Number.isFinite(maxDeletedCreatedAtMs) && maxDeletedCreatedAtMs > 0
+      ? Math.floor(maxDeletedCreatedAtMs)
+      : Date.now();
   drizzle(sqlite).run(sql`
     INSERT INTO receipt_prune_horizon (id, pruned_through_seq, pruned_through_ms, prune_generation)
     VALUES (1, ${maxDeletedSeq}, ${prunedThroughMs}, 1)
@@ -579,6 +581,7 @@ export function pruneSettledDecidingReceiptsInTx(
   const limit = Math.max(0, Math.floor(input.maxDeleteRows));
   if (limit === 0) return 0;
   const excluded = new Set(input.excludeOriginalKeys ?? []);
+  const fallbackNowMs = Date.parse(input.nowIso);
 
   if (input.ownerKind === 'nanohost-native-original-owner') {
     if (!hasReceiptOwnerTable(sqlite, 'lifecycle_original_commits')) return 0;
@@ -586,8 +589,9 @@ export function pruneSettledDecidingReceiptsInTx(
     const rows = orm.all<{
       readonly requestKey: string;
       readonly receiptSeq: number | null;
+      readonly committedAt: string;
     }>(sql`
-      SELECT original_key AS requestKey, receipt_seq AS receiptSeq
+      SELECT original_key AS requestKey, receipt_seq AS receiptSeq, committed_at AS committedAt
       FROM lifecycle_original_commits
       WHERE object_name = 'CoreWriteReceipt'
         AND acknowledged_at IS NOT NULL
@@ -598,6 +602,7 @@ export function pruneSettledDecidingReceiptsInTx(
     `);
     let deleted = 0;
     let maxDeletedSeq = 0;
+    let maxDeletedCreatedAtMs = 0;
     for (const row of rows) {
       if (deleted >= limit) break;
       if (excluded.has(row.requestKey)) continue;
@@ -609,10 +614,18 @@ export function pruneSettledDecidingReceiptsInTx(
         if (typeof row.receiptSeq === 'number' && row.receiptSeq > maxDeletedSeq) {
           maxDeletedSeq = row.receiptSeq;
         }
+        const createdMs = Date.parse(row.committedAt);
+        if (Number.isFinite(createdMs) && createdMs > maxDeletedCreatedAtMs) {
+          maxDeletedCreatedAtMs = createdMs;
+        }
       }
     }
     if (deleted > 0) {
-      advanceReceiptPruneHorizonInTx(sqlite, maxDeletedSeq, input.nowIso);
+      advanceReceiptPruneHorizonInTx(
+        sqlite,
+        maxDeletedSeq,
+        maxDeletedCreatedAtMs > 0 ? maxDeletedCreatedAtMs : fallbackNowMs
+      );
     }
     return deleted;
   }
@@ -622,8 +635,9 @@ export function pruneSettledDecidingReceiptsInTx(
   const rows = orm.all<{
     readonly requestKey: string;
     readonly receiptSeq: number | null;
+    readonly createdAt: string;
   }>(sql`
-    SELECT request_key AS requestKey, receipt_seq AS receiptSeq
+    SELECT request_key AS requestKey, receipt_seq AS receiptSeq, created_at AS createdAt
     FROM idempotency_requests
     WHERE command_name = ${CORE_WRITE_RECEIPT_COMMAND_NAME}
       AND acknowledged_at IS NOT NULL
@@ -634,6 +648,7 @@ export function pruneSettledDecidingReceiptsInTx(
   `);
   let deleted = 0;
   let maxDeletedSeq = 0;
+  let maxDeletedCreatedAtMs = 0;
   for (const row of rows) {
     if (deleted >= limit) break;
     if (excluded.has(row.requestKey)) continue;
@@ -645,10 +660,18 @@ export function pruneSettledDecidingReceiptsInTx(
       if (typeof row.receiptSeq === 'number' && row.receiptSeq > maxDeletedSeq) {
         maxDeletedSeq = row.receiptSeq;
       }
+      const createdMs = Date.parse(row.createdAt);
+      if (Number.isFinite(createdMs) && createdMs > maxDeletedCreatedAtMs) {
+        maxDeletedCreatedAtMs = createdMs;
+      }
     }
   }
   if (deleted > 0) {
-    advanceReceiptPruneHorizonInTx(sqlite, maxDeletedSeq, input.nowIso);
+    advanceReceiptPruneHorizonInTx(
+      sqlite,
+      maxDeletedSeq,
+      maxDeletedCreatedAtMs > 0 ? maxDeletedCreatedAtMs : fallbackNowMs
+    );
   }
   return deleted;
 }

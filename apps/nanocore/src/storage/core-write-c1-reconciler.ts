@@ -65,6 +65,7 @@ export type ProductReadbackRouteExecutor = (input: {
   readonly originalCommand: FrozenCoreWriteCommand | null;
   readonly expectedProductDigest?: string | undefined;
   readonly workerRealExitObserved: boolean;
+  readonly attemptStartedAtMs?: number | undefined;
 }) => Promise<CoreWriteReadbackEvidence>;
 
 /** Host observation callbacks supplied by `ControlStoreWorkerClient` to `CoreWriteC1Reconciler`. */
@@ -106,6 +107,7 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     string,
     {
       readonly hostIncarnation: string;
+      readonly startedAtMs: number;
       readonly decisionCell?: DecisionCellRef | undefined;
       readonly stagePlan?: MultiStageDecisionPlan | null | undefined;
       readonly inputDigest?: string | undefined;
@@ -139,6 +141,7 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     }
     this.postedIncarnationByKey.set(key, {
       hostIncarnation,
+      startedAtMs: Date.now(),
       ...(attempt
         ? {
             decisionCell: attempt.decisionCell,
@@ -258,14 +261,6 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     const liveInFlight =
       hostIndex !== undefined &&
       this.hooks.hasLiveInFlight?.(hostIndex, input.databaseKey, input.originalKey) === true;
-    // R6 / RA22: While the original attempt is still pending/live, readback MUST stay `still-unknown`.
-    if (liveInFlight) {
-      return {
-        kind: 'still-unknown',
-        originalKey: input.originalKey,
-        reason: 'worker-alive',
-      };
-    }
     const posted = this.postedIncarnationByKey.get(
       postedIncarnationKey(input.databaseKey, input.originalKey)
     );
@@ -287,12 +282,20 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
           state === 'NOT_COMMITTED' ||
           (workerRealExitObserved && (state === 'OPEN' || state === 'REVOKED'))
       );
-    const attemptEnded = workerRealExitObserved || allEndedWithoutDeciding;
+    const allFinalizedCommitted =
+      cellStates.length > 0 && cellStates.every((state) => state === 'COMMITTED');
+    // Ruling 4a (16:50Z): A final COMMITTED cell counts as ended even while worker is alive.
+    // If no posted cell exists in this process (e.g., after restart) and nothing is live in-flight, the attempt is not running.
+    const attemptEnded =
+      workerRealExitObserved ||
+      allEndedWithoutDeciding ||
+      allFinalizedCommitted ||
+      (posted === undefined && !liveInFlight);
     if (!this.productReadbackExecutor) {
       return {
         kind: 'still-unknown',
         originalKey: input.originalKey,
-        reason: liveInFlight ? 'worker-alive' : 'incomplete-history',
+        reason: liveInFlight ? 'attempt-running' : 'incomplete-history',
       };
     }
     const evidence = await this.productReadbackExecutor({
@@ -300,25 +303,33 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
       originalKey: input.originalKey,
       inputDigest: input.inputDigest,
       originalCommand: null,
-      workerRealExitObserved: attemptEnded,
+      workerRealExitObserved: attemptEnded && !liveInFlight,
+      attemptStartedAtMs: posted?.startedAtMs,
     });
+    // Ruling 4a Step 1 & 2 results (committed, input-conflict, pruned-history) return directly.
+    if (
+      evidence.kind === 'committed' ||
+      evidence.kind === 'input-conflict' ||
+      (evidence.kind === 'still-unknown' && evidence.reason === 'pruned-history')
+    ) {
+      return evidence;
+    }
+    // Ruling 4a Step 3: No receipt and horizon does not cover, but cell reached DECIDING/COMMITTED -> decided-without-receipt.
+    if (anyReachedDecidingOrCommitted) {
+      return {
+        kind: 'still-unknown',
+        originalKey: input.originalKey,
+        reason: 'decided-without-receipt',
+      };
+    }
+    // Ruling 4a Step 4 & 5: Missing receipt proves non-commit ONLY when the attempt ended without reaching DECIDING
+    // (or cell is gone after restart) and inputDigest binds to the posted attempt.
     if (evidence.kind === 'proved-not-committed') {
-      // 16:25Z SUP-ANSWER: Missing receipt proves non-commit ONLY when:
-      // (a) the attempt ended without reaching DECIDING (finalized NOT_COMMITTED or exited from OPEN/REVOKED),
-      // (b) no receipt exists and inputDigest binds to that exact posted attempt, and
-      // (c) receipt_prune_horizon did not prune (already enforced in executeProductReadback).
-      if (anyReachedDecidingOrCommitted) {
+      if (liveInFlight || !attemptEnded) {
         return {
           kind: 'still-unknown',
           originalKey: input.originalKey,
-          reason: 'decided-without-receipt',
-        };
-      }
-      if (!attemptEnded) {
-        return {
-          kind: 'still-unknown',
-          originalKey: input.originalKey,
-          reason: 'worker-alive',
+          reason: 'attempt-running',
         };
       }
       if (posted?.inputDigest !== undefined && posted.inputDigest !== input.inputDigest) {
@@ -1115,6 +1126,7 @@ export class CoreWriteC1ReadWorkerClient {
     readonly frozenCommand?: unknown;
     readonly expectedProductDigest?: string | undefined;
     readonly writerRealEndObserved: boolean;
+    readonly attemptStartedAtMs?: number | undefined;
     readonly deadline?: AbsoluteMonotonicDeadline | undefined;
   }): Promise<CoreWriteReadbackEvidence> {
     try {
@@ -1143,6 +1155,9 @@ export class CoreWriteC1ReadWorkerClient {
             ? { expectedProductDigest: input.expectedProductDigest }
             : {}),
           writerRealEndObserved: input.writerRealEndObserved,
+          ...(input.attemptStartedAtMs !== undefined
+            ? { attemptStartedAtMs: input.attemptStartedAtMs }
+            : {}),
         }),
         input.deadline
       );
