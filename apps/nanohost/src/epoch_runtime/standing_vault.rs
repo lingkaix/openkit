@@ -42,7 +42,10 @@ pub struct StandingResourceVault {
 
 impl StandingResourceVault {
     pub fn new() -> Self {
-        Self::default()
+        let vault = Self::default();
+        #[cfg(test)]
+        fixtures::register_live_vault(&vault);
+        vault
     }
 
     /// Registers a `CredentialCarrier` and its immutable `CredentialMountView`, returning
@@ -264,3 +267,6 @@ impl StandingResourceVault {
         drop(views);
     }
 }
+
+#[cfg(test)]
+pub(super) mod fixtures;

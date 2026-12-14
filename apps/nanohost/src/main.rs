@@ -1065,6 +1065,8 @@ impl SessionControlLoop {
         if self.apply_control_actions(tick_actions, authority, sender)? {
             should_exchange = true;
         }
+        #[cfg(test)]
+        exec_core::test_points::record_completed_tick();
         Ok(should_exchange)
     }
 }
