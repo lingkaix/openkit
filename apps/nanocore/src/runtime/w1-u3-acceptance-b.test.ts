@@ -33,6 +33,7 @@ import {
   observeCoreWriteEntry,
   readCoreWriteWorkerCounters,
 } from '../storage/core-write-test-points.js';
+import type { PostCommitKillHandle } from '../storage/core-write-test-seams.js';
 import {
   host,
   inventory,
@@ -532,29 +533,41 @@ it('RB26 WB5 lost Turn allocation ACK must query W8 with the deciding input dige
 
     const { events } = observeEntries();
     let id: string | undefined;
+    let loss: PostCommitKillHandle | undefined;
     const spy = vi.spyOn(client, 'coreJournal').mockImplementation(async (...args) => {
       const input = args[1];
-      const ack = await publishCore(...args);
       if (
         !id &&
         input.kind === 'host-desired-objects' &&
         input.mutation.kind === 'admit-sandbox-allocation'
       ) {
         id = input.mutation.spec.incarnationId;
-        throw new Error('lost allocation ACK');
+        loss = arm((s) =>
+          s.armKillAfterCommitBeforeReply({
+            databaseKey: args[0],
+            operation: 'core-journal',
+            originalKey: args[2]?.originalKey,
+          })
+        );
       }
-      return ack;
+      return publishCore(...args);
     });
     try {
       await observe(native.admitTurn(first.entry, { ...first, candidateLaunchId: first.launchId }));
       expect(id).toBeDefined();
+      if (!loss) throw new Error('no allocation was submitted');
+      const ended = await within(loss.killed);
+      expect(ended.originalKey.key).toBe(id);
+      await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
       const write = events.find((e) => e.kind === 'post' && e.originalKey.key === id);
       expect(write).toBeDefined();
-      const recovery = events.find((e) => e.kind === 'readback' && e.originalKey.key === id);
-      expect(recovery).toBeDefined();
+      const reads = events.filter((e) => e.kind === 'readback' && e.originalKey.key === id);
+      expect(reads).toHaveLength(1);
+      const [recovery] = reads;
       expect(recovery?.originalKey).toEqual(write!.originalKey);
       expect(recovery?.inputDigest).toEqual(write!.inputDigest);
     } finally {
+      loss?.disarm();
       spy.mockRestore();
     }
   } finally {

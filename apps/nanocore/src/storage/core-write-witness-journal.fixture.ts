@@ -74,7 +74,7 @@ export function journal(
     database: string,
     input: ControlCoreJournalInput,
     options: JournalOptions
-  ) => Promise<string | null> = client.coreJournal.bind(client);
+  ) => ReturnType<typeof client.coreJournal> = client.coreJournal.bind(client);
   const database = `core:${f.core.sqlite.name}`;
   const expectedTenure = {
     deploymentId: f.deploymentId,
