@@ -193,6 +193,7 @@ export interface CoreHostJournalWriters {
     workspaceId: string
   ) => { readonly state: string } | null | undefined;
   readonly readAuthoritativeTargetEpoch?: (targetId: string) => string | null | undefined;
+  readonly verifyNativeHandoffReceipt?: HostDesiredSyncObligationHooks['verifyNativeHandoffReceipt'];
 }
 
 /** Settles one open retirement-inspection step and its linked consumption inside the Core tx. */
@@ -274,7 +275,8 @@ export function isImageDesiredObjectAlreadyObservable(db: CoreDb, ref: Execution
 /** Helper reading the Core `image.acquire` step and root from `settlementMeta.originalExecutionRef`. */
 function readImageAcquireStepFromMeta(
   db: CoreDb,
-  meta: Record<string, unknown> | null
+  meta: Record<string, unknown> | null,
+  expectedObjectId?: string
 ): {
   readonly root: ReturnType<typeof readExecutionJournalRoot>;
   readonly step: ReturnType<typeof readExecutionJournalInvocation>;
@@ -296,6 +298,9 @@ function readImageAcquireStepFromMeta(
   const execution = { owner: { kind: 'server' as const }, executionId: rawRef.executionId };
   const root = readExecutionJournalRoot(db, execution);
   const step = readExecutionJournalInvocation(db, { execution, stepId: rawRef.stepId });
+  if (expectedObjectId !== undefined && step.carriage.requestId !== expectedObjectId) {
+    return null;
+  }
   return { root, step };
 }
 
@@ -715,16 +720,28 @@ export function createCoreHostObligationHooks(
           },
         }
       : {}),
-    hasOpenImageAcquireObligation(meta) {
-      const entry = readImageAcquireStepFromMeta(db, meta);
+    ...(writers.verifyNativeHandoffReceipt
+      ? {
+          verifyNativeHandoffReceipt(
+            input: Parameters<
+              NonNullable<HostDesiredSyncObligationHooks['verifyNativeHandoffReceipt']>
+            >[0]
+          ) {
+            return writers.verifyNativeHandoffReceipt!(input);
+          },
+        }
+      : {}),
+    hasOpenImageAcquireObligation(meta, expectedObjectId) {
+      const entry = readImageAcquireStepFromMeta(db, meta, expectedObjectId);
       return Boolean(entry && entry.root.phase !== 'closed' && entry.step.state === 'intent');
     },
     cancelOpenImageAcquireObligation(
       meta,
       _observedAt?: string,
-      _decision?: DesiredStepTransition
+      _decision?: DesiredStepTransition,
+      expectedObjectId?: string
     ) {
-      const entry = readImageAcquireStepFromMeta(db, meta);
+      const entry = readImageAcquireStepFromMeta(db, meta, expectedObjectId);
       if (!entry || entry.root.phase === 'closed' || entry.step.state !== 'intent') {
         return false;
       }
@@ -747,8 +764,8 @@ export function createCoreHostObligationHooks(
       });
       return true;
     },
-    isCancelledImageAcquireStep(meta) {
-      const entry = readImageAcquireStepFromMeta(db, meta);
+    isCancelledImageAcquireStep(meta, expectedObjectId) {
+      const entry = readImageAcquireStepFromMeta(db, meta, expectedObjectId);
       return Boolean(entry && entry.step.state === 'cancelled');
     },
     hasOpenCoreSandboxAllocation(createRequestId, occurrence) {

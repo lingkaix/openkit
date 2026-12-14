@@ -155,6 +155,7 @@ import {
   readNanoHostCreatorForSession,
 } from '../runtime/worker-backend-session-records.js';
 import {
+  readWorkerImageSettlement,
   settleAdmittedWorkerImageInTransaction,
   WorkerImageSettlementConflict,
 } from '../runtime/worker-image-settlements-records.js';
@@ -502,7 +503,10 @@ import {
   createNanoHostCoreReads,
   readCurrentHostReadyFactsFromNative,
 } from './nanohost-core-reads.js';
-import { NanoHostDesiredObjectsRefusal } from './nanohost-desired-objects-native.js';
+import {
+  NanoHostDesiredObjectsRefusal,
+  readNanoHostDesiredObject,
+} from './nanohost-desired-objects-native.js';
 import {
   applyNanoHostRuntimeTargetMutation,
   beginNanoHostEpochRetirement,
@@ -2038,6 +2042,41 @@ function requireNanoHostFinalCommitment(
     );
 }
 
+function withReadOnlyPeerFile<Value>(
+  peerPath: string,
+  read: (sqlite: Database.Database) => Value
+): { readonly ok: true; readonly value: Value } | { readonly ok: false } {
+  const stat = lstatSync(peerPath, { bigint: true, throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) {
+    return { ok: false };
+  }
+  const ro = new Database(peerPath, { readonly: true, fileMustExist: true });
+  try {
+    return { ok: true, value: read(ro) };
+  } finally {
+    ro.close();
+  }
+}
+
+function matchesNativeImageSettlementReceipt(
+  nativeSqlite: Database.Database,
+  input: {
+    readonly originalKey: string;
+    readonly resultDigest: string;
+    readonly meta: Record<string, unknown>;
+  }
+): boolean {
+  const row = readWorkerImageSettlement({ sqlite: nativeSqlite }, input.originalKey);
+  if (!row) return false;
+  if (typeof input.meta.operation === 'string' && row.operation !== input.meta.operation) {
+    return false;
+  }
+  if (input.resultDigest === 'failure:effect_failed') {
+    return row.outcome.kind === 'failure';
+  }
+  return row.outcome.kind === 'success' && row.outcome.imageDigest === input.resultDigest;
+}
+
 /** Reads the matching Core file without changing the selected Native opening. */
 function withNanoHostCore<Value>(
   owner: OwnedDatabase,
@@ -2643,6 +2682,39 @@ function applyNanoHostOwnerMutation(
       };
     case 'prepared-image-result': {
       const { settlement, target, acquisitionDecisionDigest } = mutation.input;
+      // WB3 / DB14: Native prepared-image receipt requires a matching committed Core handoff
+      // when a desired image object exists for `(target.targetId, settlement.requestId)`.
+      const dataRoot = owner.serverOwnerDataRoot;
+      if (dataRoot) {
+        const coreCheck = withReadOnlyPeerFile(coreDbPath(dataRoot), (coreSqlite) =>
+          readNanoHostDesiredObject(coreSqlite, target.targetId, settlement.requestId)
+        );
+        if (coreCheck.ok && coreCheck.value !== null) {
+          const desired = coreCheck.value;
+          const expectedDigest =
+            settlement.outcome.kind === 'success'
+              ? settlement.outcome.imageDigest
+              : 'failure:effect_failed';
+          const meta = desired.settlementMeta ?? {};
+          const matchesHandoff = (candidate: unknown): boolean => {
+            if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) {
+              return false;
+            }
+            const h = candidate as Record<string, unknown>;
+            return (
+              h.handoffKind === 'image-prepared' &&
+              h.originalKey === settlement.requestId &&
+              h.resultDigest === expectedDigest
+            );
+          };
+          if (
+            !matchesHandoff(meta.pendingNativeHandoff) &&
+            !matchesHandoff(meta.completedNativeHandoff)
+          ) {
+            throw new ControlProductPreconditionError();
+          }
+        }
+      }
       settleAdmittedWorkerImageInTransaction(
         { sqlite },
         {
@@ -4553,25 +4625,37 @@ const transactionHandlers: {
                     )
                     .deferred();
                 }
-                return applyControlCoreJournal(db, input, owner.runtimePolicy, nanoHostReads);
+                return applyControlCoreJournal(
+                  db,
+                  input,
+                  owner.runtimePolicy,
+                  nanoHostReads,
+                  sqlite,
+                  {
+                    verifyNativeHandoffReceipt: (_dataRoot, handoffInput) => {
+                      if (handoffInput.handoffKind !== 'image-prepared') return true;
+                      return matchesNativeImageSettlementReceipt(sqlite, handoffInput);
+                    },
+                  }
+                );
               }
             )
           : applyControlCoreJournal(db, journalInput, owner.runtimePolicy, undefined, undefined, {
               readAuthoritativeTargetEpoch: (dataRoot: string, targetId: string) => {
-                const nativePath = serverStoragePath(dataRoot, 'nanohost');
-                const stat = lstatSync(nativePath, { bigint: true, throwIfNoEntry: false });
-                if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) {
-                  return undefined;
-                }
-                const ro = new Database(nativePath, { readonly: true, fileMustExist: true });
-                try {
+                const res = withReadOnlyPeerFile(serverStoragePath(dataRoot, 'nanohost'), (ro) => {
                   const target = readCurrentHostReadyFactsFromNative(ro, targetId);
                   return target && target.ready && target.physicalEpoch
                     ? target.physicalEpoch
                     : null;
-                } finally {
-                  ro.close();
-                }
+                });
+                return res.ok ? res.value : null;
+              },
+              verifyNativeHandoffReceipt: (dataRoot, handoffInput) => {
+                if (handoffInput.handoffKind !== 'image-prepared') return true;
+                const res = withReadOnlyPeerFile(serverStoragePath(dataRoot, 'nanohost'), (ro) =>
+                  matchesNativeImageSettlementReceipt(ro, handoffInput)
+                );
+                return res.ok && res.value;
               },
             });
     return {

@@ -144,16 +144,32 @@ export interface HostDesiredSyncObligationHooks {
   }): { readonly withdrawn: boolean; readonly want: 'run' | 'absent' | 'forget' | null };
   /** Reads the authoritative Ready physical Epoch for `targetId` from Native storage (S5 / B08). */
   readAuthoritativeTargetEpoch?(targetId: string): string | null | undefined;
-  /** Returns whether the bound Core `image.acquire` step is still open (`intent`, root open) (S3 / B03). */
-  hasOpenImageAcquireObligation?(meta: Record<string, unknown> | null): boolean;
-  /** Cancels an open bound Core `image.acquire` step at mark-0 withdrawal inside the same Core tx (S2 / B18 / D29). */
+  /** Verifies that a matching committed Native handoff receipt exists before `complete-handoff` forgets (WB3 / DB07). */
+  verifyNativeHandoffReceipt?(input: {
+    readonly targetId: string;
+    readonly objectId: string;
+    readonly handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
+    readonly originalKey: string;
+    readonly resultDigest: string;
+    readonly meta: Record<string, unknown>;
+  }): boolean;
+  /** Returns whether the bound Core `image.acquire` step is still open (`intent`, root open) (S3 / B03 / DB03). */
+  hasOpenImageAcquireObligation?(
+    meta: Record<string, unknown> | null,
+    expectedObjectId?: string
+  ): boolean;
+  /** Cancels an open bound Core `image.acquire` step at mark-0 or valid `never_started` withdrawal inside the same Core tx (S2 / B18 / D29 / DB03 / DB10). */
   cancelOpenImageAcquireObligation?(
     meta: Record<string, unknown> | null,
     observedAt: string,
-    decision?: DesiredStepTransition
+    decision?: DesiredStepTransition,
+    expectedObjectId?: string
   ): boolean;
-  /** Returns whether the bound Core `image.acquire` step was already cancelled (S2 / B18). */
-  isCancelledImageAcquireStep?(meta: Record<string, unknown> | null): boolean;
+  /** Returns whether the bound Core `image.acquire` step was already cancelled (S2 / B18 / DB03). */
+  isCancelledImageAcquireStep?(
+    meta: Record<string, unknown> | null,
+    expectedObjectId?: string
+  ): boolean;
   /** Returns whether `sandbox-allocation:<createRequestId>` is still open for this exact `(targetId, incarnationId)` (S3/S10 / B20 / D17). */
   hasOpenCoreSandboxAllocation?(
     createRequestId: string,
@@ -1032,15 +1048,23 @@ function mergeSettlementMeta(
     }
   }
   for (const key of IMMUTABLE_SETTLEMENT_META_KEYS) {
-    if (base[key] !== undefined && Object.hasOwn(cleanedPatch, key)) {
-      if (
-        cleanedPatch[key] === null ||
-        canonicalJsonText(base[key]) !== canonicalJsonText(cleanedPatch[key])
-      ) {
+    if (Object.hasOwn(cleanedPatch, key)) {
+      if (key === 'originalExecutionRef' && base[key] === undefined) {
         throw new NanoHostDesiredObjectsRefusal(
           'nanohost_object_spec_conflict',
-          `Desired object original operation identity (${key}) is immutable and cannot be rewritten.`
+          'Desired object originalExecutionRef can only be bound at initial admission.'
         );
+      }
+      if (base[key] !== undefined) {
+        if (
+          cleanedPatch[key] === null ||
+          canonicalJsonText(base[key]) !== canonicalJsonText(cleanedPatch[key])
+        ) {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_spec_conflict',
+            `Desired object original operation identity (${key}) is immutable and cannot be rewritten.`
+          );
+        }
       }
     }
   }
@@ -1420,11 +1444,18 @@ function transitionDesiredObjectWithdrawal(input: {
     return { targetWant: requestedWant, markZeroCancelled: false };
   }
   if (existing.kind === 'image') {
-    // S2(a) (B18 / D29): Image withdrawal before first exposure (mark 0) cancels any bound open
-    // `image.acquire` step atomically and advances directly to 'forget'.
+    // S2(a) (B18 / D29 / DB01): Image withdrawal before first exposure (mark 0) cancels any bound
+    // open `image.acquire` step atomically and advances directly to 'forget' (with or without a step).
+    const hasOpen =
+      obligationHooks?.hasOpenImageAcquireObligation?.(existingMeta, existing.objectId) === true;
     if (
-      obligationHooks?.isCancelledImageAcquireStep?.(existingMeta) ||
-      obligationHooks?.cancelOpenImageAcquireObligation?.(existingMeta, observedAt)
+      !hasOpen ||
+      obligationHooks?.cancelOpenImageAcquireObligation?.(
+        existingMeta,
+        observedAt,
+        undefined,
+        existing.objectId
+      )
     ) {
       return { targetWant: 'forget', markZeroCancelled: true };
     }
@@ -1463,6 +1494,10 @@ type DesiredObjectStatusTransition =
       readonly action: 'contradictory-final';
       readonly reason: string;
       readonly adjudicatedStatus: HostObjectStatus;
+      readonly preparedSettlements?: ReadonlyArray<() => boolean> | undefined;
+    }
+  | {
+      readonly action: 'terminal-absent';
       readonly preparedSettlements?: ReadonlyArray<() => boolean> | undefined;
     }
   | {
@@ -1517,7 +1552,9 @@ function transitionSandboxDesiredObject(
     deleteRequestId && obligationHooks?.hasOpenIdleDeleteObligation(deleteRequestId)
   );
   const idleDeleteRequired = meta?.idleDeleteReceiptRequired === true || hasOpenIdleDelete;
-  const prepareAllocationClosure = (): Array<() => boolean> => {
+  const prepareAllocationClosure = (
+    nextState: 'closed-failed' | 'closed-cancelled' = 'closed-failed'
+  ): Array<() => boolean> => {
     if (
       !createRequestId ||
       !obligationHooks?.hasOpenCoreSandboxAllocation?.(createRequestId, {
@@ -1534,7 +1571,7 @@ function transitionSandboxDesiredObject(
           obligationHooks,
           {
             createRequestId,
-            nextState: 'closed-failed',
+            nextState,
             observedAt,
           },
           {
@@ -1555,7 +1592,7 @@ function transitionSandboxDesiredObject(
       }
       return {
         action: 'discharge',
-        preparedSettlements: prepareAllocationClosure(),
+        preparedSettlements: prepareAllocationClosure('closed-cancelled'),
       };
     }
     if (status.proof.kind === 'exact_stop') {
@@ -1678,9 +1715,15 @@ function transitionSandboxDesiredObject(
     if (status.residue === 'none' && !idleDeleteRequired) {
       return {
         action: 'discharge',
-        preparedSettlements: prepareAllocationClosure(),
+        preparedSettlements: prepareAllocationClosure('closed-failed'),
       };
     }
+    // B-P2 / DB15: Terminal failure with residue present locks settledAt and advances want -> 'absent'
+    // so subsequent Running reports cannot displace the failed outcome while Host cleans up residue.
+    return {
+      action: 'terminal-absent',
+      preparedSettlements: prepareAllocationClosure('closed-failed'),
+    };
   }
   return { action: 'keep-open' };
 }
@@ -1790,7 +1833,7 @@ function transitionImageDesiredObject(
 
   if (status.phase === 'unknown') {
     // S3 (B03): An unknown image report cannot forget an open image.acquire step.
-    if (obligationHooks?.hasOpenImageAcquireObligation?.(meta)) {
+    if (obligationHooks?.hasOpenImageAcquireObligation?.(meta, row.objectId)) {
       return { action: 'keep-open' };
     }
     return { action: 'discharge' };
@@ -1798,7 +1841,24 @@ function transitionImageDesiredObject(
 
   if (status.phase === 'absent') {
     // Shared never_started guard (including appliedRevision >= desiredRevision [B19]) already passed.
-    if (obligationHooks?.hasOpenImageAcquireObligation?.(meta)) {
+    if (obligationHooks?.hasOpenImageAcquireObligation?.(meta, row.objectId)) {
+      if (
+        status.proof.kind === 'never_started' &&
+        obligationHooks.cancelOpenImageAcquireObligation
+      ) {
+        return {
+          action: 'discharge',
+          preparedSettlements: [
+            () =>
+              obligationHooks.cancelOpenImageAcquireObligation!(
+                meta,
+                ctx.observedAt,
+                undefined,
+                row.objectId
+              ),
+          ],
+        };
+      }
       return {
         action: 'non-proof',
         reason: `Host image ${row.objectId} cannot forget while its bound acquisition step is still open.`,
@@ -2509,6 +2569,33 @@ export function applyNanoHostDesiredObjectsMutation(
         completed.originalKey === input.originalKey &&
         completed.resultDigest === input.resultDigest
       ) {
+        const activeForReplay = orm
+          .select()
+          .from(hostDesiredObjects)
+          .where(
+            and(
+              eq(hostDesiredObjects.targetId, input.targetId),
+              isNull(hostDesiredObjects.forgottenAt)
+            )
+          )
+          .all();
+        const currentRev =
+          orm
+            .select({ revision: hostDesiredRevisions.revision })
+            .from(hostDesiredRevisions)
+            .where(eq(hostDesiredRevisions.targetId, input.targetId))
+            .get()?.revision ?? 0;
+        for (const row of activeForReplay) {
+          if (normalizeContactLevel(row.everContacted) === 0) {
+            persistDesiredObjectRowUpdate(
+              orm,
+              buildRowPersistenceDecision('mutated', currentRev),
+              input.targetId,
+              row.objectId,
+              { everContacted: 1, updatedAt: input.observedAt }
+            );
+          }
+        }
         const projected = readNanoHostDesiredSet(sqlite, input.targetId);
         return {
           kind: 'complete-handoff',
@@ -2532,6 +2619,22 @@ export function applyNanoHostDesiredObjectsMutation(
         `Desired object ${input.objectId} pending Native handoff conflicts with completion input.`
       );
     }
+    if (input.handoffKind === 'image-prepared') {
+      const nativeVerified = obligationHooks?.verifyNativeHandoffReceipt?.({
+        targetId: input.targetId,
+        objectId: input.objectId,
+        handoffKind: input.handoffKind,
+        originalKey: input.originalKey,
+        resultDigest: input.resultDigest,
+        meta: baseMeta,
+      });
+      if (nativeVerified !== true) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_protocol_fault',
+          `Desired object ${input.objectId} cannot complete image-prepared handoff without a matching committed Native receipt.`
+        );
+      }
+    }
     const nextMeta: Record<string, unknown> = { ...baseMeta };
     delete nextMeta.pendingNativeHandoff;
     nextMeta.completedNativeHandoff = {
@@ -2544,7 +2647,8 @@ export function applyNanoHostDesiredObjectsMutation(
     // B-P1: Re-verify no open Core obligations remain before advancing want -> 'forget'.
     let hasOpenObligation = false;
     if (existing.kind === 'image') {
-      hasOpenObligation = obligationHooks?.hasOpenImageAcquireObligation?.(nextMeta) === true;
+      hasOpenObligation =
+        obligationHooks?.hasOpenImageAcquireObligation?.(nextMeta, existing.objectId) === true;
     } else if (existing.kind === 'sandbox') {
       const spec = JSON.parse(existing.specJson) as {
         readonly deleteRequestId?: unknown;
@@ -2588,6 +2692,26 @@ export function applyNanoHostDesiredObjectsMutation(
         updatedAt: input.observedAt,
       }
     );
+    // S1 / DB20: Every active object returned in the post-handoff Sync snapshot must record
+    // emission exposure (`everContacted = 1`) before committing so no Run is emitted at mark 0.
+    const activeAfterHandoff = orm
+      .select()
+      .from(hostDesiredObjects)
+      .where(
+        and(eq(hostDesiredObjects.targetId, input.targetId), isNull(hostDesiredObjects.forgottenAt))
+      )
+      .all();
+    for (const row of activeAfterHandoff) {
+      if (normalizeContactLevel(row.everContacted) === 0) {
+        persistDesiredObjectRowUpdate(
+          orm,
+          buildRowPersistenceDecision('mutated', nextRevision),
+          input.targetId,
+          row.objectId,
+          { everContacted: 1, updatedAt: input.observedAt }
+        );
+      }
+    }
     const updated = readNanoHostDesiredObject(sqlite, input.targetId, input.objectId)!;
     const projected = readNanoHostDesiredSet(sqlite, input.targetId);
     return {
@@ -2651,6 +2775,7 @@ export function applyNanoHostDesiredObjectsMutation(
   const dischargedIds = new Set<string>();
   const preserveLockedStatusIds = new Set<string>();
   const contradictoryAbsentIds = new Set<string>();
+  const terminalAbsentIds = new Set<string>();
   const adjudicatedStatusById = new Map<string, HostObjectStatus>();
   const frozenIgnoredById = new Map<string, string | undefined>();
   const replayedPendingHandoffById = new Map<string, PendingNativeHandoffDescriptor>();
@@ -2719,6 +2844,9 @@ export function applyNanoHostDesiredObjectsMutation(
           reason: transition.reason,
         });
         break;
+      case 'terminal-absent':
+        terminalAbsentIds.add(row.objectId);
+        break;
       case 'pending-handoff':
         pendingHandoffPatchById.set(row.objectId, transition.handoff);
         break;
@@ -2749,6 +2877,13 @@ export function applyNanoHostDesiredObjectsMutation(
       newlyContradictoryAbsentIds.add(objectId);
     }
   }
+  const newlyTerminalAbsentIds = new Set<string>();
+  for (const objectId of terminalAbsentIds) {
+    const row = activeById.get(objectId);
+    if (row && row.want === 'run') {
+      newlyTerminalAbsentIds.add(objectId);
+    }
+  }
   const tombstonesToClose: Array<typeof hostDesiredObjects.$inferSelect> = [];
   for (const row of activeRows) {
     if (
@@ -2762,6 +2897,7 @@ export function applyNanoHostDesiredObjectsMutation(
   const revisionBumped =
     newlyDischargedIds.size > 0 ||
     newlyContradictoryAbsentIds.size > 0 ||
+    newlyTerminalAbsentIds.size > 0 ||
     tombstonesToClose.length > 0;
   const nextRevision = revisionBumped ? currentRevision + 1 : currentRevision;
 
@@ -2869,6 +3005,8 @@ export function applyNanoHostDesiredObjectsMutation(
     const isDischarged = dischargedIds.has(status.id);
     const isContradictoryAbsent = newlyContradictoryAbsentIds.has(status.id);
     const isContradictory = contradictoryAbsentIds.has(status.id);
+    const isNewlyTerminalAbsent = newlyTerminalAbsentIds.has(status.id);
+    const isTerminalAbsent = terminalAbsentIds.has(status.id);
     const preserveLockedStatus = preserveLockedStatusIds.has(status.id);
     const pendingHandoff = pendingHandoffPatchById.get(status.id);
 
@@ -2902,15 +3040,17 @@ export function applyNanoHostDesiredObjectsMutation(
 
     const nextWant: 'run' | 'absent' | 'forget' = isNewlyDischarged
       ? 'forget'
-      : isContradictoryAbsent
+      : isContradictoryAbsent || isNewlyTerminalAbsent
         ? 'absent'
         : row.want;
     const nextDesiredRevision =
-      isNewlyDischarged || isContradictoryAbsent ? nextRevision : row.desiredRevision;
-    // B-P2 / D02 / D11: Outcome lock (`settledAt`) is separate from Forget (`want === 'forget'`);
-    // set `settledAt` on discharge, contradictory-final, AND pending-handoff.
+      isNewlyDischarged || isContradictoryAbsent || isNewlyTerminalAbsent
+        ? nextRevision
+        : row.desiredRevision;
+    // B-P2 / D02 / D11 / DB15: Outcome lock (`settledAt`) is separate from Forget (`want === 'forget'`);
+    // set `settledAt` on discharge, contradictory-final, terminal-absent (failed+residue), AND pending-handoff.
     const nextSettledAt =
-      isDischarged || isContradictory || pendingHandoff
+      isDischarged || isContradictory || isTerminalAbsent || pendingHandoff
         ? (row.settledAt ?? input.observedAt)
         : row.settledAt;
     const nextLastStatusJson = preserveLockedStatus ? row.lastStatusJson : statusJson;
@@ -2996,14 +3136,15 @@ export function applyNanoHostDesiredObjectsMutation(
     }
   }
 
-  // S9: Only write host_desired_revisions if revision or sync coordinates actually changed.
-  const revCoordsChanged =
+  // S9 / DB02: On a steady-state heartbeat where only `inventory.seq` advanced (same session
+  // epoch + generation, zero object/settlement/exposure/tombstone/revision writes), write NOTHING
+  // to `host_desired_revisions` (and record no deciding receipt).
+  const sessionCoordsChanged =
     !existingRevRow ||
-    nextRevision !== existingRevRow.revision ||
     existingRevRow.lastSyncEpoch !== inventory.session.physicalEpoch ||
-    existingRevRow.lastSyncGeneration !== inventory.session.connectionGeneration ||
-    existingRevRow.lastSyncSeq !== inventory.seq ||
-    existingRevRow.lastSyncDigest !== syncDigest;
+    existingRevRow.lastSyncGeneration !== inventory.session.connectionGeneration;
+  const revCoordsChanged =
+    sessionCoordsChanged || anyCoreWrite || nextRevision !== existingRevRow.revision;
   if (revCoordsChanged) {
     if (!existingRevRow) {
       orm

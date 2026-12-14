@@ -29,6 +29,7 @@ import type {
 } from './core-write-ports.js';
 import { type CoreDb, readWorkspaceLifecycle } from './db.js';
 import { createCoreHostObligationHooks } from './host-desired-obligations.js';
+import { readNanoHostDesiredObject } from './nanohost-desired-objects-native.js';
 
 /** Out-of-band worker runtime hooks for Core journal execution (never placed inside frozen commands, D1-W11-3). */
 export interface CoreJournalWorkerHooks {
@@ -38,6 +39,19 @@ export interface CoreJournalWorkerHooks {
     | undefined;
   readonly readAuthoritativeTargetEpoch?:
     | ((dataRoot: string, targetId: string) => string | null | undefined)
+    | undefined;
+  readonly verifyNativeHandoffReceipt?:
+    | ((
+        dataRoot: string,
+        input: {
+          readonly targetId: string;
+          readonly objectId: string;
+          readonly handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
+          readonly originalKey: string;
+          readonly resultDigest: string;
+          readonly meta: Record<string, unknown>;
+        }
+      ) => boolean)
     | undefined;
 }
 
@@ -123,6 +137,21 @@ export function applyCoreImageResultInDb(
     throw new CoreJournalRefusal('Image result requires the Core writer transaction.');
   if (!options?.skipNanoHostPeerCheck) {
     requireCoreImageTargetForObligation(target, nanoHost);
+  }
+  // WB1 / DB12: Standalone `image-result` cannot settle a bound `image.acquire` step independently
+  // of its open desired image object; settlement must run atomically through the Sync decision.
+  if (!options?.skipNanoHostPeerCheck && !_decision) {
+    const desired = readNanoHostDesiredObject(db.sqlite, target.targetId, settlement.requestId);
+    if (
+      desired &&
+      desired.kind === 'image' &&
+      desired.settledAt === null &&
+      desired.want !== 'forget'
+    ) {
+      throw new CoreJournalRefusal(
+        'Standalone image-result cannot settle an open desired image object independently of its Sync decision.'
+      );
+    }
   }
   const occurrence = readCoreImageAcquisitionRefByDrizzle(db, settlement.requestId);
   if (!occurrence) throw new CoreJournalRefusal('Original image invocation is unavailable.');
@@ -293,6 +322,12 @@ export function buildCoreHostObligationHooksForJournal(
       }
       return hooks?.readAuthoritativeTargetEpoch?.(db.dataRoot, targetId);
     },
+    ...(hooks?.verifyNativeHandoffReceipt
+      ? {
+          verifyNativeHandoffReceipt: (input) =>
+            hooks.verifyNativeHandoffReceipt!(db.dataRoot, input),
+        }
+      : {}),
   });
 }
 
