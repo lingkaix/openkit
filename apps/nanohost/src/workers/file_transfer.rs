@@ -1177,65 +1177,154 @@ pub(crate) async fn run_transfer_import_attempt(
                                 ImportWorkOutcome::PreContactFailed(reason)
                             }
                             Ok(replace_parts) => {
-                                started.store(true, Ordering::SeqCst);
                                 let sandbox_name_for_deliver = sandbox.name.clone();
                                 let rel_path_for_deliver = file_data.relative_path.clone();
                                 let view_for_deliver = deliver_view.clone();
                                 let digest_for_deliver = expected_digest.clone();
-                                let deliver_res = handle
-                                    .run_blocking("transfer.import.credential", move || {
-                                        let res = match replace_parts {
-                                            Some((addr, expected_rcpt, rcpt)) => carrier
-                                                .replace_secret(
-                                                    &sandbox_name_for_deliver,
-                                                    Path::new(&addr),
-                                                    &expected_rcpt,
-                                                    &rcpt,
-                                                    &view_for_deliver,
-                                                    &digest_for_deliver,
-                                                ),
-                                            None => carrier.import_secret(
-                                                &sandbox_name_for_deliver,
-                                                &rel_path_for_deliver,
-                                                &view_for_deliver,
-                                                &digest_for_deliver,
-                                            ),
-                                        };
-                                        (carrier, res)
-                                    })
-                                    .await;
-                                deliver_view.zero_now();
-                                let delivered = match deliver_res {
-                                    Ok((returned_carrier, res)) => {
-                                        deps.vault.restore_carrier(&carrier_handle, returned_carrier);
-                                        loans.carrier = Some(carrier_handle);
-                                        res
+                                let vault_for_deliver = deps.vault.clone();
+                                let handle_for_deliver = handle.clone();
+                                let started_for_deliver = Arc::clone(&started);
+                                struct CarrierRestoreGuard<'a> {
+                                    carrier: Option<crate::epoch_runtime::CredentialCarrier>,
+                                    vault: crate::epoch_runtime::StandingResourceVault,
+                                    handle: &'a crate::exec_core::StandingCustodyHandle,
+                                }
+                                impl Drop for CarrierRestoreGuard<'_> {
+                                    fn drop(&mut self) {
+                                        if let Some(carrier) = self.carrier.take() {
+                                            self.vault.restore_carrier(self.handle, carrier);
+                                        }
                                     }
-                                    Err(_) => {
-                                        verify_view.zero_now();
-                                        return {
-                                            let _ = handle.cleanup(staged_dir);
-                                            AttemptWorkResult {
-                                                outcome: ExecutorOutcome::Unknown {
-                                                    what: "transfer.import credential worker panicked"
-                                                        .to_string(),
-                                                    inspection: "inspect_sandbox_state".to_string(),
-                                                    detail: None,
-                                                },
-                                                returns: transfer_returns(loans),
-                                                residue: AttemptResidue::Unknown,
-                                                proof: None,
-                                            }
+                                }
+                                let carrier_guard = CarrierRestoreGuard {
+                                    carrier: Some(carrier),
+                                    vault: vault_for_deliver.clone(),
+                                    handle: &carrier_handle,
+                                };
+                                let disposition = GuardedMutation::guarded_without_receipt(
+                                    &grant.ctx,
+                                    |_ctx| async { ValidateDecision::Proceed(()) },
+                                    move |_ctx, ()| async move {
+                                        let mut carrier_guard = carrier_guard;
+                                        let Some(mut carrier) = carrier_guard.carrier.take() else {
+                                            return IssueResult::ProvedPreDispatchFailure {
+                                                cause: "credential carrier proof unavailable"
+                                                    .to_owned(),
+                                                storage_evidence:
+                                                    crate::exec_core::StorageEvidence::NotTouched,
+                                                outcome_digest: String::new(),
+                                            };
                                         };
+                                        let deliver_res = handle_for_deliver
+                                            .run_blocking("transfer.import.credential", move || {
+                                                let res = match replace_parts {
+                                                    Some((addr, expected_rcpt, rcpt)) => {
+                                                        carrier.replace_secret(
+                                                            &sandbox_name_for_deliver,
+                                                            Path::new(&addr),
+                                                            &expected_rcpt,
+                                                            &rcpt,
+                                                            &view_for_deliver,
+                                                            &digest_for_deliver,
+                                                        )
+                                                    }
+                                                    None => carrier.import_secret(
+                                                        &sandbox_name_for_deliver,
+                                                        &rel_path_for_deliver,
+                                                        &view_for_deliver,
+                                                        &digest_for_deliver,
+                                                    ),
+                                                };
+                                                (carrier, res)
+                                            })
+                                            .await;
+                                        match deliver_res {
+                                            Ok((returned_carrier, Ok(mount))) => {
+                                                started_for_deliver.store(true, Ordering::SeqCst);
+                                                carrier_guard.carrier = Some(returned_carrier);
+                                                IssueResult::Proved {
+                                                    value: mount,
+                                                    settlement: None,
+                                                }
+                                            }
+                                            Ok((
+                                                returned_carrier,
+                                                Err(
+                                                    crate::epoch_runtime::CarrierImportError::PreWriteRefused(
+                                                        cause,
+                                                    ),
+                                                ),
+                                            )) => {
+                                                carrier_guard.carrier = Some(returned_carrier);
+                                                IssueResult::ProvedPreDispatchFailure {
+                                                    cause: cause.to_owned(),
+                                                    storage_evidence:
+                                                        crate::exec_core::StorageEvidence::NotTouched,
+                                                    outcome_digest: String::new(),
+                                                }
+                                            }
+                                            Ok((
+                                                returned_carrier,
+                                                Err(
+                                                    crate::epoch_runtime::CarrierImportError::PostWriteUncertain(
+                                                        cause,
+                                                    ),
+                                                ),
+                                            )) => {
+                                                started_for_deliver.store(true, Ordering::SeqCst);
+                                                carrier_guard.carrier = Some(returned_carrier);
+                                                IssueResult::Uncertain {
+                                                    what: cause.to_owned(),
+                                                    inspection: "inspect_sandbox_state".to_owned(),
+                                                }
+                                            }
+                                            Err(_) => {
+                                                started_for_deliver.store(true, Ordering::SeqCst);
+                                                IssueResult::Uncertain {
+                                                    what: "transfer.import credential worker panicked"
+                                                        .to_owned(),
+                                                    inspection: "inspect_sandbox_state".to_owned(),
+                                                }
+                                            }
+                                        }
+                                    },
+                                )
+                                .await;
+                                deliver_view.zero_now();
+                                loans.carrier = Some(carrier_handle);
+                                let delivered = match disposition.into_kind() {
+                                    DispositionKind::ProvedOutcome {
+                                        value: Some(mount),
+                                        ..
+                                    } => Ok(mount),
+                                    DispositionKind::NoIssue {
+                                        abort: Some(abort), ..
+                                    } => {
+                                        verify_view.zero_now();
+                                        Err(ImportWorkOutcome::PreContactAborted(abort))
+                                    }
+                                    DispositionKind::NoIssue { .. } => {
+                                        verify_view.zero_now();
+                                        Err(ImportWorkOutcome::PreContactFailed(
+                                            "credential carrier proof unavailable",
+                                        ))
+                                    }
+                                    DispositionKind::EpochFault { reason } => {
+                                        verify_view.zero_now();
+                                        grant.ctx.invalidate_epoch(reason.clone());
+                                        Err(ImportWorkOutcome::EpochFault(reason))
+                                    }
+                                    DispositionKind::PendingRecovery { .. }
+                                    | DispositionKind::PartialWork { .. }
+                                    | DispositionKind::ProvedOutcome { value: None, .. } => {
+                                        verify_view.zero_now();
+                                        Err(ImportWorkOutcome::PostContactUnproved(
+                                            "reference.import failed or unknown",
+                                        ))
                                     }
                                 };
                                 match delivered {
-                                    Err(_) => {
-                                        verify_view.zero_now();
-                                        ImportWorkOutcome::PostContactPresentResidue(
-                                            "reference.import failed or unknown",
-                                        )
-                                    }
+                                    Err(outcome) => outcome,
                                     Ok(mount) => {
                                         let rows = match deps
                                             .sandbox_client

@@ -18,6 +18,24 @@ use sha2::{Digest, Sha256};
 use crate::exec_core::{RevocableView, SecretBuf, SecretZeroHandle, scrub_slice};
 
 const INVALID: &str = "credential carrier proof unavailable";
+
+/// Classified carrier delivery error distinguishing proved pre-write refusal from
+/// uncertain post-write failure (U5: maybe-sent starts at the first call that can change a file).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CarrierImportError {
+    /// Refused before any file-mutating call (`set_len`/`write_all`); zero residue proved.
+    PreWriteRefused(&'static str),
+    /// Failed at or after the first file-mutating call; carrier file state is uncertain.
+    PostWriteUncertain(&'static str),
+}
+
+impl CarrierImportError {
+    pub(crate) const fn message(self) -> &'static str {
+        match self {
+            Self::PreWriteRefused(msg) | Self::PostWriteUncertain(msg) => msg,
+        }
+    }
+}
 const MAX_BINDINGS: usize = 32;
 const TMPFS_MAGIC: libc::c_long = 0x0102_1994;
 
@@ -282,6 +300,7 @@ impl CredentialCarrier {
     /// Delivers a `RevocableView` secret once into the admitted mounted inode (D8).
     ///
     /// Validates sandbox, binding, mount inode, and expected SHA-256 digest while unsealed,
+    /// Validates and delivers a single credential binding from an unsealed `RevocableView` (D8):
     /// seals the `SecretBuf` strictly at the final delivery gate, writes the sealed bytes,
     /// scrubs the readback verification buffer, and drops the `SealedSecret` immediately.
     #[allow(dead_code)]
@@ -291,7 +310,7 @@ impl CredentialCarrier {
         relative: &Path,
         secret: &RevocableView,
         expected_digest: &str,
-    ) -> Result<CredentialMount, &'static str> {
+    ) -> Result<CredentialMount, CarrierImportError> {
         self.write_secret_binding(sandbox_id, relative, secret, expected_digest, false)
     }
 
@@ -305,7 +324,7 @@ impl CredentialCarrier {
         receipt: &str,
         secret: &RevocableView,
         expected_digest: &str,
-    ) -> Result<CredentialMount, &'static str> {
+    ) -> Result<CredentialMount, CarrierImportError> {
         let index = self
             .bindings
             .iter()
@@ -319,11 +338,11 @@ impl CredentialCarrier {
                     address.to_str() == Some(format!("{:x}", Sha256::digest(bytes)).as_str())
                 })
             })
-            .ok_or(INVALID)?;
+            .ok_or(CarrierImportError::PreWriteRefused(INVALID))?;
         if self.bindings[index].3.as_deref() != Some(expected_receipt)
             || expected_receipt == receipt
         {
-            return Err(INVALID);
+            return Err(CarrierImportError::PreWriteRefused(INVALID));
         }
         let mount =
             self.write_secret_binding(sandbox_id, address, secret, expected_digest, true)?;
@@ -409,8 +428,9 @@ impl CredentialCarrier {
             return Err(INVALID);
         }
         let view = secret.revocable_view();
-        let result =
-            self.write_secret_binding(sandbox_id, relative, &view, source.digest(), replacement);
+        let result = self
+            .write_secret_binding(sandbox_id, relative, &view, source.digest(), replacement)
+            .map_err(CarrierImportError::message);
         // `secret` zeroes synchronously on drop here (settlement/error).
         drop(secret);
         result
@@ -423,17 +443,20 @@ impl CredentialCarrier {
         secret: &RevocableView,
         expected_digest: &str,
         replacement: bool,
-    ) -> Result<CredentialMount, &'static str> {
+    ) -> Result<CredentialMount, CarrierImportError> {
         let namespace = self.namespace.clone();
-        in_mount_namespace(namespace.as_ref(), || {
-            self.write_secret_binding_in_namespace(
+        match in_mount_namespace(namespace.as_ref(), || {
+            Ok(self.write_secret_binding_in_namespace(
                 sandbox_id,
                 relative,
                 secret,
                 expected_digest,
                 replacement,
-            )
-        })
+            ))
+        }) {
+            Ok(res) => res,
+            Err(err) => Err(CarrierImportError::PreWriteRefused(err)),
+        }
     }
 
     fn write_secret_binding_in_namespace(
@@ -443,11 +466,13 @@ impl CredentialCarrier {
         secret: &RevocableView,
         expected_digest: &str,
         replacement: bool,
-    ) -> Result<CredentialMount, &'static str> {
+    ) -> Result<CredentialMount, CarrierImportError> {
         if sandbox_id != self.sandbox_id {
-            return Err(INVALID);
+            return Err(CarrierImportError::PreWriteRefused(INVALID));
         }
-        let address = relative.to_str().ok_or(INVALID)?;
+        let address = relative
+            .to_str()
+            .ok_or(CarrierImportError::PreWriteRefused(INVALID))?;
         let (binding, mount, file, imported) = self
             .bindings
             .iter_mut()
@@ -460,36 +485,46 @@ impl CredentialCarrier {
                 serde_json::to_vec(&identities)
                     .is_ok_and(|bytes| format!("{:x}", Sha256::digest(bytes)) == address)
             })
-            .ok_or(INVALID)?;
+            .ok_or(CarrierImportError::PreWriteRefused(INVALID))?;
         if imported.is_some() != replacement {
-            return Err(INVALID);
+            return Err(CarrierImportError::PreWriteRefused(INVALID));
         }
-        mount.verify_source()?;
+        mount
+            .verify_source()
+            .map_err(CarrierImportError::PreWriteRefused)?;
         // Pre-delivery validation while unsealed; refusal leaves the buffer unsealed.
         let valid = secret
             .with_unsealed_bytes(|bytes| {
                 !bytes.is_empty() && format!("sha256:{:x}", Sha256::digest(bytes)) == expected_digest
             })
-            .map_err(|_| INVALID)?;
+            .map_err(|_| CarrierImportError::PreWriteRefused(INVALID))?;
         if !valid {
-            return Err(INVALID);
+            return Err(CarrierImportError::PreWriteRefused(INVALID));
         }
         // Final delivery gate: seal once; source `SecretBuf` is zeroed simultaneously.
-        let sealed = secret.seal_for_delivery().map_err(|_| INVALID)?;
+        let sealed = secret
+            .seal_for_delivery()
+            .map_err(|_| CarrierImportError::PreWriteRefused(INVALID))?;
         // The binding remains the same inode. No rename or remount can update a
         // read-only single-file bind; callers must stop readers around this write.
-        file.seek(SeekFrom::Start(0)).map_err(|_| INVALID)?;
-        file.set_len(0).map_err(|_| INVALID)?;
-        file.write_all(sealed.as_bytes()).map_err(|_| INVALID)?;
-        file.sync_all().map_err(|_| INVALID)?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|_| CarrierImportError::PreWriteRefused(INVALID))?;
+        // U5: first call that can change a file starts here; any subsequent error is PostWriteUncertain.
+        file.set_len(0)
+            .map_err(|_| CarrierImportError::PostWriteUncertain(INVALID))?;
+        file.write_all(sealed.as_bytes())
+            .map_err(|_| CarrierImportError::PostWriteUncertain(INVALID))?;
+        file.sync_all()
+            .map_err(|_| CarrierImportError::PostWriteUncertain(INVALID))?;
         drop(sealed);
-        let mut check = open_file(&mount.source, false)?;
+        let mut check = open_file(&mount.source, false)
+            .map_err(CarrierImportError::PostWriteUncertain)?;
         let mut digest = Sha256::new();
         let mut bytes = [0_u8; CHUNK_BYTES];
         loop {
             let read = check.read(&mut bytes).map_err(|_| {
                 scrub_slice(&mut bytes);
-                INVALID
+                CarrierImportError::PostWriteUncertain(INVALID)
             })?;
             if read == 0 {
                 break;
@@ -499,7 +534,7 @@ impl CredentialCarrier {
         }
         scrub_slice(&mut bytes);
         if format!("sha256:{:x}", digest.finalize()) != expected_digest {
-            return Err(INVALID);
+            return Err(CarrierImportError::PostWriteUncertain(INVALID));
         }
         if imported.is_none() {
             *imported = Some(format!(

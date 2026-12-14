@@ -22,7 +22,7 @@ mod stop_verifier;
 
 #[allow(unused_imports)]
 pub(crate) use credential_carrier::{
-    CredentialCarrier, CredentialMount, CredentialMountView, StorageMount,
+    CarrierImportError, CredentialCarrier, CredentialMount, CredentialMountView, StorageMount,
     remove_fenced_epoch_carriers,
 };
 

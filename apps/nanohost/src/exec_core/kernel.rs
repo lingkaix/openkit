@@ -214,6 +214,13 @@ pub(super) enum KernelAction {
     SettledStopRetired {
         id: String,
     },
+    /// A prior-Epoch Sandbox (`originPhysicalEpoch != currentPhysicalEpoch`) omitted from Core's
+    /// full desired snapshot after reconciliation against the successor readiness witness;
+    /// removes the recorded table entry and returns held standing pools without local release proof
+    /// or receipt retirement (14:31Z SUP-ANSWER / fault-tolerance L40/L300).
+    PriorEpochReconciledOmitted {
+        id: String,
+    },
     #[allow(dead_code)]
     EndGeneration {
         reason: &'static str,
@@ -1266,15 +1273,48 @@ impl HostKernel {
         self.last_desired_canonical = Some(content_canonical);
         self.awaiting_first_desired = false;
 
-        // T06 + I10: Omission NEVER cancels or releases started objects, and permanently revokes
-        // future starts of unstarted queued objects for this ID.
+        // T06 + I10: Omission NEVER cancels or releases started same-Epoch objects, and
+        // permanently revokes future starts of unstarted queued objects for this ID.
+        // For a prior-Epoch Sandbox (`originPhysicalEpoch != current_physical_epoch`), once Core
+        // reconciles it against the successor readiness witness and omits it from the full desired
+        // snapshot while quiescent (not in-flight), remove the recorded entry and release any held
+        // standing pools without fabricating a local release proof or retiring prior-Epoch receipts.
+        let current_epoch = self.session.as_ref().map(|s| s.physical_epoch.clone());
+        let mut reconciled_prior_epoch_ids = Vec::new();
         for (id, existing) in &mut self.objects {
-            if !seen_ids.contains(id)
-                && let ObjectPhaseState::Queued { start_allowed, .. } = &mut existing.phase
-                && *start_allowed
-            {
-                *start_allowed = false;
+            if !seen_ids.contains(id) {
+                if let ObjectPhaseState::Queued { start_allowed, .. } = &mut existing.phase
+                    && *start_allowed
+                {
+                    *start_allowed = false;
+                    self.dirty = true;
+                }
+                let is_quiescent_prior_epoch_sandbox = existing.kind == HostObjectKind::Sandbox
+                    && matches!(
+                        existing.phase,
+                        ObjectPhaseState::Queued { .. }
+                            | ObjectPhaseState::Failed { .. }
+                            | ObjectPhaseState::UnknownPreRelease { .. }
+                            | ObjectPhaseState::UnknownReleaseFailed { .. }
+                    )
+                    && current_epoch.as_deref().is_some_and(|epoch| {
+                        parse_sandbox_spec(&existing.spec)
+                            .ok()
+                            .is_some_and(|spec| spec.origin_physical_epoch != epoch)
+                    });
+                if is_quiescent_prior_epoch_sandbox {
+                    reconciled_prior_epoch_ids.push(id.clone());
+                }
+            }
+        }
+        for id in reconciled_prior_epoch_ids {
+            if let Some(mut removed) = self.objects.remove(&id) {
+                let standing = std::mem::take(&mut removed.standing_pools);
+                let transient = std::mem::take(&mut removed.transient_pools);
+                self.decrement_pools(standing);
+                self.decrement_pools(transient);
                 self.dirty = true;
+                actions.push(KernelAction::PriorEpochReconciledOmitted { id });
             }
         }
 
