@@ -4539,7 +4539,7 @@ mod tests {
     fn t26_prior_epoch_omission_releases_claims_while_same_epoch_unknown_stays() {
         let mut kernel = connected_kernel(1);
         let mut prior = sandbox_obj("sbx-prior", "vol-shared", HostObjectWant::Run);
-        prior.spec["originPhysicalEpoch"] = json!("hepoch_00000000-0000-7000-8000-000000000000");
+        prior.spec["originPhysicalEpoch"] = serde_json::json!("hepoch_00000000-0000-7000-8000-000000000000");
         let start_actions = kernel.decide(desired_event(1, vec![prior.clone()]), 10);
         let exec = start_exec_id(&start_actions, "sbx-prior");
         let _ = kernel.decide(
