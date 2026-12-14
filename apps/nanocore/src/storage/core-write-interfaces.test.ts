@@ -19,6 +19,14 @@ import {
   type HostTenurePredicateRegistry,
 } from './core-write-tenure.js';
 import {
+  bindCoreWriteTestSeams,
+  CORE_WRITE_TEST_SEAM_OWNERS,
+  CoreWriteTestSeamNotBoundError,
+  type CoreWriteTestSeams,
+  getCoreWriteTestSeams,
+  type WorkerPauseCutpoint,
+} from './core-write-test-seams.js';
+import {
   clampRemainingMs,
   deadlineFromTimeoutMs,
   hasRemainingTime,
@@ -220,5 +228,93 @@ describe('core-write C0 shared interfaces', () => {
       triggerReadback: true,
       renewHostLease: false,
     });
+  });
+
+  it('exposes inert test seams with typed not-bound errors before C1 binding and supports C0 R1 seams', async () => {
+    const inert = getCoreWriteTestSeams();
+    const cutpoints: readonly WorkerPauseCutpoint[] = [
+      'before-dequeue',
+      'after-lock-before-handler',
+      'before-deciding-cas',
+      'after-deciding-before-commit',
+      'after-tenant-commit-before-outer-commit',
+      'after-file-replace-before-commit',
+      'after-commit-before-reply',
+    ];
+    expect(cutpoints).toHaveLength(7);
+
+    expect(() => inert.pauseWorkerAt('after-file-replace-before-commit')).toThrow(
+      CoreWriteTestSeamNotBoundError
+    );
+    try {
+      inert.seedNextCommandId(2 ** 31);
+      expect.unreachable('expected not-bound error');
+    } catch (error) {
+      expect(error).toBeInstanceOf(CoreWriteTestSeamNotBoundError);
+      expect(error).toMatchObject({
+        code: 'CORE_WRITE_TEST_SEAM_NOT_BOUND',
+        seamName: 'seedNextCommandId',
+        ownerLane: 'C1',
+      });
+    }
+    expect(() => inert.armDropReplyKeepWorkerAlive({ databaseKey: baseOwner.databaseKey })).toThrow(
+      CoreWriteTestSeamNotBoundError
+    );
+    expect(() => inert.armFailNextReattach({ hostIndex: 0 })).toThrow(
+      CoreWriteTestSeamNotBoundError
+    );
+    await expect(
+      inert.readbackByOriginalKey({
+        databaseKey: baseOwner.databaseKey,
+        originalKey: baseOriginalKey,
+        inputDigest: '0'.repeat(64),
+      })
+    ).rejects.toMatchObject({
+      code: 'CORE_WRITE_TEST_SEAM_NOT_BOUND',
+      seamName: 'readbackByOriginalKey',
+      ownerLane: 'C1',
+    });
+    expect(CORE_WRITE_TEST_SEAM_OWNERS.armDropReplyKeepWorkerAlive).toBe('C2');
+    expect(CORE_WRITE_TEST_SEAM_OWNERS.armFailNextReattach).toBe('C1');
+
+    const seededIds: Array<number | bigint> = [];
+    const custom: CoreWriteTestSeams = {
+      ...inert,
+      seedNextCommandId(nextId) {
+        seededIds.push(nextId);
+        return () => {};
+      },
+      async readbackByOriginalKey(request) {
+        return {
+          kind: 'proved-not-committed',
+          originalKey: request.originalKey,
+          inputDigest: request.inputDigest,
+          historyComplete: true,
+        };
+      },
+    };
+    const unbind = bindCoreWriteTestSeams(custom);
+    try {
+      expect(getCoreWriteTestSeams()).toBe(custom);
+      getCoreWriteTestSeams().seedNextCommandId(14);
+      getCoreWriteTestSeams().seedNextCommandId(1038);
+      getCoreWriteTestSeams().seedNextCommandId(2 ** 31);
+      expect(seededIds).toEqual([14, 1038, 2 ** 31]);
+      await expect(
+        getCoreWriteTestSeams().readbackByOriginalKey({
+          databaseKey: baseOwner.databaseKey,
+          originalKey: baseOriginalKey,
+          inputDigest: 'a'.repeat(64),
+        })
+      ).resolves.toMatchObject({
+        kind: 'proved-not-committed',
+        historyComplete: true,
+      });
+    } finally {
+      unbind();
+    }
+    expect(() => getCoreWriteTestSeams().seedNextCommandId(14)).toThrow(
+      CoreWriteTestSeamNotBoundError
+    );
   });
 });

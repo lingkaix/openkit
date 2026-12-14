@@ -1,16 +1,24 @@
 import type { CommandFinalAck, DecodedDecisionWord } from './core-write-decision-word.js';
-import type { CoreWriteOriginalKey } from './core-write-original-key.js';
+import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
 import type { MonotonicMs } from './core-write-time.js';
 
-/** Named deterministic cutpoints where independent witnesses (X1-X8) may pause a worker host (c0-brief item 4). */
+/** Lane responsible for implementing a given test-seam entry point or method. */
+export type CoreWriteTestSeamOwnerLane = 'C1' | 'C2';
+
+/**
+ * Named deterministic cutpoints where independent witnesses (X1-X8) may pause a worker host (c0-brief item 4, C0 R1).
+ * Implemented by lane C2 (`control-store-worker.ts`, `control-store.ts`, `vault-home-transaction.ts`, App file replace).
+ */
 export type WorkerPauseCutpoint =
   | 'before-dequeue'
   | 'after-lock-before-handler'
   | 'before-deciding-cas'
   | 'after-deciding-before-commit'
+  | 'after-tenant-commit-before-outer-commit'
+  | 'after-file-replace-before-commit'
   | 'after-commit-before-reply';
 
-/** Filter selecting which command triggers a pause or post-commit kill seam. */
+/** Filter selecting which command triggers a worker pause, lost-reply, or post-commit kill seam. */
 export interface WorkerSeamTarget {
   readonly hostIndex?: 0 | 1 | 2 | 3 | 4 | undefined;
   readonly databaseKey?: string | undefined;
@@ -53,6 +61,54 @@ export interface PostCommitKillHandle {
   disarm(): void;
 }
 
+/** Observation delivered when a command reply is dropped/withheld while the worker remains alive (D1-W8, X6). */
+export interface LostReplyLiveWorkerObservation {
+  readonly hostIndex: 0 | 1 | 2 | 3 | 4;
+  readonly hostIncarnation: string;
+  readonly databaseKey: string;
+  readonly commandId: string;
+  readonly originalKey: CoreWriteOriginalKey;
+  readonly workerPid: number;
+  readonly droppedAtMs: MonotonicMs;
+}
+
+/** Handle returned when arming a lost-reply fault with the worker staying alive (D1-W8, X6). */
+export interface LostReplyLiveWorkerHandle {
+  readonly dropped: Promise<LostReplyLiveWorkerObservation>;
+  /** Optionally delivers the withheld reply later while the worker is still alive (tests late valid ACK settling once). */
+  deliverLateReply(): void;
+  disarm(): void;
+}
+
+/** Filter selecting which host reattach attempt should fail (D1-W8, F200, X6). */
+export interface ReattachFailureTarget {
+  readonly hostIndex?: 0 | 1 | 2 | 3 | 4 | undefined;
+  readonly databaseKey?: string | undefined;
+  readonly reason?: string | undefined;
+}
+
+/** Observation delivered when an armed reattach failure fires. */
+export interface ReattachFailureObservation {
+  readonly hostIndex: 0 | 1 | 2 | 3 | 4;
+  readonly failedHostIncarnation: string;
+  readonly databaseKey: string;
+  readonly failedAtMs: MonotonicMs;
+  readonly reason: string;
+}
+
+/** Handle returned when arming a one-shot worker reattach failure (D1-W8, F200, X6). */
+export interface ReattachFailureHandle {
+  readonly failed: Promise<ReattachFailureObservation>;
+  disarm(): void;
+}
+
+/** Product readback input used by witnesses to invoke the real W8 original-key readback path (never a test-only readback). */
+export interface ProductReadbackRequest {
+  readonly databaseKey: string;
+  readonly originalKey: CoreWriteOriginalKey;
+  readonly inputDigest: string;
+}
+
 /** SQLite lock modes supported by the external lock-holder seam for X3 lock-wait expiry and X6 recovery witnesses. */
 export type SqliteExternalLockMode = 'immediate' | 'exclusive';
 
@@ -64,32 +120,132 @@ export interface SqliteExternalLockHandle {
 }
 
 /**
- * Unified test-seam contract for the independent witness author (X1-X8) (c0-brief item 4).
- * C0 defines types and an inert default; C1/C2 wire the live test-only implementations behind explicit test flags.
+ * Unified test-seam contract for the independent witness author (X1-X8) (c0-brief item 4, C0 R1).
+ * C0 defines types, typed not-bound error, and the inert default; C1 binds the live instance to
+ * `control-store-worker-client.ts` and C2 wires worker-side cutpoints and reply/kill faults.
  */
 export interface CoreWriteTestSeams {
-  /** Arms a deterministic pause at a named worker cutpoint. */
+  /**
+   * Arms a deterministic pause at a named worker cutpoint.
+   * Owner lane: **C2** (`control-store-worker.ts`, `control-store.ts`, `vault-home-transaction.ts`, App file replace).
+   */
   pauseWorkerAt(cutpoint: WorkerPauseCutpoint, target?: WorkerSeamTarget): WorkerPauseHandle;
 
-  /** Subscribes to every correlated `CommandFinalAck` emitted across worker hosts. */
+  /**
+   * Subscribes to every correlated `CommandFinalAck` emitted across worker hosts.
+   * Owner lane: **C1** (`control-store-worker-client.ts`).
+   */
   observeAck(listener: (ack: CommandFinalAck) => void): () => void;
 
-  /** Arms a one-shot worker process/thread kill strictly after SQLite COMMIT and before sending the ACK reply. */
+  /**
+   * Arms a one-shot worker process/thread kill strictly after SQLite COMMIT and before sending the ACK reply (X6).
+   * Owner lane: **C2** (`control-store-worker.ts`).
+   */
   armKillAfterCommitBeforeReply(target: WorkerSeamTarget): PostCommitKillHandle;
 
-  /** Acquires an external SQLite write lock on `dbPath` so tests can deterministically exercise lock-wait expiry. */
+  /**
+   * Acquires an external SQLite write lock on `dbPath` so tests can deterministically exercise lock-wait expiry (X3, X7).
+   * Owner lane: **C1** (`control-store-worker-client.ts` test-seam harness).
+   */
   holdSqliteLock(dbPath: string, mode?: SqliteExternalLockMode): Promise<SqliteExternalLockHandle>;
+
+  /**
+   * Forces the next allocated command id (for example `14`, `1038`, or `2 ** 31` / `2147483648n`) on Main (X3).
+   * Returns a disposer that restores normal sequential allocation.
+   * Owner lane: **C1** (`control-store-worker-client.ts`).
+   */
+  seedNextCommandId(nextId: number | bigint): () => void;
+
+  /**
+   * Arms a fault that drops/withholds the command reply while the worker stays alive (D1-W8, X6).
+   * Owner lane: **C2** (`control-store-worker.ts`).
+   */
+  armDropReplyKeepWorkerAlive(target: WorkerSeamTarget): LostReplyLiveWorkerHandle;
+
+  /**
+   * Arms a fault causing the next worker reattach after host isolation to fail, exercising Boot recovery (D1-W8, F200, X6).
+   * Owner lane: **C1** (`control-store-worker-repair.ts` / `control-store-worker-client.ts`).
+   */
+  armFailNextReattach(target?: ReattachFailureTarget): ReattachFailureHandle;
+
+  /**
+   * Executes the product original-key readback path (never a test-only readback) and returns typed `CoreWriteReadbackEvidence` (W8, X6).
+   * Owner lane: **C1** (`control-store-worker-repair.ts` / `CoreWriteLostAckReconciler`, calling C2 product readback queries).
+   */
+  readbackByOriginalKey(request: ProductReadbackRequest): Promise<CoreWriteReadbackEvidence>;
 }
 
-/** Inert C0 placeholder implementation throwing on activation until C1/C2 wire the live test harness. */
+/** Explicit lane ownership map for every `CoreWriteTestSeams` method and module entry point. */
+export const CORE_WRITE_TEST_SEAM_OWNERS = Object.freeze({
+  getCoreWriteTestSeams: 'C1',
+  bindCoreWriteTestSeams: 'C1',
+  pauseWorkerAt: 'C2',
+  observeAck: 'C1',
+  armKillAfterCommitBeforeReply: 'C2',
+  holdSqliteLock: 'C1',
+  seedNextCommandId: 'C1',
+  armDropReplyKeepWorkerAlive: 'C2',
+  armFailNextReattach: 'C1',
+  readbackByOriginalKey: 'C1',
+} as const satisfies Record<
+  keyof CoreWriteTestSeams | 'getCoreWriteTestSeams' | 'bindCoreWriteTestSeams',
+  CoreWriteTestSeamOwnerLane
+>);
+
+/** Typed error thrown (or rejected) when a test-seam method is called before C1 binds the live instance. */
+export class CoreWriteTestSeamNotBoundError extends Error {
+  readonly code = 'CORE_WRITE_TEST_SEAM_NOT_BOUND' as const;
+  readonly seamName: keyof CoreWriteTestSeams;
+  readonly ownerLane: CoreWriteTestSeamOwnerLane;
+
+  constructor(seamName: keyof CoreWriteTestSeams, ownerLane: CoreWriteTestSeamOwnerLane) {
+    super(
+      `CoreWriteTestSeams.${seamName} is not bound yet (owner lane: ${ownerLane}; C1 binds the live instance to control-store-worker-client.ts).`
+    );
+    this.name = 'CoreWriteTestSeamNotBoundError';
+    this.seamName = seamName;
+    this.ownerLane = ownerLane;
+  }
+}
+
+/** Inert C0 placeholder implementation failing with `CoreWriteTestSeamNotBoundError` until C1/C2 bind the live harness. */
 export function createInertCoreWriteTestSeams(): CoreWriteTestSeams {
-  const unavailable = (name: string): never => {
-    throw new Error(`CoreWriteTestSeams.${name} is not wired yet (implemented in C1/C2).`);
+  const notBound = (seamName: keyof CoreWriteTestSeams): never => {
+    throw new CoreWriteTestSeamNotBoundError(seamName, CORE_WRITE_TEST_SEAM_OWNERS[seamName]);
   };
   return Object.freeze({
-    pauseWorkerAt: () => unavailable('pauseWorkerAt'),
-    observeAck: () => unavailable('observeAck'),
-    armKillAfterCommitBeforeReply: () => unavailable('armKillAfterCommitBeforeReply'),
-    holdSqliteLock: async () => unavailable('holdSqliteLock'),
+    pauseWorkerAt: () => notBound('pauseWorkerAt'),
+    observeAck: () => notBound('observeAck'),
+    armKillAfterCommitBeforeReply: () => notBound('armKillAfterCommitBeforeReply'),
+    holdSqliteLock: async () => notBound('holdSqliteLock'),
+    seedNextCommandId: () => notBound('seedNextCommandId'),
+    armDropReplyKeepWorkerAlive: () => notBound('armDropReplyKeepWorkerAlive'),
+    armFailNextReattach: () => notBound('armFailNextReattach'),
+    readbackByOriginalKey: async () => notBound('readbackByOriginalKey'),
   });
+}
+
+const INERT_CORE_WRITE_TEST_SEAMS: CoreWriteTestSeams = createInertCoreWriteTestSeams();
+let boundCoreWriteTestSeams: CoreWriteTestSeams | null = null;
+
+/**
+ * Returns the `CoreWriteTestSeams` instance bound to `control-store-worker-client.ts`.
+ * Before C1 binds the live instance, returns the inert placeholder whose methods fail with `CoreWriteTestSeamNotBoundError`.
+ * Owner lane: **C1** (`control-store-worker-client.ts`).
+ */
+export function getCoreWriteTestSeams(): CoreWriteTestSeams {
+  return boundCoreWriteTestSeams ?? INERT_CORE_WRITE_TEST_SEAMS;
+}
+
+/**
+ * Binds the live `CoreWriteTestSeams` instance to the control-store worker client and returns an idempotent unbind disposer.
+ * Owner lane: **C1** (`control-store-worker-client.ts`).
+ */
+export function bindCoreWriteTestSeams(seams: CoreWriteTestSeams): () => void {
+  boundCoreWriteTestSeams = seams;
+  return () => {
+    if (boundCoreWriteTestSeams === seams) {
+      boundCoreWriteTestSeams = null;
+    }
+  };
 }
