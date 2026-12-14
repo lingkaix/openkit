@@ -116,8 +116,9 @@ struct SecretSlot {
     state: AtomicU8,
     /// Lock-free scope flags (Epoch, attempt, object) checked on every read with zero shared lock.
     scope: Option<MaterialRevocationScope>,
-    /// True ONLY after physical bytes in `bytes` have been overwritten with zeros and cleared.
-    scrubbed: AtomicBool,
+    /// True ONLY after physical bytes in the live allocation (`bytes` or `SealedSecret`) have been
+    /// overwritten with zeros and cleared (U7 / H11).
+    scrubbed: Arc<AtomicBool>,
     sealed: AtomicBool,
     handed_off: AtomicBool,
     /// Test-only read-only observation set at `VerifiedFile::from_secret` after digest check (15:00Z).
@@ -177,7 +178,7 @@ impl Drop for WipeOnRelease<'_> {
         if let Some(mut guard) = self.guard.take() {
             if self.slot.is_revoked() {
                 scrub_vec(&mut guard);
-                self.slot.scrubbed.store(true, Ordering::SeqCst);
+                self.slot.mark_slot_scrubbed_if_unsealed();
             }
             drop(guard);
         }
@@ -185,7 +186,7 @@ impl Drop for WipeOnRelease<'_> {
             && let Ok(mut guard) = self.slot.bytes.try_lock()
         {
             scrub_vec(&mut guard);
-            self.slot.scrubbed.store(true, Ordering::SeqCst);
+            self.slot.mark_slot_scrubbed_if_unsealed();
         }
     }
 }
@@ -207,7 +208,7 @@ impl SecretSlot {
             bytes: Mutex::new(bytes),
             state: AtomicU8::new(initial_state),
             scope,
-            scrubbed: AtomicBool::new(initially_scrubbed),
+            scrubbed: Arc::new(AtomicBool::new(initially_scrubbed)),
             sealed: AtomicBool::new(false),
             handed_off: AtomicBool::new(false),
             #[cfg(test)]
@@ -236,9 +237,18 @@ impl SecretSlot {
         }
     }
 
-    /// Returns true ONLY after physical RAM bytes have been zeroed (never true for flag-only revoke).
+    /// Returns true ONLY after physical RAM bytes have been zeroed (never true for flag-only revoke
+    /// or while a `SealedSecret` still holds live un-dropped delivery bytes; U7 / H11).
     fn is_scrubbed(&self) -> bool {
         self.scrubbed.load(Ordering::SeqCst)
+    }
+
+    /// Marks physical scrub complete ONLY if ownership of the byte allocation has not been
+    /// transferred to a live `SealedSecret` (which sets `scrubbed = true` on its own `Drop`).
+    fn mark_slot_scrubbed_if_unsealed(&self) {
+        if !self.sealed.load(Ordering::SeqCst) {
+            self.scrubbed.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Marks revoked and physically scrubs RAM bytes if uncontended (or on reader release).
@@ -246,7 +256,7 @@ impl SecretSlot {
         self.state.store(SLOT_ZEROED, Ordering::SeqCst);
         if let Ok(mut guard) = self.bytes.try_lock() {
             scrub_vec(&mut guard);
-            self.scrubbed.store(true, Ordering::SeqCst);
+            self.mark_slot_scrubbed_if_unsealed();
         }
     }
 
@@ -258,7 +268,7 @@ impl SecretSlot {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         scrub_vec(&mut guard);
-        self.scrubbed.store(true, Ordering::SeqCst);
+        self.mark_slot_scrubbed_if_unsealed();
     }
 
     /// Zeroes an attempt-scoped secret unless already promoted into standing custody.
@@ -275,7 +285,7 @@ impl SecretSlot {
             && let Ok(mut guard) = self.bytes.try_lock()
         {
             scrub_vec(&mut guard);
-            self.scrubbed.store(true, Ordering::SeqCst);
+            self.mark_slot_scrubbed_if_unsealed();
         }
     }
 
@@ -327,14 +337,7 @@ impl SecretSlot {
 
     fn has_any_nonzero_byte(&self) -> bool {
         match self.bytes.try_lock() {
-            Ok(mut guard) => {
-                if self.is_revoked() {
-                    scrub_vec(&mut guard);
-                    self.scrubbed.store(true, Ordering::SeqCst);
-                    return false;
-                }
-                guard.iter().any(|&b| b != 0)
-            }
+            Ok(guard) => guard.iter().any(|&b| b != 0),
             Err(_) => true,
         }
     }
@@ -346,7 +349,7 @@ impl SecretSlot {
         if self.is_revoked() {
             if let Ok(mut guard) = self.bytes.try_lock() {
                 scrub_vec(&mut guard);
-                self.scrubbed.store(true, Ordering::SeqCst);
+                self.mark_slot_scrubbed_if_unsealed();
             }
             return Err(SecretBufError::Zeroed);
         }
@@ -356,7 +359,7 @@ impl SecretSlot {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.is_revoked() {
             scrub_vec(&mut guard);
-            self.scrubbed.store(true, Ordering::SeqCst);
+            self.mark_slot_scrubbed_if_unsealed();
             return Err(SecretBufError::Zeroed);
         }
         if self.sealed.load(Ordering::SeqCst) {
@@ -383,7 +386,7 @@ impl SecretSlot {
         if self.is_revoked() {
             if let Ok(mut guard) = self.bytes.try_lock() {
                 scrub_vec(&mut guard);
-                self.scrubbed.store(true, Ordering::SeqCst);
+                self.mark_slot_scrubbed_if_unsealed();
             }
             return Err(SecretBufError::Zeroed);
         }
@@ -393,7 +396,7 @@ impl SecretSlot {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.is_revoked() {
             scrub_vec(&mut guard);
-            self.scrubbed.store(true, Ordering::SeqCst);
+            self.mark_slot_scrubbed_if_unsealed();
             return Err(SecretBufError::Zeroed);
         }
         if self.sealed.swap(true, Ordering::SeqCst) {
@@ -401,8 +404,12 @@ impl SecretSlot {
         }
         let delivered = std::mem::take(&mut *guard);
         self.state.store(SLOT_ZEROED, Ordering::SeqCst);
-        self.scrubbed.store(true, Ordering::SeqCst);
-        Ok(SealedSecret { bytes: delivered })
+        // U7 / H11: keep `scrubbed = false` until `SealedSecret::drop` wipes `delivered`!
+        self.scrubbed.store(false, Ordering::SeqCst);
+        Ok(SealedSecret {
+            bytes: delivered,
+            scrubbed: Arc::clone(&self.scrubbed),
+        })
     }
 
     /// Hands off the SAME revocable `SecretSlot` into a standing-commit `SecretBuf` without
@@ -411,7 +418,7 @@ impl SecretSlot {
         if slot.is_revoked() {
             if let Ok(mut guard) = slot.bytes.try_lock() {
                 scrub_vec(&mut guard);
-                slot.scrubbed.store(true, Ordering::SeqCst);
+                slot.mark_slot_scrubbed_if_unsealed();
             }
             return Err(SecretBufError::Zeroed);
         }
@@ -421,7 +428,7 @@ impl SecretSlot {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if slot.is_revoked() {
             scrub_vec(&mut guard);
-            slot.scrubbed.store(true, Ordering::SeqCst);
+            slot.mark_slot_scrubbed_if_unsealed();
             return Err(SecretBufError::Zeroed);
         }
         if slot.sealed.load(Ordering::SeqCst) || slot.handed_off.swap(true, Ordering::SeqCst) {
@@ -448,7 +455,7 @@ impl Drop for SecretSlot {
         self.state.store(SLOT_ZEROED, Ordering::SeqCst);
         if let Ok(bytes) = self.bytes.get_mut() {
             scrub_vec(bytes);
-            self.scrubbed.store(true, Ordering::SeqCst);
+            self.mark_slot_scrubbed_if_unsealed();
         } else {
             self.scrub_blocking();
         }
@@ -644,9 +651,11 @@ impl fmt::Debug for SecretBuf {
     }
 }
 
-/// Final-delivery secret payload sealed out of a `SecretBuf`; zeroes on drop.
+/// Final-delivery secret payload sealed out of a `SecretBuf`; zeroes on drop and ONLY THEN
+/// flips the shared `scrubbed` completion flag (U7 / H11).
 pub struct SealedSecret {
     bytes: Vec<u8>,
+    scrubbed: Arc<AtomicBool>,
 }
 
 #[allow(dead_code)]
@@ -675,6 +684,7 @@ impl SealedSecret {
 impl Drop for SealedSecret {
     fn drop(&mut self) {
         scrub_vec(&mut self.bytes);
+        self.scrubbed.store(true, Ordering::SeqCst);
     }
 }
 
