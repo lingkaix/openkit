@@ -211,6 +211,7 @@ import {
   SECURITY_CONTAINMENT_LIMITS,
   type UndeliveredRefusalSuccessorSchema,
 } from './core-journal-codecs.js';
+import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
 import {
   type CoreDb,
   openAdmittedWorkspaceReadDb,
@@ -222,11 +223,16 @@ import type { ControlHarnessLifecycleInput } from './harness-lifecycle-codecs.js
 import {
   commitRetirementInspectionSettlementInDb,
   createCoreHostObligationHooks,
+  evaluateRetainedExactStopForIdleDelete,
   isImageDesiredObjectAlreadyObservable,
+  readbackSandboxAllocationByOriginalKey,
   withdrawCancelledImageDesiredObject,
 } from './host-desired-obligations.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
-import { applyNanoHostDesiredObjectsMutation } from './nanohost-desired-objects-native.js';
+import {
+  applyNanoHostDesiredObjectsMutation,
+  readNanoHostDesiredObject,
+} from './nanohost-desired-objects-native.js';
 import {
   NanoHostWorkerRetirementCoveredSchema,
   nanoHostPhysicalCleanupFenceRef,
@@ -361,15 +367,27 @@ export function readCoreImageAcquisitionRef(
     : null;
 }
 
-/** Settles an admitted result or inspects its original decision within the Core writer frame. */
-export function applyControlCoreImageResult(
+/** Out-of-band worker runtime hooks for Core journal execution (never placed inside frozen commands, D1-W11-3). */
+export interface CoreJournalWorkerHooks {
+  readonly beforeWithdrawDecision?: (() => void) | undefined;
+}
+
+/**
+ * Settles an admitted image result inside the active `core.sqlite` writer transaction (S3 / S8).
+ * Called directly from `apply-sync` (with `skipNanoHostPeerCheck: true` because the Sync observer is
+ * already authenticated) as well as from standalone `applyControlCoreImageResult`.
+ */
+export function applyCoreImageResultInDb(
   db: CoreDb,
   { ref, settlement, target }: ControlCoreImageResult,
-  nanoHost: NanoHostCoreReads | undefined
+  nanoHost: NanoHostCoreReads | undefined,
+  options?: { readonly skipNanoHostPeerCheck?: boolean | undefined }
 ): string {
   if (!db.sqlite.inTransaction || db.sqlite.readonly)
     throw new CoreJournalRefusal('Image result requires the Core writer transaction.');
-  requireCoreImageTarget(target, nanoHost);
+  if (!options?.skipNanoHostPeerCheck) {
+    requireCoreImageTarget(target, nanoHost);
+  }
   const occurrence = readCoreImageAcquisitionRef(db, settlement.requestId);
   if (!occurrence) throw new CoreJournalRefusal('Original image invocation is unavailable.');
   if (!isDeepStrictEqual(occurrence, ref))
@@ -492,6 +510,15 @@ export function applyControlCoreImageResult(
     exclusionRefs: closes ? [] : root.exclusionRefs,
   });
   return digest;
+}
+
+/** Settles an admitted result or inspects its original decision within the Core writer frame. */
+export function applyControlCoreImageResult(
+  db: CoreDb,
+  input: ControlCoreImageResult,
+  nanoHost: NanoHostCoreReads | undefined
+): string {
+  return applyCoreImageResultInDb(db, input, nanoHost);
 }
 
 /** Qualifies one Native anchor against the original Core preparation under pinned owner reads. */
@@ -4101,7 +4128,8 @@ function requireIdleDeletePredecessor(
 export function reserveCoreIdleCleanupInDb(
   db: CoreDb,
   input: IdleCleanupIntent,
-  native: CoreDb['sqlite'] | undefined
+  native: CoreDb['sqlite'] | undefined,
+  hooks?: CoreJournalWorkerHooks
 ): string {
   if (!db.sqlite.inTransaction || db.sqlite.readonly || !native?.readonly || !native.inTransaction)
     throw new CoreJournalRefusal('Idle cleanup requires an original Core scope reservation.');
@@ -4302,6 +4330,60 @@ export function reserveCoreIdleCleanupInDb(
       incoming.deadline !== null
     )
       throw new CoreJournalRefusal('Incoming retirement claim changed before idle cleanup.');
+  }
+
+  // X8 rebind cutpoint: strictly after identifying the old intent and before executing the withdraw decision.
+  hooks?.beforeWithdrawDecision?.();
+
+  if (cleanup) {
+    const existingDesired = readNanoHostDesiredObject(db.sqlite, target.targetId, sandboxId);
+    if (!existingDesired) {
+      throw new CoreJournalRefusal(
+        'Core idle cleanup has no durable Host desired Sandbox object to withdraw.'
+      );
+    }
+    // S6 / R2: A late Delete (or bridge.close) after an early exact_stop or after want='forget'
+    // evaluates retained evidence inside this admission transaction first.
+    const checkRetained =
+      existingDesired.want === 'forget' ||
+      (expectedKind === 'release' &&
+        existingDesired.lastStatus?.kind === 'sandbox' &&
+        existingDesired.lastStatus.phase === 'absent' &&
+        existingDesired.lastStatus.proof.kind === 'exact_stop');
+    if (checkRetained) {
+      const coveredReceipt = evaluateRetainedExactStopForIdleDelete(existingDesired, {
+        deleteRequestId: requestId,
+        sandboxId,
+        originPhysicalEpoch: input.originPhysicalEpoch,
+        observer: {
+          targetId: target.targetId,
+          identityId: target.identityId,
+          deploymentId: target.deploymentId,
+          physicalEpoch: target.physicalEpoch,
+          connectionGeneration: target.connectionGeneration,
+        },
+      });
+      if (coveredReceipt) {
+        const written = writeExecutionJournalIntent(db, intent, input.processWitness);
+        if (expectedKind === 'release') {
+          const { requestId: _ignoredReqId, ...outcome } = coveredReceipt.result;
+          settleCoreIdleDeleteReceipt(
+            db,
+            { ...intent, control: { ...intent.control, outputRefs: [] } },
+            'failureCode' in outcome ? 'failed' : 'completed',
+            commandInputHash(outcome),
+            executionJournalProcessWitness(),
+            coveredReceipt
+          );
+        }
+        return encodeExecutionJournalValue(written);
+      }
+      if (existingDesired.want === 'forget') {
+        throw new CoreJournalRefusal(
+          'Sandbox desired object is already forgotten without covering stop proof.'
+        );
+      }
+    }
   }
 
   const written = writeExecutionJournalIntent(db, intent, input.processWitness);
@@ -5002,7 +5084,8 @@ export function applyControlCoreJournal(
   input: ControlCoreJournalInput | ControlCoreImageResult,
   publication?: NativeRuntimePolicyPublication,
   nanoHost?: NanoHostCoreReads,
-  idleCleanupNative?: CoreDb['sqlite']
+  idleCleanupNative?: CoreDb['sqlite'],
+  hooks?: CoreJournalWorkerHooks
 ): string | null {
   assertControlProductWriter(db.sqlite);
   if (input.kind === 'read-original-allocation') {
@@ -5041,6 +5124,10 @@ export function applyControlCoreJournal(
         input.mutation,
         createCoreHostObligationHooks(db, {
           settleIdleDelete: settleCoreIdleDeleteReceipt,
+          settleImageResult: (coreDb, imageResultInput) =>
+            applyCoreImageResultInDb(coreDb, imageResultInput, nanoHost, {
+              skipNanoHostPeerCheck: true,
+            }),
           writeInspectionStep: writeRetirementInspectionStep,
           settleInspectionResult: settleRetirementInspectionResult,
           writeAllocationStep: writeExecutionJournalIntent,
@@ -5138,7 +5225,8 @@ export function applyControlCoreJournal(
     });
     return encodeExecutionJournalValue(written);
   }
-  if (input.kind === 'idle-intent') return reserveCoreIdleCleanupInDb(db, input, idleCleanupNative);
+  if (input.kind === 'idle-intent')
+    return reserveCoreIdleCleanupInDb(db, input, idleCleanupNative, hooks);
   throw new CoreJournalRefusal('Unknown Core journal operation.');
 }
 
@@ -7619,4 +7707,155 @@ export function applyOriginalNanoHostRetirement(
       owner.sqlite.transaction(sealStoppedSandboxIngress)(core, owner, input);
       return null;
   }
+}
+
+/**
+ * W8 product readback for Core journal executions, steps, receipts, and Sandbox allocation keys.
+ * Returns `committed`, `input-conflict`, `proved-not-committed` (only when `writerRealEndObserved`
+ * is true on complete history), or `still-unknown`.
+ */
+export function readbackCoreJournalByOriginalKey(
+  coreDb: Pick<CoreDb, 'sqlite'>,
+  originalKey: CoreWriteOriginalKey,
+  options?: {
+    readonly inputDigest?: string | undefined;
+    readonly expectedDigest?: string | undefined;
+    readonly frozenCommand?: unknown;
+    readonly writerRealEndObserved?: boolean | undefined;
+  }
+): CoreWriteReadbackEvidence {
+  const reportDigest = options?.expectedDigest ?? options?.inputDigest ?? '';
+  if (originalKey.kind === 'business-key' && originalKey.key.startsWith('sandbox-allocation:')) {
+    return readbackSandboxAllocationByOriginalKey(coreDb as CoreDb, originalKey, {
+      inputDigest: options?.inputDigest,
+      expectedSpecDigest: options?.expectedDigest,
+      frozenCommand: options?.frozenCommand,
+      writerRealEndObserved: options?.writerRealEndObserved,
+    });
+  }
+
+  if (originalKey.kind === 'execution-step') {
+    const colon = originalKey.key.indexOf(':');
+    const hasScopedStep = colon > 0 && originalKey.scope.length > 0;
+    const executionId = hasScopedStep ? originalKey.key.slice(0, colon) : originalKey.key;
+    const stepId = hasScopedStep ? originalKey.key.slice(colon + 1) : null;
+    const row = (
+      stepId !== null
+        ? coreDb.sqlite
+            .prepare(
+              `SELECT s.step_id AS stepId, s.state, s.control_json AS controlJson, e.revision
+               FROM control_execution_steps s
+               JOIN control_executions e ON e.id = s.execution_id
+               WHERE s.execution_id = ? AND s.step_id = ?`
+            )
+            .get(executionId, stepId)
+        : coreDb.sqlite
+            .prepare(
+              `SELECT s.step_id AS stepId, s.state, s.control_json AS controlJson, e.revision
+               FROM control_executions e
+               LEFT JOIN control_execution_steps s ON s.execution_id = e.id
+               WHERE e.id = ?
+               LIMIT 1`
+            )
+            .get(executionId)
+    ) as
+      | {
+          stepId: string | null;
+          state: string | null;
+          controlJson: string | null;
+          revision: number;
+        }
+      | undefined;
+    if (row) {
+      if (options?.expectedDigest !== undefined && row.controlJson) {
+        const control = JSON.parse(row.controlJson) as { readonly fingerprint?: unknown };
+        if (
+          typeof control.fingerprint === 'string' &&
+          control.fingerprint !== options.expectedDigest
+        ) {
+          return {
+            kind: 'input-conflict',
+            originalKey,
+            expectedDigest: options.expectedDigest,
+            observedDigest: control.fingerprint,
+          };
+        }
+      }
+      return {
+        kind: 'committed',
+        originalKey,
+        inputDigest: reportDigest,
+        historyComplete: true,
+        revision: row.revision,
+        receiptRef: row.stepId ? `${executionId}:${row.stepId}` : executionId,
+        stages: [{ stage: 'outer-core-sql', disposition: 'committed', originalKey }],
+      };
+    }
+    return options?.writerRealEndObserved === true
+      ? {
+          kind: 'proved-not-committed',
+          originalKey,
+          inputDigest: reportDigest,
+          historyComplete: true,
+        }
+      : { kind: 'still-unknown', originalKey, reason: 'worker-alive' };
+  }
+
+  if (originalKey.kind === 'receipt' || originalKey.kind === 'business-key') {
+    const row = coreDb.sqlite
+      .prepare(
+        `SELECT e.id, e.revision, s.step_id AS stepId, s.control_json AS controlJson
+         FROM control_executions e
+         LEFT JOIN control_execution_steps s ON s.execution_id = e.id
+         WHERE e.id = ? OR e.work_id = ?
+         ORDER BY s.step_id ASC
+         LIMIT 1`
+      )
+      .get(originalKey.key, originalKey.key) as
+      | { id: string; revision: number; stepId: string | null; controlJson: string | null }
+      | undefined;
+    if (row) {
+      if (options?.expectedDigest !== undefined && row.controlJson) {
+        const control = JSON.parse(row.controlJson) as {
+          readonly fingerprint?: unknown;
+          readonly outputRefs?: unknown;
+        };
+        const matchesFingerprint =
+          typeof control.fingerprint === 'string' && control.fingerprint === options.expectedDigest;
+        const matchesOutputRef =
+          Array.isArray(control.outputRefs) && control.outputRefs.includes(options.expectedDigest);
+        if (typeof control.fingerprint === 'string' && !matchesFingerprint && !matchesOutputRef) {
+          return {
+            kind: 'input-conflict',
+            originalKey,
+            expectedDigest: options.expectedDigest,
+            observedDigest: control.fingerprint,
+          };
+        }
+      }
+      return {
+        kind: 'committed',
+        originalKey,
+        inputDigest: reportDigest,
+        historyComplete: true,
+        revision: row.revision,
+        receiptRef: row.stepId ? `${row.id}:${row.stepId}` : row.id,
+        stages: [{ stage: 'outer-core-sql', disposition: 'committed', originalKey }],
+      };
+    }
+    return options?.writerRealEndObserved === true
+      ? {
+          kind: 'proved-not-committed',
+          originalKey,
+          inputDigest: reportDigest,
+          historyComplete: true,
+        }
+      : { kind: 'still-unknown', originalKey, reason: 'worker-alive' };
+  }
+
+  return {
+    kind: 'still-unknown',
+    originalKey,
+    reason: 'incomplete-history',
+  };
 }

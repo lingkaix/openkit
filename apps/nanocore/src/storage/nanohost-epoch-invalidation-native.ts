@@ -13,6 +13,11 @@ import {
   writeNanoHostRuntimeTargetEpochState,
 } from '../runtime/nanohost-runtime-target-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
+import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
+import {
+  defineHostTenurePredicateRegistry,
+  type HostTenurePredicateRegistry,
+} from './core-write-tenure.js';
 import {
   commitInSingleFileTransaction,
   notifyHostLossInTransaction,
@@ -23,6 +28,8 @@ import {
   epochIntent,
   epochPlacementOfIntent,
   epochReceipt,
+  evaluateCurrentReadyHostTenure,
+  evaluateOriginalRecordHostTenure,
   matchesEpochIntent,
   matchesNanoHostEpochReceipt,
   type NanoHostCoveredReadinessClose,
@@ -758,4 +765,284 @@ export function applyNanoHostRuntimeTargetMutation(
     );
   }
   return { state: 'ready', value };
+}
+
+/**
+ * Exhaustive 39-operation Host-authority tenure predicate registry (W5, D1-W5, D1-W11-5, A11).
+ * Single authoritative owner in C2b (`01:10Z SUP-ANSWER (3)`); imported directly by `control-store-worker.ts`.
+ * Every entry in `HOST_AUTHORITY_OPERATION_DISCIPLINE` is registered explicitly with ZERO default fallback.
+ */
+export const HOST_TENURE_PREDICATE_REGISTRY: HostTenurePredicateRegistry =
+  defineHostTenurePredicateRegistry({
+    'core-journal.host-desired-objects.apply-sync': ({ expected, current }) =>
+      evaluateCurrentReadyHostTenure(expected, current),
+    'core-journal.host-desired-objects.upsert': ({ expected, current }) =>
+      evaluateCurrentReadyHostTenure(expected, current),
+    'core-journal.host-desired-objects.advance-want': ({ expected, current }) =>
+      evaluateCurrentReadyHostTenure(expected, current),
+    'core-journal.host-desired-objects.admit-sandbox-allocation': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'core-journal.image-intent': ({ expected, current }) =>
+      evaluateCurrentReadyHostTenure(expected, current),
+    'core-journal.image-result': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'core-journal.image-abandon': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'core-journal.idle-intent': ({ expected, current }) => {
+      // 02:12Z SUP-ANSWER INT1 (2): idle-intent is a server-side cleanup write with no Host-session
+      // connection binding; enforce exact Ready + predecessorFenced + physicalEpoch without weakening.
+      if (!current) {
+        return {
+          ok: false,
+          code: 'target_not_ready',
+          reason: 'Core idle-intent requires a Ready RuntimeTarget in the fresh Native snapshot.',
+        };
+      }
+      if (!current.ready || !current.predecessorFenced || current.physicalEpoch === null) {
+        return {
+          ok: false,
+          code: 'target_not_ready',
+          reason: `RuntimeTarget ${current.targetId} is not ready or predecessor is not fenced for idle-intent.`,
+        };
+      }
+      if (expected) {
+        if (
+          current.deploymentId !== expected.deploymentId ||
+          current.identityId !== expected.identityId ||
+          current.targetId !== expected.targetId
+        ) {
+          return {
+            ok: false,
+            code: 'tenure_mismatch',
+            reason: `RuntimeTarget identity (${current.targetId}) conflicts with idle-intent target (${expected.targetId}).`,
+          };
+        }
+        if (current.physicalEpoch !== expected.physicalEpoch) {
+          return {
+            ok: false,
+            code: 'epoch_fenced',
+            reason: `RuntimeTarget physicalEpoch (${current.physicalEpoch}) conflicts with idle-intent Epoch (${expected.physicalEpoch}).`,
+          };
+        }
+      }
+      return { ok: true };
+    },
+    'core-journal.idle-delete-scope': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'core-journal.idle-delete-result': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'core-journal.idle-settle': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'core-journal.retirement-inspection-intent': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'core-journal.retirement-inspection-scope': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'core-journal.retirement-inspection-result': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'core-journal.containment-intent': ({ expected, current }) =>
+      evaluateCurrentReadyHostTenure(expected, current),
+    'core-journal.containment-stop-outcome': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'core-journal.sandbox-release-refusal': ({ expected, current }) =>
+      evaluateCurrentReadyHostTenure(expected, current),
+    'core-journal.sandbox-release-refusal-handoff': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'nanohost-owner.runtime-target': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'nanohost-owner.transport': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'nanohost-owner.stage-invalidation': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'nanohost-owner.settle-invalidation': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'nanohost-owner.begin-retirement': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'nanohost-owner.harness-lifecycle': ({ expected, current }) =>
+      evaluateCurrentReadyHostTenure(expected, current),
+    'nanohost-owner.harness-turn-lifecycle': ({ expected, current }) =>
+      evaluateCurrentReadyHostTenure(expected, current),
+    'nanohost-owner.harness-idle-sandbox': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'nanohost-owner.worker-storage-binding': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'nanohost-owner.worker-storage-purge': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'nanohost-owner.backend-session': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'nanohost-owner.backend-session-materialize': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'nanohost-owner.worker-image': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'nanohost-owner.prepared-image-result': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'nanohost-owner.task-ingress-close': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'nanohost-owner.recovery-classification': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'nanohost-owner.cleanup-only-classification': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'nanohost-epoch-kernel.transition': ({ expected, current }) =>
+      evaluateOriginalRecordHostTenure(expected, current),
+    'worker-control-heartbeat': ({ expected, current }) =>
+      evaluateCurrentReadyHostTenure(expected, current),
+    'worker-control-record': ({ expected, current }) =>
+      evaluateCurrentReadyHostTenure(expected, current),
+    'worker-control-final-status': ({ expected, current }) =>
+      evaluateCurrentReadyHostTenure(expected, current),
+  });
+
+/**
+ * W8 product readback for NanoHost Native extension SQLite records (`sandbox_runtime_records`,
+ * `durable_original_commits`, `nanohost_runtime_targets`, `worker_storage_bindings`).
+ */
+export function readbackNanoHostNativeByOriginalKey(
+  nativeSqlite: Database.Database,
+  originalKey: CoreWriteOriginalKey,
+  options?: {
+    readonly inputDigest?: string | undefined;
+    readonly expectedDigest?: string | undefined;
+    readonly writerRealEndObserved?: boolean | undefined;
+  }
+): CoreWriteReadbackEvidence {
+  const key = originalKey.key;
+  const reportDigest = options?.expectedDigest ?? options?.inputDigest ?? '';
+  const hasTable = (name: string): boolean =>
+    nativeSqlite
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(name) !== undefined;
+
+  if (
+    originalKey.kind === 'business-key' ||
+    originalKey.kind === 'transport-occurrence' ||
+    originalKey.kind === 'receipt'
+  ) {
+    // 1. Check durable_original_commits (covers Sandbox create/stop/release and RuntimeTarget commits).
+    if (hasTable('durable_original_commits')) {
+      const durableCommit = nativeSqlite
+        .prepare(
+          `SELECT original_key AS originalKey, payload_digest AS payloadDigest
+           FROM durable_original_commits
+           WHERE original_key = ? OR request_id = ?
+           LIMIT 1`
+        )
+        .get(key, key) as { originalKey: string; payloadDigest: string | null } | undefined;
+      if (durableCommit) {
+        if (
+          options?.expectedDigest !== undefined &&
+          durableCommit.payloadDigest !== null &&
+          durableCommit.payloadDigest !== options.expectedDigest
+        ) {
+          return {
+            kind: 'input-conflict',
+            originalKey,
+            expectedDigest: options.expectedDigest,
+            observedDigest: durableCommit.payloadDigest,
+          };
+        }
+        return {
+          kind: 'committed',
+          originalKey,
+          inputDigest: reportDigest || (durableCommit.payloadDigest ?? ''),
+          historyComplete: true,
+          receiptRef: `native-original-commit:${durableCommit.originalKey}`,
+          stages: [{ stage: 'nanohost-native-sql', disposition: 'committed', originalKey }],
+        };
+      }
+    }
+
+    // 2. Check sandbox_runtime_records by create_request_id or sandbox_runtime_id.
+    if (hasTable('sandbox_runtime_records')) {
+      const createKey = key.startsWith('sandbox-allocation:')
+        ? key.slice('sandbox-allocation:'.length)
+        : key.startsWith('create:')
+          ? key.slice('create:'.length)
+          : key;
+      const sandbox = nativeSqlite
+        .prepare(
+          `SELECT sandbox_runtime_id AS sandboxRuntimeId, lifecycle_state AS lifecycleState
+           FROM sandbox_runtime_records
+           WHERE create_request_id = ? OR sandbox_runtime_id = ?
+           LIMIT 1`
+        )
+        .get(createKey, createKey) as
+        | { sandboxRuntimeId: string; lifecycleState: string }
+        | undefined;
+      if (sandbox) {
+        return {
+          kind: 'committed',
+          originalKey,
+          inputDigest: reportDigest,
+          historyComplete: true,
+          receiptRef: `native-sandbox:${sandbox.sandboxRuntimeId}`,
+          stages: [{ stage: 'nanohost-native-sql', disposition: 'committed', originalKey }],
+        };
+      }
+    }
+
+    // 3. Check nanohost_runtime_targets lastTransition occurrenceId.
+    if (hasTable('nanohost_runtime_targets')) {
+      const target = readTarget(nativeSqlite, originalKey.scope);
+      const retained = readRetainedTargetState(target?.epochFence);
+      if (retained?.lastTransition?.occurrenceId === key) {
+        if (
+          options?.expectedDigest !== undefined &&
+          retained.lastTransition.originalDigest !== options.expectedDigest
+        ) {
+          return {
+            kind: 'input-conflict',
+            originalKey,
+            expectedDigest: options.expectedDigest,
+            observedDigest: retained.lastTransition.originalDigest,
+          };
+        }
+        return {
+          kind: 'committed',
+          originalKey,
+          inputDigest: reportDigest || retained.lastTransition.originalDigest,
+          historyComplete: true,
+          revision: target?.generation,
+          receiptRef: `runtime-target:${originalKey.scope}:${key}`,
+          stages: [{ stage: 'nanohost-native-sql', disposition: 'committed', originalKey }],
+        };
+      }
+    }
+
+    // 4. Check worker_storage_bindings.
+    if (hasTable('worker_storage_bindings')) {
+      const binding = nativeSqlite
+        .prepare(
+          `SELECT storage_ref AS storageRef, revision
+           FROM worker_storage_bindings
+           WHERE storage_ref = ?
+           LIMIT 1`
+        )
+        .get(key) as { storageRef: string; revision: number } | undefined;
+      if (binding) {
+        return {
+          kind: 'committed',
+          originalKey,
+          inputDigest: reportDigest,
+          historyComplete: true,
+          revision: binding.revision,
+          receiptRef: `worker-storage-binding:${binding.storageRef}`,
+          stages: [{ stage: 'nanohost-native-sql', disposition: 'committed', originalKey }],
+        };
+      }
+    }
+
+    return options?.writerRealEndObserved === true
+      ? {
+          kind: 'proved-not-committed',
+          originalKey,
+          inputDigest: reportDigest,
+          historyComplete: true,
+        }
+      : { kind: 'still-unknown', originalKey, reason: 'worker-alive' };
+  }
+
+  return {
+    kind: 'still-unknown',
+    originalKey,
+    reason: 'incomplete-history',
+  };
 }

@@ -94,7 +94,7 @@ CREATE TABLE `host_desired_objects` (
 	`spec_json` text NOT NULL CHECK (json_valid(`spec_json`) AND json_type(`spec_json`) = 'object'),
 	`spec_digest` text NOT NULL,
 	`desired_revision` integer NOT NULL CHECK (`desired_revision` BETWEEN 1 AND 9007199254740991),
-	`ever_contacted` integer DEFAULT 0 NOT NULL CHECK (`ever_contacted` IN (0, 1)),
+	`ever_contacted` integer DEFAULT 0 NOT NULL CHECK (`ever_contacted` IN (0, 1, 2)),
 	`origin_epoch_id` text,
 	`settlement_meta_json` text CHECK (`settlement_meta_json` IS NULL OR (json_valid(`settlement_meta_json`) AND json_type(`settlement_meta_json`) = 'object')),
 	`created_at` text NOT NULL,

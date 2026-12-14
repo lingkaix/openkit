@@ -434,6 +434,8 @@ async function settleImage(mode: 'acquire' | 'acquire-ok' | 'build' | 'build-ok'
       'SELECT want, last_observed_seq, settled_at IS NOT NULL AS settled FROM host_desired_objects'
     )
     .get() as { want: string; last_observed_seq: number | null; settled: number };
+  // S8: the fault must roll the decision back. Measure that before the replay, which is allowed to write.
+  const unchanged = before === desiredTables(f.db.sqlite);
   const again = await exchange.exchange(f.physical, wire).catch((error: unknown) => error);
   return {
     f,
@@ -442,7 +444,7 @@ async function settleImage(mode: 'acquire' | 'acquire-ok' | 'build' | 'build-ok'
     first,
     again,
     row,
-    unchanged: before === desiredTables(f.db.sqlite),
+    unchanged,
   };
 }
 
@@ -554,7 +556,8 @@ it('S5 an exact stop of another Sandbox does not discharge an image', async () =
       )
     )
     .catch((error: unknown) => error);
-  expect(reply).toBeInstanceOf(Error);
+  // A well-formed proof for another object is a per-object non-proof (S5, S7): the exchange stands, and the image is not discharged.
+  expect(reply).not.toBeInstanceOf(Error);
   expect(exchange.readDesiredObject(admitted.targetId, objectId)?.want).toBe('absent');
 });
 

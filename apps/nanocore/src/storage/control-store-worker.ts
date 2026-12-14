@@ -480,10 +480,10 @@ import {
   readCurrentHostReadyFactsFromNative,
 } from './nanohost-core-reads.js';
 import { NanoHostDesiredObjectsRefusal } from './nanohost-desired-objects-native.js';
-import * as nanoHostEpochInvalidationNative from './nanohost-epoch-invalidation-native.js';
 import {
   applyNanoHostRuntimeTargetMutation,
   beginNanoHostEpochRetirement,
+  HOST_TENURE_PREDICATE_REGISTRY,
   settleNanoHostEpochInvalidation,
   stageNanoHostEpochInvalidation,
   verifyNanoHostRetiringPlacement,
@@ -659,17 +659,6 @@ const CORE_WRITE_COMMIT_STAGE_INVENTORY: Readonly<Record<CoreWriteCommitStageKin
     'workspace-sql': 'control-store.ts:commitWithDecisionWord + control-store-worker.ts:flush',
   });
 void CORE_WRITE_COMMIT_STAGE_INVENTORY;
-
-// CORE-WRITE-INTEGRATION: once C2b merges, replace namespace lookup with direct named import:
-// `import { HOST_TENURE_PREDICATE_REGISTRY } from './nanohost-epoch-invalidation-native.js';`
-const importedHostTenurePredicateRegistry: HostTenurePredicateRegistry | null =
-  'HOST_TENURE_PREDICATE_REGISTRY' in nanoHostEpochInvalidationNative
-    ? (
-        nanoHostEpochInvalidationNative as unknown as {
-          readonly HOST_TENURE_PREDICATE_REGISTRY: HostTenurePredicateRegistry;
-        }
-      ).HOST_TENURE_PREDICATE_REGISTRY
-    : null;
 
 /** Typed domain refusal thrown when an in-transaction W5 Host tenure predicate rejects a write. */
 class HostTenureCheckRefusalError extends Error {
@@ -1148,13 +1137,9 @@ function enforceHostTenureInTx(
       `Host-authority operation ${family} requires an authenticated HostTenureBinding.`
     );
   }
-  if (importedHostTenurePredicateRegistry === null) {
-    // C2b has not merged its HOST_TENURE_PREDICATE_REGISTRY export yet; C2a defines no duplicate registry.
-    return;
-  }
   const current = readHost0CurrentReadyFactsInTx(owner, sqlite, expected?.targetId);
   const verdict = invokeHostTenurePredicate(
-    importedHostTenurePredicateRegistry,
+    HOST_TENURE_PREDICATE_REGISTRY,
     family,
     expected,
     current
@@ -5183,9 +5168,30 @@ const transactionHandlers: {
                   );
                 }
                 if (input.kind === 'idle-intent') {
+                  const v101 = request.v101;
+                  const hooks = v101
+                    ? {
+                        beforeWithdrawDecision: () =>
+                          maybePauseSyncAtCutpoint('before-withdraw-decision', {
+                            hostIncarnation: v101.hostIncarnation,
+                            databaseKey: request.database,
+                            commandId: request.id,
+                            operation: request.operation,
+                            originalKey: v101.originalKey,
+                            decisionCell: stageCellFor(v101, 'outer-core-sql'),
+                          }),
+                      }
+                    : undefined;
                   return sqlite
                     .transaction(() =>
-                      applyControlCoreJournal(db, input, owner.runtimePolicy, nanoHostReads, sqlite)
+                      applyControlCoreJournal(
+                        db,
+                        input,
+                        owner.runtimePolicy,
+                        nanoHostReads,
+                        sqlite,
+                        hooks
+                      )
                     )
                     .deferred();
                 }

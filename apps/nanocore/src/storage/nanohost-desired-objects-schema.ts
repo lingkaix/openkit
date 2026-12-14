@@ -24,7 +24,8 @@ export const hostDesiredObjects = sqliteTable(
     specJson: text('spec_json').notNull(),
     specDigest: text('spec_digest').notNull(),
     desiredRevision: integer('desired_revision').notNull(),
-    everContacted: integer('ever_contacted').notNull().default(0),
+    /** Monotonic Host exposure level (FORMAT-02): 0 = never emitted, 1 = possibly delivered (emitted in a committed Sync response), 2 = Host reported. */
+    everContacted: integer('ever_contacted').$type<0 | 1 | 2>().notNull().default(0),
     originEpochId: text('origin_epoch_id'),
     settlementMetaJson: text('settlement_meta_json'),
     createdAt: text('created_at').notNull(),

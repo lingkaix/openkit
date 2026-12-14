@@ -999,3 +999,100 @@ export function listEligibleSandboxDeleteRepeats(
     readonly stopDeadlineAt: string | null;
   }>;
 }
+
+/** Result of reading Native Sandbox allocation authority by `createRequestId` (S10 / R1 / W8). */
+export type NativeSandboxAllocationReadbackResult =
+  | {
+      readonly state: 'committed';
+      readonly sandboxRuntimeId: string;
+      readonly sandboxBindingRef: string;
+      readonly lifecycleState: string;
+      readonly runtimeTargetId: string;
+      readonly originPhysicalEpoch: string;
+    }
+  | { readonly state: 'absent' }
+  | { readonly state: 'conflict'; readonly reason: string };
+
+/**
+ * S10 / R1 / W8: Reads durable Native Sandbox reservation by `createRequestId` (checking
+ * `sandbox_runtime_records` and `durable_original_commits`) so callers never infer Native
+ * allocation state from a caller-local boolean flag.
+ */
+export function readbackNativeSandboxAllocationByCreateKey(
+  sqlite: Database.Database,
+  createRequestId: string,
+  expected?: {
+    readonly sandboxRuntimeId?: string | undefined;
+    readonly sandboxBindingRef?: string | undefined;
+  }
+): NativeSandboxAllocationReadbackResult {
+  const row = sqlite
+    .prepare(
+      `SELECT sandbox_runtime_id AS sandboxRuntimeId,
+              sandbox_binding_ref AS sandboxBindingRef,
+              lifecycle_state AS lifecycleState,
+              runtime_target_id AS runtimeTargetId,
+              origin_physical_epoch AS originPhysicalEpoch
+       FROM sandbox_runtime_records
+       WHERE create_request_id = ?
+       LIMIT 1`
+    )
+    .get(createRequestId) as
+    | {
+        readonly sandboxRuntimeId: string;
+        readonly sandboxBindingRef: string;
+        readonly lifecycleState: string;
+        readonly runtimeTargetId: string;
+        readonly originPhysicalEpoch: string;
+      }
+    | undefined;
+  if (!row) {
+    return { state: 'absent' };
+  }
+  if (
+    (expected?.sandboxRuntimeId !== undefined &&
+      row.sandboxRuntimeId !== expected.sandboxRuntimeId) ||
+    (expected?.sandboxBindingRef !== undefined &&
+      row.sandboxBindingRef !== expected.sandboxBindingRef)
+  ) {
+    return {
+      state: 'conflict',
+      reason: `Native Sandbox allocation for createRequestId ${createRequestId} conflicts with expected incarnation/binding.`,
+    };
+  }
+  return {
+    state: 'committed',
+    sandboxRuntimeId: row.sandboxRuntimeId,
+    sandboxBindingRef: row.sandboxBindingRef,
+    lifecycleState: row.lifecycleState,
+    runtimeTargetId: row.runtimeTargetId,
+    originPhysicalEpoch: row.originPhysicalEpoch,
+  };
+}
+
+/**
+ * S10 / R1: Idempotently resumes a Core-only Sandbox allocation into Native `sandbox_runtime_records`
+ * inside the Deployment writer transaction. If the reservation already exists for the exact original
+ * `createRequestId` and incarnation/binding, returns `{ resumed: false, alreadyCommitted: true }`
+ * without duplicating rows or double-consuming capacity.
+ */
+export function resumeNativeSandboxAllocationFromCoreDecisionInTransaction(
+  sqlite: Database.Database,
+  input: SandboxAllocationInput
+): { readonly resumed: boolean; readonly alreadyCommitted: boolean } {
+  if (!sqlite.inTransaction) {
+    throw new Error('Resuming Sandbox(Allocating) requires an active Deployment transaction.');
+  }
+  const existing = readbackNativeSandboxAllocationByCreateKey(sqlite, input.createRequestId, {
+    sandboxRuntimeId: input.sandboxRuntimeId,
+    sandboxBindingRef: input.sandboxBindingRef,
+  });
+  if (existing.state === 'conflict') {
+    throw new Error(existing.reason);
+  }
+  if (existing.state === 'committed') {
+    return { resumed: false, alreadyCommitted: true };
+  }
+  allocateSandboxInTransaction(sqlite, input);
+  return { resumed: true, alreadyCommitted: false };
+}
