@@ -527,7 +527,10 @@ import {
 } from './workspace-capture-codecs.js';
 import { applyWorkspaceCaptureInDb, prepareWorkspaceCapture } from './workspace-capture-native.js';
 import { applyControlWorkspaceDeletion } from './workspace-deletion-native.js';
-import { syncCanonicalTree } from './workspace-file-records.js';
+import {
+  AgentEnvironmentSnapshotPreparationError,
+  syncCanonicalTree,
+} from './workspace-file-records.js';
 import { requireCompleteBackendWorkspaceHandleHandoff } from './workspace-handoff-read.js';
 import { WorkspaceOwnerMembershipRemovedError } from './workspace-owner-records.js';
 import {
@@ -1502,6 +1505,8 @@ function failureCode(error: unknown, ids: readonly number[] = []): ControlWorker
         return `owner-${error.reason}`;
     }
   }
+  if (error instanceof AgentEnvironmentSnapshotPreparationError)
+    return 'snapshot-preparation-failed';
   if (
     error instanceof PreconditionError ||
     error instanceof ControlProductPreconditionError ||

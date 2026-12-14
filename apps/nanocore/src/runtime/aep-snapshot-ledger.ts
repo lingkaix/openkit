@@ -6,6 +6,7 @@ export type {
   AgentEnvironmentPackageSnapshotRecord,
 } from '../storage/workspace-file-records.js';
 export {
+  AgentEnvironmentSnapshotPreparationError,
   AgentEnvironmentSnapshotReadError,
   listExportableAgentEnvironmentPackageSnapshots,
   snapshotDigest,
@@ -26,6 +27,7 @@ import { workspaceDbPath } from '../storage/fs-layout.js';
 import {
   type AgentEnvironmentPackageSnapshotReadRecord,
   type AgentEnvironmentPackageSnapshotRecord,
+  AgentEnvironmentSnapshotPreparationError,
   assertPathSegment,
   assertWorkspaceOwner,
   launchesRoot,
@@ -50,14 +52,6 @@ export function sessionCompatibilityKeyFromPackage(
       sessionWorkspace: SessionWorkspaceMaterializationPlan;
     }
   ).sessionWorkspace.compatibilityKey.digest;
-}
-
-/** Local write-intent failure whose decoder cause stays private at publication. */
-export class AgentEnvironmentSnapshotPreparationError extends Error {
-  /** @param cause Private construction or validation failure. */
-  constructor(cause: unknown) {
-    super('The agent environment snapshot could not be prepared.', { cause });
-  }
 }
 
 /** Input for recording an AEP snapshot. */

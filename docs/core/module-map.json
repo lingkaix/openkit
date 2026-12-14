@@ -1017,7 +1017,11 @@
         {
           "id": "P29",
           "path": "apps/nanocore/src/storage/workspace-file-records.ts",
-          "exports": ["recoverArtifactVersions", "readSnapshotRecordAsync"]
+          "exports": [
+            "AgentEnvironmentSnapshotPreparationError",
+            "recoverArtifactVersions",
+            "readSnapshotRecordAsync"
+          ]
         },
         {
           "id": "P09",

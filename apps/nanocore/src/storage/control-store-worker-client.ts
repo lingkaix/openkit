@@ -506,7 +506,10 @@ import {
   ControlWorkspaceDeletionInputSchema,
   type ControlWorkspaceDeletionResult,
 } from './workspace-deletion-codecs.js';
-import { nativeProductScope } from './workspace-file-records.js';
+import {
+  AgentEnvironmentSnapshotPreparationError,
+  nativeProductScope,
+} from './workspace-file-records.js';
 import { WorkspaceOwnerMembershipRemovedError } from './workspace-owner-records.js';
 
 export { readWorkspaceLifecycleAtRoot } from './db.js';
@@ -1170,7 +1173,11 @@ interface Pending {
   };
   readonly resolve: (reply: Success) => void;
   readonly reject: (
-    error: ControlStoreWorkerError | PendingRequestCommandError | OperationError
+    error:
+      | ControlStoreWorkerError
+      | PendingRequestCommandError
+      | OperationError
+      | AgentEnvironmentSnapshotPreparationError
   ) => void;
 }
 
@@ -11994,7 +12001,11 @@ class ControlStoreWorkerClient {
   private complete(
     id: number,
     reply?: Success,
-    error?: ControlStoreWorkerError | PendingRequestCommandError | OperationError,
+    error?:
+      | ControlStoreWorkerError
+      | PendingRequestCommandError
+      | OperationError
+      | AgentEnvironmentSnapshotPreparationError,
     releaseMaterialBytes = true
   ): void {
     const entry = this.pending.get(id);
@@ -12241,20 +12252,28 @@ class ControlStoreWorkerClient {
       this.complete(
         value.id,
         undefined,
-        value.commit === 'not-committed' && value.domain?.code === 'core.protocol.invalid_delta'
-          ? new ItemDeltaProtocolError(undefined, entry.command.operation !== 'server-work-owner')
-          : (entry.command.operation === 'products' || entry.command.operation === 'transition') &&
-              value.commit === 'not-committed' &&
-              value.domain &&
-              value.domain.operation !== 'resolved-agent-setup' &&
-              ['request_executing', 'thread_busy', 'conflict'].includes(value.domain.code)
-            ? new PendingRequestCommandError(
-                value.domain.code,
-                value.domain.message,
-                value.domain.status,
-                { cause: new ControlStoreWorkerError(value.code, value.commit, value.domain) }
-              )
-            : new ControlStoreWorkerError(value.code, value.commit, value.domain)
+        entry.command.operation === 'journal' &&
+          entry.command.input.kind === 'aep-snapshot-record' &&
+          value.commit === 'not-committed' &&
+          value.code === 'snapshot-preparation-failed'
+          ? new AgentEnvironmentSnapshotPreparationError(
+              new ControlStoreWorkerError(value.code, value.commit, value.domain)
+            )
+          : value.commit === 'not-committed' && value.domain?.code === 'core.protocol.invalid_delta'
+            ? new ItemDeltaProtocolError(undefined, entry.command.operation !== 'server-work-owner')
+            : (entry.command.operation === 'products' ||
+                  entry.command.operation === 'transition') &&
+                value.commit === 'not-committed' &&
+                value.domain &&
+                value.domain.operation !== 'resolved-agent-setup' &&
+                ['request_executing', 'thread_busy', 'conflict'].includes(value.domain.code)
+              ? new PendingRequestCommandError(
+                  value.domain.code,
+                  value.domain.message,
+                  value.domain.status,
+                  { cause: new ControlStoreWorkerError(value.code, value.commit, value.domain) }
+                )
+              : new ControlStoreWorkerError(value.code, value.commit, value.domain)
       );
     else this.complete(value.id, value);
   }

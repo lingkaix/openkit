@@ -1756,6 +1756,7 @@ export const CONTROL_WORKER_FAILURE_CODES = [
   'owner-unsupported',
   'owner-recovery-required',
   'integrity',
+  'snapshot-preparation-failed',
 ] as const;
 
 /** Closed native failure code, with no SQL text or bound values. */
