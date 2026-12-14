@@ -7,25 +7,24 @@
 #![allow(clippy::disallowed_types)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use opentelemetry::{Context, KeyValue};
-use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
 use crate::contract::{
     MemberFailure, MemberFailureSubject, MemberObservation, MemberProofKind,
     StorageAttachmentRequest,
 };
-use crate::exec_core::EpochCancelToken;
 
 pub const OPENKIT_NANOHOST_SLICE: &str = "openkit-nanohost.slice";
 pub const STARTUP_READINESS_HARD_LIMIT: Duration = Duration::from_secs(120);
+#[cfg_attr(not(test), allow(dead_code))]
 pub const REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE: &str =
     "reference.import carrier write failed; Sandbox absence proved";
 
@@ -174,6 +173,7 @@ impl EpochFault {
 #[derive(Default)]
 pub struct EpochIncarnationBindings {
     /// Per-incarnation admitted slots for concurrent live Sandboxes (r15, A2).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub admitted_slots: BTreeMap<String, SandboxIncarnation>,
     /// Configured physical slot capacity (0 or 1 defaults to 1).
     pub(super) max_slots: usize,

@@ -136,6 +136,22 @@ impl std::fmt::Debug for StandingCustodyHandle {
 }
 
 impl StandingCustodyHandle {
+    pub fn bridge_record(incarnation_id: String) -> StandingServiceRecord {
+        StandingServiceRecord {
+            kind: StandingServiceKind::Bridge,
+            service_id: format!("bridge:{incarnation_id}"),
+            incarnation_id,
+        }
+    }
+
+    pub fn bootstrap_record(incarnation_id: String) -> StandingServiceRecord {
+        StandingServiceRecord {
+            kind: StandingServiceKind::BootstrapMonitor,
+            service_id: format!("bootstrap:{incarnation_id}"),
+            incarnation_id,
+        }
+    }
+
     /// Creates a new live custody handle paired with its vault ID.
     pub fn new(id: StandingCustodyId) -> Self {
         Self {
@@ -216,6 +232,43 @@ pub struct SandboxFacts {
     pub static_provider_names: Vec<String>,
     pub standing_services: Vec<StandingServiceRecord>,
     pub cleanup_facts: Option<RetainedCleanupFacts>,
+}
+
+impl SandboxFacts {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_created(
+        incarnation_id: String,
+        sandbox_id: String,
+        sandbox_binding_ref: String,
+        sandbox_integration_binding_ref: String,
+        origin_physical_epoch: String,
+        native_id: Option<String>,
+        storage_ref: String,
+        attachment_generation: u64,
+        scope_digest: String,
+        layout_digest: String,
+        credential_view_custody: Option<StandingCustodyId>,
+    ) -> Self {
+        Self {
+            incarnation_id,
+            sandbox_id,
+            sandbox_binding_ref,
+            sandbox_integration_binding_ref,
+            origin_physical_epoch,
+            native_id,
+            storage: SandboxStorageTuple {
+                storage_ref,
+                attachment_generation,
+                scope_digest,
+                layout_digest,
+            },
+            credential_view_custody,
+            bridge_open: false,
+            static_provider_names: Vec::new(),
+            standing_services: Vec::new(),
+            cleanup_facts: None,
+        }
+    }
 }
 
 impl SandboxFacts {

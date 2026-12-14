@@ -12,21 +12,128 @@ use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
 use oci_client::manifest::{
-    IMAGE_CONFIG_MEDIA_TYPE, IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE,
-    IMAGE_DOCKER_LAYER_TAR_MEDIA_TYPE, IMAGE_LAYER_GZIP_MEDIA_TYPE, IMAGE_LAYER_MEDIA_TYPE,
     IMAGE_MANIFEST_LIST_MEDIA_TYPE, IMAGE_MANIFEST_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE,
-    OCI_IMAGE_MEDIA_TYPE, OciDescriptor, OciImageManifest, OciManifest,
+    OCI_IMAGE_MEDIA_TYPE, OciImageManifest, OciManifest,
 };
 use oci_client::Reference;
 use sha2::{Digest, Sha256};
 
-use crate::contract::{IMAGE_ARCHIVE_MAX_BYTES, host_oci_platform_tuple};
 use crate::exec_core::ExecDeadline;
 
 pub(super) const BUILD_MAX_LAYERS: u32 = 128;
 pub const OCI_DOCUMENT_MAX_BYTES: usize = 512 * 1024;
 pub const ARCHIVE_CHUNK_BYTES: usize = 64 * 1024;
 pub const RETAINED_PARENT_ALIAS_REPOSITORY: &str = "openkit.invalid/retained-parent";
+
+/// Domain namespace for pure local OCI archive verification and tar/manifest helpers.
+pub struct OciArchive;
+
+impl OciArchive {
+    pub const CHUNK_BYTES: usize = ARCHIVE_CHUNK_BYTES;
+    pub const DOCUMENT_MAX_BYTES: usize = OCI_DOCUMENT_MAX_BYTES;
+    pub const RETAINED_PARENT_ALIAS_REPOSITORY: &str = RETAINED_PARENT_ALIAS_REPOSITORY;
+
+    pub fn copy_reader<R: Read, W: Write>(
+        source: &mut R,
+        destination: &mut W,
+        size: u64,
+    ) -> Result<u64, AcquisitionError> {
+        copy_reader(source, destination, size)
+    }
+
+    pub fn digest_hex(digest: &str) -> Result<&str, AcquisitionError> {
+        digest_hex(digest)
+    }
+
+    pub fn ensure_before(deadline: Instant) -> Result<(), AcquisitionError> {
+        ensure_before(deadline)
+    }
+
+    pub fn host_oci_platform() -> Result<(&'static str, &'static str), AcquisitionError> {
+        host_oci_platform()
+    }
+
+    pub fn manifest_matches_descriptor(
+        manifest_bytes: &[u8],
+        media_type: &str,
+        declared_size: u64,
+    ) -> Result<OciImageManifest, AcquisitionError> {
+        manifest_matches_descriptor(manifest_bytes, media_type, declared_size)
+    }
+
+    pub fn next_tar_header<R: Read>(archive: &mut R) -> Result<Option<TarHeader>, AcquisitionError> {
+        next_tar_header(archive)
+    }
+
+    pub fn parse_image_manifest(raw_manifest: &[u8]) -> Result<OciImageManifest, AcquisitionError> {
+        parse_image_manifest(raw_manifest)
+    }
+
+    pub fn read_member_stream<R: Read>(
+        reader: &mut R,
+        size: u64,
+        consume: impl FnMut(&[u8]) -> Result<(), AcquisitionError>,
+    ) -> Result<(), AcquisitionError> {
+        read_member_stream(reader, size, consume)
+    }
+
+    pub fn retained_parent_alias(digest: &str) -> Result<String, AcquisitionError> {
+        retained_parent_alias(digest)
+    }
+
+    pub fn seek_tar_padding<R: Read>(reader: &mut R, size: u64) -> Result<(), AcquisitionError> {
+        seek_tar_padding(reader, size)
+    }
+
+    pub fn select_host_platform_manifest(
+        index_bytes: &[u8],
+        os: &str,
+        architecture: &str,
+    ) -> Result<SelectedPlatformManifest, AcquisitionError> {
+        select_host_platform_manifest(index_bytes, os, architecture)
+    }
+
+    pub fn validate_digest(value: &str) -> Result<(), AcquisitionError> {
+        validate_digest(value)
+    }
+
+    pub fn validated_descriptor_sizes(
+        manifest: &OciImageManifest,
+        manifest_size: u64,
+    ) -> Result<BTreeMap<String, u64>, AcquisitionError> {
+        validated_descriptor_sizes(manifest, manifest_size)
+    }
+
+    pub fn verify_oci_archive<R: Read + Seek>(
+        archive: &mut R,
+        expected_digest: Option<&str>,
+    ) -> Result<VerifiedArchive, AcquisitionError> {
+        verify_oci_archive(archive, expected_digest)
+    }
+
+    pub fn verify_oci_archive_before<R: Read + Seek>(
+        archive: &mut R,
+        expected_digest: Option<&str>,
+        deadline: Instant,
+    ) -> Result<VerifiedArchive, AcquisitionError> {
+        verify_oci_archive_before(archive, expected_digest, deadline)
+    }
+
+    pub fn verify_oci_archive_with_deadline<R: Read + Seek>(
+        archive: &mut R,
+        expected_digest: Option<&str>,
+        deadline: &ExecDeadline,
+    ) -> Result<VerifiedArchive, AcquisitionError> {
+        verify_oci_archive_with_deadline(archive, expected_digest, deadline)
+    }
+
+    pub fn verify_raw_import_names_before<R: Read + Seek>(
+        archive: &mut R,
+        deadline: Instant,
+    ) -> Result<(), AcquisitionError> {
+        verify_raw_import_names_before(archive, deadline)
+    }
+}
 
 /// Host-local stages in which an image filesystem error can occur.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,7 +386,7 @@ pub fn validated_descriptor_sizes(
         total = total
             .checked_add(size)
             .ok_or(AcquisitionError::InvalidOciResult)?;
-        if total > IMAGE_ARCHIVE_MAX_BYTES {
+        if total > crate::contract::Contract::IMAGE_ARCHIVE_MAX_BYTES {
             return Err(AcquisitionError::InvalidOciResult);
         }
     }
@@ -424,7 +531,7 @@ pub fn verify_oci_archive<R: Read + Seek>(
     expected_digest: Option<&str>,
 ) -> Result<VerifiedArchive, AcquisitionError> {
     let archive_size = archive.seek(SeekFrom::End(0))?;
-    if archive_size == 0 || archive_size > IMAGE_ARCHIVE_MAX_BYTES {
+    if archive_size == 0 || archive_size > crate::contract::Contract::IMAGE_ARCHIVE_MAX_BYTES {
         return Err(AcquisitionError::InvalidOciResult);
     }
     let layout_bytes = read_bounded_tar_member(archive, "oci-layout", OCI_DOCUMENT_MAX_BYTES)?
@@ -634,13 +741,6 @@ impl VerifiedArchiveMember {
     }
 }
 
-#[cfg(test)]
-/// Byte-slice adapter retained only for compact test fixtures.
-fn oci_manifest_digest(content: &[u8]) -> Result<String, AcquisitionError> {
-    let mut archive = std::io::Cursor::new(content);
-    verify_oci_archive(&mut archive, None).map(|verified| verified.digest)
-}
-
 /// Verifies all referenced blobs in one streaming archive pass.
 pub fn verify_descriptor_members<R: Read + Seek>(
     archive: &mut R,
@@ -793,7 +893,7 @@ pub fn next_tar_header<R: Read>(archive: &mut R) -> Result<Option<TarHeader>, Ac
         return Err(AcquisitionError::InvalidOciResult);
     }
     let size = tar_octal(&header[124..136])?;
-    if size > IMAGE_ARCHIVE_MAX_BYTES {
+    if size > crate::contract::Contract::IMAGE_ARCHIVE_MAX_BYTES {
         return Err(AcquisitionError::InvalidOciResult);
     }
     let regular = matches!(header[156], 0 | b'0');
@@ -879,85 +979,6 @@ pub fn tar_text(bytes: &[u8]) -> Result<String, AcquisitionError> {
         .position(|byte| *byte == 0)
         .unwrap_or(bytes.len());
     String::from_utf8(bytes[..end].to_vec()).map_err(|_| AcquisitionError::InvalidOciResult)
-}
-/// Produces one compact OCI archive for cross-module store tests.
-#[cfg(test)]
-fn test_oci_archive(payload: &[u8]) -> Vec<u8> {
-    let config = format!(
-        "{{\"architecture\":\"arm64\",\"os\":\"linux\",\"label\":\"{:x}\"}}",
-        Sha256::digest(payload)
-    );
-    let layer = if payload.is_empty() {
-        b"layer".as_slice()
-    } else {
-        payload
-    };
-    let config_digest = format!("sha256:{:x}", Sha256::digest(config.as_bytes()));
-    let layer_digest = format!("sha256:{:x}", Sha256::digest(layer));
-    let manifest = format!(
-        "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"{config_digest}\",\"size\":{}}},\"layers\":[{{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar\",\"digest\":\"{layer_digest}\",\"size\":{}}}]}}",
-        config.len(),
-        layer.len(),
-    );
-    let manifest_digest = format!("sha256:{:x}", Sha256::digest(manifest.as_bytes()));
-    let index = format!(
-        "{{\"schemaVersion\":2,\"manifests\":[{{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"{manifest_digest}\",\"size\":{}}}]}}",
-        manifest.len(),
-    );
-    let mut archive = Vec::new();
-    append_test_tar_member(
-        &mut archive,
-        "oci-layout",
-        b"{\"imageLayoutVersion\":\"1.0.0\"}\n",
-    );
-    append_test_tar_member(&mut archive, "index.json", index.as_bytes());
-    append_test_tar_member(
-        &mut archive,
-        &format!("blobs/sha256/{}", digest_hex(&manifest_digest).unwrap()),
-        manifest.as_bytes(),
-    );
-    append_test_tar_member(
-        &mut archive,
-        &format!("blobs/sha256/{}", digest_hex(&config_digest).unwrap()),
-        config.as_bytes(),
-    );
-    append_test_tar_member(
-        &mut archive,
-        &format!("blobs/sha256/{}", digest_hex(&layer_digest).unwrap()),
-        layer,
-    );
-    archive.extend_from_slice(&[0_u8; 1024]);
-    archive
-}
-
-#[cfg(test)]
-fn append_test_tar_member(archive: &mut Vec<u8>, name: &str, contents: &[u8]) {
-    append_test_tar_entry(archive, name, contents, b'0');
-}
-
-#[cfg(test)]
-fn append_test_tar_directory(archive: &mut Vec<u8>, name: &str) {
-    append_test_tar_entry(archive, name, &[], b'5');
-}
-
-#[cfg(test)]
-fn append_test_tar_entry(archive: &mut Vec<u8>, name: &str, contents: &[u8], type_flag: u8) {
-    let mut header = [0_u8; 512];
-    header[..name.len()].copy_from_slice(name.as_bytes());
-    write_tar_octal(&mut header[100..108], 0o600).unwrap();
-    write_tar_octal(&mut header[108..116], 0).unwrap();
-    write_tar_octal(&mut header[116..124], 0).unwrap();
-    write_tar_octal(&mut header[124..136], contents.len() as u64).unwrap();
-    write_tar_octal(&mut header[136..148], 0).unwrap();
-    header[148..156].fill(b' ');
-    header[156] = type_flag;
-    header[257..263].copy_from_slice(b"ustar\0");
-    header[263..265].copy_from_slice(b"00");
-    let checksum = header.iter().map(|byte| u64::from(*byte)).sum::<u64>();
-    header[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
-    archive.extend_from_slice(&header);
-    archive.extend_from_slice(contents);
-    archive.resize(archive.len() + ((512 - contents.len() % 512) % 512), 0);
 }
 
 /// Import resolution for one local archive.
@@ -1344,7 +1365,7 @@ pub fn import_projection_size(
                 .checked_add(512)
                 .and_then(|total| total.checked_add(size))
                 .and_then(|total| total.checked_add((512 - size % 512) % 512))
-                .filter(|total| *total <= IMAGE_ARCHIVE_MAX_BYTES)
+                .filter(|total| *total <= crate::contract::Contract::IMAGE_ARCHIVE_MAX_BYTES)
                 .ok_or(AcquisitionError::InvalidOciResult)
         })
 }

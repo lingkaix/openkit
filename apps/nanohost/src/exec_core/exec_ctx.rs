@@ -90,12 +90,14 @@ impl Clock for SystemClock {
 }
 
 /// Deterministic controllable monotonic clock for unit tests and W1..W8 witnesses.
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct ManualClock {
     origin: Instant,
     elapsed_ms: Mutex<u64>,
     notify: Arc<Notify>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl ManualClock {
     /// Creates a `ManualClock` starting at `initial_ms` elapsed from an internal origin.
     pub fn new(initial_ms: u64) -> Self {
@@ -194,6 +196,7 @@ impl OwnerBudget {
     }
 
     /// Tightens (never extends) an existing deadline using an updated remaining budget.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn tighten(current_deadline: Instant, now: Instant, updated: &Self) -> Instant {
         current_deadline.min(updated.deadline_from(now))
     }
@@ -224,6 +227,32 @@ impl std::error::Error for ExecAbortReason {}
 
 /// Constructs a `Command` placed in its own process group (`process_group(0)`) via the single
 /// `exec_ctx` process boundary (SC7 / H-P3 / R5).
+#[allow(dead_code)]
+impl ExecCtx {
+    pub fn command_pgid(program: impl AsRef<OsStr>) -> Command {
+        command_pgid(program)
+    }
+
+    pub async fn sleep_async_step(step: Duration) {
+        sleep_async_step(step).await
+    }
+
+    pub fn sleep_blocking_step(step: Duration) {
+        sleep_blocking_step(step)
+    }
+
+    pub fn spawn_epoch_thread<F, T>(
+        name: &str,
+        f: F,
+    ) -> std::io::Result<std::thread::JoinHandle<T>>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        spawn_epoch_thread(name, f)
+    }
+}
+
 pub fn command_pgid(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = Command::new(program);
     cmd.process_group(0);
@@ -289,11 +318,11 @@ struct RegisteredPid {
 impl RegisteredPid {
     fn kill(self) {
         // Prefer process-group SIGKILL when the child owns a process group; otherwise signal PID.
-        if let Some(pgid) = self.pgid {
-            if pgid > 1 {
-                // SAFETY: sending SIGKILL to a recorded child process group owned by this attempt.
-                let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
-            }
+        if let Some(pgid) = self.pgid
+            && pgid > 1
+        {
+            // SAFETY: sending SIGKILL to a recorded child process group owned by this attempt.
+            let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
         }
         if self.pid > 1 {
             // SAFETY: sending SIGKILL to a recorded child PID owned by this attempt.
@@ -312,6 +341,7 @@ struct EpochCancelInner {
     children: Mutex<Vec<AttemptCancelHandle>>,
     /// Direct monitor wake hook installed by `EpochCoordinator` so `close(reason)` wakes the
     /// monitor without forwarding through any owner message queue (U6).
+    #[allow(clippy::type_complexity)]
     monitor_wake: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     notify: Notify,
 }
@@ -392,6 +422,7 @@ pub struct EpochOwner {
     _sealed: (),
 }
 
+#[allow(dead_code)]
 impl EpochOwner {
     /// Creates an `EpochOwner` backed by an existing `EpochCancelToken`.
     pub(super) fn from_token(token: &EpochCancelToken) -> Self {
@@ -665,6 +696,11 @@ impl ExecDeadline {
             cancel: AttemptCancelHandle::new(),
             epoch: None,
         }
+    }
+
+    /// Creates an Epoch-bound deadline scope from a duration in milliseconds.
+    pub fn from_ms(ms: u64, clock: Arc<dyn Clock>, epoch: EpochCancelToken) -> Self {
+        Self::from_budget(OwnerBudget::new(ms, None, None), clock, epoch)
     }
 
     /// Creates an Epoch-bound deadline scope from a budget anchored at `clock.now()`.
@@ -941,6 +977,7 @@ pub struct ExecCtx {
     deadline: ExecDeadline,
 }
 
+#[allow(dead_code)]
 impl ExecCtx {
     /// Binds one `ExecCtx` from `(OwnerBudget, Clock, Cancel, Epoch)` anchored at `admitted_at`
     /// (Delta 1: `bind(OwnerBudget, Clock, Cancel, Epoch) -> ExecCtx`).
@@ -1126,6 +1163,7 @@ pub struct RegisteredChild {
 
 impl RegisteredChild {
     /// Returns the child's OS PID.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const fn pid(&self) -> libc::pid_t {
         self.entry.pid
     }

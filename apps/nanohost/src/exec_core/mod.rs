@@ -21,71 +21,78 @@ mod fixtures;
 pub(crate) mod test_points;
 
 // --- Kernel outcome vocabulary (HostKernel / KernelEvent / KernelAction stay sealed) ---
-pub(crate) use kernel::{
-    ExactStopProof, ExecutorOutcome, StopVerifierMintKey, init_stop_verifier_key,
-};
+pub(crate) use kernel::{ExactStopProof, ExecutorOutcome, StopVerifierMintKey};
 
 // --- Base identity & custody handles ---
-#[allow(unused_imports)]
 pub(crate) use capabilities::{
-    AttemptId, AttemptKey, AttemptOp, CredentialSelectionContext, RetainedCleanupFacts,
-    SandboxFacts, SandboxStorageTuple, StandingCustodyHandle, StandingCustodyId,
-    StandingServiceKind, StandingServiceRecord, WriterAbsenceProof,
+    AttemptKey, AttemptOp, CredentialSelectionContext, RetainedCleanupFacts, SandboxFacts,
+    StandingCustodyHandle, StandingCustodyId, WriterAbsenceProof,
+};
+#[cfg(test)]
+pub(crate) use capabilities::{
+    AttemptId, SandboxStorageTuple, StandingServiceKind, StandingServiceRecord,
 };
 
 // --- Control owner & physical boundary entries ---
-#[allow(unused_imports)]
 pub(crate) use host_control::{
-    ControlAction, ControlEvent, EpochHealth, HostControl, PublicationDecision,
-    PublicationProposal, PublicationRefusal, ReadinessSandboxSnapshot,
+    ControlAction, ControlEvent, HostControl, PublicationDecision, PublicationProposal,
+    PublicationRefusal,
 };
+#[cfg(test)]
+pub(crate) use host_control::EpochHealth;
 
 // --- Attempt runtime & execution handles ---
-#[allow(unused_imports)]
 pub(crate) use attempt_runtime::{
     AttemptExitNotice, AttemptGrant, AttemptHandle, AttemptLoans, AttemptProof, AttemptResidue,
-    AttemptReturns, AttemptRuntime, AttemptWorkResult, BlockingError, ChildResource, ExitEvidence,
-    JoinTicket, LaneConfig, ReapSignal, SpawnOutcome, attempt_residue_from_failure,
-    run_scoped_thread, run_startup_block_in_place, spawn_epoch_blocking, spawn_epoch_standing_task,
-    spawn_in_join_set,
+    AttemptReturns, AttemptRuntime, AttemptWorkResult, LaneConfig, SpawnOutcome,
+};
+#[allow(unused_imports)]
+pub(crate) use attempt_runtime::JoinTicket;
+#[cfg(test)]
+pub(crate) use attempt_runtime::{
+    ChildResource, ReapSignal, attempt_residue_from_failure, spawn_epoch_blocking,
+    spawn_epoch_standing_task,
 };
 
 // --- Execution context, clock, deadlines, and single Epoch owner ---
-#[allow(unused_imports)]
 pub(crate) use exec_ctx::{
-    AttemptCancelHandle, Clock, EpochCancelToken, EpochOwner, ExecAbortReason, ExecCtx,
-    ExecDeadline, ManualClock, OwnerBudget, RegisteredChild, SystemClock, command_pgid,
-    sleep_async_step, sleep_blocking_step, spawn_epoch_thread,
+    Clock, EpochCancelToken, ExecAbortReason, ExecCtx, ExecDeadline, RegisteredChild, SystemClock,
 };
+#[cfg(test)]
+pub(crate) use exec_ctx::{AttemptCancelHandle, ManualClock, OwnerBudget};
 
 // --- Credential slots ---
-#[allow(unused_imports)]
+pub(crate) use credential_slots::{CredentialSlot, SlotPairPaths};
+#[cfg(test)]
 pub(crate) use credential_slots::{
-    CredentialSlot, SelectedCredential, SelectedSecretCredential, SlotPairPaths,
-    SlotSecretWriteMaterial, SlotWriteError, SlotWriteMaterial,
+    SelectedCredential, SelectedSecretCredential, SlotSecretWriteMaterial, SlotWriteMaterial,
     select_usable_credential_secret, write_credential_slot_secret,
 };
 
 // --- Guarded delivery & receipt rights (ReceiptStoreAccess stays sealed) ---
-#[allow(unused_imports)]
 pub(crate) use guarded_mutation::{
-    DispositionKind, GuardedMutation, IssueResult, MutationDisposition, ValidateDecision,
+    DispositionKind, GuardedMutation, IssueResult, ValidateDecision,
 };
-#[allow(unused_imports)]
+#[cfg(test)]
+pub(crate) use guarded_mutation::MutationDisposition;
+
 pub(crate) use receipt_store::{
-    CreateOutcome, GuardedReceiptAdmission, GuardedReceiptSettlement, LiveCreateCandidate,
-    ReadbackEvidence, ReceiptIndexSnapshot, ReceiptKey, ReceiptRecord, ReceiptStore,
-    RecoveryPermit, SettledReceiptEvidence, SettlementPermit, SharedReceiptStore, StorageEvidence,
-    create_request_id, exact_stop_proof_from_settled, outcome_digest, stop_outcome_digest,
+    CreateOutcome, ReadbackEvidence, ReceiptIndexSnapshot, ReceiptStore, SettledReceiptEvidence,
+    SharedReceiptStore, StorageEvidence,
+};
+#[cfg(test)]
+pub(crate) use receipt_store::{
+    GuardedReceiptAdmission, GuardedReceiptSettlement, ReceiptKey, create_request_id,
+    outcome_digest,
 };
 
 // --- Lock-free revocable material & staging ---
-#[allow(unused_imports)]
 pub(crate) use staging::{
     FileStage, ImportEntry, MaterialRevocationScope, MaterialUnit, RevocableView, ScrubbedBytes,
-    SealedSecret, SecretBuf, SecretBufError, SecretWipeObserver, SecretZeroHandle,
-    StagedDirCleanupObserver, StagedTempDir, VerifiedFile, scrub_slice,
+    SealedSecret, SecretBuf, StagedTempDir, VerifiedFile,
 };
+#[cfg(test)]
+pub(crate) use staging::{SecretBufError, SecretWipeObserver};
 
 #[cfg(test)]
 pub(crate) use fixtures::{ReconnectGateHook, write_credential_slot};

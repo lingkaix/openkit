@@ -23,8 +23,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 
-use crate::contract::{CHUNK_BYTES, EVIDENCE_BYTES};
-
 const FILE_STAGE_RESERVE_BYTES: u64 = 1_000_000_000;
 static FILE_STAGE_RESERVED_BYTES: Mutex<u64> = Mutex::new(0);
 
@@ -61,6 +59,7 @@ pub struct MaterialRevocationScope {
     object_revoked: Arc<AtomicBool>,
 }
 
+#[allow(dead_code)]
 impl MaterialRevocationScope {
     /// Creates a scope backed by explicit lock-free atomic flags from Epoch, attempt, and object.
     pub fn from_flags(
@@ -191,6 +190,7 @@ impl Drop for WipeOnRelease<'_> {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl SecretSlot {
     fn new(bytes: Vec<u8>, scope: Option<MaterialRevocationScope>) -> Self {
         let already_revoked = scope
@@ -456,6 +456,12 @@ impl Drop for SecretSlot {
 }
 
 /// Overwrites every byte in `buf` using volatile writes followed by a compiler fence.
+impl ScrubbedBytes {
+    pub fn scrub_slice(buf: &mut [u8]) {
+        scrub_slice(buf)
+    }
+}
+
 pub fn scrub_slice(buf: &mut [u8]) {
     for slot in buf.iter_mut() {
         // SAFETY: `slot` is a valid, aligned, exclusively borrowed mutable reference to a `u8`.
@@ -477,6 +483,7 @@ pub struct SecretBuf {
     disarmed: AtomicBool,
 }
 
+#[allow(dead_code)]
 impl SecretBuf {
     /// Creates a new unsealed `SecretBuf` taking ownership of secret bytes.
     pub fn new(bytes: Vec<u8>) -> Self {
@@ -642,6 +649,7 @@ pub struct SealedSecret {
     bytes: Vec<u8>,
 }
 
+#[allow(dead_code)]
 impl SealedSecret {
     /// Returns the sealed bytes strictly for final delivery.
     pub fn as_bytes(&self) -> &[u8] {
@@ -684,6 +692,7 @@ pub struct SecretZeroHandle {
     slot: Arc<SecretSlot>,
 }
 
+#[allow(dead_code)]
 impl SecretZeroHandle {
     /// Immediately scrubs the secret bytes in RAM without waiting for any worker pool.
     pub fn zero_now(&self) {
@@ -715,6 +724,7 @@ pub struct RevocableView {
     slot: WorkerSlotRef,
 }
 
+#[allow(dead_code)]
 impl RevocableView {
     /// Internal `exec_core`-only unsealed read used solely by `credential_slots` validation.
     pub(super) fn with_unsealed_for_slot_check<R>(
@@ -780,7 +790,7 @@ impl RevocableView {
         self.slot.with_unsealed_bytes(|bytes| {
             let secret = std::str::from_utf8(bytes)
                 .map_err(|_| crate::contract::ProviderRefusal::InvalidProjection)?;
-            crate::contract::project_instance(
+            crate::contract::Contract::project_instance(
                 deployment,
                 workspace,
                 grant,
@@ -893,10 +903,12 @@ impl fmt::Debug for RevocableView {
 
 /// Independent observer for checking whether a `SecretBuf` is fully wiped (zeroed and no non-zero bytes).
 #[derive(Clone)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct SecretWipeObserver {
     slot: Arc<SecretSlot>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl SecretWipeObserver {
     /// Returns true iff the buffer has been physically scrubbed (never true for flag-only revoke, U7).
     pub fn is_wiped(&self) -> bool {
@@ -936,6 +948,7 @@ pub struct MaterialUnit {
     disarmed: AtomicBool,
 }
 
+#[allow(dead_code)]
 impl MaterialUnit {
     /// Allocates an empty revocable material unit bound to `scope` BEFORE the first byte.
     pub fn new(
@@ -1049,10 +1062,12 @@ impl Drop for MaterialUnit {
 
 /// Independent observer for checking whether a `StagedTempDir` has been cleaned off-loop.
 #[derive(Clone, Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct StagedDirCleanupObserver {
     cleaned: Arc<AtomicBool>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl StagedDirCleanupObserver {
     /// Returns true once `StagedTempDir::remove_now()` has succeeded.
     pub fn is_cleaned(&self) -> bool {
@@ -1067,6 +1082,7 @@ pub struct StagedTempDir {
     cleaned: Arc<AtomicBool>,
 }
 
+#[allow(dead_code)]
 impl StagedTempDir {
     /// Creates a new owner-private (`0o700`) staging directory under `parent`.
     pub fn create(parent: &Path, prefix: &str) -> io::Result<Self> {
@@ -1255,7 +1271,7 @@ impl FileStage {
     /// Stages credential carriage only in a sealed anonymous memory inode.
     /// No disk reservation or pathname is created for this private branch.
     pub fn create_memory(maximum: u64) -> io::Result<Self> {
-        if maximum > EVIDENCE_BYTES {
+        if maximum > crate::contract::Contract::EVIDENCE_BYTES {
             return Err(file_stage_invalid());
         }
         let raw = unsafe {
@@ -1358,7 +1374,7 @@ impl FileStage {
 
 fn scrub_and_truncate_memfd(file: &mut File, length: u64) {
     if length > 0 && file.seek(SeekFrom::Start(0)).is_ok() {
-        let zeros = [0_u8; CHUNK_BYTES];
+        let zeros = [0_u8; crate::contract::Contract::CHUNK_BYTES];
         let mut left = length;
         while left > 0 {
             let chunk = left.min(zeros.len() as u64) as usize;
@@ -1373,7 +1389,7 @@ fn scrub_and_truncate_memfd(file: &mut File, length: u64) {
 
 impl Write for FileStage {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > CHUNK_BYTES || bytes.len() as u64 > self.maximum - self.length {
+        if bytes.len() > crate::contract::Contract::CHUNK_BYTES || bytes.len() as u64 > self.maximum - self.length {
             return Err(file_stage_invalid());
         }
         let written = self.file.write(bytes)?;
@@ -1439,6 +1455,7 @@ impl VerifiedFile {
     }
 
     /// Consumes this `VerifiedFile` and returns its live `SecretBuf` if backed by RAM material (U7).
+    #[allow(clippy::result_large_err)]
     pub fn into_secret_buf(self) -> Result<SecretBuf, Self> {
         match self.backing {
             VerifiedBacking::Secret { secret, .. } => Ok(secret),
@@ -1471,10 +1488,10 @@ impl VerifiedFile {
             return Err(file_stage_invalid());
         }
         let mut hash = Sha256::new();
-        let mut buffer = [0_u8; CHUNK_BYTES];
+        let mut buffer = [0_u8; crate::contract::Contract::CHUNK_BYTES];
         let mut read = 0_u64;
         while read < self.length() {
-            let wanted = (self.length() - read).min(CHUNK_BYTES as u64) as usize;
+            let wanted = (self.length() - read).min(crate::contract::Contract::CHUNK_BYTES as u64) as usize;
             let count = file.read(&mut buffer[..wanted])?;
             if count == 0 {
                 return Err(file_stage_invalid());
@@ -1542,6 +1559,7 @@ impl VerifiedFile {
 }
 
 /// One completely admitted source entry for the existing reference import.
+#[allow(clippy::large_enum_variant)]
 pub enum ImportEntry {
     /// Exact verified bytes and the normalized executable fact.
     File {

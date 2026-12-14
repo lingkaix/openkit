@@ -59,25 +59,24 @@ async fn member_failure_cancelled() {
 use std::task::{Context, Poll};
 
 use bytes::{Bytes, BytesMut};
-use h2::server::SendResponse;
-use http::{HeaderMap, Method, Request, Response, StatusCode};
+use http::{HeaderMap, Method, Request, StatusCode};
+#[cfg(test)]
+use http::Response;
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{RwLock, Semaphore, watch};
 
-use crate::exec_core::{
-    CredentialSelectionContext, CredentialSlot, SelectedCredential, SlotPairPaths,
-};
-use crate::contract::{
-    NANOHOST_TRANSPORT_REVISION, NANOHOST_TRANSPORT_REVISION_HEADER, is_physical_epoch,MemberFailure, RuntimeEffectKind};
-use crate::contract::{
-    CONNECTION_RECEIVE_WINDOW_BYTES, INFERENCE_IN_FLIGHT_BYTES, OUTER_MAX_CONCURRENT_STREAMS,
-    PER_STREAM_RECEIVE_WINDOW_BYTES, RouteFamily, WORKER_CONTROL_IN_FLIGHT_BYTES, route_stream_limit,
-};
-use crate::epoch_runtime::{RetainedExportResult, send_h2_bytes};
+use crate::exec_core::{CredentialSelectionContext, CredentialSlot, SlotPairPaths};
+#[cfg(test)]
+use crate::exec_core::SelectedCredential;
+use crate::contract::{MemberFailure, RuntimeEffectKind};
+#[cfg(test)]
+use crate::contract::RouteFamily;
+use crate::epoch_runtime::{OuterRouteProjection, RetainedExportResult};
+#[cfg(test)]
+use crate::epoch_runtime::send_h2_bytes;
 
 /// Per-request capability collection bound, independent of the aggregate DATA reservation.
 const CAPABILITY_BODY_MAX_BYTES: usize = 512 * 1024;
@@ -535,6 +534,138 @@ pub async fn connect_verified_session_transport_with_ctx(
 ///
 /// Returns a bounded error when the exact origin, TCP rendezvous, server name,
 /// or configured trust posture cannot produce a verified stream.
+impl VerifiedSessionTransport {
+    pub fn prepare(
+        rendezvous_url: &str,
+        trust: &TlsTrustMaterial,
+    ) -> Result<Self, VerifiedTransportReject> {
+        prepare_verified_session_transport(rendezvous_url, trust)
+    }
+
+    pub async fn connect(
+        &self,
+        rendezvous_url: &str,
+        startup_deadline: tokio::time::Instant,
+    ) -> Result<VerifiedSessionIo, &'static str> {
+        connect_verified_session_transport(rendezvous_url, self, startup_deadline).await
+    }
+
+    pub fn select_and_present_credential(
+        paths: &SlotPairPaths,
+        context: &CredentialSelectionContext,
+    ) -> CredentialPresentationOutcome {
+        select_and_present_credential(paths, context)
+    }
+}
+
+impl EstablishedOuterSession {
+    pub async fn establish<IO, R>(
+        io: IO,
+        authority: &str,
+        context: &CredentialSelectionContext,
+        presentation: &CredentialPresentationOutcome,
+        reconnect_after: Option<u64>,
+        readiness: (
+            &str,
+            &str,
+            tokio::time::Instant,
+            Option<Arc<crate::observe::InspectionState>>,
+            R,
+        ),
+    ) -> Result<Self, OuterSessionFailure>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        R: FnOnce() -> Result<Option<tokio::time::Instant>, OuterSessionFailure>,
+    {
+        establish_outer_session(io, authority, context, presentation, reconnect_after, readiness)
+            .await
+    }
+
+    pub async fn exchange_objects(
+        authority: &str,
+        sender: &mut h2::client::SendRequest<Bytes>,
+        inventory: &crate::contract::HostObjectInventory,
+    ) -> Result<(crate::contract::HostDesiredSet, String), OuterSessionFailure> {
+        exchange_objects(authority, sender, inventory).await
+    }
+
+    pub async fn fetch_object_build_input(
+        ctx: &ExecCtx,
+        authority: &str,
+        sender: &mut h2::client::SendRequest<Bytes>,
+        object_id: &str,
+        expected_digest: &str,
+        expected_byte_length: u64,
+    ) -> Result<String, &'static str> {
+        fetch_object_build_input_with_ctx(
+            ctx,
+            authority,
+            sender,
+            object_id,
+            expected_digest,
+            expected_byte_length,
+        )
+        .await
+    }
+
+    pub async fn fetch_transfer_import_bytes(
+        ctx: &ExecCtx,
+        authority: &str,
+        sender: &mut h2::client::SendRequest<Bytes>,
+        object_id: &str,
+        staging_root: &std::path::Path,
+        seal_on_complete: bool,
+    ) -> Result<(RawImportEntry, Option<serde_json::Value>), &'static str> {
+        fetch_transfer_import_bytes_with_ctx(
+            ctx,
+            authority,
+            sender,
+            object_id,
+            staging_root,
+            seal_on_complete,
+        )
+        .await
+    }
+
+    pub async fn upload_transfer_export_bytes(
+        ctx: &ExecCtx,
+        authority: &str,
+        sender: &mut h2::client::SendRequest<Bytes>,
+        object_id: &str,
+        max_byte_length: u64,
+        result: &RetainedExportResult,
+    ) -> Result<(), &'static str> {
+        upload_transfer_export_bytes_with_ctx(
+            ctx,
+            authority,
+            sender,
+            object_id,
+            max_byte_length,
+            result,
+        )
+        .await
+    }
+
+    pub async fn fetch_transfer_collect_checks(
+        ctx: &ExecCtx,
+        authority: &str,
+        sender: &mut h2::client::SendRequest<Bytes>,
+        object_id: &str,
+    ) -> Result<serde_json::Value, &'static str> {
+        fetch_transfer_collect_checks_with_ctx(ctx, authority, sender, object_id).await
+    }
+
+    pub async fn upload_transfer_collect_candidate(
+        ctx: &ExecCtx,
+        authority: &str,
+        sender: &mut h2::client::SendRequest<Bytes>,
+        object_id: &str,
+        result: &crate::durable_store::WorkspaceCollectDelivery,
+    ) -> Result<(), &'static str> {
+        upload_transfer_collect_candidate_with_ctx(ctx, authority, sender, object_id, result).await
+    }
+}
+
 pub async fn connect_verified_session_transport(
     rendezvous_url: &str,
     transport: &VerifiedSessionTransport,
@@ -745,16 +876,9 @@ pub fn select_and_present_credential(
     paths: &SlotPairPaths,
     context: &CredentialSelectionContext,
 ) -> CredentialPresentationOutcome {
-    match crate::exec_core::select_usable_credential_secret(paths, context) {
-        crate::exec_core::SelectedSecretCredential::Empty => {
-            CredentialPresentationOutcome::NonReady
-        }
-        crate::exec_core::SelectedSecretCredential::Usable {
-            slot,
-            token_id,
-            secret,
-            ..
-        } => {
+    match paths.select_usable_secret(context) {
+        None => CredentialPresentationOutcome::NonReady,
+        Some((slot, token_id, secret)) => {
             let Ok(sealed) = secret.seal_for_delivery() else {
                 return CredentialPresentationOutcome::NonReady;
             };
@@ -774,7 +898,8 @@ pub fn select_and_present_credential(
 ///
 /// Does not search outside the selected material. Empty selection yields
 /// `NonReady`.
-pub fn present_selected_credential(selected: &SelectedCredential) -> CredentialPresentationOutcome {
+#[cfg(test)]
+fn present_selected_credential(selected: &SelectedCredential) -> CredentialPresentationOutcome {
     match selected {
         SelectedCredential::Empty => CredentialPresentationOutcome::NonReady,
         SelectedCredential::Usable {
@@ -794,7 +919,8 @@ pub fn present_selected_credential(selected: &SelectedCredential) -> CredentialP
 ///
 /// Always returns `AuthRejected`. Never presents another slot, even when
 /// `other_slot` carries usable material.
-pub fn after_authentication_rejection(
+#[cfg(test)]
+fn after_authentication_rejection(
     _presented: &CredentialPresentationOutcome,
     _other_slot: Option<&SelectedCredential>,
 ) -> CredentialPresentationOutcome {
@@ -1260,7 +1386,7 @@ where
     let _inspection_lifetime = inspection
         .as_ref()
         .map(|state| crate::observe::ConnectionObservation::new(Arc::clone(state)));
-    if !is_physical_epoch(physical_epoch) || !crate::contract::hex_id(receipt_store_id) {
+    if !crate::contract::Contract::is_physical_epoch(physical_epoch) || !crate::contract::Contract::hex_id(receipt_store_id) {
         return Err(OuterSessionFailure::terminal(
             OuterSessionStage::Readiness,
             OuterSessionOperation::None,
@@ -1339,10 +1465,10 @@ where
     debug_assert_eq!(file_data + control_readiness, 2);
     // The client setting limits remote-initiated streams; OuterRouteTarget's shared permits enforce the outgoing route partition, leaving the two existing serialized effect reservations.
     builder
-        .initial_connection_window_size(CONNECTION_RECEIVE_WINDOW_BYTES as u32)
-        .initial_window_size(PER_STREAM_RECEIVE_WINDOW_BYTES as u32)
-        .max_send_buffer_size(PER_STREAM_RECEIVE_WINDOW_BYTES)
-        .max_concurrent_streams(OUTER_MAX_CONCURRENT_STREAMS);
+        .initial_connection_window_size(crate::contract::Contract::CONNECTION_RECEIVE_WINDOW_BYTES as u32)
+        .initial_window_size(crate::contract::Contract::PER_STREAM_RECEIVE_WINDOW_BYTES as u32)
+        .max_send_buffer_size(crate::contract::Contract::PER_STREAM_RECEIVE_WINDOW_BYTES)
+        .max_concurrent_streams(crate::contract::Contract::OUTER_MAX_CONCURRENT_STREAMS);
     let startup_ctx = ExecDeadline::from_std_deadline(startup_deadline.into_std());
     let handshake = async {
         startup_ctx
@@ -1389,8 +1515,8 @@ where
                 .method(Method::POST)
                 .uri(admission_uri)
                 .header(
-                    NANOHOST_TRANSPORT_REVISION_HEADER,
-                    NANOHOST_TRANSPORT_REVISION.trim(),
+                    crate::contract::Contract::NANOHOST_TRANSPORT_REVISION_HEADER,
+                    crate::contract::Contract::NANOHOST_TRANSPORT_REVISION.trim(),
                 )
                 .header("authorization", format!("Bearer {authorization_secret}"))
                 .header("content-type", "application/json")
@@ -1449,7 +1575,7 @@ where
                             break;
                         };
                         if bytes.len() + chunk.len()
-                            > crate::contract::NANOHOST_CONTROL_IN_FLIGHT_BYTES
+                            > crate::contract::Contract::NANOHOST_CONTROL_IN_FLIGHT_BYTES
                             || body.flow_control().release_capacity(chunk.len()).is_err()
                         {
                             complete = false;
@@ -1492,8 +1618,8 @@ where
                 };
                 return Err(failure);
             }
-            if required_header(response.headers(), NANOHOST_TRANSPORT_REVISION_HEADER).ok()
-                != Some(NANOHOST_TRANSPORT_REVISION.trim())
+            if required_header(response.headers(), crate::contract::Contract::NANOHOST_TRANSPORT_REVISION_HEADER).ok()
+                != Some(crate::contract::Contract::NANOHOST_TRANSPORT_REVISION.trim())
             {
                 return Err(OuterSessionFailure::terminal(
                     OuterSessionStage::Admission,
@@ -1517,7 +1643,7 @@ where
                     )
                 })?;
                 if admission_bytes.len() + chunk.len()
-                    > crate::contract::NANOHOST_CONTROL_IN_FLIGHT_BYTES
+                    > crate::contract::Contract::NANOHOST_CONTROL_IN_FLIGHT_BYTES
                 {
                     return Err(OuterSessionFailure::terminal(
                         OuterSessionStage::Admission,
@@ -1767,7 +1893,7 @@ where
         ))
     };
     let lost_inspection = inspection.clone();
-    let mut connection = crate::exec_core::spawn_epoch_standing_task(
+    let mut connection = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
         "nanocore-h2-driver",
         async move {
             let result = connection.await;
@@ -1834,7 +1960,7 @@ where
     };
     let connection_abort = connection.abort_handle();
     let (close_tx, close_rx) = tokio::sync::oneshot::channel();
-    let _close_watch = crate::exec_core::spawn_epoch_standing_task("session.close_watch", async move {
+    let _close_watch = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.close_watch", async move {
         if let Err(error) = connection.await {
             let outcome = if error.is_cancelled() {
                 "cancelled"
@@ -1953,7 +2079,7 @@ async fn poll_effect_command(
     *cursor = index + 1;
     // Keep retries on this generation inside one existing outer recovery interval.
     // The window starts before the original request, and a retry keeps its first-poll fences.
-    let deadline = tokio::time::Instant::now() + crate::contract::OUTER_SESSION_RECONNECT_DELAY;
+    let deadline = tokio::time::Instant::now() + crate::contract::Contract::OUTER_SESSION_RECONNECT_DELAY;
     let retry_ctx = ExecDeadline::from_std_deadline(deadline.into_std());
     let mut polled = poll_effect_command_once(
         authority,
@@ -2088,7 +2214,7 @@ async fn poll_effect_command_once(
         )
     };
     let input: serde_json::Value = if kind == RuntimeEffectKind::CollectWorkspace {
-        crate::durable_store::validate_collect_command(&body)
+        crate::durable_store::CollectCommand::validate(&body)
             .map_err(|_| terminal("workspace.collect command invalid"))?
             .input()
     } else {
@@ -2188,8 +2314,8 @@ pub async fn exchange_objects(
             "object exchange inventory serialization invalid",
         )
     })?;
-    let body_text = crate::contract::canonical_json_string(&body_value);
-    if body_text.len() > crate::contract::MAX_SNAPSHOT_BYTES {
+    let body_text = crate::contract::Contract::canonical_json_string(&body_value);
+    if body_text.len() > crate::contract::Contract::MAX_SNAPSHOT_BYTES {
         return Err(OuterSessionFailure::terminal(
             OuterSessionStage::Poll,
             OuterSessionOperation::None,
@@ -2231,7 +2357,7 @@ pub async fn exchange_objects(
             None,
         )
     })?;
-    send_h2_bytes(&mut request_body, Bytes::from(body_text), true)
+    OuterRouteProjection::send_h2_bytes(&mut request_body, Bytes::from(body_text), true)
         .await
         .map_err(|_| {
             OuterSessionFailure::reconnect(
@@ -2266,7 +2392,7 @@ pub async fn exchange_objects(
                 None,
             )
         })?;
-        if bytes.len() + chunk.len() > crate::contract::MAX_SNAPSHOT_BYTES {
+        if bytes.len() + chunk.len() > crate::contract::Contract::MAX_SNAPSHOT_BYTES {
             return Err(OuterSessionFailure::terminal(
                 OuterSessionStage::Poll,
                 OuterSessionOperation::None,
@@ -2313,7 +2439,7 @@ pub async fn exchange_objects(
             "object exchange desired JSON invalid",
         )
     })?;
-    let canonical_bytes = crate::contract::canonical_json_string(&raw_value);
+    let canonical_bytes = crate::contract::Contract::canonical_json_string(&raw_value);
     let desired: crate::contract::HostDesiredSet =
         serde_json::from_value(raw_value).map_err(|_| {
             OuterSessionFailure::terminal(
@@ -2533,7 +2659,7 @@ async fn fetch_transfer_import_bytes_inner(
     }
     let incarnation_id = required_header(headers, IMPORT_INCARNATION_HEADER)
         .ok()
-        .filter(|value| crate::contract::canonical_v7(value, "sbxi_"))
+        .filter(|value| crate::contract::Contract::canonical_v7(value, "sbxi_"))
         .ok_or("transfer.import incarnation selector invalid")?
         .to_owned();
     let generation = required_header(headers, IMPORT_ATTACHMENT_GENERATION_HEADER)?;
@@ -2621,7 +2747,7 @@ async fn fetch_transfer_import_bytes_inner(
                                 slot.as_str(),
                                 "artifact-input" | "turn-inputs" | "context"
                             ) {
-                                crate::contract::FILE_BYTES
+                                crate::contract::Contract::FILE_BYTES
                             } else {
                                 FILE_DATA_BODY_MAX_BYTES
                             }
@@ -2707,7 +2833,7 @@ async fn fetch_transfer_import_bytes_inner(
                     let metadata: serde_json::Value =
                         serde_json::from_slice(provider_metadata.as_slice())
                             .map_err(|_| "transfer.import provider metadata invalid")?;
-                    crate::contract::prepare_static_binding(&metadata)
+                    crate::contract::Contract::prepare_static_binding(&metadata)
                         .map_err(|_| "transfer.import provider intent invalid")?;
                     provider_binding = Some(metadata);
                 }
@@ -2760,7 +2886,7 @@ async fn fetch_transfer_import_bytes_inner(
                     let metadata: serde_json::Value =
                         serde_json::from_slice(provider_metadata.as_slice())
                             .map_err(|_| "transfer.import provider metadata invalid")?;
-                    crate::contract::prepare_static_binding(&metadata)
+                    crate::contract::Contract::prepare_static_binding(&metadata)
                         .map_err(|_| "transfer.import provider intent invalid")?;
                     provider_binding = Some(metadata);
                 }
@@ -3002,7 +3128,7 @@ async fn upload_transfer_collect_candidate_inner(
         if result.request_id() != object_id
             || !is_lowercase_hex(object_id, 64)
             || result.body_len() > FILE_DATA_BODY_MAX_BYTES
-            || !crate::contract::collect_result_is_admissible(result.body_len())
+            || !crate::contract::Contract::collect_result_is_admissible(result.body_len())
         {
             return Err("transfer.collect candidate invalid");
         }
@@ -3013,7 +3139,7 @@ async fn upload_transfer_collect_candidate_inner(
                 authority.trim_end_matches('/')
             ))
             .header(OBJECT_ID_HEADER, object_id);
-        for header in crate::durable_store::delivery_headers(result) {
+        for header in result.delivery_headers() {
             builder = builder.header(header.name, header.value);
         }
         let request = builder
@@ -3190,7 +3316,7 @@ async fn poll_reference_import(
         let headers = response.headers();
         let incarnation_id = required_header(headers, IMPORT_INCARNATION_HEADER)
             .ok()
-            .filter(|value| crate::contract::canonical_v7(value, "sbxi_"))
+            .filter(|value| crate::contract::Contract::canonical_v7(value, "sbxi_"))
             .ok_or_else(|| terminal("reference.import incarnation selector invalid"))?
             .to_owned();
         let generation = required_header(headers, IMPORT_ATTACHMENT_GENERATION_HEADER)
@@ -3289,7 +3415,7 @@ async fn poll_reference_import(
                                     slot.as_str(),
                                     "artifact-input" | "turn-inputs" | "context"
                                 ) {
-                                    crate::contract::FILE_BYTES
+                                    crate::contract::Contract::FILE_BYTES
                                 } else {
                                     FILE_DATA_BODY_MAX_BYTES
                                 }
@@ -3344,7 +3470,7 @@ async fn poll_reference_import(
                 if provider_metadata_length > 0 {
                     let metadata: serde_json::Value = serde_json::from_slice(&provider_metadata)
                         .map_err(|_| terminal("reference.import Provider metadata invalid"))?;
-                    crate::contract::prepare_static_binding(&metadata)
+                    crate::contract::Contract::prepare_static_binding(&metadata)
                         .map_err(|_| terminal("reference.import Provider intent invalid"))?;
                     provider_binding = Some(metadata);
                 }
@@ -3425,7 +3551,7 @@ async fn submit_effect_result(
     );
     let body = serde_json::to_vec(&body)
         .map_err(|_| terminal_without_status("effect result body invalid"))?;
-    if body.len() > crate::contract::NANOHOST_CONTROL_IN_FLIGHT_BYTES {
+    if body.len() > crate::contract::Contract::NANOHOST_CONTROL_IN_FLIGHT_BYTES {
         return Err(terminal_without_status("effect result body exceeded bound"));
     }
     loop {
@@ -3646,7 +3772,7 @@ async fn submit_workspace_collect_result(
             || command.request_id != result.request_id()
             || !is_lowercase_hex(result.request_id(), 64)
             || result.body_len() > FILE_DATA_BODY_MAX_BYTES
-            || !crate::contract::collect_result_is_admissible(result.body_len())
+            || !crate::contract::Contract::collect_result_is_admissible(result.body_len())
         {
             return Err(terminal_without_status("workspace collect result invalid"));
         }
@@ -3659,7 +3785,7 @@ async fn submit_workspace_collect_result(
             authority.trim_end_matches('/'),
             path
         ));
-        for header in crate::durable_store::delivery_headers(result) {
+        for header in result.delivery_headers() {
             request = request.header(header.name, header.value);
         }
         let mut request = request
@@ -3942,7 +4068,7 @@ async fn collect_effect_response_body(
     let mut bytes = BytesMut::new();
     while let Some(chunk) = response_body.data().await {
         let chunk = chunk.map_err(|_| (Some(status), "effect response failed"))?;
-        if bytes.len() + chunk.len() > crate::contract::NANOHOST_CONTROL_IN_FLIGHT_BYTES {
+        if bytes.len() + chunk.len() > crate::contract::Contract::NANOHOST_CONTROL_IN_FLIGHT_BYTES {
             return Err((Some(status), "effect response exceeded bound"));
         }
         response_body
@@ -4054,7 +4180,7 @@ impl OuterSessionState {
             || envelope.operation.is_empty()
             || envelope.request_id.contains(['\r', '\n', '\0'])
             || envelope.operation.contains(['\r', '\n', '\0'])
-            || envelope.byte_length > crate::contract::NANOHOST_CONTROL_IN_FLIGHT_BYTES
+            || envelope.byte_length > crate::contract::Contract::NANOHOST_CONTROL_IN_FLIGHT_BYTES
         {
             return Err("outer-session envelope rejected");
         }
@@ -4101,9 +4227,9 @@ mod tests {
     use super::*;
     use crate::exec_core::{CredentialSlot, SelectedCredential};
     use crate::contract::{
-    NANOHOST_TRANSPORT_REVISION, NANOHOST_TRANSPORT_REVISION_HEADER, is_physical_epoch,
         CAPABILITY_IN_FLIGHT_BYTES, CONNECTION_RECEIVE_WINDOW_BYTES, INFERENCE_IN_FLIGHT_BYTES,
-        NANOHOST_CONTROL_IN_FLIGHT_BYTES, OUTER_MAX_CONCURRENT_STREAMS,
+        NANOHOST_CONTROL_IN_FLIGHT_BYTES, NANOHOST_TRANSPORT_REVISION,
+        NANOHOST_TRANSPORT_REVISION_HEADER, OUTER_MAX_CONCURRENT_STREAMS,
         PER_STREAM_RECEIVE_WINDOW_BYTES, WORKER_CONTROL_IN_FLIGHT_BYTES,
     };
 

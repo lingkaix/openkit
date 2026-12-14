@@ -511,6 +511,7 @@ impl EpochCoordinator {
         )
     }
 
+    #[allow(dead_code)]
     pub(crate) fn export_file(
         &mut self,
         request: &FileEffectRequest,

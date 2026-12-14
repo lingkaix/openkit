@@ -198,12 +198,14 @@ pub fn command_address(input: &serde_json::Value) -> Option<(&str, String)> {
     Some((id, sandbox_name(id).ok()?))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn backend_binding(id: &str, package: &str) -> String {
     let digest = format!("{:x}", Sha256::digest(package.as_bytes()));
     format!("{id}-{}", &digest[..16])
 }
 
 /// Host-only evidence carried by the original Create receipt and its live reply.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn receipt_binding(input: &serde_json::Value) -> Option<serde_json::Value> {
     let (id, locator) = command_address(input)?;
     if input["incarnationId"].as_str()? != id {

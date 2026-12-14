@@ -16,7 +16,12 @@ mod workers;
 mod image_store_cli;
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::needless_borrow,
+    dead_code
+)]
 mod boundary_tests;
 #[cfg(test)]
 use contract::render_sandbox_policy;
@@ -33,10 +38,10 @@ use exec_core::{CredentialSelectionContext, SlotPairPaths};
 use contract::RuntimeEffectKind;
 use epoch_runtime::{
     DockerImageBackend, EpochCoordinator, EpochFault, EpochPlan, MemberFailureSignal,
-    RuntimeBackend, STARTUP_READINESS_HARD_LIMIT, SharedEpochCoordinator, configured_backend,
-    resolve_epoch_nameservers,
+    SharedEpochCoordinator,
 };
-use epoch_runtime::{REBUILD_HARD_LIMIT, measure_fence_to_ready};
+#[cfg(test)]
+use epoch_runtime::STARTUP_READINESS_HARD_LIMIT;
 use exec_core::{
     AttemptExitNotice, AttemptOp, AttemptResidue, AttemptReturns, AttemptRuntime,
     AttemptWorkResult, Clock, ControlAction, ControlEvent, ExecutorOutcome, HostControl,
@@ -89,10 +94,6 @@ const OBJECT_EXCHANGE_TICK_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Maximum idle interval between full-snapshot Sync exchanges (well below the 5 s R2 ceiling).
 const OBJECT_EXCHANGE_IDLE_INTERVAL: Duration = Duration::from_millis(500);
-
-/// Delay after one complete fair cycle returns no pending effect (legacy test seam only).
-#[cfg(test)]
-const EFFECT_POLL_IDLE_DELAY: Duration = Duration::from_millis(100);
 
 /// Parses and validates the sole `/etc/openkit/nanohost.env` projection.
 ///
@@ -161,10 +162,10 @@ fn parse_nanohost_session_inputs(
         }
         Some(_) => return Err("nanohost configured CA reference invalid"),
     };
-    let transport = session::prepare_verified_session_transport(&rendezvous_url, &trust)
+    let transport = session::VerifiedSessionTransport::prepare(&rendezvous_url, &trust)
         .map_err(|_| "nanohost rendezvous or trust input invalid")?;
     Ok(NanoHostSessionInputs {
-        rebuild_marker: PathBuf::from(epoch_runtime::REBUILD_FENCE_STARTED_PATH),
+        rebuild_marker: PathBuf::from(EpochCoordinator::REBUILD_FENCE_STARTED_PATH),
         rendezvous_url,
         selection_context: CredentialSelectionContext {
             identity_id,
@@ -288,8 +289,8 @@ fn prepare_epoch_rebuild(
     marker: &Path,
     now: SystemTime,
 ) -> Result<(Option<SystemTime>, tokio::time::Instant), &'static str> {
-    epoch_runtime::require_prior_mounts_absent(state_root)?;
-    epoch_runtime::require_prior_mounts_absent(run_root)?;
+    EpochCoordinator::require_prior_mounts_absent(state_root)?;
+    EpochCoordinator::require_prior_mounts_absent(run_root)?;
     let recovery = epoch_runtime::observe_recovery_at(state_root, run_root, marker)
         .map_err(|_| "nanohost recovery observation failed")?;
     let elapsed = recovery
@@ -297,11 +298,11 @@ fn prepare_epoch_rebuild(
         .map(|started| now.duration_since(started))
         .transpose()
         .map_err(|_| "epoch rebuild hard bound exceeded")?;
-    let expired = elapsed.is_some_and(|elapsed| elapsed > REBUILD_HARD_LIMIT);
+    let expired = elapsed.is_some_and(|elapsed| elapsed > EpochCoordinator::REBUILD_HARD_LIMIT);
     let mut fence_started = recovery.fence_started;
     if expired || recovery.absent_prior_epochs.is_some() {
         if fence_started.is_none() {
-            epoch_runtime::record_fence_started_at(marker, now)
+            EpochCoordinator::record_fence_started_at(marker, now)
                 .map_err(|_| "nanohost recovery measurement unavailable")?;
             fence_started = Some(now);
         }
@@ -327,18 +328,19 @@ fn prepare_epoch_rebuild(
     }
     // A missed interval remains a measured violation. Only a proved process-start
     // boundary can preserve its roots and start another bounded fresh attempt.
-    let mut startup_deadline = SystemClock::tokio_now() + STARTUP_READINESS_HARD_LIMIT;
+    let mut startup_deadline =
+        SystemClock::tokio_now() + EpochCoordinator::STARTUP_READINESS_HARD_LIMIT;
     if expired {
         recovery
             .custody_prior_epoch_roots(state_root, run_root)
             .map_err(|_| "nanohost prior-epoch custody failed")?;
-        epoch_runtime::clear_fence_started_at(marker)
-            .and_then(|()| epoch_runtime::record_fence_started_at(marker, now))
+        EpochCoordinator::clear_fence_started_at(marker)
+            .and_then(|()| EpochCoordinator::record_fence_started_at(marker, now))
             .map_err(|_| "nanohost recovery measurement unavailable")?;
         fence_started = Some(now);
     } else {
         if let Some(elapsed) = elapsed {
-            let remaining = REBUILD_HARD_LIMIT
+            let remaining = EpochCoordinator::REBUILD_HARD_LIMIT
                 .checked_sub(elapsed)
                 .ok_or("epoch rebuild hard bound exceeded")?;
             startup_deadline = startup_deadline.min(SystemClock::tokio_now() + remaining);
@@ -363,12 +365,12 @@ async fn run() -> Result<(), NanoHostRunFailure> {
         Path::new("/proc/self/cgroup"),
         std::process::id(),
     )?;
-    if configured_backend("docker") != Ok(RuntimeBackend::Docker) {
+    if EpochCoordinator::validate_backend("docker").is_err() {
         return Err("nanohost runtime backend rejected".into());
     }
     let resolver_source = read_to_string("/run/systemd/resolve/resolv.conf")
         .map_err(|_| "nanohost resolver source unavailable")?;
-    let nameservers = resolve_epoch_nameservers(&resolver_source)
+    let nameservers = EpochCoordinator::resolve_epoch_nameservers(&resolver_source)
         .map_err(|_| "nanohost resolver source invalid")?;
     let (fence_started, startup_deadline) = prepare_epoch_rebuild(
         Path::new("/var/lib/openkit/nanohost"),
@@ -388,7 +390,7 @@ async fn run() -> Result<(), NanoHostRunFailure> {
     let receipt_store = ReceiptStore::open_fixed(
         &session_inputs.selection_context,
         &session_inputs.rebuild_marker,
-        &epoch_runtime::physical_epoch_for_plan(&plan),
+        &EpochCoordinator::physical_epoch_for_plan(&plan),
     )
     .map_err(|_| "nanohost receipt store unavailable")?;
     let mut image_backend = Some(DockerImageBackend::new(plan.docker_socket().to_path_buf()));
@@ -751,7 +753,7 @@ impl SessionControlLoop {
                 ControlAction::SpawnAttempt { grant, loans } => {
                     let kind = grant.kind;
                     let op = grant.op;
-                    let operation_tag = contract::spec_operation_tag(kind, &grant.spec);
+                    let operation_tag = contract::Contract::spec_operation_tag(kind, &grant.spec);
                     let startup_context = self.worker_env.startup_context.clone();
                     let outcome = match kind {
                         HostObjectKind::Sandbox => {
@@ -762,44 +764,35 @@ impl SessionControlLoop {
                                 move |g, l, h| async move {
                                     match op {
                                         AttemptOp::StartObject => {
-                                            workers::run_sandbox_start_attempt(deps, g, l, h)
-                                                .await
+                                            deps.run_start_attempt(g, l, h).await
                                         }
                                         AttemptOp::StopObject => {
-                                            workers::run_sandbox_stop_attempt(deps, g, l, h)
-                                                .await
+                                            deps.run_stop_attempt(g, l, h).await
                                         }
                                     }
                                 },
                             )
                         }
                         HostObjectKind::Image => {
-                            let fetcher: Option<Arc<dyn workers::BuildInputFetcher>> =
-                                authority.zip(sender).map(|(auth, tx)| {
-                                    Arc::new(workers::H2BuildInputFetcher {
-                                        authority: auth.to_owned(),
-                                        sender: tx.clone(),
-                                    }) as Arc<dyn workers::BuildInputFetcher>
-                                });
-                            let deps = workers::ImageWorkerDeps {
-                                image_store: self.worker_env.image_store.clone(),
-                                image_backend: Arc::clone(&self.worker_env.image_backend)
+                            let deps = workers::ImageWorkerDeps::for_session(
+                                self.worker_env.image_store.clone(),
+                                Arc::clone(&self.worker_env.image_backend)
                                     as Arc<dyn durable_store::ImageBackendOps>,
-                                persistent_volumes: self.worker_env.persistent_volumes.clone(),
-                                epoch_root: self.worker_env.epoch_root.clone(),
-                                run_root: self.worker_env.run_root.clone(),
-                                build_input_fetcher: fetcher,
-                            };
+                                self.worker_env.persistent_volumes.clone(),
+                                self.worker_env.epoch_root.clone(),
+                                self.worker_env.run_root.clone(),
+                                authority.zip(sender),
+                            );
                             self.attempt_runtime.spawn(
                                 grant,
                                 loans,
                                 move |g, l, h| async move {
-                                    let mut obs = workers::start_effect_observation(
+                                    let mut obs = workers::SandboxWorkerDeps::start_effect_observation(
                                         operation_tag,
                                         &startup_context,
                                     );
-                                    let res = workers::run_image_attempt(deps, g, l, h).await;
-                                    workers::finish_effect_observation(&mut obs, &res.outcome);
+                                    let res = deps.run_attempt(g, l, h).await;
+                                    workers::SandboxWorkerDeps::finish_effect_observation(&mut obs, &res.outcome);
                                     res
                                 },
                             )
@@ -822,12 +815,12 @@ impl SessionControlLoop {
                                 grant,
                                 loans,
                                 move |g, l, h| async move {
-                                    let mut obs = workers::start_effect_observation(
+                                    let mut obs = workers::SandboxWorkerDeps::start_effect_observation(
                                         operation_tag,
                                         &startup_context,
                                     );
-                                    let res = durable_store::run_storage_attempt(deps, g, l, h).await;
-                                    workers::finish_effect_observation(&mut obs, &res.outcome);
+                                    let res = deps.run_attempt(g, l, h).await;
+                                    workers::SandboxWorkerDeps::finish_effect_observation(&mut obs, &res.outcome);
                                     res
                                 },
                             )
@@ -839,52 +832,32 @@ impl SessionControlLoop {
                                 .and_then(serde_json::Value::as_str)
                                 .unwrap_or_default()
                                 .to_owned();
-                            #[cfg(test)]
-                            let sandbox_client = self.test_transfer_client.clone().unwrap_or_else(|| {
-                                Arc::new(workers::OpenShellTransferClient {
-                                    client: self.worker_env.client.clone(),
-                                    physical_epoch: self.worker_env.physical_epoch.clone(),
-                                    docker_socket: self.worker_env.docker_socket.clone(),
-                                }) as Arc<dyn workers::SandboxTransferClient>
-                            });
-                            #[cfg(not(test))]
-                            let sandbox_client =
-                                Arc::new(workers::OpenShellTransferClient {
-                                    client: self.worker_env.client.clone(),
-                                    physical_epoch: self.worker_env.physical_epoch.clone(),
-                                    docker_socket: self.worker_env.docker_socket.clone(),
-                                }) as Arc<dyn workers::SandboxTransferClient>;
                             match transfer_op.as_str() {
                                 "import" => {
-                                    let fetcher = authority.zip(sender).map(|(auth, tx)| {
-                                        Arc::new(workers::H2TransferImportFetcher {
-                                            authority: auth.to_owned(),
-                                            sender: tx.clone(),
-                                        }) as Arc<dyn workers::TransferImportFetcher>
-                                    });
-                                    let deps = workers::TransferImportWorkerDeps {
-                                        sandbox_client,
-                                        fetcher,
-                                        provider_publisher: Some(
-                                            Arc::new(self.owner_bridge.clone())
-                                                as Arc<dyn workers::ProviderPublisher>,
-                                        ),
-                                        file_staging_root: self.worker_env.file_staging_root.clone(),
-                                        vault: self.sandbox_deps.vault.clone(),
-                                    };
+                                    #[cfg_attr(not(test), allow(unused_mut))]
+                                    let mut deps = workers::TransferImportWorkerDeps::for_session(
+                                        self.worker_env.client.clone(),
+                                        self.worker_env.physical_epoch.clone(),
+                                        self.worker_env.docker_socket.clone(),
+                                        self.owner_bridge.clone(),
+                                        self.worker_env.file_staging_root.clone(),
+                                        self.sandbox_deps.vault.clone(),
+                                        authority.zip(sender),
+                                    );
+                                    #[cfg(test)]
+                                    if let Some(client) = &self.test_transfer_client {
+                                        deps.sandbox_client = Arc::clone(client);
+                                    }
                                     self.attempt_runtime.spawn(
                                         grant,
                                         loans,
                                         move |g, l, h| async move {
-                                            let mut obs = workers::start_effect_observation(
+                                            let mut obs = workers::SandboxWorkerDeps::start_effect_observation(
                                                 operation_tag,
                                                 &startup_context,
                                             );
-                                            let res = workers::run_transfer_import_attempt(
-                                                deps, g, l, h,
-                                            )
-                                            .await;
-                                            workers::finish_effect_observation(
+                                            let res = deps.run_attempt(g, l, h).await;
+                                            workers::SandboxWorkerDeps::finish_effect_observation(
                                                 &mut obs,
                                                 &res.outcome,
                                             );
@@ -893,30 +866,28 @@ impl SessionControlLoop {
                                     )
                                 }
                                 "export" => {
-                                    let uploader = authority.zip(sender).map(|(auth, tx)| {
-                                        Arc::new(workers::H2TransferExportUploader {
-                                            authority: auth.to_owned(),
-                                            sender: tx.clone(),
-                                        }) as Arc<dyn workers::TransferExportUploader>
-                                    });
-                                    let deps = workers::TransferExportWorkerDeps {
-                                        sandbox_client,
-                                        uploader,
-                                        file_staging_root: self.worker_env.file_staging_root.clone(),
-                                    };
+                                    #[cfg_attr(not(test), allow(unused_mut))]
+                                    let mut deps = workers::TransferExportWorkerDeps::for_session(
+                                        self.worker_env.client.clone(),
+                                        self.worker_env.physical_epoch.clone(),
+                                        self.worker_env.docker_socket.clone(),
+                                        self.worker_env.file_staging_root.clone(),
+                                        authority.zip(sender),
+                                    );
+                                    #[cfg(test)]
+                                    if let Some(client) = &self.test_transfer_client {
+                                        deps.sandbox_client = Arc::clone(client);
+                                    }
                                     self.attempt_runtime.spawn(
                                         grant,
                                         loans,
                                         move |g, l, h| async move {
-                                            let mut obs = workers::start_effect_observation(
+                                            let mut obs = workers::SandboxWorkerDeps::start_effect_observation(
                                                 operation_tag,
                                                 &startup_context,
                                             );
-                                            let res = workers::run_transfer_export_attempt(
-                                                deps, g, l, h,
-                                            )
-                                            .await;
-                                            workers::finish_effect_observation(
+                                            let res = deps.run_attempt(g, l, h).await;
+                                            workers::SandboxWorkerDeps::finish_effect_observation(
                                                 &mut obs,
                                                 &res.outcome,
                                             );
@@ -925,47 +896,29 @@ impl SessionControlLoop {
                                     )
                                 }
                                 "collect" => {
-                                    let checks_fetcher = authority.zip(sender).map(|(auth, tx)| {
-                                        Arc::new(workers::H2CollectChecksFetcher {
-                                            authority: auth.to_owned(),
-                                            sender: tx.clone(),
-                                        }) as Arc<dyn workers::CollectChecksFetcher>
-                                    });
-                                    let candidate_uploader =
-                                        authority.zip(sender).map(|(auth, tx)| {
-                                            Arc::new(workers::H2CollectCandidateUploader {
-                                                authority: auth.to_owned(),
-                                                sender: tx.clone(),
-                                            })
-                                                as Arc<dyn workers::CollectCandidateUploader>
-                                        });
-                                    let deps = workers::TransferCollectWorkerDeps {
-                                        sandbox_client,
-                                        persistent_volumes: self
-                                            .worker_env
-                                            .persistent_volumes
-                                            .clone(),
-                                        collection_scan_root: self
-                                            .worker_env
-                                            .collection_scan_root
-                                            .clone(),
-                                        checks_fetcher,
-                                        candidate_uploader,
-                                    };
+                                    #[cfg_attr(not(test), allow(unused_mut))]
+                                    let mut deps = workers::TransferCollectWorkerDeps::for_session(
+                                        self.worker_env.client.clone(),
+                                        self.worker_env.physical_epoch.clone(),
+                                        self.worker_env.docker_socket.clone(),
+                                        self.worker_env.persistent_volumes.clone(),
+                                        self.worker_env.collection_scan_root.clone(),
+                                        authority.zip(sender),
+                                    );
+                                    #[cfg(test)]
+                                    if let Some(client) = &self.test_transfer_client {
+                                        deps.sandbox_client = Arc::clone(client);
+                                    }
                                     self.attempt_runtime.spawn(
                                         grant,
                                         loans,
                                         move |g, l, h| async move {
-                                            let mut obs = workers::start_effect_observation(
+                                            let mut obs = workers::SandboxWorkerDeps::start_effect_observation(
                                                 operation_tag,
                                                 &startup_context,
                                             );
-                                            let res =
-                                                workers::run_transfer_collect_attempt(
-                                                    deps, g, l, h,
-                                                )
-                                                .await;
-                                            workers::finish_effect_observation(
+                                            let res = deps.run_attempt(g, l, h).await;
+                                            workers::SandboxWorkerDeps::finish_effect_observation(
                                                 &mut obs,
                                                 &res.outcome,
                                             );
@@ -1042,7 +995,10 @@ impl SessionControlLoop {
                 }
                 ControlAction::RetireStandingCustody { custody_ids } => {
                     let vault = self.sandbox_deps.vault.clone();
-                    let _ = exec_core::spawn_epoch_blocking("retire.standing.custody", move || vault.retire_custody_ids(&custody_ids));
+                    drop(crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
+                        "retire.standing.custody",
+                        move || vault.retire_custody_ids(&custody_ids),
+                    ));
                 }
                 ControlAction::EpochInvalidated { reason: _ } => {
                     return Err(OuterSessionFailure::terminal(
@@ -1065,7 +1021,7 @@ impl SessionControlLoop {
     ) -> Result<bool, OuterSessionFailure> {
         self.drain_receipt_index_updates();
         let actions =
-            workers::handle_owner_control_msg(&mut self.control, msg, self.clock.now());
+            workers::OwnerControlBridge::handle_message(&mut self.control, msg, self.clock.now());
         self.apply_control_actions(actions, authority, sender)
     }
 
@@ -1242,12 +1198,12 @@ async fn run_object_exchange(
     let authority_owned = authority.to_owned();
     let mf = member_failure.clone();
     let (ex_tx, ex_rx) = tokio::sync::oneshot::channel();
-    let _exchange_task = exec_core::spawn_epoch_standing_task("session.exchange", async move {
+    let _exchange_task = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.exchange", async move {
         #[cfg(test)]
         exec_core::test_points::record_exchange_task_id();
         let res = session::scope_member_failure(
             mf,
-            Box::pin(session::exchange_objects(
+            Box::pin(session::EstablishedOuterSession::exchange_objects(
                 &authority_owned,
                 &mut exchange_sender,
                 &inventory,
@@ -1355,7 +1311,7 @@ async fn run_sessions(
     };
     let (owner_bridge, owner_rx) = workers::OwnerControlBridge::channel();
     let vault = epoch_runtime::StandingResourceVault::new();
-    let sandbox_deps = workers::build_sandbox_worker_deps(
+    let sandbox_deps = workers::SandboxWorkerDeps::build(
         &coordinator,
         shared_receipts.clone(),
         owner_bridge.clone(),
@@ -1389,8 +1345,8 @@ async fn run_sessions(
         // performs synchronous file reads on the driver thread.
         let slot_paths = session_inputs.slot_paths.clone();
         let sel_ctx = selection_context.clone();
-        let cred_rx = exec_core::spawn_epoch_blocking("select-credential", move || {
-            session::select_and_present_credential(&slot_paths, &sel_ctx)
+        let cred_rx = crate::exec_core::AttemptRuntime::spawn_epoch_blocking("select-credential", move || {
+            session::VerifiedSessionTransport::select_and_present_credential(&slot_paths, &sel_ctx)
         });
         let presentation = match session_loop
             .await_io_result(&member_failure, None, None, None, cred_rx)
@@ -1419,7 +1375,9 @@ async fn run_sessions(
         let (io, startup_deadline) = loop {
             // Outage retries preserve a healthy Epoch; each successor attempt gets one budget.
             let startup_deadline = initial_startup_deadline
-                .unwrap_or_else(|| SystemClock::tokio_now() + STARTUP_READINESS_HARD_LIMIT);
+                .unwrap_or_else(|| {
+                    SystemClock::tokio_now() + EpochCoordinator::STARTUP_READINESS_HARD_LIMIT
+                });
             if initial_startup_deadline.is_some() && SystemClock::tokio_now() >= startup_deadline
             {
                 coordinator.lock().await.invalidate_startup();
@@ -1429,12 +1387,11 @@ async fn run_sessions(
             let connect_transport = session_inputs.transport.clone();
             let (conn_tx, conn_rx) = tokio::sync::oneshot::channel();
             let _connect_task =
-                exec_core::spawn_epoch_standing_task("session.connect", async move {
+                crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.connect", async move {
                     #[cfg(test)]
                     exec_core::test_points::record_connect_task_id();
-                    let res = session::connect_verified_session_transport(
+                    let res = connect_transport.connect(
                         &connect_url,
-                        &connect_transport,
                         startup_deadline,
                     )
                     .await;
@@ -1496,7 +1453,7 @@ async fn run_sessions(
                         exec_core::ExecDeadline::from_std_deadline(retry_deadline.into_std());
                     let (backoff_tx, backoff_rx) = tokio::sync::oneshot::channel();
                     let _backoff_task =
-                        exec_core::spawn_epoch_standing_task("session.retry_backoff", async move {
+                        crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.retry_backoff", async move {
                             let _ = retry_bound.wait_until_aborted().await;
                             let _ = backoff_tx.send(());
                         });
@@ -1553,7 +1510,7 @@ async fn run_sessions(
                     Ok(Some(input)) => {
                         let receipts_for_check = shared_receipts.clone();
                         let (rc_tx, rc_rx) = tokio::sync::oneshot::channel();
-                        let _readiness_task = exec_core::spawn_epoch_standing_task(
+                        let _readiness_task = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
                             "session.readiness_census",
                             async move {
                                 let res = EpochCoordinator::execute_readiness_check_shared(
@@ -1639,12 +1596,12 @@ async fn run_sessions(
                 let hs_mf = member_failure.clone();
                 let (hs_tx, hs_rx) = tokio::sync::oneshot::channel();
                 let _handshake_task =
-                    exec_core::spawn_epoch_standing_task("session.handshake", async move {
+                    crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.handshake", async move {
                         #[cfg(test)]
                         exec_core::test_points::record_handshake_task_id();
                         let res = session::scope_member_failure(
                             hs_mf,
-                            Box::pin(session::establish_outer_session(
+                            Box::pin(session::EstablishedOuterSession::establish(
                                 io,
                                 &hs_url,
                                 &hs_sel,
@@ -1662,8 +1619,15 @@ async fn run_sessions(
                                         SystemClock::wall_now()
                                             .duration_since(started)
                                             .ok()
-                                            .filter(|elapsed| measure_fence_to_ready(*elapsed, true).ready)
-                                            .and_then(|elapsed| REBUILD_HARD_LIMIT.checked_sub(elapsed))
+                                            .filter(|elapsed| {
+                                                EpochCoordinator::fence_to_ready_within_limit(
+                                                    *elapsed, true,
+                                                )
+                                            })
+                                            .and_then(|elapsed| {
+                                                EpochCoordinator::REBUILD_HARD_LIMIT
+                                                    .checked_sub(elapsed)
+                                            })
                                             .and_then(|remaining| {
                                                 SystemClock::tokio_now().checked_add(remaining)
                                             })
@@ -1708,7 +1672,7 @@ async fn run_sessions(
                 let receipts_for_ready = shared_receipts.clone();
                 let (rw_tx, rw_rx) = tokio::sync::oneshot::channel();
                 let _rw_task =
-                    exec_core::spawn_epoch_standing_task("session.readiness_write", async move {
+                    crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.readiness_write", async move {
                         let res = receipts_for_ready.record_readiness_async(generation).await;
                         let _ = rw_tx.send(res);
                     });
@@ -1760,13 +1724,13 @@ async fn run_sessions(
                 let signal_for_commit = member_failure.clone();
                 let fence_snapshot = fence_started;
                 let rebuild_marker = session_inputs.rebuild_marker.clone();
-                let commit_rx = exec_core::spawn_epoch_blocking("commit-readiness", move || {
+                let commit_rx = crate::exec_core::AttemptRuntime::spawn_epoch_blocking("commit-readiness", move || {
                     note_readiness_commit_boundary();
                     if signal_for_commit.begin_consumption().is_err() {
                         return Err((readiness_member_failure(), renewed_proof));
                     }
                     let removed = if let Some(started) = fence_snapshot {
-                        match epoch_runtime::clear_fence_started_at(&rebuild_marker) {
+                        match EpochCoordinator::clear_fence_started_at(&rebuild_marker) {
                             Ok(()) => Some(started),
                             Err(_) => {
                                 let err = if signal_for_commit.observed_failed() {
@@ -1815,7 +1779,7 @@ async fn run_sessions(
                         }
                         Err(()) => {
                             if let Some(started) = removed {
-                                let _ = epoch_runtime::record_fence_started_at(
+                                let _ = EpochCoordinator::record_fence_started_at(
                                     &rebuild_marker,
                                     started,
                                 );
@@ -1999,7 +1963,7 @@ async fn run_sessions(
                         (SystemClock::tokio_now() + OUTER_SESSION_RECONNECT_DELAY).into_std(),
                     );
                     let (rb_tx, rb_rx) = tokio::sync::oneshot::channel();
-                    let _rb_task = exec_core::spawn_epoch_standing_task(
+                    let _rb_task = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
                         "session.reconnect_backoff",
                         async move {
                             let _ = reconnect_bound.wait_until_aborted().await;
@@ -2067,7 +2031,7 @@ fn main() {
         return;
     }
     if args.get(1).map(String::as_str) == Some("inspect") && args.len() == 2 {
-        match observe::cli() {
+        match observe::InspectionServer::cli() {
             Ok(()) => {}
             Err(_) => {
                 eprintln!("nanohost inspection request invalid or incomplete");
@@ -2091,14 +2055,14 @@ fn main() {
         eprintln!("nanohost arguments invalid");
         std::process::exit(1);
     }
-    if let Err(message) = workers::verify_host_git() {
+    if let Err(message) = workers::TransferCollectWorkerDeps::verify_host_git() {
         eprintln!("{message}");
         std::process::exit(1);
     }
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("nanohost TLS provider installation failed");
-    let telemetry = observe::initialize();
+    let telemetry = observe::Observation::initialize();
     let runtime =
         tokio::runtime::Runtime::new().expect("nanohost Tokio runtime construction failed");
     let result = runtime.block_on(run());
@@ -2442,7 +2406,7 @@ mod tests {
     /// Recreates the first-party request id after replacing fixture storage facts.
     fn stamp_fixture_create(command: &mut serde_json::Value) -> String {
         command.as_object_mut().unwrap().remove("requestId");
-        let request_id = crate::exec_core::create_request_id(command).unwrap();
+        let request_id = crate::exec_core::ReceiptStore::create_request_id(command).unwrap();
         command["requestId"] = serde_json::json!(request_id);
         request_id
     }
@@ -2941,8 +2905,8 @@ mod tests {
                             http::Response::builder()
                                 .status(200)
                                 .header(
-                                    crate::contract::NANOHOST_TRANSPORT_REVISION_HEADER,
-                                    crate::contract::NANOHOST_TRANSPORT_REVISION.trim(),
+                                    crate::contract::Contract::NANOHOST_TRANSPORT_REVISION_HEADER,
+                                    crate::contract::Contract::NANOHOST_TRANSPORT_REVISION.trim(),
                                 )
                                 .body(())
                                 .unwrap(),
@@ -2960,7 +2924,7 @@ mod tests {
                         let receipt_store = body["receiptStoreId"].as_str().unwrap();
                         let physical_epoch = body["physicalEpoch"].as_str().unwrap();
                         let host_sequence = body["hostSequence"].as_u64().unwrap();
-                        assert!(crate::contract::hex_id(receipt_store));
+                        assert!(crate::contract::Contract::hex_id(receipt_store));
                         assert!(host_sequence > 0);
                         assert_eq!(
                             body,
@@ -3152,8 +3116,8 @@ mod tests {
                             http::Response::builder()
                                 .status(200)
                                 .header(
-                                    crate::contract::NANOHOST_TRANSPORT_REVISION_HEADER,
-                                    crate::contract::NANOHOST_TRANSPORT_REVISION.trim(),
+                                    crate::contract::Contract::NANOHOST_TRANSPORT_REVISION_HEADER,
+                                    crate::contract::Contract::NANOHOST_TRANSPORT_REVISION.trim(),
                                 )
                                 .body(())
                                 .unwrap(),
@@ -4129,8 +4093,8 @@ mod tests {
                             http::Response::builder()
                                 .status(200)
                                 .header(
-                                    crate::contract::NANOHOST_TRANSPORT_REVISION_HEADER,
-                                    crate::contract::NANOHOST_TRANSPORT_REVISION.trim(),
+                                    crate::contract::Contract::NANOHOST_TRANSPORT_REVISION_HEADER,
+                                    crate::contract::Contract::NANOHOST_TRANSPORT_REVISION.trim(),
                                 )
                                 .body(())
                                 .unwrap(),

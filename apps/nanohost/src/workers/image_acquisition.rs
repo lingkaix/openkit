@@ -23,7 +23,7 @@ use oci_client::client::{ClientConfig, ClientProtocol};
 use oci_client::errors::OciDistributionError;
 use oci_client::manifest::{
     IMAGE_MANIFEST_LIST_MEDIA_TYPE, IMAGE_MANIFEST_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE,
-    OCI_IMAGE_MEDIA_TYPE, OciImageManifest, OciManifest,
+    OCI_IMAGE_MEDIA_TYPE, OciImageManifest,
 };
 use oci_client::secrets::RegistryAuth;
 use oci_client::{Client, Reference, RegistryOperation};
@@ -32,30 +32,30 @@ use tokio::io::AsyncWrite;
 
 use crate::exec_core::{AttemptHandle, AttemptWorkResult};
 use crate::exec_core::{ExecAbortReason, ExecCtx, ExecDeadline};
-#[cfg(test)]
-use crate::exec_core::{EpochCancelToken, OwnerBudget, SystemClock};
 use crate::exec_core::{DispositionKind, GuardedMutation, IssueResult, ValidateDecision};
 use crate::exec_core::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
 use crate::exec_core::ExecutorOutcome;
+#[cfg(test)]
 use crate::contract::IMAGE_ARCHIVE_MAX_BYTES;
 use crate::durable_store::{ImageStore, StoreError, StoreLineage};
 use crate::durable_store::{
-    ResolvedImport, SelectedPlatformManifest, import_projection_size, resolve_import_archive, select_host_platform_manifest, write_import_projection,
-    ARCHIVE_CHUNK_BYTES, AcquisitionError, DeadlineReader, ExecDeadlineReader,
-    ImageBackendImportError, ImageBackendImportOutcome, ImageBackendOps, ImageIoFailure,
-    ImageIoStage, OCI_DOCUMENT_MAX_BYTES, RETAINED_PARENT_ALIAS_REPOSITORY, TarHeader,
-    VerifiedArchive, VerifiedArchiveMember, copy_reader, digest_hex, ensure_before,
-    host_oci_platform, indexed_document_media_type, manifest_matches_descriptor, next_tar_header,
-    parse_image_manifest, read_archive_exact, read_bounded_tar_member,
-    read_member_stream, remaining_before, retained_parent_alias, seek_tar_padding, tar_octal,
-    tar_text, validate_digest, validated_descriptor_sizes, verify_descriptor_members,
-    verify_oci_archive, verify_oci_archive_before, verify_oci_archive_with_deadline,
-    verify_raw_import_names, verify_raw_import_names_before,
+    AcquisitionError, DeadlineReader, ImageBackendImportError, ImageBackendOps, ImageIoStage,
+    OciArchive,
 };
 #[cfg(test)]
-use crate::durable_store::{oci_manifest_digest, test_oci_archive};
+use crate::durable_store::{
+    ARCHIVE_CHUNK_BYTES, OCI_DOCUMENT_MAX_BYTES, host_oci_platform, next_tar_header,
+    parse_image_manifest, read_member_stream, retained_parent_alias, seek_tar_padding,
+    select_host_platform_manifest, verify_oci_archive, verify_oci_archive_before,
+    verify_raw_import_names_before,
+};
+#[cfg(test)]
+use crate::durable_store::{
+    ImageBackendImportOutcome, ResolvedImport, oci_manifest_digest, read_bounded_tar_member,
+    resolve_import_archive, test_oci_archive, verify_raw_import_names,
+};
 
-use crate::contract::{FailureResidue, HostImageObjectSpec, parse_image_spec};
+use crate::contract::{FailureResidue, HostImageObjectSpec};
 use crate::durable_store::PersistentVolumeStore;
 use crate::exec_core::StagedTempDir;
 
@@ -80,12 +80,6 @@ pub const EMPTY_BUILD_CONTEXT_DIGEST: &str =
 
 /// Hard wall-clock bound for one anonymous public-registry acquisition.
 const REGISTRY_MAX_TIME: Duration = Duration::from_secs(15 * 60);
-
-/// Hard in-memory raw-manifest bound before descriptor parsing.
-
-/// Maximum transfer and hashing chunk retained in memory.
-
-/// Fixed private Docker repository reserved for retained-parent resolver aliases.
 
 /// The only callers authorized to initiate acquisition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,7 +182,7 @@ impl ImageEffectRequest {
         }
         match &self.input {
             ImageEffectInput::Reference(reference) => {
-                if validate_digest(reference).is_ok() {
+                if OciArchive::validate_digest(reference).is_ok() {
                     return Ok(());
                 }
                 let parsed = Reference::try_from(reference.as_str())
@@ -199,7 +193,7 @@ impl ImageEffectRequest {
                 if parsed.tag().is_some() {
                     return Err(AcquisitionError::InvalidRegistryReference);
                 }
-                validate_digest(digest).map_err(|_| AcquisitionError::InvalidRegistryReference)
+                OciArchive::validate_digest(digest).map_err(|_| AcquisitionError::InvalidRegistryReference)
             }
             ImageEffectInput::Build {
                 context_digest,
@@ -306,7 +300,7 @@ impl RegistryAcquisition {
             .digest()
             .ok_or(AcquisitionError::InvalidRegistryReference)?
             .to_string();
-        validate_digest(&digest)?;
+        OciArchive::validate_digest(&digest)?;
         let host = parsed.registry();
         if reference.contains(['\r', '\n', '\0', '?', '#'])
             || parsed.tag().is_some()
@@ -399,7 +393,7 @@ impl RegistryAcquisition {
 
     /// Returns one registry reference for the same repository at `digest`.
     fn with_digest(&self, digest: &str) -> Result<Self, AcquisitionError> {
-        validate_digest(digest).map_err(|_| AcquisitionError::InvalidOciResult)?;
+        OciArchive::validate_digest(digest).map_err(|_| AcquisitionError::InvalidOciResult)?;
         let reference = format!(
             "{}/{}@{digest}",
             self.reference.registry(),
@@ -465,21 +459,21 @@ impl RegistryAcquisition {
                 archive,
             });
         }
-        let (os, architecture) = host_oci_platform()?;
-        let selected = select_host_platform_manifest(&raw_manifest, os, architecture)?;
+        let (os, architecture) = OciArchive::host_oci_platform()?;
+        let selected = OciArchive::select_host_platform_manifest(&raw_manifest, os, architecture)?;
         if selected.digest == self.digest {
             return Err(AcquisitionError::InvalidOciResult);
         }
         match store.read_verified(&selected.digest) {
             Ok(mut retained) => {
-                let verified = match verify_oci_archive(&mut retained, Some(&selected.digest)) {
+                let verified = match OciArchive::verify_oci_archive(&mut retained, Some(&selected.digest)) {
                     Ok(verified) => verified,
                     Err(error @ AcquisitionError::Io(_)) => {
                         return Err(error.at_io_stage(ImageIoStage::StoreRead));
                     }
                     Err(_) => return Err(AcquisitionError::InvalidOciResult),
                 };
-                let manifest_name = format!("blobs/sha256/{}", digest_hex(&selected.digest)?);
+                let manifest_name = format!("blobs/sha256/{}", OciArchive::digest_hex(&selected.digest)?);
                 let retained_size = verified
                     .members
                     .get(&manifest_name)
@@ -498,7 +492,7 @@ impl RegistryAcquisition {
         let child_manifest = child
             .fetch_verified_manifest(deadline, bearer_token)
             .await?;
-        manifest_matches_descriptor(&child_manifest, &selected.media_type, selected.size)?;
+        OciArchive::manifest_matches_descriptor(&child_manifest, &selected.media_type, selected.size)?;
         if pulled_document_kind(&child_manifest)? != DocumentKind::Image {
             return Err(AcquisitionError::InvalidOciResult);
         }
@@ -549,7 +543,7 @@ impl RegistryAcquisition {
     ) -> Result<File, AcquisitionError> {
         deadline.check().map_err(|_| AcquisitionError::Backend)?;
         self.verify_content(raw_manifest)?;
-        let manifest = parse_image_manifest(raw_manifest)?;
+        let manifest = OciArchive::parse_image_manifest(raw_manifest)?;
         let descriptor_sizes = prepare_registry_layout(self, raw_manifest, &manifest, staging_root)
             .map_err(|error| error.at_io_stage(ImageIoStage::Staging))?;
         let mut downloaded = BTreeSet::new();
@@ -558,7 +552,7 @@ impl RegistryAcquisition {
             if !downloaded.insert(descriptor.digest.clone()) {
                 continue;
             }
-            let stem = digest_hex(&descriptor.digest)?;
+            let stem = OciArchive::digest_hex(&descriptor.digest)?;
             let final_path = staging_root.join("blobs/sha256").join(stem);
             let partial_path = staging_root
                 .join("blobs/sha256")
@@ -690,7 +684,7 @@ async fn pull_manifest_bounded(
         return Err(AcquisitionError::UnsupportedManifest);
     }
     if let Some(length) = response.content_length()
-        && length > OCI_DOCUMENT_MAX_BYTES as u64
+        && length > OciArchive::DOCUMENT_MAX_BYTES as u64
     {
         return Err(AcquisitionError::InvalidOciResult);
     }
@@ -702,7 +696,7 @@ async fn pull_manifest_bounded(
             return Err(AcquisitionError::DigestMismatch);
         }
     }
-    let mut raw_manifest = Vec::with_capacity(OCI_DOCUMENT_MAX_BYTES);
+    let mut raw_manifest = Vec::with_capacity(OciArchive::DOCUMENT_MAX_BYTES);
     while let Some(chunk) = deadline
         .run_cancellable(response.chunk())
         .await
@@ -721,11 +715,11 @@ fn extend_manifest_bounded(
     manifest: &mut Vec<u8>,
     response_chunk: &[u8],
 ) -> Result<(), AcquisitionError> {
-    for chunk in response_chunk.chunks(ARCHIVE_CHUNK_BYTES) {
+    for chunk in response_chunk.chunks(OciArchive::CHUNK_BYTES) {
         if manifest
             .len()
             .checked_add(chunk.len())
-            .is_none_or(|length| length > OCI_DOCUMENT_MAX_BYTES)
+            .is_none_or(|length| length > OciArchive::DOCUMENT_MAX_BYTES)
         {
             return Err(AcquisitionError::InvalidOciResult);
         }
@@ -752,7 +746,7 @@ pub fn stage_registry_layout(
         return Err(AcquisitionError::InvalidOciResult);
     }
     let result = (|| {
-        let manifest = parse_image_manifest(raw_manifest)?;
+        let manifest = OciArchive::parse_image_manifest(raw_manifest)?;
         let expected = prepare_registry_layout(acquisition, raw_manifest, &manifest, staging_root)?;
         let mut supplied = BTreeMap::new();
         for (digest, bytes) in blobs {
@@ -773,7 +767,7 @@ pub fn stage_registry_layout(
                 return Err(AcquisitionError::InvalidOciResult);
             }
             write_new_private_file(
-                &staging_root.join("blobs/sha256").join(digest_hex(&digest)?),
+                &staging_root.join("blobs/sha256").join(OciArchive::digest_hex(&digest)?),
                 bytes,
             )?;
         }
@@ -804,7 +798,7 @@ enum StagedArchive {
 /// Returns the host OCI platform for a supported NanoHost target.
 /// Classifies a fetched document from its declared media type.
 fn pulled_document_kind(bytes: &[u8]) -> Result<DocumentKind, AcquisitionError> {
-    if bytes.is_empty() || bytes.len() > OCI_DOCUMENT_MAX_BYTES {
+    if bytes.is_empty() || bytes.len() > OciArchive::DOCUMENT_MAX_BYTES {
         return Err(AcquisitionError::InvalidOciResult);
     }
     let document: serde_json::Value =
@@ -833,7 +827,7 @@ fn prepare_registry_layout(
     staging_root: &Path,
 ) -> Result<BTreeMap<String, u64>, AcquisitionError> {
     acquisition.verify_content(raw_manifest)?;
-    let descriptor_sizes = validated_descriptor_sizes(manifest, raw_manifest.len() as u64)?;
+    let descriptor_sizes = OciArchive::validated_descriptor_sizes(manifest, raw_manifest.len() as u64)?;
     if descriptor_sizes.contains_key(&acquisition.digest) {
         return Err(AcquisitionError::InvalidOciResult);
     }
@@ -873,7 +867,7 @@ fn write_image_layout(
     write_new_private_file(
         &staging_root
             .join("blobs/sha256")
-            .join(digest_hex(manifest_digest)?),
+            .join(OciArchive::digest_hex(manifest_digest)?),
         raw_manifest,
     )?;
     Ok(())
@@ -940,7 +934,7 @@ impl AsyncWrite for BoundedBlobWriter {
         }
         let chunk = buffer
             .len()
-            .min(ARCHIVE_CHUNK_BYTES)
+            .min(OciArchive::CHUNK_BYTES)
             .min(usize::try_from(remaining).unwrap_or(usize::MAX));
         match Pin::new(&mut self.file).poll_write(context, &buffer[..chunk]) {
             Poll::Ready(Ok(written)) => {
@@ -1047,7 +1041,7 @@ impl BuildCapabilities {
         deadline: &ExecDeadline,
     ) -> Result<Self, AcquisitionError> {
         validate_owned_path(docker_socket)?;
-        let mut buildx = crate::exec_core::command_pgid("/usr/bin/docker");
+        let mut buildx = crate::exec_core::ExecCtx::command_pgid("/usr/bin/docker");
         buildx
             .args(["buildx", "version"])
             .env("DOCKER_HOST", format!("unix://{}", docker_socket.display()))
@@ -1060,7 +1054,7 @@ impl BuildCapabilities {
         let buildx_version =
             first_semver(&buildx_output).ok_or(AcquisitionError::UnsupportedBuildCapability)?;
 
-        let mut inspect = crate::exec_core::command_pgid("/usr/bin/docker");
+        let mut inspect = crate::exec_core::ExecCtx::command_pgid("/usr/bin/docker");
         inspect
             .args(["buildx", "inspect", "--bootstrap"])
             .env("DOCKER_HOST", format!("unix://{}", docker_socket.display()))
@@ -1134,7 +1128,7 @@ impl BuildPlan {
             .iter()
             .map(|reference| {
                 Ok((
-                    retained_parent_alias(&reference.digest)?,
+                    OciArchive::retained_parent_alias(&reference.digest)?,
                     reference.digest.clone(),
                 ))
             })
@@ -1252,7 +1246,7 @@ impl BuildPlan {
             let args = self.prepare_build_args_with_ctx(
                 ctx,
                 store,
-                IMAGE_ARCHIVE_MAX_BYTES,
+                crate::contract::Contract::IMAGE_ARCHIVE_MAX_BYTES,
                 mutated,
                 bind_retained_parent,
             )?;
@@ -1266,7 +1260,7 @@ impl BuildPlan {
                 self.policy_contents.as_bytes(),
             )?;
             ctx.check().map_err(|_| AcquisitionError::Backend)?;
-            let mut cmd = crate::exec_core::command_pgid(&self.program);
+            let mut cmd = crate::exec_core::ExecCtx::command_pgid(&self.program);
             cmd.args(&args)
                 .envs(self.env.iter().cloned())
                 .env_remove("BUILDX_BUILDER")
@@ -1320,7 +1314,7 @@ impl BuildPlan {
             &std::sync::atomic::AtomicBool,
         ) -> Result<(), AcquisitionError>,
     {
-        if max_bytes > IMAGE_ARCHIVE_MAX_BYTES {
+        if max_bytes > crate::contract::Contract::IMAGE_ARCHIVE_MAX_BYTES {
             return Err(AcquisitionError::InvalidBuildDefinition);
         }
         let deadline = ctx.deadline_at();
@@ -1358,7 +1352,7 @@ impl BuildPlan {
                         create_private_dir(&parents_root)?;
                     }
                     let archive_path =
-                        parents_root.join(format!("{}.oci.tar", digest_hex(&digest)?));
+                        parents_root.join(format!("{}.oci.tar", OciArchive::digest_hex(&digest)?));
                     let normalized = create_naming_neutral_oci_archive(
                         &mut archive,
                         &digest,
@@ -1367,7 +1361,7 @@ impl BuildPlan {
                         max_bytes,
                         deadline,
                     )?;
-                    let alias = retained_parent_alias(&digest)?;
+                    let alias = OciArchive::retained_parent_alias(&digest)?;
                     ctx.check().map_err(|_| AcquisitionError::Backend)?;
                     bind_retained_parent(&digest, &alias, normalized, ctx, mutated)?;
                     retained.insert(digest, Some(alias));
@@ -1424,7 +1418,7 @@ impl BuildPlan {
     where
         F: FnMut(&str, &str, File, Instant) -> Result<(), AcquisitionError>,
     {
-        if retained_parent_limit > IMAGE_ARCHIVE_MAX_BYTES {
+        if retained_parent_limit > crate::contract::Contract::IMAGE_ARCHIVE_MAX_BYTES {
             return Err(AcquisitionError::InvalidBuildDefinition);
         }
         let mut retained_archives = BTreeMap::<String, Option<File>>::new();
@@ -1433,7 +1427,7 @@ impl BuildPlan {
             if retained_archives.contains_key(&reference.digest) {
                 continue;
             }
-            ensure_before(deadline)?;
+            OciArchive::ensure_before(deadline)?;
             match store.read_verified_before(&reference.digest, deadline) {
                 Ok(archive) => {
                     retained_archive_bytes = retained_archive_bytes
@@ -1452,16 +1446,16 @@ impl BuildPlan {
         let mut retained = BTreeMap::<String, Option<String>>::new();
         let mut projected_bytes = 0_u64;
         for (digest, archive) in retained_archives {
-            ensure_before(deadline)?;
+            OciArchive::ensure_before(deadline)?;
             match archive {
                 Some(mut archive) => {
-                    ensure_before(deadline)?;
+                    OciArchive::ensure_before(deadline)?;
                     let parents_root = self.build_root.join("parents");
                     if !parents_root.exists() {
                         create_private_dir(&parents_root)?;
                     }
                     let archive_path =
-                        parents_root.join(format!("{}.oci.tar", digest_hex(&digest)?));
+                        parents_root.join(format!("{}.oci.tar", OciArchive::digest_hex(&digest)?));
                     let normalized = create_naming_neutral_oci_archive(
                         &mut archive,
                         &digest,
@@ -1470,7 +1464,7 @@ impl BuildPlan {
                         retained_parent_limit,
                         deadline,
                     )?;
-                    let alias = retained_parent_alias(&digest)?;
+                    let alias = OciArchive::retained_parent_alias(&digest)?;
                     bind_retained_parent(&digest, &alias, normalized, deadline)?;
                     retained.insert(digest, Some(alias));
                 }
@@ -1580,7 +1574,7 @@ fn validate_build_definition(
     }
     let dockerfile_lower = definition.dockerfile.to_ascii_lowercase();
     // The private resolver namespace is never authored Dockerfile content, including comments.
-    if dockerfile_lower.contains(RETAINED_PARENT_ALIAS_REPOSITORY) {
+    if dockerfile_lower.contains(OciArchive::RETAINED_PARENT_ALIAS_REPOSITORY) {
         return Err(AcquisitionError::InvalidBuildDefinition);
     }
     for forbidden in [
@@ -1735,7 +1729,7 @@ fn exact_from_references(
         let digest = parsed
             .digest()
             .ok_or(AcquisitionError::InvalidBuildDefinition)?;
-        validate_digest(digest)?;
+        OciArchive::validate_digest(digest)?;
         if reference.contains(['\r', '\n', '"']) || !declared_registries.contains(parsed.registry())
         {
             return Err(AcquisitionError::InvalidBuildDefinition);
@@ -1948,7 +1942,7 @@ fn bounded_command_output_with_deadline(
     deadline
         .check()
         .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
-    let output = read_bounded_regular_utf8(output_path, OCI_DOCUMENT_MAX_BYTES)
+    let output = read_bounded_regular_utf8(output_path, OciArchive::DOCUMENT_MAX_BYTES)
         .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
     deadline
         .check()
@@ -1969,10 +1963,10 @@ fn verify_oci_result_with_deadline(
     if size == 0 || size > output_limit || size > BUILD_MAX_OUTPUT_BYTES {
         return Err(AcquisitionError::InvalidOciResult);
     }
-    let metadata = read_bounded_regular_utf8(metadata_path, OCI_DOCUMENT_MAX_BYTES)?;
+    let metadata = read_bounded_regular_utf8(metadata_path, OciArchive::DOCUMENT_MAX_BYTES)?;
     let metadata_digest = json_string(&metadata, "containerimage.digest")
         .ok_or(AcquisitionError::InvalidOciResult)?;
-    validate_digest(&metadata_digest).map_err(|_| AcquisitionError::InvalidOciResult)?;
+    OciArchive::validate_digest(&metadata_digest).map_err(|_| AcquisitionError::InvalidOciResult)?;
     deadline.check().map_err(|_| AcquisitionError::Backend)?;
     let mut archive = OpenOptions::new()
         .read(true)
@@ -1982,7 +1976,7 @@ fn verify_oci_result_with_deadline(
         return Err(AcquisitionError::InvalidOciResult);
     }
     let verified =
-        verify_oci_archive_with_deadline(&mut archive, Some(&metadata_digest), deadline)?;
+        OciArchive::verify_oci_archive_with_deadline(&mut archive, Some(&metadata_digest), deadline)?;
     let digest = verified.digest;
     if digest != metadata_digest {
         return Err(AcquisitionError::InvalidOciResult);
@@ -2008,16 +2002,16 @@ fn verify_oci_result(
     layer_limit: u32,
     deadline: Instant,
 ) -> Result<VerifiedOciImage, AcquisitionError> {
-    ensure_before(deadline)?;
+    OciArchive::ensure_before(deadline)?;
     let size = fs::metadata(archive_path)?.len();
     if size == 0 || size > output_limit || size > BUILD_MAX_OUTPUT_BYTES {
         return Err(AcquisitionError::InvalidOciResult);
     }
     let metadata =
-        read_bounded_regular_utf8_before(metadata_path, OCI_DOCUMENT_MAX_BYTES, deadline)?;
+        read_bounded_regular_utf8_before(metadata_path, OciArchive::DOCUMENT_MAX_BYTES, deadline)?;
     let metadata_digest = json_string(&metadata, "containerimage.digest")
         .ok_or(AcquisitionError::InvalidOciResult)?;
-    validate_digest(&metadata_digest).map_err(|_| AcquisitionError::InvalidOciResult)?;
+    OciArchive::validate_digest(&metadata_digest).map_err(|_| AcquisitionError::InvalidOciResult)?;
     let mut archive = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -2025,7 +2019,7 @@ fn verify_oci_result(
     if !archive.metadata()?.is_file() {
         return Err(AcquisitionError::InvalidOciResult);
     }
-    let verified = verify_oci_archive_before(&mut archive, Some(&metadata_digest), deadline)?;
+    let verified = OciArchive::verify_oci_archive_before(&mut archive, Some(&metadata_digest), deadline)?;
     let digest = verified.digest;
     if digest != metadata_digest {
         return Err(AcquisitionError::InvalidOciResult);
@@ -2034,7 +2028,7 @@ fn verify_oci_result(
     if layers > layer_limit {
         return Err(AcquisitionError::InvalidOciResult);
     }
-    ensure_before(deadline)?;
+    OciArchive::ensure_before(deadline)?;
     Ok(VerifiedOciImage {
         digest,
         archive,
@@ -2054,11 +2048,11 @@ fn create_naming_neutral_oci_archive<R: Read + Seek>(
     aggregate_limit: u64,
     deadline: Instant,
 ) -> Result<File, AcquisitionError> {
-    if aggregate_limit > IMAGE_ARCHIVE_MAX_BYTES {
+    if aggregate_limit > crate::contract::Contract::IMAGE_ARCHIVE_MAX_BYTES {
         return Err(AcquisitionError::InvalidBuildDefinition);
     }
-    let verified = verify_oci_archive_before(archive, Some(expected_digest), deadline)?;
-    ensure_before(deadline)?;
+    let verified = OciArchive::verify_oci_archive_before(archive, Some(expected_digest), deadline)?;
+    OciArchive::ensure_before(deadline)?;
     let mut output = OpenOptions::new()
         .create_new(true)
         .read(true)
@@ -2069,7 +2063,7 @@ fn create_naming_neutral_oci_archive<R: Read + Seek>(
     let layout_bytes = b"{\"imageLayoutVersion\":\"1.0.0\"}\n";
     let manifest = verified
         .members
-        .get(&format!("blobs/sha256/{}", digest_hex(&verified.digest)?))
+        .get(&format!("blobs/sha256/{}", OciArchive::digest_hex(&verified.digest)?))
         .ok_or(AcquisitionError::InvalidOciResult)?;
     let index = format!(
         "{{\"schemaVersion\":2,\"manifests\":[{{\"mediaType\":{},\"digest\":{},\"size\":{}}}]}}\n",
@@ -2103,7 +2097,7 @@ fn create_naming_neutral_oci_archive<R: Read + Seek>(
     let mut compatibility_manifest_seen = false;
     let mut bounded_archive = DeadlineReader::new(archive, deadline);
     bounded_archive.seek(SeekFrom::Start(0))?;
-    while let Some(header) = next_tar_header(&mut bounded_archive)? {
+    while let Some(header) = OciArchive::next_tar_header(&mut bounded_archive)? {
         if let Some(expected) = verified.members.get(&header.name) {
             if !remaining.remove(&header.name) || !header.regular || header.size != expected.size {
                 return Err(AcquisitionError::InvalidOciResult);
@@ -2117,7 +2111,7 @@ fn create_naming_neutral_oci_archive<R: Read + Seek>(
                 deadline,
             )?;
             let mut hasher = Sha256::new();
-            read_member_stream(&mut bounded_archive, header.size, |chunk| {
+            OciArchive::read_member_stream(&mut bounded_archive, header.size, |chunk| {
                 hasher.update(chunk);
                 write_projected_bytes(
                     &mut output,
@@ -2140,14 +2134,14 @@ fn create_naming_neutral_oci_archive<R: Read + Seek>(
         } else {
             match header.name.as_str() {
                 "oci-layout" => {
-                    if layout_seen || !header.regular || header.size > OCI_DOCUMENT_MAX_BYTES as u64
+                    if layout_seen || !header.regular || header.size > OciArchive::DOCUMENT_MAX_BYTES as u64
                     {
                         return Err(AcquisitionError::InvalidOciResult);
                     }
                     layout_seen = true;
                 }
                 "index.json" => {
-                    if index_seen || !header.regular || header.size > OCI_DOCUMENT_MAX_BYTES as u64
+                    if index_seen || !header.regular || header.size > OciArchive::DOCUMENT_MAX_BYTES as u64
                     {
                         return Err(AcquisitionError::InvalidOciResult);
                     }
@@ -2168,7 +2162,7 @@ fn create_naming_neutral_oci_archive<R: Read + Seek>(
                 "manifest.json" => {
                     if compatibility_manifest_seen
                         || !header.regular
-                        || header.size > OCI_DOCUMENT_MAX_BYTES as u64
+                        || header.size > OciArchive::DOCUMENT_MAX_BYTES as u64
                     {
                         return Err(AcquisitionError::InvalidOciResult);
                     }
@@ -2176,9 +2170,9 @@ fn create_naming_neutral_oci_archive<R: Read + Seek>(
                 }
                 _ => return Err(AcquisitionError::InvalidOciResult),
             }
-            read_member_stream(&mut bounded_archive, header.size, |_| Ok(()))?;
+            OciArchive::read_member_stream(&mut bounded_archive, header.size, |_| Ok(()))?;
         }
-        seek_tar_padding(&mut bounded_archive, header.size)?;
+        OciArchive::seek_tar_padding(&mut bounded_archive, header.size)?;
     }
     if !layout_seen || !index_seen || !remaining.is_empty() {
         return Err(AcquisitionError::InvalidOciResult);
@@ -2192,7 +2186,7 @@ fn create_naming_neutral_oci_archive<R: Read + Seek>(
     )?;
     output.sync_all()?;
     output.seek(SeekFrom::Start(0))?;
-    let normalized = verify_oci_archive_before(&mut output, Some(expected_digest), deadline)?;
+    let normalized = OciArchive::verify_oci_archive_before(&mut output, Some(expected_digest), deadline)?;
     if normalized.manifest_media_type != verified.manifest_media_type
         || normalized.config_digest != verified.config_digest
         || normalized.members != verified.members
@@ -2200,7 +2194,7 @@ fn create_naming_neutral_oci_archive<R: Read + Seek>(
     {
         return Err(AcquisitionError::InvalidOciResult);
     }
-    verify_raw_import_names_before(&mut output, deadline)?;
+    OciArchive::verify_raw_import_names_before(&mut output, deadline)?;
     bounded_archive.seek(SeekFrom::Start(0))?;
     output.seek(SeekFrom::Start(0))?;
     Ok(output)
@@ -2272,7 +2266,7 @@ fn write_projected_bytes(
     aggregate_limit: u64,
     deadline: Instant,
 ) -> Result<(), AcquisitionError> {
-    ensure_before(deadline)?;
+    OciArchive::ensure_before(deadline)?;
     *projected_bytes = projected_bytes
         .checked_add(contents.len() as u64)
         .filter(|total| *total <= aggregate_limit)
@@ -2310,7 +2304,7 @@ impl BuildInputFetcher for H2BuildInputFetcher {
         let authority = self.authority.clone();
         let mut sender = self.sender.clone();
         Box::pin(async move {
-            crate::session::fetch_object_build_input_with_ctx(
+            crate::session::EstablishedOuterSession::fetch_object_build_input(
                 ctx,
                 &authority,
                 &mut sender,
@@ -2332,6 +2326,41 @@ pub struct ImageWorkerDeps {
     pub epoch_root: PathBuf,
     pub run_root: PathBuf,
     pub build_input_fetcher: Option<Arc<dyn BuildInputFetcher>>,
+}
+
+impl ImageWorkerDeps {
+    pub fn for_session(
+        image_store: ImageStore,
+        image_backend: Arc<dyn ImageBackendOps>,
+        persistent_volumes: PersistentVolumeStore,
+        epoch_root: PathBuf,
+        run_root: PathBuf,
+        h2_endpoint: Option<(&str, &h2::client::SendRequest<Bytes>)>,
+    ) -> Self {
+        let build_input_fetcher = h2_endpoint.map(|(auth, tx)| {
+            Arc::new(H2BuildInputFetcher {
+                authority: auth.to_owned(),
+                sender: tx.clone(),
+            }) as Arc<dyn BuildInputFetcher>
+        });
+        Self {
+            image_store,
+            image_backend,
+            persistent_volumes,
+            epoch_root,
+            run_root,
+            build_input_fetcher,
+        }
+    }
+
+    pub async fn run_attempt(
+        self,
+        grant: AttemptGrant,
+        loans: AttemptLoans,
+        handle: AttemptHandle,
+    ) -> AttemptWorkResult {
+        run_image_attempt(self, grant, loans, handle).await
+    }
 }
 
 fn image_returns_from_loans(loans: AttemptLoans) -> AttemptReturns {
@@ -2425,7 +2454,7 @@ pub async fn run_image_acquire_attempt(
     handle: AttemptHandle,
 ) -> AttemptWorkResult {
     let returns = image_returns_from_loans(loans);
-    let image_reference = match parse_image_spec(&grant.spec) {
+    let image_reference = match crate::contract::Contract::parse_image_spec(&grant.spec) {
         Ok(HostImageObjectSpec::Acquire { image_reference }) => image_reference,
         Ok(_) => {
             return AttemptWorkResult {
@@ -2754,7 +2783,7 @@ pub async fn run_image_build_attempt(
         layer_limit,
         output_limit_bytes,
         time_limit_seconds,
-    ) = match parse_image_spec(&grant.spec) {
+    ) = match crate::contract::Contract::parse_image_spec(&grant.spec) {
         Ok(HostImageObjectSpec::Build {
             context_ref,
             context_digest,
@@ -3225,7 +3254,7 @@ pub async fn run_image_inspect_attempt(
     handle: AttemptHandle,
 ) -> AttemptWorkResult {
     let returns = image_returns_from_loans(loans);
-    let image_digest = match parse_image_spec(&grant.spec) {
+    let image_digest = match crate::contract::Contract::parse_image_spec(&grant.spec) {
         Ok(HostImageObjectSpec::Inspect { image_digest }) => image_digest,
         Ok(_) => {
             return AttemptWorkResult {
@@ -3309,7 +3338,7 @@ pub async fn run_image_attempt(
     loans: AttemptLoans,
     handle: AttemptHandle,
 ) -> AttemptWorkResult {
-    match parse_image_spec(&grant.spec) {
+    match crate::contract::Contract::parse_image_spec(&grant.spec) {
         Ok(HostImageObjectSpec::Acquire { .. }) => {
             run_image_acquire_attempt(deps, grant, loans, handle).await
         }
@@ -3339,11 +3368,11 @@ fn archive_registry_layout(
     descriptor_sizes: &BTreeMap<String, u64>,
 ) -> Result<File, AcquisitionError> {
     let mut members = vec!["oci-layout".to_string(), "index.json".to_string()];
-    members.push(format!("blobs/sha256/{}", digest_hex(manifest_digest)?));
+    members.push(format!("blobs/sha256/{}", OciArchive::digest_hex(manifest_digest)?));
     members.extend(
         descriptor_sizes
             .keys()
-            .map(|digest| digest_hex(digest).map(|stem| format!("blobs/sha256/{stem}")))
+            .map(|digest| OciArchive::digest_hex(digest).map(|stem| format!("blobs/sha256/{stem}")))
             .collect::<Result<Vec<_>, _>>()?,
     );
     let archive_path = staging_root.join("result.oci.tar");
@@ -3365,7 +3394,7 @@ fn archive_registry_layout(
     }
     archive_size = archive_size
         .checked_add(1024)
-        .filter(|size| *size <= IMAGE_ARCHIVE_MAX_BYTES)
+        .filter(|size| *size <= crate::contract::Contract::IMAGE_ARCHIVE_MAX_BYTES)
         .ok_or(AcquisitionError::InvalidOciResult)?;
     archive.write_all(&[0_u8; 1024])?;
     archive.sync_all()?;
@@ -3383,7 +3412,7 @@ fn archived_layout_digest(
 ) -> Result<String, AcquisitionError> {
     let mut archive = archive_registry_layout(staging_root, manifest_digest, descriptor_sizes)?;
     fs::remove_file(staging_root.join("result.oci.tar"))?;
-    verify_oci_archive(&mut archive, None).map(|verified| verified.digest)
+    OciArchive::verify_oci_archive(&mut archive, None).map(|verified| verified.digest)
 }
 
 /// Appends one regular file to a deterministic ustar archive in bounded chunks.
@@ -3411,11 +3440,11 @@ fn append_tar_file(
         .ok_or(AcquisitionError::InvalidOciResult)?;
     *archive_size = archive_size
         .checked_add(required)
-        .filter(|size| *size <= IMAGE_ARCHIVE_MAX_BYTES)
+        .filter(|size| *size <= crate::contract::Contract::IMAGE_ARCHIVE_MAX_BYTES)
         .ok_or(AcquisitionError::InvalidOciResult)?;
     let header = regular_tar_header(name, contents_len)?;
     archive.write_all(&header)?;
-    let copied = copy_reader(&mut source, archive, contents_len)?;
+    let copied = OciArchive::copy_reader(&mut source, archive, contents_len)?;
     if copied != contents_len {
         return Err(AcquisitionError::InvalidOciResult);
     }
@@ -3486,14 +3515,14 @@ fn read_bounded_regular_utf8_before(
     limit: usize,
     deadline: Instant,
 ) -> Result<String, AcquisitionError> {
-    ensure_before(deadline)?;
+    OciArchive::ensure_before(deadline)?;
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
-    ensure_before(deadline)?;
+    OciArchive::ensure_before(deadline)?;
     let metadata = file.metadata()?;
-    ensure_before(deadline)?;
+    OciArchive::ensure_before(deadline)?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > limit as u64 {
         return Err(AcquisitionError::InvalidOciResult);
     }
@@ -3529,6 +3558,7 @@ struct RegistryFixture {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_types)]
 static REGISTRY_FIXTURE: std::sync::Mutex<Option<RegistryFixture>> = std::sync::Mutex::new(None);
 
 /// Installs manifest and blob bytes for one acquisition test.
@@ -3638,6 +3668,7 @@ fn json_string(input: &str, key: &str) -> Option<String> {
 mod fixtures;
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs::{self, File};
@@ -6351,6 +6382,7 @@ mod tests {
 
     struct FakeImageBackend {
         socket: PathBuf,
+        #[allow(clippy::type_complexity)]
         import_result: std::sync::Mutex<
             Box<
                 dyn FnMut(
@@ -6465,7 +6497,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::Ordering;
         use crate::exec_core::{AttemptRuntime, LaneConfig, SpawnOutcome};
-        use crate::exec_core::{AttemptLoans, AttemptResidue};
+        use crate::exec_core::AttemptResidue;
         use crate::exec_core::ExecutorOutcome;
         use crate::durable_store::PersistentVolumeStore;
 
@@ -6558,7 +6590,7 @@ mod tests {
     async fn l4b_image_build_and_inspect_workers_refuse_pre_contact_without_residue() {
         use std::sync::Arc;
         use crate::exec_core::{AttemptRuntime, LaneConfig, SpawnOutcome};
-        use crate::exec_core::{AttemptLoans, AttemptResidue};
+        use crate::exec_core::AttemptResidue;
         use crate::exec_core::ExecutorOutcome;
         use crate::contract::FailureResidue;
         use crate::durable_store::PersistentVolumeStore;

@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::epoch_runtime::{EpochCoordinator, EpochPlan};
-use crate::epoch_runtime;
 use crate::tests::loopback_session_inputs;
 
 static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);

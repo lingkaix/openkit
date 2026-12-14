@@ -10,34 +10,28 @@ mod workspace_collect;
 #[cfg(test)]
 mod fixtures;
 
+pub(crate) use file_transfer::{TransferExportWorkerDeps, TransferImportWorkerDeps};
+#[cfg(test)]
 pub(crate) use file_transfer::{
-    H2TransferExportUploader, H2TransferImportFetcher, OpenShellTransferClient, ProvedSandbox,
-    ProviderPublisher, SandboxTransferClient, TransferExecError, TransferExportUploader,
-    TransferExportWorkerDeps, TransferImportFetcher, TransferImportWorkerDeps,
-    prove_sandbox_with_ctx, run_transfer_export_attempt, run_transfer_import_attempt,
+    H2TransferImportFetcher, OpenShellTransferClient, SandboxTransferClient, TransferImportFetcher,
+    prove_sandbox_with_ctx, run_transfer_import_attempt,
 };
+
+pub(crate) use image_acquisition::ImageWorkerDeps;
+#[cfg(test)]
 pub(crate) use image_acquisition::{
-    AcquisitionTrigger, BUILD_MAX_LAYERS, BUILD_MAX_OUTPUT_BYTES, BUILD_MAX_TIME,
-    BuildCapabilities, BuildDefinition, BuildInputFetcher, BuildPlan, EMPTY_BUILD_CONTEXT_DIGEST,
-    EMPTY_BUILD_CONTEXT_REF, H2BuildInputFetcher, ImageEffectEvidence, ImageEffectRequest,
-    ImageWorkerDeps, RegistryAcquisition,
-    VerifiedOciImage, run_image_acquire_attempt,
-    run_image_attempt, run_image_build_attempt, run_image_inspect_attempt,
-    stage_registry_layout, 
+    BuildDefinition, BuildPlan, EMPTY_BUILD_CONTEXT_DIGEST, EMPTY_BUILD_CONTEXT_REF,
+    ImageEffectRequest,
 };
+
+pub(crate) use sandbox_worker::{ControlPublicationMsg, OwnerControlBridge, SandboxWorkerDeps};
+#[cfg(test)]
 pub(crate) use sandbox_worker::{
-    ControlPublicationMsg, OwnerControlBridge, SandboxWorkerDeps, build_sandbox_worker_deps,
-    canonical_create_input, finish_effect_observation,
-    handle_owner_control_msg, parse_sandbox_environment, parse_storage_attachment,
-    run_sandbox_start_attempt, run_sandbox_stop_attempt, start_effect_observation,
-    storage_targets_allowed, stopped_writer_projection,
+    build_sandbox_worker_deps, parse_sandbox_environment, parse_storage_attachment,
+    stopped_writer_projection, storage_targets_allowed,
 };
-pub(crate) use workspace_collect::{
-    CollectCandidateUploader, CollectChecksFetcher, H2CollectCandidateUploader,
-    H2CollectChecksFetcher, TransferCollectWorkerDeps,
-    execute_collect_direct_with_ctx, pinned_git, run_transfer_collect_attempt,
-    verify_host_git, verify_host_git_with_ctx,
-};
+
+pub(crate) use workspace_collect::TransferCollectWorkerDeps;
 
 #[cfg(test)]
 pub(crate) use fixtures::execute_collect;

@@ -50,6 +50,7 @@ pub struct SlotPairPaths {
 
 /// Result of runtime credential selection at connection time.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub enum SelectedCredential {
     /// Exactly one usable slot's material for presentation on the next attempt.
     Usable {
@@ -68,6 +69,7 @@ pub enum SelectedCredential {
 
 /// Result of runtime credential selection at connection time using `SecretBuf` custody (D8).
 #[derive(Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub enum SelectedSecretCredential {
     /// Exactly one usable slot's material; secret stays in `SecretBuf` until final delivery.
     Usable {
@@ -118,6 +120,31 @@ struct UsableSlotMaterial {
 /// Reads both declared slots and returns only the usable higher-generation
 /// credential inside `SecretBuf` (D8). Unselected or mismatched slot secrets are
 /// synchronously zeroed on drop.
+impl SlotPairPaths {
+    pub fn select_usable_secret(
+        &self,
+        context: &CredentialSelectionContext,
+    ) -> Option<(CredentialSlot, String, SecretBuf)> {
+        match select_usable_credential_secret(self, context) {
+            SelectedSecretCredential::Empty => None,
+            SelectedSecretCredential::Usable {
+                slot,
+                token_id,
+                secret,
+                ..
+            } => Some((slot, token_id, secret)),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn select_usable_credential_secret(
+        &self,
+        context: &CredentialSelectionContext,
+    ) -> SelectedSecretCredential {
+        select_usable_credential_secret(self, context)
+    }
+}
+
 pub fn select_usable_credential_secret(
     paths: &SlotPairPaths,
     context: &CredentialSelectionContext,
@@ -361,6 +388,7 @@ fn parse_companion_metadata(contents: &str) -> Option<CompanionMetadata> {
 
 /// Material written once into a named execution-host credential slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct SlotWriteMaterial {
     /// Durable Token id recorded in companion metadata.
     pub token_id: String,
@@ -391,6 +419,7 @@ impl std::error::Error for SlotWriteError {}
 
 /// Material written once into a named execution-host credential slot under `SecretBuf` custody (D8).
 #[derive(Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct SlotSecretWriteMaterial {
     /// Durable Token id recorded in companion metadata.
     pub token_id: String,
@@ -411,6 +440,7 @@ pub struct SlotSecretWriteMaterial {
 /// `SecretBuf` and dropping `SealedSecret` immediately after writing), and schedules each
 /// `StagedTempDir` on `cleanup_handle` off-loop when running inside an attempt (or removes
 /// them synchronously when `cleanup_handle` is `None`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn write_credential_slot_secret(
     paths: &SlotPairPaths,
     slot: CredentialSlot,
@@ -504,6 +534,7 @@ pub fn write_credential_slot_secret(
 }
 
 #[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn cleanup_stage_dirs(
     stages: Vec<StagedTempDir>,
     cleanup_handle: Option<&AttemptHandle>,
@@ -557,6 +588,7 @@ fn write_credential_slot(
 /// treats that slot as unusable. Failure to remove the old companion happens
 /// before the secret is touched.
 #[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn publish_staged_pair(
     paths: &SlotPairPaths,
     secret_path: &Path,
@@ -593,16 +625,19 @@ fn publish_staged_pair(
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn before_companion_invalidation() {
     #[cfg(all(test, unix))]
     tests::before_companion_invalidation();
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn between_pair_publication() {
     #[cfg(all(test, unix))]
     tests::between_pair_publication();
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn companion_publication_rejected() -> bool {
     #[cfg(all(test, unix))]
     {
@@ -615,6 +650,7 @@ fn companion_publication_rejected() -> bool {
 }
 
 /// Removes one published slot file. Absence is success; any other error is returned.
+#[cfg_attr(not(test), allow(dead_code))]
 fn remove_published_file(path: &Path) -> Result<(), SlotWriteError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -630,6 +666,7 @@ fn remove_published_file(path: &Path) -> Result<(), SlotWriteError> {
 /// This is the same durable NanoHost directory as the rebuild-fence marker. The
 /// slot lock lives here so selection does not need to create a file beside the
 /// credential sink, which may be a read-only facility or bind mount.
+#[allow(dead_code)]
 const NANOHOST_STATE_DIRECTORY: &str = "/var/lib/openkit/nanohost";
 
 /// Stable lock file name. The file is created once and never replaced or removed.
@@ -726,12 +763,14 @@ impl Drop for SlotPairLock {
 /// A mode-`0600` file staged inside an owner-private `StagedTempDir` that becomes the
 /// destination only after [`StagedSlotFile::publish`].
 #[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))]
 struct StagedSlotFile {
     dir: StagedTempDir,
     file_name: String,
 }
 
 #[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))]
 impl StagedSlotFile {
     fn publish(&mut self, path: &Path) -> Result<(), String> {
         self.dir
@@ -750,6 +789,7 @@ impl StagedSlotFile {
 /// An existing inode is not truncated in place, so a permissive mode cannot
 /// observe the new bytes before the mode is `0600`.
 #[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn stage_mode_0600_bytes(path: &Path, bytes: &[u8]) -> Result<StagedSlotFile, String> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -786,6 +826,7 @@ fn stage_mode_0600_bytes(path: &Path, bytes: &[u8]) -> Result<StagedSlotFile, St
 /// # Errors
 ///
 /// Returns [`SlotWriteError`] when an existing path cannot be removed.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn clear_credential_slot(
     paths: &SlotPairPaths,
     slot: CredentialSlot,
@@ -805,6 +846,11 @@ pub fn clear_credential_slot(
 mod fixtures;
 
 #[cfg(all(test, unix))]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::bool_assert_comparison
+)]
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};

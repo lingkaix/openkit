@@ -24,10 +24,9 @@ use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::{net::UnixStream, task::JoinHandle};
 
-use crate::exec_core::{Clock, EpochCancelToken, ExecCtx, ExecDeadline, OwnerBudget};
+use crate::exec_core::{Clock, EpochCancelToken, ExecCtx, ExecDeadline};
 #[cfg(test)]
-use crate::exec_core::SystemClock;
-
+use crate::exec_core::OwnerBudget;
 const STARTUP_OWNER: &str = "gateway-bootstrap";
 const OBSERVATION_BOUND: Duration = Duration::from_secs(100);
 const CREATE_BOUND: usize = 2 * 1024 * 1024;
@@ -91,8 +90,8 @@ impl State {
         {
             return ctx.as_deadline().clone();
         }
-        ExecDeadline::from_budget(
-            OwnerBudget::new(OBSERVATION_BOUND.as_millis() as u64, None, None),
+        ExecDeadline::from_ms(
+            OBSERVATION_BOUND.as_millis() as u64,
             Arc::clone(&self.clock),
             self.epoch.clone(),
         )
@@ -214,7 +213,7 @@ impl DockerIngress {
         let serve_state = state.clone();
         let upstream = Arc::new(upstream.to_path_buf());
         let listener = tokio::net::UnixListener::from_std(listener)?;
-        let job = crate::exec_core::spawn_epoch_standing_task(
+        let job = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
             "docker_ingress_listener",
             async move {
                 let _mark_dead = MarkListenerDead(listener_live);
@@ -225,7 +224,7 @@ impl DockerIngress {
                             let Ok((peer, _)) = peer else { break };
                             let state = serve_state.clone();
                             let upstream = upstream.clone();
-                            crate::exec_core::spawn_in_join_set(&mut jobs, async move {
+                            crate::exec_core::AttemptRuntime::spawn_in_join_set(&mut jobs, async move {
                                 let service = service_fn(|request| {
                                     relay(request, state.clone(), upstream.clone())
                                 });
@@ -375,7 +374,7 @@ fn docker_name(name: &str) -> bool {
 }
 
 pub(super) fn container_id(value: &str) -> bool {
-    crate::contract::hex_id(value)
+    crate::contract::Contract::hex_id(value)
 }
 
 /// A forwarded mutation without a complete daemon observation leaves a sticky uncertainty.
@@ -808,7 +807,7 @@ async fn relay_inner(
         let (mut sender, connection) = http1::handshake(TokioIo::new(socket))
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        crate::exec_core::spawn_epoch_standing_task("docker_ingress_http1", connection);
+        crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("docker_ingress_http1", connection);
         // H-P4: forward boundary is the first possible send; recheck immediately before send_request.
         if deadline_for_dispatch.check().is_err() {
             return Err(StatusCode::GATEWAY_TIMEOUT);
@@ -851,7 +850,7 @@ async fn relay_inner(
     };
     // A locally cancelled Gateway response cannot cancel a forwarded mutation observation;
     // termination follows only the bound `ExecCtx` / Epoch deadline.
-    crate::exec_core::spawn_epoch_standing_task(
+    crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
         "docker_ingress_dispatch",
         async move { observation_deadline.run_cancellable(dispatch).await },
     )
@@ -899,8 +898,8 @@ fn pinned_startup_pull(query: &str) -> bool {
         }
     }
     let pins = [
-        crate::contract::supervisor_image(),
-        crate::contract::sandbox_runtime_image(),
+        crate::contract::Contract::supervisor_image(),
+        crate::contract::Contract::sandbox_runtime_image(),
     ];
     image.is_some_and(|name| pins.iter().flatten().any(|pin| pin == &name))
 }

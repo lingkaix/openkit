@@ -24,10 +24,7 @@ use super::kernel::ExactStopProof;
 use super::fixtures::ReconnectGateHook;
 #[cfg(test)]
 use super::kernel::{HostKernel, KernelAction, KernelEvent};
-use crate::contract::{
-    HostObjectAbsenceProof, HostSandboxObjectSpec, PERSISTENT_VOLUME_ROOT,
-    StorageAttachmentRequest, hex_id, is_incarnation, is_physical_epoch,
-};
+use crate::contract::{HostObjectAbsenceProof, HostSandboxObjectSpec, StorageAttachmentRequest};
 #[cfg(test)]
 use crate::contract::receipt_binding;
 
@@ -220,7 +217,9 @@ impl CreateOutcome {
     fn is_valid(&self) -> bool {
         match self {
             Self::Created { outcome_digest } | Self::EffectFailed { outcome_digest, .. } => {
-                outcome_digest.strip_prefix("sha256:").is_some_and(hex_id)
+                outcome_digest
+                    .strip_prefix("sha256:")
+                    .is_some_and(crate::contract::Contract::hex_id)
             }
         }
     }
@@ -298,7 +297,7 @@ impl ReceiptStore {
     ) -> io::Result<Self> {
         Self::open(
             Path::new(ROOT),
-            Path::new(PERSISTENT_VOLUME_ROOT),
+            Path::new(crate::contract::Contract::PERSISTENT_VOLUME_ROOT),
             rebuild_marker,
             context,
             epoch,
@@ -312,7 +311,7 @@ impl ReceiptStore {
         context: &CredentialSelectionContext,
         epoch: &str,
     ) -> io::Result<Self> {
-        if !is_physical_epoch(epoch) {
+        if !crate::contract::Contract::is_physical_epoch(epoch) {
             return Err(invalid());
         }
         match DirBuilder::new().mode(0o700).create(root) {
@@ -344,14 +343,14 @@ impl ReceiptStore {
                 if identity.schema_version == 1
                     && identity.identity_id == context.identity_id
                     && identity.deployment_id == context.deployment_id
-                    && hex_id(&identity.store_instance_id)
-                    && is_physical_epoch(
+                    && crate::contract::Contract::hex_id(&identity.store_instance_id)
+                    && crate::contract::Contract::is_physical_epoch(
                         &identity.current_physical_epoch,
                     )
                     && identity
                         .retired_in_current_epoch
                         .iter()
-                        .all(|key| hex_id(key)) =>
+                        .all(|key| crate::contract::Contract::hex_id(key)) =>
             {
                 identity
             }
@@ -431,7 +430,7 @@ impl ReceiptStore {
     ) -> io::Result<CreateAdmission> {
         self.check_identity()?;
         if origin_epoch != self.identity.current_physical_epoch
-            || !hex_id(request_id)
+            || !crate::contract::Contract::hex_id(request_id)
             || create_request_id(input).as_deref() != Some(request_id)
             || self.identity.retired_in_current_epoch.contains(request_id)
             || !is_missing(&self.staging_path(request_id))?
@@ -458,7 +457,7 @@ impl ReceiptStore {
         // A conflicting tuple of current IDs can settle only as a typed no-effect refusal.
         // Non-Core identities cannot even enter the receipt store.
         for key in ["incarnationId", "sandboxId", "backendSessionId"] {
-            if !is_incarnation(required_id(input, key)?) {
+            if !crate::contract::Contract::is_incarnation(required_id(input, key)?) {
                 return Err(invalid());
             }
         }
@@ -500,9 +499,9 @@ impl ReceiptStore {
                 storage_ref,
                 attachment_generation,
             } => {
-                if !hex_id(request_id)
+                if !crate::contract::Contract::hex_id(request_id)
                     || !valid_id(attempt_id)
-                    || !is_incarnation(sandbox_id)
+                    || !crate::contract::Contract::is_incarnation(sandbox_id)
                     || !valid_id(storage_ref)
                     || !(1..=9_007_199_254_740_991).contains(attachment_generation)
                     || self.identity.retired_in_current_epoch.contains(request_id)
@@ -558,8 +557,8 @@ impl ReceiptStore {
                 sandbox_id,
                 incarnation_id,
             } => {
-                if !hex_id(delete_request_id)
-                    || !is_incarnation(sandbox_id)
+                if !crate::contract::Contract::hex_id(delete_request_id)
+                    || !crate::contract::Contract::is_incarnation(sandbox_id)
                     || sandbox_id != incarnation_id
                     || self
                         .identity
@@ -693,7 +692,7 @@ impl ReceiptStore {
                     outcome_digest,
                 },
             ) => {
-                if !hex_id(delete_request_id)
+                if !crate::contract::Contract::hex_id(delete_request_id)
                     || !valid_id(&storage_ref)
                     || !(1..=9_007_199_254_740_991).contains(&attachment_generation)
                     || self
@@ -769,7 +768,7 @@ impl ReceiptStore {
         attachment_generation: u64,
         outcome: CreateOutcome,
     ) -> Result<(), String> {
-        if !hex_id(request_id)
+        if !crate::contract::Contract::hex_id(request_id)
             || !outcome.is_valid()
             || self.identity.retired_in_current_epoch.contains(request_id)
             || !matches!(is_missing(&self.staging_path(request_id)), Ok(true))
@@ -804,7 +803,7 @@ impl ReceiptStore {
                 delete_request_id, ..
             } => delete_request_id.as_str(),
         };
-        if !hex_id(request_id) {
+        if !crate::contract::Contract::hex_id(request_id) {
             return Err("receipt readback key invalid".to_owned());
         }
         if !matches!(is_missing(&self.staging_path(request_id)), Ok(true)) {
@@ -887,6 +886,7 @@ impl ReceiptStore {
     }
 
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     /// Commits durable Stop retirement admission keyed by original tuple before mutation (r07, G5).
     fn admit_stop(
         &mut self,
@@ -900,8 +900,8 @@ impl ReceiptStore {
     ) -> io::Result<StopAdmission> {
         self.check_identity()?;
         if origin_epoch != self.identity.current_physical_epoch
-            || !hex_id(request_id)
-            || !is_incarnation(sandbox_id)
+            || !crate::contract::Contract::hex_id(request_id)
+            || !crate::contract::Contract::is_incarnation(sandbox_id)
             || sandbox_id != incarnation_id
             || !valid_id(storage_ref)
             || !(1..=9_007_199_254_740_991).contains(&attachment_generation)
@@ -1035,7 +1035,7 @@ impl ReceiptStore {
 
     #[cfg(test)]
     fn lookup(&self, key: &str) -> (&'static str, Option<ReceiptRecord>) {
-        if !hex_id(key) || !matches!(is_missing(&self.staging_path(key)), Ok(true)) {
+        if !crate::contract::Contract::hex_id(key) || !matches!(is_missing(&self.staging_path(key)), Ok(true)) {
             return ("unknown", None);
         }
         if self.identity.retired_in_current_epoch.contains(key) {
@@ -1056,7 +1056,7 @@ impl ReceiptStore {
         for entry in fs::read_dir(&self.root)? {
             let name = entry?.file_name();
             if let Some(key) = name.to_str().and_then(|name| name.strip_suffix(".json"))
-                && hex_id(key)
+                && crate::contract::Contract::hex_id(key)
                 && !self.identity.retired_in_current_epoch.contains(key)
             {
                 keys.push(key.to_owned());
@@ -1079,7 +1079,7 @@ impl ReceiptStore {
     /// Retires a verified key before unlinking its receipt, including an older still-retained Q.
     pub fn ack(&mut self, key: &str) -> io::Result<()> {
         self.check_identity()?;
-        if !hex_id(key) || !is_missing(&self.staging_path(key))? {
+        if !crate::contract::Contract::hex_id(key) || !is_missing(&self.staging_path(key))? {
             return Err(invalid());
         }
         match self.read_record(key) {
@@ -1105,7 +1105,7 @@ impl ReceiptStore {
         expected_origin_epoch: &str,
     ) -> io::Result<()> {
         self.check_identity()?;
-        if !hex_id(key) || !is_missing(&self.staging_path(key))? {
+        if !crate::contract::Contract::hex_id(key) || !is_missing(&self.staging_path(key))? {
             return Err(invalid());
         }
         match self.read_record(key) {
@@ -1157,7 +1157,7 @@ impl ReceiptStore {
             || next.identity_id != committed.identity_id
             || next.deployment_id != committed.deployment_id
             || next.store_instance_id != committed.store_instance_id
-            || !is_physical_epoch(&next.current_physical_epoch)
+            || !crate::contract::Contract::is_physical_epoch(&next.current_physical_epoch)
         {
             return Err(invalid());
         }
@@ -1175,7 +1175,7 @@ impl ReceiptStore {
                     .retired_in_current_epoch
                     .is_subset(&next.retired_in_current_epoch)
                 && added.next().is_some_and(|key| {
-                    hex_id(key)
+                    crate::contract::Contract::hex_id(key)
                         && is_missing(&self.staging_path(key)).is_ok_and(|missing| missing)
                         && self.read_record(key).is_ok()
                 })
@@ -1196,7 +1196,7 @@ impl ReceiptStore {
                 .to_str()
                 .and_then(|name| name.strip_prefix('.'))
                 .and_then(|name| name.strip_suffix(".tmp"))
-                .filter(|key| hex_id(key))
+                .filter(|key| crate::contract::Contract::hex_id(key))
             else {
                 continue;
             };
@@ -1268,9 +1268,9 @@ impl ReceiptStore {
             || (record.operation != "sandbox.create" && record.operation != "sandbox.delete")
             || record.identity_id != self.identity.identity_id
             || record.deployment_id != self.identity.deployment_id
-            || !is_physical_epoch(&record.origin_physical_epoch)
+            || !crate::contract::Contract::is_physical_epoch(&record.origin_physical_epoch)
             || !valid_id(&record.attempt_id)
-            || !is_incarnation(&record.sandbox_id)
+            || !crate::contract::Contract::is_incarnation(&record.sandbox_id)
             || (record.operation == "sandbox.delete" && record.attempt_id != record.sandbox_id)
             || !valid_id(&record.storage_ref)
             || !(1..=9_007_199_254_740_991).contains(&record.attachment_generation)
@@ -1340,14 +1340,14 @@ impl ReceiptStore {
             if let Some(key) = name_str
                 .strip_prefix('.')
                 .and_then(|s| s.strip_suffix(".tmp"))
-                .filter(|key| hex_id(key))
+                .filter(|key| crate::contract::Contract::hex_id(key))
             {
                 staged_keys.insert(key.to_owned());
                 continue;
             }
             if let Some(key) = name_str
                 .strip_suffix(".json")
-                .filter(|key| hex_id(key))
+                .filter(|key| crate::contract::Contract::hex_id(key))
             {
                 match self.read_record(key) {
                     Ok(record) => {
@@ -1384,6 +1384,70 @@ impl ReceiptStore {
 }
 
 /// Recreates Core's complete canonical command hash from the private carriage.
+impl ReceiptStore {
+    pub fn live_create_candidate(
+        id: String,
+        original_request: String,
+        attempt: String,
+        storage: StorageAttachmentRequest,
+    ) -> LiveCreateCandidate {
+        LiveCreateCandidate {
+            id,
+            original_request,
+            attempt,
+            storage,
+        }
+    }
+
+    pub fn create_key(
+        request_id: String,
+        attempt_id: String,
+        sandbox_id: String,
+        storage_ref: String,
+        attachment_generation: u64,
+    ) -> ReceiptKey {
+        ReceiptKey::Create {
+            request_id,
+            attempt_id,
+            sandbox_id,
+            storage_ref,
+            attachment_generation,
+        }
+    }
+
+    pub fn stop_key(
+        delete_request_id: String,
+        sandbox_id: String,
+        incarnation_id: String,
+    ) -> ReceiptKey {
+        ReceiptKey::Stop {
+            delete_request_id,
+            sandbox_id,
+            incarnation_id,
+        }
+    }
+
+    pub fn create_request_id(input: &Value) -> Option<String> {
+        create_request_id(input)
+    }
+
+    pub fn outcome_digest(value: &Value) -> Result<String, &'static str> {
+        outcome_digest(value)
+    }
+
+    pub fn stop_outcome_digest(result: &Value) -> io::Result<String> {
+        stop_outcome_digest(result)
+    }
+
+    pub fn exact_stop_proof_from_settled(
+        spec: &HostSandboxObjectSpec,
+        observing_physical_epoch: &str,
+        evidence: &SettledReceiptEvidence,
+    ) -> Result<ExactStopProof, &'static str> {
+        exact_stop_proof_from_settled(spec, observing_physical_epoch, evidence)
+    }
+}
+
 pub fn create_request_id(input: &Value) -> Option<String> {
     let identity = |name| input.get(name)?.as_str();
     canonical_hash(&json!({
@@ -1573,6 +1637,7 @@ pub struct ReceiptIndexSnapshot {
     reconnect_gate: Option<Arc<dyn ReconnectGateHook>>,
 }
 
+#[allow(dead_code)]
 impl ReceiptIndexSnapshot {
     /// Empty placeholder snapshot (version 0, no records) before a store is attached.
     pub fn empty() -> Arc<Self> {
@@ -1617,7 +1682,7 @@ impl ReceiptIndexSnapshot {
 
     /// Closed read-only lookup of a receipt key from this immutable snapshot.
     pub fn lookup(&self, key: &str) -> (&'static str, Option<ReceiptRecord>) {
-        if !hex_id(key)
+        if !crate::contract::Contract::hex_id(key)
             || self.staged_keys.contains(key)
             || self.quarantined_keys.contains(key)
         {
@@ -1669,7 +1734,7 @@ impl ReceiptIndexSnapshot {
                 delete_request_id, ..
             } => delete_request_id.as_str(),
         };
-        if !hex_id(request_id) {
+        if !crate::contract::Contract::hex_id(request_id) {
             return Err("receipt readback key invalid".to_owned());
         }
         if self.staged_keys.contains(request_id) {
@@ -1905,6 +1970,7 @@ fn receipt_key_request_id(key: &ReceiptKey) -> &str {
 #[derive(Clone)]
 pub struct SharedReceiptStore {
     latest: tokio::sync::watch::Receiver<Arc<ReceiptIndexSnapshot>>,
+    #[cfg_attr(not(test), allow(dead_code))]
     committed_version: Arc<AtomicU64>,
     writer_tx: tokio::sync::mpsc::UnboundedSender<ReceiptWriterCmd>,
 }
@@ -2385,6 +2451,7 @@ impl super::kernel::SettledStopLookup for ReceiptIndexSnapshot {
 }
 
 impl SharedReceiptStore {
+    #[allow(clippy::type_complexity)]
     pub(super) fn write_admitted_async<'a>(
         &'a self,
         ctx: &'a super::exec_ctx::ExecCtx,
@@ -2460,6 +2527,7 @@ impl SharedReceiptStore {
         })
     }
 
+    #[allow(clippy::type_complexity)]
     pub(super) fn acquire_recovery_permit_async<'a>(
         &'a self,
         ctx: &'a super::exec_ctx::ExecCtx,

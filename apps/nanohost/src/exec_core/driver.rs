@@ -30,7 +30,7 @@ pub(super) enum DriverEvent {
 }
 
 /// Closed data commands emitted by `Driver::step` for root dispatch (U10 Ruling 2).
-#[allow(dead_code)]
+#[allow(dead_code, clippy::large_enum_variant)]
 pub(super) enum DriverCommand {
     /// Control action dispatched by root (`SendExchange`, `SpawnAttempt`, `EscalateExpiredQueuedStop`,
     /// `RetireSandboxReceipts`, `EpochInvalidated`, `RetireStandingCustody`).

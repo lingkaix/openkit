@@ -9,13 +9,14 @@ mod telemetry;
 mod fixtures;
 
 pub(crate) use live_inspection::{
-    ConnectionObservation, Failure, InspectionServer, InspectionState, ReadinessInventory, cli,
+    ConnectionObservation, InspectionServer, InspectionState, ReadinessInventory,
 };
-pub(crate) use resource_summary::{observe_before_delete, observe_credential_mounts};
+#[cfg(test)]
+pub(crate) use live_inspection::Failure;
 #[cfg(test)]
 pub(crate) use resource_summary::{
-    observe_from_sources_with_ctx, observe_from_sources_with_handle,
+    observe_credential_mounts, observe_from_sources_with_ctx, observe_from_sources_with_handle,
 };
-pub(crate) use telemetry::{Observation, initialize, shutdown};
+pub(crate) use telemetry::{Observation, shutdown};
 #[cfg(test)]
 pub(crate) use fixtures::{collector_tests, extract, inject, provider_for_endpoint, test_support};

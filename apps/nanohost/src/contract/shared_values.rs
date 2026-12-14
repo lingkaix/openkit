@@ -19,6 +19,7 @@ pub const NANOHOST_TRANSPORT_REVISION_HEADER: &str =
     "x-openkit-nanohost-transport-revision";
 
 /// Delay between failed successor connection attempts.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const OUTER_SESSION_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 
 /// Idle delay between legacy effect poll retries.
@@ -57,12 +58,15 @@ pub const NANOHOST_CONTROL_IN_FLIGHT_BYTES: usize = 512 * 1024;
 pub const MAX_INFERENCE_WRITE_BYTES: usize = 64 * 1024;
 
 /// Records that HTTP/2 priority is not part of route isolation.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const HTTP2_PRIORITY_ENABLED: bool = false;
 
 /// Normal bridge re-establishment target.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const BRIDGE_REESTABLISH_TARGET: Duration = Duration::from_secs(30);
 
 /// Hard bridge re-establishment deadline.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const BRIDGE_REESTABLISH_HARD_BOUND: Duration = Duration::from_secs(120);
 
 /// Streaming chunk size for file transfer and credential carrier writes.
@@ -396,20 +400,6 @@ pub struct CollectHeader {
     pub value: String,
 }
 
-// --- OCI platform pure helper ---
-
-/// Resolves the host's supported OCI `(os, architecture)` pair.
-pub fn host_oci_platform_tuple() -> Option<(&'static str, &'static str)> {
-    let architecture = match std::env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        _ => return None,
-    };
-    if std::env::consts::OS != "linux" {
-        return None;
-    }
-    Some(("linux", architecture))
-}
 
 // --- Epoch member failure & effect kind pure enums ---
 

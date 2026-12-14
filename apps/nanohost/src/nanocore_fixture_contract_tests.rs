@@ -4,7 +4,7 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use http::Response;
 
-use crate::contract::{MemberFailure, RuntimeEffectKind};
+use crate::contract::RuntimeEffectKind;
 use crate::session::{RawImportEntry, fetch_transfer_import_bytes};
 
 const TEST_PHYSICAL_EPOCH: &str = "hepoch_019af584-0000-7abc-8123-456789abcdef";

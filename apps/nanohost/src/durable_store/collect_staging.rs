@@ -13,16 +13,12 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::contract::{
-    CollectHeader, CollectMode, NANOHOST_CONTROL_IN_FLIGHT_BYTES, SnapshotPair,
-    valid_collection_identity,
-};
+use crate::contract::{CollectHeader, CollectMode, SnapshotPair};
 use crate::exec_core::RevocableView;
 
 const OBJECT_ID_LEN: usize = 40;
 const RUNTIME_ENV_MAX_BYTES: usize = 64 * 1024;
 const RUNTIME_ENV_MAX_COUNT: usize = 128;
-const LOOPBACK_WINDOW_BYTES: usize = 43;
 const IDENTIFIER_MAX_BYTES: usize = 128;
 const CORE_MEMBERS: &[&str] = &[
     "storageRef",
@@ -142,6 +138,7 @@ impl CandidateBody {
         self.0.len
     }
     /// Whether the immutable candidate has zero bytes.
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.0.len == 0
     }
@@ -200,6 +197,66 @@ impl WorkspaceCollectDelivery {
 mod fixtures;
 
 /// Headers for one collect result. JSON results carry no snapshot-pair headers.
+impl WorkspaceCollectDelivery {
+    pub fn delivery_headers(&self) -> Vec<CollectHeader> {
+        delivery_headers(self)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_staged_file(
+        request_id: String,
+        head: SnapshotPair,
+        previous_head: SnapshotPair,
+        accepted_base: SnapshotPair,
+        unstable: bool,
+        file: File,
+        path: PathBuf,
+        len: u64,
+        digest: String,
+    ) -> Self {
+        Self::Candidate(WorkspaceCandidate {
+            request_id,
+            head,
+            previous_head,
+            accepted_base,
+            unstable,
+            body: CandidateBody(Arc::new(StagedCandidate {
+                file,
+                path,
+                len,
+                digest,
+            })),
+        })
+    }
+}
+
+impl CollectCommand {
+    pub fn validate(body: &[u8]) -> Result<Self, &'static str> {
+        validate_collect_command(body)
+    }
+
+    pub fn validate_value(value: &serde_json::Value) -> Result<Self, &'static str> {
+        validate_collect_value(value)
+    }
+
+    pub fn store_directory(
+        root: &Path,
+        storage_ref: &str,
+        volume_ref: &str,
+        work_slot: &str,
+    ) -> PathBuf {
+        store_directory(root, storage_ref, volume_ref, work_slot)
+    }
+
+    pub fn is_base64url(byte: u8) -> bool {
+        is_base64url(byte)
+    }
+
+    pub fn is_lowercase_hex(value: &str, len: usize) -> bool {
+        is_lowercase_hex(value, len)
+    }
+}
+
 pub fn delivery_headers(delivery: &WorkspaceCollectDelivery) -> Vec<CollectHeader> {
     match delivery {
         WorkspaceCollectDelivery::Json { body, .. } => vec![
@@ -239,7 +296,7 @@ fn header(name: &'static str, value: impl Into<String>) -> CollectHeader {
 ///
 /// Returns a static reason for a missing core member, a duplicate core member, a core value outside its closed set, or a body over the control ceiling. Unknown additive members are ignored and are not retained.
 pub fn validate_collect_command(body: &[u8]) -> Result<CollectCommand, &'static str> {
-    if body.len() > NANOHOST_CONTROL_IN_FLIGHT_BYTES {
+    if body.len() > crate::contract::Contract::NANOHOST_CONTROL_IN_FLIGHT_BYTES {
         return Err("workspace.collect command invalid");
     }
     validate_json_depth(body)?;
@@ -278,7 +335,7 @@ pub fn validate_collect_value(value: &serde_json::Value) -> Result<CollectComman
         .and_then(serde_json::Value::as_u64)
         .filter(|generation| *generation > 0 && *generation <= 9_007_199_254_740_991)
         .ok_or(COMMAND_INVALID)?;
-    if !valid_collection_identity(storage_ref, scope_digest, sandbox_id) {
+    if !crate::contract::Contract::valid_collection_identity(storage_ref, scope_digest, sandbox_id) {
         return Err(COMMAND_INVALID);
     }
     let mode = match required_string(object, "mode")? {

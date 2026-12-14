@@ -33,12 +33,7 @@ use super::receipt_store::ReceiptIndexSnapshot;
 use super::staging::{MaterialRevocationScope, SecretBuf};
 #[cfg(test)]
 use super::staging::RevocableView;
-use crate::contract::{
-    FailureResidue, HostDesiredSet, HostObjectInventory, HostObjectKind,
-    HostObjectStatus, HostObjectWant, HostTransferObjectSpec, StaticProviderBinding,
-    StorageTargetBinding, class_deadline_ms, parse_image_spec, parse_sandbox_spec,
-    parse_transfer_spec, sandbox_name,
-};
+use crate::contract::{FailureResidue, HostDesiredSet, HostObjectInventory, HostObjectKind, HostObjectStatus, HostObjectWant, HostTransferObjectSpec, StaticProviderBinding, StorageTargetBinding};
 
 /// Monotonic Host physical Epoch health latch owned by `HostControl` (D1, I8).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -171,12 +166,12 @@ mod target_table {
         ) {
             match kind {
                 HostObjectKind::Sandbox => {
-                    let Ok(parsed) = parse_sandbox_spec(spec) else {
+                    let Ok(parsed) = crate::contract::Contract::parse_sandbox_spec(spec) else {
                         return;
                     };
                     if !self.sandbox_state.contains_key(&parsed.sandbox_id) {
                         let sandbox_name =
-                            sandbox_name(&parsed.incarnation_id)
+                            crate::contract::Contract::sandbox_name(&parsed.incarnation_id)
                                 .unwrap_or_else(|_| parsed.incarnation_id.clone());
                         let storage_targets: Vec<StorageTargetBinding> = parsed
                             .storage
@@ -244,7 +239,7 @@ mod target_table {
                     );
                 }
                 HostObjectKind::Transfer => {
-                    let Ok(parsed) = parse_transfer_spec(spec) else {
+                    let Ok(parsed) = crate::contract::Contract::parse_transfer_spec(spec) else {
                         return;
                     };
                     let binding = match parsed {
@@ -647,6 +642,7 @@ mod target_table {
 
         /// Verifies that `candidate` matches the full T04 admitted identity of `key` before
         /// allowing any late physical evidence attachment (U4 / D05).
+        #[allow(dead_code)]
         pub(super) fn matches_admitted_for_attempt(
             &self,
             key: &AttemptKey,
@@ -769,6 +765,7 @@ mod target_table {
                 .collect()
         }
 
+        #[cfg_attr(not(test), allow(dead_code))]
         pub(super) fn has_live_sandbox_named(&self, sandbox_name: &str) -> bool {
             self.sandbox_state.values().any(|owned| {
                 owned.published && owned.sandbox_name == sandbox_name && !owned.stop_in_progress
@@ -807,6 +804,7 @@ mod target_table {
 use target_table::TargetTable;
 
 /// Proposal submitted by an attempt to `HostControl::publish` (D7, Delta 1).
+#[allow(clippy::large_enum_variant)]
 pub enum PublicationProposal {
     /// New in-memory provider material; gated by full D7 publication check.
     NewProviderMaterial {
@@ -859,6 +857,7 @@ pub enum PublicationRefusal {
 }
 
 /// Pure input events delivered to `HostControl::step(event, now)` (D1, D11, O1).
+#[allow(clippy::large_enum_variant, dead_code)]
 pub enum ControlEvent {
     SessionConnected {
         physical_epoch: String,
@@ -908,6 +907,7 @@ pub enum ControlEvent {
 }
 
 /// Pure commands returned by `HostControl::step(event, now)` for the imperative shell (D1, O3).
+#[allow(clippy::large_enum_variant, dead_code)]
 pub enum ControlAction {
     SendExchange,
     SpawnAttempt {
@@ -967,6 +967,7 @@ pub struct HostControl {
     last_admitted_binding_counts: BTreeMap<String, usize>,
 }
 
+#[allow(dead_code)]
 impl HostControl {
     /// Creates a new `HostControl` owner with `configured_slots` Sandbox capacity.
     pub fn new(
@@ -1061,9 +1062,9 @@ impl HostControl {
         spec: &Value,
         core_owner_remaining_ms: Option<u64>,
     ) -> OwnerBudget {
-        let class_cap_ms = class_deadline_ms(kind, spec);
+        let class_cap_ms = crate::contract::Contract::class_deadline_ms(kind, spec);
         let spec_user_limit_ms = match kind {
-            HostObjectKind::Image => parse_image_spec(spec).ok().and_then(|parsed| match parsed {
+            HostObjectKind::Image => crate::contract::Contract::parse_image_spec(spec).ok().and_then(|parsed| match parsed {
                 crate::contract::HostImageObjectSpec::Build {
                     time_limit_seconds, ..
                 } => Some(time_limit_seconds.saturating_mul(1_000)),
@@ -1175,14 +1176,13 @@ impl HostControl {
                     return PublicationDecision::Revoked(PublicationRefusal::AttemptMismatch);
                 }
                 let active_op = meta.active_op;
-                if let Some(ref proof) = release_proof {
-                    if active_op != Some(AttemptOp::StopObject)
+                if let Some(ref proof) = release_proof
+                    && (active_op != Some(AttemptOp::StopObject)
                         || !self
                             .kernel
-                            .verify_stop_absence_proof_for_id(&key.object_id, proof)
-                    {
-                        return PublicationDecision::Revoked(PublicationRefusal::AttemptMismatch);
-                    }
+                            .verify_stop_absence_proof_for_id(&key.object_id, proof))
+                {
+                    return PublicationDecision::Revoked(PublicationRefusal::AttemptMismatch);
                 }
                 match self
                     .targets

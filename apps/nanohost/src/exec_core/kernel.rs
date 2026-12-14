@@ -4,14 +4,9 @@
 //! and zero locks. Every transition corresponds to a numbered row (`T01`..`T25`) in
 //! `docs/core/nanohost-object-contract.json`.
 
-use crate::contract::{
-    CANCEL_JOIN_GRACE_MS, DEADLINE_SANDBOX_RELEASE_MS, EXCHANGE_INTERVAL_MS, FailureResidue,
-    HostDesiredSet, HostHealth, HostHealthStatus, HostInventorySession, HostObjectAbsenceProof,
-    HostObjectInventory, HostObjectKind, HostObjectStatus, HostObjectWant, MAX_OBJECTS,
-    OBJECT_SCHEMA_VERSION, canonical_json_string, class_deadline_ms, parse_image_spec,
-    parse_sandbox_spec, parse_storage_spec, parse_transfer_spec, required_pools_for_object,
-    spec_operation_tag,
-};
+use crate::contract::{FailureResidue, HostDesiredSet, HostHealth, HostHealthStatus, HostInventorySession, HostObjectAbsenceProof, HostObjectInventory, HostObjectKind, HostObjectStatus, HostObjectWant};
+#[cfg(test)]
+use crate::contract::{CANCEL_JOIN_GRACE_MS, EXCHANGE_INTERVAL_MS, MAX_OBJECTS, OBJECT_SCHEMA_VERSION, canonical_json_string};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -61,8 +56,10 @@ impl StopVerifierMintKey {
 }
 
 /// Hands one non-forgeable `StopVerifierMintKey` from `exec_core` to `epoch_runtime::stop_verifier` (U3 / U10 R5).
-pub const fn init_stop_verifier_key() -> StopVerifierMintKey {
-    StopVerifierMintKey::new()
+impl StopVerifierMintKey {
+    pub const fn init() -> Self {
+        Self::new()
+    }
 }
 
 /// Verified physical `ExactStop` absence proof for Sandbox T20 release (U3 / U10 R5).
@@ -153,6 +150,7 @@ pub(super) enum KernelEvent {
         receipt_store_id: String,
     },
     SessionDisconnected,
+    #[cfg_attr(not(test), allow(dead_code))]
     DesiredReceived {
         desired: HostDesiredSet,
         canonical_bytes: String,
@@ -615,6 +613,7 @@ impl HostKernel {
     }
 
     /// Returns the earliest pending admission or release deadline across tracked objects (H-P1).
+    #[allow(dead_code)]
     pub(super) fn next_deadline_ms(&self) -> Option<u64> {
         self.objects
             .values()
@@ -704,7 +703,7 @@ impl HostKernel {
         entries.sort_by(|left, right| left.id.encode_utf16().cmp(right.id.encode_utf16()));
         let objects = entries.into_iter().map(ManagedObject::to_status).collect();
         Some(HostObjectInventory {
-            schema_version: OBJECT_SCHEMA_VERSION,
+            schema_version: crate::contract::Contract::OBJECT_SCHEMA_VERSION,
             session,
             seq,
             applied_revision: self.applied_revision,
@@ -818,7 +817,7 @@ impl HostKernel {
                     && !self.exchange_in_flight
                     && (self.dirty
                         || now_ms.saturating_sub(self.last_exchange_sent_ms)
-                            >= EXCHANGE_INTERVAL_MS)
+                            >= crate::contract::Contract::EXCHANGE_INTERVAL_MS)
                 {
                     actions.push(KernelAction::SendExchange);
                 }
@@ -980,11 +979,11 @@ impl HostKernel {
 
     /// Pure admission budget in milliseconds: `min(class_cap, spec_user_limit)` (Delta 1 D5).
     fn admission_budget_ms(kind: HostObjectKind, spec: &Value) -> u64 {
-        let class_cap = class_deadline_ms(kind, spec);
+        let class_cap = crate::contract::Contract::class_deadline_ms(kind, spec);
         if kind == HostObjectKind::Image
             && let Ok(crate::contract::HostImageObjectSpec::Build {
                 time_limit_seconds, ..
-            }) = parse_image_spec(spec)
+            }) = crate::contract::Contract::parse_image_spec(spec)
         {
             return class_cap.min(time_limit_seconds.saturating_mul(1_000));
         }
@@ -1043,7 +1042,7 @@ impl HostKernel {
         if obj.kind != HostObjectKind::Sandbox {
             return false;
         }
-        let Ok(spec) = parse_sandbox_spec(&obj.spec) else {
+        let Ok(spec) = crate::contract::Contract::parse_sandbox_spec(&obj.spec) else {
             return false;
         };
         let session_epoch = self.session.as_ref().map(|s| s.physical_epoch.as_str());
@@ -1179,7 +1178,7 @@ impl HostKernel {
     fn canonical_desired_content(desired: &HostDesiredSet) -> String {
         // R2: Compare equal-revision desired content independently of connection_generation
         // so reconnects delivering the same revision remain healthy.
-        canonical_json_string(&serde_json::json!({
+        crate::contract::Contract::canonical_json_string(&serde_json::json!({
             "schemaVersion": desired.schema_version,
             "physicalEpoch": desired.session.physical_epoch,
             "revision": desired.revision,
@@ -1200,10 +1199,10 @@ impl HostKernel {
         let Some(session) = self.session.as_ref() else {
             return DesiredAccept::Rejected;
         };
-        if desired.schema_version != OBJECT_SCHEMA_VERSION
+        if desired.schema_version != crate::contract::Contract::OBJECT_SCHEMA_VERSION
             || desired.session.physical_epoch != session.physical_epoch
             || desired.session.connection_generation != session.connection_generation
-            || desired.objects.len() > MAX_OBJECTS
+            || desired.objects.len() > crate::contract::Contract::MAX_OBJECTS
         {
             return DesiredAccept::Rejected;
         }
@@ -1239,7 +1238,7 @@ impl HostKernel {
             if entry.id.is_empty() || entry.id.len() > 256 || !seen_ids.insert(entry.id.clone()) {
                 return DesiredAccept::Rejected;
             }
-            let spec_canonical = canonical_json_string(&entry.spec);
+            let spec_canonical = crate::contract::Contract::canonical_json_string(&entry.spec);
             if let Some(existing) = self.objects.get(&entry.id) {
                 if existing.kind != entry.kind
                     || existing.spec_canonical != spec_canonical
@@ -1248,13 +1247,13 @@ impl HostKernel {
                     return DesiredAccept::Rejected;
                 }
             } else if (entry.kind == HostObjectKind::Image
-                && parse_image_spec(&entry.spec).is_err())
+                && crate::contract::Contract::parse_image_spec(&entry.spec).is_err())
                 || (entry.kind == HostObjectKind::Sandbox
-                    && parse_sandbox_spec(&entry.spec).is_err())
+                    && crate::contract::Contract::parse_sandbox_spec(&entry.spec).is_err())
                 || (entry.kind == HostObjectKind::Storage
-                    && parse_storage_spec(&entry.spec).is_err())
+                    && crate::contract::Contract::parse_storage_spec(&entry.spec).is_err())
                 || (entry.kind == HostObjectKind::Transfer
-                    && parse_transfer_spec(&entry.spec).is_err())
+                    && crate::contract::Contract::parse_transfer_spec(&entry.spec).is_err())
             {
                 return DesiredAccept::Rejected;
             }
@@ -1290,7 +1289,7 @@ impl HostKernel {
                             | ObjectPhaseState::UnknownReleaseFailed { .. }
                     )
                     && current_epoch.as_deref().is_some_and(|epoch| {
-                        parse_sandbox_spec(&existing.spec)
+                        crate::contract::Contract::parse_sandbox_spec(&existing.spec)
                             .ok()
                             .is_some_and(|spec| spec.origin_physical_epoch != epoch)
                     });
@@ -1355,7 +1354,7 @@ impl HostKernel {
                         // Host never invents an EpochReplacement fence_ref from unequal Epoch strings;
                         // its outcome stays unproved (`unknown`) until Core approves replacement.
                         let prior_epoch_sandbox = entry.kind == HostObjectKind::Sandbox
-                            && parse_sandbox_spec(&entry.spec).ok().is_some_and(|spec| {
+                            && crate::contract::Contract::parse_sandbox_spec(&entry.spec).ok().is_some_and(|spec| {
                                 self.session
                                     .as_ref()
                                     .is_some_and(|s| spec.origin_physical_epoch != s.physical_epoch)
@@ -1403,7 +1402,7 @@ impl HostKernel {
                         // H-P1 / Delta 1 D5: anchor ONE release deadline at the first valid withdrawal.
                         existing
                             .release_deadline_ms
-                            .get_or_insert_with(|| now_ms.saturating_add(DEADLINE_SANDBOX_RELEASE_MS));
+                            .get_or_insert_with(|| now_ms.saturating_add(crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS));
                         withdrawn_ids.push(entry.id.clone());
                     }
                     match entry.want {
@@ -1483,7 +1482,7 @@ impl HostKernel {
                     // I7 / OQ-5: preserve an already-armed T12 cancel grace deadline.
                     let emit_cancel = cancelling_grace_ms.is_none();
                     let grace_deadline_ms = cancelling_grace_ms
-                        .unwrap_or_else(|| now_ms.saturating_add(CANCEL_JOIN_GRACE_MS));
+                        .unwrap_or_else(|| now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS));
                     WithdrawalPlan::CancelAttempt {
                         kind,
                         attempt: *attempt,
@@ -1619,14 +1618,14 @@ impl HostKernel {
             // across T13/T19/T22; never restart a fresh 120s window on late Create exit.
             let release_deadline_ms = *obj
                 .release_deadline_ms
-                .get_or_insert_with(|| now_ms.saturating_add(DEADLINE_SANDBOX_RELEASE_MS));
+                .get_or_insert_with(|| now_ms.saturating_add(crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS));
             if now_ms >= release_deadline_ms {
                 obj.phase = ObjectPhaseState::Releasing {
                     attempt,
                     step: "release_deadline_exceeded".to_string(),
                     started_at_ms: now_ms,
                     state: ReleasingState::StopQueuedExpired {
-                        grace_deadline_ms: now_ms.saturating_add(CANCEL_JOIN_GRACE_MS),
+                        grace_deadline_ms: now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS),
                         unjoined: false,
                     },
                 };
@@ -1659,7 +1658,7 @@ impl HostKernel {
         );
         if let Some(removed) = self.objects.remove(id)
             && removed.kind == HostObjectKind::Sandbox
-            && let Ok(spec) = parse_sandbox_spec(&removed.spec)
+            && let Ok(spec) = crate::contract::Contract::parse_sandbox_spec(&removed.spec)
         {
             actions.push(KernelAction::RetireSandboxReceipts {
                 id: removed.id,
@@ -1962,7 +1961,7 @@ impl HostKernel {
                             self.dirty = true;
                         }
                     }
-                    ExecutorOutcome::Absent { .. } | ExecutorOutcome::Succeeded { .. } => {
+                    ExecutorOutcome::Succeeded { .. } => {
                         // I1 / I9: invalid proof or unexpected Succeeded on Release fails closed to T21.
                         if let Some(obj) = self.objects.get_mut(id) {
                             obj.phase = ObjectPhaseState::UnknownReleaseFailed {
@@ -2066,7 +2065,7 @@ impl HostKernel {
                 } = &mut obj.phase
                 && cancelling_grace_ms.is_none()
             {
-                *cancelling_grace_ms = Some(now_ms.saturating_add(CANCEL_JOIN_GRACE_MS));
+                *cancelling_grace_ms = Some(now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS));
                 *step = "deadline_exceeded".to_string();
                 actions.push(KernelAction::CancelAttempt { id, kind });
                 self.dirty = true;
@@ -2078,7 +2077,7 @@ impl HostKernel {
             if let Some(obj) = self.objects.get_mut(&id)
                 && let ObjectPhaseState::Releasing { step, state, .. } = &mut obj.phase
             {
-                let grace_deadline_ms = now_ms.saturating_add(CANCEL_JOIN_GRACE_MS);
+                let grace_deadline_ms = now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
                 *step = "release_deadline_exceeded".to_string();
                 *state = ReleasingState::CancellingStopRunning {
                     exec_id,
@@ -2097,7 +2096,7 @@ impl HostKernel {
             {
                 *step = "release_deadline_exceeded".to_string();
                 *state = ReleasingState::StopQueuedExpired {
-                    grace_deadline_ms: now_ms.saturating_add(CANCEL_JOIN_GRACE_MS),
+                    grace_deadline_ms: now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS),
                     unjoined: false,
                 };
                 self.pending_expired_queued_stops
@@ -2172,7 +2171,7 @@ impl HostKernel {
             let Some(obj) = self.objects.get(&id) else {
                 continue;
             };
-            let Ok(spec) = parse_sandbox_spec(&obj.spec) else {
+            let Ok(spec) = crate::contract::Contract::parse_sandbox_spec(&obj.spec) else {
                 continue;
             };
             if spec.origin_physical_epoch != current_epoch {
@@ -2346,7 +2345,7 @@ impl HostKernel {
                 };
                 (obj.kind, obj.spec.clone(), queued_deadline_ms)
             };
-            let pools = required_pools_for_object(&id, kind, &spec);
+            let pools = crate::contract::Contract::required_pools_for_object(&id, kind, &spec);
             let mut busy: Vec<String> = Vec::new();
             for pool in &pools {
                 if self.pool_used(pool) >= self.pool_capacity(pool) {
@@ -2397,7 +2396,7 @@ impl HostKernel {
             let deadline_ms = now_ms
                 .saturating_add(Self::admission_budget_ms(kind, &spec))
                 .min(queued_deadline_ms);
-            let step = spec_operation_tag(kind, &spec).to_string();
+            let step = crate::contract::Contract::spec_operation_tag(kind, &spec).to_string();
             let exec_id = self.allocate_exec_id(&id);
             if let Some(obj) = self.objects.get_mut(&id) {
                 obj.standing_pools = standing_pools;

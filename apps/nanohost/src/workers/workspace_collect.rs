@@ -12,7 +12,7 @@ use std::future::Future;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -33,27 +33,24 @@ use super::file_transfer::SandboxTransferClient;
 use super::file_transfer::{ProvedSandbox, TransferExecError};
 use crate::exec_core::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
 use crate::exec_core::ExecutorOutcome;
-use crate::contract::{
-    FailureResidue, HostTransferCollectMode, HostTransferObjectSpec, parse_transfer_spec,
-};
+use crate::contract::{FailureResidue, HostTransferCollectMode, HostTransferObjectSpec};
 use crate::durable_store::PersistentVolumeStore;
-use crate::exec_core::{RevocableView, scrub_slice};
-use crate::contract::{
-    COLLECT_CANDIDATE_MAX_BYTES, CollectHeader, CollectMode, SnapshotPair, WORKSPACE_SCAN_ROOT,
-    collect_result_is_admissible,
-};
+use crate::exec_core::RevocableView;
+use crate::contract::{CollectMode, SnapshotPair};
+#[cfg(test)]
+use crate::contract::COLLECT_CANDIDATE_MAX_BYTES;
+#[cfg(test)]
+use crate::contract::collect_result_is_admissible;
+use crate::durable_store::{CollectCommand, WorkspaceCollectDelivery};
+#[cfg(test)]
 use crate::durable_store::{
-    CandidateBody, CollectCommand, StagedCandidate, WorkspaceCandidate, WorkspaceCollectDelivery,
-    delivery_headers, is_base64url, is_identifier, is_lowercase_hex, is_request_id,
-    store_directory, validate_collect_command, validate_collect_value,
+    CandidateBody, WorkspaceCandidate, validate_collect_command, validate_collect_value,
 };
-
+#[cfg(test)]
+use crate::durable_store::delivery_headers;
 
 const OBJECT_ID_LEN: usize = 40;
-const RUNTIME_ENV_MAX_BYTES: usize = 64 * 1024;
-const RUNTIME_ENV_MAX_COUNT: usize = 128;
 const LOOPBACK_WINDOW_BYTES: usize = 43;
-const IDENTIFIER_MAX_BYTES: usize = 128;
 const HOST_GIT: &str = "/usr/bin/git";
 const COLLECT_DEADLINE: Duration = Duration::from_secs(120);
 const MAX_WALK_ENTRIES: usize = 100_000;
@@ -65,19 +62,6 @@ const MAX_STORE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_IGNORE_BYTES: usize = 1024 * 1024;
 const MAX_HEAD_BYTES: usize = 4096;
 const REF_PROTECTION: &str = "refs/openkit/protection";
-const CORE_MEMBERS: &[&str] = &[
-    "storageRef",
-    "scopeDigest",
-    "attachmentGeneration",
-    "sandboxId",
-    "mode",
-    "requestId",
-    "workSlot",
-    "collectionId",
-    "acceptedBase",
-    "previousHead",
-    "checkValues",
-];
 
 
 /// Runs `workspace.collect` directly from immutable worker inputs and `RevocableView` provider secrets
@@ -94,11 +78,11 @@ pub fn execute_collect_direct_with_ctx(
     if ctx.check().is_err() {
         return effect_failed(request_id);
     }
-    let mut command = match validate_collect_value(input) {
+    let mut command = match CollectCommand::validate_value(input) {
         Ok(command) if command.request_id == request_id => command,
         _ => return effect_failed(request_id),
     };
-    let Ok(name) = crate::contract::sandbox_name(&command.sandbox_id) else {
+    let Ok(name) = crate::contract::Contract::sandbox_name(&command.sandbox_id) else {
         return effect_failed(request_id);
     };
     command.sandbox_id = name;
@@ -123,7 +107,7 @@ pub fn execute_collect_direct_with_ctx(
             Ok(path) => path,
             Err(()) => return effect_failed(request_id),
         };
-        let store = store_directory(
+        let store = CollectCommand::store_directory(
             collection_scan_root,
             &command.storage_ref,
             &resolved.volume_ref,
@@ -144,7 +128,7 @@ pub fn execute_collect_direct_with_ctx(
     })();
     for value in &mut command.native_provider_values {
         // SAFETY: overwriting every byte with 0 preserves valid UTF-8.
-        scrub_slice(unsafe { value.as_bytes_mut() });
+        crate::exec_core::ScrubbedBytes::scrub_slice(unsafe { value.as_bytes_mut() });
         value.clear();
     }
     delivery
@@ -177,7 +161,7 @@ impl CollectChecksFetcher for H2CollectChecksFetcher {
         let authority = self.authority.clone();
         let mut sender = self.sender.clone();
         Box::pin(async move {
-            crate::session::fetch_transfer_collect_checks_with_ctx(
+            crate::session::EstablishedOuterSession::fetch_transfer_collect_checks(
                 ctx,
                 &authority,
                 &mut sender,
@@ -217,7 +201,7 @@ impl CollectCandidateUploader for H2CollectCandidateUploader {
         let authority = self.authority.clone();
         let mut sender = self.sender.clone();
         Box::pin(async move {
-            crate::session::upload_transfer_collect_candidate_with_ctx(
+            crate::session::EstablishedOuterSession::upload_transfer_collect_candidate(
                 ctx,
                 &authority,
                 &mut sender,
@@ -238,6 +222,55 @@ pub struct TransferCollectWorkerDeps {
     pub collection_scan_root: PathBuf,
     pub checks_fetcher: Option<Arc<dyn CollectChecksFetcher>>,
     pub candidate_uploader: Option<Arc<dyn CollectCandidateUploader>>,
+}
+
+impl TransferCollectWorkerDeps {
+    pub fn for_session(
+        client: crate::epoch_runtime::NanoHostOpenShellClient,
+        physical_epoch: String,
+        docker_socket: PathBuf,
+        persistent_volumes: PersistentVolumeStore,
+        collection_scan_root: PathBuf,
+        h2_endpoint: Option<(&str, &h2::client::SendRequest<Bytes>)>,
+    ) -> Self {
+        let sandbox_client = Arc::new(super::file_transfer::OpenShellTransferClient {
+            client,
+            physical_epoch,
+            docker_socket,
+        }) as Arc<dyn SandboxTransferClient>;
+        let checks_fetcher = h2_endpoint.map(|(auth, tx)| {
+            Arc::new(H2CollectChecksFetcher {
+                authority: auth.to_owned(),
+                sender: tx.clone(),
+            }) as Arc<dyn CollectChecksFetcher>
+        });
+        let candidate_uploader = h2_endpoint.map(|(auth, tx)| {
+            Arc::new(H2CollectCandidateUploader {
+                authority: auth.to_owned(),
+                sender: tx.clone(),
+            }) as Arc<dyn CollectCandidateUploader>
+        });
+        Self {
+            sandbox_client,
+            persistent_volumes,
+            collection_scan_root,
+            checks_fetcher,
+            candidate_uploader,
+        }
+    }
+
+    pub async fn run_attempt(
+        self,
+        grant: AttemptGrant,
+        loans: AttemptLoans,
+        handle: AttemptHandle,
+    ) -> AttemptWorkResult {
+        run_transfer_collect_attempt(self, grant, loans, handle).await
+    }
+
+    pub fn verify_host_git() -> Result<(), &'static str> {
+        verify_host_git()
+    }
 }
 
 #[allow(dead_code)]
@@ -292,7 +325,7 @@ pub async fn run_transfer_collect_attempt(
         last_captured,
         has_credential_checks,
         extra_command,
-    ) = match parse_transfer_spec(&grant.spec) {
+    ) = match crate::contract::Contract::parse_transfer_spec(&grant.spec) {
         Ok(HostTransferObjectSpec::Collect {
             incarnation_id: _,
             sandbox_id,
@@ -410,7 +443,7 @@ pub async fn run_transfer_collect_attempt(
     }
     let validated_input = match serde_json::to_vec(&collect_input)
         .map_err(|_| "workspace.collect command serialization failed")
-        .and_then(|bytes| validate_collect_command(&bytes))
+        .and_then(|bytes| CollectCommand::validate(&bytes))
     {
         Ok(command) => command.input(),
         Err(reason) => {
@@ -428,7 +461,7 @@ pub async fn run_transfer_collect_attempt(
     };
     drop(collect_input);
 
-    let native_name = match crate::contract::sandbox_name(&sandbox_id) {
+    let native_name = match crate::contract::Contract::sandbox_name(&sandbox_id) {
         Ok(name) => name,
         Err(_) => {
             return AttemptWorkResult {
@@ -694,7 +727,7 @@ fn verify_git_capability_with_deadline(
         None => ExecDeadline::from_std_deadline(Instant::now() + Duration::from_secs(timeout)),
     };
     let cancel_ctx = CollectCancelCtx::Exec(exec_deadline.clone());
-    let mut command = crate::exec_core::command_pgid(path);
+    let mut command = crate::exec_core::ExecCtx::command_pgid(path);
     command.arg("--version").env_clear();
     let observed = capture_with_ctx(
         &mut command,
@@ -1190,23 +1223,33 @@ impl WorkspaceCollector {
             return Err(ScanFault::Failed);
         }
         let body = self.candidate_body(&command.accepted_base, &second.pair)?;
-        if body.len() > COLLECT_CANDIDATE_MAX_BYTES {
+        if body.2 > crate::contract::Contract::COLLECT_CANDIDATE_MAX_BYTES {
+            let _ = fs::remove_file(&body.1);
             return Err(ScanFault::Failed);
         }
-        self.promote_loose()?;
-        #[cfg(test)]
-        test_boundary("after-promotion")?;
-        self.publish(
-            command.accepted_base.clone(),
-            command.previous_head.clone(),
-            Some(second.pair.clone()),
-        )?;
-        if self.remove_attempt().is_err() {
-            return Err(ScanFault::CleanupFailed);
+        let body_path = body.1.clone();
+        let publish_step = (|| -> Result<(), ScanFault> {
+            self.promote_loose()?;
+            #[cfg(test)]
+            test_boundary("after-promotion")?;
+            self.publish(
+                command.accepted_base.clone(),
+                command.previous_head.clone(),
+                Some(second.pair.clone()),
+            )?;
+            if self.remove_attempt().is_err() {
+                return Err(ScanFault::CleanupFailed);
+            }
+            self.prune()?;
+            let _ = self.record_context();
+            Ok(())
+        })();
+        if let Err(err) = publish_step {
+            let _ = fs::remove_file(&body_path);
+            return Err(err);
         }
-        self.prune()?;
-        let _ = self.record_context();
-        if body.is_empty() {
+        if body.2 == 0 {
+            let _ = fs::remove_file(&body.1);
             return Ok(empty_result(
                 &command.request_id,
                 &second.pair,
@@ -1215,14 +1258,18 @@ impl WorkspaceCollector {
                 unstable,
             ));
         }
-        Ok(WorkspaceCollectDelivery::Candidate(WorkspaceCandidate {
-            request_id: command.request_id.clone(),
-            head: second.pair.clone(),
-            previous_head: command.previous_head.clone(),
-            accepted_base: command.accepted_base.clone(),
+        let (file, path, len, digest) = body;
+        Ok(WorkspaceCollectDelivery::from_staged_file(
+            command.request_id.clone(),
+            second.pair.clone(),
+            command.previous_head.clone(),
+            command.accepted_base.clone(),
             unstable,
-            body,
-        }))
+            file,
+            path,
+            len,
+            digest,
+        ))
     }
 
     fn cleanup_hit(&mut self, command: &CollectCommand) -> WorkspaceCollectDelivery {
@@ -1661,27 +1708,21 @@ impl WorkspaceCollector {
         &self,
         base: &SnapshotPair,
         head: &SnapshotPair,
-    ) -> Result<CandidateBody, ScanFault> {
-        self.check_capacity(COLLECT_CANDIDATE_MAX_BYTES, 1)?;
+    ) -> Result<(File, PathBuf, u64, String), ScanFault> {
+        self.check_capacity(crate::contract::Contract::COLLECT_CANDIDATE_MAX_BYTES, 1)?;
         static NEXT_CANDIDATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.store.join(format!(
             "candidate-{}-{}",
             std::process::id(),
             NEXT_CANDIDATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        let file = OpenOptions::new()
+        let mut staged_file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&path)?;
-        let mut staged = StagedCandidate {
-            file,
-            path: path.clone(),
-            len: 0,
-            digest: String::new(),
-        };
-        let file = &mut staged.file;
+        let file = &mut staged_file;
         let mut digest = Sha256::new();
         let mut length = 0u64;
         let mut command = self.git.command(self.attempt);
@@ -1702,7 +1743,7 @@ impl WorkspaceCollector {
             &mut command,
             StdinSource::None,
             true,
-            COLLECT_CANDIDATE_MAX_BYTES as usize,
+            crate::contract::Contract::COLLECT_CANDIDATE_MAX_BYTES as usize,
             0,
             self.deadline_at(),
             self.git.ctx.as_ref(),
@@ -1727,7 +1768,7 @@ impl WorkspaceCollector {
             &decode_manifest(&self.read_blob(&base.manifest)?)?,
             &decode_manifest(&self.read_blob(&head.manifest)?)?,
         )?;
-        if length.saturating_add(modes.len() as u64) > COLLECT_CANDIDATE_MAX_BYTES {
+        if length.saturating_add(modes.len() as u64) > crate::contract::Contract::COLLECT_CANDIDATE_MAX_BYTES {
             let _ = fs::remove_file(&path);
             return Err(ScanFault::Failed);
         }
@@ -1741,9 +1782,8 @@ impl WorkspaceCollector {
             let _ = fs::remove_file(&path);
             return Err(ScanFault::Failed);
         }
-        staged.len = length;
-        staged.digest = format!("sha256:{:x}", digest.finalize());
-        Ok(CandidateBody(Arc::new(staged)))
+        let digest = format!("sha256:{:x}", digest.finalize());
+        Ok((staged_file, path, length, digest))
     }
 
     fn verify_named(&self, pair: &SnapshotPair, accepted: bool) -> Result<(), ScanFault> {
@@ -1763,8 +1803,8 @@ impl WorkspaceCollector {
     }
 
     fn verify_pair(&self, pair: &SnapshotPair) -> Result<(), ScanFault> {
-        if !is_lowercase_hex(&pair.tree, OBJECT_ID_LEN)
-            || !is_lowercase_hex(&pair.manifest, OBJECT_ID_LEN)
+        if !CollectCommand::is_lowercase_hex(&pair.tree, OBJECT_ID_LEN)
+            || !CollectCommand::is_lowercase_hex(&pair.manifest, OBJECT_ID_LEN)
         {
             return Err(ScanFault::Malformed);
         }
@@ -2051,7 +2091,7 @@ impl WorkspaceCollector {
             return Ok(None);
         };
         let text = text.trim();
-        if is_lowercase_hex(text, OBJECT_ID_LEN) {
+        if CollectCommand::is_lowercase_hex(text, OBJECT_ID_LEN) {
             return Ok(Some(text.to_string()));
         }
         let Some(name) = text.strip_prefix("ref: ") else {
@@ -2231,7 +2271,7 @@ impl WorkspaceCollector {
         let free = facts.f_bavail.saturating_mul(facts.f_frsize);
         if used.saturating_add(growth) > self.limits.store_bytes
             || free.saturating_sub(growth) < 64 * 1024 * 1024
-            || !crate::contract::inode_reserve_available(&facts, inodes, 1024)
+            || !crate::contract::Contract::inode_reserve_available(&facts, inodes, 1024)
         {
             return Err(ScanFault::Failed);
         }
@@ -2474,7 +2514,7 @@ fn git_bare_init(git: &GitStore, deadline: Instant) -> Result<(), ScanFault> {
 }
 
 fn scrubbed_git(bin: &Path, home: &Path, config: &Path) -> Command {
-    let mut command = crate::exec_core::command_pgid(bin);
+    let mut command = crate::exec_core::ExecCtx::command_pgid(bin);
     command.env_clear();
     command.env("HOME", home);
     command.env("GIT_CONFIG_GLOBAL", config);
@@ -3438,7 +3478,7 @@ impl SecretChecker {
             return;
         }
         for &byte in chunk {
-            if is_base64url(byte) {
+            if CollectCommand::is_base64url(byte) {
                 self.push_base64(byte);
                 if self.hit {
                     return;
@@ -3580,7 +3620,7 @@ fn index_listing(stdout: &[u8]) -> Result<BTreeMap<Vec<u8>, TreeObject>, ScanFau
         let mode = parts.next().ok_or(ScanFault::Malformed)?.to_string();
         let kind = parts.next().ok_or(ScanFault::Malformed)?.to_string();
         let oid = parts.next().ok_or(ScanFault::Malformed)?;
-        if parts.next().is_some() || !is_lowercase_hex(oid, OBJECT_ID_LEN) {
+        if parts.next().is_some() || !CollectCommand::is_lowercase_hex(oid, OBJECT_ID_LEN) {
             return Err(ScanFault::Malformed);
         }
         let path = record[tab + 1..].to_vec();
@@ -3639,7 +3679,7 @@ fn interpret_ref(
         return Ok(None);
     };
     let text = text.trim();
-    if is_lowercase_hex(text, OBJECT_ID_LEN) {
+    if CollectCommand::is_lowercase_hex(text, OBJECT_ID_LEN) {
         return Ok(Some(text.to_string()));
     }
     if let Some(name) = text.strip_prefix("ref: ") {
@@ -3662,7 +3702,7 @@ fn packed_ref(git_fd: &OwnedFd, name: &str) -> Result<Option<String>, ScanFault>
         let Some((oid, ref_name)) = line.split_once(' ') else {
             continue;
         };
-        if ref_name == name && is_lowercase_hex(oid, OBJECT_ID_LEN) {
+        if ref_name == name && CollectCommand::is_lowercase_hex(oid, OBJECT_ID_LEN) {
             return Ok(Some(oid.to_string()));
         }
     }
@@ -3850,7 +3890,7 @@ fn push_mktree(out: &mut Vec<u8>, mode: &str, kind: &str, oid: &str, name: &[u8]
 fn parse_oid(bytes: &[u8]) -> Result<String, ScanFault> {
     let text = std::str::from_utf8(bytes).map_err(|_| ScanFault::Failed)?;
     let oid = text.trim();
-    if is_lowercase_hex(oid, OBJECT_ID_LEN) {
+    if CollectCommand::is_lowercase_hex(oid, OBJECT_ID_LEN) {
         Ok(oid.to_string())
     } else {
         Err(ScanFault::Failed)
@@ -3874,6 +3914,7 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ScanFault> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
     use std::ffi::CString;
     use std::fs::{self, File};

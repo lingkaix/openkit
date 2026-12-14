@@ -3,7 +3,7 @@
 use opentelemetry::trace::{Link, SpanContext, Status, TraceContextExt, Tracer};
 use opentelemetry::{Context, KeyValue, global};
 #[cfg(test)]
-use super::fixtures::{extract, inject};
+use super::fixtures::extract;
 
 /// One bounded local operation; early returns close it with a safe failure status.
 pub struct Observation {
@@ -52,6 +52,39 @@ impl Observation {
         }
         span.end();
         self.finished = true;
+    }
+    /// Initializes the optional OTLP trace provider from standard environment controls.
+    pub fn initialize() -> Option<opentelemetry_sdk::trace::SdkTracerProvider> {
+        initialize()
+    }
+
+    /// Captures bounded pre-delete container resource diagnostics.
+    pub async fn before_delete(
+        handle: &crate::exec_core::AttemptHandle,
+        ctx: &crate::exec_core::ExecCtx,
+        socket: &std::path::Path,
+        sandbox_id: &str,
+        sandbox_name: &str,
+    ) -> Option<serde_json::Value> {
+        super::resource_summary::observe_before_delete(
+            handle,
+            ctx,
+            socket,
+            sandbox_id,
+            sandbox_name,
+        )
+        .await
+    }
+
+    /// Captures bounded credential-mount diagnostics for a live container.
+    pub async fn credential_mounts(
+        ctx: &crate::exec_core::ExecCtx,
+        socket: &std::path::Path,
+        sandbox_id: &str,
+        sandbox_name: &str,
+    ) -> Option<serde_json::Value> {
+        super::resource_summary::observe_credential_mounts(ctx, socket, sandbox_id, sandbox_name)
+            .await
     }
 }
 
@@ -185,13 +218,14 @@ pub(super) fn provider_for_endpoint(
 /// Starts a bounded best-effort flush without extending any product shutdown bound.
 pub fn shutdown(provider: Option<opentelemetry_sdk::trace::SdkTracerProvider>) {
     if let Some(provider) = provider {
-        let _ = crate::exec_core::spawn_epoch_thread("nanohost-telemetry-shutdown", move || {
+        let _ = crate::exec_core::ExecCtx::spawn_epoch_thread("nanohost-telemetry-shutdown", move || {
             let _ = provider.shutdown_with_timeout(std::time::Duration::from_secs(1));
         });
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;

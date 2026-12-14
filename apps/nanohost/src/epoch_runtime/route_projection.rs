@@ -4,19 +4,14 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use std::io::Write;
 use bytes::{Bytes, BytesMut};
 use h2::server::SendResponse;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
+use http::{HeaderMap, Method, Request, Response, StatusCode};
 use tokio::sync::{RwLock, Semaphore, watch};
 
-use crate::contract::{
-    CAPABILITY_IN_FLIGHT_BYTES, INFERENCE_IN_FLIGHT_BYTES, RouteFamily,
-    WORKER_CONTROL_IN_FLIGHT_BYTES, route_stream_limit, valid_sandbox_bridge_binding,
-};
-use crate::observe::Observation;
+use crate::contract::RouteFamily;
 
 const CAPABILITY_BODY_MAX_BYTES: usize = 512 * 1024;
 const SANDBOX_BINDING_HEADER: &str = "x-openkit-sandbox-binding";
@@ -64,7 +59,7 @@ impl OuterRouteProjection {
                 RouteFamily::Inference,
                 RouteFamily::Capabilities,
             ]
-            .map(|family| Arc::new(Semaphore::new(route_stream_limit(family)))),
+            .map(|family| Arc::new(Semaphore::new(crate::contract::Contract::route_stream_limit(family)))),
         });
     }
 
@@ -152,8 +147,8 @@ impl OuterRouteProjection {
             return Err("outer route family saturated");
         };
         let body_limit = match family {
-            RouteFamily::WorkerControl => WORKER_CONTROL_IN_FLIGHT_BYTES,
-            RouteFamily::Inference => INFERENCE_IN_FLIGHT_BYTES,
+            RouteFamily::WorkerControl => crate::contract::Contract::WORKER_CONTROL_IN_FLIGHT_BYTES,
+            RouteFamily::Inference => crate::contract::Contract::INFERENCE_IN_FLIGHT_BYTES,
             RouteFamily::Capabilities => CAPABILITY_BODY_MAX_BYTES,
         };
         let (parts, mut nested_body) = request.into_parts();
@@ -279,6 +274,16 @@ impl OuterRouteProjection {
 }
 
 /// Sends one exact byte block after the peer grants stream capacity.
+impl OuterRouteProjection {
+    pub async fn send_h2_bytes(
+        stream: &mut h2::SendStream<Bytes>,
+        bytes: Bytes,
+        end_stream: bool,
+    ) -> Result<(), &'static str> {
+        send_h2_bytes(stream, bytes, end_stream).await
+    }
+}
+
 pub async fn send_h2_bytes(
     stream: &mut h2::SendStream<Bytes>,
     bytes: Bytes,

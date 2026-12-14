@@ -53,22 +53,25 @@ use crate::contract::{RuntimeEffectKind, StorageAttachmentRequest};
 use crate::exec_core::{SystemClock, WriterAbsenceProof};
 #[cfg(test)]
 use super::docker_image::{IMAGE_METADATA_TIMEOUT, MID_EPOCH_IMPORT_TIMEOUT, is_canonical_local_digest, run_image_metadata_command};
+use super::docker_image::DockerImageBackend;
+#[cfg(test)]
 use super::docker_image::{
-    AttemptImportOutcome, DockerImageBackend, ImageBackend, ImageImportError, import_attempt_image,
+    AttemptImportOutcome, ImageBackend, ImageImportError, import_attempt_image,
 };
 use super::docker_ingress::DockerIngressHandle;
 use super::source_projection::SourceProjection;
 use super::fault::{
-    CreateCertaintyLossPoint, CreateUncertainty, EpochAction, EpochFault,
-    EpochIncarnationBindings, FenceCompletionLatch,
-    MemberFailureSignal, OPENKIT_NANOHOST_SLICE,
-    REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE, STARTUP_READINESS_HARD_LIMIT,
-    SandboxIncarnation, WatchedTask, member_failure_from_child_wait,
-    read_process_cgroup, record_task_abort, record_task_return, trace_member_failure,
+    EpochFault, EpochIncarnationBindings, FenceCompletionLatch, MemberFailureSignal,
+    OPENKIT_NANOHOST_SLICE, SandboxIncarnation,
+};
+#[cfg(test)]
+use super::fault::{
+    CreateCertaintyLossPoint, CreateUncertainty, EpochAction,
+    REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE, STARTUP_READINESS_HARD_LIMIT, WatchedTask,
+    member_failure_from_child_wait,
 };
 
 use super::openshell_client::{HarnessTaskHandles, NanoHostOpenShellClient};
-use crate::contract as openshell_release;
 use crate::durable_store::PersistentVolumeStore;
 
 #[cfg(test)]
@@ -89,8 +92,6 @@ use super::sandbox_bridge::{
     RetainedExportResult, read_import_staging, stage_export,
 };
 
-/// systemd slice containing NanoHost and every Runtime Epoch member.
-
 /// Fixed loopback port for the closed V1 epoch-local Gateway.
 const GATEWAY_PORT: &str = "17670";
 
@@ -99,9 +100,6 @@ compile_error!("NanoHost supports only linux/amd64 and linux/arm64 Supervisor im
 
 /// Maximum wait for each local socket, namespace or process prerequisite.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Fresh roots through complete readiness share the transport specification's hard bound.
-
 
 /// Enters one retained Linux network namespace.
 unsafe fn setns_network(fd: i32) -> i32 {
@@ -553,6 +551,42 @@ impl EpochPlan {
 }
 
 /// Returns the identity allocated once for this physical Epoch.
+impl EpochCoordinator {
+    pub const STARTUP_READINESS_HARD_LIMIT: Duration = super::fault::STARTUP_READINESS_HARD_LIMIT;
+    pub const REBUILD_FENCE_STARTED_PATH: &str = super::epoch_evidence::REBUILD_FENCE_STARTED_PATH;
+    pub const REBUILD_HARD_LIMIT: Duration = super::epoch_evidence::REBUILD_HARD_LIMIT;
+
+    pub fn validate_backend(value: &str) -> Result<(), &'static str> {
+        match configured_backend(value)? {
+            RuntimeBackend::Docker => Ok(()),
+        }
+    }
+
+    pub fn physical_epoch_for_plan(plan: &EpochPlan) -> String {
+        physical_epoch_for_plan(plan)
+    }
+
+    pub fn resolve_epoch_nameservers(source: &str) -> Result<Vec<Ipv4Addr>, &'static str> {
+        resolve_epoch_nameservers(source)
+    }
+
+    pub fn require_prior_mounts_absent(root: &Path) -> Result<(), &'static str> {
+        super::mount_ops::require_prior_mounts_absent(root)
+    }
+
+    pub fn record_fence_started_at(path: &Path, fence_started: SystemTime) -> io::Result<()> {
+        super::epoch_evidence::record_fence_started_at(path, fence_started)
+    }
+
+    pub fn clear_fence_started_at(path: &Path) -> io::Result<()> {
+        super::epoch_evidence::clear_fence_started_at(path)
+    }
+
+    pub fn fence_to_ready_within_limit(elapsed: Duration, readiness_proved: bool) -> bool {
+        super::epoch_evidence::measure_fence_to_ready(elapsed, readiness_proved).ready
+    }
+}
+
 pub fn physical_epoch_for_plan(plan: &EpochPlan) -> String {
     plan.physical_epoch.clone()
 }
@@ -715,6 +749,7 @@ impl EpochMemberMonitor {
     }
 
     /// Starts the monitor while retaining the proved private namespace descriptors.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn start_with_namespaces(
         children: Vec<Child>,
         private_namespaces: Option<PrivateNamespaceDescriptors>,
@@ -761,7 +796,7 @@ impl EpochMemberMonitor {
         let worker_signal = member_failure_signal.clone();
         let fence_completed_signal = FenceCompletionLatch::new();
         let worker_fence_completed = fence_completed_signal.clone();
-        let worker = crate::exec_core::spawn_epoch_thread("epoch-supervisor", move || {
+        let worker = crate::exec_core::ExecCtx::spawn_epoch_thread("epoch-supervisor", move || {
             let mut children = OwnedEpochChildren {
                 children,
                 private_namespaces,
@@ -891,7 +926,7 @@ impl EpochMemberMonitor {
                     )));
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    crate::exec_core::sleep_async_step(Duration::from_millis(50)).await
+                    crate::exec_core::ExecCtx::sleep_async_step(Duration::from_millis(50)).await
                 }
             }
         }
@@ -993,7 +1028,7 @@ fn observe_fresh_writer_renewal(
     docker: &DockerImageBackend,
     startup_deadline: tokio::time::Instant,
 ) -> Result<WriterAbsenceProof<'static>, EpochFault> {
-    crate::exec_core::run_startup_block_in_place(|| {
+    crate::exec_core::AttemptRuntime::run_startup_block_in_place(|| {
         runtime.block_on(await_gateway_health(startup_deadline, async {
             if !client.report_inventory().await?.observed.is_empty() {
                 return Err(EpochFault::PartialStart);
@@ -1025,6 +1060,7 @@ async fn sandbox_delete_with_observation(
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 async fn observe_sandbox_before_stop(
     observation: impl std::future::Future<Output = Option<serde_json::Value>>,
     operation_deadline: tokio::time::Instant,
@@ -1227,7 +1263,7 @@ impl EpochCoordinator {
                 return Err(EpochFault::PartialStart);
             }
 
-            let health = crate::exec_core::run_startup_block_in_place(|| {
+            let health = crate::exec_core::AttemptRuntime::run_startup_block_in_place(|| {
                 runtime.block_on(async {
                     await_gateway_health(startup_deadline, async {
                         loop {
@@ -1241,7 +1277,7 @@ impl EpochCoordinator {
                                     break Err(EpochFault::IdentityMismatch);
                                 }
                                 Err(EpochFault::PartialStart | EpochFault::MemberExited(_)) => {
-                                    crate::exec_core::sleep_async_step(Duration::from_millis(50))
+                                    crate::exec_core::ExecCtx::sleep_async_step(Duration::from_millis(50))
                                         .await;
                                 }
                                 Err(fault) => break Err(fault),
@@ -1513,7 +1549,7 @@ impl EpochCoordinator {
             .await
             .map_err(|reason| (reason, Vec::new()))?;
         let receipts_id = receipts.clone();
-        crate::exec_core::spawn_epoch_blocking("readiness-receipt-identity", move || {
+        crate::exec_core::AttemptRuntime::spawn_epoch_blocking("readiness-receipt-identity", move || {
             receipts_id.check_identity()
         })
         .await
@@ -1523,7 +1559,7 @@ impl EpochCoordinator {
         let known = input.known;
         let projection = input.projection;
         let persistent_volumes = input.persistent_volumes;
-        let computed = crate::exec_core::spawn_epoch_blocking("readiness-probe", move || {
+        let computed = crate::exec_core::AttemptRuntime::spawn_epoch_blocking("readiness-probe", move || {
             let (root, mounted) = projection
                 .readiness_mounts()
                 .map_err(|reason| (reason, Vec::new()))?;
@@ -1650,12 +1686,12 @@ impl EpochCoordinator {
                     && actual_mounts == reported_mounts
                     && carrier_mounts_ok
                 {
-                    candidates.push(crate::exec_core::LiveCreateCandidate {
-                        id: entry.id.clone(),
-                        original_request: entry.original_request.clone(),
-                        attempt: entry.attempt.clone(),
-                        storage: entry.storage.clone(),
-                    });
+                    candidates.push(crate::exec_core::ReceiptStore::live_create_candidate(
+                        entry.id.clone(),
+                        entry.original_request.clone(),
+                        entry.attempt.clone(),
+                        entry.storage.clone(),
+                    ));
                 }
             }
             Ok((
@@ -1671,7 +1707,7 @@ impl EpochCoordinator {
             Vec::new()
         } else {
             let receipts_confirm = receipts.clone();
-            crate::exec_core::spawn_epoch_blocking("readiness-confirm-creates", move || {
+            crate::exec_core::AttemptRuntime::spawn_epoch_blocking("readiness-confirm-creates", move || {
                 receipts_confirm.confirm_live_creates(&candidates)
             })
             .await
@@ -1794,7 +1830,7 @@ impl EpochCoordinator {
     #[cfg(test)]
     fn incarnation_id_for_name(&self, name: &str) -> Option<&str> {
         self.incarnation_bindings()?.admitted_slots.values().find_map(|entry| {
-            (crate::contract::sandbox_name(&entry.id).as_deref() == Ok(name))
+            (crate::contract::Contract::sandbox_name(&entry.id).as_deref() == Ok(name))
                 .then_some(entry.id.as_str())
         })
     }
@@ -1899,7 +1935,7 @@ impl EpochCoordinator {
     fn incarnation_scope(&self) -> crate::contract::ProviderScope<'_> {
         crate::contract::ProviderScope {
             gateway: self.client.endpoint(),
-            workspace: crate::contract::GATEWAY_WORKSPACE,
+            workspace: crate::contract::Contract::GATEWAY_WORKSPACE,
             host_epoch: &self.physical_epoch,
         }
     }
@@ -1931,6 +1967,7 @@ impl EpochCoordinator {
 
     /// Creates the exact original once and binds its verified native object identity.
     #[cfg(test)]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn create_reserved_incarnation_inner(
         &mut self,
         request: &LifecycleEffectRequest,
@@ -1950,6 +1987,7 @@ impl EpochCoordinator {
 
     /// Creates the exact original once bounded by `deadline` and optional `cancel` (G4, G8).
     #[cfg(test)]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn create_reserved_incarnation_before(
         &mut self,
         request: &LifecycleEffectRequest,
@@ -2103,6 +2141,7 @@ impl EpochCoordinator {
 
     /// Selects the exact admitted row before reading its provider's live native identity.
     #[cfg(test)]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn prove_incarnation(
         &self,
         id: &str,
@@ -2118,6 +2157,7 @@ impl EpochCoordinator {
 
     /// Selects the exact admitted row and inspects its provider bounded by `deadline` and `cancel` (G4, G8).
     #[cfg(test)]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn prove_incarnation_before(
         &self,
         id: &str,
@@ -2139,7 +2179,7 @@ impl EpochCoordinator {
         let observed = self.live_sandboxes.get(id).and_then(|row| row.sandbox.as_ref());
         #[cfg(test)]
         let observed = observed.or(self.current_sandbox.as_ref().filter(|sandbox| {
-            crate::contract::sandbox_name(id).as_deref() == Ok(sandbox.name.as_str())
+            crate::contract::Contract::sandbox_name(id).as_deref() == Ok(sandbox.name.as_str())
         }));
         let sandbox = observed.ok_or(AddressError::Conflict)?;
         if incarnation.id != id
@@ -2173,6 +2213,7 @@ impl EpochCoordinator {
 
     /// Selects the original once and closes admission before observing physical absence.
     #[cfg(test)]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn stop_incarnation_inner(
         &mut self,
         id: &str,
@@ -2228,8 +2269,6 @@ impl EpochCoordinator {
         stop_deadline: Instant,
         cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
     ) -> Result<LifecycleEffectOutput, StopIncarnationError> {
-        use crate::contract::sandbox_name;
-
         let pending = |coordinator: &mut Self| {
             coordinator
                 .check_member_liveness()
@@ -2242,7 +2281,7 @@ impl EpochCoordinator {
 
         self.check_member_liveness()
             .map_err(StopIncarnationError::Epoch)?;
-        if origin != self.physical_epoch || sandbox_name(id).as_deref() != Ok(name) {
+        if origin != self.physical_epoch || crate::contract::Contract::sandbox_name(id).as_deref() != Ok(name) {
             return Err(StopIncarnationError::Refused);
         }
         let bindings = self
@@ -2335,6 +2374,7 @@ impl EpochCoordinator {
     }
 
     #[cfg(test)]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn stop_original(
         &mut self,
         original: &SandboxIncarnation,
@@ -2491,6 +2531,7 @@ impl EpochCoordinator {
     }
 
     #[cfg(test)]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn prove_stopped_incarnation(
         &self,
         original: &SandboxIncarnation,
@@ -2591,7 +2632,7 @@ impl EpochCoordinator {
         }
         #[cfg(not(test))]
         {
-            Path::new(crate::contract::WORKSPACE_SCAN_ROOT)
+            Path::new(crate::contract::Contract::WORKSPACE_SCAN_ROOT)
         }
     }
 
@@ -2679,7 +2720,7 @@ impl EpochCoordinator {
             // The fake Gateway has no filesystem. Project only its mount sources
             // beneath the fixed native root; keep actual attachment bytes in TMPDIR.
             for mount in &mut mounts {
-                mount.source = Path::new(crate::contract::PERSISTENT_VOLUME_ROOT)
+                mount.source = Path::new(crate::contract::Contract::PERSISTENT_VOLUME_ROOT)
                     .join("create-fixture")
                     .join(
                         mount
@@ -2701,6 +2742,7 @@ impl EpochCoordinator {
 
     /// Removal follows exact native absence. A failure enters the existing Epoch fence.
     #[cfg(test)]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn remove_credentials_after_absence(&mut self) -> Result<(), EpochFault> {
         if !self.static_provider_bindings.is_empty() {
             let result = tokio::task::block_in_place(|| {
@@ -2781,6 +2823,7 @@ impl EpochCoordinator {
 
     /// Keep credentials and the retained writer held until the private daemon is empty.
     #[cfg(test)]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn complete_sandbox_cleanup(&mut self, name: &str) -> Result<(), EpochFault> {
         let physical = self
             .image_backend
@@ -2825,6 +2868,7 @@ impl EpochCoordinator {
     ///
     /// Returns the fail-stop lifecycle fault after terminating all members.
     #[cfg(test)]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn delete_sandbox_inner(
         &mut self,
         name: &str,
@@ -2863,6 +2907,7 @@ impl EpochCoordinator {
     /// Returns request-local failed creation only after native absence, credential cleanup and attachment release.
     /// Uncertainty or identity mismatch keeps the existing monitor fence over every member.
     #[cfg(test)]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn execute_lifecycle_effect_inner(
         &mut self,
         request: &LifecycleEffectRequest,
@@ -3090,7 +3135,7 @@ impl EpochCoordinator {
     /// Returns a bounded failure after exact sandbox cleanup; an unproved delete
     /// fences the epoch through the existing lifecycle owner.
     #[cfg(test)]
-    #[allow(dead_code)]
+    #[allow(dead_code, clippy::disallowed_methods, clippy::disallowed_types)]
     fn import_reference(
         &mut self,
         sandbox: &SandboxRef,
@@ -3192,6 +3237,7 @@ impl EpochCoordinator {
 
     /// Imports only to an admitted memory inode, then proves the installed mount view.
     #[cfg(test)]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn import_credential(
         &mut self,
         sandbox: &SandboxRef,
@@ -3314,7 +3360,7 @@ impl EpochCoordinator {
     /// Returns a bounded failure after removing reachable staging and requesting
     /// exact sandbox cleanup; an unproved delete fences the epoch.
     #[cfg(test)]
-    #[allow(dead_code)]
+    #[allow(dead_code, clippy::disallowed_methods, clippy::disallowed_types)]
     fn export_file_inner(
         &mut self,
         request: &FileEffectRequest,
@@ -3479,7 +3525,7 @@ fn fence_initiated(children: &mut [Child], fault: &EpochFault, fence_started_pat
 /// Writes one diagnostic line on a detached thread, so a blocked stderr never
 /// delays a fence or the fault return that follows it. A failed spawn drops the line.
 fn log_detached(line: String) {
-    let _ = crate::exec_core::spawn_epoch_thread("log-detached", move || {
+    let _ = crate::exec_core::ExecCtx::spawn_epoch_thread("log-detached", move || {
         eprintln!("{line}")
     });
 }
@@ -3555,9 +3601,9 @@ fn path_arg(path: &Path) -> String {
 
 /// Renders the Gateway configuration for one private epoch.
 fn gateway_config(docker_socket: &Path, auth_path: &Path) -> io::Result<String> {
-    let supervisor_image = openshell_release::supervisor_image()
+    let supervisor_image = crate::contract::Contract::supervisor_image()
         .ok_or_else(|| io::Error::other("OpenShell release metadata is invalid"))?;
-    let sandbox_runtime_image = openshell_release::sandbox_runtime_image()
+    let sandbox_runtime_image = crate::contract::Contract::sandbox_runtime_image()
         .ok_or_else(|| io::Error::other("OpenShell release metadata is invalid"))?;
     Ok(format!(
         "[openshell]\nversion = 2\n\n[openshell.gateway]\ncompute_driver = \"docker\"\nguest_tls_ca = \"{auth}/ca.crt\"\n\n[openshell.gateway.tls]\ncert_path = \"{auth}/server/tls.crt\"\nkey_path = \"{auth}/server/tls.key\"\nclient_ca_path = \"{auth}/ca.crt\"\n\n[openshell.gateway.mtls_auth]\nenabled = true\n\n[openshell.gateway.gateway_jwt]\nsigning_key_path = \"{auth}/jwt/signing.pem\"\npublic_key_path = \"{auth}/jwt/public.pem\"\nkid_path = \"{auth}/jwt/kid\"\ngateway_id = \"openkit-nanohost\"\nttl_secs = 3600\n\n[openshell.drivers.docker]\nsocket_path = \"{}\"\nsupervisor_image = \"{supervisor_image}\"\nsandbox_runtime_image = \"{sandbox_runtime_image}\"\nallow_driver_config = true\nenable_bind_mounts = true\n\n[openshell.drivers.docker.resource_admission]\nenabled = false\n",
@@ -3868,7 +3914,7 @@ fn retain_private_namespaces(child: &mut Child) -> io::Result<PrivateNamespaceDe
                 mount: Arc::new(OwnedFd::from(mount)),
             });
         }
-        crate::exec_core::sleep_blocking_step(Duration::from_millis(25));
+        crate::exec_core::ExecCtx::sleep_blocking_step(Duration::from_millis(25));
     }
     Err(io::Error::other("private namespace proof timed out"))
 }
@@ -3902,7 +3948,7 @@ fn wait_for_member_namespaces(
         {
             return true;
         }
-        crate::exec_core::sleep_blocking_step(Duration::from_millis(25));
+        crate::exec_core::ExecCtx::sleep_blocking_step(Duration::from_millis(25));
     }
     false
 }
@@ -3935,7 +3981,7 @@ fn wait_for_slirp_ready(
     if ready_reader.read_exact(&mut signal).is_err() || !matches!(child.try_wait(), Ok(None)) {
         return false;
     }
-    crate::exec_core::spawn_epoch_thread("netns-tap0-probe", move || {
+    crate::exec_core::ExecCtx::spawn_epoch_thread("netns-tap0-probe", move || {
         // SAFETY: the dedicated probe thread changes only its own network
         // namespace and exits immediately after the bounded local inspection.
         if unsafe { setns_network(namespace_descriptor.as_raw_fd()) } != 0 {
@@ -3964,7 +4010,7 @@ fn wait_for_socket(child: &mut Child, socket: &Path) -> bool {
         if !matches!(child.try_wait(), Ok(None)) {
             return false;
         }
-        crate::exec_core::sleep_blocking_step(Duration::from_millis(25));
+        crate::exec_core::ExecCtx::sleep_blocking_step(Duration::from_millis(25));
     }
     false
 }
@@ -3981,7 +4027,7 @@ fn wait_for_success(child: &mut Child) -> Result<(), &'static str> {
             Ok(Some(status)) => {
                 return status.success().then_some(()).ok_or("nonzero");
             }
-            Ok(None) => crate::exec_core::sleep_blocking_step(Duration::from_millis(25)),
+            Ok(None) => crate::exec_core::ExecCtx::sleep_blocking_step(Duration::from_millis(25)),
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -4001,7 +4047,7 @@ fn wait_for_child_success(child: &mut Child, deadline: Instant) -> bool {
             Ok(Some(status)) => {
                 return status.success() && crate::exec_core::SystemClock::std_now() < deadline;
             }
-            Ok(None) => crate::exec_core::sleep_blocking_step(
+            Ok(None) => crate::exec_core::ExecCtx::sleep_blocking_step(
                 deadline
                     .saturating_duration_since(crate::exec_core::SystemClock::std_now())
                     .min(Duration::from_millis(25)),
@@ -4042,6 +4088,7 @@ fn terminate_children(children: &mut [Child]) {
 mod fixtures;
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
     #[tokio::test]
     async fn unwinding_a_create_keeps_the_other_incarnations_original() {

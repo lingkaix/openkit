@@ -17,9 +17,6 @@ use super::fixtures::{oci_manifest_digest, test_oci_archive};
 /// Default content ceiling for one NanoHost Image Store.
 pub const IMAGE_STORE_DEFAULT_CAPACITY_BYTES: u64 = 200 * 1024 * 1024 * 1024;
 
-/// Hard bound for one OCI archive, independent of total store capacity.
-use crate::contract::IMAGE_ARCHIVE_MAX_BYTES;
-
 /// Fixed service and local-maintenance Image Store root.
 pub const IMAGE_STORE_ROOT: &str = "/var/lib/openkit/nanohost-images";
 
@@ -310,7 +307,7 @@ impl ImageStore {
         let source_metadata = source.metadata()?;
         if !source_metadata.is_file()
             || source_metadata.len() == 0
-            || source_metadata.len() > IMAGE_ARCHIVE_MAX_BYTES
+            || source_metadata.len() > crate::contract::Contract::IMAGE_ARCHIVE_MAX_BYTES
         {
             return Err(StoreError::DigestMismatch);
         }
@@ -378,7 +375,7 @@ impl ImageStore {
             ResolvedImport, import_projection_size, resolve_import_archive, write_import_projection,
         };
         let metadata = source.metadata().map_err(StoreError::from)?;
-        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > IMAGE_ARCHIVE_MAX_BYTES {
+        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > crate::contract::Contract::IMAGE_ARCHIVE_MAX_BYTES {
             return Err(StoreError::DigestMismatch.into());
         }
         let resolved = resolve_import_archive(&mut source, expected_digest)?;
@@ -997,8 +994,10 @@ fn open_regular_nofollow(path: &Path) -> Result<File, StoreError> {
 /// # Errors
 ///
 /// Rejects a symlink, non-regular file, or filesystem failure.
-pub fn open_archive_nofollow(path: &Path) -> Result<File, StoreError> {
-    open_regular_nofollow(path)
+impl ImageStore {
+    pub fn open_archive_nofollow(path: &Path) -> Result<File, StoreError> {
+        open_regular_nofollow(path)
+    }
 }
 
 fn open_new_private(path: &Path) -> Result<File, StoreError> {

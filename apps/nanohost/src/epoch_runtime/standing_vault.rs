@@ -14,7 +14,12 @@ use std::sync::{Arc, Mutex};
 use crate::exec_core::{StandingCustodyHandle, StandingCustodyId};
 
 use super::credential_carrier::{CredentialCarrier, CredentialMountView};
-use super::openshell_client::WorkerBootstrapMonitor;
+use super::fault::{EpochFault, FenceCompletionLatch};
+use super::openshell_client::{
+    LifecycleEffectKind, LifecycleEffectRequest, LifecycleEffectResult, NanoHostOpenShellClient,
+    WorkerBootstrapMonitor, WorkerBootstrapRequest,
+};
+use super::route_projection::OuterRouteProjection;
 use super::sandbox_bridge::OpenSandboxBridge;
 
 #[derive(Default)]
@@ -23,6 +28,10 @@ struct VaultInner {
     bridges: BTreeMap<StandingCustodyId, (OpenSandboxBridge, Arc<AtomicBool>)>,
     bootstraps: BTreeMap<StandingCustodyId, (WorkerBootstrapMonitor, Arc<AtomicBool>)>,
     credential_views: BTreeMap<StandingCustodyId, CredentialMountView>,
+    epoch_fence: Option<(
+        std::sync::mpsc::SyncSender<Option<EpochFault>>,
+        FenceCompletionLatch,
+    )>,
 }
 
 /// Process-local vault holding heavy standing Sandbox handles keyed by `StandingCustodyId`.
@@ -133,6 +142,102 @@ impl StandingResourceVault {
         for (monitor, alive) in guard.bootstraps.values() {
             alive.store(monitor.is_live(), Ordering::Release);
         }
+    }
+
+    /// Attaches the Epoch monitor fence channel + completion latch to this vault.
+    pub fn attach_epoch_fence(&self, coordinator: &super::epoch_coordinator::EpochCoordinator) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.epoch_fence = coordinator.epoch_fence_pair();
+    }
+
+    /// Triggers the Epoch monitor fence and waits until `fence-started` is recorded.
+    pub async fn trigger_epoch_fence(&self, fault: EpochFault) {
+        let fence = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.epoch_fence.clone()
+        };
+        if let Some((fence_tx, fence_done)) = fence {
+            match fence_tx.try_send(Some(fault)) {
+                Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    fence_done.wait().await;
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
+            }
+        }
+    }
+
+    /// Opens the sandbox bridge + bootstrap monitor via `NanoHostOpenShellClient`, proves both
+    /// live, and stores them under custody handles in this vault.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_and_store_bridge_with_ctx(
+        &self,
+        client: &NanoHostOpenShellClient,
+        ctx: &crate::exec_core::ExecCtx,
+        open_req_id: &str,
+        observed_id: &str,
+        observed_name: &str,
+        sandbox_integration_binding_ref: &str,
+        sandbox_binding_ref: &str,
+        route_projection: OuterRouteProjection,
+    ) -> Result<(StandingCustodyHandle, StandingCustodyHandle), &'static str> {
+        let request = LifecycleEffectRequest::new(
+            open_req_id,
+            sandbox_integration_binding_ref,
+            observed_name,
+            LifecycleEffectKind::OpenBridge,
+        );
+        let bootstrap = WorkerBootstrapRequest {
+            sandbox_id: observed_id.to_owned(),
+            request_id: open_req_id.to_owned(),
+            sandbox_integration_binding_ref: sandbox_integration_binding_ref.to_owned(),
+            sandbox_binding_ref: sandbox_binding_ref.to_owned(),
+        };
+        let outcome = client
+            .execute_lifecycle_effect_with_ctx(
+                ctx,
+                &request,
+                None,
+                Some(bootstrap),
+                Some(route_projection),
+            )
+            .await
+            .map_err(|_| "bridge result unavailable")?;
+        match outcome {
+            LifecycleEffectResult::BridgeOpened {
+                bridge,
+                exec_monitor,
+            } => {
+                if !bridge.harness_ready() || !exec_monitor.is_live() {
+                    exec_monitor.discard_after_sandbox_deletion();
+                    return Err("bridge result unavailable");
+                }
+                let bridge_handle = self.store_bridge(bridge);
+                let boot_handle = self.store_bootstrap(exec_monitor);
+                Ok((bridge_handle, boot_handle))
+            }
+            _ => Err("bridge result conflicts with its original"),
+        }
+    }
+
+    /// Closes a borrowed `OpenSandboxBridge` via `NanoHostOpenShellClient`.
+    pub async fn close_bridge_with_ctx(
+        &self,
+        client: &NanoHostOpenShellClient,
+        ctx: &crate::exec_core::ExecCtx,
+        close_req_id: &str,
+        lease_id: &str,
+        locator: &str,
+        bridge: OpenSandboxBridge,
+    ) {
+        let request = LifecycleEffectRequest::new(
+            close_req_id,
+            lease_id,
+            locator,
+            LifecycleEffectKind::CloseBridge,
+        );
+        let _ = client
+            .execute_lifecycle_effect_with_ctx(ctx, &request, Some(bridge), None, None)
+            .await;
     }
 
     /// Discards retired heavy standing objects (calling `discard_after_sandbox_deletion` on

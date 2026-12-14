@@ -1,6 +1,7 @@
 //! Exercises the fixed CLI before service initialization or local entry access.
 
 #![cfg(target_os = "linux")]
+#![allow(clippy::disallowed_methods)]
 
 use std::io::Write;
 use std::os::unix::process::CommandExt;

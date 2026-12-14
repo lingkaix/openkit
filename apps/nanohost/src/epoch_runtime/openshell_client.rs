@@ -51,23 +51,20 @@ use crate::exec_core::{EpochCancelToken, OwnerBudget, SystemClock};
 #[cfg(test)]
 use super::fault::CreateUncertainty;
 use super::route_projection::OuterRouteProjection;
-use crate::contract::{AddressError, BoundAddress, GATEWAY_WORKSPACE, IncarnationRow, ProviderScope};
-use crate::contract as openshell_release;
-use crate::contract::PERSISTENT_VOLUME_ROOT;
+use crate::contract::{AddressError, BoundAddress, IncarnationRow, ProviderScope};
 use super::credential_carrier::StorageMount;
 #[cfg(test)]
-use super::sandbox_bridge::BRIDGE_REESTABLISH_HARD_BOUND;
+use crate::contract::BRIDGE_REESTABLISH_HARD_BOUND;
 use super::sandbox_bridge::{
     FORWARD_FRAME_CHANNEL_CAPACITY, OpenSandboxBridge,
     TcpForwardByteStream, serve_sandbox_http2,
 };
-use crate::contract::SANDBOX_INTEGRATION_TARGET;
 
 /// Maximum bytes in one file-transfer input chunk or output event.
 const FILE_EFFECT_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Maximum aggregate bytes moved by one V1 file effect.
-const FILE_EFFECT_MAX_BYTES: usize = crate::contract::FILE_BYTES as usize + 1;
+const FILE_EFFECT_MAX_BYTES: usize = crate::contract::Contract::FILE_BYTES as usize + 1;
 
 /// Exact value-free worker-entry evidence accepted before bridge establishment.
 const WORKER_ENTRY_MARKER: &[u8] = b"OPENKIT_WORKER_SHIM_ENTRY_V1\n";
@@ -138,7 +135,7 @@ pub(super) fn storage_driver_config_for_projection(
                 .filter(|source| {
                     !source.chars().any(char::is_control)
                         && match &mount.credential {
-                            None => mount.source.starts_with(PERSISTENT_VOLUME_ROOT),
+                            None => mount.source.starts_with(crate::contract::Contract::PERSISTENT_VOLUME_ROOT),
                             Some(credential) => {
                                 credential.source().is_ok_and(|path| path == mount.source)
                                     && credential.target() == mount.target
@@ -411,7 +408,7 @@ impl WorkerBootstrapRequest {
                 && !value.chars().any(char::is_control)
         });
         if !lineage_valid
-            || !crate::contract::valid_sandbox_bridge_binding(&self.sandbox_binding_ref)
+            || !crate::contract::Contract::valid_sandbox_bridge_binding(&self.sandbox_binding_ref)
         {
             return Err(EpochFault::IdentityMismatch);
         }
@@ -533,7 +530,7 @@ pub async fn observed_release_identity(
         .health()
         .await
         .map_err(|_| EpochFault::PartialStart)?;
-    if Some(health.version.as_str()) != openshell_release::version().as_deref() {
+    if Some(health.version.as_str()) != crate::contract::Contract::version().as_deref() {
         return Err(EpochFault::IdentityMismatch);
     }
     if health.status != ServiceStatus::Healthy {
@@ -662,7 +659,7 @@ impl NanoHostOpenShellClient {
                     .port_u16()
                     .filter(|port| *port == 17670)
                     .ok_or_else(|| io::Error::other("Gateway connector port rejected"))?;
-                let worker = crate::exec_core::spawn_epoch_thread(
+                let worker = crate::exec_core::ExecCtx::spawn_epoch_thread(
                     "gateway-netns-connect",
                     move || {
                         // SAFETY: this dedicated connector thread changes only its
@@ -769,12 +766,7 @@ impl NanoHostOpenShellClient {
         material: &crate::exec_core::RevocableView,
         write_started: &AtomicBool,
     ) -> Result<serde_json::Value, crate::contract::ProviderRefusal> {
-        use crate::contract::{
-            ProviderProjection, ProviderRefusal, profile_digest, project_instance,
-        };
-        use crate::contract::{expected_static_policy, static_protection_proof};
-        use crate::contract::verify_effective_policy;
-        use crate::contract::{ProviderFacilities, require_facilities};
+        use crate::contract::{ProviderFacilities, ProviderProjection, ProviderRefusal};
         use openshell_sdk::raw::proto::{
             AttachSandboxProviderRequest, GetSandboxConfigRequest, ListSandboxProvidersRequest,
             PolicySource,
@@ -788,14 +780,14 @@ impl NanoHostOpenShellClient {
             .raw_grpc()
             .get_sandbox_config(GetSandboxConfigRequest {
                 name: sandbox.name.clone(),
-                workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
+                workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
                 ..Default::default()
             })
             .await
             .map_err(|_| unproved)?
             .into_inner();
         // Provider facilities are always enabled on the pinned 0.1 Gateway.
-        require_facilities(
+        crate::contract::Contract::require_facilities(
             &ProviderFacilities {
                 providers_v2: Some(true),
                 effective_policy: Some(before.policy.is_some()),
@@ -810,8 +802,8 @@ impl NanoHostOpenShellClient {
         {
             return Err(ProviderRefusal::PolicyUnproved);
         }
-        verify_effective_policy(
-            &expected_static_policy(&binding.base_policy, prior)?,
+        crate::contract::Contract::verify_effective_policy(
+            &crate::contract::Contract::expected_static_policy(&binding.base_policy, prior)?,
             before
                 .policy
                 .as_ref()
@@ -822,7 +814,7 @@ impl NanoHostOpenShellClient {
                 .raw_grpc()
                 .list_sandbox_providers(ListSandboxProvidersRequest {
                     sandbox: sandbox.name.clone(),
-                    workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
+                    workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
                     ..Default::default()
                 })
                 .await
@@ -846,7 +838,7 @@ impl NanoHostOpenShellClient {
             ]
             .iter()
             .any(|key| existing.metadata[*key] != binding.metadata[*key])
-                || profile_digest(&existing.profile)? != profile_digest(&binding.profile)?
+                || crate::contract::Contract::profile_digest(&existing.profile)? != crate::contract::Contract::profile_digest(&binding.profile)?
             {
                 return Err(ProviderRefusal::InvalidProjection);
             }
@@ -886,7 +878,7 @@ impl NanoHostOpenShellClient {
                 .attach_sandbox_provider(AttachSandboxProviderRequest {
                     sandbox: sandbox.name.clone(),
                     provider: binding.provider_name.clone(),
-                    workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
+                    workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
                     ..Default::default()
                 })
                 .await
@@ -902,7 +894,7 @@ impl NanoHostOpenShellClient {
             .raw_grpc()
             .list_sandbox_providers(ListSandboxProvidersRequest {
                 sandbox: sandbox.name.clone(),
-                workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
+                workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
                 ..Default::default()
             })
             .await
@@ -937,7 +929,7 @@ impl NanoHostOpenShellClient {
             .raw_grpc()
             .get_sandbox_config(GetSandboxConfigRequest {
                 name: sandbox.name.clone(),
-                workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
+                workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
                 ..Default::default()
             })
             .await
@@ -950,8 +942,8 @@ impl NanoHostOpenShellClient {
         {
             return Err(ProviderRefusal::PolicyUnproved);
         }
-        let digest = verify_effective_policy(
-            &expected_static_policy(&binding.base_policy, &admitted)?,
+        let digest = crate::contract::Contract::verify_effective_policy(
+            &crate::contract::Contract::expected_static_policy(&binding.base_policy, &admitted)?,
             after
                 .policy
                 .as_ref()
@@ -993,7 +985,7 @@ impl NanoHostOpenShellClient {
         {
             return Err(ProviderRefusal::EvidenceUnproved);
         }
-        static_protection_proof(binding, &digest, &openshell_release)
+        crate::contract::Contract::static_protection_proof(binding, &digest, &openshell_release)
     }
 
     /// Removes only known private projections after exact Sandbox absence, bounded by `ExecCtx` (D5).
@@ -1018,7 +1010,7 @@ impl NanoHostOpenShellClient {
                 .raw_grpc()
                 .delete_provider(openshell_sdk::raw::proto::DeleteProviderRequest {
                     name: binding.provider_name.clone(),
-                    workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
+                    workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
                     ..Default::default()
                 })
                 .await
@@ -1031,7 +1023,7 @@ impl NanoHostOpenShellClient {
                 .raw_grpc()
                 .get_provider(openshell_sdk::raw::proto::GetProviderRequest {
                     name: binding.provider_name.clone(),
-                    workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
+                    workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
                 })
                 .await
             {
@@ -1049,6 +1041,7 @@ impl NanoHostOpenShellClient {
     /// Returns proved native cleanup for a definite create failure. Identity mismatch,
     /// ambiguous creation, and unproved cleanup remain Epoch faults.
     #[cfg(test)]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     async fn create_sandbox_inner(
         &self,
         spec: SandboxSpec,
@@ -1080,7 +1073,7 @@ impl NanoHostOpenShellClient {
             policy,
             (storage_mounts, None),
             expected_name.clone(),
-            GATEWAY_WORKSPACE,
+            crate::contract::Contract::GATEWAY_WORKSPACE,
         )?;
         let response = client.raw_grpc().create_sandbox(request).await;
         let sandbox = match response {
@@ -1382,7 +1375,7 @@ impl NanoHostOpenShellClient {
         let session = deadline
             .run_cancellable(grpc.create_ssh_session(CreateSshSessionRequest {
                 sandbox: sandbox_name.to_string(),
-                workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
+                workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
             }))
             .await
             .map_err(|_| EpochFault::MemberExited(None))?
@@ -1392,7 +1385,7 @@ impl NanoHostOpenShellClient {
             return Err(EpochFault::IdentityMismatch);
         }
 
-        let (host, port) = SANDBOX_INTEGRATION_TARGET
+        let (host, port) = crate::contract::Contract::SANDBOX_INTEGRATION_TARGET
             .split_once(':')
             .ok_or(EpochFault::IdentityMismatch)?;
         let port = port
@@ -1406,7 +1399,7 @@ impl NanoHostOpenShellClient {
                     .run_cancellable(outbound.send(TcpForwardFrame {
                         payload: Some(tcp_forward_frame::Payload::Init(TcpForwardInit {
                             sandbox: sandbox_name.to_string(),
-                            workspace: GATEWAY_WORKSPACE.into(),
+                            workspace: crate::contract::Contract::GATEWAY_WORKSPACE.into(),
                             service_id: "openkit-sandbox-integration".to_string(),
                             target: Some(tcp_forward_init::Target::Tcp(TcpRelayTarget {
                                 host: host.to_string(),
@@ -1462,7 +1455,7 @@ impl NanoHostOpenShellClient {
             let route_sandbox_integration_binding_ref = sandbox_integration_binding_ref.clone();
             let route_sandbox_binding_ref = sandbox_binding_ref.clone();
             let mut route_server = AbortOnDropJoin::new(
-                crate::exec_core::spawn_epoch_standing_task(
+                crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
                     "sandbox-bridge-route-server",
                     async move {
                 let admission_binding_ref = route_sandbox_integration_binding_ref.clone();
@@ -1806,7 +1799,7 @@ impl NanoHostOpenShellClient {
         let start = ExecSandboxInput {
             payload: Some(exec_sandbox_input::Payload::Start(ExecSandboxRequest {
                 sandbox: sandbox_name.to_string(),
-                workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
+                workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
                 command: command.to_vec(),
                 workdir: String::new(),
                 environment: Default::default(),
@@ -1955,7 +1948,7 @@ impl NanoHostOpenShellClient {
         let mut grpc = self.connected()?.raw_grpc();
         let rpc_fut = grpc.exec_sandbox(ExecSandboxRequest {
                 sandbox: sandbox_name.to_string(),
-                workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
+                workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
                 command: vec!["/usr/local/bin/openkit-worker-shim".to_string()],
                 workdir: "/workspace".to_string(),
                 environment: HashMap::new(),
@@ -2023,7 +2016,7 @@ fn spawn_bootstrap_monitor<S>(
 where
     S: Stream<Item = Result<ExecSandboxEvent, tonic::Status>> + Unpin + Send + 'static,
 {
-    crate::exec_core::spawn_epoch_standing_task(
+    crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
         "worker-bootstrap-monitor",
         async move {
         let result = monitor_worker_bootstrap(events, marker_ready).await;
@@ -2113,7 +2106,7 @@ pub(super) async fn dormant_provider_import_inner(
 ) -> Result<(), crate::contract::ProviderRefusal> {
     use crate::contract::ProviderRefusal::NativeUnproved;
     use openshell_sdk::raw::proto::{ImportProviderProfilesRequest, ProviderProfileImportItem};
-    if !crate::contract::identity_part(deployment)
+    if !crate::contract::Contract::identity_part(deployment)
         || !profile.id.starts_with(&format!("okp-{deployment}-"))
     {
         return Err(NativeUnproved);
@@ -2171,7 +2164,7 @@ pub(super) async fn dormant_provider_create_inner(
         .name
         .clone();
     let expected_type = provider.r#type.clone();
-    if !crate::contract::identity_part(deployment)
+    if !crate::contract::Contract::identity_part(deployment)
         || !expected_name.starts_with(&format!("oki-{deployment}-"))
         || !expected_type.starts_with(&format!("okp-{deployment}-"))
     {
@@ -2181,7 +2174,7 @@ pub(super) async fn dormant_provider_create_inner(
         .raw_grpc()
         .create_provider(openshell_sdk::raw::proto::CreateProviderRequest {
             provider: Some(provider),
-            workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
+            workspace_scope: Some(workspace_selector(crate::contract::Contract::GATEWAY_WORKSPACE)),
             ..Default::default()
         })
         .await
@@ -2196,7 +2189,7 @@ pub(super) async fn dormant_provider_create_inner(
     {
         return Err(NativeUnproved);
     }
-    crate::contract::normalize_provider(&observed)
+    crate::contract::Contract::normalize_provider(&observed)
 }
 
 /// Distinguishes a closed provider request from uncertain Create delivery.
@@ -2502,8 +2495,6 @@ impl NanoHostOpenShellClient {
         &self,
         bound: &BoundAddress<'_, '_>,
     ) -> Result<Option<SandboxRef>, &'static str> {
-        use crate::contract::INCARNATION_LABEL;
-
         let scope = bound.scope();
         let client = self.connected().map_err(|_| "Gateway unavailable")?;
         // A provider label selector would hide an incompatible occupant of the mapped name.
@@ -2519,7 +2510,7 @@ impl NanoHostOpenShellClient {
             row.name == bound.name()
                 || row
                     .labels
-                    .get(INCARNATION_LABEL)
+                    .get(crate::contract::Contract::INCARNATION_LABEL)
                     .is_some_and(|id| id == bound.incarnation())
         });
         let Some(sandbox) = matches.next() else {
@@ -2748,6 +2739,20 @@ impl EnvironmentProvider for NanoHostOpenShellClient {
     }
 }
 
+/// Preserves the existing pre-watch response/bridge select on the original join.
+impl std::future::Future
+    for WatchedTask<Result<WorkerBootstrapCompletion, EpochFault>>
+{
+    type Output = ();
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        self.poll_completion(context, MemberFailureSubject::HarnessResponse)
+    }
+}
+
 #[cfg(test)]
 impl NanoHostOpenShellClient {}
 
@@ -2755,6 +2760,7 @@ impl NanoHostOpenShellClient {}
 mod fixtures;
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
     use std::path::PathBuf;
 
@@ -4219,20 +4225,6 @@ mod tests {
         inv.await.unwrap();
         assert!(del_res.is_err());
         assert!(started_del.elapsed() < Duration::from_secs(5));
-    }
-}
-
-/// Preserves the existing pre-watch response/bridge select on the original join.
-impl std::future::Future
-    for WatchedTask<Result<WorkerBootstrapCompletion, EpochFault>>
-{
-    type Output = ();
-
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        self.poll_completion(context, MemberFailureSubject::HarnessResponse)
     }
 }
 

@@ -4,7 +4,7 @@
 //! Each pause point uses an RAII `PauseGuard` so dropping the guard clears the hook and
 //! releases any waiting worker thread or async task.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+#![allow(clippy::disallowed_methods, clippy::disallowed_types, dead_code)]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};

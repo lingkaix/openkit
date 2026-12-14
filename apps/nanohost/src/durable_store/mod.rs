@@ -11,45 +11,35 @@ mod persistent_volume;
 #[cfg(test)]
 mod fixtures;
 
-#[allow(unused_imports)]
+pub(crate) use collect_staging::{CollectCommand, WorkspaceCollectDelivery};
+#[cfg(test)]
 pub(crate) use collect_staging::{
-    required_pair, store_directory,
-    CandidateBody, CollectCommand, StagedCandidate, WorkspaceCandidate, WorkspaceCollectDelivery,
-    delivery_headers, is_base64url, is_identifier, is_lowercase_hex, is_request_id,
+    CandidateBody, WorkspaceCandidate, delivery_headers, required_pair, store_directory,
     validate_collect_command, validate_collect_value,
 };
 
-#[allow(unused_imports)]
 pub(crate) use image_backend::{
     ImageBackendImportError, ImageBackendImportOutcome, ImageBackendOps,
 };
 
-#[allow(unused_imports)]
 pub(crate) use image_store::{
-    IMAGE_STORE_ROOT, ImageStore, LocalArchiveError, StoreEntryStatus, StoreError, StoreLineage,
-    open_archive_nofollow,
+    ImageStore, LocalArchiveError, StoreEntryStatus, StoreError, StoreLineage,
 };
 
-#[allow(unused_imports)]
+pub(crate) use oci_archive::{AcquisitionError, DeadlineReader, ImageIoStage, OciArchive};
+#[cfg(test)]
 pub(crate) use oci_archive::{
-    ResolvedImport, SelectedPlatformManifest, import_projection_size, resolve_import_archive, select_host_platform_manifest, write_import_projection,
-    ARCHIVE_CHUNK_BYTES, AcquisitionError, DeadlineReader, ExecDeadlineReader, ImageIoFailure,
-    ImageIoStage, OCI_DOCUMENT_MAX_BYTES, RETAINED_PARENT_ALIAS_REPOSITORY, TarHeader,
-    VerifiedArchive, VerifiedArchiveMember, copy_reader, digest_hex, ensure_before,
-    host_oci_platform, indexed_document_media_type, manifest_matches_descriptor, next_tar_header,
-    parse_image_manifest, read_archive_exact, read_bounded_tar_member,
-    read_member_stream, remaining_before, retained_parent_alias, seek_tar_padding, tar_octal,
-    tar_text, validate_digest, validated_descriptor_sizes, verify_descriptor_members,
-    verify_oci_archive, verify_oci_archive_before, verify_oci_archive_with_deadline,
-    verify_raw_import_names, verify_raw_import_names_before,
+    ARCHIVE_CHUNK_BYTES, OCI_DOCUMENT_MAX_BYTES, ResolvedImport, host_oci_platform,
+    next_tar_header, parse_image_manifest, read_bounded_tar_member, read_member_stream,
+    resolve_import_archive, retained_parent_alias, seek_tar_padding, select_host_platform_manifest,
+    verify_oci_archive, verify_oci_archive_before, verify_raw_import_names,
+    verify_raw_import_names_before,
 };
 
-#[allow(unused_imports)]
-pub(crate) use persistent_volume::{
-    CollectionWorktree, IMAGE_SEED_COPY_FAILED, IMAGE_SEED_EXTRACTION_FAILED, IMAGE_SEED_REJECTED,
-    ImageStorageLayout, PersistentVolumeStore, StorageWorkerDeps, run_storage_attempt,
-    run_storage_inspect_attempt, run_storage_purge_attempt,
-};
+pub(crate) use persistent_volume::{PersistentVolumeStore, StorageWorkerDeps};
+#[cfg(test)]
+pub(crate) use persistent_volume::{CollectionWorktree, IMAGE_SEED_REJECTED, ImageStorageLayout};
+
 #[cfg(test)]
 pub(crate) use fixtures::{
     append_test_tar_directory, append_test_tar_entry, append_test_tar_member, oci_manifest_digest,

@@ -22,83 +22,68 @@ mod standing_vault;
 mod start_barrier;
 mod stop_verifier;
 
-#[allow(unused_imports)]
-pub(crate) use credential_carrier::{
-    CarrierImportError, CredentialCarrier, CredentialMount, CredentialMountView, StorageMount,
-    remove_fenced_epoch_carriers,
-};
+pub(crate) use credential_carrier::{CredentialCarrier, StorageMount};
+#[cfg(test)]
+pub(crate) use credential_carrier::remove_fenced_epoch_carriers;
 
-#[allow(unused_imports)]
-pub(crate) use docker_image::{
-    AttemptImportOutcome, DockerImageBackend, ImageBackend, ImageImportError,
-    MID_EPOCH_IMPORT_TIMEOUT, import_attempt_image,
-};
+pub(crate) use docker_image::DockerImageBackend;
 
-#[allow(unused_imports)]
-pub(crate) use docker_ingress::{DockerIngress, DockerIngressHandle};
+pub(crate) use docker_ingress::DockerIngressHandle;
+#[cfg(test)]
+pub(crate) use docker_ingress::DockerIngress;
 
-#[allow(unused_imports)]
+#[cfg(test)]
 pub(crate) use environment_provider::{AbsenceProof, Absent, EnvironmentProvider, ProviderInventory};
 #[cfg(test)]
 pub(crate) use fixtures::{
-    IncarnationResources, KeepAbsent, KeepPresent, LifecycleEffectError, LifecycleEffectOutput,
-    Present, ReservedCreate, StopIncarnationError, dormant_provider_create,
-    dormant_provider_import, storage_driver_config, tests,
+    KeepAbsent, KeepPresent, LifecycleEffectError, LifecycleEffectOutput, Present,
+    dormant_provider_create, dormant_provider_import, storage_driver_config, tests,
 };
 
-#[allow(unused_imports)]
-pub(crate) use epoch_coordinator::{
-    EpochCoordinator, EpochMemberSpec, EpochNetworkNamespaceMode, EpochPlan, EpochProcessRole,
-    ReadinessCheckInput, ReadinessCheckOutput, RuntimeBackend, SharedEpochCoordinator,
-    configured_backend, dockerd_dns_arguments, physical_epoch_for_plan, resolve_epoch_nameservers,
-};
+pub(crate) use epoch_coordinator::{EpochCoordinator, EpochPlan, SharedEpochCoordinator};
+#[cfg(test)]
+pub(crate) use epoch_coordinator::{RuntimeBackend, configured_backend};
 
-#[allow(unused_imports)]
-pub(crate) use epoch_evidence::{
-    REBUILD_FENCE_STARTED_PATH, REBUILD_HARD_LIMIT, clear_fence_started_at,
-    measure_fence_to_ready, observe_recovery_at, record_fence_started_at,
-};
+pub(crate) use epoch_evidence::observe_recovery_at;
+#[cfg(test)]
+pub(crate) use epoch_evidence::{clear_fence_started_at, record_fence_started_at};
 
-#[allow(unused_imports)]
+pub(crate) use fault::{EpochFault, MemberFailureSignal};
+#[cfg(test)]
 pub(crate) use fault::{
-    CreateCertaintyLossPoint, CreateUncertainty, EpochAction, EpochFault,
-    EpochIncarnationBindings, FenceCompletionLatch, MemberFailureSignal, OPENKIT_NANOHOST_SLICE,
-    REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE, STARTUP_READINESS_HARD_LIMIT, SandboxIncarnation,
-    WatchedTask, read_process_cgroup, record_task_abort, record_task_return,
+    CreateCertaintyLossPoint, REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE, STARTUP_READINESS_HARD_LIMIT,
 };
 
-#[allow(unused_imports)]
-pub(crate) use mount_ops::{
-    mount_present, require_no_mounts, require_prior_mounts_absent, unmount,
-};
+#[cfg(test)]
+pub(crate) use mount_ops::{mount_present, unmount};
 
-#[allow(unused_imports)]
 pub(crate) use openshell_client::{
-    IncarnationCreate, IncarnationCreateFailure, LifecycleEffectKind, LifecycleEffectRequest,
-    LifecycleEffectResult, NanoHostOpenShellClient, StaticProviderActivationError,
-    WorkerBootstrapCompletion, WorkerBootstrapMonitor, WorkerBootstrapRequest,
-    observed_release_identity,
+    IncarnationCreate, IncarnationCreateFailure, NanoHostOpenShellClient,
+    StaticProviderActivationError,
+};
+#[cfg(test)]
+pub(crate) use openshell_client::{
+    LifecycleEffectKind, LifecycleEffectRequest, WorkerBootstrapCompletion, WorkerBootstrapMonitor,
+    WorkerBootstrapRequest, observed_release_identity,
 };
 
-#[allow(unused_imports)]
-pub(crate) use route_projection::{OuterRouteProjection, is_initial_harness_poll, send_h2_bytes};
+pub(crate) use route_projection::OuterRouteProjection;
+#[cfg(test)]
+pub(crate) use route_projection::{is_initial_harness_poll, send_h2_bytes};
 
-#[allow(unused_imports)]
+pub(crate) use sandbox_bridge::{FileEffectRequest, OpenSandboxBridge, RetainedExportResult};
+#[cfg(test)]
 pub(crate) use sandbox_bridge::{
-    EffectCarriage, FORWARD_FRAME_CHANNEL_CAPACITY, TcpForwardByteStream, serve_sandbox_http2, FILE_EFFECT_MAX_BYTES, FileEffectKind, FileEffectPresence, FileEffectRequest,
-    OpenSandboxBridge, RetainedExportResult, read_import_staging, stage_export,
+    FILE_EFFECT_MAX_BYTES, FORWARD_FRAME_CHANNEL_CAPACITY, FileEffectKind, FileEffectPresence,
+    TcpForwardByteStream, serve_sandbox_http2, stage_export,
 };
 
-#[allow(unused_imports)]
-pub(crate) use source_projection::{
-    ReadinessContainer, SourceProjection, observe_readiness_containers,
-};
+pub(crate) use source_projection::SourceProjection;
+#[cfg(test)]
+pub(crate) use source_projection::observe_readiness_containers;
 
-#[allow(unused_imports)]
 pub(crate) use standing_vault::StandingResourceVault;
 
-#[allow(unused_imports)]
 pub(crate) use start_barrier::require_previous_failure_group_gone;
 
-#[allow(unused_imports)]
 pub(crate) use stop_verifier::StopContainers;

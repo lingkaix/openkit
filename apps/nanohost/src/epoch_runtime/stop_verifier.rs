@@ -6,23 +6,16 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    ffi::CString,
     fs, io,
     io::Read,
-    os::{
-        fd::OwnedFd,
-        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
-    },
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
-
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::time::Instant;
 
 use super::docker_ingress::container_id;
-use super::credential_carrier::in_mount_namespace;
 use super::source_projection::{CGROUP_ROOT, ContainerState, daemon_client, daemon_inventory, inspect_container};
 #[cfg(test)]
 use super::source_projection::observe_readiness_containers;
@@ -32,7 +25,7 @@ use super::source_projection::observe_readiness_containers;
 fn stop_verifier_key() -> &'static crate::exec_core::StopVerifierMintKey {
     static KEY: std::sync::OnceLock<crate::exec_core::StopVerifierMintKey> =
         std::sync::OnceLock::new();
-    KEY.get_or_init(crate::exec_core::init_stop_verifier_key)
+    KEY.get_or_init(crate::exec_core::StopVerifierMintKey::init)
 }
 
 /// Fixed production systemd cgroup parent selected by the private daemon.
@@ -217,7 +210,7 @@ impl StopContainers {
                 }
             }
             if attempt < 2 {
-                crate::exec_core::sleep_async_step(Duration::from_millis(20)).await;
+                crate::exec_core::ExecCtx::sleep_async_step(Duration::from_millis(20)).await;
             }
         }
         Err("Live Sandbox container has no proved cgroup")
@@ -561,7 +554,7 @@ fn wait_state_with_ctx(
         if wait.is_zero() {
             return Err("Sandbox cgroup transition unproved at deadline");
         }
-        crate::exec_core::sleep_blocking_step(wait);
+        crate::exec_core::ExecCtx::sleep_blocking_step(wait);
     }
 }
 

@@ -3,28 +3,17 @@
 // Owner of Docker image probe/import deadline clocks.
 #![allow(clippy::disallowed_methods)]
 
-use std::fs::{self, File};
-use std::future::Future;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use super::fault::EpochFault;
-use std::pin::Pin;
-use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use tokio::sync::Notify;
-
-use crate::durable_store::{
-    AcquisitionError, ImageBackendImportError, ImageBackendImportOutcome, ImageBackendOps,
-    ImageStore, StoreError, retained_parent_alias, verify_raw_import_names_before,
-};
-use crate::exec_core::{
-    ExecCtx, command_pgid, sleep_async_step, sleep_blocking_step, spawn_epoch_blocking,
-};
+use crate::durable_store::{ImageStore, OciArchive, StoreError};
 
 /// Absolute hard bound shared by archive-name verification and one cold image load.
 pub const MID_EPOCH_IMPORT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -135,7 +124,7 @@ fn run_image_metadata_command_cancellable(
                     output.extend_from_slice(&buffer[..count]);
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    crate::exec_core::sleep_blocking_step(Duration::from_millis(5));
+                    crate::exec_core::ExecCtx::sleep_blocking_step(Duration::from_millis(5));
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => return Err(ImageImportError::Inspect),
@@ -227,9 +216,9 @@ impl DockerImageBackend {
     /// Builds a direct Docker command bound only to the epoch-private daemon.
     fn command(&self) -> Command {
         #[cfg(test)]
-        let mut command = crate::exec_core::command_pgid(&self.program);
+        let mut command = crate::exec_core::ExecCtx::command_pgid(&self.program);
         #[cfg(not(test))]
-        let mut command = crate::exec_core::command_pgid("/usr/bin/docker");
+        let mut command = crate::exec_core::ExecCtx::command_pgid("/usr/bin/docker");
         command.env(
             "DOCKER_HOST",
             format!("unix://{}", self.docker_socket.display()),
@@ -498,6 +487,7 @@ impl DockerImageBackend {
     }
 }
 
+#[allow(clippy::enum_variant_names)]
 enum GatedLoadError {
     CancelledBeforeContact,
     DeadlineBeforeContact,
@@ -518,7 +508,7 @@ impl DockerImageBackend {
                 inner: &mut content,
                 ctx,
             };
-            if verify_raw_import_names_before(&mut reader, ctx.deadline_at()).is_err() {
+            if OciArchive::verify_raw_import_names_before(&mut reader, ctx.deadline_at()).is_err() {
                 return Err(ctx
                     .check()
                     .err()
@@ -557,7 +547,7 @@ impl DockerImageBackend {
     ) -> Result<(), ImageImportError> {
         if !is_canonical_local_digest(digest)
             || alias
-                != retained_parent_alias(digest).map_err(|_| ImageImportError::DigestMismatch)?
+                != OciArchive::retained_parent_alias(digest).map_err(|_| ImageImportError::DigestMismatch)?
         {
             return Err(ImageImportError::DigestMismatch);
         }
@@ -730,7 +720,7 @@ impl DockerImageBackend {
                 inner: &mut content,
                 cancelled,
             };
-            if verify_raw_import_names_before(&mut reader, deadline).is_err() {
+            if OciArchive::verify_raw_import_names_before(&mut reader, deadline).is_err() {
                 return Err(if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
                     GatedLoadError::CancelledBeforeContact
                 } else if Instant::now() >= deadline {

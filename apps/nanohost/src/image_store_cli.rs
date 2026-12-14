@@ -6,9 +6,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::durable_store::{
-    ImageStore, StoreEntryStatus, StoreError, StoreLineage, open_archive_nofollow,
-};
+use crate::durable_store::{ImageStore, StoreEntryStatus, StoreError, StoreLineage};
 
 /// Result of inspecting process arguments before service initialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +67,7 @@ pub fn dispatch(args: &[String]) -> Result<ImageStoreCliOutcome, ImageStoreCliEr
         _ => return Err(ImageStoreCliError::Usage),
     };
     let archive = match command {
-        Command::Import(path, _) => Some(open_archive_nofollow(Path::new(path))?),
+        Command::Import(path, _) => Some(ImageStore::open_archive_nofollow(Path::new(path))?),
         _ => None,
     };
     let store = ImageStore::open_fixed()?;

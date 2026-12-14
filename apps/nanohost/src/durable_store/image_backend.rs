@@ -3,8 +3,6 @@
 use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::future::Future;
-use std::pin::Pin;
 
 use crate::exec_core::ExecCtx;
 use super::image_store::ImageStore;
@@ -19,6 +17,7 @@ pub enum ImageBackendImportOutcome {
 
 /// Classified error from importing one verified attempt image into the private Docker backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum ImageBackendImportError {
     CancelledBeforeContact,
     DeadlineBeforeContact,

@@ -1497,7 +1497,6 @@ fn exact(outcome: &ExecutorOutcome) -> bool {
 /// physically isolated sibling B continue real container I/O without whole-daemon emptiness failure.
 #[test]
 #[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]
-
 fn w2_lab_physically_isolated_sibling_io_continues() {
     run_in_s0_lab(
         "w2_lab_physically_isolated_sibling_io_continues",
@@ -1873,7 +1872,6 @@ fn w5_lab_q4_controls_ordered_cgroup_source_withdrawal_and_successor_volume() {
 /// detaching the writer, and after release + G+1 reuse, replaying G's stop spares G+1 bytes.
 #[test]
 #[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]
-
 fn w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1() {
     run_in_s0_lab(
         "w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1",
@@ -1959,7 +1957,6 @@ fn w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1() {
 /// outside kernel/daemon/store facts.
 #[test]
 #[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]
-
 fn w7_lab_same_epoch_stop_worker_crash_cuts_and_double_replay() {
     run_in_s0_lab(
         "w7_lab_same_epoch_stop_worker_crash_cuts_and_double_replay",

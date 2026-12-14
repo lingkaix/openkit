@@ -1,19 +1,18 @@
 //! Request-private file carriage with bounded buffers and occupied-disk admission.
 
-use std::fs::{self, File, OpenOptions};
 use std::future::Future;
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+#[cfg(test)]
+use std::fs;
+use std::io::{self, Read};
+#[cfg(test)]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bytes::Bytes;
-use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::exec_core::{AttemptHandle, AttemptWorkResult};
 use crate::exec_core::{ExecAbortReason, ExecCtx};
@@ -23,28 +22,18 @@ use crate::exec_core::{
     PublicationProposal, SandboxFacts,
 };
 use crate::exec_core::ExecutorOutcome;
-use crate::contract::{CHUNK_BYTES, EVIDENCE_BYTES, FILE_BYTES};
+#[cfg(test)]
+use crate::contract::{CHUNK_BYTES, FILE_BYTES};
 use crate::epoch_runtime::StandingResourceVault;
 use crate::exec_core::{FileStage, ImportEntry, VerifiedFile};
 use crate::session::RawImportEntry;
-use crate::contract::{
-    FailureResidue, HostTransferExportPresence, HostTransferExportPurpose, HostTransferObjectSpec,
-    parse_transfer_spec,
-};
-use crate::contract::{
-    AddressError, BoundAddress, GATEWAY_WORKSPACE, IncarnationRow, ProviderScope,
-};
+use crate::contract::{FailureResidue, HostTransferExportPresence, HostTransferExportPurpose, HostTransferObjectSpec};
+use crate::contract::{AddressError, BoundAddress, IncarnationRow, ProviderScope};
 use crate::epoch_runtime::NanoHostOpenShellClient;
 use crate::contract::ProviderRefusal;
 use crate::contract::StaticProviderBinding;
-use crate::epoch_runtime::{
-    EffectCarriage, FILE_EFFECT_MAX_BYTES, FileEffectKind, FileEffectPresence, FileEffectRequest,
-    RetainedExportResult, read_import_staging, stage_export,
-};
-use crate::exec_core::{
-    MaterialRevocationScope, MaterialUnit, RevocableView, SealedSecret, SecretBuf, StagedTempDir,
-    scrub_slice,
-};
+use crate::epoch_runtime::{FileEffectRequest, OpenSandboxBridge, RetainedExportResult};
+use crate::exec_core::{MaterialRevocationScope, MaterialUnit, RevocableView, SealedSecret, SecretBuf, StagedTempDir};
 
 
 /// Scrubs all string bytes inside a JSON value in place before drop (D8).
@@ -54,7 +43,7 @@ fn scrub_json_value(value: &mut Value) {
         Value::String(text) => {
             // SAFETY: replacing every byte with `0` keeps valid UTF-8.
             let bytes = unsafe { text.as_bytes_mut() };
-            scrub_slice(bytes);
+            crate::exec_core::ScrubbedBytes::scrub_slice(bytes);
             text.clear();
         }
         Value::Array(items) => {
@@ -83,10 +72,10 @@ pub async fn prove_sandbox_with_ctx(
     if ctx.check().is_err() {
         return Err(AddressError::Unknown);
     }
-    let expected_name = crate::contract::sandbox_name(&facts.incarnation_id)?;
+    let expected_name = crate::contract::Contract::sandbox_name(&facts.incarnation_id)?;
     let scope = ProviderScope {
         gateway: client.endpoint(),
-        workspace: GATEWAY_WORKSPACE,
+        workspace: crate::contract::Contract::GATEWAY_WORKSPACE,
         host_epoch: physical_epoch,
     };
     let mut rows = [IncarnationRow {
@@ -132,6 +121,7 @@ pub trait ProviderPublisher: Send + Sync {
 /// Async transport hook fetching `transfer.import` bytes bounded by `ExecCtx`.
 #[allow(dead_code)]
 pub trait TransferImportFetcher: Send + Sync {
+    #[allow(clippy::type_complexity)]
     fn fetch_import<'a>(
         &'a self,
         ctx: &'a ExecCtx,
@@ -149,6 +139,7 @@ pub struct H2TransferImportFetcher {
 }
 
 impl TransferImportFetcher for H2TransferImportFetcher {
+    #[allow(clippy::type_complexity)]
     fn fetch_import<'a>(
         &'a self,
         ctx: &'a ExecCtx,
@@ -158,7 +149,7 @@ impl TransferImportFetcher for H2TransferImportFetcher {
         let authority = self.authority.clone();
         let mut sender = self.sender.clone();
         Box::pin(async move {
-            crate::session::fetch_transfer_import_bytes_with_ctx(
+            crate::session::EstablishedOuterSession::fetch_transfer_import_bytes(
                 ctx,
                 &authority,
                 &mut sender,
@@ -202,7 +193,7 @@ impl TransferExportUploader for H2TransferExportUploader {
         let authority = self.authority.clone();
         let mut sender = self.sender.clone();
         Box::pin(async move {
-            crate::session::upload_transfer_export_bytes_with_ctx(
+            crate::session::EstablishedOuterSession::upload_transfer_export_bytes(
                 ctx,
                 &authority,
                 &mut sender,
@@ -255,6 +246,7 @@ pub trait SandboxTransferClient: Send + Sync {
         sandbox_name: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Option<Value>, ExecAbortReason>> + Send + 'a>>;
 
+    #[allow(clippy::type_complexity)]
     fn exec_credential_verify<'a>(
         &'a self,
         ctx: &'a ExecCtx,
@@ -264,6 +256,7 @@ pub trait SandboxTransferClient: Send + Sync {
         expected_len: usize,
     ) -> Pin<Box<dyn Future<Output = Result<(i32, Vec<u8>), TransferExecError>> + Send + 'a>>;
 
+    #[allow(clippy::type_complexity)]
     fn exec_import_entry<'a>(
         &'a self,
         ctx: &'a ExecCtx,
@@ -274,6 +267,7 @@ pub trait SandboxTransferClient: Send + Sync {
         expected_len: usize,
     ) -> Pin<Box<dyn Future<Output = Result<(i32, Vec<u8>), TransferExecError>> + Send + 'a>>;
 
+    #[allow(clippy::type_complexity)]
     fn exec_export_file<'a>(
         &'a self,
         ctx: &'a ExecCtx,
@@ -345,7 +339,7 @@ impl SandboxTransferClient for OpenShellTransferClient {
         sandbox_name: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Option<Value>, ExecAbortReason>> + Send + 'a>> {
         Box::pin(async move {
-            ctx.run_cancellable(crate::observe::observe_credential_mounts(
+            ctx.run_cancellable(crate::observe::Observation::credential_mounts(
                 ctx,
                 &self.docker_socket,
                 sandbox_id,
@@ -355,6 +349,7 @@ impl SandboxTransferClient for OpenShellTransferClient {
         })
     }
 
+    #[allow(clippy::type_complexity)]
     fn exec_credential_verify<'a>(
         &'a self,
         ctx: &'a ExecCtx,
@@ -390,6 +385,7 @@ impl SandboxTransferClient for OpenShellTransferClient {
         })
     }
 
+    #[allow(clippy::type_complexity)]
     fn exec_import_entry<'a>(
         &'a self,
         ctx: &'a ExecCtx,
@@ -401,7 +397,7 @@ impl SandboxTransferClient for OpenShellTransferClient {
     ) -> Pin<Box<dyn Future<Output = Result<(i32, Vec<u8>), TransferExecError>> + Send + 'a>> {
         Box::pin(async move {
             let mut source_file = match entry {
-                ImportEntry::File { file, .. } => match read_import_staging(file, request) {
+                ImportEntry::File { file, .. } => match OpenSandboxBridge::read_import_staging(file, request) {
                     Ok(source) => Some(source),
                     Err(_) => return Err(TransferExecError::LocalPreSendRefusal),
                 },
@@ -435,6 +431,7 @@ impl SandboxTransferClient for OpenShellTransferClient {
         })
     }
 
+    #[allow(clippy::type_complexity)]
     fn exec_export_file<'a>(
         &'a self,
         ctx: &'a ExecCtx,
@@ -486,6 +483,82 @@ pub struct TransferExportWorkerDeps {
     pub sandbox_client: Arc<dyn SandboxTransferClient>,
     pub uploader: Option<Arc<dyn TransferExportUploader>>,
     pub file_staging_root: PathBuf,
+}
+
+impl TransferImportWorkerDeps {
+    pub fn for_session(
+        client: NanoHostOpenShellClient,
+        physical_epoch: String,
+        docker_socket: PathBuf,
+        owner_bridge: super::sandbox_worker::OwnerControlBridge,
+        file_staging_root: PathBuf,
+        vault: StandingResourceVault,
+        h2_endpoint: Option<(&str, &h2::client::SendRequest<Bytes>)>,
+    ) -> Self {
+        let sandbox_client = Arc::new(OpenShellTransferClient {
+            client,
+            physical_epoch,
+            docker_socket,
+        }) as Arc<dyn SandboxTransferClient>;
+        let fetcher = h2_endpoint.map(|(auth, tx)| {
+            Arc::new(H2TransferImportFetcher {
+                authority: auth.to_owned(),
+                sender: tx.clone(),
+            }) as Arc<dyn TransferImportFetcher>
+        });
+        Self {
+            sandbox_client,
+            fetcher,
+            provider_publisher: Some(Arc::new(owner_bridge) as Arc<dyn ProviderPublisher>),
+            file_staging_root,
+            vault,
+        }
+    }
+
+    pub async fn run_attempt(
+        self,
+        grant: AttemptGrant,
+        loans: AttemptLoans,
+        handle: AttemptHandle,
+    ) -> AttemptWorkResult {
+        run_transfer_import_attempt(self, grant, loans, handle).await
+    }
+}
+
+impl TransferExportWorkerDeps {
+    pub fn for_session(
+        client: NanoHostOpenShellClient,
+        physical_epoch: String,
+        docker_socket: PathBuf,
+        file_staging_root: PathBuf,
+        h2_endpoint: Option<(&str, &h2::client::SendRequest<Bytes>)>,
+    ) -> Self {
+        let sandbox_client = Arc::new(OpenShellTransferClient {
+            client,
+            physical_epoch,
+            docker_socket,
+        }) as Arc<dyn SandboxTransferClient>;
+        let uploader = h2_endpoint.map(|(auth, tx)| {
+            Arc::new(H2TransferExportUploader {
+                authority: auth.to_owned(),
+                sender: tx.clone(),
+            }) as Arc<dyn TransferExportUploader>
+        });
+        Self {
+            sandbox_client,
+            uploader,
+            file_staging_root,
+        }
+    }
+
+    pub async fn run_attempt(
+        self,
+        grant: AttemptGrant,
+        loans: AttemptLoans,
+        handle: AttemptHandle,
+    ) -> AttemptWorkResult {
+        run_transfer_export_attempt(self, grant, loans, handle).await
+    }
 }
 
 #[allow(dead_code)]
@@ -554,19 +627,19 @@ fn read_verified_file_into_secret(
     // U7: allocate lock-free revocable MaterialUnit BEFORE reading the first byte.
     let unit = MaterialUnit::new(scope, expected_len, "transfer-import-conversion");
     let mut reader = file.reader().map_err(|_| "reference.import sealed body invalid")?;
-    let mut chunk = [0_u8; CHUNK_BYTES];
+    let mut chunk = [0_u8; crate::contract::Contract::CHUNK_BYTES];
     let mut read_total = 0usize;
     while read_total < expected_len {
         let want = (expected_len - read_total).min(chunk.len());
         match reader.read(&mut chunk[..want]) {
             Ok(0) => {
-                scrub_slice(&mut chunk);
+                crate::exec_core::ScrubbedBytes::scrub_slice(&mut chunk);
                 unit.scrub_now();
                 return Err("reference.import body incomplete");
             }
             Ok(n) => {
                 let write_res = unit.write_chunk(&chunk[..n]);
-                scrub_slice(&mut chunk[..n]);
+                crate::exec_core::ScrubbedBytes::scrub_slice(&mut chunk[..n]);
                 if write_res.is_err() {
                     unit.scrub_now();
                     return Err("reference.import secret revoked");
@@ -574,7 +647,7 @@ fn read_verified_file_into_secret(
                 read_total += n;
             }
             Err(_) => {
-                scrub_slice(&mut chunk);
+                crate::exec_core::ScrubbedBytes::scrub_slice(&mut chunk);
                 unit.scrub_now();
                 return Err("reference.import body incomplete");
             }
@@ -603,7 +676,7 @@ pub async fn run_transfer_import_attempt(
         expected_byte_length,
         expected_sha256,
         expected_has_provider_binding,
-    ) = match parse_transfer_spec(&grant.spec) {
+    ) = match crate::contract::Contract::parse_transfer_spec(&grant.spec) {
         Ok(HostTransferObjectSpec::Import {
             incarnation_id,
             attachment_generation,
@@ -733,7 +806,7 @@ pub async fn run_transfer_import_attempt(
     if file_data.incarnation_id != incarnation_id
         || file_data.attachment_generation != attachment_generation
         || file_data.slot != slot
-        || file_data.relative_path != PathBuf::from(&relative_path)
+        || file_data.relative_path != Path::new(&relative_path)
         || !provider_binding_matches
         || !entry_matches
     {
@@ -832,7 +905,7 @@ pub async fn run_transfer_import_attempt(
             if grant.ctx.check().is_err() {
                 return Err("reference.import Provider aborted before contact");
             }
-            let binding = crate::contract::prepare_static_binding(&metadata)
+            let binding = crate::contract::Contract::prepare_static_binding(&metadata)
                 .map_err(|_| "reference.import Provider intent invalid")?;
             if metadata.get("expectedReceiptId").is_some() {
                 return Err("reference.import Provider replacement unavailable");
@@ -844,17 +917,15 @@ pub async fn run_transfer_import_attempt(
                 } if file.length() > 0 && file.length() <= 1024 * 1024 => file,
                 _ => return Err("reference.import Provider carriage invalid"),
             };
-            let req = FileEffectRequest {
-                artifact_submission: false,
-                request_id: grant.key.object_id.clone(),
-                sandbox_id: sandbox.name.clone(),
-                slot: "runtime-credential".into(),
-                relative_path: file_data.relative_path.clone(),
-                sha256: file.digest().into(),
-                byte_length: file.length(),
-                kind: FileEffectKind::ImportReference { executable: false },
-                presence: FileEffectPresence::Required,
-            };
+            let req = FileEffectRequest::new_import(
+                grant.key.object_id.clone(),
+                sandbox.name.clone(),
+                "runtime-credential".into(),
+                file_data.relative_path.clone(),
+                file.digest().into(),
+                file.length(),
+                false,
+            );
             req.validate()
                 .map_err(|_| "reference.import Provider address invalid")?;
             let byte_length = file.length();
@@ -868,21 +939,21 @@ pub async fn run_transfer_import_attempt(
                         expected_len,
                         "provider-import-conversion",
                     );
-                    let mut source = read_import_staging(&file, &req)
+                    let mut source = OpenSandboxBridge::read_import_staging(&file, &req)
                         .map_err(|_| "reference.import Provider sealed body invalid")?;
-                    let mut chunk = [0_u8; CHUNK_BYTES];
+                    let mut chunk = [0_u8; crate::contract::Contract::CHUNK_BYTES];
                     let mut read_total = 0usize;
                     while read_total < expected_len {
                         let want = (expected_len - read_total).min(chunk.len());
                         match source.read(&mut chunk[..want]) {
                             Ok(0) => {
-                                scrub_slice(&mut chunk);
+                                crate::exec_core::ScrubbedBytes::scrub_slice(&mut chunk);
                                 unit.scrub_now();
                                 return Err("reference.import Provider body incomplete");
                             }
                             Ok(n) => {
                                 let write_res = unit.write_chunk(&chunk[..n]);
-                                scrub_slice(&mut chunk[..n]);
+                                crate::exec_core::ScrubbedBytes::scrub_slice(&mut chunk[..n]);
                                 if write_res.is_err() {
                                     unit.scrub_now();
                                     return Err("reference.import Provider secret revoked");
@@ -890,7 +961,7 @@ pub async fn run_transfer_import_attempt(
                                 read_total += n;
                             }
                             Err(_) => {
-                                scrub_slice(&mut chunk);
+                                crate::exec_core::ScrubbedBytes::scrub_slice(&mut chunk);
                                 unit.scrub_now();
                                 return Err("reference.import Provider body incomplete");
                             }
@@ -1136,7 +1207,7 @@ pub async fn run_transfer_import_attempt(
                         Ok(secret)
                     }
                     Err(file) => {
-                        read_verified_file_into_secret(&file, FILE_BYTES, grant.material_scope.clone())
+                        read_verified_file_into_secret(&file, crate::contract::Contract::FILE_BYTES, grant.material_scope.clone())
                     }
                 };
                 deliver_res.and_then(|deliver_buf| {
@@ -1283,35 +1354,23 @@ pub async fn run_transfer_import_attempt(
                                                     settlement: None,
                                                 }
                                             }
-                                            Ok((
-                                                returned_carrier,
-                                                Err(
-                                                    crate::epoch_runtime::CarrierImportError::PreWriteRefused(
-                                                        cause,
-                                                    ),
-                                                ),
-                                            )) => {
-                                                carrier_guard.carrier = Some(returned_carrier);
-                                                IssueResult::ProvedPreDispatchFailure {
-                                                    cause: cause.to_owned(),
-                                                    storage_evidence:
-                                                        crate::exec_core::StorageEvidence::NotTouched,
-                                                    outcome_digest: String::new(),
-                                                }
-                                            }
-                                            Ok((
-                                                returned_carrier,
-                                                Err(
-                                                    crate::epoch_runtime::CarrierImportError::PostWriteUncertain(
-                                                        cause,
-                                                    ),
-                                                ),
-                                            )) => {
+                                            Ok((returned_carrier, Err(err)))
+                                                if err.is_post_write_uncertain() =>
+                                            {
                                                 started_for_deliver.store(true, Ordering::SeqCst);
                                                 carrier_guard.carrier = Some(returned_carrier);
                                                 IssueResult::Uncertain {
-                                                    what: cause.to_owned(),
+                                                    what: err.message().to_owned(),
                                                     inspection: "inspect_sandbox_state".to_owned(),
+                                                }
+                                            }
+                                            Ok((returned_carrier, Err(err))) => {
+                                                carrier_guard.carrier = Some(returned_carrier);
+                                                IssueResult::ProvedPreDispatchFailure {
+                                                    cause: err.message().to_owned(),
+                                                    storage_evidence:
+                                                        crate::exec_core::StorageEvidence::NotTouched,
+                                                    outcome_digest: String::new(),
                                                 }
                                             }
                                             Err(_) => {
@@ -1421,7 +1480,7 @@ pub async fn run_transfer_import_attempt(
                                                             .await
                                                         {
                                                             Ok((0, ack)) if ack == expected => {
-                                                                let carriage = EffectCarriage::reference(
+                                                                let carriage = FileEffectRequest::reference_carriage(
                                                                     &grant.key.object_id,
                                                                     &format!(
                                                                         "sandbox://{}/{}/{}",
@@ -1488,7 +1547,7 @@ pub async fn run_transfer_import_attempt(
         }
     } else {
         // Sub-path C: Regular file or directory import via native async `exec_sandbox_interactive_with_ctx`.
-        let (sha256, byte_length, kind) = match &mut file_data.entry {
+        let request = match &mut file_data.entry {
             ImportEntry::File { executable, file } => {
                 if file.seal_for_delivery().is_err() {
                     let _ = handle.cleanup(staged_dir);
@@ -1503,31 +1562,27 @@ pub async fn run_transfer_import_attempt(
                         proof: None,
                     };
                 }
-                (
+                FileEffectRequest::new_import(
+                    grant.key.object_id.clone(),
+                    sandbox.name.clone(),
+                    file_data.slot.clone(),
+                    file_data.relative_path.clone(),
                     file.digest().to_string(),
                     file.length(),
-                    FileEffectKind::ImportReference {
-                        executable: *executable,
-                    },
+                    *executable,
                 )
             }
-            ImportEntry::Directory => (String::new(), 0, FileEffectKind::ImportDirectory),
-        };
-        let request = FileEffectRequest {
-            artifact_submission: false,
-            request_id: grant.key.object_id.clone(),
-            sandbox_id: sandbox.name.clone(),
-            slot: file_data.slot.clone(),
-            relative_path: file_data.relative_path.clone(),
-            sha256,
-            byte_length,
-            kind,
-            presence: FileEffectPresence::Required,
+            ImportEntry::Directory => FileEffectRequest::new_directory(
+                grant.key.object_id.clone(),
+                sandbox.name.clone(),
+                file_data.slot.clone(),
+                file_data.relative_path.clone(),
+            ),
         };
         if request.validate().is_err() {
             ImportWorkOutcome::PreContactFailed("reference.import request rejected")
         } else if let Ok(command) = request.helper_command() {
-            let expected = if kind == FileEffectKind::ImportDirectory {
+            let expected = if request.is_directory() {
                 String::new()
             } else {
                 format!("{} {}\n", request.sha256, request.byte_length)
@@ -1564,7 +1619,7 @@ pub async fn run_transfer_import_attempt(
                             }
                             Ok((0, ack)) if ack == expected.as_bytes() => {
                                 started_flag.store(true, Ordering::SeqCst);
-                                let carriage = EffectCarriage::reference(
+                                let carriage = FileEffectRequest::reference_carriage(
                                     &request.request_id,
                                     &format!(
                                         "sandbox://{}/{}/{}",
@@ -1720,7 +1775,7 @@ pub async fn run_transfer_export_attempt(
         package_snapshot_id,
         lease_id,
         backend_session_id,
-    ) = match parse_transfer_spec(&grant.spec) {
+    ) = match crate::contract::Contract::parse_transfer_spec(&grant.spec) {
         Ok(HostTransferObjectSpec::Export {
             incarnation_id,
             sandbox_id,
@@ -1784,11 +1839,8 @@ pub async fn run_transfer_export_attempt(
         return transfer_abort_result(false, false, abort, returns);
     }
     let live = purpose == HostTransferExportPurpose::ArtifactSubmission;
-    let presence = match presence {
-        HostTransferExportPresence::Required => FileEffectPresence::Required,
-        HostTransferExportPresence::Optional => FileEffectPresence::Optional,
-    };
-    if max_byte_length == 0 || max_byte_length > FILE_BYTES + 1 {
+    let optional_presence = presence == HostTransferExportPresence::Optional;
+    if max_byte_length == 0 || max_byte_length > crate::contract::Contract::FILE_BYTES + 1 {
         return AttemptWorkResult {
             outcome: ExecutorOutcome::Failed {
                 cause: "file.export maximum invalid".to_string(),
@@ -1801,7 +1853,7 @@ pub async fn run_transfer_export_attempt(
         };
     }
     if live
-        && (presence != FileEffectPresence::Optional
+        && (!optional_presence
             || [
                 submission_request_id.as_deref(),
                 turn_id.as_deref(),
@@ -1826,7 +1878,7 @@ pub async fn run_transfer_export_attempt(
             proof: None,
         };
     }
-    if !live && max_byte_length != FILE_EFFECT_MAX_BYTES {
+    if !live && max_byte_length != OpenSandboxBridge::FILE_EFFECT_MAX_BYTES {
         return AttemptWorkResult {
             outcome: ExecutorOutcome::Failed {
                 cause: "file.export terminal maximum invalid".to_string(),
@@ -1838,7 +1890,7 @@ pub async fn run_transfer_export_attempt(
             proof: None,
         };
     }
-    let native_name = match crate::contract::sandbox_name(&incarnation_id) {
+    let native_name = match crate::contract::Contract::sandbox_name(&incarnation_id) {
         Ok(name) if sandbox_id == incarnation_id => name,
         _ => {
             return AttemptWorkResult {
@@ -1902,17 +1954,15 @@ pub async fn run_transfer_export_attempt(
         };
     }
 
-    let request = FileEffectRequest {
-        artifact_submission: live,
-        request_id: grant.key.object_id.clone(),
-        sandbox_id: native_name.clone(),
-        slot: slot.clone(),
-        relative_path: PathBuf::from(&relative_path),
-        sha256: String::new(),
-        byte_length: max_byte_length,
-        kind: FileEffectKind::ExportFile,
-        presence,
-    };
+    let request = FileEffectRequest::new_export(
+        live,
+        grant.key.object_id.clone(),
+        native_name.clone(),
+        slot.clone(),
+        PathBuf::from(&relative_path),
+        max_byte_length,
+        optional_presence,
+    );
     let terminal_barrier = terminal_barrier_proved.unwrap_or(false);
     let final_status = final_status_accepted.unwrap_or(false);
     if !request.artifact_submission && (!terminal_barrier || !final_status) {
@@ -2002,7 +2052,7 @@ pub async fn run_transfer_export_attempt(
         )
         .await;
     let outcome = match exec_result {
-        Ok((0, _)) => match stage_export(&request, stage, terminal_barrier) {
+        Ok((0, _)) => match OpenSandboxBridge::stage_export(&request, stage, terminal_barrier) {
             Ok(retained) => {
                 if let Err(abort) = grant.ctx.check() {
                     drop(retained);
@@ -2078,7 +2128,7 @@ pub async fn run_transfer_export_attempt(
                 proof: None,
             },
         },
-        Ok((2, 0)) if request.presence == FileEffectPresence::Optional => {
+        Ok((2, 0)) if request.is_optional() => {
             drop(stage);
             AttemptWorkResult {
                 outcome: ExecutorOutcome::Succeeded {
@@ -2140,8 +2190,10 @@ pub async fn run_transfer_export_attempt(
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Fixture(PathBuf);
@@ -2329,7 +2381,8 @@ mod tests {
             Box::pin(async move { Ok(Some(json!([]))) })
         }
 
-        fn exec_credential_verify<'a>(
+        #[allow(clippy::type_complexity)]
+    fn exec_credential_verify<'a>(
             &'a self,
             _ctx: &'a ExecCtx,
             _sandbox_name: &'a str,
@@ -2340,7 +2393,8 @@ mod tests {
             Box::pin(async move { Ok((0, b"OPENKIT_CREDENTIAL_MOUNT_V1\n".to_vec())) })
         }
 
-        fn exec_import_entry<'a>(
+        #[allow(clippy::type_complexity)]
+    fn exec_import_entry<'a>(
             &'a self,
             _ctx: &'a ExecCtx,
             _sandbox_name: &'a str,
@@ -2353,7 +2407,8 @@ mod tests {
             Box::pin(async move { res })
         }
 
-        fn exec_export_file<'a>(
+        #[allow(clippy::type_complexity)]
+    fn exec_export_file<'a>(
             &'a self,
             _ctx: &'a ExecCtx,
             _sandbox_name: &'a str,
@@ -2398,7 +2453,8 @@ mod tests {
     }
 
     impl TransferImportFetcher for FakeImportFetcher {
-        fn fetch_import<'a>(
+        #[allow(clippy::type_complexity)]
+    fn fetch_import<'a>(
             &'a self,
             _ctx: &'a ExecCtx,
             _object_id: &'a str,

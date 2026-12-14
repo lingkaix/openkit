@@ -34,12 +34,7 @@ use crate::exec_core::ExecutorOutcome;
 use super::collect_staging::{store_directory, validate_collect_command};
 #[cfg(test)]
 use super::oci_archive::host_oci_platform as host_oci_platform_for_test;
-use crate::contract::{
-    CredentialBinding, FailureResidue, HostStorageOperation, PERSISTENT_VOLUME_ROOT,
-    StorageAttachmentRequest, StorageTargetBinding, VolumeMount, parse_storage_spec,
-    validate_credential_target, validate_digest, validate_opaque_ref,
-};
-
+use crate::contract::{CredentialBinding, FailureResidue, HostStorageOperation, StorageAttachmentRequest, StorageTargetBinding, VolumeMount};
 
 /// Definite seed refusal after the stopped container and staging are removed.
 pub const IMAGE_SEED_REJECTED: &str = "persistent storage image seed failed";
@@ -200,7 +195,7 @@ pub struct PersistentVolumeStore {
 impl PersistentVolumeStore {
     /// Opens retained metadata without settling any existing writer.
     pub fn open_fixed(docker_socket: PathBuf) -> Result<Self, &'static str> {
-        Self::open_at(PathBuf::from(PERSISTENT_VOLUME_ROOT), docker_socket, 0)
+        Self::open_at(PathBuf::from(crate::contract::Contract::PERSISTENT_VOLUME_ROOT), docker_socket, 0)
     }
 
     fn open_at(
@@ -351,7 +346,7 @@ impl PersistentVolumeStore {
         digest: &str,
         ctx: &ExecCtx,
     ) -> Result<ImageStorageLayout, &'static str> {
-        validate_digest(digest)?;
+        crate::contract::Contract::validate_digest(digest)?;
         let output = self.docker_output_with_ctx(
             &["image", "inspect", "--format", "{{json .}}", digest],
             ctx,
@@ -505,7 +500,7 @@ impl PersistentVolumeStore {
         let invalid = "credential mount target unavailable";
         let mut files = Vec::new();
         for binding in bindings {
-            validate_credential_target(&binding.target_path)?;
+            crate::contract::Contract::validate_credential_target(&binding.target_path)?;
             let mount = mounts
                 .iter()
                 .find(|mount| Path::new(&binding.target_path).starts_with(&mount.target))
@@ -595,7 +590,7 @@ impl PersistentVolumeStore {
             let name = entry.file_name();
             let Some(name) = name
                 .to_str()
-                .filter(|name| crate::contract::hex_id(name))
+                .filter(|name| crate::contract::Contract::hex_id(name))
             else {
                 // Only canonical association paths can own a physical writer. Leave purge tombs alone.
                 continue;
@@ -685,7 +680,7 @@ impl PersistentVolumeStore {
         &self,
         storage_ref: &str,
     ) -> Result<(PathBuf, StorageMetadata), &'static str> {
-        validate_opaque_ref(storage_ref)?;
+        crate::contract::Contract::validate_opaque_ref(storage_ref)?;
         verify_private_directory(&self.root, self.owner_uid)
             .map_err(|_| "Sandbox Volume root unavailable")?;
         if !matches!(
@@ -708,7 +703,7 @@ impl PersistentVolumeStore {
         proof: &crate::exec_core::WriterAbsenceProof<'_>,
         request: &StorageAttachmentRequest,
     ) -> Result<(), &'static str> {
-        validate_opaque_ref(&request.storage_ref)?;
+        crate::contract::Contract::validate_opaque_ref(&request.storage_ref)?;
         verify_private_directory(&self.root, self.owner_uid)
             .map_err(|_| "persistent storage root unreadable")?;
         let association = self.association_path(&request.storage_ref);
@@ -740,7 +735,7 @@ impl PersistentVolumeStore {
         expected_generation: u64,
         lookup: impl Fn(&Path) -> io::Result<bool>,
     ) -> Value {
-        if validate_opaque_ref(storage_ref).is_err() || expected_generation == 0 {
+        if crate::contract::Contract::validate_opaque_ref(storage_ref).is_err() || expected_generation == 0 {
             return self.inspect_result(storage_ref, "conflicted", None);
         }
         if verify_private_directory(&self.root, self.owner_uid).is_err()
@@ -815,7 +810,7 @@ impl PersistentVolumeStore {
         expected_generation: u64,
         mut take_permit: impl FnMut() -> Result<(), E>,
     ) -> Result<Value, (E, bool)> {
-        if validate_opaque_ref(storage_ref).is_err() || expected_generation == 0 {
+        if crate::contract::Contract::validate_opaque_ref(storage_ref).is_err() || expected_generation == 0 {
             return Ok(json!({"storageRef": storage_ref, "state": "retained"}));
         }
         let mut mutated = false;
@@ -1445,7 +1440,7 @@ impl PersistentVolumeStore {
     }
 
     fn docker_command(&self) -> Command {
-        let mut command = crate::exec_core::command_pgid("/usr/bin/docker");
+        let mut command = crate::exec_core::ExecCtx::command_pgid("/usr/bin/docker");
         command.env(
             "DOCKER_HOST",
             format!("unix://{}", self.docker_socket.display()),
@@ -1519,6 +1514,17 @@ pub struct StorageWorkerDeps {
     pub incarnation_by_sandbox_name: BTreeMap<String, String>,
 }
 
+impl StorageWorkerDeps {
+    pub async fn run_attempt(
+        self,
+        grant: AttemptGrant,
+        loans: AttemptLoans,
+        handle: AttemptHandle,
+    ) -> AttemptWorkResult {
+        run_storage_attempt(self, grant, loans, handle).await
+    }
+}
+
 #[allow(dead_code)]
 fn storage_abort_result(
     started: bool,
@@ -1580,7 +1586,7 @@ pub async fn run_storage_inspect_attempt(
     handle: AttemptHandle,
 ) -> AttemptWorkResult {
     let returns = returns_from_loans(loans);
-    let spec = match parse_storage_spec(&grant.spec) {
+    let spec = match crate::contract::Contract::parse_storage_spec(&grant.spec) {
         Ok(spec) if spec.operation == HostStorageOperation::Inspect => spec,
         Ok(_) => {
             return AttemptWorkResult {
@@ -1680,7 +1686,7 @@ pub async fn run_storage_purge_attempt(
     handle: AttemptHandle,
 ) -> AttemptWorkResult {
     let returns = returns_from_loans(loans);
-    let spec = match parse_storage_spec(&grant.spec) {
+    let spec = match crate::contract::Contract::parse_storage_spec(&grant.spec) {
         Ok(spec) if spec.operation == HostStorageOperation::Purge => spec,
         Ok(_) => {
             return AttemptWorkResult {
@@ -1838,7 +1844,7 @@ pub async fn run_storage_attempt(
     loans: AttemptLoans,
     handle: AttemptHandle,
 ) -> AttemptWorkResult {
-    match parse_storage_spec(&grant.spec) {
+    match crate::contract::Contract::parse_storage_spec(&grant.spec) {
         Ok(spec) if spec.operation == HostStorageOperation::Inspect => {
             run_storage_inspect_attempt(deps, grant, loans, handle).await
         }
@@ -2092,9 +2098,9 @@ fn validate_attachment_request(
     request: &StorageAttachmentRequest,
     layout: &ImageStorageLayout,
 ) -> Result<(), &'static str> {
-    validate_opaque_ref(&request.storage_ref)?;
-    validate_digest(&request.scope_digest)?;
-    validate_digest(&request.layout_digest)?;
+    crate::contract::Contract::validate_opaque_ref(&request.storage_ref)?;
+    crate::contract::Contract::validate_digest(&request.scope_digest)?;
+    crate::contract::Contract::validate_digest(&request.layout_digest)?;
     if sandbox_id.is_empty()
         || sandbox_id.len() > 512
         || sandbox_id.chars().any(char::is_control)
@@ -2110,7 +2116,7 @@ fn validate_attachment_request(
     let mut volumes = BTreeSet::new();
     for binding in &request.targets {
         validate_target(&binding.target)?;
-        validate_opaque_ref(&binding.volume_ref)?;
+        crate::contract::Contract::validate_opaque_ref(&binding.volume_ref)?;
         if !layout.targets.contains(&binding.target)
             || !targets.insert(binding.target.as_str())
             || !volumes.insert(binding.volume_ref.as_str())
@@ -2540,7 +2546,7 @@ fn require_seed_capacity(root: &Path, bytes: u64, inode: bool) -> io::Result<()>
         .ok_or_else(|| io::Error::other("seed capacity overflow"))?;
     if available_bytes < required_bytes
         || (inode
-            && !crate::contract::inode_reserve_available(
+            && !crate::contract::Contract::inode_reserve_available(
                 &facts,
                 1,
                 SEED_FREE_INODE_RESERVE,
@@ -2761,9 +2767,9 @@ fn decode_metadata(bytes: &[u8]) -> Result<StorageMetadata, &'static str> {
     let storage_ref = string("storageRef")?;
     let scope_digest = string("scopeDigest")?;
     let layout_digest = string("layoutDigest")?;
-    validate_opaque_ref(&storage_ref)?;
-    validate_digest(&scope_digest)?;
-    validate_digest(&layout_digest)?;
+    crate::contract::Contract::validate_opaque_ref(&storage_ref)?;
+    crate::contract::Contract::validate_digest(&scope_digest)?;
+    crate::contract::Contract::validate_digest(&layout_digest)?;
     let uid = object
         .get("uid")
         .and_then(Value::as_u64)
@@ -2858,7 +2864,7 @@ fn decode_metadata(bytes: &[u8]) -> Result<StorageMetadata, &'static str> {
                 .ok_or("persistent storage metadata invalid")?
                 .to_string();
             validate_target(&path)?;
-            validate_opaque_ref(&volume_ref)?;
+            crate::contract::Contract::validate_opaque_ref(&volume_ref)?;
             Ok(StoredTarget {
                 extensions: target
                     .iter()
@@ -3056,6 +3062,7 @@ mod tests {
 
     /// Returns the observed layout of the controlled registry fixture for the Core peer.
     #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
     fn prepared_layout(digest: &str) -> ImageStorageLayout {
         ImageStorageLayout {
             digest: digest.to_owned(),

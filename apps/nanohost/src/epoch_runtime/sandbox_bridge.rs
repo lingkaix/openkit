@@ -20,17 +20,19 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_stream::Stream;
 
-pub(super) use crate::contract::BRIDGE_REESTABLISH_HARD_BOUND;
+use crate::contract::{MemberFailureSubject, RouteFamily};
+#[cfg(test)]
 use crate::contract::{
-    SANDBOX_INTEGRATION_HTTP_AUTHORITY,
- BRIDGE_REESTABLISH_TARGET, CAPABILITY_IN_FLIGHT_BYTES,
-    CONNECTION_RECEIVE_WINDOW_BYTES, EVIDENCE_BYTES, FILE_BYTES, HTTP2_PRIORITY_ENABLED,
-    INFERENCE_IN_FLIGHT_BYTES, MAX_INFERENCE_WRITE_BYTES, MemberFailureSubject,
-    NANOHOST_CONTROL_IN_FLIGHT_BYTES, NESTED_MAX_CONCURRENT_STREAMS, OUTER_MAX_CONCURRENT_STREAMS,
-    PER_STREAM_RECEIVE_WINDOW_BYTES, RouteFamily, SANDBOX_INTEGRATION_TARGET,
-    WORKER_CONTROL_IN_FLIGHT_BYTES, route_family, route_stream_limit,
+    CONNECTION_RECEIVE_WINDOW_BYTES, MAX_INFERENCE_WRITE_BYTES, NESTED_MAX_CONCURRENT_STREAMS,
+    PER_STREAM_RECEIVE_WINDOW_BYTES, route_family, route_stream_limit,
 };
-use crate::exec_core::{FileStage, ImportEntry, VerifiedFile};
+#[cfg(test)]
+use crate::contract::{
+    BRIDGE_REESTABLISH_HARD_BOUND, BRIDGE_REESTABLISH_TARGET, CAPABILITY_IN_FLIGHT_BYTES,
+    HTTP2_PRIORITY_ENABLED, INFERENCE_IN_FLIGHT_BYTES, NANOHOST_CONTROL_IN_FLIGHT_BYTES,
+    OUTER_MAX_CONCURRENT_STREAMS, WORKER_CONTROL_IN_FLIGHT_BYTES,
+};
+use crate::exec_core::{FileStage, VerifiedFile};
 use super::fault::{WatchedTask, record_task_abort};
 #[cfg(test)]
 use super::route_projection::OuterRouteProjection;
@@ -39,7 +41,7 @@ pub const FORWARD_FRAME_CHANNEL_CAPACITY: usize = 4;
 const PRODUCED_FACT_CAPACITY_BYTES: usize = 8 * 1024 * 1024;
 const PRODUCED_FACT_MAX_AGE: Duration = Duration::from_secs(300);
 const EFFECT_REFERENCE_MAX_BYTES: usize = 4096;
-pub const FILE_EFFECT_MAX_BYTES: u64 = EVIDENCE_BYTES;
+pub const FILE_EFFECT_MAX_BYTES: u64 = crate::contract::Contract::EVIDENCE_BYTES;
 const FILE_EFFECT_HELPER: &str = "/usr/local/bin/openkit-file-effect";
 
 /// Direct receive shapes needed by live gRPC and the released channel check.
@@ -217,7 +219,7 @@ impl AsyncWrite for TcpForwardByteStream {
             }
             Poll::Ready(Ok(permit)) => {
                 self.pending_permit = None;
-                let count = input.len().min(MAX_INFERENCE_WRITE_BYTES);
+                let count = input.len().min(crate::contract::Contract::MAX_INFERENCE_WRITE_BYTES);
                 permit.send(TcpForwardFrame {
                     payload: Some(tcp_forward_frame::Payload::Data(input[..count].to_vec())),
                 });
@@ -249,6 +251,91 @@ struct WorkerBootstrapBinding {
     sandbox_integration_binding_ref: String,
     harness_ready: bool,
     exec_monitor_live: bool,
+}
+
+impl FileEffectRequest {
+    pub fn new_import(
+        request_id: String,
+        sandbox_id: String,
+        slot: String,
+        relative_path: PathBuf,
+        sha256: String,
+        byte_length: u64,
+        executable: bool,
+    ) -> Self {
+        Self {
+            artifact_submission: false,
+            request_id,
+            sandbox_id,
+            slot,
+            relative_path,
+            sha256,
+            byte_length,
+            kind: FileEffectKind::ImportReference { executable },
+            presence: FileEffectPresence::Required,
+        }
+    }
+
+    pub fn new_directory(
+        request_id: String,
+        sandbox_id: String,
+        slot: String,
+        relative_path: PathBuf,
+    ) -> Self {
+        Self {
+            artifact_submission: false,
+            request_id,
+            sandbox_id,
+            slot,
+            relative_path,
+            sha256: String::new(),
+            byte_length: 0,
+            kind: FileEffectKind::ImportDirectory,
+            presence: FileEffectPresence::Required,
+        }
+    }
+
+    pub fn new_export(
+        artifact_submission: bool,
+        request_id: String,
+        sandbox_id: String,
+        slot: String,
+        relative_path: PathBuf,
+        byte_length: u64,
+        optional: bool,
+    ) -> Self {
+        Self {
+            artifact_submission,
+            request_id,
+            sandbox_id,
+            slot,
+            relative_path,
+            sha256: String::new(),
+            byte_length,
+            kind: FileEffectKind::ExportFile,
+            presence: if optional {
+                FileEffectPresence::Optional
+            } else {
+                FileEffectPresence::Required
+            },
+        }
+    }
+
+    pub fn is_directory(&self) -> bool {
+        self.kind == FileEffectKind::ImportDirectory
+    }
+
+    pub fn is_optional(&self) -> bool {
+        self.presence == FileEffectPresence::Optional
+    }
+
+    pub fn reference_carriage(
+        request_id: &str,
+        uri: &str,
+        byte_length: u64,
+    ) -> Result<EffectCarriage, &'static str> {
+        EffectCarriage::reference(request_id, uri, byte_length)
+    }
 }
 
 impl OpenSandboxBridge {
@@ -335,16 +422,16 @@ where
 {
     let mut builder = h2::server::Builder::new();
     builder
-        .initial_connection_window_size(CONNECTION_RECEIVE_WINDOW_BYTES as u32)
-        .initial_window_size(PER_STREAM_RECEIVE_WINDOW_BYTES as u32)
-        .max_send_buffer_size(PER_STREAM_RECEIVE_WINDOW_BYTES)
-        .max_concurrent_streams(NESTED_MAX_CONCURRENT_STREAMS);
+        .initial_connection_window_size(crate::contract::Contract::CONNECTION_RECEIVE_WINDOW_BYTES as u32)
+        .initial_window_size(crate::contract::Contract::PER_STREAM_RECEIVE_WINDOW_BYTES as u32)
+        .max_send_buffer_size(crate::contract::Contract::PER_STREAM_RECEIVE_WINDOW_BYTES)
+        .max_concurrent_streams(crate::contract::Contract::NESTED_MAX_CONCURRENT_STREAMS);
     let mut connection: h2::server::Connection<_, Bytes> = builder.handshake(stream).await?;
-    let worker_control = Arc::new(Semaphore::new(route_stream_limit(
+    let worker_control = Arc::new(Semaphore::new(crate::contract::Contract::route_stream_limit(
         RouteFamily::WorkerControl,
     )));
-    let inference = Arc::new(Semaphore::new(route_stream_limit(RouteFamily::Inference)));
-    let capabilities = Arc::new(Semaphore::new(route_stream_limit(
+    let inference = Arc::new(Semaphore::new(crate::contract::Contract::route_stream_limit(RouteFamily::Inference)));
+    let capabilities = Arc::new(Semaphore::new(crate::contract::Contract::route_stream_limit(
         RouteFamily::Capabilities,
     )));
 
@@ -353,12 +440,12 @@ where
         if request.method() == Method::CONNECT
             || request.uri().scheme_str() != Some("http")
             || request.uri().authority().map(|value| value.as_str())
-                != Some(SANDBOX_INTEGRATION_HTTP_AUTHORITY)
+                != Some(crate::contract::Contract::SANDBOX_INTEGRATION_HTTP_AUTHORITY)
         {
             send_empty_response(&mut respond, StatusCode::BAD_REQUEST)?;
             continue;
         }
-        let family = match route_family(request.uri().path()) {
+        let family = match crate::contract::Contract::route_family(request.uri().path()) {
             Ok(family) => family,
             Err(_) => {
                 send_empty_response(&mut respond, StatusCode::NOT_FOUND)?;
@@ -386,13 +473,13 @@ where
             continue;
         };
         let handler = handler.clone();
-        let _ = crate::exec_core::spawn_epoch_standing_task(
+        drop(crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
             "sandbox-bridge-stream",
             async move {
                 let _permit = permit;
                 handler(family, request, respond).await;
             },
-        );
+        ));
     }
     Ok(())
 }
@@ -666,7 +753,7 @@ impl FileEffectRequest {
                             self.slot.as_str(),
                             "artifact-input" | "turn-inputs" | "context"
                         ) {
-                            FILE_BYTES
+                            crate::contract::Contract::FILE_BYTES
                         } else {
                             FILE_EFFECT_MAX_BYTES
                         }
@@ -678,7 +765,7 @@ impl FileEffectRequest {
                 self.sha256.is_empty()
                     && if self.artifact_submission {
                         self.byte_length >= 1
-                            && self.byte_length <= FILE_BYTES + 1
+                            && self.byte_length <= crate::contract::Contract::FILE_BYTES + 1
                             && self.presence == FileEffectPresence::Optional
                     } else {
                         self.byte_length == FILE_EFFECT_MAX_BYTES
@@ -781,6 +868,25 @@ impl RetainedExportResult {
 }
 
 /// Verifies a complete private source before invoking the fixed helper.
+impl OpenSandboxBridge {
+    pub const FILE_EFFECT_MAX_BYTES: u64 = FILE_EFFECT_MAX_BYTES;
+
+    pub fn read_import_staging(
+        source: &VerifiedFile,
+        request: &FileEffectRequest,
+    ) -> Result<std::fs::File, &'static str> {
+        read_import_staging(source, request)
+    }
+
+    pub fn stage_export(
+        request: &FileEffectRequest,
+        stage: FileStage,
+        terminal_barrier_proved: bool,
+    ) -> Result<RetainedExportResult, &'static str> {
+        stage_export(request, stage, terminal_barrier_proved)
+    }
+}
+
 pub fn read_import_staging(
     source: &VerifiedFile,
     request: &FileEffectRequest,
@@ -889,6 +995,7 @@ impl ProducedFactBuffer {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
     use std::io::ErrorKind;
     use std::path::PathBuf;

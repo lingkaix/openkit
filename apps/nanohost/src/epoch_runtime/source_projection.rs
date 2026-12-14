@@ -10,9 +10,8 @@ use std::time::Instant;
 use super::credential_carrier::in_mount_namespace;
 use super::docker_ingress::container_id;
 use super::mount_ops::mount_rows;
-use std::fs::{self, File, OpenOptions};
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,10 +21,8 @@ use sha2::{Digest, Sha256};
 
 use super::credential_carrier::StorageMount;
 use super::mount_ops::{
-    mount, mount_present, remount, require_no_mounts, require_prior_mounts_absent,
-    require_read_only, unmount,
+    mount, mount_present, remount, require_no_mounts, require_read_only, unmount,
 };
-use crate::contract::{EPOCH_LABEL, GATEWAY_WORKSPACE, INCARNATION_LABEL, sandbox_name};
 
 pub(super) const CGROUP_ROOT: &str = "/sys/fs/cgroup/openkit.slice/openkit-nanohost.slice";
 
@@ -327,7 +324,7 @@ pub async fn observe_readiness_containers(
             let text = |key: &str| labels.get(key).map(String::as_str);
             let role = text("openshell.ai/isolation-role");
             if text("openshell.ai/managed-by") != Some("openshell")
-                || text("openshell.ai/sandbox-namespace") != Some(crate::contract::GATEWAY_WORKSPACE)
+                || text("openshell.ai/sandbox-namespace") != Some(crate::contract::Contract::GATEWAY_WORKSPACE)
                 || !matches!(role, Some("identity" | "staging" | "sandbox" | "supervisor"))
             {
                 return Err("Sandbox Docker census cannot attribute a container");

@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::exec_core::{RevocableView, SecretBuf, SecretZeroHandle, scrub_slice};
+use crate::exec_core::{RevocableView, SecretBuf};
 
 const INVALID: &str = "credential carrier proof unavailable";
 
@@ -38,14 +38,16 @@ impl CarrierImportError {
             Self::PreWriteRefused(msg) | Self::PostWriteUncertain(msg) => msg,
         }
     }
+
+    pub const fn is_post_write_uncertain(&self) -> bool {
+        matches!(self, Self::PostWriteUncertain(_))
+    }
 }
-const MAX_BINDINGS: usize = 32;
 const TMPFS_MAGIC: libc::c_long = 0x0102_1994;
 
-use crate::contract::{
-    CHUNK_BYTES, CredentialBinding, FILE_BYTES, PERSISTENT_VOLUME_ROOT, VolumeMount, parse_bindings,
-    validate_credential_target as validate_target,
-};
+use crate::contract::{CredentialBinding, VolumeMount};
+#[cfg(test)]
+use crate::contract::FILE_BYTES;
 
 /// One NanoHost-derived fixed writable bind mount (retained volume or tmpfs credential mount).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,7 +137,7 @@ pub struct CredentialCarrier {
     bindings: Vec<(CredentialBinding, CredentialMount, File, Option<String>)>,
     mount_points: Vec<File>,
     projection: Option<(PathBuf, usize)>,
-    staged_secrets: Mutex<Vec<SecretZeroHandle>>,
+    staged_secrets: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Drop for CredentialCarrier {
@@ -269,7 +271,7 @@ impl CredentialCarrier {
         self.staged_secrets
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(handle);
+            .push(Box::new(move || handle.zero_now()));
         view
     }
 
@@ -282,7 +284,7 @@ impl CredentialCarrier {
             std::mem::take(&mut *guard)
         };
         for handle in handles {
-            handle.zero_now();
+            handle();
         }
     }
 
@@ -449,19 +451,19 @@ impl CredentialCarrier {
         let mut check = open_file(&mount.source, false)
             .map_err(CarrierImportError::PostWriteUncertain)?;
         let mut digest = Sha256::new();
-        let mut bytes = [0_u8; CHUNK_BYTES];
+        let mut bytes = [0_u8; crate::contract::Contract::CHUNK_BYTES];
         loop {
             let read = check.read(&mut bytes).map_err(|_| {
-                scrub_slice(&mut bytes);
+                crate::exec_core::ScrubbedBytes::scrub_slice(&mut bytes);
                 CarrierImportError::PostWriteUncertain(INVALID)
             })?;
             if read == 0 {
                 break;
             }
             digest.update(&bytes[..read]);
-            scrub_slice(&mut bytes[..read]);
+            crate::exec_core::ScrubbedBytes::scrub_slice(&mut bytes[..read]);
         }
-        scrub_slice(&mut bytes);
+        crate::exec_core::ScrubbedBytes::scrub_slice(&mut bytes);
         if format!("sha256:{:x}", digest.finalize()) != expected_digest {
             return Err(CarrierImportError::PostWriteUncertain(INVALID));
         }
@@ -640,7 +642,7 @@ pub(super) fn in_mount_namespace<T: Send>(
     let Some(namespace) = namespace else {
         return run();
     };
-    crate::exec_core::run_scoped_thread(move || {
+    crate::exec_core::AttemptRuntime::run_scoped_thread(move || {
         // SAFETY: detach this thread's shared fs state before changing its mount
         // namespace. The retained descriptor pins the original backend domain.
         if unsafe { libc::unshare(libc::CLONE_FS) } != 0
@@ -705,7 +707,7 @@ fn verify_root_parents(path: &Path) -> Result<(), &'static str> {
             return Err(INVALID);
         }
     }
-    if path.starts_with(PERSISTENT_VOLUME_ROOT) {
+    if path.starts_with(crate::contract::Contract::PERSISTENT_VOLUME_ROOT) {
         return Err(INVALID);
     }
     Ok(())

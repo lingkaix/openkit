@@ -114,6 +114,7 @@ pub async fn observe_before_delete(
     .await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn observe_from_sources_with_ctx(
     ctx: &crate::exec_core::ExecCtx,
     socket: &std::path::Path,
@@ -289,7 +290,7 @@ async fn docker_metadata(
         if dropped_worker.load(Ordering::SeqCst) || ctx_owned.check().is_err() {
             return None;
         }
-        let mut cmd = crate::exec_core::command_pgid(&binary);
+        let mut cmd = crate::exec_core::ExecCtx::command_pgid(&binary);
         cmd.args(["--host", &host])
             .args(&owned_args)
             .env_remove("DOCKER_CONTEXT")
@@ -347,7 +348,7 @@ async fn docker_metadata(
             .ok()
             .flatten()
     } else {
-        crate::exec_core::spawn_epoch_blocking("docker-metadata", run_cmd)
+        crate::exec_core::AttemptRuntime::spawn_epoch_blocking("docker-metadata", run_cmd)
             .await
             .ok()
             .flatten()
@@ -364,7 +365,7 @@ fn exact_container(raw: &str, id: &str, sandbox_id: &str, name: &str) -> Option<
     let labels = &containers[0]["Config"]["Labels"];
     for (key, expected) in [
         ("openshell.ai/managed-by", "openshell"),
-        ("openshell.ai/sandbox-namespace", crate::contract::GATEWAY_WORKSPACE),
+        ("openshell.ai/sandbox-namespace", crate::contract::Contract::GATEWAY_WORKSPACE),
         ("openshell.ai/sandbox-id", sandbox_id),
         ("openshell.ai/sandbox-name", name),
     ] {
@@ -401,9 +402,7 @@ use super::fixtures::collector_tests::Fixture;
 #[cfg(test)]
 mod tests {
     use super::Fixture;
-    use super::observe_from_sources_with_ctx;
     use serde_json::json;
-    use std::path::PathBuf;
     use std::time::Duration;
 
     #[tokio::test]

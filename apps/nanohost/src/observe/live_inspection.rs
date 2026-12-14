@@ -154,7 +154,7 @@ impl InspectionState {
     pub fn new(epoch: String, gateway_pid: u32) -> Result<Arc<Self>, Failure> {
         let coordinator = ProcessStamp::read(std::process::id())?;
         let gateway = ProcessStamp::read(gateway_pid)?;
-        if !crate::contract::canonical_v7(&epoch, "hepoch_") || gateway == coordinator {
+        if !crate::contract::Contract::canonical_v7(&epoch, "hepoch_") || gateway == coordinator {
             return Err(Failure::MeasurementUnavailable);
         }
         Ok(Arc::new(Self {
@@ -351,7 +351,7 @@ impl InspectionServer {
         let listener =
             UnixListener::from_std(listener).map_err(|_| Failure::MeasurementUnavailable)?;
         let observed = Arc::clone(&state);
-        let task = crate::exec_core::spawn_epoch_standing_task(
+        let task = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
             "live-inspection-server",
             async move {
             let slots = Arc::new(Semaphore::new(4));
@@ -363,7 +363,7 @@ impl InspectionServer {
                         let state = Arc::clone(&observed);
                         let sources = sources.clone();
                         let slots = Arc::clone(&slots);
-                        crate::exec_core::spawn_in_join_set(&mut exchanges, async move {
+                        crate::exec_core::AttemptRuntime::spawn_in_join_set(&mut exchanges, async move {
                             let deadline = Instant::now() + SERVER_LIMIT;
                             let _ = crate::exec_core::ExecDeadline::from_std_deadline(deadline)
                                 .run_cancellable(
@@ -416,7 +416,7 @@ async fn exchange(
     };
     let producer = Arc::clone(&state);
     let requested = nonce.clone();
-    let measured = crate::exec_core::spawn_epoch_blocking("live-inspection-measure", move || {
+    let measured = crate::exec_core::AttemptRuntime::spawn_epoch_blocking("live-inspection-measure", move || {
         let _occupied = slot;
         measure(&producer, &sources, &requested, deadline)
     })
@@ -725,7 +725,7 @@ const UNIT_ABSENT_WHEN_EMPTY: [&str; 2] = ["ExecStop", "DeviceAllow"];
 /// Invokes only a fixed read, with a bounded nonblocking stdout and killed child on error.
 fn systemd_observation(deadline: Instant) -> Result<String, Failure> {
     check_deadline(deadline).map_err(|_| Failure::UnitUnavailable)?;
-    let mut cmd = crate::exec_core::command_pgid("/usr/bin/systemctl");
+    let mut cmd = crate::exec_core::ExecCtx::command_pgid("/usr/bin/systemctl");
     cmd.env_clear()
         .env("LC_ALL", "C")
         .args(["--no-pager", "--all", "show"])
@@ -772,7 +772,7 @@ fn systemd_observation(deadline: Instant) -> Result<String, Failure> {
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    crate::exec_core::sleep_blocking_step(Duration::from_millis(5))
+                    crate::exec_core::ExecCtx::sleep_blocking_step(Duration::from_millis(5))
                 }
                 Err(_) => return Err(Failure::UnitUnavailable),
             }
@@ -1067,7 +1067,7 @@ fn validate_reply(value: Value, nonce: &str, peer: &ProcessStamp) -> Result<Valu
     if string("outcome") != Some("observed")
         || !string("machineIdentityDigest").is_some_and(hex64)
         || !string("physicalEpoch")
-            .is_some_and(|epoch| crate::contract::canonical_v7(epoch, "hepoch_"))
+            .is_some_and(|epoch| crate::contract::Contract::canonical_v7(epoch, "hepoch_"))
         || !string("identityId").is_some_and(|s| !s.is_empty())
         || !string("deploymentId").is_some_and(|s| !s.is_empty())
         || !value["connectionGeneration"]
@@ -1236,6 +1236,13 @@ fn output_before(value: &Value, deadline: Instant) -> Result<(), Failure> {
 }
 
 /// Executes the fixed command before TLS, credentials, Epoch or service setup.
+impl InspectionServer {
+    /// Runs the one-shot local `inspect-live` CLI probe.
+    pub fn cli() -> Result<(), Failure> {
+        cli()
+    }
+}
+
 pub fn cli() -> Result<(), Failure> {
     let deadline = Instant::now() + CLI_LIMIT;
     let nonce = request_nonce(&input_before(deadline)?)?;

@@ -32,6 +32,7 @@ use crate::contract::FailureResidue;
 pub(super) trait ReceiptStoreAccess: Send + Sync {
     /// Acquires the writer position, checks `ctx.check()` inside the writer before the first
     /// write, and returns `First(SettlementPermit)` on first admission.
+    #[allow(clippy::type_complexity)]
     fn write_admitted_async<'a>(
         &'a self,
         ctx: &'a ExecCtx,
@@ -53,6 +54,7 @@ pub(super) trait ReceiptStoreAccess: Send + Sync {
 
     /// Requests a limited `RecoveryPermit` from the writer for a key whose original responsibility
     /// has ended (re-verifying the original record on disk, including quarantined keys).
+    #[allow(clippy::type_complexity)]
     fn acquire_recovery_permit_async<'a>(
         &'a self,
         ctx: &'a ExecCtx,
@@ -76,7 +78,35 @@ pub(super) trait ReceiptStoreAccess: Send + Sync {
     fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String>;
 }
 
+impl<T> IssueResult<T> {
+    pub fn proved_create_settled(value: T, outcome_digest: String) -> Self {
+        Self::Proved {
+            value,
+            settlement: Some(GuardedReceiptSettlement::CreateCreated { outcome_digest }),
+        }
+    }
+
+    pub fn proved_stop_settled(
+        value: T,
+        storage_ref: String,
+        scope_digest: String,
+        attachment_generation: u64,
+        outcome_digest: String,
+    ) -> Self {
+        Self::Proved {
+            value,
+            settlement: Some(GuardedReceiptSettlement::StopDeleted {
+                storage_ref,
+                scope_digest,
+                attachment_generation,
+                outcome_digest,
+            }),
+        }
+    }
+}
+
 /// Decision returned by the pre-commit validation closure in `GuardedMutation::guarded`.
+#[allow(dead_code)]
 pub enum ValidateDecision<P> {
     /// Inputs valid and no local mutation occurred yet; proceed to admission + issue.
     Proceed(P),
@@ -94,6 +124,7 @@ pub enum ValidateDecision<P> {
 ///
 /// Each submit reports one closed outcome: proved-not-sent, proved result, partial local work,
 /// maybe-sent/uncertain, or Epoch fault.
+#[allow(dead_code)]
 pub enum IssueResult<T> {
     /// Backend effect succeeded with optional durable settlement evidence.
     Proved {
@@ -227,6 +258,7 @@ impl<T> MutationDisposition<T> {
     }
 
     /// Borrows the sealed disposition classification.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn kind(&self) -> &DispositionKind<T> {
         &self.inner
     }
@@ -741,6 +773,7 @@ impl GuardedMutation {
 
 
 impl ReceiptStoreAccess for SharedReceiptStore {
+    #[allow(clippy::type_complexity)]
     fn write_admitted_async<'a>(
         &'a self,
         ctx: &'a ExecCtx,
@@ -763,6 +796,7 @@ impl ReceiptStoreAccess for SharedReceiptStore {
         SharedReceiptStore::write_settled_async(self, permit, settlement)
     }
 
+    #[allow(clippy::type_complexity)]
     fn acquire_recovery_permit_async<'a>(
         &'a self,
         ctx: &'a ExecCtx,

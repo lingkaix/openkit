@@ -45,6 +45,7 @@ use crate::contract::{FailureResidue, HostObjectKind, StaticProviderBinding};
 /// Non-`Clone`, non-`Default`, non-`Deserialize`, private `_sealed` field; constructed ONLY
 /// inside `HostControl` at T04 admission.
 #[derive(Debug)]
+#[allow(dead_code)]
 pub struct AttemptGrant {
     pub key: AttemptKey,
     pub kind: HostObjectKind,
@@ -146,6 +147,7 @@ impl From<AttemptResidue> for FailureResidue {
 
 /// Optional proof attached to an attempt exit (Delta 1).
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub enum AttemptProof {
     CreateReceipt { outcome_digest: String },
     StorageEvidence(StorageEvidence),
@@ -186,6 +188,7 @@ impl LaneConfig {
 
 /// Child resource registered under one attempt (must join before `AttemptExited`).
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub enum ChildResource {
     Task { label: String },
     Thread { label: String },
@@ -248,14 +251,17 @@ impl AttemptExitNotice {
         &self.key
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn outcome(&self) -> &ExecutorOutcome {
         &self.outcome
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn residue(&self) -> AttemptResidue {
         self.residue
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn proof(&self) -> Option<&AttemptProof> {
         self.proof.as_ref()
     }
@@ -280,6 +286,7 @@ impl AttemptExitNotice {
 }
 
 /// Result of `AttemptRuntime::spawn(grant, loans, work)` (U4: returns original unstarted grant+loans on failure).
+#[allow(clippy::large_enum_variant, dead_code)]
 pub enum SpawnOutcome {
     Registered {
         key: AttemptKey,
@@ -441,6 +448,7 @@ pub struct JoinTicket {
     auto_reaped: bool,
 }
 
+#[allow(dead_code)]
 impl JoinTicket {
     /// Returns the ticket's unique ID.
     pub const fn ticket_id(&self) -> u64 {
@@ -618,6 +626,7 @@ pub enum BlockingError {
     Failed(String),
 }
 
+#[allow(dead_code)]
 impl AttemptHandle {
     /// Returns the exact attempt key for this worker.
     pub fn key(&self) -> &AttemptKey {
@@ -765,9 +774,9 @@ impl AttemptHandle {
             }
         };
         if self.is_release {
-            let _ = self.runtime.dispatch_release_blocking(job);
+            drop(self.runtime.dispatch_release_blocking(job));
         } else {
-            let _ = tokio::task::spawn_blocking(job);
+            drop(tokio::task::spawn_blocking(job));
         }
 
         let wait_started = |rx: tokio::sync::oneshot::Receiver<Result<T, ()>>,
@@ -842,6 +851,7 @@ impl AttemptHandle {
     /// Races revoke vs claim atomically before starting the OS command:
     /// - revoke first => queued item is void and never starts;
     /// - claim first => child holds responsibility until process group is empty (`ESRCH`) and joined.
+    ///
     /// Release attempts (`Stop`) execute on the dedicated release worker pool.
     // Owner of attempt runtime task/blocking/cleanup spawning.
     #[allow(clippy::disallowed_methods)]
@@ -946,9 +956,9 @@ impl AttemptHandle {
             }
         };
         if self.is_release {
-            let _ = self.runtime.dispatch_release_blocking(job);
+            drop(self.runtime.dispatch_release_blocking(job));
         } else {
-            let _ = tokio::task::spawn_blocking(job);
+            drop(tokio::task::spawn_blocking(job));
         }
 
         let mut done_rx = done_rx;
@@ -1242,6 +1252,7 @@ impl AttemptRuntime {
     }
 
     /// Returns standing services currently adopted under `incarnation_id` (Delta 1 D3).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn standing_services_for_incarnation(
         &self,
         incarnation_id: &str,
@@ -1256,6 +1267,7 @@ impl AttemptRuntime {
     }
 
     /// Retires and returns all standing services bound to `incarnation_id` when the incarnation stops.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn retire_standing_incarnation(
         &self,
         incarnation_id: &str,
@@ -1269,11 +1281,13 @@ impl AttemptRuntime {
     }
 
     /// Returns the lane sizing configuration.
+    #[allow(dead_code)]
     pub(super) fn lane_config(&self) -> LaneConfig {
         self.inner.config
     }
 
     /// Closes admission of new attempts (existing attempts finish and drain normally).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn close_admission(&self) {
         self.inner.closed.store(true, Ordering::SeqCst);
     }
@@ -1575,6 +1589,7 @@ impl AttemptRuntime {
     }
 
     /// Returns the count of currently active (not yet exited) attempts tracked by this runtime.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn active_attempt_count(&self) -> usize {
         self.inner
             .active
@@ -1643,6 +1658,59 @@ fn kill_and_wait_pid(pid: libc::pid_t, pgid: Option<libc::pid_t>) -> (bool, Opti
 }
 
 /// Helper mapping a `FailureResidue` into `AttemptResidue`.
+impl AttemptResidue {
+    pub const fn from_failure(residue: FailureResidue) -> Self {
+        attempt_residue_from_failure(residue)
+    }
+}
+
+impl AttemptRuntime {
+    pub fn run_scoped_thread<T, F>(f: F) -> Result<T, Box<dyn std::any::Any + Send>>
+    where
+        F: FnOnce() -> T + Send,
+        T: Send,
+    {
+        run_scoped_thread(f)
+    }
+
+    pub fn run_startup_block_in_place<T, F>(f: F) -> T
+    where
+        F: FnOnce() -> T,
+    {
+        run_startup_block_in_place(f)
+    }
+
+    pub fn spawn_epoch_blocking<T, F>(
+        label: &'static str,
+        f: F,
+    ) -> tokio::sync::oneshot::Receiver<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        spawn_epoch_blocking(label, f)
+    }
+
+    pub fn spawn_epoch_standing_task<F>(
+        label: &'static str,
+        fut: F,
+    ) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        spawn_epoch_standing_task(label, fut)
+    }
+
+    pub fn spawn_in_join_set<F>(jobs: &mut tokio::task::JoinSet<F::Output>, fut: F)
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        spawn_in_join_set(jobs, fut)
+    }
+}
+
 pub const fn attempt_residue_from_failure(residue: FailureResidue) -> AttemptResidue {
     match residue {
         FailureResidue::None => AttemptResidue::None,
@@ -1655,6 +1723,7 @@ pub const fn attempt_residue_from_failure(residue: FailureResidue) -> AttemptRes
 mod fixtures;
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
     use super::*;
     use crate::contract::HostObjectKind;
