@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { recordDurableOriginalCommitInTransaction } from '../storage/lifecycle-commit-p03.js';
+import { recordDurableOriginalCommitInTransaction } from '../storage/legacy-receipt-writes.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
 import * as attempts from './execution-attempts.js';

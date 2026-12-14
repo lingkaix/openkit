@@ -8,10 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { recordServerAuditEvent, recordWorkspaceAuditEvent } from '../audit-events.js';
 import { type CommandRequestRecord, commandRequestKey } from '../lib/store.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
-import {
-  pruneControlAdmissionReceipts,
-  readCommandRequestRecordsFromSqlite,
-} from './command-request-records.js';
+import { readCommandRequestRecordsFromSqlite } from './command-request-records.js';
 import { applyControlAdmission } from './control-store-admission.js';
 import { type ControlAdmission, ControlAdmissionSchema } from './control-store-admission-codecs.js';
 import {
@@ -20,6 +17,7 @@ import {
 } from './control-store-product-records.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
+import { pruneControlAdmissionReceipts } from './legacy-receipt-writes.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
 import { StoredThreadSnapshotV1Schema } from './retained-work-events-v1.js';
 import { StoredTurnV1Schema, StoredWorkspaceV1Schema } from './retained-work-metadata-v1.js';

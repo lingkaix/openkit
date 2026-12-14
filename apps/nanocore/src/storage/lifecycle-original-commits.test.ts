@@ -3,10 +3,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { openWorkspaceDb } from './db.js';
+import { recordDurableOriginalCommitInTransaction } from './legacy-receipt-writes.js';
 import {
   readDurableOriginalCommitByKey,
   readDurableOriginalCommitByRequestId,
-  recordDurableOriginalCommitInTransaction,
 } from './lifecycle-commit-p03.js';
 import { applyScopedMigrations } from './migrate.js';
 

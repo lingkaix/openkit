@@ -20,7 +20,6 @@ import {
   readCommandRequestRecordPagesFromSqlite,
   readCommandRequestRecordsFromSqlite,
   readDurableCommandRequestRecords,
-  recordCommandRequestRecordInDb,
 } from './command-request-records.js';
 import { ControlAdmissionSchema } from './control-store-admission-codecs.js';
 import {
@@ -37,6 +36,7 @@ import {
   type WorkspaceDb,
 } from './db.js';
 import { coreDbPath, workspaceDbPath } from './fs-layout.js';
+import { recordCommandRequestRecordInDb } from './legacy-receipt-writes.js';
 import { applyScopedMigrations } from './migrate.js';
 import { controlThreads } from './schema/index.js';
 

@@ -9,10 +9,7 @@ import { listSqliteAuditEvents, prepareAuditEventStatement } from '../audit-even
 import { readDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
 import { createFixture, decide } from '../test-support/knowledge-proposal-authority.js';
 import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
-import {
-  getCommandRequestRecordFromDb,
-  prepareControlCommandRequestStatement,
-} from './command-request-records.js';
+import { getCommandRequestRecordFromDb } from './command-request-records.js';
 import {
   type ControlKnowledgeProposal,
   controlKnowledgeHeadStatements,
@@ -304,21 +301,30 @@ it('commits original ordered Reviews with the exact head, receipt and Audit or r
     .prepare('UPDATE knowledge_notebook_proposals SET record_json = ? WHERE proposal_id = ?')
     .run(row.record_json, proposal.proposalId);
   const deferredAudits = audits.filter((event) => event.requestId === deferred.requestId);
-  await client.write('proposal-tuple', [
+  const submitReview = (
+    record: (typeof receipts)[number],
+    statements: Parameters<typeof client.write>[1]
+  ) =>
+    client.write(
+      'proposal-tuple',
+      statements,
+      undefined,
+      { originalKey: { kind: 'receipt', scope: source.workspaceId, key: record.key } },
+      { kind: 'workspace-command-receipt', workspaceId: source.workspaceId, record }
+    );
+  await submitReview(receipts[0]!, [
     deferredStatement,
-    prepareControlCommandRequestStatement(source.workspaceId, receipts[0]!),
     ...deferredAudits.map(prepareAuditEventStatement),
   ]);
   const next = { ...head, notebookCommit: proposal.candidateRevision };
   const acceptedTuple = [
     ...controlKnowledgeHeadStatements(next, head),
-    prepareControlCommandRequestStatement(source.workspaceId, receipts[1]!),
     ...audits
       .filter((event) => event.requestId === accepted.requestId)
       .map(prepareAuditEventStatement),
   ];
   // NotebookEditing11/DX147: stale append must roll back every earlier tuple member.
-  await expect(client.write('proposal-tuple', [...acceptedTuple, staleAccepted])).rejects.toThrow();
+  await expect(submitReview(receipts[1]!, [...acceptedTuple, staleAccepted])).rejects.toThrow();
   expect(readControlKnowledgeHead(db, knowledgeBaseId)).toEqual(head);
   expect(readControlKnowledgeProposal(db, proposal.proposalId)).toEqual({
     proposal,
@@ -326,7 +332,7 @@ it('commits original ordered Reviews with the exact head, receipt and Audit or r
   });
   expect(getCommandRequestRecordFromDb(db, receipts[1]!.key, receipts[1]!.createdAt)).toBeNull();
   expect(listSqliteAuditEvents(db.sqlite, source.workspaceId)).toEqual(deferredAudits);
-  await client.write('proposal-tuple', [
+  await submitReview(receipts[1]!, [
     ...acceptedTuple,
     controlKnowledgeReviewStatement(db, proposal.proposalId, accepted),
   ]);
