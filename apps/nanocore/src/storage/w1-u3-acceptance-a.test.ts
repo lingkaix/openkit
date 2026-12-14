@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { allocateEntityId } from '@openkit/protocol';
 import type { HostSandboxObjectSpec } from '@openkit/worker-protocol';
@@ -11,10 +12,14 @@ import {
   finalizeSchedulerExecutionAttemptInput,
 } from '../runtime/execution-attempt-records.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
+import { createDemoStore, DEMO_WORKSPACE_ID as workspaceId } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
-import { getControlStoreWorkerClient } from './control-store-worker-client.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from './control-store-worker-client.js';
 import type { OpeningGeneration } from './core-write-lifecycle.js';
 import { type CoreWriteEntryObservation, observeCoreWriteEntry } from './core-write-test-points.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
@@ -26,6 +31,9 @@ import {
   observe,
   within,
 } from './core-write-witness-journal.fixture.js';
+import { openCoreDb } from './db.js';
+import { createTargetPublicationBarrier } from './nanohost-transport-owner.js';
+import { nativeProductScope } from './workspace-file-records.js';
 
 function observeEntries() {
   const events: CoreWriteEntryObservation[] = [];
@@ -352,7 +360,7 @@ it('RA15 concurrent retries of one Turn Sandbox allocation have one receipt dige
   const first = submit();
   let second: ReturnType<typeof submit>;
   try {
-    // Hold the writer until both callers have read the absent object and entered the journal.
+    // Hold the writer until both callers have entered the journal.
     await vi.waitFor(() => expect(journalEntry).toHaveBeenCalledTimes(1), { timeout: 4000 });
     await delay(10);
     second = submit();
@@ -464,3 +472,224 @@ it('RA26 checkpoint cannot invoke an accessor on a nested caller stage permit', 
   await observe(client.checkpoint(f.database, options));
   expect(reads).toBe(0);
 });
+
+async function closeSetup() {
+  const context = await setup();
+  const { client, h } = context;
+  const publicationBarrier = createTargetPublicationBarrier({
+    revokeConnectionCommands: (id) => client.revokeConnectionCommands(id),
+  });
+  const result = await client.bindAdmittedNanoHostOwnerV2({
+    dataRoot: h.core.dataRoot,
+    publicationBarrier,
+  });
+  if (result.state !== 'ready') throw new Error('Expected ready Native opening');
+  return { ...context, publicationBarrier, native: result.value };
+}
+
+it('RA04 a stale session occurrence cannot close the current generation', async () => {
+  const { h, f, native, publicationBarrier } = await closeSetup();
+  expect(await h.allocate()).toMatchObject({ state: 'ready' });
+  expect(await h.ready(2)).toMatchObject({ state: 'ready' });
+  const expectedTenure = { ...f.admission('gen2').options.expectedTenure, connectionGeneration: 2 };
+  publicationBarrier.registerActiveConnection(expectedTenure);
+  expect(h.target()).toMatchObject({ ready: true, connectionGeneration: 2 });
+  const result = await native.submitTargetClose({
+    targetId,
+    expectedTenure,
+    deadline: deadlineFromTimeoutMs(5000),
+    closeIdentity: {
+      entry: 'session-close',
+      originalOccurrenceKey: `session-close:${targetId}:1:${randomUUID()}`,
+      closedGeneration: 2,
+      observedAuthorityGeneration: null,
+    },
+  });
+  expect({ ok: result.ok, current: h.target()?.ready }).toEqual({ ok: false, current: true });
+});
+
+it('RA05 a revoked waiting backup barrier cannot acquire a hold on release', async () => {
+  const { f, client } = await setup();
+  const release = await f.pause();
+  const caller = new AbortController();
+  const pending = observe(client.pauseForDataRootBackup(f.database, { signal: caller.signal }));
+  caller.abort();
+  release();
+  const result = await within(pending);
+  if (result.ok) result.value();
+  expect(caller.signal.aborted).toBe(true);
+  expect(result).toMatchObject({ ok: false, error: { commit: 'not-committed' } });
+  (await within(f.pause()))();
+});
+
+it('RA12 a command minted by a retired client cannot run on a later opening with a reused generation', async () => {
+  const { h, f } = await setup();
+  const start = async () => {
+    await shutdownControlStoreWorkerClient();
+    const c = getControlStoreWorkerClient();
+    await c.runtimePolicyPublication(h.core, { kind: 'inspect' });
+    return c;
+  };
+  const old = await start();
+  const owner = old.getOpeningRef(f.database)!;
+  // PriorCommand rules out shipping a frozen command to another client.
+  // Retain the original public operation with its original receiver instead.
+  const write = old.write.bind(
+    old,
+    f.database,
+    [{ mode: 'run', sql: 'CREATE TABLE stale_owner(n INTEGER)', parameters: [] }],
+    undefined,
+    { originalKey: { kind: 'receipt', scope: f.database, key: 'old-opening' } }
+  );
+  const current = await start();
+  expect(current).not.toBe(old);
+  expect(current.getOpeningRef(f.database)?.openingGeneration).toBe(owner.openingGeneration);
+  const result = await observe(write());
+  const rows = h.core.sqlite
+    .prepare("SELECT count(*) FROM sqlite_schema WHERE name='stale_owner'")
+    .pluck()
+    .get();
+  expect({ ok: result.ok, rows }).toEqual({ ok: false, rows: 0 });
+});
+
+it('RA16 a worker stalled before the deciding CAS stays supervised after expiry', async () => {
+  const { f } = await setup();
+  const wire = f.observePosts();
+  const id = 'expired-before-cas';
+  const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target(id)));
+  const pending = f.submit(id, undefined, 800);
+  try {
+    await within(pause.reached);
+    const writer = wire.writer(id);
+    expect(await pending).toMatchObject({ ok: false, error: { commit: 'not-committed' } });
+    await vi.waitFor(() => expect(writer.threadId).toBe(-1), { timeout: 3500 });
+  } finally {
+    pause.release();
+    pause.disarm();
+  }
+}, 10000);
+
+it('RA19 an active connection cannot be closed by a different connection in the same generation', async () => {
+  const { h, f, publicationBarrier, native } = await closeSetup();
+  const current = f.admission('active').options.expectedTenure;
+  publicationBarrier.registerActiveConnection(current);
+  const different = { ...current, connectionId: randomUUID() };
+  expect(publicationBarrier.isOriginalConnectionCurrent(different)).toBe(false);
+  const result = await native.submitTargetClose({
+    targetId,
+    expectedTenure: different,
+    deadline: deadlineFromTimeoutMs(5000),
+    closeIdentity: {
+      entry: 'session-close',
+      originalOccurrenceKey: `session-close:${targetId}:1:${different.connectionId}`,
+      closedGeneration: 1,
+      observedAuthorityGeneration: null,
+    },
+  });
+  expect({ ok: result.ok, current: h.target()?.ready }).toEqual({ ok: false, current: true });
+});
+
+it('RA21 a root waiter cannot prevent a capture on a different database', async () => {
+  const { client, h, f } = await setup();
+  const dataRoot = join(h.core.dataRoot, 'other-capture');
+  await createDemoStore({ dataRoot, knowledge: [] });
+  const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
+  const database = `workspace:${scope.path}`;
+  await client.open({
+    database,
+    path: scope.path,
+    dataRoot,
+    create: false,
+    initialize: 'workspace',
+    productOwner: scope.owner,
+    contentMount: scope.contentMount,
+  });
+  const release = await f.pause();
+  const caller = new AbortController();
+  const before = client.tryPauseForWorkspaceCapture(database);
+  expect(before).not.toBeNull();
+  (await before!)();
+  // The backup adapter releases posting and ends capture reads separately.
+  await client.finishCaptureReads(database);
+  const root = observe(
+    client.pauseForDataRootBackup(undefined, {
+      signal: caller.signal,
+      deadline: deadlineFromTimeoutMs(5000),
+    })
+  );
+  try {
+    const capture = client.tryPauseForWorkspaceCapture(database, undefined, {
+      deadline: deadlineFromTimeoutMs(1000),
+    });
+    if (capture) (await capture)();
+    expect(capture).not.toBeNull();
+  } finally {
+    caller.abort();
+    await client.finishCaptureReads(database);
+    release();
+    const result = await root;
+    if (result.ok) result.value();
+  }
+});
+
+it('RA23 revoking a close during drain leaves the original opening usable', async () => {
+  const { client, f, owner } = await setup();
+  const caller = new AbortController();
+  const pending = observe(
+    client.close(f.database, undefined, undefined, { signal: caller.signal })
+  );
+  caller.abort();
+  expect(caller.signal.aborted).toBe(true);
+  const result = await pending;
+  expect(result).toMatchObject({ ok: false, error: { commit: 'not-committed' } });
+  const followup = await f.submit('after-revoked-close');
+  expect({
+    ok: result.ok,
+    followup: followup.ok,
+    original: client.getOpeningRef(f.database)?.openingGeneration,
+  }).toEqual({ ok: false, followup: true, original: owner.openingGeneration });
+}, 15000);
+
+it('RA24 reusing a pause token on another database cannot lose the original hold', async () => {
+  const { client, f, h } = await setup();
+  const dataRoot = join(h.core.dataRoot, 'another');
+  const core = openCoreDb(dataRoot);
+  try {
+    const scope = nativeProductScope(dataRoot, { kind: 'server' });
+    const otherKey = `core:${scope.path}`;
+    await client.open({
+      database: otherKey,
+      path: scope.path,
+      dataRoot,
+      create: false,
+      initialize: 'core',
+      productOwner: scope.owner,
+      contentMount: scope.contentMount,
+    });
+    // PauseId excludes caller-selected tokens. Reusing the first release
+    // capability must not resume the database held by the other capability.
+    const release = await f.pause();
+    try {
+      const second = await within(client.pauseForDataRootBackup(otherKey));
+      try {
+        release();
+        release();
+        expect((await within(f.submit('first-resumed'))).ok).toBe(true);
+        const blocked = await observe(
+          client.pauseForDataRootBackup(otherKey, {
+            deadline: deadlineFromTimeoutMs(200),
+          })
+        );
+        if (blocked.ok) blocked.value();
+        expect(blocked).toMatchObject({ ok: false, error: { commit: 'not-committed' } });
+      } finally {
+        second();
+      }
+    } finally {
+      release();
+    }
+    (await within(client.pauseForDataRootBackup(otherKey)))();
+  } finally {
+    core.sqlite.close();
+  }
+}, 10000);

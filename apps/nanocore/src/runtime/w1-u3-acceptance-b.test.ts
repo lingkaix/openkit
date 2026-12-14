@@ -33,15 +33,17 @@ import {
   observeCoreWriteEntry,
 } from '../storage/core-write-test-points.js';
 import {
+  host,
   inventory,
   physicalEpoch,
   receiptStoreId,
   targetId,
 } from '../storage/core-write-witness-host.fixture.js';
-import { observe } from '../storage/core-write-witness-journal.fixture.js';
+import { arm, journal, observe, within } from '../storage/core-write-witness-journal.fixture.js';
 import { transport } from '../storage/core-write-witness-transport.fixture.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { resolveTargetPublicationBarrier } from '../storage/nanohost-transport-owner.js';
 import {
   currentAdmittedTestNanoHostStorage,
   readAdmittedTestNanoHost,
@@ -80,6 +82,7 @@ import {
   type NanoHostSessionDispatch,
   registerNanoHostSessionEffectRoutes,
 } from './nanohost-session-dispatch.js';
+import { waitForNanoHostTargetPublicationHelper } from './turn-nanohost-target-read.js';
 import { readWorkerImageSettlement } from './worker-image-settlements.js';
 
 function observeEntries() {
@@ -238,7 +241,7 @@ async function allocationData(core: Fx['core']) {
   return { spec, sandboxId, step };
 }
 
-it('RB09 WB5 retry after a lost allocation snapshot still replays the same Turn receipt', async () => {
+it('RB09 WB5 retry replays the same Turn receipt without a Main allocation snapshot', async () => {
   const { f, spec, sandboxId, step } = await allocationRequest();
   const wire = observeEntries();
   const first = await f.dispatch.admitSandboxAllocation!({ spec });
@@ -249,13 +252,12 @@ it('RB09 WB5 retry after a lost allocation snapshot still replays the same Turn 
     .mockRejectedValueOnce(new Error('snapshot unavailable'));
   try {
     const replay = await observe(f.exchange.admitSandboxObject({ spec }));
-    const [a, b] = wire.posted(sandboxId);
-    expect(a).toBeDefined();
-    if (b) {
-      expect(a!.originalKey).toEqual(b.originalKey);
-      expect.soft(b.inputDigest).toBe(a!.inputDigest);
-    }
-    expect(spy).toHaveBeenCalled();
+    const posts = wire.posted(sandboxId);
+    expect(posts).toHaveLength(2);
+    const [a, b] = posts;
+    expect(a!.originalKey).toEqual(b!.originalKey);
+    expect.soft(b!.inputDigest).toBe(a!.inputDigest);
+    expect(spy).not.toHaveBeenCalled();
     expect(replay).toEqual({ ok: true, value: first });
   } finally {
     spy.mockRestore();
@@ -559,3 +561,142 @@ it('RB26 WB5 lost Turn allocation ACK must query W8 with the deciding input dige
     rmSync(root, { recursive: true, force: true });
   }
 }, 30000);
+
+const inspection = {
+  operation: 'storage.inspect' as const,
+  objectId,
+  spec: { operation: 'inspect' as const, storageRef: 'wst_u4', attachmentGeneration: 1 },
+};
+
+it('RB07 WB4 an existing matching Run cannot admit a caller without connection identity', async () => {
+  const f = await host();
+  const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
+  await f.exchange.admitSandboxObject({ spec });
+  const { connectionId: _, ...missing } = f.readiness;
+  const other = f.exchangeFor({}, missing);
+  const got = await observe(other.admitSandboxObject({ spec }));
+  expect(got.ok).toBe(false);
+});
+
+it('RB08 WB4 an abort before the worker reads an existing Run must stop Start admission', async () => {
+  const f = await open();
+  const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
+  await f.exchange.admitSandboxObject({ spec });
+  const caller = new AbortController();
+  const pause = arm((s) => s.pauseWorkerAt('before-dequeue', journal(f).target(sandbox)));
+  const pending = observe(f.exchange.admitSandboxObject({ spec, signal: caller.signal }));
+  try {
+    await within(pause.reached);
+    caller.abort();
+    pause.release();
+    const got = await within(pending);
+    expect(caller.signal.aborted).toBe(true);
+    expect(got.ok).toBe(false);
+  } finally {
+    pause.release();
+    pause.disarm();
+    await pending;
+  }
+});
+
+it('RB11 WB6 Turn must follow the admitted V2 barrier even on a wrapper with a top-level barrier', async () => {
+  const f = await open();
+  const owner = { ...f.storage.owner };
+  const initial = resolveTargetPublicationBarrier({
+    ...f.storage,
+    owner,
+    publicationBarrier: undefined,
+    v2: undefined,
+  });
+  const storage = { ...f.storage, owner, publicationBarrier: initial };
+  const active = storage.v2!.publicationBarrier;
+  const token = active.beginPublication(targetId, 'ready-during-forward', 'ready-committing');
+  const waiting = observe(waitForNanoHostTargetPublicationHelper(storage));
+  try {
+    expect(await Promise.race([waiting, delay(100, 'waiting')])).toBe('waiting');
+  } finally {
+    active.completePublication(token, 1);
+    await waiting;
+  }
+});
+
+it('RB21 WB4 advance-want Run cannot update Sandbox metadata without a live connection', async () => {
+  const f = await host();
+  await f.exchange.admitSandboxObject({ spec: makeSandboxSpec(sandbox, '2'.repeat(64)) });
+  const before = f.object(sandbox);
+  expect(before?.want).toBe('run');
+  const { connectionId: _, ...missing } = f.readiness;
+  const other = f.exchangeFor({}, missing);
+  await observe(other.advanceDesiredWant(targetId, sandbox, 'run', { stopMode: 'idle' }));
+  expect(f.object(sandbox)).toEqual(before);
+});
+
+it('RB22 WB4 matching Storage Run requires an authenticated connection at admission', async () => {
+  const f = await host();
+  await f.exchange.admitStorageObject(inspection);
+  const { connectionId: _, ...missing } = f.readiness;
+  const other = f.exchangeFor({}, missing);
+  expect((await observe(other.admitStorageObject(inspection))).ok).toBe(false);
+});
+
+it('RB29 WB4 transfer withdrawal cannot adopt the successor after a snapshot wait', async () => {
+  const f = await open();
+  const exportSpec = {
+    operation: 'export',
+    incarnationId: sandbox,
+    sandboxId: sandbox,
+    slot: 'workspace',
+    relativePath: 'out.txt',
+    presence: 'required',
+    purpose: 'terminal',
+    terminalBarrierProved: true,
+    maxByteLength: 1024,
+  } as const;
+  await f.exchange.admitTransferObject({ operation: 'file.export', objectId, spec: exportSpec });
+  await f.sync(1, 0);
+  const reader = f.storage.v2!.client.reader;
+  const read = reader.readSnapshot.bind(reader);
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const hook = vi.spyOn(reader, 'readSnapshot').mockImplementationOnce(async (request, signal) => {
+    const result = await read(request, signal);
+    entered.resolve();
+    await resume.promise;
+    return result;
+  });
+  const wire = observeEntries();
+  const withdrawal = observe(f.exchange.withdrawTransferObject(objectId, targetId));
+  try {
+    await within(entered.promise);
+    await f.peer.close();
+    const next = await f.connectPeer();
+    expect(await next.admit()).toMatchObject({ ok: true, connectionGeneration: 2 });
+    await f.dispatch.readiness!(
+      next.physical,
+      Buffer.from(JSON.stringify(testNanoHostReadiness(physicalEpoch, 2, receiptStoreId))),
+      {
+        coreDb: f.core,
+        nativeStorage: f.storage,
+        deploymentId: f.deploymentId,
+        identityId: targetId,
+        targetId,
+      }
+    );
+    expect(f.target()).toMatchObject({ ready: true, connectionGeneration: 2 });
+    resume.resolve();
+    await within(withdrawal);
+    expect(hook).toHaveBeenCalled();
+    const generations = wire.events.flatMap((e) =>
+      e.kind === 'post' && e.originalKey.key.startsWith('advance-want:')
+        ? [e.connectionGeneration]
+        : []
+    );
+    expect(wire.events.some((e) => e.kind === 'post')).toBe(true);
+    expect.soft(generations).not.toContain(2);
+    expect(f.object(objectId)?.want).toBe('run');
+  } finally {
+    resume.resolve();
+    await withdrawal;
+    hook.mockRestore();
+  }
+}, 20000);
