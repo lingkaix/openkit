@@ -1,4 +1,4 @@
-import type { StageCommitOutcome } from './core-write-decision-word.js';
+import type { CommandFinalAck, StageCommitOutcome } from './core-write-decision-word.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
 
 /** Closed three-way outcome classification owned by the Database classifier (W9, D1-W9, F258). */
@@ -20,7 +20,11 @@ export type UnknownOutcomeReason =
   | 'partial-stage-unknown'
   | 'unclassified-driver-error';
 
-/** Typed classified outcome returned from Database to receiving owners and route mappers (W9, D1-W9). */
+/**
+ * Typed classified outcome returned from Database to receiving owners and route mappers (W9, D1-W9, A12).
+ * Refused outcomes explicitly keep `productWritten: false` and `auditWritten` separate, and defer HTTP status
+ * selection to each route's closed contract mapper so no caller can smuggle illegal status codes across routes.
+ */
 export type CoreWriteClassifiedOutcome =
   | {
       readonly outcomeClass: 'temporary';
@@ -32,9 +36,9 @@ export type CoreWriteClassifiedOutcome =
   | {
       readonly outcomeClass: 'refused';
       readonly provedNotCommitted: true;
-      readonly domainCode: string;
-      readonly httpStatus: 400 | 401 | 403 | 404 | 409 | 413 | 422;
+      readonly productWritten: false;
       readonly auditWritten: boolean;
+      readonly domainCode: string;
       readonly message: string;
     }
   | {
@@ -42,6 +46,8 @@ export type CoreWriteClassifiedOutcome =
       readonly reason: UnknownOutcomeReason;
       readonly originalKey: CoreWriteOriginalKey;
       readonly stages: readonly StageCommitOutcome[];
+      readonly productWritten: boolean | 'unknown';
+      readonly auditWritten: boolean | 'unknown';
       readonly driverCode?: string | undefined;
     };
 
@@ -58,14 +64,25 @@ export type CoreWriteRouteKind =
   | 'effect-other'
   | 'local-close';
 
-/** Exhaustive route projection produced from `(route, outcome, headersAlreadySent)` (W9, D1-W9). */
+/**
+ * Live HTTP response writability facts checked by the route immediately before sending a status (A12).
+ * Covers both headers already sent AND stream closed/destroyed before headers (`nanohost-session-dispatch.ts:2461-2467`).
+ */
+export interface RouteResponseWritability {
+  readonly headersSent: boolean;
+  readonly streamClosed?: boolean | undefined;
+  readonly destroyed?: boolean | undefined;
+}
+
+/** Exhaustive route projection produced from `(route, outcome, responseState)` (W9, D1-W9, A12). */
 export interface RouteOutcomeProjection {
   readonly route: CoreWriteRouteKind;
   readonly outcomeClass: CoreWriteOutcomeClass;
   readonly canSendStatus: boolean;
-  readonly httpStatus: number | null;
+  readonly httpStatus: 503 | null;
   readonly action:
     | 'reply-status'
+    | 'delegate-route-refusal-mapper'
     | 'reconcile-original-key'
     | 'keep-existing-route-failure'
     | 'already-sent-noop';
@@ -75,19 +92,87 @@ export interface RouteOutcomeProjection {
 }
 
 /**
- * Exhaustive route-outcome projector enforcing D1-W9:
- * - If headers were already sent or the stream is closed, never emit a late status.
+ * Single authoritative consistency builder producing a `CoreWriteClassifiedOutcome` from ACK + stage evidence (A12).
+ * Enforces that any unknown stage, unknown product write, or uncertain rollback is ALWAYS classified as `unknown`
+ * (never contradicted by a `provedNotCommitted` refusal), while preserving `productWritten: false` + `auditWritten: true`.
+ */
+export function classifyOutcomeFromAckEvidence(input: {
+  readonly originalKey: CoreWriteOriginalKey;
+  readonly ack: CommandFinalAck | null;
+  readonly candidate: CoreWriteClassifiedOutcome;
+}): CoreWriteClassifiedOutcome {
+  const { ack, candidate, originalKey } = input;
+  if (ack === null) {
+    if (candidate.outcomeClass === 'unknown') return candidate;
+    if (candidate.outcomeClass === 'temporary') return candidate;
+    // Without a final ACK proving non-commit, refuse cannot claim provedNotCommitted unless pre-post proved; caller must supply ACK or use pre-post temporary/unknown.
+    return {
+      outcomeClass: 'unknown',
+      reason: 'lost-ack',
+      originalKey,
+      stages: [],
+      productWritten: 'unknown',
+      auditWritten: 'unknown',
+    };
+  }
+  const hasUnknownStage = ack.stages.some((stage) => stage.disposition === 'unknown');
+  const hasCommittedProductStage = ack.stages.some(
+    (stage) => stage.disposition === 'committed' && stage.stage !== 'refusal-audit'
+  );
+  if (
+    ack.decisionState === 'UNKNOWN' ||
+    ack.productWritten === 'unknown' ||
+    hasUnknownStage ||
+    (candidate.outcomeClass !== 'unknown' &&
+      (ack.decisionState === 'COMMITTED' ||
+        ack.productWritten === true ||
+        hasCommittedProductStage))
+  ) {
+    return {
+      outcomeClass: 'unknown',
+      reason: hasUnknownStage ? 'partial-stage-unknown' : 'post-deciding-error',
+      originalKey: ack.originalKey,
+      stages: ack.stages,
+      productWritten: ack.productWritten,
+      auditWritten: ack.auditWritten,
+      ...(candidate.outcomeClass === 'unknown' && candidate.driverCode
+        ? { driverCode: candidate.driverCode }
+        : {}),
+    };
+  }
+  if (candidate.outcomeClass === 'refused') {
+    return {
+      outcomeClass: 'refused',
+      provedNotCommitted: true,
+      productWritten: false,
+      auditWritten: ack.auditWritten === true || candidate.auditWritten,
+      domainCode: candidate.domainCode,
+      message: candidate.message,
+    };
+  }
+  return candidate;
+}
+
+/**
+ * Exhaustive route-outcome projector enforcing D1-W9 and A12:
+ * - If headers were already sent OR the underlying stream is closed/destroyed, never emit a status.
  * - `503` is projected ONLY for `objects-exchange` when `outcomeClass === 'temporary'` (proved not started + self-clearing).
- * - Other routes preserve their own contracts without broadcasting `objects/exchange` 503 reconnect semantics.
- * - `refused` preserves its domain HTTP status (409 is never treated as proof of non-commit for unknown writes).
+ * - `refused` delegates to each route's own closed refusal mapper (`transport-admission` 401/409/503, `objects-exchange` `privateEffectError`, etc.) so invalid status codes can never bypass route contracts.
  * - `unknown` triggers internal W8 original-key readback with zero new public Unknown status code.
  */
 export function projectOutcomeForRoute(
   route: CoreWriteRouteKind,
   outcome: CoreWriteClassifiedOutcome,
-  headersAlreadySent = false
+  responseState: RouteResponseWritability | boolean = false
 ): RouteOutcomeProjection {
-  if (headersAlreadySent || route === 'local-close') {
+  const notWritable =
+    typeof responseState === 'boolean'
+      ? responseState
+      : responseState.headersSent ||
+        responseState.streamClosed === true ||
+        responseState.destroyed === true;
+
+  if (notWritable || route === 'local-close') {
     return {
       route,
       outcomeClass: outcome.outcomeClass,
@@ -126,8 +211,8 @@ export function projectOutcomeForRoute(
         route,
         outcomeClass: 'refused',
         canSendStatus: true,
-        httpStatus: outcome.httpStatus,
-        action: 'reply-status',
+        httpStatus: null,
+        action: 'delegate-route-refusal-mapper',
         triggerReadback: false,
         renewHostLease: false,
       };

@@ -6,12 +6,21 @@ import type { MonotonicMs } from './core-write-time.js';
 export type CoreWriteTestSeamOwnerLane = 'C1' | 'C2';
 
 /**
- * Named deterministic cutpoints where independent witnesses (X1-X8) may pause a worker host (c0-brief item 4, C0 R1).
- * Implemented by lane C2 (`control-store-worker.ts`, `control-store.ts`, `vault-home-transaction.ts`, App file replace).
+ * Named deterministic cutpoints where independent witnesses (X1-X8) may pause a worker host (c0-brief item 4, C0 R1, C0 R2).
+ * Implemented by lane C2 (`control-store-worker.ts`, `control-store.ts`, `vault-home-transaction.ts`, `core-journal-native.ts`):
+ * - `'before-dequeue'`: before dequeuing a command (X1, X2; pauses only the matched command, not unrelated work)
+ * - `'after-lock-before-handler'`: after acquiring SQLite lock, before handler runs (X3 lock-wait revoke)
+ * - `'before-withdraw-decision'`: in `core-journal-native.ts:4274-4326` after old intent is identified and BEFORE executing the withdraw decision (X8 rebind; NOT `before-deciding-cas`)
+ * - `'before-deciding-cas'`: after handler work, right before `OPEN -> DECIDING` CAS (X3 handler-tail revoke vs DECIDING race)
+ * - `'after-deciding-before-commit'`: after `DECIDING` won, before `COMMIT` (X3 late cancel + post-DECIDING clock check)
+ * - `'after-tenant-commit-before-outer-commit'`: after `vault-tenant-sql` commits, before outer Core `COMMIT` (X3 multi-stage D1-W4)
+ * - `'after-file-replace-before-commit'`: after a successful App final file replacement (`control-store-worker.ts:5677-5683,5722-5755`) and BEFORE reopen or reply (X3 multi-stage D1-W4)
+ * - `'after-commit-before-reply'`: after `COMMIT` succeeded, before reply post (X4 held Ready gen 2 ACK while host 0 stays live for reads, X5, X6)
  */
 export type WorkerPauseCutpoint =
   | 'before-dequeue'
   | 'after-lock-before-handler'
+  | 'before-withdraw-decision'
   | 'before-deciding-cas'
   | 'after-deciding-before-commit'
   | 'after-tenant-commit-before-outer-commit'
@@ -31,7 +40,7 @@ export interface WorkerPauseObservation {
   readonly hostIndex: 0 | 1 | 2 | 3 | 4;
   readonly hostIncarnation: string;
   readonly databaseKey: string;
-  readonly commandId: string;
+  readonly commandId: number;
   readonly operation: string;
   readonly cutpoint: WorkerPauseCutpoint;
   readonly decisionWord: DecodedDecisionWord;
@@ -50,7 +59,7 @@ export interface PostCommitKillObservation {
   readonly hostIndex: 0 | 1 | 2 | 3 | 4;
   readonly hostIncarnation: string;
   readonly databaseKey: string;
-  readonly commandId: string;
+  readonly commandId: number;
   readonly originalKey: CoreWriteOriginalKey;
   readonly committedAtMs: MonotonicMs;
 }
@@ -66,7 +75,7 @@ export interface LostReplyLiveWorkerObservation {
   readonly hostIndex: 0 | 1 | 2 | 3 | 4;
   readonly hostIncarnation: string;
   readonly databaseKey: string;
-  readonly commandId: string;
+  readonly commandId: number;
   readonly originalKey: CoreWriteOriginalKey;
   readonly workerPid: number;
   readonly droppedAtMs: MonotonicMs;
@@ -120,14 +129,14 @@ export interface SqliteExternalLockHandle {
 }
 
 /**
- * Unified test-seam contract for the independent witness author (X1-X8) (c0-brief item 4, C0 R1).
+ * Unified test-seam contract for the independent witness author (X1-X8) (c0-brief item 4, C0 R1, C0 R2).
  * C0 defines types, typed not-bound error, and the inert default; C1 binds the live instance to
  * `control-store-worker-client.ts` and C2 wires worker-side cutpoints and reply/kill faults.
  */
 export interface CoreWriteTestSeams {
   /**
    * Arms a deterministic pause at a named worker cutpoint.
-   * Owner lane: **C2** (`control-store-worker.ts`, `control-store.ts`, `vault-home-transaction.ts`, App file replace).
+   * Owner lane: **C2** (`control-store-worker.ts`, `control-store.ts`, `vault-home-transaction.ts`, `core-journal-native.ts`).
    */
   pauseWorkerAt(cutpoint: WorkerPauseCutpoint, target?: WorkerSeamTarget): WorkerPauseHandle;
 
@@ -226,7 +235,7 @@ export function createInertCoreWriteTestSeams(): CoreWriteTestSeams {
 }
 
 const INERT_CORE_WRITE_TEST_SEAMS: CoreWriteTestSeams = createInertCoreWriteTestSeams();
-let boundCoreWriteTestSeams: CoreWriteTestSeams | null = null;
+let activeBinding: { readonly token: symbol; readonly seams: CoreWriteTestSeams } | null = null;
 
 /**
  * Returns the `CoreWriteTestSeams` instance bound to `control-store-worker-client.ts`.
@@ -234,18 +243,24 @@ let boundCoreWriteTestSeams: CoreWriteTestSeams | null = null;
  * Owner lane: **C1** (`control-store-worker-client.ts`).
  */
 export function getCoreWriteTestSeams(): CoreWriteTestSeams {
-  return boundCoreWriteTestSeams ?? INERT_CORE_WRITE_TEST_SEAMS;
+  return activeBinding?.seams ?? INERT_CORE_WRITE_TEST_SEAMS;
 }
 
 /**
- * Binds the live `CoreWriteTestSeams` instance to the control-store worker client and returns an idempotent unbind disposer.
+ * Binds the live `CoreWriteTestSeams` instance to the control-store worker client and returns a per-binding disposer.
+ * Each binding receives its own unique token, so re-binding even the same `seams` instance and invoking an older
+ * disposer never clears the newer binding (C0 R2 note).
  * Owner lane: **C1** (`control-store-worker-client.ts`).
  */
 export function bindCoreWriteTestSeams(seams: CoreWriteTestSeams): () => void {
-  boundCoreWriteTestSeams = seams;
+  const token = Symbol('core-write-test-seam-binding');
+  activeBinding = { token, seams };
+  let disposed = false;
   return () => {
-    if (boundCoreWriteTestSeams === seams) {
-      boundCoreWriteTestSeams = null;
+    if (disposed) return;
+    disposed = true;
+    if (activeBinding?.token === token) {
+      activeBinding = null;
     }
   };
 }

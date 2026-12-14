@@ -41,8 +41,8 @@ const checks = [
         const rel = relative(ROOT, file);
         if (rel === 'apps/nanocore/src/storage/core-write-command.ts') continue;
         const text = readFileSync(file, 'utf8');
-        if (text.includes('FROZEN_COMMAND_BRAND')) {
-          findings.push(`${rel}: references FROZEN_COMMAND_BRAND outside core-write-command.ts`);
+        if (text.includes('MINTED_FROZEN_COMMANDS')) {
+          findings.push(`${rel}: references MINTED_FROZEN_COMMANDS outside core-write-command.ts`);
         }
       }
       return findings;

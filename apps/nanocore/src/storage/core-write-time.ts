@@ -1,20 +1,21 @@
-import { performance } from 'node:perf_hooks';
-
-/** Monotonic timestamp in milliseconds sourced exclusively from `performance.now()`. */
+/** Monotonic timestamp in milliseconds sourced from the process-wide `process.hrtime.bigint()` clock shared across Main and all worker threads. */
 export type MonotonicMs = number & { readonly __brand: 'MonotonicMs' };
 
 /** Non-negative remaining budget in milliseconds derived from an absolute monotonic deadline. */
 export type RemainingTimeMs = number & { readonly __brand: 'RemainingTimeMs' };
 
-/** Absolute monotonic deadline propagated end-to-end across Main, worker, and SQLite waits (W1, D1-W4). */
+/** Absolute monotonic deadline propagated end-to-end across Main, worker threads, and SQLite waits (W1, D1-W4). */
 export interface AbsoluteMonotonicDeadline {
   readonly deadlineMs: MonotonicMs;
   readonly originBudgetMs: number;
 }
 
-/** Reads the current process-local monotonic clock in milliseconds. */
+/**
+ * Reads the current process-wide monotonic clock in milliseconds.
+ * Uses `process.hrtime.bigint()` (rather than per-thread `performance.now()`) so absolute deadlines stay valid across `worker_threads`.
+ */
 export function nowMonotonicMs(): MonotonicMs {
-  return performance.now() as MonotonicMs;
+  return (Number(process.hrtime.bigint()) / 1_000_000) as MonotonicMs;
 }
 
 /** Constructs an absolute monotonic deadline from a caller-supplied non-negative timeout budget. */
@@ -61,7 +62,7 @@ export function clampRemainingMs(
   return Math.min(remaining, capMs) as RemainingTimeMs;
 }
 
-/** Narrows a child deadline so a dependent step can never outlive its parent deadline (W2). */
+/** Narrows a child deadline so a dependent step can never outlive its parent deadline (W2, A3). */
 export function narrowDeadline(
   parent: AbsoluteMonotonicDeadline,
   child: AbsoluteMonotonicDeadline

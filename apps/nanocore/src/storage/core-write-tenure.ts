@@ -1,6 +1,7 @@
 /**
  * Authenticated Host tenure tuple bound to every Host-authority command at session entry (W5, D1-W5).
- * Includes the actual transport connection identity so a stale round can never refresh a replacement session.
+ * Includes the actual transport connection identity (`connectionId`) enforced via Main revocation (A1, A11)
+ * since Native persisted rows store Ready/Epoch/generation/receiptStoreId without live connectionId.
  */
 export interface HostTenureBinding {
   readonly deploymentId: string;
@@ -15,6 +16,7 @@ export interface HostTenureBinding {
 /**
  * Current Host Ready facts read through a fresh short query-only Native snapshot inside a synchronous
  * host-0 Core transaction (D1-W5: Core and NanoHost extension DB both cold-open on host 0).
+ * Live `activeConnectionId` is verified on Main via synchronous session revocation (A1, A11).
  */
 export interface CurrentHostReadyFacts {
   readonly deploymentId: string;
@@ -25,36 +27,84 @@ export interface CurrentHostReadyFacts {
   readonly predecessorFenced: boolean;
   readonly connectionGeneration: number;
   readonly receiptStoreId: string | null;
-  readonly activeConnectionId: string | null;
 }
 
 /**
- * Closed set of Host-authority write families requiring an explicit tenure predicate with NO default (W5, D1-W5, D1-W11).
+ * Check discipline per real Host-authority write operation (A11):
+ * - `'current-ready-and-connection'`: requires live authenticated `HostTenureBinding` (including `connectionId` and first empty Sync) checked against current Ready facts + Main connection liveness.
+ * - `'original-record-or-allocation'`: checked in-transaction against durable original record / allocation / Epoch fencing facts.
  */
-export const HOST_AUTHORITY_WRITE_FAMILIES = [
-  'host-desired-objects.apply-sync',
-  'host-desired-objects.upsert',
-  'host-desired-objects.advance-want',
-  'host-desired-objects.admit-sandbox-allocation',
-  'core-journal.image-intent',
-  'core-journal.image-result',
-  'core-journal.image-abandon',
-  'core-journal.idle-intent',
-  'core-journal.idle-settle',
-  'core-journal.containment-intent',
-  'core-journal.sandbox-release-refusal',
-  'nanohost-runtime-target.transition',
-  'nanohost-transport.session-write',
-  'nanohost-epoch-kernel.transition',
-  'nanohost-harness-lifecycle.mutation',
-  'nanohost-worker-storage-binding.mutation',
-  'nanohost-backend-session.mutation',
-  'nanohost-worker-image.mutation',
-  'nanohost-first-submission.admit',
-  'nanohost-terminal-release.settle',
-] as const;
+export type HostTenureCheckDiscipline =
+  | 'current-ready-and-connection'
+  | 'original-record-or-allocation';
 
-export type HostAuthorityWriteFamily = (typeof HOST_AUTHORITY_WRITE_FAMILIES)[number];
+/**
+ * Exhaustive map of real Host-authority storage write operations (`ControlCoreJournalInput['kind']`,
+ * `NanoHostOwnerMutation['kind']`, `ControlWorkerCommand['operation']`) to their tenure check discipline (W5, D1-W5, A11).
+ * Distinguishes `core-journal.idle-delete-result` from `core-journal.idle-settle` and covers first empty Sync.
+ */
+export const HOST_AUTHORITY_OPERATION_DISCIPLINE = Object.freeze({
+  'core-journal.host-desired-objects.apply-sync': 'current-ready-and-connection',
+  'core-journal.host-desired-objects.upsert': 'current-ready-and-connection',
+  'core-journal.host-desired-objects.advance-want': 'current-ready-and-connection',
+  'core-journal.host-desired-objects.admit-sandbox-allocation': 'original-record-or-allocation',
+  'core-journal.image-intent': 'current-ready-and-connection',
+  'core-journal.image-result': 'original-record-or-allocation',
+  'core-journal.image-abandon': 'original-record-or-allocation',
+  'core-journal.idle-intent': 'current-ready-and-connection',
+  'core-journal.idle-delete-scope': 'original-record-or-allocation',
+  'core-journal.idle-delete-result': 'original-record-or-allocation',
+  'core-journal.idle-settle': 'original-record-or-allocation',
+  'core-journal.retirement-inspection-intent': 'original-record-or-allocation',
+  'core-journal.retirement-inspection-scope': 'original-record-or-allocation',
+  'core-journal.retirement-inspection-result': 'original-record-or-allocation',
+  'core-journal.containment-intent': 'current-ready-and-connection',
+  'core-journal.containment-stop-outcome': 'original-record-or-allocation',
+  'core-journal.sandbox-release-refusal': 'current-ready-and-connection',
+  'core-journal.sandbox-release-refusal-handoff': 'original-record-or-allocation',
+  'nanohost-owner.runtime-target': 'original-record-or-allocation',
+  'nanohost-owner.transport': 'original-record-or-allocation',
+  'nanohost-owner.stage-invalidation': 'original-record-or-allocation',
+  'nanohost-owner.settle-invalidation': 'original-record-or-allocation',
+  'nanohost-owner.begin-retirement': 'original-record-or-allocation',
+  'nanohost-owner.harness-lifecycle': 'current-ready-and-connection',
+  'nanohost-owner.harness-turn-lifecycle': 'current-ready-and-connection',
+  'nanohost-owner.harness-idle-sandbox': 'original-record-or-allocation',
+  'nanohost-owner.worker-storage-binding': 'original-record-or-allocation',
+  'nanohost-owner.worker-storage-purge': 'original-record-or-allocation',
+  'nanohost-owner.backend-session': 'original-record-or-allocation',
+  'nanohost-owner.backend-session-materialize': 'original-record-or-allocation',
+  'nanohost-owner.worker-image': 'original-record-or-allocation',
+  'nanohost-owner.prepared-image-result': 'original-record-or-allocation',
+  'nanohost-owner.task-ingress-close': 'original-record-or-allocation',
+  'nanohost-owner.recovery-classification': 'original-record-or-allocation',
+  'nanohost-owner.cleanup-only-classification': 'original-record-or-allocation',
+  'nanohost-epoch-kernel.transition': 'original-record-or-allocation',
+  'worker-control-heartbeat': 'current-ready-and-connection',
+  'worker-control-record': 'current-ready-and-connection',
+  'worker-control-final-status': 'current-ready-and-connection',
+} as const satisfies Record<string, HostTenureCheckDiscipline>);
+
+export type HostAuthorityWriteFamily = keyof typeof HOST_AUTHORITY_OPERATION_DISCIPLINE;
+
+/** Closed list of all Host-authority write operations requiring an explicit predicate with NO default (W5, D1-W11, A11). */
+export const HOST_AUTHORITY_WRITE_FAMILIES: readonly HostAuthorityWriteFamily[] = Object.freeze(
+  Object.keys(HOST_AUTHORITY_OPERATION_DISCIPLINE) as HostAuthorityWriteFamily[]
+);
+
+/** Returns whether `family` requires a live authenticated `HostTenureBinding` (with `connectionId`) at command entry (A11). */
+export function requiresCurrentReadyTenure(family: string): family is HostAuthorityWriteFamily {
+  return (
+    Object.hasOwn(HOST_AUTHORITY_OPERATION_DISCIPLINE, family) &&
+    HOST_AUTHORITY_OPERATION_DISCIPLINE[family as HostAuthorityWriteFamily] ===
+      'current-ready-and-connection'
+  );
+}
+
+/** Returns whether `family` is a Host-authority write operation requiring a registered predicate. */
+export function isHostAuthorityWriteFamily(family: string): family is HostAuthorityWriteFamily {
+  return Object.hasOwn(HOST_AUTHORITY_OPERATION_DISCIPLINE, family);
+}
 
 /** Closed refusal reasons returned by an in-transaction tenure predicate. */
 export type HostTenureFailureCode =
@@ -69,33 +119,56 @@ export type HostTenureCheckResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly code: HostTenureFailureCode; readonly reason: string };
 
-/** Mandatory synchronous predicate evaluated inside the owning worker transaction against current Ready facts. */
+/** Mandatory synchronous predicate evaluated inside the owning worker transaction against current Ready / durable facts. */
 export type HostTenurePredicate<
   Family extends HostAuthorityWriteFamily = HostAuthorityWriteFamily,
 > = (input: {
   readonly family: Family;
-  readonly expected: HostTenureBinding;
+  readonly discipline: (typeof HOST_AUTHORITY_OPERATION_DISCIPLINE)[Family];
+  readonly expected: HostTenureBinding | null;
   readonly current: CurrentHostReadyFacts | null;
 }) => HostTenureCheckResult;
 
 /**
- * Exhaustive per-family tenure predicate registry with NO default fallback (W5, D1-W11).
- * Adding a new Host-authority write family fails compilation until its predicate is explicitly registered.
+ * Exhaustive per-operation tenure predicate registry with NO default fallback (W5, D1-W11, A11).
+ * Adding a new Host-authority operation fails compilation until its predicate is explicitly registered.
  */
 export type HostTenurePredicateRegistry = {
   readonly [Family in HostAuthorityWriteFamily]: HostTenurePredicate<Family>;
 };
 
-/** Validates and freezes a complete `HostTenurePredicateRegistry`, refusing missing or non-function entries. */
+/**
+ * Validates and freezes a complete `HostTenurePredicateRegistry`.
+ * Inspects OWN enumerable properties on `registry` and validates the final frozen table (refusing prototype-inherited entries) (A11).
+ */
 export function defineHostTenurePredicateRegistry(
   registry: HostTenurePredicateRegistry
 ): HostTenurePredicateRegistry {
+  if (registry === null || typeof registry !== 'object') {
+    throw new TypeError('HostTenurePredicateRegistry must be a non-null object.');
+  }
+  const built = Object.create(null) as Record<HostAuthorityWriteFamily, HostTenurePredicate>;
   for (const family of HOST_AUTHORITY_WRITE_FAMILIES) {
-    if (typeof registry[family] !== 'function') {
-      throw new Error(`Missing mandatory tenure predicate for Host-authority family: ${family}`);
+    if (!Object.hasOwn(registry, family)) {
+      throw new Error(
+        `Missing own mandatory tenure predicate for Host-authority operation: ${family}`
+      );
+    }
+    const predicate = registry[family];
+    if (typeof predicate !== 'function') {
+      throw new Error(
+        `Invalid non-function tenure predicate for Host-authority operation: ${family}`
+      );
+    }
+    built[family] = predicate as HostTenurePredicate;
+  }
+  const frozen = Object.freeze(built) as HostTenurePredicateRegistry;
+  for (const family of HOST_AUTHORITY_WRITE_FAMILIES) {
+    if (!Object.hasOwn(frozen, family) || typeof frozen[family] !== 'function') {
+      throw new Error(`Final tenure registry failed own-property verification for: ${family}`);
     }
   }
-  return Object.freeze({ ...registry });
+  return frozen;
 }
 
 /**
