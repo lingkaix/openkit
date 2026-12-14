@@ -18,7 +18,7 @@ import { presentControlFacts } from './control-store-input.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
 import type { CoreDb } from './db.js';
-import { commitInSingleFileTransaction } from './receipt-table-writes.js';
+import { runSingleFileTransaction } from './lifecycle-commit-p03.js';
 import {
   allocateSandboxInTransaction,
   completeSandboxStopAtomicInTransaction,
@@ -47,7 +47,7 @@ function applyLocalWorkerStorageBinding(
       const authorizeContributor = (contributor: { contributorRef: string }) =>
         input.authorizedContributorRefs.includes(contributor.contributorRef);
       const now = input.now ?? new Date().toISOString();
-      return commitInSingleFileTransaction(
+      return runSingleFileTransaction(
         owner.sqlite,
         (sqlite) => {
           const priorCommit = readCommittedAllocationByCreateKey(sqlite, {
@@ -109,7 +109,7 @@ function applyLocalWorkerStorageBinding(
     }
     case 'activate': {
       const now = input.now ?? new Date().toISOString();
-      return commitInSingleFileTransaction(
+      return runSingleFileTransaction(
         owner.sqlite,
         () => ({ kind: 'proceed', evidence: input }),
         () => {},
@@ -137,7 +137,7 @@ function applyLocalWorkerStorageBinding(
     }
     case 'release': {
       const now = input.now ?? new Date().toISOString();
-      return commitInSingleFileTransaction(
+      return runSingleFileTransaction(
         owner.sqlite,
         () => ({ kind: 'proceed', evidence: input }),
         () => {},
@@ -218,7 +218,7 @@ function applyLocalWorkerStorageBinding(
     }
     case 'mark-unknown': {
       const now = input.now ?? new Date().toISOString();
-      return commitInSingleFileTransaction(
+      return runSingleFileTransaction(
         owner.sqlite,
         () => ({
           kind: 'proceed',

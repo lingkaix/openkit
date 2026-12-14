@@ -15,8 +15,8 @@ import {
   openWorkspaceGenerationSqliteForWorker,
   tryBorrowWorkspaceGenerationSqliteOnMain,
 } from '../storage/db.js';
+import { runSingleFileTransaction } from '../storage/lifecycle-commit-p03.js';
 import {
-  commitInSingleFileTransaction,
   deleteCommandReceiptsByNames,
   insertRawIdempotencyReceiptIgnoreConflict,
   insertRawIdempotencyReceiptRow,
@@ -353,7 +353,7 @@ export function withWorkspaceMembershipWriteTransaction<T>(
     busyTimeoutMs: 5000,
   });
   try {
-    const result = commitInSingleFileTransaction(
+    const result = runSingleFileTransaction(
       sqlite,
       () => ({ kind: 'proceed' as const, evidence: null }),
       () => {},
@@ -1165,7 +1165,7 @@ export function reconcileRestoredWorkspaceMembershipInDb(
       insertRawIdempotencyReceiptRow(candidateSqlite, receipt);
     }
   };
-  commitInSingleFileTransaction(
+  runSingleFileTransaction(
     candidateSqlite,
     () => ({ kind: 'proceed' as const, evidence: null }),
     () => {},
@@ -1222,7 +1222,7 @@ export function seedMovedWorkspaceMembershipInDb(
       throw new Error('Staged MOVE Workspace roster does not match explicit target mapping.');
     }
   };
-  commitInSingleFileTransaction(
+  runSingleFileTransaction(
     candidateSqlite,
     () => ({ kind: 'proceed' as const, evidence: null }),
     () => {},

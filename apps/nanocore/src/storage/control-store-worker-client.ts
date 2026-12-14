@@ -4295,7 +4295,10 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                   kind: 'worker-storage-binding',
                   input: original,
                   ...(reservation ? { reservation } : {}),
-                  ...(reserves || original.kind === 'activate' || precondition
+                  ...(reserves ||
+                  original.kind === 'activate' ||
+                  original.kind === 'admit-contributor' ||
+                  precondition
                     ? {
                         attachmentAuthority: {
                           attemptId,

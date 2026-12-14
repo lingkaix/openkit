@@ -862,8 +862,8 @@ export function commitInSingleFileTransaction<TEvidence, TResult>(
     result: TResult
   ) => DurableOriginalCommitWriteInput | null | undefined
 ): TResult {
-  assertControlProductWriter(sqlite);
   const run = (): TResult => {
+    assertControlProductWriter(sqlite);
     const decision = readEvidence(sqlite);
     if (decision.kind === 'idempotent') {
       return decision.value;

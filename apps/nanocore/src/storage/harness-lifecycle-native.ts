@@ -38,11 +38,9 @@ import {
   ControlHarnessLifecycleInputSchema,
   HarnessLifecycleRefusal,
 } from './harness-lifecycle-codecs.js';
+import { runSingleFileTransaction } from './lifecycle-commit-p03.js';
 import { matchesNanoHostCleanupInspection } from './nanohost-recovery-native.js';
-import {
-  commitInSingleFileTransaction,
-  recordDurableOriginalCommitInTransaction,
-} from './receipt-table-writes.js';
+import { recordDurableOriginalCommitInTransaction } from './receipt-table-writes.js';
 import {
   expireAllocatingSandboxesInTransaction,
   listEligibleSandboxDeleteRepeats,
@@ -182,7 +180,7 @@ export function applyControlHarnessLifecycle(
         const readHost = admitted?.readReleaseHostProof;
         const first = input.proof?.workspaceCleanupReceipts[0];
         if (!first || !workspace?.sqlite.inTransaction || !readHost) return 'incomplete';
-        return commitInSingleFileTransaction(
+        return runSingleFileTransaction(
           owner.sqlite,
           () => ({ kind: 'proceed', evidence: input }),
           () => {},
