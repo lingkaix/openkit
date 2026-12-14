@@ -9,8 +9,8 @@ import { allocateEntityId, ItemSchema } from '@openkit/protocol';
 import { afterEach, expect, it, vi } from 'vitest';
 import { FsStore } from '../lib/store.js';
 import { createTestStore } from '../test-support/store.js';
-import { closeWorkspaceProductReadHandles } from './control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
+import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 
 const interception = vi.hoisted(() => ({
   config: undefined as

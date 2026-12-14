@@ -21,10 +21,10 @@ import { operationRequest } from '../test-support/operation-request.js';
 import { createTestStore, createTestUserDb, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
-import { closeWorkspaceProductReadHandles } from './control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb, openUserReadDb } from './db.js';
 import { userDbPath, workspaceDbPath } from './fs-layout.js';
+import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import { applyMigrations } from './migrate.js';
 import { readThreadReadReceipt } from './thread-read-receipts.js';
 

@@ -190,10 +190,8 @@ import {
   FileAdmissionError,
   FileStorageAdmission,
 } from '../storage/artifacts/file-admission.js';
-import {
-  ControlProductPreconditionError,
-  readProduct,
-} from '../storage/control-store-product-records.js';
+import { ControlProductPreconditionError } from '../storage/control-product-writer.js';
+import { readProduct } from '../storage/control-store-product-records.js';
 import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,

@@ -28,8 +28,8 @@ import {
 import { disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { prepareWorkspaceKnowledgeSelection } from './control-store-knowledge.js';
-import { closeWorkspaceProductReadHandles } from './control-store-product-records.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
+import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import { applyMigrations } from './migrate.js';
 import { readAdmittedWorkspaceKnowledgeSelection } from './workspace-file-records.js';
 

@@ -37,8 +37,8 @@ import {
   registerAppApiRoute,
 } from './openapi.js';
 import { validateAppOpenApiDocument } from './openapi-validation.js';
-import { closeWorkspaceProductReadHandles } from './storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
+import { closeWorkspaceProductReadHandles } from './storage/main-read-handles.js';
 import { createApp } from './test-support/app.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser } from './test-support/local-user.js';

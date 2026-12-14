@@ -114,10 +114,7 @@ import {
 import { lightAppDbPath } from './app-db.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import * as schedulerPublication from './control-store-admission.js';
-import {
-  closeWorkspaceProductReadHandles,
-  openControlStoreProductReadHandle,
-} from './control-store-product-records.js';
+import { openControlStoreProductReadHandle } from './control-store-product-records.js';
 import type { ControlTerminalTransition } from './control-store-products.js';
 import {
   getControlStoreWorkerClient,
@@ -126,6 +123,7 @@ import {
 import * as databaseOwner from './db.js';
 import { bindWorkspaceSqlite, openCoreDb, openWorkspaceDb, openWorkspaceReadDb } from './db.js';
 import { ensureLayout, readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
+import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import * as migrationOwner from './migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
 import {

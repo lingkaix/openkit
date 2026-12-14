@@ -487,7 +487,6 @@ it('D15 a stored run is not evidence for an undecided advance to absent', async 
         objectId: id,
         advanceRequestId,
         want: 'absent',
-        observedAt: new Date().toISOString(),
       },
     },
     { ...options, signal: controller.signal }

@@ -31,7 +31,6 @@ import { armCommit, heldCommit, releaseCommit } from '../test-support/control-na
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
-import { closeWorkspaceProductReadHandles } from './control-store-product-records.js';
 import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
@@ -39,6 +38,7 @@ import {
 } from './control-store-worker-client.js';
 import { controlWorkerInputBytes } from './control-store-worker-protocol.js';
 import { openWorkspaceDb, openWorkspaceReadDb, type WorkspaceDb } from './db.js';
+import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import { applyScopedMigrations } from './migrate.js';
 
 // Keep the actual Worker entry, SQLite implementation, savepoint and covering FULL commit.

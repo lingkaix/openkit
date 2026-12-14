@@ -15,7 +15,6 @@ import * as pendingFlow from '../runtime/pending-request-flow.js';
 import type { WorkerArtifactCapture } from '../runtime/worker-governance-backend.js';
 import { importWorkerTranscript } from '../runtime/worker-transcript.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
-import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
 import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
@@ -23,6 +22,7 @@ import {
 } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { workspaceDbPath } from '../storage/fs-layout.js';
+import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import { nativeProductScope, readNativeProduct } from '../storage/workspace-file-records.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -993,7 +993,7 @@ it('does not wait for progress queued behind its own durable predecessor under c
     const { openCoreDb } = await import(${JSON.stringify(new URL('../../dist/storage/db.js', import.meta.url).href)});
     const { applyMigrations } = await import(${JSON.stringify(new URL('../../dist/storage/migrate.js', import.meta.url).href)});
     const { shutdownControlStoreWorkerClient } = await import(${JSON.stringify(new URL('../../dist/storage/control-store-worker-client.js', import.meta.url).href)});
-    const { closeWorkspaceProductReadHandles } = await import(${JSON.stringify(new URL('../../dist/storage/control-store-product-records.js', import.meta.url).href)});
+    const { closeWorkspaceProductReadHandles } = await import(${JSON.stringify(new URL('../../dist/storage/main-read-handles.js', import.meta.url).href)});
     const { allocateEntityId, ItemSchema } = createRequire(${JSON.stringify(new URL('../../package.json', import.meta.url).href)})('@openkit/protocol');
     const root = ${JSON.stringify(root)};
     const db = openCoreDb(root); applyMigrations(db); db.sqlite.close();

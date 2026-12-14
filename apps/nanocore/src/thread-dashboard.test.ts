@@ -14,10 +14,10 @@ import {
   serializeStructuredWorkerDelegationRequest,
 } from './internal-agents/delegation.js';
 import { raiseRecordedPendingRequest } from './runtime/pending-request-flow.js';
-import { closeWorkspaceProductReadHandles } from './storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import * as database from './storage/db.js';
 import { openCoreDb } from './storage/db.js';
+import { closeWorkspaceProductReadHandles } from './storage/main-read-handles.js';
 import { applyMigrations } from './storage/migrate.js';
 import * as workObservations from './storage/work-observations.js';
 import { createTestAgentSetup } from './test-support/agent-environment.js';

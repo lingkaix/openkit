@@ -660,7 +660,6 @@ it('D18 B20 S2 S10 dedicated withdrawal cannot close a possibly delivered alloca
       kind: 'withdraw-core-sandbox-allocation',
       targetId,
       createRequestId: spec.createRequestId,
-      observedAt: new Date().toISOString(),
     },
   });
   expect(f.object(sandboxId)?.want).toBe('absent');
@@ -676,7 +675,6 @@ it('D19 B20 S3 a dedicated withdrawal cannot publish Forget at the former Run re
       kind: 'withdraw-core-sandbox-allocation',
       targetId,
       createRequestId: spec.createRequestId,
-      observedAt: new Date().toISOString(),
     },
   });
   expect(step()).toEqual({ phase: 'closed', state: 'cancelled' });
@@ -723,7 +721,6 @@ it('D21 B09 W5 an allocation withdrawal cannot mutate a target other than its de
         kind: 'withdraw-core-sandbox-allocation',
         targetId: 'host-other',
         createRequestId: spec.createRequestId,
-        observedAt: new Date().toISOString(),
       },
     })
   );
@@ -914,7 +911,6 @@ it('D24 B10 W8 repeating a committed advance key with different metadata cannot 
           objectId: sandbox,
           want: 'absent',
           settlementMetaPatch: { stopMode },
-          observedAt: original.observedAt,
         },
       },
       { expectedTenure: post!.expectedTenure, originalKey: post!.originalKey }

@@ -31,7 +31,6 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { createTestStore } from '../test-support/store.js';
 import { lightAppDbPath, lightAppRoot } from './app-db.js';
-import { closeWorkspaceProductReadHandles } from './control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import {
   copyColdDataRoot,
@@ -42,6 +41,7 @@ import {
 } from './data-root-backup.js';
 import { openUserDb } from './db.js';
 import { coreDbPath, readDataRootLayoutMarker, userDbPath, workspaceDbPath } from './fs-layout.js';
+import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import {
   applyScopedMigrations,
   listAppliedNativeMigrationIds,

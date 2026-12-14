@@ -11,10 +11,7 @@ import { collectionTableName, quoteIdent } from '../generative-kernel/native.js'
 import { FsStore, type FsStoreOptions } from '../lib/store.js';
 import { openExistingAppDb } from '../storage/app-db.js';
 import { commandRequestKey } from '../storage/command-request-records.js';
-import {
-  type ControlStoreProductReadHandle,
-  closeWorkspaceProductReadHandles,
-} from '../storage/control-store-product-records.js';
+import type { ControlStoreProductReadHandle } from '../storage/control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -30,6 +27,7 @@ import {
 } from '../storage/db.js';
 import { coreDbPath } from '../storage/fs-layout.js';
 import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
+import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { vaultInjectionReceipts } from '../storage/schema/index.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';

@@ -181,8 +181,8 @@ vi.mock('node:worker_threads', async (load) => {
   };
 });
 // A call-through notification witnesses the real tracked-reader drain, not a fabricated close barrier.
-vi.mock('./control-product-writer.js', async (load) => {
-  const actual = await load<typeof import('./control-product-writer.js')>();
+vi.mock('./main-read-handles.js', async (load) => {
+  const actual = await load<typeof import('./main-read-handles.js')>();
   return {
     ...actual,
     drainMainScopeReadHandles: (paths: readonly string[]) => {

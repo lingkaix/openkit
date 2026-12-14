@@ -112,8 +112,8 @@ vi.mock('better-sqlite3', async (load) => {
     }),
   };
 });
-vi.mock('./control-product-writer.js', async (load) => {
-  const actual = await load<typeof import('./control-product-writer.js')>();
+vi.mock('./main-read-handles.js', async (load) => {
+  const actual = await load<typeof import('./main-read-handles.js')>();
   return {
     ...actual,
     drainMainScopeReadHandles: (paths: readonly string[]) => {

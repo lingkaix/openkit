@@ -25,7 +25,7 @@ import {
   openCommunicationFixture,
 } from './communication-worker.test-support.js';
 import { CommunicationWriterCommandSchema } from './communication-writer.js';
-import { CONTROL_PRODUCT_LIMITS } from './control-store-product-records.js';
+import { CONTROL_PRODUCT_LIMITS } from './control-product-limits.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,

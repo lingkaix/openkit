@@ -442,7 +442,6 @@ describe('Lane C2b — W5 / A11 / D1-W11-5 exhaustive 43-op HOST_TENURE_PREDICAT
               health: { status: 'healthy', ownerReviewLagMs: 0 },
               objects: [],
             },
-            observedAt: now,
           },
         },
       },
@@ -855,7 +854,6 @@ describe('Lane C2b — W8/X6 unified product readback', () => {
             objectId: id,
             want: 'absent',
             advanceRequestId: key,
-            observedAt: new Date().toISOString(),
           },
         },
         f.admission(key, controller.signal, 12000).options

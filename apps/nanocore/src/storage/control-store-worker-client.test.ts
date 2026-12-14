@@ -102,7 +102,6 @@ import type { ControlKernelStore } from './control-kernel-port.js';
 import { admitCoreScheduler } from './control-store-admission.js';
 import { WorkspaceQueueInputRefSchema } from './control-store-admission-codecs.js';
 import { commandInputHash, frameControlScalarText } from './control-store-input.js';
-import { closeWorkspaceProductReadHandles } from './control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -134,6 +133,7 @@ import {
   userDbPath,
   workspaceDbPath,
 } from './fs-layout.js';
+import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import { applyMigrations, applyScopedMigrations, hasPendingUserMigrations } from './migrate.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 import {

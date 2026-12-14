@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { ControlProductPreconditionError } from './control-product-writer.js';
 import {
   CONTROL_PENDING_PLAN_BYTES,
   type ControlPendingPlanGroup,
   encodeControlPendingPlan,
 } from './control-store-pending-plan.js';
-import { ControlProductPreconditionError } from './control-store-product-records.js';
 
 const workspaceId = 'ws_01a00000-0000-7000-8000-000000000001';
 const header = {

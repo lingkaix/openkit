@@ -29,9 +29,8 @@ import type { WorkerContextPackageSourceFile } from '../context/worker-context-p
 import { WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION } from '../runtime/execution-journal.js';
 import type { ExecutionJournalSpan } from '../runtime/execution-step-journal.js';
 import { artifactVersionRecordPath } from '../storage/artifacts/artifact-version-records.js';
+import { ControlProductPreconditionError } from '../storage/control-product-writer.js';
 import {
-  ControlProductPreconditionError,
-  closeWorkspaceProductReadHandles,
   getWorkspaceProductReadHandle,
   openControlStoreProductReadHandle,
 } from '../storage/control-store-product-records.js';
@@ -44,6 +43,7 @@ import {
   readDurableOriginalCommitByKey,
   readDurableOriginalCommitByRequestId,
 } from '../storage/lifecycle-commit-p03.js';
+import { closeWorkspaceProductReadHandles } from '../storage/main-read-handles.js';
 import { applyMigrations } from '../storage/migrate.js';
 import {
   admitTurnWithThreadBindingInTransaction,

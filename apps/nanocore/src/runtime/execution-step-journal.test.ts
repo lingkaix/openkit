@@ -36,12 +36,10 @@ import type {
   SelectedExecutionInput,
 } from '../storage/control-kernel-port.js';
 import type { KernelExecutionEvidence } from '../storage/control-kernel-proof-codecs.js';
+import { ControlProductPreconditionError } from '../storage/control-product-writer.js';
 import { controlStoreFor } from '../storage/control-store.js';
 import { commandInputHash } from '../storage/control-store-input.js';
-import {
-  ControlProductPreconditionError,
-  readProduct,
-} from '../storage/control-store-product-records.js';
+import { readProduct } from '../storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import {
   ControlCoreIdleHarnessConsumptionInputSchema,
@@ -2827,7 +2825,6 @@ describe('persisted execution journal contracts', () => {
               },
             },
           },
-          observedAt: createdAt,
         },
       });
     }

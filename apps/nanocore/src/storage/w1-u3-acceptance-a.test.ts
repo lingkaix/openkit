@@ -456,7 +456,6 @@ it('RA10 an advance under an admission key must not bypass digest conflict', asy
           targetId,
           objectId: id,
           want: 'absent',
-          observedAt: new Date().toISOString(),
         },
       },
       options
@@ -705,7 +704,6 @@ it('RA25 the first exposing Sync cannot write under an existing key for another 
           kind: 'apply-sync',
           targetId,
           inventory: JSON.parse(inventory().toString()),
-          observedAt: new Date().toISOString(),
         },
       },
       admission.options

@@ -914,7 +914,6 @@ it('DB24 B-P3 S5 allocation cannot create Run from a caller Epoch with no Native
           kind: 'admit-sandbox-allocation',
           targetId,
           spec,
-          observedAt: new Date().toISOString(),
         },
       },
       { originalKey: { kind: 'host-desired-object', scope: targetId, key: sandboxId } }

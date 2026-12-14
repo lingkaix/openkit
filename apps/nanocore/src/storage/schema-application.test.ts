@@ -69,7 +69,6 @@ import {
   prepareWorkspaceKnowledgeSelection,
   readControlKnowledgeHead,
 } from './control-store-knowledge.js';
-import { closeWorkspaceProductReadHandles } from './control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -81,6 +80,7 @@ import {
 } from './control-store-worker-protocol.js';
 import { type CoreDb, openWorkspaceDb, openWorkspaceReadDb } from './db.js';
 import { retrieveWorkspaceKnowledge } from './index-rebuild.js';
+import { closeWorkspaceProductReadHandles } from './main-read-handles.js';
 import { retrievalTraceRelativePath } from './retrieval-traces.js';
 import { appendWorkObservation, readWorkObservations } from './work-observations.js';
 

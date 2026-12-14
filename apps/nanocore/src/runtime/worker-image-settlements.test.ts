@@ -866,14 +866,37 @@ it('refuses image intent after its queued current Core Epoch loses authority', a
   expect(f.db.sqlite.prepare('SELECT * FROM control_execution_steps').all()).toEqual([]);
 });
 
-it('abandons a cold accepted image natively and preserves unknown bytes through late-result rollback and reopen', async () => {
+function observeImageAdmission() {
+  const journal = vi.spyOn(getControlStoreWorkerClient(), 'coreJournal');
+  onTestFinished(() => {
+    journal.mockRestore();
+  });
+  return async () => {
+    const calls = journal.mock.calls.flatMap(([, input], index) =>
+      input.kind === 'image-intent' ? [index] : []
+    );
+    expect(calls).toHaveLength(1);
+    const outcome = await journal.mock.results[calls[0]!]!.value;
+    journal.mockRestore();
+    return outcome;
+  };
+}
+
+function imageAdmissionRows(db: ReturnType<typeof openCoreDb>) {
+  return {
+    roots: db.sqlite.prepare('SELECT * FROM control_executions ORDER BY rowid').all(),
+    steps: db.sqlite.prepare('SELECT * FROM control_execution_steps ORDER BY rowid').all(),
+    desired: db.sqlite.prepare('SELECT * FROM host_desired_objects ORDER BY object_id').all(),
+    receipts: db.sqlite.prepare('SELECT * FROM idempotency_requests ORDER BY receipt_seq').all(),
+  };
+}
+
+async function coldImageFixture() {
   const f = await preparationFixture();
   const actor: ExecutionStepControl['actor'] = { kind: 'user', id: ensureLocalUser(f.db) };
   const store = await createTestServerWorkStore(f.db);
   const thread = await createTestServerThread(store, f.db, 'Cold image exclusion', 'conversation');
   const turn = await store.createServerTurn(thread.id, 'Prepare the authored image.', actor);
-  const abort = new AbortController();
-  onTestFinished(() => abort.abort());
   const lateSettlement = {
     ...settlement,
     inputDigest: commandInputHash({ kind: 'reference', pullPolicy: 'never', ref: imageDigest }),
@@ -888,9 +911,45 @@ it('abandons a cold accepted image natively and preserves unknown bytes through 
       inputDigest: lateSettlement.inputDigest,
     },
     imageExecution: { actor, workId: turn.id },
-    signal: abort.signal,
   };
-  const delivered = f.dispatch.objectExchange.runImageObject(request);
+  return { f, lateSettlement, request };
+}
+
+it('answers an identical image admission after reopen with the original intent and no new effect', async () => {
+  const { f, request } = await coldImageFixture();
+  const first = observeImageAdmission();
+  const admitted = await f.dispatch.objectExchange.admitImageObject(request);
+  const original = await first();
+  expect(original).toMatchObject({ disposition: 'product-committed', productWritten: true });
+  const originalAdmission = JSON.parse(original.result!);
+  expect(originalAdmission).toMatchObject({
+    admission: 'fresh',
+    stepState: 'intent',
+    invocationJson: expect.any(String),
+  });
+  await f.reopen();
+  const before = imageAdmissionRows(f.db);
+  expect(before.steps).toMatchObject([{ state: 'intent' }]);
+  expect(before.desired).toHaveLength(1);
+  const repeated = observeImageAdmission();
+  const replay = await f.dispatch.objectExchange.admitImageObject(request);
+  const outcome = await repeated();
+  expect(outcome).toMatchObject({
+    disposition: 'exact-replay',
+    productWritten: false,
+    auditWritten: false,
+    replyNotRetained: false,
+  });
+  expect(JSON.parse(outcome.result!)).toEqual({ ...originalAdmission, admission: 'replay' });
+  expect(replay).toStrictEqual(admitted);
+  expect(imageAdmissionRows(f.db)).toStrictEqual(before);
+});
+
+it('abandons a cold accepted image natively and preserves unknown bytes through late-result rollback and reopen', async () => {
+  const { f, request, lateSettlement } = await coldImageFixture();
+  const abort = new AbortController();
+  onTestFinished(() => abort.abort());
+  const delivered = f.dispatch.objectExchange.runImageObject({ ...request, signal: abort.signal });
   let deliveredError: unknown;
   void delivered.catch((error: unknown) => {
     deliveredError = error;
@@ -947,8 +1006,32 @@ it('abandons a cold accepted image natively and preserves unknown bytes through 
     f.db.sqlite.prepare('SELECT * FROM control_execution_steps ORDER BY ordinal').all();
   const originalRoots = roots();
   const originalSteps = steps();
-  const repeat = f.dispatch.objectExchange.runImageObject({ ...request, signal: undefined });
-  await expect(repeat).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
+  // Start cold with no piggyback acknowledgement pending from image-abandon.
+  await f.reopen();
+  expect(roots()).toStrictEqual(originalRoots);
+  expect(steps()).toStrictEqual(originalSteps);
+  f.db.sqlite.pragma('query_only = ON');
+  const beforeRepeat = imageAdmissionRows(f.db);
+  const repeated = observeImageAdmission();
+  const repeat = f.dispatch.objectExchange.runImageObject(request);
+  await expect(repeat).rejects.toMatchObject({
+    name: 'NanoHostObjectExchangeError',
+    status: 409,
+    code: 'recovery_required',
+  });
+  const outcome = await repeated();
+  expect(outcome).toMatchObject({
+    disposition: 'exact-replay',
+    productWritten: false,
+    auditWritten: false,
+    replyNotRetained: false,
+  });
+  expect(JSON.parse(outcome.result!)).toMatchObject({
+    admission: 'replay',
+    stepState: 'unknown',
+    invocationJson: expect.any(String),
+  });
+  expect(imageAdmissionRows(f.db)).toStrictEqual(beforeRepeat);
   expect(roots()).toStrictEqual(originalRoots);
   expect(steps()).toStrictEqual(originalSteps);
   expect(readSettlement(f.db, settlement.requestId)).toBeNull();

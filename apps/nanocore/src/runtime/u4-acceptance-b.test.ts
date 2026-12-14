@@ -763,7 +763,6 @@ it('B20 S3 S10 a Core-only Sandbox withdrawal cannot leave its bound allocation 
       targetId,
       objectId: sandboxId,
       want: 'absent',
-      observedAt: new Date().toISOString(),
     },
   });
   const withdrawn = f.object(sandboxId)!;
