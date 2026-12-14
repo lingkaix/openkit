@@ -2178,7 +2178,13 @@ describe('persisted execution journal contracts', () => {
         inputDigest: `sha256:${'e'.repeat(64)}`,
       } as const;
       const intent = f.intent();
-      const ref = { execution: intent.execution.ref, stepId: intent.stepId };
+      const ref = {
+        execution: {
+          owner: { kind: 'server' as const },
+          executionId: intent.execution.ref.executionId,
+        },
+        stepId: intent.stepId,
+      };
       const admission = {
         kind: 'image-intent' as const,
         objectId: intent.carriage.requestId!,

@@ -669,8 +669,22 @@ it('DB17 B-P4 same original advance and same input replay without the live conne
       .filter((m) => m.operation === 'core-journal');
     expect(post!.expectedTenure).toMatchObject({ targetId, physicalEpoch });
     const input = ControlCoreJournalInputSchema.parse(post!.command.input);
+    const context = post!.command.context;
+    if (
+      !context ||
+      typeof context !== 'object' ||
+      !('observedAt' in context) ||
+      typeof context.observedAt !== 'string'
+    )
+      throw new Error('Missing original observation time');
+    const { observedAt } = context;
     const replay = (tenure: NonNullable<typeof post>['expectedTenure']) =>
-      publishCoreJournal(f.core, input, { originalKey: post!.originalKey, expectedTenure: tenure });
+      publishCoreJournal(
+        f.core,
+        input,
+        { originalKey: post!.originalKey, expectedTenure: tenure },
+        { observedAt }
+      );
     await replay(post!.expectedTenure);
     const before = f.object(sandbox);
     const again = await observe(replay(null));
