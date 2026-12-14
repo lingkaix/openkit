@@ -3006,7 +3006,7 @@ async fn issue_sandbox_stop(
     storage_req: &StorageAttachmentRequest,
     native_id: Option<&str>,
     carrier_slot: &mut Option<CredentialCarrier>,
-    bridge_slot: &mut Option<crate::openshell_client::OpenSandboxBridge>,
+    bridge_slot: &mut Option<crate::sandbox_bridge::OpenSandboxBridge>,
     ctx: &ExecCtx,
 ) -> IssueResult<HostObjectAbsenceProof> {
     if ctx.check().is_err() {
