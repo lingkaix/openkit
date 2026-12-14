@@ -1,0 +1,811 @@
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import type { HostObjectStatus } from '@openkit/worker-protocol';
+import { describe, expect, it } from 'vitest';
+import type { CoreWriteReceiptRecord } from './core-write-receipts.js';
+import {
+  type DesiredBoundObligation as Duty,
+  decideDesiredObjectTransition,
+  type DesiredObjectDecideEvent as Event,
+  type DesiredObjectKind as Kind,
+  type DesiredObjectDecideOutput as Output,
+  type DesiredObjectRecordState as Row,
+  type DesiredObjectDecisionState as State,
+} from './desired-object-decide.js';
+
+// Internal decision test. Expectations come from desired-settle S1–S10 and
+// the object exchange contract. No production transition builds a starting row.
+const createdAt = '2026-12-14T00:00:00.000Z';
+const observedAt = '2026-12-14T00:00:05.000Z';
+const epoch = 'hepoch_01950000-0000-7000-8000-000000000010';
+const successor = 'hepoch_01950000-0000-7000-8000-000000000011';
+const ready = {
+  targetId: 'host-1',
+  deploymentId: 'deployment-1',
+  identityId: 'host-1',
+  physicalEpoch: epoch,
+  connectionGeneration: 4,
+  receiptStoreId: 'store-1',
+  connectionId: 'connection-4',
+};
+const imageDigest = `sha256:${'a'.repeat(64)}`;
+const sandbox = 'sbxi_01950000-0000-7000-8000-000000000041';
+const create = 'c'.repeat(64);
+const deletion = 'd'.repeat(64);
+const ids = { image: 'a'.repeat(64), sandbox, transfer: 'b'.repeat(64), storage: 'e'.repeat(64) };
+const specs = {
+  image: { operation: 'acquire', imageReference: 'local/image:1' },
+  sandbox: {
+    incarnationId: sandbox,
+    sandboxId: sandbox,
+    backendSessionId: sandbox,
+    originPhysicalEpoch: epoch,
+    createRequestId: create,
+    deleteRequestId: deletion,
+    attemptId: 'attempt-1',
+    leaseId: 'lease-1',
+    packageSnapshotId: 'package-1',
+    sandboxBindingRef: 'binding-1',
+    sandboxIntegrationBindingRef: 'integration-1',
+    imageDigest,
+    policyIntent: { additionalNetworkEndpoints: [], additionalFilesystemGrants: [] },
+    storage: {
+      storageRef: 'storage-1',
+      attachmentGeneration: 1,
+      layoutDigest: imageDigest,
+      scopeDigest: imageDigest,
+      targets: [{ target: '/work', volumeRef: 'volume-1' }],
+    },
+  },
+  storage: { operation: 'inspect', storageRef: 'storage-1', attachmentGeneration: 1 },
+  transfer: {
+    operation: 'export',
+    incarnationId: sandbox,
+    sandboxId: sandbox,
+    relativePath: 'result.txt',
+    slot: 'result',
+    presence: 'required',
+    purpose: 'terminal',
+    maxByteLength: 100,
+    finalStatusAccepted: true,
+  },
+};
+const kinds = ['image', 'sandbox', 'storage', 'transfer'] as const;
+const obligationKinds = {
+  image: 'image-acquire',
+  sandbox: 'sandbox-allocation',
+  storage: 'retirement-inspection',
+  transfer: 'transfer-step',
+} as const;
+
+function duty(kind: Kind): Duty {
+  return {
+    kind: obligationKinds[kind],
+    obligationId: `original-step-${kind}`,
+    occurrenceId: kind === 'sandbox' ? create : ids[kind],
+    open: true,
+    receiptRequired: kind === 'storage',
+  };
+}
+
+function initial(kind: Kind): State {
+  return {
+    kind,
+    objectId: ids[kind],
+    targetId: ready.targetId,
+    currentRevision: 17,
+    authoritativeReady: ready,
+    existingReceipt: { status: 'absent' },
+    existing: null,
+  };
+}
+
+function stored(kind: Kind, changes: Partial<Row> = {}): State {
+  return {
+    ...initial(kind),
+    existing: {
+      targetId: ready.targetId,
+      objectId: ids[kind],
+      kind,
+      want: 'run',
+      spec: specs[kind],
+      specDigest: sha256CanonicalJson(specs[kind]),
+      desiredRevision: 12,
+      contactLevel: 0,
+      originEpochId: epoch,
+      incarnationId: kind === 'sandbox' ? sandbox : null,
+      createRequestId: kind === 'sandbox' ? create : null,
+      stepOutcome: { state: 'open' },
+      handoff: { state: 'none' },
+      allocationState: kind === 'sandbox' ? 'open' : 'none',
+      obligations: [duty(kind)],
+      lastStatus:
+        changes.contactLevel === 2
+          ? {
+              id: ids[kind],
+              kind,
+              phase: 'attempting',
+              attempt: 1,
+              step: 'started',
+              startedAtMs: 1000,
+              deadlineMs: 60000,
+            }
+          : null,
+      refusalRecords: [],
+      createdAt,
+      updatedAt: createdAt,
+      settledAt: null,
+      forgottenAt: null,
+      ...changes,
+    },
+  };
+}
+
+type Keyed = Exclude<Event, { kind: 'sync-emit' }>;
+type Body<T> = T extends Keyed ? Omit<T, 'originalKey' | 'inputDigest' | 'observedAt'> : never;
+type Withdrawal = Extract<Event, { kind: 'withdraw' }>;
+function keyed(kind: Kind, body: Body<Keyed>): Keyed {
+  const key =
+    body.kind === 'sync-report'
+      ? {
+          kind: 'revision' as const,
+          key: `sync:${body.syncEpoch}:${body.connectionGeneration}:${body.syncSeq}`,
+        }
+      : { kind: 'host-desired-object' as const, key: `${body.kind}:${ids[kind]}` };
+  return {
+    ...body,
+    originalKey: { ...key, scope: ready.targetId },
+    inputDigest: sha256CanonicalJson({ target: ready.targetId, objectId: ids[kind], body }),
+    observedAt,
+  };
+}
+
+function admit(kind: Kind, pinnedReady: State['authoritativeReady'] = ready) {
+  return keyed(kind, {
+    kind: 'admit',
+    spec: specs[kind],
+    specDigest: sha256CanonicalJson(specs[kind]),
+    ...(kind === 'sandbox' ? { incarnationId: sandbox, createRequestId: create } : {}),
+    pinnedReady,
+    initialObligations: [duty(kind)],
+    admitAllocation: kind === 'sandbox',
+  });
+}
+
+function withdraw(
+  kind: Kind,
+  reason: Withdrawal['reason'] = 'advance-want',
+  explicitObligation?: Duty
+) {
+  return keyed(kind, {
+    kind: 'withdraw',
+    reason,
+    targetWant: 'absent',
+    ...(explicitObligation ? { explicitObligation } : {}),
+  });
+}
+
+const emit = { kind: 'sync-emit', syncEpoch: epoch, syncSeq: 21, observedAt } as const;
+function report(kind: Kind, status: HostObjectStatus | null, applied = 17, seq = 22) {
+  return keyed(kind, {
+    kind: 'sync-report',
+    syncEpoch: epoch,
+    connectionGeneration: 4,
+    syncSeq: seq,
+    appliedDesiredRevision: applied,
+    status,
+    requiresPreparedImageHandoff: kind === 'image',
+  });
+}
+
+function neverStarted(kind: Kind, applied: number) {
+  return report(
+    kind,
+    { id: ids[kind], kind, phase: 'absent', proof: { kind: 'never_started' } },
+    applied
+  );
+}
+function unknown(kind: Kind, seq = 22) {
+  return report(
+    kind,
+    {
+      id: ids[kind],
+      kind,
+      phase: 'unknown',
+      attempt: 1,
+      what: 'result unavailable',
+      inspection: 'inconclusive',
+    },
+    17,
+    seq
+  );
+}
+function imageSuccess(digest: string | null, seq = 22) {
+  return report(
+    'image',
+    {
+      id: ids.image,
+      kind: 'image',
+      phase: 'succeeded',
+      attempt: 1,
+      result: digest === null ? {} : { digest },
+    },
+    17,
+    seq
+  );
+}
+
+function committedState(state: State, result: Output): State {
+  return {
+    ...state,
+    existing: result.nextObject,
+    currentRevision: result.nextRevision,
+    existingReceipt: { status: 'absent' },
+  };
+}
+
+function noEffects(out: Output) {
+  expect(out.stepTransitions).toEqual([]);
+  expect(out.allocationTransitions).toEqual([]);
+  expect(out.handoffsToStart).toEqual([]);
+  expect(out.receiptsToRecord).toEqual([]);
+}
+
+function decide(state: State, event: Event) {
+  const before = structuredClone({ state, event });
+  const out = decideDesiredObjectTransition(state, event);
+  expect({ state, event }).toEqual(before);
+  expect(decideDesiredObjectTransition(state, event)).toEqual(out);
+  const prior = state.existing;
+  const next = out.nextObject;
+  // I1. A report or command cannot change the original occurrence.
+  if (next) {
+    expect([next.targetId, next.objectId, next.kind]).toEqual([
+      state.targetId,
+      state.objectId,
+      state.kind,
+    ]);
+    if (prior) {
+      for (const key of [
+        'originEpochId',
+        'incarnationId',
+        'createRequestId',
+        'specDigest',
+        'spec',
+        'createdAt',
+      ] as const) {
+        expect(next[key], key).toEqual(prior[key]);
+      }
+    }
+    // I2. Exposure never falls. Only a later revision can carry a new want.
+    const order = { run: 0, absent: 1, forget: 2 };
+    if (prior) {
+      expect(order[next.want]).toBeGreaterThanOrEqual(order[prior.want]);
+      expect(next.contactLevel).toBeGreaterThanOrEqual(prior.contactLevel);
+    }
+    if (next.want !== prior?.want) {
+      expect(out.nextRevision).toBeGreaterThan(state.currentRevision);
+      expect(next.desiredRevision).toBe(out.nextRevision);
+    }
+    // I3. No bound duty or allocation may remain open at Forget.
+    if (next.want === 'forget') {
+      expect(next.obligations.filter((o) => o.open)).toEqual([]);
+      expect(next.allocationState).not.toBe('open');
+      expect(next.handoff.state).not.toBe('pending');
+    }
+    // I4. Neither a new observation nor cleanup rewrites an adjudicated outcome.
+    if (prior && prior.stepOutcome.state !== 'open')
+      expect(next.stepOutcome).toEqual(prior.stepOutcome);
+    if (out.refusalRecord?.disposition === 'non-proof') {
+      expect(next.lastStatus).toEqual(prior?.lastStatus);
+      expect(next.stepOutcome).toEqual(prior?.stepOutcome);
+      expect(out.waiterAnswers).toEqual([]);
+      expect(out.stepTransitions).toEqual([]);
+    }
+  }
+  const bound = [...(prior?.obligations ?? []), ...(next?.obligations ?? [])];
+  for (const step of out.stepTransitions) {
+    expect(
+      bound.some((o) => o.obligationId === step.obligationId && o.kind === step.obligationKind)
+    ).toBe(true);
+  }
+  for (const allocation of out.allocationTransitions)
+    expect(allocation.createRequestId).toBe(create);
+  // I5. No answer from a refused observation or an unconfirmed handoff.
+  for (const answer of out.waiterAnswers) {
+    expect(answer.objectId).toBe(state.objectId);
+    expect(answer.revision).toBe(out.nextRevision);
+    if (answer.obligationId !== null)
+      expect(bound.map((o) => o.obligationId)).toContain(answer.obligationId);
+    if (answer.outcome.state === 'succeeded') expect(next?.handoff.state).not.toBe('pending');
+  }
+  // I6. Compare with the posted key and digest, independently of row contents.
+  if (event.kind !== 'sync-emit' && out.disposition === 'mutated') {
+    expect(out.receiptsToRecord).toContainEqual(
+      expect.objectContaining({
+        originalKey: event.originalKey,
+        inputDigest: event.inputDigest,
+        revision: out.nextRevision,
+      })
+    );
+  }
+  if (out.disposition === 'no-change' || out.disposition === 'exact-replay') {
+    noEffects(out);
+    expect(next).toEqual(prior);
+    expect(out.nextRevision).toBe(state.currentRevision);
+  }
+  return out;
+}
+
+function refused(state: State, event: Event) {
+  const out = decide(state, event);
+  expect(out.disposition).toBe('refused');
+  expect(out.refusalError?.code).toBeTruthy();
+  expect(out.nextRevision).toBe(state.currentRevision);
+  expect(out.nextObject).toEqual(state.existing);
+  expect(out.waiterAnswers).toEqual([]);
+  noEffects(out);
+}
+
+function expectStep(out: Output, kind: Kind, outcome: Row['stepOutcome']['state']) {
+  expect(out.stepTransitions).toContainEqual(
+    expect.objectContaining({
+      obligationId: duty(kind).obligationId,
+      obligationKind: obligationKinds[kind],
+      outcome: expect.objectContaining({ state: outcome }),
+    })
+  );
+}
+
+function expectNoProof(out: Output, kind: Kind) {
+  expect(out.refusalRecord).toMatchObject({
+    objectId: ids[kind],
+    seq: 22,
+    disposition: 'non-proof',
+  });
+  expect(out.nextObject?.want).toBe('absent');
+  expect(out.nextObject?.stepOutcome.state).toBe('open');
+  expect(out.nextObject?.obligations).toContainEqual(duty(kind));
+}
+
+// The Cartesian table has seven independent starting states per kind. The same
+// withdrawal and emission edges are checked from both sides of first exposure.
+const phases = [
+  { want: 'run', contactLevel: 0 },
+  { want: 'run', contactLevel: 1 },
+  { want: 'run', contactLevel: 2 },
+  { want: 'absent', contactLevel: 1 },
+  { want: 'absent', contactLevel: 2 },
+] as const;
+const table = kinds.flatMap((kind) => [
+  { name: `${kind}/missing`, state: initial(kind) },
+  {
+    name: `${kind}/forget/cancelled`,
+    state: stored(kind, {
+      contactLevel: 1,
+      want: 'forget',
+      settledAt: createdAt,
+      stepOutcome: {
+        state: 'cancelled',
+        reason: 'withdrawn before exposure',
+        settledAt: createdAt,
+      },
+      obligations: [{ ...duty(kind), open: false }],
+      allocationState: kind === 'sandbox' ? 'closed-cancelled' : 'none',
+    }),
+  },
+  ...phases.map(({ want, contactLevel }) => ({
+    name: `${kind}/${want}/${contactLevel}`,
+    state: stored(kind, { want, contactLevel }),
+  })),
+]);
+
+describe('desired object state × event', () => {
+  it.each(table)('$name', ({ state }) => {
+    const { kind, existing } = state;
+    if (!existing) {
+      const accepted = decide(state, admit(kind));
+      expect(accepted.disposition).toBe('mutated');
+      expect(accepted.nextObject).toMatchObject({
+        want: 'run',
+        contactLevel: 0,
+        originEpochId: epoch,
+        obligations: [duty(kind)],
+        spec: specs[kind],
+        specDigest: sha256CanonicalJson(specs[kind]),
+      });
+      if (kind === 'sandbox') expect(accepted.nextObject?.allocationState).toBe('open');
+      refused({ ...state, authoritativeReady: null }, admit(kind));
+      refused(state, admit(kind, null));
+      refused(state, admit(kind, { ...ready, physicalEpoch: successor }));
+      refused(state, admit(kind, { ...ready, connectionId: 'replaced' }));
+      refused(state, admit(kind, { ...ready, targetId: 'host-2' }));
+      return;
+    }
+    const emitted = decide(state, emit);
+    expect(emitted.nextObject?.contactLevel).toBe(Math.max(1, existing.contactLevel));
+    expect(emitted.nextObject?.want).toBe(existing.want);
+    expect(emitted.nextRevision).toBe(state.currentRevision);
+    expect(emitted.disposition).toBe(existing.contactLevel === 0 ? 'mutated' : 'no-change');
+    expect(emitted.waiterAnswers).toEqual([]);
+    noEffects(emitted);
+    const repeated = decide(committedState(state, emitted), { ...emit, syncSeq: 23 });
+    expect(repeated.disposition).toBe('no-change');
+
+    if (existing.want === 'forget') {
+      const late = decide(state, unknown(kind));
+      expect(late.nextObject?.want).toBe('forget');
+      expect(late.stepTransitions).toEqual([]);
+      expect(late.waiterAnswers.some((a) => a.outcome.state !== 'cancelled')).toBe(false);
+      return;
+    }
+    if (existing.want === 'run' && existing.contactLevel === 2) {
+      // A new inventory sequence alone is not a durable change (S9).
+      const heartbeat = decide(state, report(kind, existing.lastStatus));
+      expect(heartbeat.disposition).toBe('no-change');
+      expect(heartbeat.waiterAnswers).toEqual([]);
+    }
+    if (existing.want === 'absent') {
+      expectNoProof(decide(state, neverStarted(kind, existing.desiredRevision - 1)), kind);
+      if (existing.contactLevel === 2) {
+        expectNoProof(decide(state, neverStarted(kind, existing.desiredRevision)), kind);
+      }
+      return;
+    }
+    const reasons: Withdrawal['reason'][] = ['advance-want', 'turn-cancel'];
+    if (kind === 'sandbox') reasons.push('withdraw-allocation', 'turn-cleanup');
+    if (kind === 'image') reasons.push('image-abandon');
+    for (const reason of reasons) {
+      const out = decide(state, withdraw(kind, reason));
+      expect(out.disposition, reason).toBe('mutated');
+      if (existing.contactLevel > 0) {
+        expect(out.nextObject).toMatchObject({
+          want: 'absent',
+          stepOutcome: { state: 'open' },
+          obligations: [duty(kind)],
+        });
+        expect(out.stepTransitions).toEqual([]);
+        expect(out.allocationTransitions).toEqual([]);
+        expect(out.waiterAnswers).toEqual([]);
+        if (kind === 'sandbox') expect(out.nextObject?.allocationState).toBe('open');
+      } else {
+        expect(out.nextObject?.want).toBe('forget');
+        expectStep(out, kind, 'cancelled');
+        if (kind === 'sandbox') {
+          expect(out.nextObject?.allocationState).toBe('closed-cancelled');
+          expect(out.allocationTransitions).toMatchObject([
+            { createRequestId: create, nextState: 'closed-cancelled' },
+          ]);
+        }
+      }
+    }
+  });
+});
+
+const idle: Duty = {
+  kind: 'idle-delete',
+  occurrenceId: deletion,
+  obligationId: 'original-delete',
+  open: true,
+  receiptRequired: true,
+};
+const deleting = stored('sandbox', {
+  contactLevel: 2,
+  want: 'absent',
+  allocationState: 'settled-ready',
+  obligations: [idle],
+});
+function stop(incarnationId: string, originPhysicalEpoch: string) {
+  return report('sandbox', {
+    id: sandbox,
+    kind: 'sandbox',
+    phase: 'absent',
+    proof: {
+      kind: 'exact_stop',
+      incarnationId,
+      sandboxId: sandbox,
+      originPhysicalEpoch,
+      observingPhysicalEpoch: epoch,
+      writerObservation: {},
+    },
+  });
+}
+
+const pending = stored('image', {
+  contactLevel: 2,
+  handoff: {
+    state: 'pending',
+    handoffKind: 'image-prepared',
+    originalKey: ids.image,
+    resultDigest: imageDigest,
+  },
+  stepOutcome: { state: 'succeeded', imageDigest, settledAt: createdAt },
+  settledAt: createdAt,
+  obligations: [{ ...duty('image'), open: false }],
+  lastStatus: {
+    id: ids.image,
+    kind: 'image',
+    phase: 'succeeded',
+    attempt: 1,
+    result: { digest: imageDigest },
+  },
+});
+
+function complete(
+  receiverDecision: 'committed' | 'refused',
+  handoffOriginalKey = ids.image,
+  resultDigest = imageDigest
+) {
+  return keyed('image', {
+    kind: 'complete-handoff',
+    handoffKind: 'image-prepared',
+    handoffOriginalKey,
+    resultDigest,
+    receiverDecision,
+  });
+}
+
+describe('evidence and original duties', () => {
+  it('requires the idle occurrence both at registration and when consuming a Stop', () => {
+    refused(
+      stored('sandbox', { contactLevel: 1 }),
+      withdraw('sandbox', 'idle-delete', { ...idle, occurrenceId: null })
+    );
+    for (const event of [
+      stop('another-incarnation', epoch),
+      stop(sandbox, successor),
+      neverStarted('sandbox', 17),
+    ]) {
+      const out = decide(deleting, event);
+      expect(out.refusalRecord?.disposition).toBe('non-proof');
+      expect(out.nextObject?.obligations).toContainEqual(idle);
+      expect(out.nextObject?.want).toBe('absent');
+    }
+    const proved = decide(deleting, stop(sandbox, epoch));
+    expect(proved.stepTransitions).toContainEqual(
+      expect.objectContaining({
+        obligationId: idle.obligationId,
+        outcome: expect.objectContaining({ state: 'succeeded' }),
+      })
+    );
+  });
+
+  it('allows never_started only after this Host applied the withdrawal', () => {
+    const state = stored('sandbox', { contactLevel: 1, want: 'absent' });
+    const out = decide(state, neverStarted('sandbox', 12));
+    expect(out.nextObject?.want).toBe('forget');
+    expectStep(out, 'sandbox', 'cancelled');
+    expect(out.nextObject?.allocationState).toBe('closed-cancelled');
+    const later = {
+      ...state,
+      authoritativeReady: { ...ready, physicalEpoch: successor, connectionGeneration: 5 },
+    };
+    const event = keyed('sandbox', {
+      kind: 'sync-report',
+      syncEpoch: successor,
+      connectionGeneration: 5,
+      syncSeq: 22,
+      appliedDesiredRevision: 17,
+      requiresPreparedImageHandoff: false,
+      status: { id: sandbox, kind: 'sandbox', phase: 'absent', proof: { kind: 'never_started' } },
+    });
+    expectNoProof(decide(later, event), 'sandbox');
+  });
+
+  it('a qualified replacement proves absence without claiming a successful old Create', () => {
+    const state = {
+      ...stored('sandbox', { contactLevel: 1, want: 'absent' }),
+      authoritativeReady: {
+        ...ready,
+        physicalEpoch: successor,
+        connectionGeneration: 5,
+        connectionId: 'connection-5',
+      },
+    };
+    const out = decide(
+      state,
+      keyed('sandbox', {
+        kind: 'qualify-epoch-closure',
+        closedEpochId: epoch,
+        closedGeneration: 4,
+        successorEpochId: successor,
+        successorGeneration: 5,
+      })
+    );
+    expect(out.disposition).toBe('mutated');
+    expect(out.nextObject?.stepOutcome.state).toBe('unknown');
+    expectStep(out, 'sandbox', 'unknown');
+    expect(out.nextObject?.allocationState).not.toBe('open');
+  });
+
+  it('distinguishes unknown inspection from an unresolved acquisition', () => {
+    const inspection = decide(stored('storage', { contactLevel: 1 }), unknown('storage'));
+    expectStep(inspection, 'storage', 'unknown');
+    expect(inspection.nextObject?.stepOutcome.state).toBe('unknown');
+    const acquisition = decide(stored('image', { contactLevel: 1 }), unknown('image'));
+    expect(acquisition.nextObject?.obligations).toContainEqual(duty('image'));
+    expect(acquisition.nextObject?.want).not.toBe('forget');
+    expect(acquisition.stepTransitions).toEqual([]);
+  });
+
+  it.each(['image', 'transfer'] as const)(
+    'locks a contradictory %s final while cleanup is pending',
+    (kind) => {
+      const event =
+        kind === 'image'
+          ? imageSuccess(null)
+          : report(kind, {
+              id: ids.transfer,
+              kind,
+              phase: 'succeeded',
+              attempt: 1,
+              result: { state: 'exported', byteLength: 10, sha256: 'invalid' },
+            });
+      const state = stored(kind, { contactLevel: 1 });
+      const failed = decide(state, event);
+      expect(failed.refusalRecord?.disposition).toBe('contradictory-final');
+      expect(failed.nextObject).toMatchObject({ want: 'absent', stepOutcome: { state: 'failed' } });
+      expectStep(failed, kind, 'failed');
+      expect(failed.waiterAnswers).toContainEqual(
+        expect.objectContaining({
+          objectId: ids[kind],
+          outcome: expect.objectContaining({ state: 'failed' }),
+        })
+      );
+      const late =
+        kind === 'image'
+          ? imageSuccess(imageDigest, 23)
+          : report(
+              kind,
+              {
+                id: ids.transfer,
+                kind,
+                phase: 'succeeded',
+                attempt: 1,
+                result: { state: 'exported', byteLength: 10, sha256: imageDigest },
+              },
+              17,
+              23
+            );
+      const ignored = decide(committedState(state, failed), late);
+      expect(ignored.stepTransitions).toEqual([]);
+      expect(ignored.waiterAnswers.some((a) => a.outcome.state === 'succeeded')).toBe(false);
+    }
+  );
+
+  it('rejects forged and refused completion and rechecks remaining duties', () => {
+    refused(pending, complete('committed', 'other'));
+    refused(pending, complete('committed', ids.image, `sha256:${'b'.repeat(64)}`));
+    const refusal = decide(pending, complete('refused'));
+    expect(refusal.nextObject?.want).not.toBe('forget');
+    expect(refusal.waiterAnswers.some((a) => a.outcome.state === 'succeeded')).toBe(false);
+    const unconsumed = stored('image', { ...pending.existing, obligations: [duty('image')] });
+    const result = decide(unconsumed, complete('committed'));
+    if (!result.stepTransitions.some((step) => step.obligationId === duty('image').obligationId)) {
+      expect(result.nextObject?.want).not.toBe('forget');
+    }
+  });
+});
+
+// A committed decision whose ACK never arrived is visible only through its
+// original receipt. The caller cannot know the resulting revision in advance.
+function lostReply(state: State, event: Keyed) {
+  const committed = decide(state, event);
+  expect(committed.disposition).toBe('mutated');
+  expect(committed.receiptsToRecord).toMatchObject([{ disposition: 'product-committed' }]);
+  const durable = committedState(state, committed);
+  const receipt: CoreWriteReceiptRecord = {
+    ownerKind: 'core-idempotency-requests',
+    commandName: 'core-write.receipt',
+    requestKey: event.originalKey.key,
+    originalKey: event.originalKey,
+    inputDigest: event.inputDigest,
+    disposition: 'product-committed',
+    revision: committed.nextRevision,
+    stages: [{ stage: 'outer-core-sql', disposition: 'committed', originalKey: event.originalKey }],
+    responseJson: null,
+    createdAt: observedAt,
+    expiresAt: '2026-12-15T00:00:00.000Z',
+  };
+  const replay = decide({ ...durable, existingReceipt: { status: 'match', receipt } }, event);
+  expect(replay.disposition).toBe('exact-replay');
+  expect(
+    replay.waiterAnswers.some(
+      (answer) => answer.outcome.state !== committed.nextObject?.stepOutcome.state
+    )
+  ).toBe(false);
+  const changed = { ...event, inputDigest: sha256CanonicalJson({ changed: true }) };
+  const conflict = decide(
+    {
+      ...durable,
+      existingReceipt: {
+        status: 'input-conflict',
+        receipt,
+        expectedDigest: changed.inputDigest,
+        observedDigest: receipt.inputDigest,
+      },
+    },
+    changed
+  );
+  expect(conflict.disposition).toBe('refused');
+  expect(conflict.refusalError?.code).toBe('input_digest_conflict');
+  expect(conflict.nextObject).toEqual(durable.existing);
+  expect(conflict.waiterAnswers).toEqual([]);
+  noEffects(conflict);
+  return committed;
+}
+
+describe('adjacent orders, rollback and ACK loss', () => {
+  it.each(kinds)('%s exposure before and after withdrawal', (kind) => {
+    const state = stored(kind);
+    const cancellation = withdraw(kind);
+    const exposed = committedState(state, decide(state, emit));
+    const mayHaveRun = lostReply(exposed, cancellation);
+    expect(mayHaveRun.nextObject?.want).toBe('absent');
+    expect(mayHaveRun.stepTransitions).toEqual([]);
+    const cancelled = lostReply(state, cancellation);
+    const tombstone = decide(committedState(state, cancelled), emit);
+    expect(tombstone.nextObject?.want).toBe('forget');
+    expect(tombstone.nextObject?.stepOutcome.state).toBe('cancelled');
+    expect(tombstone.stepTransitions).toEqual([]);
+  });
+
+  it.each(kinds)('%s lost admission reply cannot allocate or admit twice', (kind) => {
+    lostReply(initial(kind), admit(kind));
+  });
+
+  it.each([true, false])('unknown before success = %s', (unknownFirst) => {
+    let state = stored('image', { contactLevel: 1 });
+    if (unknownFirst) state = committedState(state, decide(state, unknown('image')));
+    const success = imageSuccess(imageDigest, unknownFirst ? 23 : 22);
+    // Rollback discards the output. An identical retry must still produce all work.
+    const rolledBack = decide(state, success);
+    const accepted = lostReply(state, success);
+    expect(accepted).toEqual(rolledBack);
+    expect(accepted.nextObject?.stepOutcome).toMatchObject({ state: 'succeeded', imageDigest });
+    expectStep(accepted, 'image', 'succeeded');
+    expect(accepted.nextObject?.want).not.toBe('forget');
+    expect(accepted.handoffsToStart).toHaveLength(1);
+    const [handoff] = accepted.handoffsToStart;
+    expect(handoff).toMatchObject({ objectId: ids.image, handoffKind: 'image-prepared' });
+    if (!handoff) throw new Error('Missing acquisition handoff');
+    expect(accepted.nextObject?.handoff).toMatchObject({
+      state: 'pending',
+      originalKey: handoff.originalKey,
+      resultDigest: handoff.resultDigest,
+    });
+    state = committedState(state, accepted);
+    if (!unknownFirst) {
+      const later = decide(state, unknown('image', 23));
+      expect(later.nextObject?.handoff).toEqual(state.existing?.handoff);
+      expect(later.nextObject?.want).not.toBe('forget');
+      state = committedState(state, later);
+    }
+    const completion = complete('committed', handoff.originalKey, handoff.resultDigest);
+    const finished = lostReply(state, completion);
+    expect(finished.nextObject?.handoff.state).toBe('completed');
+    expect(finished.nextObject?.want).toBe('forget');
+    expect(finished.waiterAnswers).toContainEqual(
+      expect.objectContaining({
+        objectId: ids.image,
+        outcome: expect.objectContaining({ state: 'succeeded', imageDigest }),
+      })
+    );
+  });
+
+  it.each([true, false])(
+    'completion before a later conflicting report = %s',
+    (confirmationFirst) => {
+      const confirmation = complete('committed');
+      const late = imageSuccess(`sha256:${'f'.repeat(64)}`, 24);
+      const first = decide(pending, confirmationFirst ? confirmation : late);
+      const second = decide(
+        committedState(pending, first),
+        confirmationFirst ? late : confirmation
+      );
+      expect(second.nextObject?.handoff.state).toBe('completed');
+      expect(second.nextObject?.want).toBe('forget');
+      expect(second.nextObject?.stepOutcome).toEqual(pending.existing?.stepOutcome);
+      expect([...first.handoffsToStart, ...second.handoffsToStart]).toEqual([]);
+    }
+  );
+});

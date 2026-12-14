@@ -65,22 +65,6 @@ function rememberTemp(dir: string): void {
   tempDirs.push(realpathSync(dir));
 }
 
-/** One refused Host report for an object and sequence. S7 records that evidence and does not Forget. */
-function refusedEvidenceRows(
-  sqlite: ReturnType<typeof openCoreDb>['sqlite'],
-  objectId: string,
-  seq: number
-) {
-  return sqlite
-    .prepare(
-      `SELECT object_id AS objectId, last_observed_seq AS seq
-       FROM host_desired_objects
-       WHERE object_id = ? AND last_observed_seq = ?
-         AND instr(last_status_json, 'never_started') > 0`
-    )
-    .all(objectId, seq);
-}
-
 function executionStepState(
   sqlite: ReturnType<typeof openCoreDb>['sqlite'],
   executionId: string,
@@ -354,9 +338,12 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       );
       expect(refused.revision).toBe(revBefore);
 
-      // Refused evidence once for this object and sequence; the withdrawal stays open; one renewal.
-      expect(refusedEvidenceRows(coreDb.sqlite, s1, 2)).toHaveLength(1);
+      // B-P2 records the non-proof once and preserves the last accepted status.
       const afterRefusal = readNanoHostDesiredObject(coreDb.sqlite, targetId, s1);
+      expect(afterRefusal?.settlementMeta?.refusedEvidence).toMatchObject([
+        { seq: 2, reason: expect.any(String) },
+      ]);
+      expect(afterRefusal?.lastStatus).toEqual(before?.lastStatus);
       expect(afterRefusal?.want).toBe('absent');
       expect(afterRefusal?.settledAt).toBeNull();
       expect(afterRefusal?.forgottenAt).toBeNull();
@@ -485,8 +472,13 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         Buffer.from(JSON.stringify(forgedNeverStarted), 'utf8')
       );
       expect(refused.revision).toBe(revBefore);
-      expect(refusedEvidenceRows(coreDb.sqlite, s1, 1)).toHaveLength(1);
-      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, s1)?.want).toBe('forget');
+      // B-P2 preserves the cancellation even when the Host sends a late non-proof.
+      const afterRefusal = readNanoHostDesiredObject(coreDb.sqlite, targetId, s1);
+      expect(afterRefusal?.settlementMeta?.refusedEvidence).toMatchObject([
+        { seq: 1, reason: expect.any(String) },
+      ]);
+      expect(afterRefusal?.lastStatus).toEqual(withdrawn?.lastStatus);
+      expect(afterRefusal?.want).toBe('forget');
       expect(executionStepState(coreDb.sqlite, `idle-cleanup:${delId}`, `effect:${delId}`)).toBe(
         'cancelled'
       );
@@ -1501,7 +1493,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
     }
   });
 
-  it('Part TS A9: rejects invalid storage capacity, short deleteRequestId for stop receiver, and invalid Create storageEvidence with zero rows changed and zero H1 renewal', async () => {
+  it('Part TS A9: fails invalid capacity and Create evidence per object and rejects a short Stop request ID', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u3-part-ts-a9-'));
     rememberTemp(dir);
     const coreDb = openCoreDb(dir);
@@ -1542,16 +1534,9 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         createNotEnqueuedError: (_op, _id, message) => new Error(message),
       });
 
-      // Counterexample 1: storage.inspect availableBytes > totalBytes with null settlementMeta.
-      const inspectId = 'stor-a9-1';
-      await exchange.upsertDesiredObject(targetId, {
-        id: inspectId,
-        kind: 'storage',
-        want: 'run',
-        spec: { operation: 'inspect', storageRef: 'wst_a9', attachmentGeneration: 1 },
-      });
-      const rev1 = readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
-      await expect(
+      const revision = () => readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
+      const read = (id: string) => readNanoHostDesiredObject(coreDb.sqlite, targetId, id);
+      const sync = (seq: number, appliedRevision: number, objects: unknown[]) =>
         exchange.exchange(
           conn,
           Buffer.from(
@@ -1563,185 +1548,150 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
                   connectionGeneration: runtimeTarget.connectionGeneration,
                   receiptStoreId: TEST_STORE,
                 },
-                seq: 1,
-                appliedRevision: rev1,
+                seq,
+                appliedRevision,
                 health: { status: 'healthy', ownerReviewLagMs: 0 },
-                objects: [
-                  {
-                    id: inspectId,
-                    kind: 'storage',
-                    phase: 'succeeded',
-                    attempt: 1,
-                    result: {
-                      storageRef: 'wst_a9',
-                      state: 'available',
-                      layoutDigest: TEST_DIGEST,
-                      scopeDigest: TEST_DIGEST,
-                      attachment: null,
-                      capacity: { availableBytes: 21, totalBytes: 20 },
-                      targets: [
-                        { target: '/openkit/threads', volumeRef: 'vol_a9', initialized: true },
-                      ],
-                    },
-                  },
-                ],
+                objects,
               })
-            ),
-            'utf8'
+            )
           )
-        )
-      ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
-      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, inspectId)?.lastStatus).toBeNull();
-      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, inspectId)?.want).toBe('run');
-      expect(leaseRenewals).toBe(0);
+        );
+      const inspect = (id: string, availableBytes: number) => ({
+        id,
+        kind: 'storage',
+        phase: 'succeeded',
+        attempt: 1,
+        result: {
+          storageRef: 'wst_a9',
+          state: 'available',
+          layoutDigest: TEST_DIGEST,
+          scopeDigest: TEST_DIGEST,
+          attachment: null,
+          capacity: { availableBytes, totalBytes: 20 },
+          targets: [{ target: '/openkit/threads', volumeRef: 'vol_a9', initialized: true }],
+        },
+      });
+      const createFailure = (id: string, kind: string) => ({
+        id,
+        kind: 'sandbox',
+        phase: 'failed',
+        attempt: 1,
+        cause: 'create_failed',
+        residue: 'none',
+        detail: {
+          failureCode: 'effect_failed',
+          outcomeDigest: TEST_DIGEST,
+          storageEvidence: { kind },
+        },
+      });
+      const admitInspect = (id: string) =>
+        exchange.upsertDesiredObject(targetId, {
+          id,
+          kind: 'storage',
+          want: 'run',
+          spec: { operation: 'inspect', storageRef: 'wst_a9', attachmentGeneration: 1 },
+        });
 
-      // Counterexample 2: live withdraw with short deleteRequestId + stop receipt receiver.
+      // B-P2 / D10. Invalid capacity fails this inspection. Only the accepted healthy Sync renews H1.
+      const inspectId = 'stor-a9-1';
+      await admitInspect(inspectId);
+      const rev1 = revision();
+      // The reply exposes this Sandbox before the live withdrawal in counterexample 2.
       const sShort = 'sbxi_01950000-0000-7000-8000-000000000321';
       await exchange.admitSandboxObject({ spec: makeSandboxSpec(sShort, 'short') });
-      await exchange.withdrawSandboxObject({ incarnationId: sShort, stopMode: 'live' });
-      const rev2 = readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
-      await expect(
-        exchange.exchange(
-          conn,
-          Buffer.from(
-            JSON.stringify(
-              HostObjectInventorySchema.parse({
-                schemaVersion: 1,
-                session: {
-                  physicalEpoch: TEST_EPOCH,
-                  connectionGeneration: runtimeTarget.connectionGeneration,
-                  receiptStoreId: TEST_STORE,
-                },
-                seq: 1,
-                appliedRevision: rev2,
-                health: { status: 'healthy', ownerReviewLagMs: 0 },
-                objects: [
-                  { id: inspectId, kind: 'storage', phase: 'queued', waitsFor: [] },
-                  {
-                    id: sShort,
-                    kind: 'sandbox',
-                    phase: 'absent',
-                    proof: {
-                      kind: 'exact_stop',
-                      incarnationId: sShort,
-                      sandboxId: sShort,
-                      originPhysicalEpoch: TEST_EPOCH,
-                      observingPhysicalEpoch: TEST_EPOCH,
-                      writerObservation: {},
-                    },
-                  },
-                ],
-              })
-            ),
-            'utf8'
-          )
-        )
-      ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
-      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, sShort)?.lastStatus).toBeNull();
-      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, sShort)?.want).toBe('absent');
-      expect(leaseRenewals).toBe(0);
+      const listed = { id: sShort, kind: 'sandbox', phase: 'queued', waitsFor: [] };
+      const first = await sync(1, rev1, [inspect(inspectId, 21)]);
+      expect(first.objects).toContainEqual(
+        expect.objectContaining({ id: inspectId, want: 'absent' })
+      );
+      const failedInspect = read(inspectId);
+      expect(failedInspect).toMatchObject({
+        want: 'absent',
+        lastStatus: { phase: 'failed' },
+        settlementMeta: { refusedEvidence: [{ seq: 1, reason: expect.any(String) }] },
+      });
+      expect(leaseRenewals).toBe(1);
+      await expect(sync(1, rev1, [inspect(inspectId, 22)])).rejects.toMatchObject({
+        status: 409,
+        code: 'nanohost_object_sync_rejected',
+      });
+      expect(read(inspectId)).toEqual(failedInspect);
+      expect(leaseRenewals).toBe(1);
 
-      // Counterexample 3: Sandbox Create failed with invalid storageEvidence kind.
+      // Counterexample 2. A live Stop with a short deleteRequestId still rejects the whole exchange.
+      await exchange.withdrawSandboxObject({ incarnationId: sShort, stopMode: 'live' });
+      const rev2 = revision();
+      const withdrawn = read(sShort);
+      expect(withdrawn).toMatchObject({ want: 'absent', lastStatus: null });
+      const waitingInspect = { id: inspectId, kind: 'storage', phase: 'queued', waitsFor: [] };
+      await expect(
+        sync(2, rev2, [
+          waitingInspect,
+          {
+            id: sShort,
+            kind: 'sandbox',
+            phase: 'absent',
+            proof: {
+              kind: 'exact_stop',
+              incarnationId: sShort,
+              sandboxId: sShort,
+              originPhysicalEpoch: TEST_EPOCH,
+              observingPhysicalEpoch: TEST_EPOCH,
+              writerObservation: {},
+            },
+          },
+        ])
+      ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
+      expect(read(sShort)).toEqual(withdrawn);
+      expect(read(inspectId)).toEqual(failedInspect);
+      expect(revision()).toBe(rev2);
+      expect(leaseRenewals).toBe(1);
+
+      // B-P2 / D13. The refused exchange did not consume sequence 2. Bad Create evidence is local.
       const sEv = 'sbxi_01950000-0000-7000-8000-000000000322';
       await exchange.admitSandboxObject({ spec: makeSandboxSpec(sEv, 'c'.repeat(64)) });
-      const rev3 = readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
+      const rev3 = revision();
+      const invalidCreate = createFailure(sEv, 'invalid');
+      const second = await sync(2, rev3, [waitingInspect, listed, invalidCreate]);
+      expect(second.objects).toContainEqual(expect.objectContaining({ id: sEv, want: 'absent' }));
+      const failedCreate = read(sEv);
+      expect(failedCreate).toMatchObject({
+        want: 'absent',
+        lastStatus: { phase: 'failed' },
+        settlementMeta: { refusedEvidence: [{ seq: 2, reason: expect.any(String) }] },
+      });
+      expect(failedCreate?.lastStatus).not.toMatchObject(invalidCreate);
+      expect(leaseRenewals).toBe(2);
       await expect(
-        exchange.exchange(
-          conn,
-          Buffer.from(
-            JSON.stringify(
-              HostObjectInventorySchema.parse({
-                schemaVersion: 1,
-                session: {
-                  physicalEpoch: TEST_EPOCH,
-                  connectionGeneration: runtimeTarget.connectionGeneration,
-                  receiptStoreId: TEST_STORE,
-                },
-                seq: 1,
-                appliedRevision: rev3,
-                health: { status: 'healthy', ownerReviewLagMs: 0 },
-                objects: [
-                  { id: inspectId, kind: 'storage', phase: 'queued', waitsFor: [] },
-                  { id: sShort, kind: 'sandbox', phase: 'queued', waitsFor: [] },
-                  {
-                    id: sEv,
-                    kind: 'sandbox',
-                    phase: 'failed',
-                    attempt: 1,
-                    cause: 'create_failed',
-                    residue: 'none',
-                    detail: {
-                      failureCode: 'effect_failed',
-                      outcomeDigest: TEST_DIGEST,
-                      storageEvidence: { kind: 'invalid' },
-                    },
-                  },
-                ],
-              })
-            ),
-            'utf8'
-          )
-        )
-      ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_protocol_fault' });
-      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, sEv)?.lastStatus).toBeNull();
-      expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, sEv)?.want).toBe('run');
-      expect(leaseRenewals).toBe(0);
+        sync(2, rev3, [waitingInspect, listed, createFailure(sEv, 'invalid_replay')])
+      ).rejects.toMatchObject({ status: 409, code: 'nanohost_object_sync_rejected' });
+      expect(read(sEv)).toEqual(failedCreate);
+      expect(leaseRenewals).toBe(2);
 
-      // Corrected seq=1 with valid capacity (10/20) and valid storageEvidence ('not_touched') succeeds!
-      const accepted = await exchange.exchange(
-        conn,
-        Buffer.from(
-          JSON.stringify(
-            HostObjectInventorySchema.parse({
-              schemaVersion: 1,
-              session: {
-                physicalEpoch: TEST_EPOCH,
-                connectionGeneration: runtimeTarget.connectionGeneration,
-                receiptStoreId: TEST_STORE,
-              },
-              seq: 1,
-              appliedRevision: rev3,
-              health: { status: 'healthy', ownerReviewLagMs: 0 },
-              objects: [
-                {
-                  id: inspectId,
-                  kind: 'storage',
-                  phase: 'succeeded',
-                  attempt: 1,
-                  result: {
-                    storageRef: 'wst_a9',
-                    state: 'available',
-                    layoutDigest: TEST_DIGEST,
-                    scopeDigest: TEST_DIGEST,
-                    attachment: null,
-                    capacity: { availableBytes: 10, totalBytes: 20 },
-                    targets: [
-                      { target: '/openkit/threads', volumeRef: 'vol_a9', initialized: true },
-                    ],
-                  },
-                },
-                { id: sShort, kind: 'sandbox', phase: 'queued', waitsFor: [] },
-                {
-                  id: sEv,
-                  kind: 'sandbox',
-                  phase: 'failed',
-                  attempt: 1,
-                  cause: 'create_failed',
-                  residue: 'none',
-                  detail: {
-                    failureCode: 'effect_failed',
-                    outcomeDigest: TEST_DIGEST,
-                    storageEvidence: { kind: 'not_touched' },
-                  },
-                },
-              ],
-            })
-          ),
-          'utf8'
-        )
+      // Use fresh objects for the valid controls. Neither earlier failure may return to Run.
+      const validInspectId = 'stor-a9-2';
+      const validSandboxId = 'sbxi_01950000-0000-7000-8000-000000000323';
+      await admitInspect(validInspectId);
+      await exchange.admitSandboxObject({ spec: makeSandboxSpec(validSandboxId, 'd'.repeat(64)) });
+      const rev4 = revision();
+      const accepted = await sync(3, rev4, [
+        waitingInspect,
+        listed,
+        { id: sEv, kind: 'sandbox', phase: 'queued', waitsFor: [] },
+        inspect(validInspectId, 10),
+        createFailure(validSandboxId, 'not_touched'),
+      ]);
+      expect(accepted.revision).toBe(rev4 + 1);
+      expect(read(validInspectId)?.lastStatus?.phase).toBe('succeeded');
+      expect(read(validSandboxId)?.lastStatus).toMatchObject(
+        createFailure(validSandboxId, 'not_touched')
       );
-      expect(accepted.revision).toBe(rev3 + 1);
-      expect(leaseRenewals).toBe(1);
+      expect(read(inspectId)).toMatchObject({
+        want: 'absent',
+        lastStatus: failedInspect?.lastStatus,
+      });
+      expect(read(sEv)).toMatchObject({ want: 'absent', lastStatus: failedCreate?.lastStatus });
+      expect(leaseRenewals).toBe(3);
     } finally {
       coreDb.sqlite.close();
     }
