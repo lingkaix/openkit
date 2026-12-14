@@ -20,6 +20,8 @@ export interface CoreWriteOriginalKey {
 export type ReadbackUnknownReason =
   | 'worker-alive'
   | 'incomplete-history'
+  | 'pruned-history'
+  | 'decided-without-receipt'
   | 'reattach-failed'
   | 'unproved-rollback'
   | 'prior-stage-unknown';

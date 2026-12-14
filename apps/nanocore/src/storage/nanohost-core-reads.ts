@@ -907,62 +907,11 @@ export function executeProductReadback(
         return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
       }
 
-      // R6 / RA09: Once maintenance has pruned any acknowledged deciding receipt, missing receipt
-      // can NEVER prove non-commit (horizon-faithful readback).
+      // 16:24Z + 16:25Z SUP-ANSWER: Completeness is a fact read from ONE place: `receipt_prune_horizon`.
+      // Never guess from key prefixes, unrelated target revisions, or object presence.
       const pruneHorizon = readReceiptPruneHorizon(sqlite);
       if (pruneHorizon !== null && pruneHorizon.pruneGeneration > 0) {
-        return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
-      }
-
-      // Check for unreceipted domain artifacts (indicating pruned/missing receipt history rather than proved non-commit).
-      if (originalKey.kind === 'receipt' && hasTable('control_executions')) {
-        const execRow = orm.get(
-          sql`SELECT 1 FROM control_executions WHERE id = ${originalKey.key} LIMIT 1`
-        );
-        if (execRow !== undefined) {
-          return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
-        }
-      }
-      if (originalKey.kind === 'host-desired-object') {
-        const key = originalKey.key;
-        const referencedObjectId = key.startsWith('withdraw:')
-          ? key.slice('withdraw:'.length)
-          : key.startsWith('advance-want:')
-            ? key.slice('advance-want:'.length).split(':')[0]
-            : key.startsWith('complete-handoff:')
-              ? key.slice('complete-handoff:'.length)
-              : key.startsWith('withdraw-allocation:')
-                ? null
-                : key;
-        if (
-          referencedObjectId !== null &&
-          referencedObjectId !== undefined &&
-          hasTable('host_desired_objects') &&
-          readNanoHostDesiredObject(sqlite, originalKey.scope, referencedObjectId) !== null
-        ) {
-          return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
-        }
-        if (hasTable('host_desired_revisions')) {
-          const revRow = orm.get<{ readonly revision: number }>(
-            sql`SELECT revision FROM host_desired_revisions WHERE target_id = ${originalKey.scope} LIMIT 1`
-          );
-          if (revRow && revRow.revision > 0) {
-            return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
-          }
-        }
-      }
-      if (originalKey.kind === 'revision') {
-        if (!originalKey.key.startsWith('sync:')) {
-          return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
-        }
-        if (hasTable('host_desired_revisions')) {
-          const revRow = orm.get<{ readonly lastSyncSeq: number | null }>(
-            sql`SELECT last_sync_seq AS lastSyncSeq FROM host_desired_revisions WHERE target_id = ${originalKey.scope} LIMIT 1`
-          );
-          if (revRow && revRow.lastSyncSeq !== null) {
-            return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
-          }
-        }
+        return { kind: 'still-unknown', originalKey, reason: 'pruned-history' };
       }
 
       return { kind: 'proved-not-committed', originalKey, inputDigest, historyComplete: true };
