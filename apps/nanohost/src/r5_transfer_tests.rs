@@ -54,8 +54,8 @@ fn r5_withdraw_scrubs_before_proof_worker_is_available() {
     });
 }
 
-// T22 after GetSandbox succeeded, before the close can obtain its handle.
-// Hold the reply until the test has reserved the serialization point.
+// T22 after GetSandbox succeeded and Stop borrowed the live bridge,
+// before the first backend step can consume it.
 #[test]
 fn r5_stop_cannot_close_a_bridge_after_t22() {
     r5::single_worker(async {
@@ -138,15 +138,14 @@ fn r5_stop_cannot_close_a_bridge_after_t22() {
         assert!(session.control.sandbox_facts(ORIGINAL).unwrap().bridge_open);
         assert!(session.control.poll_standing_health_losses().is_empty());
 
-        // Bridge custody now moves in the Stop grant. Hold its first receipt readback
-        // across T22: it must return the live loan without contacting the gateway.
-        let marker = r5::Pause::held().await;
+        // The memory read and bridge handoff have no await between them.
+        // On this current-thread runtime, keep the registered Stop queued until
+        // T22 by retaining this poll. The receipt writer runs after bridge close.
         let (mut kernel, _, stop) = release(false);
         let grant = start_stop(&mut session, stop);
-        tokio::task::yield_now().await;
+        assert_eq!(session.attempt_runtime.active_attempt_count(), 1);
         assert!(requests.try_recv().is_err());
         expire(&mut session, &grant, t22(&mut kernel));
-        marker.resume().await;
         let exit = timeout(Duration::from_secs(3), crate::create_receipt_witness_tests::next_exit(&mut session))
             .await.unwrap();
         let extra = requests.try_recv().ok();

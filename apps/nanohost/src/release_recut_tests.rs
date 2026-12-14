@@ -250,8 +250,9 @@ fn pre_contact(withdraw_first: bool) {
     let initial = sync(&mut kernel, 0, contenders(Run));
     assert_eq!(starts(&initial), [ORIGINAL]);
     let create = dispatched(&initial, ORIGINAL);
+    let withdrawn_at = if withdraw_first { 49 } else { 100 };
     if withdraw_first {
-        assert_eq!(sync(&mut kernel, 49, contenders(Absent)), [cancel()]);
+        assert_eq!(sync(&mut kernel, withdrawn_at, contenders(Absent)), [cancel()]);
     }
     let mut actions = work(
         &mut kernel,
@@ -262,8 +263,8 @@ fn pre_contact(withdraw_first: bool) {
         50
     } else {
         assert_eq!(status(&mut kernel, 50, ORIGINAL)["phase"], "failed");
-        actions.extend(sync(&mut kernel, 100, contenders(Absent)));
-        100
+        actions.extend(sync(&mut kernel, withdrawn_at, contenders(Absent)));
+        withdrawn_at
     };
     let forget = sync(&mut kernel, at + 1, contenders(Forget));
     let retained = status(&mut kernel, at + 1, ORIGINAL);
@@ -280,7 +281,7 @@ fn pre_contact(withdraw_first: bool) {
         (1, Vec::new(), true, Some("releasing")),
         "T17/T19: residue None is not Stop proof; no reuse or retirement before T20"
     );
-    let stop = stop_attempt(&actions, at + 120_000);
+    let stop = stop_attempt(&actions, withdrawn_at + 120_000);
     assert_eq!(
         status(&mut kernel, at + 1, OTHER)["waitsFor"],
         json!(["slot:sandbox"])
@@ -399,12 +400,13 @@ fn after_join() -> (HostKernel, u64, u64) {
         &sync(&mut kernel, 0, vec![sandbox(ORIGINAL, Run)]),
         ORIGINAL,
     );
+    let withdrawn_at = 100;
     assert_eq!(
-        sync(&mut kernel, 100, vec![sandbox(ORIGINAL, Absent)]),
+        sync(&mut kernel, withdrawn_at, vec![sandbox(ORIGINAL, Absent)]),
         [cancel()]
     );
     let joined = finished(ORIGINAL, create, failure(FailureResidue::Present));
-    let stop = stop_attempt(&work(&mut kernel, joined, 120), 120_120);
+    let stop = stop_attempt(&work(&mut kernel, joined, 120), withdrawn_at + 120_000);
     (kernel, create, stop)
 }
 
