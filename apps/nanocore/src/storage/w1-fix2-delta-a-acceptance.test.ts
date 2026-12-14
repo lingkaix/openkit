@@ -627,9 +627,16 @@ it('DA19 one writer exit is not proof that its replacement has ended', async () 
     });
     const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target('new-writer')));
     const controller = new AbortController();
+    const verify = watchDecision(f.database, 'core-journal');
     const current = f.submit('new-writer', controller.signal);
     try {
-      await within(pause.reached);
+      const reached = await within(pause.reached);
+      expect(reached.decisionWord.state).toBe('OPEN');
+      expect(wire.posted('new-writer')).toHaveLength(1);
+      expect(await wire.readback('new-writer')).toMatchObject({
+        kind: 'still-unknown',
+        reason: 'attempt-running',
+      });
       controller.abort();
       expect(await current).toMatchObject({ ok: false });
     } finally {
@@ -639,8 +646,11 @@ it('DA19 one writer exit is not proof that its replacement has ended', async () 
     (await within(f.pause()))();
     expect(wire.writer('new-writer').threadId).toBeGreaterThan(0);
     expect(wire.posted('new-writer')[0]?.hostIncarnation).not.toBe(ended.hostIncarnation);
-    const read = await wire.readback('new-writer');
-    expect(read.kind).toBe('still-unknown');
+    await verify(wire.posted('new-writer')[0]!.id);
+    expect(await wire.readback('new-writer')).toMatchObject({
+      kind: 'proved-not-committed',
+      historyComplete: true,
+    });
   } finally {
     kill.disarm();
   }

@@ -15,6 +15,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
+import { ControlCoreJournalInputSchema } from '../storage/core-journal-codecs.js';
 import type { OpeningGeneration } from '../storage/core-write-lifecycle.js';
 import { isCoreWriteWireCommandEnvelope } from '../storage/core-write-ports.js';
 import { getCoreWriteTestSeams } from '../storage/core-write-test-seams.js';
@@ -873,8 +874,8 @@ it('D22 B07 W8 the posted handoff completion remains recoverable after the write
     .filter((m) => m.operation === 'core-journal');
   const completion = posts.find(
     (m) =>
-      (m.command as { input?: { mutation?: { kind: string } } }).input?.mutation?.kind ===
-      'complete-handoff'
+      m.originalKey.key === 'complete-handoff:' + objectId + ':image-prepared' &&
+      m.originalKey.scope === targetId
   );
   expect(completion).toBeDefined();
   const writer = port.mock.contexts[port.mock.calls.findIndex(([msg]) => msg === completion)];
@@ -895,12 +896,11 @@ it('D22 B07 W8 the posted handoff completion remains recoverable after the write
       want: 'forget',
       settlementMeta: { completedNativeHandoff: { handoffKind: 'image-prepared' } },
     });
-    const { originalKey, inputDigest, command } = completion!;
-    const evidence = executeProductReadback(opening(f.core), {
+    const { originalKey, inputDigest } = completion!;
+    const evidence = await getControlStoreWorkerClient().reconciler.readbackByOriginalKey({
+      databaseKey: opening(f.core).databaseKey,
       originalKey,
       inputDigest,
-      frozenCommand: command,
-      writerRealEndObserved: true,
     });
     expect(evidence).toMatchObject({ kind: 'committed', originalKey, historyComplete: true });
   } finally {
@@ -990,8 +990,10 @@ it('D24 B10 W8 repeating a committed advance key with different metadata cannot 
   const before = f.object(sandbox);
   expect(before).toMatchObject({ want: 'absent', settlementMeta: { stopMode: 'live' } });
   expect(post!.expectedTenure).toMatchObject({ targetId, physicalEpoch, connectionGeneration: 1 });
-  const original = (post!.command as { input: { mutation: { observedAt: string } } }).input
-    .mutation;
+  const input = ControlCoreJournalInputSchema.parse(post!.command.input);
+  if (input.kind !== 'host-desired-objects' || input.mutation.kind !== 'advance-want')
+    throw new Error('Expected advance-want');
+  const original = input.mutation;
   const replay = (stopMode: 'live' | 'idle') =>
     publishCoreJournal(
       f.core,

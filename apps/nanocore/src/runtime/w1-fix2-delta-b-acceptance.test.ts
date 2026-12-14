@@ -17,6 +17,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
+import { ControlCoreJournalInputSchema } from '../storage/core-journal-codecs.js';
 import type { OpeningGeneration } from '../storage/core-write-lifecycle.js';
 import { isCoreWriteWireCommandEnvelope } from '../storage/core-write-ports.js';
 import { formatCoreWriteReceiptKey } from '../storage/core-write-receipts.js';
@@ -32,7 +33,6 @@ import { journal, observe, within } from '../storage/core-write-witness-journal.
 import { transport } from '../storage/core-write-witness-transport.fixture.js';
 import { openCoreDb, serverStoragePath } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { executeProductReadback } from '../storage/nanohost-core-reads.js';
 import {
   mutateAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
@@ -330,21 +330,21 @@ it('DB06 B-P4 W8 Sync coordinates plus an unrelated digest cannot prove commit w
     await vi.waitFor(() => expect(wire.writer(originalKey.key).threadId).toBe(-1));
     await waitForRestart();
     const read = (inputDigest: string) =>
-      executeProductReadback(opening(f.core), {
+      getControlStoreWorkerClient().reconciler.readbackByOriginalKey({
+        databaseKey: opening(f.core).databaseKey,
         originalKey,
         inputDigest,
-        writerRealEndObserved: true,
       });
-    expect(read(post!.inputDigest).kind).toBe('committed');
+    expect((await read(post!.inputDigest)).kind).toBe('committed');
     const other = post!.inputDigest.replace(/[a-f0-9]$/, (c) => (c === 'a' ? 'b' : 'a'));
-    expect(read(other).kind).toBe('input-conflict');
+    expect((await read(other)).kind).toBe('input-conflict');
     // D23 missing-history variant. Leave the real Sync digest intact, remove only the deciding receipt.
     expect(
       f.core.sqlite
         .prepare('DELETE FROM idempotency_requests WHERE request_key=?')
         .run(formatCoreWriteReceiptKey(originalKey)).changes
     ).toBe(1);
-    expect(read(other).kind).toBe('still-unknown');
+    expect((await read(other)).kind).toBe('still-unknown');
   } finally {
     kill.disarm();
     await pending;
@@ -379,9 +379,8 @@ it('DB07 B-P5 S8 a pending Core build is insufficient proof of Native completion
     publishCoreJournal(
       f.core,
       {
-        kind: 'host-desired-objects',
-        mutation: {
-          kind: 'complete-handoff',
+        kind: 'complete-native-handoff-outbox',
+        outbox: {
           targetId,
           objectId,
           handoffKind: 'image-prepared',
@@ -681,7 +680,7 @@ it('DB17 B-P4 same original advance and same input replay without the live conne
       .filter(isCoreWriteWireCommandEnvelope)
       .filter((m) => m.operation === 'core-journal');
     expect(post!.expectedTenure).toMatchObject({ targetId, physicalEpoch });
-    const input = (post!.command as { input: Parameters<typeof publishCoreJournal>[1] }).input;
+    const input = ControlCoreJournalInputSchema.parse(post!.command.input);
     const replay = (tenure: NonNullable<typeof post>['expectedTenure']) =>
       publishCoreJournal(f.core, input, { originalKey: post!.originalKey, expectedTenure: tenure });
     await replay(post!.expectedTenure);
@@ -822,20 +821,19 @@ it('DB22 B-P4 W8 the spec digest cannot prove a different upsert under missing r
     await waitForRestart();
     expect(f.object(objectId)?.want).toBe('run');
     expect(wire.posted(objectId)).toHaveLength(2);
-    const read = () =>
-      executeProductReadback(opening(f.core), {
+    const read = (inputDigest: string) =>
+      getControlStoreWorkerClient().reconciler.readbackByOriginalKey({
+        databaseKey: opening(f.core).databaseKey,
         originalKey,
-        inputDigest: aborted!.inputDigest,
-        frozenCommand: aborted!.command,
-        writerRealEndObserved: true,
+        inputDigest,
       });
-    expect(read().kind).toBe('input-conflict');
+    expect((await read(aborted!.inputDigest)).kind).toBe('input-conflict');
     expect(
       f.core.sqlite
         .prepare('DELETE FROM idempotency_requests WHERE request_key=?')
         .run(formatCoreWriteReceiptKey(originalKey)).changes
     ).toBe(1);
-    expect(read().kind).toBe('still-unknown');
+    expect((await read(aborted!.inputDigest)).kind).toBe('still-unknown');
   } finally {
     kill.disarm();
     await pending;
