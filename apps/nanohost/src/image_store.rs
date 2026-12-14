@@ -487,6 +487,27 @@ impl ImageStore {
         result
     }
 
+    /// Opens and re-verifies one retained archive bounded by `ExecCtx` (D5).
+    ///
+    /// The returned descriptor is rewound and the store lock is released.
+    pub(crate) fn read_verified_with_ctx(
+        &self,
+        digest: &str,
+        ctx: &crate::exec_ctx::ExecCtx,
+    ) -> Result<File, StoreError> {
+        validate_digest(digest)?;
+        if ctx.check().is_err() {
+            return Err(StoreError::from(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "archive verification aborted",
+            )));
+        }
+        let lock = self.try_lock()?;
+        let result = self.open_verified_locked_with_deadline(digest, Some(ctx.as_deadline()));
+        drop(lock);
+        result
+    }
+
     /// Opens and re-verifies one retained archive before an absolute build deadline.
     ///
     /// The returned descriptor is rewound and the store lock is released.
@@ -575,6 +596,15 @@ impl ImageStore {
         digest: &str,
         deadline: Option<Instant>,
     ) -> Result<File, StoreError> {
+        let exec_deadline = deadline.map(crate::exec_ctx::ExecDeadline::from_std_deadline);
+        self.open_verified_locked_with_deadline(digest, exec_deadline.as_ref())
+    }
+
+    fn open_verified_locked_with_deadline(
+        &self,
+        digest: &str,
+        deadline: Option<&crate::exec_ctx::ExecDeadline>,
+    ) -> Result<File, StoreError> {
         let content_path = self.content_path_checked(digest)?;
         let index_path = self.index_path(digest)?;
         let staged_path = self
@@ -608,7 +638,7 @@ impl ImageStore {
             return Err(StoreError::InvalidMetadata);
         }
         let verification = match deadline {
-            Some(deadline) => crate::image_acquisition::verify_oci_archive_before(
+            Some(deadline) => crate::image_acquisition::verify_oci_archive_with_deadline(
                 &mut content,
                 Some(digest),
                 deadline,

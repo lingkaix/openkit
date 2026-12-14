@@ -5,22 +5,36 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::future::Future;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::attempt_runtime::{AttemptHandle, AttemptWorkResult};
 use crate::exec_ctx::{
-    EpochCancelToken, ExecCtx, ExecDeadline, OwnerBudget, RegisteredChild, SystemClock,
+    EpochCancelToken, ExecAbortReason, ExecCtx, ExecDeadline, OwnerBudget, RegisteredChild,
+    SystemClock,
 };
+use crate::file_transfer::SandboxTransferClient;
+use crate::host_control::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
+use crate::host_kernel::ExecutorOutcome;
+use crate::object_contract::{
+    FailureResidue, HostTransferCollectMode, HostTransferObjectSpec, parse_transfer_spec,
+};
+use crate::persistent_volume::PersistentVolumeStore;
+use crate::staging::{RevocableView, scrub_slice};
 
 /// Host root for private scan repositories, outside the bind-mounted worktree.
 pub const WORKSPACE_SCAN_ROOT: &str = "/var/lib/openkit/nanohost-workspace-scan";
@@ -507,6 +521,7 @@ pub fn execute_collect(
 }
 
 /// Runs the production collection scan completely off-lock using a by-value `CollectPlan` and `ExecCtx` (D5).
+// L4-DELETE: replace callers with `run_transfer_collect_attempt` / `execute_collect_direct_with_ctx`.
 #[allow(dead_code)]
 pub(crate) fn execute_collect_with_exec_ctx(
     plan: &crate::epoch_coordinator::CollectPlan,
@@ -586,6 +601,560 @@ fn execute_collect_with_plan_inner(
     };
     collector.started = started;
     collector.collect(&command)
+}
+
+/// Runs `workspace.collect` directly from immutable worker inputs and `RevocableView` provider secrets
+/// without `CollectPlan` or `ExecutionContext` (D2, D5, D8).
+#[allow(dead_code)]
+pub(crate) fn execute_collect_direct_with_ctx(
+    persistent_volumes: &PersistentVolumeStore,
+    collection_scan_root: &Path,
+    native_provider_views: &[RevocableView],
+    request_id: &str,
+    input: &Value,
+    ctx: &ExecCtx,
+) -> WorkspaceCollectDelivery {
+    let started = Instant::now();
+    if ctx.check().is_err() {
+        return effect_failed(request_id);
+    }
+    let mut command = match validate_collect_value(input) {
+        Ok(command) if command.request_id == request_id => command,
+        _ => return effect_failed(request_id),
+    };
+    let Ok(name) = crate::openshell_address::sandbox_name(&command.sandbox_id) else {
+        return effect_failed(request_id);
+    };
+    command.sandbox_id = name;
+    let resolved = match persistent_volumes.resolve_collection(&command) {
+        Ok(resolved) => resolved,
+        Err(_) => return effect_failed(request_id),
+    };
+    if ctx.check().is_err() {
+        return effect_failed(request_id);
+    }
+    let mut provider_values = Vec::with_capacity(native_provider_views.len());
+    for view in native_provider_views {
+        let extracted = view.with_unsealed_bytes(|bytes| {
+            std::str::from_utf8(bytes).map(str::to_owned).ok()
+        });
+        match extracted {
+            Ok(Some(secret)) => provider_values.push(secret),
+            _ => {
+                for mut value in provider_values {
+                    // SAFETY: overwriting every byte with 0 preserves valid UTF-8.
+                    scrub_slice(unsafe { value.as_bytes_mut() });
+                }
+                return effect_failed(request_id);
+            }
+        }
+    }
+    command.native_provider_values = provider_values;
+    let delivery = (|| {
+        let git_bin = match pinned_git() {
+            Ok(path) => path,
+            Err(()) => return effect_failed(request_id),
+        };
+        let store = store_directory(
+            collection_scan_root,
+            &command.storage_ref,
+            &resolved.volume_ref,
+            &command.work_slot,
+        );
+        let mut collector = match WorkspaceCollector::open_with_fd_started_ctx(
+            &git_bin,
+            &store,
+            resolved.worktree,
+            started,
+            Some(CollectCancelCtx::Exec(ctx.as_deadline().clone())),
+        ) {
+            Ok(collector) => collector,
+            Err(()) => return effect_failed(request_id),
+        };
+        collector.started = started;
+        collector.collect(&command)
+    })();
+    for value in &mut command.native_provider_values {
+        // SAFETY: overwriting every byte with 0 preserves valid UTF-8.
+        scrub_slice(unsafe { value.as_bytes_mut() });
+        value.clear();
+    }
+    delivery
+}
+
+/// Async transport hook fetching `transfer.collect` ephemeral credential check values bounded by `ExecCtx`.
+#[allow(dead_code)]
+pub(crate) trait CollectChecksFetcher: Send + Sync {
+    fn fetch_checks<'a>(
+        &'a self,
+        ctx: &'a ExecCtx,
+        object_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, &'static str>> + Send + 'a>>;
+}
+
+/// Production H2 implementation of `CollectChecksFetcher`.
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) struct H2CollectChecksFetcher {
+    pub authority: String,
+    pub sender: h2::client::SendRequest<Bytes>,
+}
+
+impl CollectChecksFetcher for H2CollectChecksFetcher {
+    fn fetch_checks<'a>(
+        &'a self,
+        ctx: &'a ExecCtx,
+        object_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, &'static str>> + Send + 'a>> {
+        let authority = self.authority.clone();
+        let mut sender = self.sender.clone();
+        Box::pin(async move {
+            crate::nanocore_session::fetch_transfer_collect_checks_with_ctx(
+                ctx,
+                &authority,
+                &mut sender,
+                object_id,
+            )
+            .await
+        })
+    }
+}
+
+/// Async transport hook uploading `transfer.collect` candidate archives bounded by `ExecCtx`.
+#[allow(dead_code)]
+pub(crate) trait CollectCandidateUploader: Send + Sync {
+    fn upload_candidate<'a>(
+        &'a self,
+        ctx: &'a ExecCtx,
+        object_id: &'a str,
+        delivery: &'a WorkspaceCollectDelivery,
+    ) -> Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send + 'a>>;
+}
+
+/// Production H2 implementation of `CollectCandidateUploader`.
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) struct H2CollectCandidateUploader {
+    pub authority: String,
+    pub sender: h2::client::SendRequest<Bytes>,
+}
+
+impl CollectCandidateUploader for H2CollectCandidateUploader {
+    fn upload_candidate<'a>(
+        &'a self,
+        ctx: &'a ExecCtx,
+        object_id: &'a str,
+        delivery: &'a WorkspaceCollectDelivery,
+    ) -> Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send + 'a>> {
+        let authority = self.authority.clone();
+        let mut sender = self.sender.clone();
+        Box::pin(async move {
+            crate::nanocore_session::upload_transfer_collect_candidate_with_ctx(
+                ctx,
+                &authority,
+                &mut sender,
+                object_id,
+                delivery,
+            )
+            .await
+        })
+    }
+}
+
+/// Cloneable dependency bundle passed to `transfer.collect` attempt workers (D2, D8).
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) struct TransferCollectWorkerDeps {
+    pub sandbox_client: Arc<dyn SandboxTransferClient>,
+    pub persistent_volumes: PersistentVolumeStore,
+    pub collection_scan_root: PathBuf,
+    /// Revocable views of native provider secrets registered under `grant.key` by `HostControl` (D8).
+    pub native_provider_views: Vec<RevocableView>,
+    pub checks_fetcher: Option<Arc<dyn CollectChecksFetcher>>,
+    pub candidate_uploader: Option<Arc<dyn CollectCandidateUploader>>,
+}
+
+#[allow(dead_code)]
+fn collect_returns(loans: AttemptLoans) -> AttemptReturns {
+    AttemptReturns {
+        sandbox_id: loans.sandbox_id,
+        carrier: loans.carrier,
+        bridge: loans.bridge,
+        late_native_id: None,
+        cleanup_facts: None,
+    }
+}
+
+#[allow(dead_code)]
+fn collect_abort_result(reason: ExecAbortReason, returns: AttemptReturns) -> AttemptWorkResult {
+    let cause = match reason {
+        ExecAbortReason::Cancelled => "cancelled",
+        ExecAbortReason::DeadlineExceeded => "deadline_exceeded",
+        ExecAbortReason::EpochFailed => "epoch_failed",
+    };
+    AttemptWorkResult {
+        outcome: ExecutorOutcome::Failed {
+            cause: cause.to_string(),
+            residue: FailureResidue::None,
+            detail: None,
+        },
+        returns,
+        residue: AttemptResidue::None,
+        proof: None,
+    }
+}
+
+/// Attempt worker for `transfer.collect` matching frozen L0 `AttemptRuntime::spawn` shape (D2, D5, D8).
+#[allow(dead_code)]
+pub(crate) async fn run_transfer_collect_attempt(
+    deps: TransferCollectWorkerDeps,
+    grant: AttemptGrant,
+    loans: AttemptLoans,
+    handle: AttemptHandle,
+) -> AttemptWorkResult {
+    let returns = collect_returns(loans);
+    let (
+        sandbox_id,
+        mode,
+        storage_ref,
+        scope_digest,
+        attachment_generation,
+        work_slot,
+        collection_id,
+        accepted_base,
+        last_captured,
+        has_credential_checks,
+        extra_command,
+    ) = match parse_transfer_spec(&grant.spec) {
+        Ok(HostTransferObjectSpec::Collect {
+            incarnation_id: _,
+            sandbox_id,
+            mode,
+            storage_ref,
+            scope_digest,
+            attachment_generation,
+            work_slot,
+            collection_id,
+            accepted_base,
+            last_captured,
+            has_credential_checks,
+            attempt_nonce: _,
+            extra_command,
+        }) => (
+            sandbox_id,
+            mode,
+            storage_ref,
+            scope_digest,
+            attachment_generation,
+            work_slot,
+            collection_id,
+            accepted_base,
+            last_captured,
+            has_credential_checks,
+            extra_command,
+        ),
+        Ok(_) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: "transfer.collect worker received non-collect spec".to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+        Err(reason) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: reason.to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+    };
+
+    if let Err(abort) = grant.ctx.check() {
+        return collect_abort_result(abort, returns);
+    }
+    let object_id = grant.key.object_id.clone();
+    let check_values = if has_credential_checks {
+        let Some(fetcher) = deps.checks_fetcher.clone() else {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: "transfer.collect checks session unavailable".to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        };
+        match fetcher.fetch_checks(&grant.ctx, &object_id).await {
+            Ok(values) => values,
+            Err(reason) => {
+                if let Err(abort) = grant.ctx.check() {
+                    return collect_abort_result(abort, returns);
+                }
+                return AttemptWorkResult {
+                    outcome: ExecutorOutcome::Failed {
+                        cause: reason.to_string(),
+                        residue: FailureResidue::None,
+                        detail: None,
+                    },
+                    returns,
+                    residue: AttemptResidue::None,
+                    proof: None,
+                };
+            }
+        }
+    } else {
+        json!({ "runtimeEnv": [], "loopbackDigests": [] })
+    };
+
+    let mut collect_input = json!({
+        "requestId": object_id,
+        "storageRef": storage_ref,
+        "scopeDigest": scope_digest,
+        "attachmentGeneration": attachment_generation,
+        "sandboxId": sandbox_id,
+        "workSlot": work_slot,
+        "collectionId": collection_id,
+        "mode": match mode {
+            HostTransferCollectMode::Baseline => "baseline",
+            HostTransferCollectMode::Capture => "capture",
+        },
+        "acceptedBase": accepted_base.unwrap_or(Value::Null),
+        "previousHead": last_captured.unwrap_or(Value::Null),
+        "checkValues": check_values,
+    });
+    if let Some(Value::Object(extra)) = extra_command
+        && let Value::Object(map) = &mut collect_input
+    {
+        for (k, v) in extra {
+            map.entry(k).or_insert(v);
+        }
+    }
+    let validated_input = match serde_json::to_vec(&collect_input)
+        .map_err(|_| "workspace.collect command serialization failed")
+        .and_then(|bytes| validate_collect_command(&bytes))
+    {
+        Ok(command) => command.input(),
+        Err(reason) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: reason.to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+    };
+    drop(collect_input);
+
+    let native_name = match crate::openshell_address::sandbox_name(&sandbox_id) {
+        Ok(name) => name,
+        Err(_) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Succeeded {
+                    result: json!({
+                        "requestId": object_id,
+                        "outcome": "effect_failed"
+                    }),
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+    };
+    let Some(facts) = grant.sandbox_facts.clone() else {
+        return AttemptWorkResult {
+            outcome: ExecutorOutcome::Succeeded {
+                result: json!({
+                    "requestId": object_id,
+                    "outcome": "effect_failed"
+                }),
+            },
+            returns,
+            residue: AttemptResidue::None,
+            proof: None,
+        };
+    };
+    if facts.incarnation_id != sandbox_id
+        || facts.storage.storage_ref != storage_ref
+        || facts.storage.scope_digest != scope_digest
+        || facts.storage.attachment_generation != attachment_generation
+    {
+        return AttemptWorkResult {
+            outcome: ExecutorOutcome::Succeeded {
+                result: json!({
+                    "requestId": object_id,
+                    "outcome": "effect_failed"
+                }),
+            },
+            returns,
+            residue: AttemptResidue::None,
+            proof: None,
+        };
+    }
+
+    let proved = deps
+        .sandbox_client
+        .prove_sandbox(&facts, &grant.ctx)
+        .await
+        .is_ok_and(|sandbox| sandbox.name == native_name);
+    if let Err(abort) = grant.ctx.check() {
+        return collect_abort_result(abort, returns);
+    }
+    if !proved {
+        return AttemptWorkResult {
+            outcome: ExecutorOutcome::Succeeded {
+                result: json!({
+                    "requestId": object_id,
+                    "outcome": "effect_failed"
+                }),
+            },
+            returns,
+            residue: AttemptResidue::None,
+            proof: None,
+        };
+    }
+
+    let volumes = deps.persistent_volumes;
+    let scan_root = deps.collection_scan_root;
+    let provider_views = deps.native_provider_views;
+    let obj_id_for_collect = object_id.clone();
+    let ctx_for_collect = grant.ctx.clone();
+    let delivery = match handle
+        .run_blocking("transfer.collect", move || {
+            execute_collect_direct_with_ctx(
+                &volumes,
+                &scan_root,
+                &provider_views,
+                &obj_id_for_collect,
+                &validated_input,
+                &ctx_for_collect,
+            )
+        })
+        .await
+    {
+        Ok(delivery) => delivery,
+        Err(_) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Unknown {
+                    what: "transfer.collect worker task panicked".to_string(),
+                    inspection: "retry_collect".to_string(),
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::Unknown,
+                proof: None,
+            };
+        }
+    };
+    if let Err(abort) = grant.ctx.check() {
+        return collect_abort_result(abort, returns);
+    }
+
+    match delivery {
+        WorkspaceCollectDelivery::Json { body, .. } => match serde_json::from_slice::<Value>(&body)
+        {
+            Ok(result) => AttemptWorkResult {
+                outcome: ExecutorOutcome::Succeeded { result },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            },
+            Err(_) => AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: "workspace.collect json outcome invalid".to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            },
+        },
+        delivery @ WorkspaceCollectDelivery::Candidate(_) => {
+            if let Err(abort) = grant.ctx.check() {
+                return collect_abort_result(abort, returns);
+            }
+            let Some(uploader) = deps.candidate_uploader.clone() else {
+                return AttemptWorkResult {
+                    outcome: ExecutorOutcome::Failed {
+                        cause: "transfer.collect candidate session unavailable".to_string(),
+                        residue: FailureResidue::None,
+                        detail: None,
+                    },
+                    returns,
+                    residue: AttemptResidue::None,
+                    proof: None,
+                };
+            };
+            match uploader
+                .upload_candidate(&grant.ctx, &object_id, &delivery)
+                .await
+            {
+                Ok(()) => {
+                    let WorkspaceCollectDelivery::Candidate(candidate) = delivery else {
+                        unreachable!();
+                    };
+                    AttemptWorkResult {
+                        outcome: ExecutorOutcome::Succeeded {
+                            result: json!({
+                                "requestId": candidate.request_id,
+                                "outcome": "candidate",
+                                "head": {
+                                    "tree": candidate.head.tree,
+                                    "manifest": candidate.head.manifest,
+                                },
+                                "previousHead": {
+                                    "tree": candidate.previous_head.tree,
+                                    "manifest": candidate.previous_head.manifest,
+                                },
+                                "acceptedBase": {
+                                    "tree": candidate.accepted_base.tree,
+                                    "manifest": candidate.accepted_base.manifest,
+                                },
+                                "unstable": candidate.unstable,
+                                "byteLength": candidate.body.len(),
+                                "sha256": candidate.body.digest(),
+                            }),
+                        },
+                        returns,
+                        residue: AttemptResidue::None,
+                        proof: None,
+                    }
+                }
+                Err(reason) => {
+                    if let Err(abort) = grant.ctx.check() {
+                        return collect_abort_result(abort, returns);
+                    }
+                    AttemptWorkResult {
+                        outcome: ExecutorOutcome::Failed {
+                            cause: reason.to_string(),
+                            residue: FailureResidue::None,
+                            detail: None,
+                        },
+                        returns,
+                        residue: AttemptResidue::None,
+                        proof: None,
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Absolute Git binary pinned by the host manifest.
@@ -4239,6 +4808,337 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::*;
+
+    struct FakeCollectSandboxClient(bool);
+
+    impl SandboxTransferClient for FakeCollectSandboxClient {
+        fn prove_sandbox<'a>(
+            &'a self,
+            facts: &'a crate::host_control::SandboxFacts,
+            _ctx: &'a ExecCtx,
+        ) -> Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            crate::file_transfer::ProvedSandbox,
+                            crate::openshell_address::AddressError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            let ok = self.0;
+            let name = crate::openshell_address::sandbox_name(&facts.incarnation_id)
+                .unwrap_or_else(|_| "nh-test".to_string());
+            Box::pin(async move {
+                if ok {
+                    Ok(crate::file_transfer::ProvedSandbox {
+                        id: "native-1".to_string(),
+                        name,
+                        raw: None,
+                    })
+                } else {
+                    Err(crate::openshell_address::AddressError::Conflict)
+                }
+            })
+        }
+
+        fn activate_static_provider<'a>(
+            &'a self,
+            _ctx: &'a ExecCtx,
+            _sandbox: &'a crate::file_transfer::ProvedSandbox,
+            _prior: &'a [crate::openshell_provider_delivery::StaticProviderBinding],
+            _binding: &'a crate::openshell_provider_delivery::StaticProviderBinding,
+            _material: String,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Value, crate::openshell_provider::ProviderRefusal>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move { Err(crate::openshell_provider::ProviderRefusal::NativeUnproved) })
+        }
+
+        fn observe_credential_mounts<'a>(
+            &'a self,
+            _ctx: &'a ExecCtx,
+            _sandbox_id: &'a str,
+            _sandbox_name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<Value>, ExecAbortReason>> + Send + 'a>>
+        {
+            Box::pin(async move { Ok(None) })
+        }
+
+        fn exec_credential_verify<'a>(
+            &'a self,
+            _ctx: &'a ExecCtx,
+            _sandbox_name: &'a str,
+            _command: &'a [String],
+            _sealed: crate::staging::SealedSecret,
+            _expected_len: usize,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<(i32, Vec<u8>), crate::file_transfer::TransferExecError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move { Err(crate::file_transfer::TransferExecError::BackendFailed) })
+        }
+
+        fn exec_import_entry<'a>(
+            &'a self,
+            _ctx: &'a ExecCtx,
+            _sandbox_name: &'a str,
+            _command: &'a [String],
+            _entry: &'a crate::sandbox_bridge::ImportEntry,
+            _request: &'a crate::sandbox_bridge::FileEffectRequest,
+            _expected_len: usize,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<(i32, Vec<u8>), crate::file_transfer::TransferExecError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move { Err(crate::file_transfer::TransferExecError::BackendFailed) })
+        }
+
+        fn exec_export_file<'a>(
+            &'a self,
+            _ctx: &'a ExecCtx,
+            _sandbox_name: &'a str,
+            _command: &'a [String],
+            _stage: &'a mut crate::file_transfer::FileStage,
+            _output_limit: usize,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<(i32, usize), crate::file_transfer::TransferExecError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move { Err(crate::file_transfer::TransferExecError::BackendFailed) })
+        }
+    }
+
+    #[tokio::test]
+    async fn l4b_transfer_collect_worker_handles_pre_cancel_and_storage_tuple_mismatch() {
+        use crate::attempt_runtime::{AttemptRuntime, LaneConfig, SpawnOutcome};
+        use crate::host_control::{
+            AttemptId, AttemptKey, AttemptOp, SandboxFacts, SandboxStorageTuple,
+        };
+        use crate::object_contract::HostObjectKind;
+
+        let inc_id = "sbxi_019af584-1234-7abc-8123-456789abcdec";
+        let req_id_1 = "5555555555555555555555555555555555555555555555555555555555555555";
+        let req_id_2 = "6666666666666666666666666666666666666666666666666666666666666666";
+        let scope = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let layout = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let facts = SandboxFacts {
+            incarnation_id: inc_id.to_string(),
+            sandbox_id: inc_id.to_string(),
+            sandbox_binding_ref: "create-intent-collect".to_string(),
+            sandbox_integration_binding_ref: "int-collect".to_string(),
+            origin_physical_epoch: "hepoch_01960000-0000-7000-8000-000000000001".to_string(),
+            native_id: Some("native-collect-1".to_string()),
+            storage: SandboxStorageTuple {
+                storage_ref: "storage-collect".to_string(),
+                attachment_generation: 1,
+                scope_digest: scope.to_string(),
+                layout_digest: layout.to_string(),
+            },
+            credential_view: None,
+            bridge_open: true,
+            static_provider_names: Vec::new(),
+            standing_services: Vec::new(),
+            cleanup_facts: None,
+        };
+        let spec = json!({
+            "operation": "collect",
+            "incarnationId": inc_id,
+            "sandboxId": inc_id,
+            "mode": "baseline",
+            "storageRef": "storage-wrong",
+            "scopeDigest": scope,
+            "attachmentGeneration": 1,
+            "workSlot": "slot-1",
+            "collectionId": "col-1",
+            "acceptedBase": null,
+            "lastCaptured": null,
+            "attemptNonce": "nonce-1",
+            "hasCredentialChecks": true
+        });
+        struct FakeChecksFetcher;
+        impl CollectChecksFetcher for FakeChecksFetcher {
+            fn fetch_checks<'a>(
+                &'a self,
+                _ctx: &'a ExecCtx,
+                _object_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Value, &'static str>> + Send + 'a>> {
+                Box::pin(async move {
+                    Ok(json!({
+                        "runtimeEnv": [],
+                        "loopbackDigests": [
+                            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                        ]
+                    }))
+                })
+            }
+        }
+        let clock: Arc<dyn crate::exec_ctx::Clock> = Arc::new(SystemClock::new());
+        let epoch = EpochCancelToken::new();
+        let now = clock.now();
+        let budget = OwnerBudget::new(5_000, None, None);
+        let deadline_at = budget.deadline_from(now);
+        let cancel = crate::exec_ctx::AttemptCancelHandle::new();
+        let attempt_id = AttemptId::for_test(1);
+        let ctx = ExecCtx::bind(attempt_id, budget, now, clock, cancel, epoch);
+        let grant = AttemptGrant {
+            key: AttemptKey::new(req_id_1, attempt_id),
+            kind: HostObjectKind::Transfer,
+            op: AttemptOp::StartObject,
+            spec: spec.clone(),
+            budget,
+            admitted_at: now,
+            deadline_at,
+            ctx,
+            sandbox_facts: Some(facts.clone()),
+        };
+        let root = std::env::temp_dir().join(format!(
+            "openkit-l4b-collect-test-{}",
+            std::process::id()
+        ));
+        let deps = TransferCollectWorkerDeps {
+            sandbox_client: Arc::new(FakeCollectSandboxClient(true)),
+            persistent_volumes: PersistentVolumeStore::open_for_test(
+                root.join("vols"),
+                root.join("docker.sock"),
+            ),
+            collection_scan_root: root.join("scan"),
+            native_provider_views: Vec::new(),
+            checks_fetcher: Some(Arc::new(FakeChecksFetcher)),
+            candidate_uploader: None,
+        };
+        let (runtime, mut exit_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
+        assert!(matches!(
+            runtime.spawn(grant, AttemptLoans::default(), move |g, l, h| {
+                run_transfer_collect_attempt(deps, g, l, h)
+            }),
+            SpawnOutcome::Registered { .. }
+        ));
+        let notice = exit_rx.recv().await.expect("exit notice");
+        assert!(matches!(
+            notice.outcome,
+            ExecutorOutcome::Succeeded { ref result } if result["outcome"] == "effect_failed"
+        ));
+        assert_eq!(notice.residue, AttemptResidue::None);
+
+        // Pre-cancelled collect fails immediately with FailureResidue::None.
+        let clock2: Arc<dyn crate::exec_ctx::Clock> = Arc::new(SystemClock::new());
+        let epoch2 = EpochCancelToken::new();
+        let now2 = clock2.now();
+        let budget2 = OwnerBudget::new(5_000, None, None);
+        let deadline2 = budget2.deadline_from(now2);
+        let cancel2 = crate::exec_ctx::AttemptCancelHandle::new();
+        let attempt_id2 = AttemptId::for_test(2);
+        let ctx2 = ExecCtx::bind(attempt_id2, budget2, now2, clock2, cancel2.clone(), epoch2);
+        cancel2.cancel();
+        let grant2 = AttemptGrant {
+            key: AttemptKey::new(req_id_2, attempt_id2),
+            kind: HostObjectKind::Transfer,
+            op: AttemptOp::StartObject,
+            spec,
+            budget: budget2,
+            admitted_at: now2,
+            deadline_at: deadline2,
+            ctx: ctx2,
+            sandbox_facts: Some(facts),
+        };
+        let deps2 = TransferCollectWorkerDeps {
+            sandbox_client: Arc::new(FakeCollectSandboxClient(true)),
+            persistent_volumes: PersistentVolumeStore::open_for_test(
+                root.join("vols"),
+                root.join("docker.sock"),
+            ),
+            collection_scan_root: root.join("scan"),
+            native_provider_views: Vec::new(),
+            checks_fetcher: Some(Arc::new(FakeChecksFetcher)),
+            candidate_uploader: None,
+        };
+        assert!(matches!(
+            runtime.spawn(grant2, AttemptLoans::default(), move |g, l, h| {
+                run_transfer_collect_attempt(deps2, g, l, h)
+            }),
+            SpawnOutcome::Registered { .. }
+        ));
+        let notice2 = exit_rx.recv().await.expect("exit notice");
+        assert!(matches!(
+            notice2.outcome,
+            ExecutorOutcome::Failed {
+                ref cause,
+                residue: FailureResidue::None,
+                ..
+            } if cause == "cancelled"
+        ));
+    }
+
+    #[test]
+    fn l4b_execute_collect_direct_fails_closed_when_provider_secret_view_revoked() {
+        let clock: Arc<dyn crate::exec_ctx::Clock> = Arc::new(SystemClock::new());
+        let epoch = EpochCancelToken::new();
+        let now = clock.now();
+        let cancel = crate::exec_ctx::AttemptCancelHandle::new();
+        let ctx = ExecCtx::bind(
+            crate::host_control::AttemptId::for_test(3),
+            OwnerBudget::new(5_000, None, None),
+            now,
+            clock,
+            cancel,
+            epoch,
+        );
+        let secret = crate::staging::SecretBuf::from_string("provider-token".to_string());
+        let view = secret.revocable_view();
+        secret.zero_now();
+        let root = std::env::temp_dir().join(format!(
+            "openkit-l4b-collect-revoked-{}",
+            std::process::id()
+        ));
+        let store = PersistentVolumeStore::open_for_test(
+            root.join("vols"),
+            root.join("docker.sock"),
+        );
+        let input = json!({
+            "requestId": "req-revoked",
+            "storageRef": "storage-1",
+            "scopeDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "attachmentGeneration": 1,
+            "sandboxId": "sinc_01960000-0000-7000-8000-000000000022",
+            "workSlot": "slot-1",
+            "collectionId": "col-1",
+            "mode": "baseline",
+            "acceptedBase": null,
+            "previousHead": null,
+            "checkValues": { "runtimeEnv": [], "loopbackDigests": [] }
+        });
+        let delivery = execute_collect_direct_with_ctx(
+            &store,
+            &root.join("scan"),
+            &[view],
+            "req-revoked",
+            &input,
+            &ctx,
+        );
+        match delivery {
+            WorkspaceCollectDelivery::Json { body, .. } => {
+                let parsed: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(parsed["outcome"], "effect_failed");
+            }
+            _ => panic!("expected effect_failed JSON delivery"),
+        }
+    }
 
     #[test]
     fn l2_capture_with_exec_ctx_kills_process_group_and_streams_stdin_without_spawn() {

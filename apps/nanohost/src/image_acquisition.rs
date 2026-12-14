@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
@@ -11,10 +12,12 @@ use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use oci_client::client::{ClientConfig, ClientProtocol};
 use oci_client::errors::OciDistributionError;
 use oci_client::manifest::{
@@ -26,8 +29,17 @@ use oci_client::{Client, Reference, RegistryOperation};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
 
-use crate::exec_ctx::{EpochCancelToken, ExecCtx, ExecDeadline, OwnerBudget, SystemClock};
+use crate::attempt_runtime::{AttemptHandle, AttemptWorkResult};
+use crate::exec_ctx::{
+    EpochCancelToken, ExecAbortReason, ExecCtx, ExecDeadline, OwnerBudget, SystemClock,
+};
+use crate::guarded_mutation::{DispositionKind, GuardedMutation, IssueResult, ValidateDecision};
+use crate::host_control::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
+use crate::host_kernel::ExecutorOutcome;
 use crate::image_store::{IMAGE_ARCHIVE_MAX_BYTES, ImageStore, StoreError, StoreLineage};
+use crate::object_contract::{FailureResidue, HostImageObjectSpec, parse_image_spec};
+use crate::persistent_volume::PersistentVolumeStore;
+use crate::staging::StagedTempDir;
 
 /// Hard build wall-clock ceiling.
 pub const BUILD_MAX_TIME: Duration = Duration::from_secs(30 * 60);
@@ -1451,21 +1463,6 @@ impl BuildCapabilities {
         Self::probe_with_deadline(docker_socket, build_root, ctx.as_deadline())
     }
 
-    /// Probes the exact epoch-private Docker driver without selecting another builder.
-    ///
-    /// # Errors
-    ///
-    /// Returns a fail-closed capability error for unavailable or ambiguous output.
-    // L4-DELETE: replace callers with `probe_with_ctx`.
-    pub fn probe(
-        docker_socket: &Path,
-        build_root: &Path,
-        deadline: Instant,
-    ) -> Result<Self, AcquisitionError> {
-        let deadline = ExecDeadline::from_std_deadline(deadline);
-        Self::probe_with_deadline(docker_socket, build_root, &deadline)
-    }
-
     fn probe_with_deadline(
         docker_socket: &Path,
         build_root: &Path,
@@ -1712,12 +1709,12 @@ impl BuildPlan {
                 return Err(AcquisitionError::Backend);
             }
             ctx.check().map_err(|_| AcquisitionError::Backend)?;
-            verify_oci_result(
+            verify_oci_result_with_deadline(
                 &self.build_root.join("result.oci.tar"),
                 &self.build_root.join("metadata.json"),
                 self.definition.output_limit_bytes,
                 self.definition.layer_limit,
-                ctx.deadline_at(),
+                ctx.as_deadline(),
             )
         })();
         if owns_build_root {
@@ -1758,7 +1755,7 @@ impl BuildPlan {
                 continue;
             }
             ctx.check().map_err(|_| AcquisitionError::Backend)?;
-            match store.read_verified_before(&reference.digest, deadline) {
+            match store.read_verified_with_ctx(&reference.digest, ctx) {
                 Ok(archive) => {
                     retained_archive_bytes = retained_archive_bytes
                         .checked_add(archive.metadata()?.len())
@@ -1822,121 +1819,6 @@ impl BuildPlan {
         }
         args.push(context);
         Ok(args)
-    }
-
-    /// Executes the direct bounded build and verifies its OCI-only result.
-    ///
-    /// This method exclusively creates the build root and the accepted empty
-    /// context, writes the independent Dockerfile and generated policy outside
-    /// that context, and removes the exact owned root before returning.
-    ///
-    /// # Errors
-    ///
-    /// Fails closed before execution on missing capabilities, then on timeout,
-    /// command failure, output overflow, layer overflow, or digest mismatch.
-    #[cfg_attr(not(test), allow(dead_code))]
-    // L4-DELETE: replace callers with `execute_with_ctx`.
-    pub fn execute<F>(
-        &self,
-        store: &ImageStore,
-        bind_retained_parent: &mut F,
-    ) -> Result<VerifiedOciImage, AcquisitionError>
-    where
-        F: FnMut(&str, &str, File, Instant) -> Result<(), AcquisitionError>,
-    {
-        let deadline = Instant::now() + self.definition.time_limit;
-        let deadline_scope = ExecDeadline::from_std_deadline(deadline);
-        let mut owns_build_root = false;
-        let result = (|| {
-            create_private_dir(&self.build_root)?;
-            owns_build_root = true;
-            let context_root = self.build_root.join("context");
-            create_private_dir(&context_root)?;
-            if fs::read_dir(&context_root)?.next().transpose()?.is_some() {
-                return Err(AcquisitionError::InvalidBuildDefinition);
-            }
-            ensure_before(deadline)?;
-            BuildCapabilities::probe(&self.docker_socket, &self.build_root, deadline)?;
-            let args = self.prepare_build_args(
-                store,
-                IMAGE_ARCHIVE_MAX_BYTES,
-                deadline,
-                bind_retained_parent,
-            )?;
-            ensure_before(deadline)?;
-            write_private_file(
-                &self.build_root.join("Dockerfile"),
-                self.definition.dockerfile.as_bytes(),
-            )?;
-            write_private_file(
-                &self.build_root.join("policy.rego"),
-                self.policy_contents.as_bytes(),
-            )?;
-            ensure_before(deadline)?;
-            let mut cmd = Command::new(&self.program);
-            cmd.args(&args)
-                .envs(self.env.iter().cloned())
-                .env_remove("BUILDX_BUILDER")
-                .current_dir(&self.build_root)
-                .stdin(Stdio::null())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .process_group(0);
-            let child = cmd.spawn().map_err(|_| AcquisitionError::Backend)?;
-            let registered = deadline_scope
-                .register_child(child, true)
-                .map_err(|_| AcquisitionError::Backend)?;
-            let status = registered
-                .wait_blocking()
-                .map_err(|_| AcquisitionError::Backend)?;
-            if !status.success() {
-                return Err(AcquisitionError::Backend);
-            }
-            ensure_before(deadline)?;
-            verify_oci_result(
-                &self.build_root.join("result.oci.tar"),
-                &self.build_root.join("metadata.json"),
-                self.definition.output_limit_bytes,
-                self.definition.layer_limit,
-                deadline,
-            )
-        })();
-        if owns_build_root {
-            match fs::remove_dir_all(&self.build_root) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(AcquisitionError::io_at(ImageIoStage::Cleanup, error)),
-            }
-        }
-        result
-    }
-
-    /// Executes and atomically admits one verified attempt image into the store.
-    ///
-    /// # Errors
-    ///
-    /// Returns a build or store-verification failure without changing epoch health.
-    #[cfg_attr(not(test), allow(dead_code))]
-    // L4-DELETE: replace callers with `execute_and_admit_with_ctx`.
-    pub fn execute_and_admit<F>(
-        &self,
-        store: &ImageStore,
-        acquired_at: u64,
-        mut bind_retained_parent: F,
-    ) -> Result<String, AcquisitionError>
-    where
-        F: FnMut(&str, &str, File, Instant) -> Result<(), AcquisitionError>,
-    {
-        let result = self.execute(store, &mut bind_retained_parent)?;
-        store
-            .admit_oci_file(
-                &result.digest,
-                result.archive,
-                StoreLineage::Build(self.lineage()),
-                acquired_at,
-            )
-            .map_err(|_| AcquisitionError::InvalidOciResult)?;
-        Ok(result.digest)
     }
 
     /// Executes and atomically admits one verified attempt image under a single propagated
@@ -2165,6 +2047,7 @@ impl BuildPlan {
     }
 
     /// Prepares exact private aliases for retained parent images.
+    #[cfg(test)]
     fn prepare_build_args<F>(
         &self,
         store: &ImageStore,
@@ -2869,17 +2752,6 @@ fn bounded_command_output_with_deadline(
     Ok(output)
 }
 
-/// Runs one fixed Docker capability command inside the whole-build deadline.
-// L4-DELETE: replace callers with `bounded_command_output_with_deadline`.
-fn bounded_command_output(
-    command: &mut Command,
-    output_path: &Path,
-    deadline: Instant,
-) -> Result<String, AcquisitionError> {
-    let deadline = ExecDeadline::from_std_deadline(deadline);
-    bounded_command_output_with_deadline(command, output_path, &deadline)
-}
-
 /// Returns the positive duration remaining in one whole-build deadline.
 fn remaining_before(deadline: Instant) -> Result<Duration, AcquisitionError> {
     deadline
@@ -2891,6 +2763,46 @@ fn remaining_before(deadline: Instant) -> Result<Duration, AcquisitionError> {
 /// Fails when local preparation consumed the complete build deadline.
 fn ensure_before(deadline: Instant) -> Result<(), AcquisitionError> {
     remaining_before(deadline).map(|_| ())
+}
+
+/// Read-and-seek view that enforces an `ExecDeadline` (cancel + Epoch + virtual clock) around every bounded operation.
+struct ExecDeadlineReader<'a, R> {
+    inner: &'a mut R,
+    deadline: &'a ExecDeadline,
+}
+
+impl<'a, R> ExecDeadlineReader<'a, R> {
+    fn new(inner: &'a mut R, deadline: &'a ExecDeadline) -> Self {
+        Self { inner, deadline }
+    }
+
+    fn check(&self) -> io::Result<()> {
+        self.deadline.check().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "archive operation exceeded its deadline or was cancelled",
+            )
+        })
+    }
+}
+
+impl<R: Read> Read for ExecDeadlineReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.check()?;
+        let bounded = buffer.len().min(ARCHIVE_CHUNK_BYTES);
+        let read = self.inner.read(&mut buffer[..bounded])?;
+        self.check()?;
+        Ok(read)
+    }
+}
+
+impl<R: Seek> Seek for ExecDeadlineReader<'_, R> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.check()?;
+        let offset = self.inner.seek(position)?;
+        self.check()?;
+        Ok(offset)
+    }
 }
 
 /// Read-and-seek view that checks one absolute deadline around every bounded operation.
@@ -2935,26 +2847,48 @@ impl<R: Seek> Seek for DeadlineReader<'_, R> {
     }
 }
 
-/// Waits for one direct child until the absolute build deadline.
-fn wait_for_child(child: &mut Child, deadline: Instant) -> Result<bool, AcquisitionError> {
-    while Instant::now() < deadline {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status.success()),
-            Ok(None) => thread::sleep(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(50)),
-            ),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(AcquisitionError::Backend);
-            }
-        }
+/// Verifies one OCI archive, its metadata digest, size, and layer bound under `ExecDeadline`.
+fn verify_oci_result_with_deadline(
+    archive_path: &Path,
+    metadata_path: &Path,
+    output_limit: u64,
+    layer_limit: u32,
+    deadline: &ExecDeadline,
+) -> Result<VerifiedOciImage, AcquisitionError> {
+    deadline.check().map_err(|_| AcquisitionError::Backend)?;
+    let size = fs::metadata(archive_path)?.len();
+    if size == 0 || size > output_limit || size > BUILD_MAX_OUTPUT_BYTES {
+        return Err(AcquisitionError::InvalidOciResult);
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    Err(AcquisitionError::Backend)
+    let metadata = read_bounded_regular_utf8(metadata_path, OCI_DOCUMENT_MAX_BYTES)?;
+    let metadata_digest = json_string(&metadata, "containerimage.digest")
+        .ok_or(AcquisitionError::InvalidOciResult)?;
+    validate_digest(&metadata_digest).map_err(|_| AcquisitionError::InvalidOciResult)?;
+    deadline.check().map_err(|_| AcquisitionError::Backend)?;
+    let mut archive = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(archive_path)?;
+    if !archive.metadata()?.is_file() {
+        return Err(AcquisitionError::InvalidOciResult);
+    }
+    let verified =
+        verify_oci_archive_with_deadline(&mut archive, Some(&metadata_digest), deadline)?;
+    let digest = verified.digest;
+    if digest != metadata_digest {
+        return Err(AcquisitionError::InvalidOciResult);
+    }
+    let layers = verified.layers;
+    if layers > layer_limit {
+        return Err(AcquisitionError::InvalidOciResult);
+    }
+    deadline.check().map_err(|_| AcquisitionError::Backend)?;
+    Ok(VerifiedOciImage {
+        digest,
+        archive,
+        size,
+        layers,
+    })
 }
 
 /// Verifies one OCI archive, its metadata digest, size, and layer bound.
@@ -3077,6 +3011,16 @@ pub(crate) fn verify_oci_archive<R: Read + Seek>(
         config_digest: manifest.config.digest,
         members,
     })
+}
+
+/// Verifies one OCI archive while enforcing an `ExecDeadline` (cancel + Epoch + virtual clock).
+pub(crate) fn verify_oci_archive_with_deadline<R: Read + Seek>(
+    archive: &mut R,
+    expected_digest: Option<&str>,
+    deadline: &ExecDeadline,
+) -> Result<VerifiedArchive, AcquisitionError> {
+    let mut bounded = ExecDeadlineReader::new(archive, deadline);
+    verify_oci_archive(&mut bounded, expected_digest)
 }
 
 /// Verifies one OCI archive while enforcing an absolute caller deadline.
@@ -3444,6 +3388,1096 @@ fn write_projected_bytes(
         .ok_or(AcquisitionError::InvalidOciResult)?;
     output.write_all(contents)?;
     Ok(())
+}
+
+/// Outcome of importing one verified attempt image into the private Docker backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageBackendImportOutcome {
+    AlreadyPresent,
+    Imported,
+}
+
+/// Classified error from importing one verified attempt image into the private Docker backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageBackendImportError {
+    CancelledBeforeContact,
+    DeadlineBeforeContact,
+    EpochFailedBeforeContact,
+    FailedBeforeContact,
+    ImportAfterContact,
+}
+
+/// Backend contract implemented by L4a's `DockerImageBackend` for `image.acquire` and `image.build` workers.
+pub(crate) trait ImageBackendOps: Send + Sync {
+    /// Returns the epoch-private Docker socket path bound to this backend.
+    fn docker_socket(&self) -> &Path;
+
+    /// Verifies and imports one retained digest into the private daemon under `ExecCtx`.
+    /// Implementations must set `backend_contacted = true` immediately before any Docker write.
+    fn import_attempt_image_with_ctx(
+        &self,
+        store: &ImageStore,
+        digest: &str,
+        ctx: &ExecCtx,
+        backend_contacted: &AtomicBool,
+    ) -> Result<ImageBackendImportOutcome, ImageBackendImportError>;
+
+    /// Binds one retained parent archive under its private alias in the daemon under `ExecCtx`.
+    /// Implementations must set `mutated = true` immediately before any Docker write.
+    fn bind_retained_parent_with_ctx(
+        &self,
+        digest: &str,
+        alias: &str,
+        content: File,
+        ctx: &ExecCtx,
+        mutated: &AtomicBool,
+    ) -> Result<(), AcquisitionError>;
+}
+
+/// Async transport hook that fetches verified inline Dockerfile bytes for `image.build`.
+pub(crate) trait BuildInputFetcher: Send + Sync {
+    fn fetch_build_input<'a>(
+        &'a self,
+        ctx: &'a ExecCtx,
+        object_id: &'a str,
+        dockerfile_digest: &'a str,
+        dockerfile_byte_length: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<String, &'static str>> + Send + 'a>>;
+}
+
+/// Production H2 implementation of `BuildInputFetcher` backed by `nanocore_session::fetch_object_build_input_with_ctx`.
+#[derive(Clone)]
+pub(crate) struct H2BuildInputFetcher {
+    pub authority: String,
+    pub sender: h2::client::SendRequest<Bytes>,
+}
+
+impl BuildInputFetcher for H2BuildInputFetcher {
+    fn fetch_build_input<'a>(
+        &'a self,
+        ctx: &'a ExecCtx,
+        object_id: &'a str,
+        dockerfile_digest: &'a str,
+        dockerfile_byte_length: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<String, &'static str>> + Send + 'a>> {
+        let authority = self.authority.clone();
+        let mut sender = self.sender.clone();
+        Box::pin(async move {
+            crate::nanocore_session::fetch_object_build_input_with_ctx(
+                ctx,
+                &authority,
+                &mut sender,
+                object_id,
+                dockerfile_digest,
+                dockerfile_byte_length,
+            )
+            .await
+        })
+    }
+}
+
+/// Cloneable dependency bundle passed to image attempt workers (D2).
+#[derive(Clone)]
+pub(crate) struct ImageWorkerDeps {
+    pub image_store: ImageStore,
+    pub image_backend: Arc<dyn ImageBackendOps>,
+    pub persistent_volumes: PersistentVolumeStore,
+    pub epoch_root: PathBuf,
+    pub run_root: PathBuf,
+    pub build_input_fetcher: Option<Arc<dyn BuildInputFetcher>>,
+}
+
+fn image_returns_from_loans(loans: AttemptLoans) -> AttemptReturns {
+    AttemptReturns {
+        sandbox_id: loans.sandbox_id,
+        carrier: loans.carrier,
+        bridge: loans.bridge,
+        late_native_id: None,
+        cleanup_facts: None,
+    }
+}
+
+fn is_canonical_local_image_digest(reference: &str) -> bool {
+    reference.strip_prefix("sha256:").is_some_and(|hash| {
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    })
+}
+
+fn image_abort_result(
+    op: &'static str,
+    contacted: bool,
+    reason: ExecAbortReason,
+    returns: AttemptReturns,
+) -> AttemptWorkResult {
+    if contacted {
+        let what = match (op, reason) {
+            ("image.acquire", ExecAbortReason::Cancelled) => {
+                "image.acquire cancelled after backend contact"
+            }
+            ("image.acquire", ExecAbortReason::DeadlineExceeded) => {
+                "image.acquire deadline exceeded after backend contact"
+            }
+            ("image.acquire", ExecAbortReason::EpochFailed) => {
+                "image.acquire epoch failed after backend contact"
+            }
+            ("image.build", ExecAbortReason::Cancelled) => {
+                "image.build cancelled during execution"
+            }
+            ("image.build", ExecAbortReason::DeadlineExceeded) => {
+                "image.build deadline exceeded during execution"
+            }
+            ("image.build", ExecAbortReason::EpochFailed) => {
+                "image.build epoch failed during execution"
+            }
+            (_, ExecAbortReason::Cancelled) => "cancelled_after_contact",
+            (_, ExecAbortReason::DeadlineExceeded) => "deadline_exceeded_after_contact",
+            (_, ExecAbortReason::EpochFailed) => "epoch_failed_after_contact",
+        };
+        return AttemptWorkResult {
+            outcome: ExecutorOutcome::Unknown {
+                what: what.to_string(),
+                inspection: "inspect_local_image_store".to_string(),
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::Unknown,
+            proof: None,
+        };
+    }
+    let cause = match (op, reason) {
+        ("image.acquire", ExecAbortReason::Cancelled) => "image.acquire cancelled",
+        ("image.acquire", ExecAbortReason::DeadlineExceeded) => "image.acquire deadline exceeded",
+        ("image.acquire", ExecAbortReason::EpochFailed) => "image.acquire epoch failed",
+        ("image.build", ExecAbortReason::Cancelled) => "image.build cancelled",
+        ("image.build", ExecAbortReason::DeadlineExceeded) => "image.build deadline exceeded",
+        ("image.build", ExecAbortReason::EpochFailed) => "image.build epoch failed",
+        (_, ExecAbortReason::Cancelled) => "cancelled",
+        (_, ExecAbortReason::DeadlineExceeded) => "deadline_exceeded",
+        (_, ExecAbortReason::EpochFailed) => "epoch_failed",
+    };
+    AttemptWorkResult {
+        outcome: ExecutorOutcome::Failed {
+            cause: cause.to_string(),
+            residue: FailureResidue::None,
+            detail: None,
+        },
+        returns,
+        residue: AttemptResidue::None,
+        proof: None,
+    }
+}
+
+/// Attempt worker for `image.acquire` matching frozen L0 `AttemptRuntime::spawn` shape (D2, D5, D6, D8).
+pub(crate) async fn run_image_acquire_attempt(
+    deps: ImageWorkerDeps,
+    grant: AttemptGrant,
+    loans: AttemptLoans,
+    handle: AttemptHandle,
+) -> AttemptWorkResult {
+    let returns = image_returns_from_loans(loans);
+    let image_reference = match parse_image_spec(&grant.spec) {
+        Ok(HostImageObjectSpec::Acquire { image_reference }) => image_reference,
+        Ok(_) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: "image.acquire worker received non-acquire spec".to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+        Err(reason) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: reason.to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+    };
+    if let Err(reason) = grant.ctx.check() {
+        return image_abort_result("image.acquire", false, reason, returns);
+    }
+    let request_id = grant.key.object_id.clone();
+    let request = ImageEffectRequest::reference(&request_id, &image_reference);
+    if request.validate().is_err() {
+        return AttemptWorkResult {
+            outcome: ExecutorOutcome::Failed {
+                cause: "image.acquire rejected".to_string(),
+                residue: FailureResidue::None,
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::None,
+            proof: None,
+        };
+    }
+    let acquired_at = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_secs(),
+        Err(_) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: "image.acquire clock unavailable".to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+    };
+    let digest = if is_canonical_local_image_digest(&image_reference) {
+        image_reference
+    } else {
+        let registries = BTreeSet::from(["docker.io".to_string(), "ghcr.io".to_string()]);
+        let acquisition = match RegistryAcquisition::validate(
+            AcquisitionTrigger::AuthorizedAttempt,
+            &image_reference,
+            &registries,
+        ) {
+            Ok(acquisition) => acquisition,
+            Err(_) => {
+                return AttemptWorkResult {
+                    outcome: ExecutorOutcome::Failed {
+                        cause: "image.acquire rejected".to_string(),
+                        residue: FailureResidue::None,
+                        detail: None,
+                    },
+                    returns,
+                    residue: AttemptResidue::None,
+                    proof: None,
+                };
+            }
+        };
+        let staging_parent = deps.epoch_root.join("acquisitions");
+        let staged_dir = match StagedTempDir::create(&staging_parent, "acquire") {
+            Ok(dir) => dir,
+            Err(_) => {
+                return AttemptWorkResult {
+                    outcome: ExecutorOutcome::Failed {
+                        cause: "image.acquire staging unavailable".to_string(),
+                        residue: FailureResidue::None,
+                        detail: None,
+                    },
+                    returns,
+                    residue: AttemptResidue::None,
+                    proof: None,
+                };
+            }
+        };
+        let staging_path = staged_dir.path().to_path_buf();
+        let acquired = acquisition
+            .acquire_with_ctx(&grant.ctx, &staging_path, &deps.image_store, acquired_at)
+            .await;
+        let _ = handle.cleanup(staged_dir);
+        if let Err(reason) = grant.ctx.check() {
+            return image_abort_result("image.acquire", false, reason, returns);
+        }
+        match acquired {
+            Ok(digest) => digest,
+            Err(error) => {
+                let reason = error.report_effect_failure(&mut io::stderr().lock());
+                return AttemptWorkResult {
+                    outcome: ExecutorOutcome::Failed {
+                        cause: reason.to_string(),
+                        residue: FailureResidue::None,
+                        detail: None,
+                    },
+                    returns,
+                    residue: AttemptResidue::None,
+                    proof: None,
+                };
+            }
+        }
+    };
+
+    let backend_contacted = Arc::new(AtomicBool::new(false));
+    let contacted_for_issue = Arc::clone(&backend_contacted);
+    let store = deps.image_store.clone();
+    let backend = Arc::clone(&deps.image_backend);
+    let digest_for_import = digest.clone();
+    let ctx_for_import = grant.ctx.clone();
+    let disposition = match handle
+        .run_blocking("image.acquire.import", move || {
+            GuardedMutation::guarded::<std::sync::Mutex<crate::receipt_store::ReceiptStore>, _, _, _, _>(
+                &ctx_for_import,
+                None,
+                None,
+                |_ctx| ValidateDecision::Proceed(()),
+                move |ctx, ()| {
+                    match backend.import_attempt_image_with_ctx(
+                        &store,
+                        &digest_for_import,
+                        ctx,
+                        &contacted_for_issue,
+                    ) {
+                        Ok(_) => IssueResult::Proved {
+                            value: Ok(()),
+                            settlement: None,
+                        },
+                        Err(ImageBackendImportError::CancelledBeforeContact) => {
+                            IssueResult::Proved {
+                                value: Err(Err(ExecAbortReason::Cancelled)),
+                                settlement: None,
+                            }
+                        }
+                        Err(ImageBackendImportError::DeadlineBeforeContact) => {
+                            IssueResult::Proved {
+                                value: Err(Err(ExecAbortReason::DeadlineExceeded)),
+                                settlement: None,
+                            }
+                        }
+                        Err(ImageBackendImportError::EpochFailedBeforeContact) => {
+                            IssueResult::Proved {
+                                value: Err(Err(ExecAbortReason::EpochFailed)),
+                                settlement: None,
+                            }
+                        }
+                        Err(ImageBackendImportError::FailedBeforeContact) => IssueResult::Proved {
+                            value: Err(Ok("image.acquire import failed")),
+                            settlement: None,
+                        },
+                        Err(ImageBackendImportError::ImportAfterContact) => {
+                            if contacted_for_issue.load(Ordering::SeqCst) {
+                                IssueResult::Uncertain {
+                                    what: "image.acquire import failed after backend contact"
+                                        .to_string(),
+                                    inspection: "inspect_local_image_store".to_string(),
+                                }
+                            } else {
+                                IssueResult::Proved {
+                                    value: Err(Ok("image.acquire import failed")),
+                                    settlement: None,
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+        })
+        .await
+    {
+        Ok(disposition) => disposition,
+        Err(_) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Unknown {
+                    what: "image.acquire import task panicked".to_string(),
+                    inspection: "inspect_local_image_store".to_string(),
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::Unknown,
+                proof: None,
+            };
+        }
+    };
+    let contacted = backend_contacted.load(Ordering::SeqCst);
+    if let Err(reason) = grant.ctx.check() {
+        return image_abort_result("image.acquire", contacted, reason, returns);
+    }
+    match disposition.into_kind() {
+        DispositionKind::ProvedOutcome {
+            value: Some(Ok(())),
+            ..
+        } => {
+            let evidence = ImageEffectEvidence::new(request.request_id(), &digest);
+            if evidence.validate_result_identity(&request_id).is_err() {
+                return AttemptWorkResult {
+                    outcome: ExecutorOutcome::Failed {
+                        cause: "image.acquire result rejected".to_string(),
+                        residue: FailureResidue::None,
+                        detail: None,
+                    },
+                    returns,
+                    residue: AttemptResidue::None,
+                    proof: None,
+                };
+            }
+            AttemptWorkResult {
+                outcome: ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({ "digest": evidence.resulting_digest() }),
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            }
+        }
+        DispositionKind::ProvedOutcome {
+            value: Some(Err(Err(abort))),
+            ..
+        } => image_abort_result("image.acquire", false, abort, returns),
+        DispositionKind::ProvedOutcome {
+            value: Some(Err(Ok(cause))),
+            ..
+        } => AttemptWorkResult {
+            outcome: ExecutorOutcome::Failed {
+                cause: cause.to_string(),
+                residue: FailureResidue::None,
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::None,
+            proof: None,
+        },
+        DispositionKind::NoIssue {
+            abort: Some(reason),
+            ..
+        } => image_abort_result("image.acquire", false, reason, returns),
+        DispositionKind::NoIssue { cause, .. } => AttemptWorkResult {
+            outcome: ExecutorOutcome::Failed {
+                cause,
+                residue: FailureResidue::None,
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::None,
+            proof: None,
+        },
+        DispositionKind::PendingRecovery {
+            what, inspection, ..
+        } => AttemptWorkResult {
+            outcome: ExecutorOutcome::Unknown {
+                what,
+                inspection,
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::Unknown,
+            proof: None,
+        },
+        DispositionKind::EpochFault { reason } => AttemptWorkResult {
+            outcome: ExecutorOutcome::Unknown {
+                what: reason,
+                inspection: "epoch_replacement_required".to_string(),
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::Unknown,
+            proof: None,
+        },
+        DispositionKind::PartialWork { cause, cleanup_facts, .. } => AttemptWorkResult {
+            outcome: ExecutorOutcome::Failed {
+                cause,
+                residue: FailureResidue::Present,
+                detail: None,
+            },
+            returns: AttemptReturns {
+                cleanup_facts: Some(cleanup_facts),
+                ..returns
+            },
+            residue: AttemptResidue::Present,
+            proof: None,
+        },
+        DispositionKind::ProvedOutcome { value: None, .. } => AttemptWorkResult {
+            outcome: ExecutorOutcome::Unknown {
+                what: "image.acquire returned empty outcome".to_string(),
+                inspection: "inspect_local_image_store".to_string(),
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::Unknown,
+            proof: None,
+        },
+    }
+}
+
+/// Attempt worker for `image.build` matching frozen L0 `AttemptRuntime::spawn` shape (D2, D5, D6, D8).
+pub(crate) async fn run_image_build_attempt(
+    deps: ImageWorkerDeps,
+    grant: AttemptGrant,
+    loans: AttemptLoans,
+    handle: AttemptHandle,
+) -> AttemptWorkResult {
+    let returns = image_returns_from_loans(loans);
+    let (
+        context_ref,
+        context_digest,
+        dockerfile_digest,
+        dockerfile_byte_length,
+        arguments,
+        arguments_digest,
+        egress_grants,
+        layer_limit,
+        output_limit_bytes,
+        time_limit_seconds,
+    ) = match parse_image_spec(&grant.spec) {
+        Ok(HostImageObjectSpec::Build {
+            context_ref,
+            context_digest,
+            dockerfile_digest,
+            dockerfile_byte_length,
+            arguments,
+            arguments_digest,
+            egress: egress_grants,
+            layer_limit,
+            output_limit_bytes,
+            time_limit_seconds,
+        }) => (
+            context_ref,
+            context_digest,
+            dockerfile_digest,
+            dockerfile_byte_length,
+            arguments,
+            arguments_digest,
+            egress_grants,
+            layer_limit,
+            output_limit_bytes,
+            time_limit_seconds,
+        ),
+        Ok(_) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: "image.build worker received non-build spec".to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+        Err(reason) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: reason.to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+    };
+    if let Err(reason) = grant.ctx.check() {
+        return image_abort_result("image.build", false, reason, returns);
+    }
+    let Some(fetcher) = deps.build_input_fetcher.clone() else {
+        return AttemptWorkResult {
+            outcome: ExecutorOutcome::Failed {
+                cause: "image.build transport unavailable".to_string(),
+                residue: FailureResidue::None,
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::None,
+            proof: None,
+        };
+    };
+    let request_id = grant.key.object_id.clone();
+    let dockerfile = match fetcher
+        .fetch_build_input(
+            &grant.ctx,
+            &request_id,
+            &dockerfile_digest,
+            dockerfile_byte_length,
+        )
+        .await
+    {
+        Ok(content) => content,
+        Err(reason) => {
+            if let Err(abort) = grant.ctx.check() {
+                return image_abort_result("image.build", false, abort, returns);
+            }
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: reason.to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+    };
+    if let Err(reason) = grant.ctx.check() {
+        return image_abort_result("image.build", false, reason, returns);
+    }
+    let time_limit = Duration::from_secs(time_limit_seconds).min(grant.ctx.remaining());
+    let definition = BuildDefinition {
+        context_ref,
+        context_digest,
+        dockerfile,
+        arguments: arguments.into_iter().collect(),
+        egress_grants: egress_grants
+            .into_iter()
+            .map(|g| format!("{}:{}", g.host, g.port))
+            .collect(),
+        time_limit,
+        output_limit_bytes,
+        layer_limit,
+    };
+    if definition.context_ref != EMPTY_BUILD_CONTEXT_REF
+        || definition.context_digest != EMPTY_BUILD_CONTEXT_DIGEST
+    {
+        return AttemptWorkResult {
+            outcome: ExecutorOutcome::Failed {
+                cause: "image.build context rejected".to_string(),
+                residue: FailureResidue::None,
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::None,
+            proof: None,
+        };
+    }
+    let actual_dockerfile_digest = format!(
+        "sha256:{:x}",
+        Sha256::digest(definition.dockerfile.as_bytes())
+    );
+    let canonical_arguments = definition
+        .arguments
+        .iter()
+        .cloned()
+        .collect::<BTreeMap<_, _>>();
+    let Ok(canonical_bytes) = serde_json::to_vec(&canonical_arguments) else {
+        return AttemptWorkResult {
+            outcome: ExecutorOutcome::Failed {
+                cause: "image.build arguments rejected".to_string(),
+                residue: FailureResidue::None,
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::None,
+            proof: None,
+        };
+    };
+    let actual_arguments_digest = format!("sha256:{:x}", Sha256::digest(canonical_bytes));
+    if dockerfile_digest != actual_dockerfile_digest || arguments_digest != actual_arguments_digest
+    {
+        return AttemptWorkResult {
+            outcome: ExecutorOutcome::Failed {
+                cause: "image.build lineage rejected".to_string(),
+                residue: FailureResidue::None,
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::None,
+            proof: None,
+        };
+    }
+    let request = ImageEffectRequest::build(
+        &request_id,
+        &definition.context_digest,
+        &dockerfile_digest,
+        &arguments_digest,
+    );
+    if request.validate().is_err() {
+        return AttemptWorkResult {
+            outcome: ExecutorOutcome::Failed {
+                cause: "image.build rejected".to_string(),
+                residue: FailureResidue::None,
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::None,
+            proof: None,
+        };
+    }
+    let staged_parent = match StagedTempDir::create(&deps.run_root.join("acquisitions"), "build") {
+        Ok(dir) => dir,
+        Err(_) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: "image.build staging unavailable".to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+    };
+    let build_root = staged_parent.path().join("work");
+    let registries = BTreeSet::from(["docker.io".to_string(), "ghcr.io".to_string()]);
+    let plan = match BuildPlan::validate(
+        definition,
+        &registries,
+        deps.image_backend.docker_socket(),
+        &build_root,
+    ) {
+        Ok(plan) => plan,
+        Err(_) => {
+            let _ = handle.cleanup(staged_parent);
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: "image.build rejected".to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+    };
+    let acquired_at = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_secs(),
+        Err(_) => {
+            let _ = handle.cleanup(staged_parent);
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: "image.build clock unavailable".to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+    };
+
+    let mutated = Arc::new(AtomicBool::new(false));
+    let mutated_for_issue = Arc::clone(&mutated);
+    let store = deps.image_store.clone();
+    let backend = Arc::clone(&deps.image_backend);
+    let request_id_for_evidence = request_id.clone();
+    let ctx_for_build = grant.ctx.clone();
+    let disposition_res = handle
+        .run_blocking("image.build.execute", move || {
+            GuardedMutation::guarded::<std::sync::Mutex<crate::receipt_store::ReceiptStore>, _, _, _, _>(
+                &ctx_for_build,
+                None,
+                None,
+                |_ctx| ValidateDecision::Proceed(()),
+                move |ctx, ()| {
+                    let built = plan.execute_and_admit_with_ctx(
+                        ctx,
+                        &store,
+                        acquired_at,
+                        &mutated_for_issue,
+                        |digest, alias, content, cb_ctx, cb_mutated| {
+                            backend.bind_retained_parent_with_ctx(
+                                digest, alias, content, cb_ctx, cb_mutated,
+                            )
+                        },
+                    );
+                    let digest = match built {
+                        Ok(digest) => digest,
+                        Err(_) => {
+                            let did_mutate = mutated_for_issue.load(Ordering::SeqCst);
+                            if let Err(abort) = ctx.check() {
+                                if did_mutate {
+                                    return IssueResult::Uncertain {
+                                        what: match abort {
+                                            ExecAbortReason::Cancelled => {
+                                                "image.build cancelled during execution"
+                                            }
+                                            ExecAbortReason::DeadlineExceeded => {
+                                                "image.build deadline exceeded during execution"
+                                            }
+                                            ExecAbortReason::EpochFailed => {
+                                                "image.build epoch failed during execution"
+                                            }
+                                        }
+                                        .to_string(),
+                                        inspection: "inspect_local_image_store".to_string(),
+                                    };
+                                }
+                                return IssueResult::Proved {
+                                    value: Err(Err(abort)),
+                                    settlement: None,
+                                };
+                            }
+                            if did_mutate {
+                                return IssueResult::Uncertain {
+                                    what: "image.build failed".to_string(),
+                                    inspection: "inspect_local_image_store".to_string(),
+                                };
+                            }
+                            return IssueResult::Proved {
+                                value: Err(Ok("image.build failed")),
+                                settlement: None,
+                            };
+                        }
+                    };
+                    if backend
+                        .import_attempt_image_with_ctx(&store, &digest, ctx, &mutated_for_issue)
+                        .is_err()
+                    {
+                        let did_mutate = mutated_for_issue.load(Ordering::SeqCst);
+                        if did_mutate {
+                            return IssueResult::Uncertain {
+                                what: "image.build import failed".to_string(),
+                                inspection: "inspect_local_image_store".to_string(),
+                            };
+                        }
+                        return IssueResult::Proved {
+                            value: Err(Ok("image.build import failed")),
+                            settlement: None,
+                        };
+                    }
+                    let evidence = ImageEffectEvidence::new(&request_id_for_evidence, &digest);
+                    if evidence
+                        .validate_result_identity(&request_id_for_evidence)
+                        .is_err()
+                    {
+                        return IssueResult::Proved {
+                            value: Err(Ok("image.build result rejected")),
+                            settlement: None,
+                        };
+                    }
+                    IssueResult::Proved {
+                        value: Ok(evidence.resulting_digest().to_string()),
+                        settlement: None,
+                    }
+                },
+            )
+        })
+        .await;
+    let _ = handle.cleanup(staged_parent);
+    let disposition = match disposition_res {
+        Ok(disposition) => disposition,
+        Err(_) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Unknown {
+                    what: "image build worker task panicked".to_string(),
+                    inspection: "inspect_local_image_store".to_string(),
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::Unknown,
+                proof: None,
+            };
+        }
+    };
+    let did_mutate = mutated.load(Ordering::SeqCst);
+    if let Err(reason) = grant.ctx.check() {
+        return image_abort_result("image.build", did_mutate, reason, returns);
+    }
+    match disposition.into_kind() {
+        DispositionKind::ProvedOutcome {
+            value: Some(Ok(digest)),
+            ..
+        } => AttemptWorkResult {
+            outcome: ExecutorOutcome::Succeeded {
+                result: serde_json::json!({ "digest": digest }),
+            },
+            returns,
+            residue: AttemptResidue::None,
+            proof: None,
+        },
+        DispositionKind::ProvedOutcome {
+            value: Some(Err(Err(abort))),
+            ..
+        } => image_abort_result("image.build", did_mutate, abort, returns),
+        DispositionKind::ProvedOutcome {
+            value: Some(Err(Ok(cause))),
+            ..
+        } => {
+            if did_mutate {
+                AttemptWorkResult {
+                    outcome: ExecutorOutcome::Unknown {
+                        what: cause.to_string(),
+                        inspection: "inspect_local_image_store".to_string(),
+                        detail: None,
+                    },
+                    returns,
+                    residue: AttemptResidue::Unknown,
+                    proof: None,
+                }
+            } else {
+                AttemptWorkResult {
+                    outcome: ExecutorOutcome::Failed {
+                        cause: cause.to_string(),
+                        residue: FailureResidue::None,
+                        detail: None,
+                    },
+                    returns,
+                    residue: AttemptResidue::None,
+                    proof: None,
+                }
+            }
+        }
+        DispositionKind::NoIssue {
+            abort: Some(reason),
+            ..
+        } => image_abort_result("image.build", false, reason, returns),
+        DispositionKind::NoIssue { cause, .. } => AttemptWorkResult {
+            outcome: ExecutorOutcome::Failed {
+                cause,
+                residue: FailureResidue::None,
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::None,
+            proof: None,
+        },
+        DispositionKind::PendingRecovery {
+            what, inspection, ..
+        } => AttemptWorkResult {
+            outcome: ExecutorOutcome::Unknown {
+                what,
+                inspection,
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::Unknown,
+            proof: None,
+        },
+        DispositionKind::EpochFault { reason } => AttemptWorkResult {
+            outcome: ExecutorOutcome::Unknown {
+                what: reason,
+                inspection: "epoch_replacement_required".to_string(),
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::Unknown,
+            proof: None,
+        },
+        DispositionKind::PartialWork { cause, cleanup_facts, .. } => AttemptWorkResult {
+            outcome: ExecutorOutcome::Failed {
+                cause,
+                residue: FailureResidue::Present,
+                detail: None,
+            },
+            returns: AttemptReturns {
+                cleanup_facts: Some(cleanup_facts),
+                ..returns
+            },
+            residue: AttemptResidue::Present,
+            proof: None,
+        },
+        DispositionKind::ProvedOutcome { value: None, .. } => AttemptWorkResult {
+            outcome: ExecutorOutcome::Unknown {
+                what: "image.build returned empty outcome".to_string(),
+                inspection: "inspect_local_image_store".to_string(),
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::Unknown,
+            proof: None,
+        },
+    }
+}
+
+/// Attempt worker for `image.inspect` matching frozen L0 `AttemptRuntime::spawn` shape (D2, D5).
+pub(crate) async fn run_image_inspect_attempt(
+    deps: ImageWorkerDeps,
+    grant: AttemptGrant,
+    loans: AttemptLoans,
+    handle: AttemptHandle,
+) -> AttemptWorkResult {
+    let returns = image_returns_from_loans(loans);
+    let image_digest = match parse_image_spec(&grant.spec) {
+        Ok(HostImageObjectSpec::Inspect { image_digest }) => image_digest,
+        Ok(_) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: "image.inspect worker received non-inspect spec".to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+        Err(reason) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: reason.to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+    };
+    if let Err(reason) = grant.ctx.check() {
+        return image_abort_result("image.inspect", false, reason, returns);
+    }
+    let volumes = deps.persistent_volumes;
+    let ctx_for_inspect = grant.ctx.clone();
+    let inspected = match handle
+        .run_blocking("image.inspect", move || {
+            volumes.inspect_image_with_ctx(&image_digest, &ctx_for_inspect)
+        })
+        .await
+    {
+        Ok(inspected) => inspected,
+        Err(_) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: "image inspect worker task panicked".to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+    };
+    if let Err(reason) = grant.ctx.check() {
+        return image_abort_result("image.inspect", false, reason, returns);
+    }
+    match inspected {
+        Ok(layout) => AttemptWorkResult {
+            outcome: ExecutorOutcome::Succeeded {
+                result: layout.result_json(),
+            },
+            returns,
+            residue: AttemptResidue::None,
+            proof: None,
+        },
+        Err(reason) => AttemptWorkResult {
+            outcome: ExecutorOutcome::Failed {
+                cause: reason.to_string(),
+                residue: FailureResidue::None,
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::None,
+            proof: None,
+        },
+    }
+}
+
+/// Unified dispatcher for image objects (`image.acquire` / `image.build` / `image.inspect`).
+pub(crate) async fn run_image_attempt(
+    deps: ImageWorkerDeps,
+    grant: AttemptGrant,
+    loans: AttemptLoans,
+    handle: AttemptHandle,
+) -> AttemptWorkResult {
+    match parse_image_spec(&grant.spec) {
+        Ok(HostImageObjectSpec::Acquire { .. }) => {
+            run_image_acquire_attempt(deps, grant, loans, handle).await
+        }
+        Ok(HostImageObjectSpec::Build { .. }) => {
+            run_image_build_attempt(deps, grant, loans, handle).await
+        }
+        Ok(HostImageObjectSpec::Inspect { .. }) => {
+            run_image_inspect_attempt(deps, grant, loans, handle).await
+        }
+        Err(reason) => AttemptWorkResult {
+            outcome: ExecutorOutcome::Failed {
+                cause: reason.to_string(),
+                residue: FailureResidue::None,
+                detail: None,
+            },
+            returns: image_returns_from_loans(loans),
+            residue: AttemptResidue::None,
+            proof: None,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -4963,8 +5997,8 @@ mod tests {
         );
         let source = include_str!("image_acquisition.rs");
         let probe_source = source
-            .split_once("pub fn probe(")
-            .expect("BuildCapabilities probe source")
+            .split_once("pub(crate) fn probe_with_ctx(")
+            .expect("BuildCapabilities probe_with_ctx source")
             .1
             .split_once("/// Direct, fixed Buildx execution plan")
             .expect("end of BuildCapabilities implementation")
@@ -4978,11 +6012,11 @@ mod tests {
             "both Buildx capability commands must remove inherited builder selection"
         );
         let execute_source = source
-            .split_once("pub fn execute<F>(")
-            .expect("BuildPlan execute source")
+            .split_once("pub(crate) fn execute_with_ctx<F>(")
+            .expect("BuildPlan execute_with_ctx source")
             .1
-            .split_once("pub fn execute_and_admit(")
-            .expect("end of BuildPlan execute")
+            .split_once("fn prepare_build_args_with_ctx<F>(")
+            .expect("end of BuildPlan execute_with_ctx")
             .0;
         assert!(execute_source.contains(".envs(self.env.iter().cloned())"));
         assert!(
@@ -5731,12 +6765,9 @@ mod tests {
         let output = root.join("capability-output");
         let mut command = std::process::Command::new("/usr/bin/touch");
         command.arg(&canary);
+        let expired = super::ExecDeadline::from_std_deadline(Instant::now() - Duration::from_millis(1));
         assert_eq!(
-            super::bounded_command_output(
-                &mut command,
-                &output,
-                Instant::now() - Duration::from_millis(1),
-            ),
+            super::bounded_command_output_with_deadline(&mut command, &output, &expired),
             Err(AcquisitionError::UnsupportedBuildCapability)
         );
         assert!(!canary.exists(), "expired deadline started a child");
@@ -5929,20 +6960,39 @@ mod tests {
                 .validate()
                 .is_err()
         );
-        let coordinator = include_str!("epoch_coordinator.rs")
-            .split_once("\n#[cfg(test)]\nmod tests")
-            .expect("coordinator production section")
-            .0;
-        for owner in [
-            "RegistryAcquisition::validate",
-            "BuildPlan::validate",
-            "execute_and_admit",
-        ] {
-            assert!(
-                coordinator.contains(owner),
-                "missing image effect owner {owner}"
-            );
-        }
+        // Behavior check replacing legacy epoch_coordinator source-text check:
+        // image workers validate reference/build specs via RegistryAcquisition::validate and
+        // BuildPlan::validate before any external contact.
+        let registries = BTreeSet::from(["docker.io".to_string(), "ghcr.io".to_string()]);
+        assert!(
+            RegistryAcquisition::validate(
+                AcquisitionTrigger::AuthorizedAttempt,
+                "ghcr.io/openkit/worker:latest",
+                &registries,
+            )
+            .is_err()
+        );
+        assert!(
+            BuildPlan::validate(
+                BuildDefinition {
+                    context_ref: "build-context://not-empty/v1".into(),
+                    context_digest: super::EMPTY_BUILD_CONTEXT_DIGEST.into(),
+                    dockerfile: format!(
+                        "FROM ghcr.io/openkit/worker@{}\n",
+                        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    ),
+                    arguments: Vec::new(),
+                    egress_grants: BTreeSet::new(),
+                    time_limit: Duration::from_secs(60),
+                    output_limit_bytes: 1024 * 1024,
+                    layer_limit: 8,
+                },
+                &registries,
+                Path::new("/tmp/docker.sock"),
+                Path::new("/tmp/build-root"),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -7006,5 +8056,316 @@ mod tests {
             .expect_err("expired ExecCtx must fail build before spawning");
         assert_eq!(err, AcquisitionError::Backend);
         assert!(!mutated.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    struct FakeImageBackend {
+        socket: PathBuf,
+        import_result: std::sync::Mutex<
+            Box<
+                dyn FnMut(
+                        &super::ExecCtx,
+                        &std::sync::atomic::AtomicBool,
+                    ) -> Result<
+                        super::ImageBackendImportOutcome,
+                        super::ImageBackendImportError,
+                    > + Send,
+            >,
+        >,
+    }
+
+    impl FakeImageBackend {
+        fn new(
+            socket: PathBuf,
+            import_fn: impl FnMut(
+                    &super::ExecCtx,
+                    &std::sync::atomic::AtomicBool,
+                ) -> Result<
+                    super::ImageBackendImportOutcome,
+                    super::ImageBackendImportError,
+                > + Send
+                + 'static,
+        ) -> Self {
+            Self {
+                socket,
+                import_result: std::sync::Mutex::new(Box::new(import_fn)),
+            }
+        }
+    }
+
+    impl super::ImageBackendOps for FakeImageBackend {
+        fn docker_socket(&self) -> &Path {
+            &self.socket
+        }
+
+        fn import_attempt_image_with_ctx(
+            &self,
+            _store: &ImageStore,
+            _digest: &str,
+            ctx: &super::ExecCtx,
+            backend_contacted: &std::sync::atomic::AtomicBool,
+        ) -> Result<super::ImageBackendImportOutcome, super::ImageBackendImportError> {
+            (self.import_result.lock().unwrap())(ctx, backend_contacted)
+        }
+
+        fn bind_retained_parent_with_ctx(
+            &self,
+            _digest: &str,
+            _alias: &str,
+            _content: File,
+            _ctx: &super::ExecCtx,
+            _mutated: &std::sync::atomic::AtomicBool,
+        ) -> Result<(), AcquisitionError> {
+            Ok(())
+        }
+    }
+
+    struct FakeBuildFetcher(Result<String, &'static str>);
+
+    impl super::BuildInputFetcher for FakeBuildFetcher {
+        fn fetch_build_input<'a>(
+            &'a self,
+            _ctx: &'a super::ExecCtx,
+            _object_id: &'a str,
+            _dockerfile_digest: &'a str,
+            _dockerfile_byte_length: u64,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, &'static str>> + Send + 'a>> {
+            let res = self.0.clone();
+            Box::pin(async move { res })
+        }
+    }
+
+    fn test_image_grant(
+        object_id: &str,
+        attempt: u64,
+        spec: serde_json::Value,
+    ) -> (
+        crate::host_control::AttemptGrant,
+        crate::exec_ctx::AttemptCancelHandle,
+    ) {
+        use std::sync::Arc;
+        use crate::exec_ctx::{EpochCancelToken, ExecCtx, OwnerBudget, SystemClock};
+        use crate::host_control::{AttemptGrant, AttemptId, AttemptKey, AttemptOp};
+        use crate::object_contract::HostObjectKind;
+
+        let clock: Arc<dyn crate::exec_ctx::Clock> = Arc::new(SystemClock::new());
+        let epoch = EpochCancelToken::new();
+        let now = clock.now();
+        let budget = OwnerBudget::new(5_000, None, None);
+        let deadline_at = budget.deadline_from(now);
+        let cancel = crate::exec_ctx::AttemptCancelHandle::new();
+        let attempt_id = AttemptId::for_test(attempt);
+        let ctx = ExecCtx::bind(attempt_id, budget, now, clock, cancel.clone(), epoch);
+        let grant = AttemptGrant {
+            key: AttemptKey::new(object_id, attempt_id),
+            kind: HostObjectKind::Image,
+            op: AttemptOp::StartObject,
+            spec,
+            budget,
+            admitted_at: now,
+            deadline_at,
+            ctx,
+            sandbox_facts: None,
+        };
+        (grant, cancel)
+    }
+
+    #[tokio::test]
+    async fn l4b_image_acquire_worker_local_hit_and_post_contact_unknown() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use crate::attempt_runtime::{AttemptRuntime, LaneConfig, SpawnOutcome};
+        use crate::host_control::{AttemptLoans, AttemptResidue};
+        use crate::host_kernel::ExecutorOutcome;
+        use crate::persistent_volume::PersistentVolumeStore;
+
+        let root = test_root("l4b-image-acquire-worker");
+        let _cleanup = remove_test_root(root.clone());
+        let store = open_store(&root);
+        let local_digest = digest(b"l4b-local-image");
+        let (runtime, mut exit_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
+
+        // 1. Local digest succeeds through fake backend.
+        let deps_ok = super::ImageWorkerDeps {
+            image_store: store.clone(),
+            image_backend: Arc::new(FakeImageBackend::new(
+                root.join("docker.sock"),
+                |_ctx, contacted| {
+                    contacted.store(true, Ordering::SeqCst);
+                    Ok(super::ImageBackendImportOutcome::Imported)
+                },
+            )),
+            persistent_volumes: PersistentVolumeStore::open_for_test(
+                root.join("volumes"),
+                root.join("docker.sock"),
+            ),
+            epoch_root: root.join("epoch"),
+            run_root: root.join("run"),
+            build_input_fetcher: None,
+        };
+        let (grant_ok, _cancel) = test_image_grant(
+            "img-acquire-1",
+            1,
+            serde_json::json!({
+                "operation": "acquire",
+                "imageReference": local_digest
+            }),
+        );
+        assert!(matches!(
+            runtime.spawn(grant_ok, AttemptLoans::default(), move |g, l, h| {
+                super::run_image_acquire_attempt(deps_ok, g, l, h)
+            }),
+            SpawnOutcome::Registered { .. }
+        ));
+        let notice = exit_rx.recv().await.expect("exit notice");
+        assert!(matches!(
+            notice.outcome,
+            ExecutorOutcome::Succeeded { ref result } if result["digest"] == local_digest
+        ));
+        assert_eq!(notice.residue, AttemptResidue::None);
+
+        // 2. Failure after backend contact reports Unknown with AttemptResidue::Unknown.
+        let deps_unknown = super::ImageWorkerDeps {
+            image_store: store.clone(),
+            image_backend: Arc::new(FakeImageBackend::new(
+                root.join("docker.sock"),
+                |_ctx, contacted| {
+                    contacted.store(true, Ordering::SeqCst);
+                    Err(super::ImageBackendImportError::ImportAfterContact)
+                },
+            )),
+            persistent_volumes: PersistentVolumeStore::open_for_test(
+                root.join("volumes"),
+                root.join("docker.sock"),
+            ),
+            epoch_root: root.join("epoch"),
+            run_root: root.join("run"),
+            build_input_fetcher: None,
+        };
+        let (grant_unk, _cancel2) = test_image_grant(
+            "img-acquire-2",
+            2,
+            serde_json::json!({
+                "operation": "acquire",
+                "imageReference": local_digest
+            }),
+        );
+        assert!(matches!(
+            runtime.spawn(grant_unk, AttemptLoans::default(), move |g, l, h| {
+                super::run_image_acquire_attempt(deps_unknown, g, l, h)
+            }),
+            SpawnOutcome::Registered { .. }
+        ));
+        let notice_unk = exit_rx.recv().await.expect("exit notice");
+        assert!(matches!(
+            notice_unk.outcome,
+            ExecutorOutcome::Unknown { ref inspection, .. } if inspection == "inspect_local_image_store"
+        ));
+        assert_eq!(notice_unk.residue, AttemptResidue::Unknown);
+    }
+
+    #[tokio::test]
+    async fn l4b_image_build_and_inspect_workers_refuse_pre_contact_without_residue() {
+        use std::sync::Arc;
+        use crate::attempt_runtime::{AttemptRuntime, LaneConfig, SpawnOutcome};
+        use crate::host_control::{AttemptLoans, AttemptResidue};
+        use crate::host_kernel::ExecutorOutcome;
+        use crate::object_contract::FailureResidue;
+        use crate::persistent_volume::PersistentVolumeStore;
+
+        let root = test_root("l4b-image-build-inspect");
+        let _cleanup = remove_test_root(root.clone());
+        let store = open_store(&root);
+        let (runtime, mut exit_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
+
+        // Pre-contact lineage mismatch in image.build returns Failed(None) with zero backend calls.
+        let dockerfile = format!("FROM docker.io/openkit/base@{}\n", digest(b"parent"));
+        let deps_build = super::ImageWorkerDeps {
+            image_store: store.clone(),
+            image_backend: Arc::new(FakeImageBackend::new(
+                root.join("docker.sock"),
+                |_ctx, _contacted| panic!("backend must not be contacted on lineage mismatch"),
+            )),
+            persistent_volumes: PersistentVolumeStore::open_for_test(
+                root.join("volumes"),
+                root.join("docker.sock"),
+            ),
+            epoch_root: root.join("epoch"),
+            run_root: root.join("run"),
+            build_input_fetcher: Some(Arc::new(FakeBuildFetcher(Ok(dockerfile.clone())))),
+        };
+        let (grant_build, _cancel) = test_image_grant(
+            "img-build-bad-digest",
+            1,
+            serde_json::json!({
+                "operation": "build",
+                "contextRef": super::EMPTY_BUILD_CONTEXT_REF,
+                "contextDigest": super::EMPTY_BUILD_CONTEXT_DIGEST,
+                "dockerfileDigest": digest(b"wrong-dockerfile-digest"),
+                "dockerfileByteLength": dockerfile.len(),
+                "arguments": {},
+                "argumentsDigest": digest(b"{}"),
+                "egress": [],
+                "layerLimit": 8,
+                "outputLimitBytes": 1024 * 1024,
+                "timeLimitSeconds": 60
+            }),
+        );
+        assert!(matches!(
+            runtime.spawn(grant_build, AttemptLoans::default(), move |g, l, h| {
+                super::run_image_build_attempt(deps_build, g, l, h)
+            }),
+            SpawnOutcome::Registered { .. }
+        ));
+        let notice = exit_rx.recv().await.expect("exit notice");
+        assert!(matches!(
+            notice.outcome,
+            ExecutorOutcome::Failed {
+                ref cause,
+                residue: FailureResidue::None,
+                ..
+            } if cause == "image.build lineage rejected"
+        ));
+        assert_eq!(notice.residue, AttemptResidue::None);
+
+        // Pre-cancelled image.inspect returns Failed(None) immediately.
+        let deps_inspect = super::ImageWorkerDeps {
+            image_store: store,
+            image_backend: Arc::new(FakeImageBackend::new(
+                root.join("docker.sock"),
+                |_ctx, _contacted| Ok(super::ImageBackendImportOutcome::AlreadyPresent),
+            )),
+            persistent_volumes: PersistentVolumeStore::open_for_test(
+                root.join("volumes"),
+                root.join("docker.sock"),
+            ),
+            epoch_root: root.join("epoch"),
+            run_root: root.join("run"),
+            build_input_fetcher: None,
+        };
+        let (grant_inspect, cancel_inspect) = test_image_grant(
+            "img-inspect-cancel",
+            2,
+            serde_json::json!({
+                "operation": "inspect",
+                "imageDigest": digest(b"inspect-target")
+            }),
+        );
+        cancel_inspect.cancel();
+        assert!(matches!(
+            runtime.spawn(grant_inspect, AttemptLoans::default(), move |g, l, h| {
+                super::run_image_inspect_attempt(deps_inspect, g, l, h)
+            }),
+            SpawnOutcome::Registered { .. }
+        ));
+        let notice_inspect = exit_rx.recv().await.expect("exit notice");
+        assert!(matches!(
+            notice_inspect.outcome,
+            ExecutorOutcome::Failed {
+                ref cause,
+                residue: FailureResidue::None,
+                ..
+            } if cause == "cancelled"
+        ));
+        assert_eq!(notice_inspect.residue, AttemptResidue::None);
     }
 }

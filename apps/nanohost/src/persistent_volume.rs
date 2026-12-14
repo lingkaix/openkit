@@ -7,15 +7,25 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::thread::{self, sleep};
+use std::thread::sleep;
 use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+use crate::attempt_runtime::{AttemptHandle, AttemptWorkResult};
+use crate::exec_ctx::{ExecAbortReason, ExecCtx};
+#[cfg(test)]
+use crate::exec_ctx::ExecDeadline;
+use crate::guarded_mutation::{DispositionKind, GuardedMutation, IssueResult, ValidateDecision};
+use crate::host_control::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
+use crate::host_kernel::ExecutorOutcome;
+use crate::object_contract::{FailureResidue, HostStorageOperation, parse_storage_spec};
 
 /// Fixed execution-host root retained independently of Runtime Epoch roots.
 pub const PERSISTENT_VOLUME_ROOT: &str = "/var/lib/openkit/nanohost-work";
@@ -216,6 +226,13 @@ impl PersistentVolumeStore {
         Self::open_at(PathBuf::from(PERSISTENT_VOLUME_ROOT), docker_socket, 0)
     }
 
+    /// Test-only constructor bound to the current process UID.
+    #[cfg(test)]
+    pub(crate) fn open_for_test(root: PathBuf, docker_socket: PathBuf) -> Self {
+        Self::open_at(root, docker_socket, unsafe { libc::geteuid() })
+            .expect("open test persistent volume store")
+    }
+
     fn open_at(
         root: PathBuf,
         docker_socket: PathBuf,
@@ -358,7 +375,22 @@ impl PersistentVolumeStore {
         })
     }
 
+    /// Reads one exact locally installed image without acquisition or build, bounded by `ExecCtx` (D5).
+    pub(crate) fn inspect_image_with_ctx(
+        &self,
+        digest: &str,
+        ctx: &ExecCtx,
+    ) -> Result<ImageStorageLayout, &'static str> {
+        validate_digest(digest)?;
+        let output = self.docker_output_with_ctx(
+            &["image", "inspect", "--format", "{{json .}}", digest],
+            ctx,
+        )?;
+        parse_image_inspect(digest, &output)
+    }
+
     /// Reads one exact locally installed image without acquisition or build, bounded by `ExecutionContext` (C7, A10).
+    // L4-DELETE: replace callers with `inspect_image_with_ctx`.
     pub(crate) fn inspect_image_before(
         &self,
         digest: &str,
@@ -372,7 +404,144 @@ impl PersistentVolumeStore {
         parse_image_inspect(digest, &output)
     }
 
+    /// Initializes only new targets, records attachment, and returns fixed mounts, bounded by `ExecCtx` (D5).
+    #[allow(dead_code)]
+    pub(crate) fn attach_with_ctx(
+        &mut self,
+        sandbox_id: &str,
+        request: &StorageAttachmentRequest,
+        layout: &ImageStorageLayout,
+        ctx: &ExecCtx,
+        mut on_first_mutation: impl FnMut() -> Result<(), &'static str>,
+    ) -> Result<Vec<StorageMount>, &'static str> {
+        ctx.check().map_err(|_| "persistent storage attach aborted")?;
+        validate_attachment_request(sandbox_id, request, layout)?;
+        verify_private_directory(&self.root, self.owner_uid)
+            .map_err(|_| "persistent volume root identity invalid")?;
+        let association = self.association_path(&request.storage_ref);
+        if path_present_nofollow(&self.purging_path(&request.storage_ref))
+            .map_err(|_| "persistent storage purge lookup unavailable")?
+        {
+            return Err("persistent storage purge outcome unknown");
+        }
+        let previous = path_present_nofollow(&association)
+            .map_err(|_| "persistent storage association lookup unavailable")?
+            .then(|| self.read_metadata(&association))
+            .transpose()?;
+        let (available_bytes, _) = filesystem_capacity(&self.root)
+            .map_err(|_| "persistent storage capacity unavailable")?;
+        if available_bytes == 0 {
+            return Err("persistent storage capacity unavailable");
+        }
+        if let Some(metadata) = &previous {
+            if metadata.storage_ref != request.storage_ref
+                || metadata.scope_digest != request.scope_digest
+                || metadata.uid != layout.uid
+                || metadata.gid != layout.gid
+                || metadata.family != layout.family
+                || metadata.version != layout.version
+                || metadata.os != layout.os
+                || metadata.architecture != layout.architecture
+                || metadata.state == "unknown"
+                || (metadata.attachment.is_none()
+                    && request.attachment_generation <= metadata.attachment_generation)
+                || metadata.attachment.as_ref().is_some_and(|attachment| {
+                    attachment.generation != request.attachment_generation
+                        || attachment.sandbox_id != sandbox_id
+                        || metadata.layout_digest != request.layout_digest
+                })
+            {
+                return Err("persistent storage identity conflict");
+            }
+            for target in &metadata.targets {
+                if !target.initialized {
+                    return Err("persistent storage initialization incomplete");
+                }
+                verify_volume_directory(
+                    &self.volume_path(&association, &target.volume_ref),
+                    metadata.uid,
+                    metadata.gid,
+                )
+                .map_err(|_| "persistent storage target unavailable")?;
+            }
+            if request.targets.iter().any(|binding| {
+                metadata.targets.iter().any(|stored| {
+                    (stored.target == binding.target) != (stored.volume_ref == binding.volume_ref)
+                })
+            }) {
+                return Err("persistent storage target identity conflict");
+            }
+        }
+        ctx.check().map_err(|_| "persistent storage attach aborted")?;
+        on_first_mutation()?;
+        let mut metadata = match previous {
+            Some(metadata) => metadata,
+            None => self.create_association(&association, request, layout)?,
+        };
+        metadata.layout_digest = request.layout_digest.clone();
+        metadata.attachment_generation = request.attachment_generation;
+        for binding in &request.targets {
+            if metadata
+                .targets
+                .iter()
+                .any(|stored| stored.target == binding.target)
+            {
+                continue;
+            }
+            ctx.check()
+                .map_err(|_| "persistent storage seed cleanup uncertain")?;
+            metadata.state = "initializing".to_string();
+            metadata.targets.push(StoredTarget {
+                extensions: serde_json::Map::new(),
+                target: binding.target.clone(),
+                volume_ref: binding.volume_ref.clone(),
+                initialized: false,
+            });
+            metadata
+                .targets
+                .sort_by(|left, right| left.target.cmp(&right.target));
+            self.write_metadata(&association, &metadata)?;
+            self.seed_target_with_ctx(
+                &association,
+                &layout.digest,
+                binding,
+                layout.uid,
+                layout.gid,
+                ctx,
+            )?;
+            metadata
+                .targets
+                .iter_mut()
+                .find(|stored| stored.target == binding.target)
+                .expect("new target retained")
+                .initialized = true;
+            self.write_metadata(&association, &metadata)?;
+        }
+        metadata.state = "attached".to_string();
+        metadata.attachment = Some(StoredAttachment {
+            extensions: metadata
+                .attachment
+                .as_ref()
+                .map_or_else(serde_json::Map::new, |attachment| {
+                    attachment.extensions.clone()
+                }),
+            generation: request.attachment_generation,
+            sandbox_id: sandbox_id.to_owned(),
+        });
+        self.write_metadata(&association, &metadata)?;
+        Ok(request
+            .targets
+            .iter()
+            .map(|binding| StorageMount {
+                source: self.volume_path(&association, &binding.volume_ref),
+                target: binding.target.clone(),
+                credential: None,
+            })
+            .collect())
+    }
+
     /// Initializes only new targets, records attachment, and returns fixed mounts, bounded by `ExecutionContext` (C7, A3, A10).
+    // L4-DELETE: replace callers with `attach_with_ctx`.
     pub(crate) fn attach_before(
         &mut self,
         sandbox_id: &str,
@@ -953,7 +1122,19 @@ impl PersistentVolumeStore {
         self.inspect_result(storage_ref, state, Some(&metadata))
     }
 
+    /// Purges one exact detached association bounded by `ExecCtx` contact-point checks before rename and deletion (D5, D9).
+    #[allow(dead_code)]
+    pub(crate) fn purge_with_ctx(
+        &mut self,
+        storage_ref: &str,
+        expected_generation: u64,
+        ctx: &ExecCtx,
+    ) -> Result<Value, (ExecAbortReason, bool)> {
+        self.purge_with_permit(storage_ref, expected_generation, || ctx.check())
+    }
+
     /// Purges one exact detached association with contact-point permits before rename and deletion (C7, A3).
+    // L4-DELETE: replace legacy callers with `purge_with_ctx`.
     pub(crate) fn purge_with_permit<E>(
         &mut self,
         storage_ref: &str,
@@ -1268,6 +1449,82 @@ impl PersistentVolumeStore {
         Ok(())
     }
 
+    #[allow(dead_code)]
+    fn seed_target_with_ctx(
+        &self,
+        association: &Path,
+        image_digest: &str,
+        binding: &StorageTargetBinding,
+        uid: u32,
+        gid: u32,
+        ctx: &ExecCtx,
+    ) -> Result<(), &'static str> {
+        ctx.check()
+            .map_err(|_| "persistent storage seed cleanup uncertain")?;
+        let key = component_key(&binding.volume_ref);
+        let staging = association.join(format!(".seed-{key}"));
+        if path_exists_nofollow(&staging) {
+            return Err("persistent storage initialization incomplete");
+        }
+        // No request has been issued, so a missing daemon has no seed to join.
+        if !self
+            .docker_socket
+            .try_exists()
+            .map_err(|_| "persistent storage seed container failed")?
+        {
+            return Err("persistent storage seed container failed");
+        }
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&staging)
+            .map_err(|_| "persistent storage staging unavailable")?;
+        let seed_identity = format!("{}:{}", association.display(), binding.volume_ref);
+        let container = format!("openkit-seed-{}", &component_key(&seed_identity)[..24]);
+        if self
+            .docker_status_with_ctx(
+                &[
+                    "create",
+                    "--pull=never",
+                    "--network=none",
+                    "--read-only",
+                    "--name",
+                    &container,
+                    image_digest,
+                ],
+                ctx,
+            )
+            .is_err()
+        {
+            let _ = self.docker_status_with_ctx(&["rm", "--volumes", &container], ctx);
+            let _ = fs::remove_dir_all(&staging);
+            return Err("persistent storage seed cleanup uncertain");
+        }
+        let copied = self.docker_extract_seed_with_ctx(&container, &binding.target, &staging, ctx);
+        let removed = self.docker_status_with_ctx(&["rm", "--volumes", &container], ctx);
+        let root_mode = settle_seed_copy(copied, removed, &staging)?;
+        if validate_seed_tree(&staging).is_err() {
+            fs::remove_dir_all(&staging)
+                .map_err(|_| "persistent storage seed cleanup uncertain")?;
+            return Err("persistent storage seed rejected");
+        }
+        if finalize_seed_root(&staging, uid, gid, root_mode).is_err() {
+            fs::remove_dir_all(&staging)
+                .map_err(|_| "persistent storage seed cleanup uncertain")?;
+            return Err("persistent storage finalization failed");
+        }
+        let volume = association.join("volumes").join(key);
+        if fs::rename(&staging, &volume).is_err() {
+            fs::remove_dir_all(&staging)
+                .map_err(|_| "persistent storage seed cleanup uncertain")?;
+            return Err("persistent storage publication failed");
+        }
+        File::open(association.join("volumes"))
+            .and_then(|directory| directory.sync_all())
+            .map_err(|_| "persistent storage publication failed")?;
+        Ok(())
+    }
+
+    // L4-DELETE: replace callers with `seed_target_with_ctx`.
     fn seed_target_before(
         &self,
         association: &Path,
@@ -1447,6 +1704,116 @@ impl PersistentVolumeStore {
         })
     }
 
+    #[allow(dead_code)]
+    fn docker_status_with_ctx(
+        &self,
+        arguments: &[&str],
+        ctx: &ExecCtx,
+    ) -> Result<(), &'static str> {
+        ctx.check().map_err(|_| "private Docker command aborted")?;
+        let child = self
+            .docker_command()
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .process_group(0)
+            .spawn()
+            .map_err(|_| "private Docker command failed")?;
+        let registered = ctx
+            .register_child(child, true)
+            .map_err(|_| "private Docker command aborted")?;
+        let status = registered
+            .wait_blocking()
+            .map_err(|_| "private Docker command aborted")?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("private Docker command failed")
+        }
+    }
+
+    fn docker_output_with_ctx(
+        &self,
+        arguments: &[&str],
+        ctx: &ExecCtx,
+    ) -> Result<Vec<u8>, &'static str> {
+        ctx.check()
+            .map_err(|_| "private Docker inspection aborted")?;
+        let mut child = self
+            .docker_command()
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .process_group(0)
+            .spawn()
+            .map_err(|_| "private Docker inspection failed")?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or("private Docker inspection failed")?;
+        let registered = ctx
+            .register_child(child, true)
+            .map_err(|_| "private Docker inspection aborted")?;
+        let reader = NonBlockingPipeReader::new(stdout, || {
+            ctx.check().map_err(|_| ())?;
+            Ok(ctx.remaining())
+        })
+        .map_err(|_| "private Docker inspection failed")?;
+        let output = read_bounded(reader, MAX_DOCKER_INSPECT_BYTES);
+        let status = registered
+            .wait_blocking()
+            .map_err(|_| "private Docker inspection failed")?;
+        if !status.success() {
+            return Err("private Docker inspection failed");
+        }
+        output.map_err(|_| "private Docker inspection failed")
+    }
+
+    #[allow(dead_code)]
+    fn docker_extract_seed_with_ctx(
+        &self,
+        container: &str,
+        target: &str,
+        staging: &Path,
+        ctx: &ExecCtx,
+    ) -> Result<u32, SeedCopyFailure> {
+        if ctx.check().is_err() {
+            return Err(SeedCopyFailure::CopyFailed);
+        }
+        let source = format!("{container}:{target}/.");
+        let mut command = self.docker_command();
+        command.args(["cp", "--archive", &source, "-"]);
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .process_group(0)
+            .spawn()
+            .map_err(|_| SeedCopyFailure::CopyFailed)?;
+        let stdout = child.stdout.take().ok_or(SeedCopyFailure::CopyFailed)?;
+        let registered = ctx
+            .register_child(child, true)
+            .map_err(|_| SeedCopyFailure::CopyFailed)?;
+        let reader = NonBlockingPipeReader::new(stdout, || {
+            ctx.check().map_err(|_| ())?;
+            Ok(ctx.remaining())
+        })
+        .map_err(|_| SeedCopyFailure::CopyFailed)?;
+        let extracted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            extract_seed_archive(reader, staging)
+        }));
+        let status = registered.wait_blocking();
+        let extracted = extracted.map_err(|_| SeedCopyFailure::ExtractorPanicked)?;
+        let exit = status.map_err(|_| SeedCopyFailure::CopyFailed)?;
+        if !exit.success() {
+            return Err(SeedCopyFailure::CopyFailed);
+        }
+        extracted.map_err(|_| SeedCopyFailure::ArchiveRefused)
+    }
+
+    // L4-DELETE: replace callers with `docker_status_with_ctx`.
     fn docker_status_before(
         &self,
         arguments: &[&str],
@@ -1464,6 +1831,7 @@ impl PersistentVolumeStore {
         wait_child_cancellable(&mut child, ctx)
     }
 
+    // L4-DELETE: replace callers with `docker_output_with_ctx`.
     fn docker_output_before(
         &self,
         arguments: &[&str],
@@ -1483,17 +1851,20 @@ impl PersistentVolumeStore {
             .stdout
             .take()
             .ok_or("private Docker inspection failed")?;
-        let reader = thread::spawn(move || read_bounded(stdout, MAX_DOCKER_INSPECT_BYTES));
+        let reader = NonBlockingPipeReader::new(stdout, || {
+            ctx.check_gate().map_err(|_| ())?;
+            let rem = ctx.remaining();
+            if rem.is_zero() { Err(()) } else { Ok(rem) }
+        })
+        .map_err(|_| "private Docker inspection failed")?;
+        let output = read_bounded(reader, MAX_DOCKER_INSPECT_BYTES);
         if wait_child_cancellable(&mut child, ctx).is_err() {
-            let _ = reader.join();
             return Err("private Docker inspection failed");
         }
-        reader
-            .join()
-            .map_err(|_| "private Docker inspection failed")?
-            .map_err(|_| "private Docker inspection failed")
+        output.map_err(|_| "private Docker inspection failed")
     }
 
+    // L4-DELETE: replace callers with `docker_extract_seed_with_ctx`.
     fn docker_extract_seed_before(
         &self,
         container: &str,
@@ -1514,12 +1885,17 @@ impl PersistentVolumeStore {
             .spawn()
             .map_err(|_| SeedCopyFailure::CopyFailed)?;
         let stdout = child.stdout.take().ok_or(SeedCopyFailure::CopyFailed)?;
-        let staging = staging.to_path_buf();
-        let extractor = thread::spawn(move || extract_seed_archive(stdout, &staging));
+        let reader = NonBlockingPipeReader::new(stdout, || {
+            ctx.check_gate().map_err(|_| ())?;
+            let rem = ctx.remaining();
+            if rem.is_zero() { Err(()) } else { Ok(rem) }
+        })
+        .map_err(|_| SeedCopyFailure::CopyFailed)?;
+        let extracted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            extract_seed_archive(reader, staging)
+        }));
         let status = wait_child_cancellable(&mut child, ctx);
-        let extracted = extractor
-            .join()
-            .map_err(|_| SeedCopyFailure::ExtractorPanicked)?;
+        let extracted = extracted.map_err(|_| SeedCopyFailure::ExtractorPanicked)?;
         status.map_err(|_| SeedCopyFailure::CopyFailed)?;
         extracted.map_err(|_| SeedCopyFailure::ArchiveRefused)
     }
@@ -1539,6 +1915,7 @@ impl PersistentVolumeStore {
 
     #[cfg(test)]
     fn docker_output(&self, arguments: &[&str]) -> Result<Vec<u8>, &'static str> {
+        let deadline = ExecDeadline::from_std_deadline(Instant::now() + DOCKER_TIMEOUT);
         let mut child = self
             .docker_command()
             .args(arguments)
@@ -1551,15 +1928,16 @@ impl PersistentVolumeStore {
             .stdout
             .take()
             .ok_or("private Docker inspection failed")?;
-        let reader = thread::spawn(move || read_bounded(stdout, MAX_DOCKER_INSPECT_BYTES));
+        let reader = NonBlockingPipeReader::new(stdout, || {
+            deadline.check().map_err(|_| ())?;
+            Ok(deadline.remaining())
+        })
+        .map_err(|_| "private Docker inspection failed")?;
+        let output = read_bounded(reader, MAX_DOCKER_INSPECT_BYTES);
         if wait_child(&mut child, DOCKER_TIMEOUT).is_err() {
-            let _ = reader.join();
             return Err("private Docker inspection failed");
         }
-        reader
-            .join()
-            .map_err(|_| "private Docker inspection failed")?
-            .map_err(|_| "private Docker inspection failed")
+        output.map_err(|_| "private Docker inspection failed")
     }
 
     #[cfg(test)]
@@ -1585,13 +1963,430 @@ impl PersistentVolumeStore {
     }
 }
 
-/// Owns process start, bounded completion, and the real archive-reader join for one seed copy.
+/// Single-thread non-blocking pipe reader that polls in bounded slices under a cancellation/deadline gate.
+struct NonBlockingPipeReader<R, F> {
+    inner: R,
+    check_remaining: F,
+}
+
+impl<R: AsRawFd + Read, F: Fn() -> Result<Duration, ()>> NonBlockingPipeReader<R, F> {
+    fn new(inner: R, check_remaining: F) -> io::Result<Self> {
+        let fd = inner.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            inner,
+            check_remaining,
+        })
+    }
+}
+
+impl<R: AsRawFd + Read, F: Fn() -> Result<Duration, ()>> Read for NonBlockingPipeReader<R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let remaining = (self.check_remaining)()
+                .map_err(|()| io::Error::new(io::ErrorKind::TimedOut, "pipe reader aborted"))?;
+            match self.inner.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    let wait_ms = remaining
+                        .min(Duration::from_millis(10))
+                        .as_millis()
+                        .clamp(1, 10) as libc::c_int;
+                    let mut pfd = libc::pollfd {
+                        fd: self.inner.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                    if rc < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+/// Immutable dependency bundle passed to storage attempt workers (D2).
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) struct StorageWorkerDeps {
+    pub store: PersistentVolumeStore,
+    /// Snapshot of attached physical sandbox names -> incarnation IDs captured by `HostControl` at dispatch time.
+    pub incarnation_by_sandbox_name: BTreeMap<String, String>,
+}
+
+#[allow(dead_code)]
+fn storage_abort_result(
+    started: bool,
+    mutating: bool,
+    reason: ExecAbortReason,
+    returns: AttemptReturns,
+) -> AttemptWorkResult {
+    if started && mutating {
+        let what = match reason {
+            ExecAbortReason::Cancelled => "cancelled_after_contact",
+            ExecAbortReason::DeadlineExceeded => "deadline_exceeded_after_contact",
+            ExecAbortReason::EpochFailed => "epoch_failed_after_contact",
+        };
+        return AttemptWorkResult {
+            outcome: ExecutorOutcome::Unknown {
+                what: what.to_string(),
+                inspection: "inspect_host_state".to_string(),
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::Unknown,
+            proof: None,
+        };
+    }
+    let cause = match reason {
+        ExecAbortReason::Cancelled => "cancelled",
+        ExecAbortReason::DeadlineExceeded => "deadline_exceeded",
+        ExecAbortReason::EpochFailed => "epoch_failed",
+    };
+    AttemptWorkResult {
+        outcome: ExecutorOutcome::Failed {
+            cause: cause.to_string(),
+            residue: FailureResidue::None,
+            detail: None,
+        },
+        returns,
+        residue: AttemptResidue::None,
+        proof: None,
+    }
+}
+
+#[allow(dead_code)]
+fn returns_from_loans(loans: AttemptLoans) -> AttemptReturns {
+    AttemptReturns {
+        sandbox_id: loans.sandbox_id,
+        carrier: loans.carrier,
+        bridge: loans.bridge,
+        late_native_id: None,
+        cleanup_facts: None,
+    }
+}
+
+/// Attempt worker for `storage.inspect` matching frozen L0 `AttemptRuntime::spawn` shape (D2, D5).
+#[allow(dead_code)]
+pub(crate) async fn run_storage_inspect_attempt(
+    deps: StorageWorkerDeps,
+    grant: AttemptGrant,
+    loans: AttemptLoans,
+    handle: AttemptHandle,
+) -> AttemptWorkResult {
+    let returns = returns_from_loans(loans);
+    let spec = match parse_storage_spec(&grant.spec) {
+        Ok(spec) if spec.operation == HostStorageOperation::Inspect => spec,
+        Ok(_) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: "storage.inspect worker received non-inspect spec".to_string(),
+                    residue: FailureResidue::None,
+                    detail: Some(json!({ "failureCode": "effect_failed" })),
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+        Err(reason) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: reason.to_string(),
+                    residue: FailureResidue::None,
+                    detail: Some(json!({ "failureCode": "effect_failed" })),
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+    };
+    if let Err(reason) = grant.ctx.check() {
+        return storage_abort_result(false, false, reason, returns);
+    }
+    let store = deps.store;
+    let storage_ref = spec.storage_ref;
+    let attachment_generation = spec.attachment_generation;
+    let ctx_for_inspect = grant.ctx.clone();
+    let inspected = handle
+        .run_blocking("storage.inspect", move || {
+            ctx_for_inspect.check()?;
+            Ok::<_, ExecAbortReason>(store.inspect(&storage_ref, attachment_generation))
+        })
+        .await;
+    let mut inspection = match inspected {
+        Ok(Ok(inspection)) => inspection,
+        Ok(Err(reason)) => return storage_abort_result(false, false, reason, returns),
+        Err(_) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: "storage inspect worker task panicked".to_string(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+    };
+    if let Err(reason) = grant.ctx.check() {
+        return storage_abort_result(false, false, reason, returns);
+    }
+    if let Some(name) = inspection["attachment"]["sandboxId"].as_str() {
+        match deps.incarnation_by_sandbox_name.get(name) {
+            Some(incarnation_id) => {
+                inspection["attachment"]["sandboxId"] = json!(incarnation_id);
+                AttemptWorkResult {
+                    outcome: ExecutorOutcome::Succeeded { result: inspection },
+                    returns,
+                    residue: AttemptResidue::None,
+                    proof: None,
+                }
+            }
+            None => AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: "storage attachment identity unproved".to_string(),
+                    residue: FailureResidue::None,
+                    detail: Some(json!({ "failureCode": "effect_failed" })),
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            },
+        }
+    } else {
+        AttemptWorkResult {
+            outcome: ExecutorOutcome::Succeeded { result: inspection },
+            returns,
+            residue: AttemptResidue::None,
+            proof: None,
+        }
+    }
+}
+
+/// Attempt worker for `storage.purge` matching frozen L0 `AttemptRuntime::spawn` shape (D2, D5, D6, D9).
+#[allow(dead_code)]
+pub(crate) async fn run_storage_purge_attempt(
+    deps: StorageWorkerDeps,
+    grant: AttemptGrant,
+    loans: AttemptLoans,
+    handle: AttemptHandle,
+) -> AttemptWorkResult {
+    let returns = returns_from_loans(loans);
+    let spec = match parse_storage_spec(&grant.spec) {
+        Ok(spec) if spec.operation == HostStorageOperation::Purge => spec,
+        Ok(_) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: "storage.purge worker received non-purge spec".to_string(),
+                    residue: FailureResidue::None,
+                    detail: Some(json!({ "failureCode": "effect_failed" })),
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+        Err(reason) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Failed {
+                    cause: reason.to_string(),
+                    residue: FailureResidue::None,
+                    detail: Some(json!({ "failureCode": "effect_failed" })),
+                },
+                returns,
+                residue: AttemptResidue::None,
+                proof: None,
+            };
+        }
+    };
+    let mut store = deps.store;
+    let storage_ref = spec.storage_ref;
+    let attachment_generation = spec.attachment_generation;
+    let ctx_for_purge = grant.ctx.clone();
+    let disposition = match handle
+        .run_blocking("storage.purge", move || {
+            GuardedMutation::guarded::<std::sync::Mutex<crate::receipt_store::ReceiptStore>, _, _, _, _>(
+                &ctx_for_purge,
+                None,
+                None,
+                |_ctx| ValidateDecision::Proceed(()),
+                move |ctx, ()| match store.purge_with_ctx(&storage_ref, attachment_generation, ctx) {
+                    Ok(result) => IssueResult::Proved {
+                        value: Ok(result),
+                        settlement: None,
+                    },
+                    Err((abort, false)) => IssueResult::Proved {
+                        value: Err(abort),
+                        settlement: None,
+                    },
+                    Err((abort, true)) => {
+                        let what = match abort {
+                            ExecAbortReason::Cancelled => "cancelled_after_contact",
+                            ExecAbortReason::DeadlineExceeded => "deadline_exceeded_after_contact",
+                            ExecAbortReason::EpochFailed => "epoch_failed_after_contact",
+                        };
+                        IssueResult::Uncertain {
+                            what: what.to_string(),
+                            inspection: "inspect_host_state".to_string(),
+                        }
+                    }
+                },
+            )
+        })
+        .await
+    {
+        Ok(disposition) => disposition,
+        Err(_) => {
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Unknown {
+                    what: "storage worker task panicked".to_string(),
+                    inspection: "inspect_host_state".to_string(),
+                    detail: None,
+                },
+                returns,
+                residue: AttemptResidue::Unknown,
+                proof: None,
+            };
+        }
+    };
+    match disposition.into_kind() {
+        DispositionKind::ProvedOutcome {
+            value: Some(Ok(result)),
+            ..
+        } => AttemptWorkResult {
+            outcome: ExecutorOutcome::Succeeded { result },
+            returns,
+            residue: AttemptResidue::None,
+            proof: None,
+        },
+        DispositionKind::ProvedOutcome {
+            value: Some(Err(abort)),
+            ..
+        } => storage_abort_result(false, true, abort, returns),
+        DispositionKind::NoIssue { abort: Some(reason), .. } => {
+            storage_abort_result(false, true, reason, returns)
+        }
+        DispositionKind::NoIssue { cause, .. } => AttemptWorkResult {
+            outcome: ExecutorOutcome::Failed {
+                cause,
+                residue: FailureResidue::None,
+                detail: Some(json!({ "failureCode": "effect_failed" })),
+            },
+            returns,
+            residue: AttemptResidue::None,
+            proof: None,
+        },
+        DispositionKind::PendingRecovery {
+            what, inspection, ..
+        } => AttemptWorkResult {
+            outcome: ExecutorOutcome::Unknown {
+                what,
+                inspection,
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::Unknown,
+            proof: None,
+        },
+        DispositionKind::EpochFault { reason } => AttemptWorkResult {
+            outcome: ExecutorOutcome::Unknown {
+                what: reason,
+                inspection: "epoch_replacement_required".to_string(),
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::Unknown,
+            proof: None,
+        },
+        DispositionKind::PartialWork { cause, cleanup_facts, .. } => AttemptWorkResult {
+            outcome: ExecutorOutcome::Failed {
+                cause,
+                residue: FailureResidue::Present,
+                detail: None,
+            },
+            returns: AttemptReturns {
+                cleanup_facts: Some(cleanup_facts),
+                ..returns
+            },
+            residue: AttemptResidue::Present,
+            proof: None,
+        },
+        DispositionKind::ProvedOutcome { value: None, .. } => AttemptWorkResult {
+            outcome: ExecutorOutcome::Unknown {
+                what: "storage.purge returned empty outcome".to_string(),
+                inspection: "inspect_host_state".to_string(),
+                detail: None,
+            },
+            returns,
+            residue: AttemptResidue::Unknown,
+            proof: None,
+        },
+    }
+}
+
+/// Unified dispatcher for storage objects (`storage.inspect` / `storage.purge`) matching L0 `AttemptRuntime::spawn`.
+#[allow(dead_code)]
+pub(crate) async fn run_storage_attempt(
+    deps: StorageWorkerDeps,
+    grant: AttemptGrant,
+    loans: AttemptLoans,
+    handle: AttemptHandle,
+) -> AttemptWorkResult {
+    match parse_storage_spec(&grant.spec) {
+        Ok(spec) if spec.operation == HostStorageOperation::Inspect => {
+            run_storage_inspect_attempt(deps, grant, loans, handle).await
+        }
+        Ok(spec) if spec.operation == HostStorageOperation::Purge => {
+            run_storage_purge_attempt(deps, grant, loans, handle).await
+        }
+        Err(reason) => AttemptWorkResult {
+            outcome: ExecutorOutcome::Failed {
+                cause: reason.to_string(),
+                residue: FailureResidue::None,
+                detail: Some(json!({ "failureCode": "effect_failed" })),
+            },
+            returns: returns_from_loans(loans),
+            residue: AttemptResidue::None,
+            proof: None,
+        },
+        Ok(_) => AttemptWorkResult {
+            outcome: ExecutorOutcome::Failed {
+                cause: "unsupported storage operation".to_string(),
+                residue: FailureResidue::None,
+                detail: Some(json!({ "failureCode": "effect_failed" })),
+            },
+            returns: returns_from_loans(loans),
+            residue: AttemptResidue::None,
+            proof: None,
+        },
+    }
+}
+
+/// Owns process start and bounded single-thread archive extraction for one seed copy.
 #[cfg(test)]
 fn extract_seed_from_command(
     command: &mut Command,
     staging: &Path,
     limit: Duration,
 ) -> Result<u32, SeedCopyFailure> {
+    let deadline = ExecDeadline::from_std_deadline(Instant::now() + limit);
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1599,9 +2394,18 @@ fn extract_seed_from_command(
         .spawn()
         .map_err(|_| SeedCopyFailure::CopyFailed)?;
     let stdout = child.stdout.take().ok_or(SeedCopyFailure::CopyFailed)?;
-    let staging = staging.to_path_buf();
-    let extractor = thread::spawn(move || extract_seed_archive(stdout, &staging));
-    finish_seed_extraction(&mut child, extractor, limit)
+    let reader = NonBlockingPipeReader::new(stdout, || {
+        deadline.check().map_err(|_| ())?;
+        Ok(deadline.remaining())
+    })
+    .map_err(|_| SeedCopyFailure::CopyFailed)?;
+    let extracted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        extract_seed_archive(reader, staging)
+    }));
+    let status = wait_child(&mut child, limit);
+    let extracted = extracted.map_err(|_| SeedCopyFailure::ExtractorPanicked)?;
+    status.map_err(|_| SeedCopyFailure::CopyFailed)?;
+    extracted.map_err(|_| SeedCopyFailure::ArchiveRefused)
 }
 
 /// Keeps a normal archive refusal distinct from backend failure and an unwound extractor.
@@ -1613,21 +2417,6 @@ enum SeedCopyFailure {
     CopyFailed,
     /// The extractor did not return a classified result.
     ExtractorPanicked,
-}
-
-/// Waits for both copy participants before classifying their observed outcomes.
-#[cfg(test)]
-fn finish_seed_extraction(
-    child: &mut Child,
-    extractor: thread::JoinHandle<io::Result<u32>>,
-    limit: Duration,
-) -> Result<u32, SeedCopyFailure> {
-    let status = wait_child(child, limit);
-    let extracted = extractor
-        .join()
-        .map_err(|_| SeedCopyFailure::ExtractorPanicked)?;
-    status.map_err(|_| SeedCopyFailure::CopyFailed)?;
-    extracted.map_err(|_| SeedCopyFailure::ArchiveRefused)
 }
 
 /// A failed copy is effect-local only after both disposable resources are gone.
@@ -2785,8 +3574,29 @@ pub(crate) mod tests {
     use super::*;
     use std::io::Cursor;
     use std::os::unix::fs::symlink;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::attempt_runtime::{AttemptRuntime, LaneConfig, SpawnOutcome};
+    use crate::exec_ctx::{EpochCancelToken, OwnerBudget, SystemClock};
+    use crate::host_control::{AttemptId, AttemptKey, AttemptOp};
+    use crate::object_contract::HostObjectKind;
+
+    /// Waits for both copy participants before classifying their observed outcomes.
+    fn finish_seed_extraction(
+        child: &mut Child,
+        extractor: thread::JoinHandle<io::Result<u32>>,
+        limit: Duration,
+    ) -> Result<u32, SeedCopyFailure> {
+        let status = wait_child(child, limit);
+        let extracted = extractor
+            .join()
+            .map_err(|_| SeedCopyFailure::ExtractorPanicked)?;
+        status.map_err(|_| SeedCopyFailure::CopyFailed)?;
+        extracted.map_err(|_| SeedCopyFailure::ArchiveRefused)
+    }
 
     static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
 
@@ -4593,5 +5403,184 @@ pub(crate) mod tests {
         assert_eq!(fs::read(&file).unwrap(), b"kept");
         assert_eq!(store.inspect("storage-keep", 1)["state"], "available");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn test_storage_grant(
+        object_id: &str,
+        attempt: u64,
+        spec: Value,
+        budget_ms: u64,
+    ) -> (AttemptGrant, crate::exec_ctx::AttemptCancelHandle) {
+        let clock: Arc<dyn crate::exec_ctx::Clock> = Arc::new(SystemClock::new());
+        let epoch = EpochCancelToken::new();
+        let now = clock.now();
+        let budget = OwnerBudget::new(budget_ms, None, None);
+        let deadline_at = budget.deadline_from(now);
+        let cancel = crate::exec_ctx::AttemptCancelHandle::new();
+        let attempt_id = AttemptId::for_test(attempt);
+        let ctx = ExecCtx::bind(attempt_id, budget, now, clock, cancel.clone(), epoch);
+        let grant = AttemptGrant {
+            key: AttemptKey::new(object_id, attempt_id),
+            kind: HostObjectKind::Storage,
+            op: AttemptOp::StartObject,
+            spec,
+            budget,
+            admitted_at: now,
+            deadline_at,
+            ctx,
+            sandbox_facts: None,
+        };
+        (grant, cancel)
+    }
+
+    #[tokio::test]
+    async fn l4b_storage_inspect_resolves_incarnation_from_snapshot_and_fails_on_unproved() {
+        let root = temporary_root();
+        let store = test_store(&root);
+        let _ = stored_association(&store, "storage-snap", "sbx-phys-1", 1);
+
+        let (runtime, mut exit_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
+        let mut incarnations = BTreeMap::new();
+        incarnations.insert("sbx-phys-1".to_string(), "inc-abc-123".to_string());
+        let deps = StorageWorkerDeps {
+            store: store.clone(),
+            incarnation_by_sandbox_name: incarnations,
+        };
+        let (grant, _cancel) = test_storage_grant(
+            "storage-inspect-ok",
+            1,
+            json!({
+                "operation": "inspect",
+                "storageRef": "storage-snap",
+                "attachmentGeneration": 1
+            }),
+            5_000,
+        );
+        assert!(matches!(
+            runtime.spawn(grant, AttemptLoans::default(), move |g, l, h| {
+                run_storage_inspect_attempt(deps, g, l, h)
+            }),
+            SpawnOutcome::Registered { .. }
+        ));
+        let notice = exit_rx.recv().await.expect("exit notice");
+        match notice.outcome {
+            ExecutorOutcome::Succeeded { result } => {
+                assert_eq!(result["state"], "attached");
+                assert_eq!(result["attachment"]["sandboxId"], "inc-abc-123");
+            }
+            other => panic!("expected Succeeded, got {other:?}"),
+        }
+        assert_eq!(notice.residue, AttemptResidue::None);
+
+        // Missing incarnation mapping fails closed with FailureResidue::None.
+        let deps_missing = StorageWorkerDeps {
+            store,
+            incarnation_by_sandbox_name: BTreeMap::new(),
+        };
+        let (grant_missing, _cancel2) = test_storage_grant(
+            "storage-inspect-missing",
+            2,
+            json!({
+                "operation": "inspect",
+                "storageRef": "storage-snap",
+                "attachmentGeneration": 1
+            }),
+            5_000,
+        );
+        assert!(matches!(
+            runtime.spawn(grant_missing, AttemptLoans::default(), move |g, l, h| {
+                run_storage_inspect_attempt(deps_missing, g, l, h)
+            }),
+            SpawnOutcome::Registered { .. }
+        ));
+        let notice_missing = exit_rx.recv().await.expect("exit notice");
+        assert!(matches!(
+            notice_missing.outcome,
+            ExecutorOutcome::Failed {
+                ref cause,
+                residue: FailureResidue::None,
+                ..
+            } if cause == "storage attachment identity unproved"
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn l4b_storage_purge_pre_cancel_preserves_data_and_success_removes_association() {
+        let root = temporary_root();
+        let mut store = test_store(&root);
+        let (_, vol) = stored_association(&store, "storage-purge-worker", "sbx-1", 1);
+        store
+            .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                Some("sbx-1"),
+            ))
+            .unwrap();
+        let file = vol.join("keep.txt");
+        fs::write(&file, b"hello").unwrap();
+
+        let (runtime, mut exit_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
+
+        // Pre-cancelled purge leaves association intact with FailureResidue::None.
+        let (grant_cancel, cancel) = test_storage_grant(
+            "storage-purge-cancel",
+            1,
+            json!({
+                "operation": "purge",
+                "storageRef": "storage-purge-worker",
+                "attachmentGeneration": 1
+            }),
+            5_000,
+        );
+        cancel.cancel();
+        let deps_cancel = StorageWorkerDeps {
+            store: store.clone(),
+            incarnation_by_sandbox_name: BTreeMap::new(),
+        };
+        assert!(matches!(
+            runtime.spawn(grant_cancel, AttemptLoans::default(), move |g, l, h| {
+                run_storage_purge_attempt(deps_cancel, g, l, h)
+            }),
+            SpawnOutcome::Registered { .. }
+        ));
+        let notice = exit_rx.recv().await.expect("exit notice");
+        assert!(matches!(
+            notice.outcome,
+            ExecutorOutcome::Failed {
+                ref cause,
+                residue: FailureResidue::None,
+                ..
+            } if cause == "cancelled"
+        ));
+        assert_eq!(notice.residue, AttemptResidue::None);
+        assert_eq!(fs::read(&file).unwrap(), b"hello");
+
+        // Uncancelled purge removes the detached association cleanly.
+        let (grant_ok, _cancel2) = test_storage_grant(
+            "storage-purge-ok",
+            2,
+            json!({
+                "operation": "purge",
+                "storageRef": "storage-purge-worker",
+                "attachmentGeneration": 1
+            }),
+            5_000,
+        );
+        let deps_ok = StorageWorkerDeps {
+            store: store.clone(),
+            incarnation_by_sandbox_name: BTreeMap::new(),
+        };
+        assert!(matches!(
+            runtime.spawn(grant_ok, AttemptLoans::default(), move |g, l, h| {
+                run_storage_purge_attempt(deps_ok, g, l, h)
+            }),
+            SpawnOutcome::Registered { .. }
+        ));
+        let notice_ok = exit_rx.recv().await.expect("exit notice");
+        assert!(matches!(
+            notice_ok.outcome,
+            ExecutorOutcome::Succeeded { ref result } if result["state"] == "purged"
+        ));
+        assert_eq!(store.inspect("storage-purge-worker", 1)["state"], "missing");
+        let _ = fs::remove_dir_all(&root);
     }
 }

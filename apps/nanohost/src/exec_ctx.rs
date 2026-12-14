@@ -398,7 +398,7 @@ impl fmt::Debug for AttemptCancelHandle {
 }
 
 /// Shared execution-deadline core (clock, level-triggered cancel, Epoch latch, child PID registry).
-/// Used internally by `ExecCtx` and by pre-Epoch bootstrap/L4-DELETE transitional entry points
+/// Used internally by `ExecCtx` and by pre-Epoch bootstrap entry points
 /// without minting an `AttemptId` outside `HostControl` (D4 / SC2).
 #[derive(Clone)]
 pub(crate) struct ExecDeadline {

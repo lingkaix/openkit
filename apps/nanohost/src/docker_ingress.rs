@@ -213,29 +213,32 @@ impl DockerIngress {
         let serve_state = state.clone();
         let upstream = Arc::new(upstream.to_path_buf());
         let listener = tokio::net::UnixListener::from_std(listener)?;
-        let job = tokio::spawn(async move {
-            let _mark_dead = MarkListenerDead(listener_live);
-            let mut jobs = tokio::task::JoinSet::new();
-            loop {
-                tokio::select! {
-                    peer = listener.accept(), if jobs.len() < 128 => {
-                        let Ok((peer, _)) = peer else { break };
-                        let state = serve_state.clone();
-                        let upstream = upstream.clone();
-                        jobs.spawn(async move {
-                            let service = service_fn(|request| {
-                                relay(request, state.clone(), upstream.clone())
+        let job = crate::attempt_runtime::spawn_epoch_standing_task(
+            "docker_ingress_listener",
+            async move {
+                let _mark_dead = MarkListenerDead(listener_live);
+                let mut jobs = tokio::task::JoinSet::new();
+                loop {
+                    tokio::select! {
+                        peer = listener.accept(), if jobs.len() < 128 => {
+                            let Ok((peer, _)) = peer else { break };
+                            let state = serve_state.clone();
+                            let upstream = upstream.clone();
+                            jobs.spawn(async move {
+                                let service = service_fn(|request| {
+                                    relay(request, state.clone(), upstream.clone())
+                                });
+                                let _ = hyper::server::conn::http1::Builder::new()
+                                    .keep_alive(false)
+                                    .serve_connection(TokioIo::new(peer), service)
+                                    .await;
                             });
-                            let _ = hyper::server::conn::http1::Builder::new()
-                                .keep_alive(false)
-                                .serve_connection(TokioIo::new(peer), service)
-                                .await;
-                        });
+                        }
+                        _ = jobs.join_next(), if !jobs.is_empty() => {}
                     }
-                    _ = jobs.join_next(), if !jobs.is_empty() => {}
                 }
-            }
-        });
+            },
+        );
         Ok(Self {
             state,
             live,
@@ -693,7 +696,7 @@ async fn relay_inner(
         let (mut sender, connection) = http1::handshake(TokioIo::new(socket))
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        tokio::spawn(connection);
+        crate::attempt_runtime::spawn_epoch_standing_task("docker_ingress_http1", connection);
         let (mut parts, body) = sender
             .send_request(request)
             .await
@@ -729,7 +732,10 @@ async fn relay_inner(
     };
     // A locally cancelled Gateway response cannot cancel a forwarded mutation observation;
     // termination follows only the bound `ExecCtx` / Epoch deadline.
-    tokio::spawn(async move { observation_deadline.run_cancellable(dispatch).await })
+    crate::attempt_runtime::spawn_epoch_standing_task(
+        "docker_ingress_dispatch",
+        async move { observation_deadline.run_cancellable(dispatch).await },
+    )
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
