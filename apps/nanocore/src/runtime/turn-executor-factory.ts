@@ -79,7 +79,12 @@ import {
   readOriginalWorkerRetirementCoverOnRoot,
   verifyNanoHostCleanupSubmitPlacement,
 } from '../storage/core-journal-native.js';
-import type { NanoHostCaptureGateInput, StorageResult } from '../storage/core-write-ports.js';
+import {
+  deadlineFromTimeoutMs,
+  type NanoHostCaptureGateInput,
+  type OpeningGeneration,
+  type StorageResult,
+} from '../storage/core-write-ports.js';
 import {
   bindWorkspaceSqlite,
   borrowAdmittedWorkspaceReadDb,
@@ -4255,18 +4260,37 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (selection.action === 'result-only') {
       if (!this.sessionDispatch?.objectExchange)
         throw new Error('NanoHost object exchange is unavailable for cleanup recovery.');
-      const row = this.coreDb.sqlite
-        .prepare(`SELECT schema_version AS schemaVersion,
-        parent_step_id AS parentStepId, control_json AS controlJson,
-        invocation_json AS invocationJson, span_json AS spanJson
-        FROM control_execution_steps WHERE execution_id = ? AND step_id = ?`)
-        .get(candidate.ref.execution.executionId, candidate.ref.stepId) as {
-        schemaVersion: number;
-        parentStepId: string | null;
-        controlJson: string;
-        invocationJson: string;
-        spanJson: string;
-      };
+      const client = getControlStoreWorkerClient();
+      const coreKey = `core:${this.coreDb.sqlite.name}`;
+      let opening = client.getOpeningRef(coreKey);
+      if (!opening) {
+        await client.open({
+          database: coreKey,
+          path: this.coreDb.sqlite.name,
+          create: false,
+          dataRoot: this.coreDb.dataRoot,
+          productOwner: { kind: 'server' },
+        });
+        opening = client.getOpeningRef(coreKey);
+      }
+      if (!opening) {
+        throw new Error('Core execution step read opening is unavailable for cleanup recovery.');
+      }
+      const stepRead = await client.reader.readSnapshot({
+        commandClass: 'read',
+        databaseKey: coreKey,
+        expectedOpeningGeneration: opening.openingGeneration as OpeningGeneration,
+        queryName: 'core.execution-step-raw',
+        params: {
+          executionId: candidate.ref.execution.executionId,
+          stepId: candidate.ref.stepId,
+        },
+        deadline: deadlineFromTimeoutMs(5_000),
+      });
+      if (stepRead.state !== 'value' || stepRead.value === null) {
+        throw new Error('Selected idle cleanup step is unavailable.');
+      }
+      const row = stepRead.value;
       readRetainedV1(row, () => row);
       const invocation = JSON.parse(row.invocationJson);
       const control = JSON.parse(row.controlJson);

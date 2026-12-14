@@ -851,6 +851,61 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
             CoreWriteReadQueryMap[QueryName]['result']
           >;
         }
+
+        case 'core.execution-step-raw': {
+          const params =
+            request.params as CoreWriteReadQueryMap['core.execution-step-raw']['params'];
+          const row = drizzle(sqlite).get<{
+            readonly schemaVersion: number;
+            readonly parentStepId: string | null;
+            readonly controlJson: string;
+            readonly invocationJson: string;
+            readonly spanJson: string;
+          }>(sql`
+            SELECT schema_version AS schemaVersion,
+              parent_step_id AS parentStepId,
+              control_json AS controlJson,
+              invocation_json AS invocationJson,
+              span_json AS spanJson
+            FROM control_execution_steps
+            WHERE execution_id = ${params.executionId} AND step_id = ${params.stepId}
+          `);
+          return valueResult(row ?? null) as AsyncReadResult<
+            CoreWriteReadQueryMap[QueryName]['result']
+          >;
+        }
+
+        case 'workspace.worker-turn-collection-steps': {
+          const params =
+            request.params as CoreWriteReadQueryMap['workspace.worker-turn-collection-steps']['params'];
+          const rows = drizzle(sqlite).all<{ readonly stepId: string }>(sql`
+            SELECT step_id AS stepId FROM control_execution_steps
+            WHERE execution_id = ${params.executionId}
+              AND json_extract(control_json, '$.kind') = 'collect'
+              AND json_extract(invocation_json, '$.carriage.operation') IN
+                ('worker.collect.transcript', 'worker.collect.capture', 'worker.collect.publication')
+            ORDER BY ordinal
+          `);
+          return valueResult(rows) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
+        }
+
+        case 'workspace.worker-turn-obligation-steps': {
+          const params =
+            request.params as CoreWriteReadQueryMap['workspace.worker-turn-obligation-steps']['params'];
+          const rows = drizzle(sqlite).all<{
+            readonly step_id: string;
+            readonly span_json: string;
+            readonly control_json: string;
+            readonly invocation_json: string;
+          }>(sql`
+            SELECT step_id, span_json, control_json, invocation_json
+            FROM control_execution_steps
+            WHERE execution_id = ${params.executionId}
+              AND json_extract(control_json, '$.kind') = ${params.kind}
+              AND json_extract(invocation_json, '$.carriage.operation') = ${params.operation}
+          `);
+          return valueResult(rows) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
+        }
       }
     }
   );
