@@ -485,3 +485,40 @@ async fn withdrawal_wipes_a_secret_while_registration_is_queued() {
         crate::boundary_tests::host_u3_cases_b_tests::check_material_stop(false).await;
     }
 }
+
+#[tokio::test]
+async fn r1_h05_reused_target_has_current_epoch_facts() {
+    use crate::boundary_tests::host_u3_cases_a_tests::{frame, join, send, status};
+    let (_dir, mut s, current) = create_case("stale-target", false);
+    let mut prior = current.clone();
+    prior.spec["originPhysicalEpoch"] = json!("hepoch_019af583-ffff-7abc-8123-456789abcdef");
+
+    send(&mut s, 1, vec![prior]).await;
+    join(&mut s).await;
+    assert_eq!(status(&mut s, &current.id)["cause"], "prior_epoch_receipt");
+    send(&mut s, 2, vec![]).await;
+    let inventory = json!(s.control.snapshot_inventory(0).unwrap());
+    assert!(inventory["objects"].as_array().unwrap().is_empty());
+    send(&mut s, 3, vec![current.clone()]).await;
+    join(&mut s).await;
+    assert_eq!(status(&mut s, &current.id)["phase"], "failed");
+    let mut absent = current.clone();
+    absent.want = HostObjectWant::Absent;
+    let event = frame(&mut s, 4, vec![absent]).await;
+    let actions = s.control.step(event, s.clock.now());
+    let facts = actions
+        .iter()
+        .find_map(|a| match a {
+            ControlAction::SpawnAttempt { grant, .. } => grant.sandbox_facts.as_ref(),
+            _ => None,
+        })
+        .expect("Stop grant with target");
+    assert_eq!(
+        current.spec["storage"]["attachmentGeneration"],
+        facts.storage.attachment_generation
+    );
+    assert_eq!(
+        current.spec["originPhysicalEpoch"],
+        facts.origin_physical_epoch
+    );
+}

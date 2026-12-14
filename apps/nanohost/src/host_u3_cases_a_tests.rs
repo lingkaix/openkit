@@ -562,3 +562,23 @@ async fn r1_h03_pending_stop_does_not_admit_concurrent_recovery() {
         "recovery started before original Stop ended"
     );
 }
+
+#[tokio::test]
+async fn r1_h05_omission_releases_target() {
+    let dir = root("h05-omit");
+    let (_host, mut s) = session(&dir.0);
+    let mut old = sandbox(ID, Run);
+    old.spec["originPhysicalEpoch"] = json!(PRIOR);
+    send(&mut s, 1, vec![old]).await;
+    join(&mut s).await;
+    assert_eq!(status(&mut s, ID)["cause"], "prior_epoch_receipt");
+    assert_eq!(s.control.target_count_for_test(), 1);
+    send(&mut s, 2, vec![]).await;
+    let inventory = json!(s.control.snapshot_inventory(s.clock.now_ms()).unwrap());
+    assert_eq!(inventory["objects"], json!([]));
+    assert_eq!(
+        s.control.target_count_for_test(),
+        0,
+        "T26 retained the T04 record"
+    );
+}
