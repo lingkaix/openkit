@@ -611,6 +611,13 @@ pub(crate) fn empty_loans_for_test() -> AttemptLoans {
     AttemptLoans::empty()
 }
 
+/// Test-only fallback mint key for unit tests that call `StopContainers::mint_exact_stop_proof`
+/// directly before any `SessionControlLoop::new` has run (H9).
+pub(crate) fn stop_verifier_key_for_test() -> super::kernel::StopVerifierMintKey {
+    super::kernel::StopVerifierMintKey::take_once()
+        .expect("stop verifier mint key must be installed once per process")
+}
+
 // === 12. Completed session-loop handle_tick counter (U8 long-held vault witness) ===
 
 static COMPLETED_TICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

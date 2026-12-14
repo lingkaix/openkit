@@ -20,13 +20,10 @@ use super::source_projection::{CGROUP_ROOT, ContainerState, daemon_client, daemo
 #[cfg(test)]
 use super::source_projection::observe_readiness_containers;
 
-/// Single process-wide `StopVerifierMintKey` owned exclusively by `epoch_runtime::stop_verifier`
-/// (U3 / U10 R5: `stop_verifier` is named ONLY by `epoch_runtime/mod.rs`).
-fn stop_verifier_key() -> &'static crate::exec_core::StopVerifierMintKey {
-    static KEY: std::sync::OnceLock<crate::exec_core::StopVerifierMintKey> =
-        std::sync::OnceLock::new();
-    KEY.get_or_init(crate::exec_core::StopVerifierMintKey::init)
-}
+/// Single process-wide `StopVerifierMintKey` installed by root from `HostControl` and owned
+/// exclusively by `epoch_runtime::stop_verifier` (U3 / U10 R5 / H9).
+static STOP_VERIFIER_KEY: std::sync::OnceLock<crate::exec_core::StopVerifierMintKey> =
+    std::sync::OnceLock::new();
 
 /// Fixed production systemd cgroup parent selected by the private daemon.
 pub struct StopContainers {
@@ -39,68 +36,33 @@ pub struct StopContainers {
 }
 
 impl StopContainers {
-    /// Mints a verified `ExactStopProof` after exact physical absence and writer detachment (U3 / U10 R5).
-    ///
-    /// Decides once inside the `stop_verifier` inner ring: refuses cross-Epoch requests,
-    /// non-detached/attached writers, missing or mismatched `attachmentGeneration`,
-    /// mismatched `storageRef`/`scopeDigest`/`layoutDigest`, and unexpected observation keys.
+    /// Installs the single `StopVerifierMintKey` handed from `HostControl` at root startup (U10 R5 / H9).
+    pub fn install_mint_key(key: crate::exec_core::StopVerifierMintKey) {
+        let _ = STOP_VERIFIER_KEY.set(key);
+    }
+
+    /// Mints a verified `ExactStopProof` through the single authoritative verifier in `exec_core`
+    /// using the exclusive `StopVerifierMintKey` held by `epoch_runtime::stop_verifier` (U3 / U10 R5 / H9).
     pub fn mint_exact_stop_proof(
         spec: &crate::contract::HostSandboxObjectSpec,
         observing_physical_epoch: &str,
         writer_observation: serde_json::Value,
         resource_summary: Option<serde_json::Value>,
     ) -> Result<crate::exec_core::ExactStopProof, &'static str> {
-        if spec.origin_physical_epoch != observing_physical_epoch {
-            return Err("cross_epoch_exact_stop_refused");
-        }
-        let Some(obs) = writer_observation.as_object() else {
-            return Err("exact_stop_writer_observation_invalid");
-        };
-        const ALLOWED_WRITER_KEYS: [&str; 5] = [
-            "state",
-            "storageRef",
-            "scopeDigest",
-            "attachmentGeneration",
-            "layoutDigest",
-        ];
-        if obs
-            .keys()
-            .any(|key| !ALLOWED_WRITER_KEYS.contains(&key.as_str()))
-        {
-            return Err("exact_stop_writer_observation_unexpected_key");
-        }
-        if obs.get("state").and_then(serde_json::Value::as_str) != Some("detached") {
-            return Err("exact_stop_writer_not_detached");
-        }
-        if obs.get("storageRef").and_then(serde_json::Value::as_str)
-            != Some(spec.storage.storage_ref.as_str())
-        {
-            return Err("exact_stop_storage_ref_mismatch");
-        }
-        if obs.get("scopeDigest").and_then(serde_json::Value::as_str)
-            != Some(spec.storage.scope_digest.as_str())
-        {
-            return Err("exact_stop_scope_digest_mismatch");
-        }
-        if obs.get("attachmentGeneration").and_then(serde_json::Value::as_u64)
-            != Some(spec.storage.attachment_generation)
-        {
-            return Err("exact_stop_attachment_generation_missing_or_mismatch");
-        }
-        if let Some(layout) = obs.get("layoutDigest")
-            && layout.as_str() != Some(spec.storage.layout_digest.as_str())
-        {
-            return Err("exact_stop_layout_digest_mismatch");
-        }
-        let proof = crate::contract::HostObjectAbsenceProof::ExactStop {
-            incarnation_id: spec.incarnation_id.clone(),
-            sandbox_id: spec.sandbox_id.clone(),
-            origin_physical_epoch: spec.origin_physical_epoch.clone(),
-            observing_physical_epoch: observing_physical_epoch.to_owned(),
+        #[cfg(not(test))]
+        let key = STOP_VERIFIER_KEY
+            .get()
+            .ok_or("stop_verifier_key_not_installed")?;
+        #[cfg(test)]
+        let key = STOP_VERIFIER_KEY
+            .get_or_init(crate::exec_core::test_points::stop_verifier_key_for_test);
+        crate::exec_core::ExactStopProof::verify_with_key(
+            key,
+            spec,
+            observing_physical_epoch,
             writer_observation,
             resource_summary,
-        };
-        crate::exec_core::ExactStopProof::mint(stop_verifier_key(), proof)
+        )
     }
 
     /// Unions the private daemon census with IDs observed at the ingress before it closed.

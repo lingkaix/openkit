@@ -19,53 +19,13 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 use super::capabilities::CredentialSelectionContext;
-use super::kernel::ExactStopProof;
 #[cfg(test)]
 use super::fixtures::ReconnectGateHook;
 #[cfg(test)]
 use super::kernel::{HostKernel, KernelAction, KernelEvent};
-use crate::contract::{HostObjectAbsenceProof, HostSandboxObjectSpec, StorageAttachmentRequest};
+use crate::contract::StorageAttachmentRequest;
 #[cfg(test)]
 use crate::contract::receipt_binding;
-
-/// Mints an `ExactStopProof` inside `exec_core` ONLY from a verified `SettledReceiptEvidence::StopDeleted`
-/// matching the Sandbox spec and current physical Epoch (U3).
-pub fn exact_stop_proof_from_settled(
-    spec: &HostSandboxObjectSpec,
-    observing_physical_epoch: &str,
-    evidence: &SettledReceiptEvidence,
-) -> Result<ExactStopProof, &'static str> {
-    let SettledReceiptEvidence::StopDeleted {
-        storage_ref,
-        scope_digest,
-        attachment_generation,
-        ..
-    } = evidence
-    else {
-        return Err("sandbox_stop_receipt_kind_mismatch");
-    };
-    if spec.origin_physical_epoch != observing_physical_epoch
-        || storage_ref != &spec.storage.storage_ref
-        || scope_digest != &spec.storage.scope_digest
-        || *attachment_generation != spec.storage.attachment_generation
-    {
-        return Err("sandbox_stop_receipt_target_mismatch");
-    }
-    let proof = HostObjectAbsenceProof::ExactStop {
-        incarnation_id: spec.incarnation_id.clone(),
-        sandbox_id: spec.sandbox_id.clone(),
-        origin_physical_epoch: spec.origin_physical_epoch.clone(),
-        observing_physical_epoch: observing_physical_epoch.to_owned(),
-        writer_observation: json!({
-            "state": "detached",
-            "storageRef": storage_ref,
-            "scopeDigest": scope_digest,
-            "attachmentGeneration": attachment_generation,
-        }),
-        resource_summary: None,
-    };
-    ExactStopProof::from_settled_exact_stop(proof)
-}
 
 /// Host-side receipt keys — strictly scoped to `Create` and `Stop` (Delta 1 D6).
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -1514,14 +1474,6 @@ impl ReceiptStore {
 
     pub fn stop_outcome_digest(result: &Value) -> io::Result<String> {
         stop_outcome_digest(result)
-    }
-
-    pub fn exact_stop_proof_from_settled(
-        spec: &HostSandboxObjectSpec,
-        observing_physical_epoch: &str,
-        evidence: &SettledReceiptEvidence,
-    ) -> Result<ExactStopProof, &'static str> {
-        exact_stop_proof_from_settled(spec, observing_physical_epoch, evidence)
     }
 }
 

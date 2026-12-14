@@ -2440,17 +2440,23 @@ async fn run_sandbox_stop_inner(
     // in-memory index FIRST — even if Epoch is invalidated or the attempt pool is saturated,
     // an already-established durable ExactStop proof answers immediately with zero pool task.
     let initial_state = match GuardedMutation::readback(&deps.receipts, &stop_key) {
-        Ok(ReadbackEvidence::Settled(
-            ref evidence @ SettledReceiptEvidence::StopDeleted {
-                ref outcome_digest, ..
-            },
-        )) if !outcome_digest.is_empty() => {
-            match crate::exec_core::ReceiptStore::exact_stop_proof_from_settled(&spec, &deps.physical_epoch, evidence) {
+        Ok(ReadbackEvidence::Settled(SettledReceiptEvidence::StopDeleted {
+            ref storage_ref,
+            ref scope_digest,
+            attachment_generation,
+            ref outcome_digest,
+        })) if !outcome_digest.is_empty() => {
+            let writer_observation =
+                stopped_writer_projection(storage_ref, scope_digest, attachment_generation);
+            match StopContainers::mint_exact_stop_proof(
+                &spec,
+                &deps.physical_epoch,
+                writer_observation,
+                None,
+            ) {
                 Ok(proof) => {
                     return AttemptWorkResult {
-                        outcome: ExecutorOutcome::Absent {
-                            proof: proof.clone(),
-                        },
+                        outcome: ExecutorOutcome::Absent { proof },
                         returns: AttemptReturns {
                             sandbox_id: loans.sandbox_id.take(),
                             carrier: loans.carrier.take(),
@@ -2459,7 +2465,7 @@ async fn run_sandbox_stop_inner(
                             cleanup_facts: None,
                         },
                         residue: AttemptResidue::None,
-                        proof: Some(AttemptProof::PhysicalAbsence(proof)),
+                        proof: None,
                     };
                 }
                 Err(reason) => {
@@ -2657,8 +2663,23 @@ async fn run_sandbox_stop_inner(
         DispositionKind::ProvedOutcome { value, replayed } => {
             let proof = match (value, replayed) {
                 (Some(proof), _) => proof,
-                (None, Some(ref evidence @ SettledReceiptEvidence::StopDeleted { .. })) => {
-                    match crate::exec_core::ReceiptStore::exact_stop_proof_from_settled(&spec, &deps.physical_epoch, evidence) {
+                (
+                    None,
+                    Some(SettledReceiptEvidence::StopDeleted {
+                        ref storage_ref,
+                        ref scope_digest,
+                        attachment_generation,
+                        ..
+                    }),
+                ) => {
+                    let writer_observation =
+                        stopped_writer_projection(storage_ref, scope_digest, attachment_generation);
+                    match StopContainers::mint_exact_stop_proof(
+                        &spec,
+                        &deps.physical_epoch,
+                        writer_observation,
+                        None,
+                    ) {
                         Ok(proof) => proof,
                         Err(reason) => {
                             return AttemptWorkResult {
@@ -2688,12 +2709,10 @@ async fn run_sandbox_stop_inner(
                 }
             };
             AttemptWorkResult {
-                outcome: ExecutorOutcome::Absent {
-                    proof: proof.clone(),
-                },
+                outcome: ExecutorOutcome::Absent { proof },
                 returns,
                 residue: AttemptResidue::None,
-                proof: Some(AttemptProof::PhysicalAbsence(proof)),
+                proof: None,
             }
         }
         DispositionKind::EpochFault { reason } => {
@@ -3291,11 +3310,7 @@ mod tests {
             ExecutorOutcome::Absent { proof }
                 if matches!(proof.as_wire_proof(), HostObjectAbsenceProof::ExactStop { .. })
         ));
-        assert!(matches!(
-            notice.proof(),
-            Some(AttemptProof::PhysicalAbsence(proof))
-                if matches!(proof.as_wire_proof(), HostObjectAbsenceProof::ExactStop { .. })
-        ));
+        assert!(notice.proof().is_none());
     }
 
     #[tokio::test]

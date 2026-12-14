@@ -146,7 +146,7 @@ impl From<AttemptResidue> for FailureResidue {
 }
 
 /// Optional proof attached to an attempt exit (Delta 1).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 #[allow(dead_code)]
 pub enum AttemptProof {
     CreateReceipt { outcome_digest: String },

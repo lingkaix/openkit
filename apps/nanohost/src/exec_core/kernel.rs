@@ -40,57 +40,121 @@ impl SettledStopLookup for EmptySettledStopLookup {
     }
 }
 
-/// Non-forgeable mint key handed by `exec_core` to `epoch_runtime::stop_verifier` (U3 / U10 R5).
+/// Non-forgeable single-use mint key handed by `exec_core` (`HostControl::take_stop_verifier_key`)
+/// to root, which installs it exclusively into `epoch_runtime::stop_verifier` (U3 / U10 R5 / H9).
 ///
-/// Private fields, `!Clone`, `!Copy`, `!Default`, `!Deserialize`. Only the Stop verifier holding
-/// this key (or `exec_core`'s own settled-Stop receipt verifier) may mint an `ExactStopProof`.
+/// Private fields, `!Clone`, `!Copy`, `!Default`, `!Deserialize`, and NO public constructor.
 #[derive(Debug)]
 pub struct StopVerifierMintKey {
     _sealed: (),
 }
 
 impl StopVerifierMintKey {
-    pub(super) const fn new() -> Self {
-        Self { _sealed: () }
+    /// Hands out the single process-wide `StopVerifierMintKey` at most once inside `exec_core`.
+    pub(super) fn take_once() -> Option<Self> {
+        static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if TAKEN
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            Some(Self { _sealed: () })
+        } else {
+            None
+        }
     }
 }
 
-/// Hands one non-forgeable `StopVerifierMintKey` from `exec_core` to `epoch_runtime::stop_verifier` (U3 / U10 R5).
-impl StopVerifierMintKey {
-    pub const fn init() -> Self {
-        Self::new()
-    }
-}
-
-/// Verified physical `ExactStop` absence proof for Sandbox T20 release (U3 / U10 R5).
+/// Verified physical `ExactStop` absence proof for Sandbox T20 release (U3 / U10 R5 / H9).
 ///
-/// Carries private fields with no `Default`, `Deserialize`, or `From<HostObjectAbsenceProof>`,
-/// so `HostObjectAbsenceProof::OperatorFence` / `EpochReplacement` cannot be passed to
-/// `ExecutorOutcome::Absent` or `AttemptProof::PhysicalAbsence` at compile time (A06).
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+/// Non-`Clone`, non-`Default`, non-`Deserialize`, private fields, and NO constructor from a raw
+/// `HostObjectAbsenceProof`. Produced EXCLUSIVELY by `verify_exact_stop_observation` via the
+/// single `StopVerifierMintKey` installed in `epoch_runtime::stop_verifier` (or inside the kernel
+/// for settled Stop index resolution).
+#[derive(Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(transparent)]
 pub struct ExactStopProof {
     inner: HostObjectAbsenceProof,
 }
 
-impl ExactStopProof {
-    /// Mints an `ExactStopProof` using the `StopVerifierMintKey` held by `epoch_runtime::stop_verifier`.
-    pub fn mint(
-        _key: &StopVerifierMintKey,
-        proof: HostObjectAbsenceProof,
-    ) -> Result<Self, &'static str> {
-        if !matches!(proof, HostObjectAbsenceProof::ExactStop { .. }) {
-            return Err("only ExactStop may be minted for local Sandbox release");
-        }
-        Ok(Self { inner: proof })
+/// Single authoritative decider verifying physical or settled `ExactStop` evidence against
+/// `spec` and `observing_physical_epoch` (U1 / U3 / U10 R5 / H9).
+pub(super) fn verify_exact_stop_observation(
+    spec: &crate::contract::HostSandboxObjectSpec,
+    observing_physical_epoch: &str,
+    writer_observation: Value,
+    resource_summary: Option<Value>,
+) -> Result<ExactStopProof, &'static str> {
+    if spec.origin_physical_epoch != observing_physical_epoch {
+        return Err("cross_epoch_exact_stop_refused");
     }
+    let Some(obs) = writer_observation.as_object() else {
+        return Err("exact_stop_writer_observation_invalid");
+    };
+    const ALLOWED_WRITER_KEYS: [&str; 5] = [
+        "state",
+        "storageRef",
+        "scopeDigest",
+        "attachmentGeneration",
+        "layoutDigest",
+    ];
+    if obs
+        .keys()
+        .any(|key| !ALLOWED_WRITER_KEYS.contains(&key.as_str()))
+    {
+        return Err("exact_stop_writer_observation_unexpected_key");
+    }
+    if obs.get("state").and_then(Value::as_str) != Some("detached") {
+        return Err("exact_stop_writer_not_detached");
+    }
+    if obs.get("storageRef").and_then(Value::as_str) != Some(spec.storage.storage_ref.as_str()) {
+        return Err("exact_stop_storage_ref_mismatch");
+    }
+    if obs.get("scopeDigest").and_then(Value::as_str) != Some(spec.storage.scope_digest.as_str()) {
+        return Err("exact_stop_scope_digest_mismatch");
+    }
+    if obs.get("attachmentGeneration").and_then(Value::as_u64)
+        != Some(spec.storage.attachment_generation)
+    {
+        return Err("exact_stop_attachment_generation_missing_or_mismatch");
+    }
+    if let Some(layout) = obs.get("layoutDigest")
+        && layout.as_str() != Some(spec.storage.layout_digest.as_str())
+    {
+        return Err("exact_stop_layout_digest_mismatch");
+    }
+    Ok(ExactStopProof {
+        inner: HostObjectAbsenceProof::ExactStop {
+            incarnation_id: spec.incarnation_id.clone(),
+            sandbox_id: spec.sandbox_id.clone(),
+            origin_physical_epoch: spec.origin_physical_epoch.clone(),
+            observing_physical_epoch: observing_physical_epoch.to_owned(),
+            writer_observation,
+            resource_summary,
+        },
+    })
+}
 
-    /// Mints an `ExactStopProof` inside `exec_core` from a verified settled Stop receipt.
-    pub(super) fn from_settled_exact_stop(proof: HostObjectAbsenceProof) -> Result<Self, &'static str> {
-        if !matches!(proof, HostObjectAbsenceProof::ExactStop { .. }) {
-            return Err("only ExactStop may be constructed from settled Stop");
-        }
-        Ok(Self { inner: proof })
+impl ExactStopProof {
+    /// Verifies and mints an `ExactStopProof` using the single-use `StopVerifierMintKey` held
+    /// exclusively by `epoch_runtime::stop_verifier` (U3 / U10 R5 / H9).
+    pub fn verify_with_key(
+        _key: &StopVerifierMintKey,
+        spec: &crate::contract::HostSandboxObjectSpec,
+        observing_physical_epoch: &str,
+        writer_observation: Value,
+        resource_summary: Option<Value>,
+    ) -> Result<Self, &'static str> {
+        verify_exact_stop_observation(
+            spec,
+            observing_physical_epoch,
+            writer_observation,
+            resource_summary,
+        )
     }
 
     /// Read-only view of the underlying wire `HostObjectAbsenceProof::ExactStop`.
@@ -114,7 +178,7 @@ impl ExactStopProof {
 }
 
 /// Outcome reported by an off-loop executor when an object finishes or releases.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum ExecutorOutcome {
     Succeeded {
         result: Value,
@@ -142,7 +206,7 @@ enum DesiredAccept {
 }
 
 /// Every input event fed into the pure kernel reducer.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub(super) enum KernelEvent {
     SessionConnected {
         physical_epoch: String,
@@ -645,7 +709,7 @@ impl HostKernel {
         )
     }
 
-    /// Public entry into the single R2 release-proof validator for `id`.
+    /// Public entry into the target-binding match for a verified `ExactStopProof` (U3 / H9).
     pub(super) fn verify_stop_absence_proof_for_id(
         &self,
         id: &str,
@@ -653,7 +717,7 @@ impl HostKernel {
     ) -> bool {
         self.objects
             .get(id)
-            .is_some_and(|obj| self.verify_stop_absence_proof(obj, proof.as_wire_proof()))
+            .is_some_and(|obj| self.matches_stop_target(obj, proof))
     }
 
     /// Applies a `DesiredReceived` snapshot with optional per-object Core remaining budgets and
@@ -1038,11 +1102,10 @@ impl HostKernel {
             )
     }
 
-    /// Single enforcement point for R2 / H-P2 T20 target verification: verifies that a Sandbox
-    /// Stop absence proof carries all required fields (original target, both Epochs, detached
-    /// writer state, storageRef, scopeDigest, attachmentGeneration, and matching layoutDigest when
-    /// carried, with no unknown extra keys) before standing claims may be released.
-    fn verify_stop_absence_proof(&self, obj: &ManagedObject, proof: &HostObjectAbsenceProof) -> bool {
+    /// Matches an already-verified `ExactStopProof` against the outstanding Sandbox target's
+    /// identity and session Epoch (U3 / H9: physical writer evidence is decided ONCE by
+    /// `verify_exact_stop_observation`, never re-decided here).
+    fn matches_stop_target(&self, obj: &ManagedObject, proof: &ExactStopProof) -> bool {
         if obj.kind != HostObjectKind::Sandbox {
             return false;
         }
@@ -1050,7 +1113,7 @@ impl HostKernel {
             return false;
         };
         let session_epoch = self.session.as_ref().map(|s| s.physical_epoch.as_str());
-        match proof {
+        match proof.as_wire_proof() {
             HostObjectAbsenceProof::ExactStop {
                 incarnation_id,
                 sandbox_id,
@@ -1074,46 +1137,13 @@ impl HostKernel {
                 let Some(obs) = writer_observation.as_object() else {
                     return false;
                 };
-                const ALLOWED_WRITER_KEYS: [&str; 5] = [
-                    "state",
-                    "storageRef",
-                    "scopeDigest",
-                    "attachmentGeneration",
-                    "layoutDigest",
-                ];
-                if obs
-                    .keys()
-                    .any(|key| !ALLOWED_WRITER_KEYS.contains(&key.as_str()))
-                {
-                    return false;
-                }
-                if obs.get("state").and_then(Value::as_str) != Some("detached") {
-                    return false;
-                }
-                if obs.get("storageRef").and_then(Value::as_str)
-                    != Some(spec.storage.storage_ref.as_str())
-                {
-                    return false;
-                }
-                if obs.get("scopeDigest").and_then(Value::as_str)
-                    != Some(spec.storage.scope_digest.as_str())
-                {
-                    return false;
-                }
-                if obs.get("attachmentGeneration").and_then(Value::as_u64)
-                    != Some(spec.storage.attachment_generation)
-                {
-                    return false;
-                }
-                if let Some(layout) = obs.get("layoutDigest")
-                    && layout.as_str() != Some(spec.storage.layout_digest.as_str())
-                {
-                    return false;
-                }
-                true
+                obs.get("storageRef").and_then(Value::as_str)
+                    == Some(spec.storage.storage_ref.as_str())
+                    && obs.get("scopeDigest").and_then(Value::as_str)
+                        == Some(spec.storage.scope_digest.as_str())
+                    && obs.get("attachmentGeneration").and_then(Value::as_u64)
+                        == Some(spec.storage.attachment_generation)
             }
-            // U3: EpochReplacement and OperatorFence stay readable wire variants in `contract`
-            // and NEVER grant local Sandbox T20 release.
             HostObjectAbsenceProof::EpochReplacement { .. }
             | HostObjectAbsenceProof::OperatorFence { .. }
             | HostObjectAbsenceProof::NeverStarted => false,
@@ -1979,13 +2009,12 @@ impl HostKernel {
                 self.release_transient_pools(id);
                 match outcome {
                     ExecutorOutcome::Absent { proof } => {
-                        let wire_proof = proof.into_wire_proof();
-                        // H-P2 / T20 / U3: verify original target, both Epochs, writer and generation
-                        // BEFORE releasing standing pools; mismatch -> T21 keeping standing claims.
+                        // H-P2 / T20 / U3 / H9: match the verified ExactStopProof against this
+                        // outstanding Sandbox target BEFORE releasing standing pools.
                         let proof_matches = self
                             .objects
                             .get(id)
-                            .is_some_and(|obj| self.verify_stop_absence_proof(obj, &wire_proof));
+                            .is_some_and(|obj| self.matches_stop_target(obj, &proof));
                         if !proof_matches {
                             if let Some(obj) = self.objects.get_mut(id) {
                                 obj.phase = ObjectPhaseState::UnknownReleaseFailed {
@@ -1998,6 +2027,7 @@ impl HostKernel {
                             }
                             return;
                         }
+                        let wire_proof = proof.into_wire_proof();
                         // T20 (I1, I2): sole path releasing Sandbox standing_pools.
                         self.release_standing_pools(id, &wire_proof);
                         let current_epoch =
@@ -2283,22 +2313,23 @@ impl HostKernel {
             else {
                 continue;
             };
-            let proof = HostObjectAbsenceProof::ExactStop {
-                incarnation_id: spec.incarnation_id.clone(),
-                sandbox_id: spec.sandbox_id.clone(),
-                origin_physical_epoch: spec.origin_physical_epoch.clone(),
-                observing_physical_epoch: current_epoch.clone(),
-                writer_observation: serde_json::json!({
+            let Ok(verified_proof) = verify_exact_stop_observation(
+                &spec,
+                &current_epoch,
+                serde_json::json!({
                     "state": "detached",
                     "storageRef": storage_ref,
                     "scopeDigest": scope_digest,
                     "attachmentGeneration": attachment_generation,
                 }),
-                resource_summary: None,
+                None,
+            ) else {
+                continue;
             };
-            if !self.verify_stop_absence_proof(obj, &proof) {
+            if !self.matches_stop_target(obj, &verified_proof) {
                 continue;
             }
+            let proof = verified_proof.into_wire_proof();
             self.release_standing_pools(&id, &proof);
             let want_forget = if let Some(obj) = self.objects.get_mut(&id) {
                 obj.phase = ObjectPhaseState::Absent { proof };

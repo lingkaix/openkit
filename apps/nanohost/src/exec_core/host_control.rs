@@ -1059,6 +1059,12 @@ impl HostControl {
         }
     }
 
+    /// Hands the single process-wide `StopVerifierMintKey` once from `exec_core` to root so
+    /// root installs it exclusively into `epoch_runtime::stop_verifier` (U3 / U10 R5 / H9).
+    pub fn take_stop_verifier_key(&mut self) -> Option<super::kernel::StopVerifierMintKey> {
+        super::kernel::StopVerifierMintKey::take_once()
+    }
+
     /// Replaces the driver-owned immutable receipt index snapshot from the writer channel (U8).
     /// Zero locks shared with workers or the receipt writer.
     pub fn update_receipt_index(&mut self, snapshot: Arc<ReceiptIndexSnapshot>) {
@@ -1435,7 +1441,6 @@ impl HostControl {
                     && !matches!(&outcome, ExecutorOutcome::Absent { .. })
                     && let Some(late_proof) = staged_late_proof
                 {
-                    proof = Some(AttemptProof::PhysicalAbsence(late_proof.clone()));
                     outcome = ExecutorOutcome::Absent { proof: late_proof };
                 }
                 // O3 / F129 / W8: once Epoch is invalidated, suppress ALL unproved Stop results

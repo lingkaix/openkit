@@ -694,12 +694,15 @@ impl SessionControlLoop {
         // U6 / U8: share the single Epoch permit and subscribe driver-owned immutable receipt index.
         let epoch_cancel = worker_env.epoch_cancel.clone();
         let (initial_index, driver_index_rx) = shared_receipts.subscribe_driver_index();
-        let control = HostControl::with_receipt_index(
+        let mut control = HostControl::with_receipt_index(
             configured_slots,
             Arc::clone(&clock) as Arc<dyn Clock>,
             epoch_cancel,
             initial_index,
         );
+        if let Some(mint_key) = control.take_stop_verifier_key() {
+            epoch_runtime::StopContainers::install_mint_key(mint_key);
+        }
         let (attempt_runtime, attempt_done_rx, reaper_rx) =
             AttemptRuntime::new(LaneConfig::new(configured_slots, 1));
         attempt_runtime.spawn_reaper(reaper_rx);
