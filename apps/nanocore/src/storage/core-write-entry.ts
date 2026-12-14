@@ -326,7 +326,6 @@ interface PendingEntry<TRecovery = unknown> {
   readonly inputDigest: string;
   readonly expectedTenure: HostTenureBinding | null;
   readonly internalReattachOpen: boolean;
-  postedAsEnvelope?: boolean | undefined;
   detachAbort?: (() => void) | undefined;
   detachConnection?: (() => void) | undefined;
   deadlineTimer?: ReturnType<typeof setTimeout> | undefined;
@@ -1731,18 +1730,6 @@ export function createCoreWriteEntry<
       return;
     }
     entry.productPublication?.receipt.resolve();
-    if (!entry.postedAsEnvelope) {
-      if (value.status === 'error') {
-        complete(
-          value.id,
-          undefined,
-          new ControlStoreWorkerError(value.code, value.commit, value.domain, wireOutcome)
-        );
-      } else {
-        complete(value.id, value);
-      }
-      return;
-    }
     if (wireAck === undefined) {
       complete(value.id, undefined, new ControlStoreWorkerError('unavailable', 'unknown'));
       fail(host);
@@ -2182,14 +2169,8 @@ export function createCoreWriteEntry<
           }
         }
       }
-      const isPlainShutdown =
-        request.operation === 'shutdown-readers' ||
-        (request.operation === 'shutdown' && !request.coldUsers?.length);
       const acknowledgedReceipts =
-        !isPlainShutdown &&
-        'database' in request &&
-        request.operation !== 'open' &&
-        request.operation !== 'close'
+        'database' in request && request.operation !== 'open' && request.operation !== 'close'
           ? drainReceiptAcks(request.database)
           : undefined;
       entry.piggybackedReceiptAcks = acknowledgedReceipts;
@@ -2216,13 +2197,10 @@ export function createCoreWriteEntry<
         ...(acknowledgedReceipts ? { acknowledgedReceipts } : {}),
         command: innerCommand,
       };
-      entry.postedAsEnvelope = !isPlainShutdown;
-      const wireMessage: ControlWorkerRequest | CoreWriteWireCommandEnvelope = isPlainShutdown
-        ? request
-        : ({
-            ...('database' in request ? { database: request.database } : {}),
-            ...envelope,
-          } as CoreWriteWireCommandEnvelope);
+      const wireMessage: CoreWriteWireCommandEnvelope = {
+        ...('database' in request ? { database: request.database } : {}),
+        ...envelope,
+      } as CoreWriteWireCommandEnvelope;
       emitCoreWriteEntryObservation({
         kind: 'post',
         operation: request.operation,
