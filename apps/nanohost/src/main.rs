@@ -975,21 +975,14 @@ impl SessionControlLoop {
                 }
                 ControlAction::RetireSandboxReceipts {
                     object_id: _,
-                    sandbox_id,
                     origin_physical_epoch,
-                    create_request_id,
-                    delete_request_id,
+                    create_key,
+                    stop_key,
                 } => {
-                    self.shared_receipts.enqueue_ack_verified(
-                        create_request_id,
-                        sandbox_id.clone(),
-                        origin_physical_epoch.clone(),
-                    );
-                    self.shared_receipts.enqueue_ack_verified(
-                        delete_request_id,
-                        sandbox_id,
-                        origin_physical_epoch,
-                    );
+                    self.shared_receipts
+                        .enqueue_ack_verified(create_key, origin_physical_epoch.clone());
+                    self.shared_receipts
+                        .enqueue_ack_verified(stop_key, origin_physical_epoch);
                 }
                 ControlAction::RetireStandingCustody { custody_ids } => {
                     let vault = self.sandbox_deps.vault.clone();

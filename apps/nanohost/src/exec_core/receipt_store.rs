@@ -1076,55 +1076,64 @@ impl ReceiptStore {
             .collect())
     }
 
-    /// Retires a verified key before unlinking its receipt, including an older still-retained Q.
-    pub fn ack(&mut self, key: &str) -> io::Result<()> {
-        self.check_identity()?;
-        if !crate::contract::Contract::hex_id(key) || !is_missing(&self.staging_path(key))? {
-            return Err(invalid());
-        }
-        match self.read_record(key) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        }
-        if !self.identity.retired_in_current_epoch.contains(key) {
-            let mut next = self.identity.clone();
-            next.retired_in_current_epoch.insert(key.to_owned());
-            self.write_identity(next)?;
-        }
-        fs::remove_file(self.record_path(key))?;
-        self.directory.sync_all()
-    }
-
-    /// Retires a receipt key ONLY after checking that the stored record matches the known
-    /// T18 target's `sandbox_id` and `origin_physical_epoch` (U2: never retire by bare string).
+    /// Retires a receipt key ONLY after checking that the stored record matches the complete
+    /// typed original (`operation`, `request_id`, `sandbox_id`, `origin_physical_epoch`,
+    /// `attempt_id`, and for Create also `storage_ref` and `attachment_generation`; U2 / U9 / H1).
     pub(super) fn ack_verified(
         &mut self,
-        key: &str,
-        expected_sandbox_id: &str,
+        key: &ReceiptKey,
         expected_origin_epoch: &str,
     ) -> io::Result<()> {
         self.check_identity()?;
-        if !crate::contract::Contract::hex_id(key) || !is_missing(&self.staging_path(key))? {
+        let request_id = receipt_key_request_id(key);
+        if !crate::contract::Contract::hex_id(request_id)
+            || !is_missing(&self.staging_path(request_id))?
+        {
             return Err(invalid());
         }
-        match self.read_record(key) {
+        match self.read_record(request_id) {
             Ok(record) => {
-                if record.sandbox_id != expected_sandbox_id
-                    || record.origin_physical_epoch != expected_origin_epoch
-                {
+                let matches = match key {
+                    ReceiptKey::Create {
+                        request_id,
+                        attempt_id,
+                        sandbox_id,
+                        storage_ref,
+                        attachment_generation,
+                    } => {
+                        record.request_id == *request_id
+                            && record.operation == "sandbox.create"
+                            && record.origin_physical_epoch == expected_origin_epoch
+                            && record.sandbox_id == *sandbox_id
+                            && record.attempt_id == *attempt_id
+                            && record.storage_ref == *storage_ref
+                            && record.attachment_generation == *attachment_generation
+                    }
+                    ReceiptKey::Stop {
+                        delete_request_id,
+                        sandbox_id,
+                        incarnation_id,
+                    } => {
+                        record.request_id == *delete_request_id
+                            && record.operation == "sandbox.delete"
+                            && record.origin_physical_epoch == expected_origin_epoch
+                            && record.sandbox_id == *sandbox_id
+                            && record.attempt_id == *incarnation_id
+                    }
+                };
+                if !matches {
                     return Err(invalid());
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         }
-        if !self.identity.retired_in_current_epoch.contains(key) {
+        if !self.identity.retired_in_current_epoch.contains(request_id) {
             let mut next = self.identity.clone();
-            next.retired_in_current_epoch.insert(key.to_owned());
+            next.retired_in_current_epoch.insert(request_id.to_owned());
             self.write_identity(next)?;
         }
-        fs::remove_file(self.record_path(key))?;
+        fs::remove_file(self.record_path(request_id))?;
         self.directory.sync_all()
     }
 
@@ -1933,13 +1942,8 @@ enum ReceiptWriterCmd {
         generation: u64,
         reply: WriterReply<io::Result<()>>,
     },
-    Ack {
-        key: String,
-        reply: WriterReply<io::Result<()>>,
-    },
     AckVerified {
-        key: String,
-        expected_sandbox_id: String,
+        key: ReceiptKey,
         expected_origin_epoch: String,
         reply: WriterReply<io::Result<()>>,
     },
@@ -2200,38 +2204,18 @@ impl SharedReceiptStore {
                         }
                         reply.send(res);
                     }
-                    ReceiptWriterCmd::Ack { key, reply } => {
-                        let res = store.ack(&key);
-                        if res.is_ok() {
-                            current.identity = store.identity.clone();
-                            current.records.remove(&key);
-                            current.staged_keys.remove(&key);
-                            current.quarantined_keys.remove(&key);
-                            publish_snapshot(
-                                &mut current,
-                                &watch_tx,
-                                &mut driver_subs,
-                                &committed_version_writer,
-                            );
-                        }
-                        reply.send(res);
-                    }
                     ReceiptWriterCmd::AckVerified {
                         key,
-                        expected_sandbox_id,
                         expected_origin_epoch,
                         reply,
                     } => {
-                        let res = store.ack_verified(
-                            &key,
-                            &expected_sandbox_id,
-                            &expected_origin_epoch,
-                        );
+                        let res = store.ack_verified(&key, &expected_origin_epoch);
                         if res.is_ok() {
+                            let req_id = receipt_key_request_id(&key);
                             current.identity = store.identity.clone();
-                            current.records.remove(&key);
-                            current.staged_keys.remove(&key);
-                            current.quarantined_keys.remove(&key);
+                            current.records.remove(req_id);
+                            current.staged_keys.remove(req_id);
+                            current.quarantined_keys.remove(req_id);
                             publish_snapshot(
                                 &mut current,
                                 &watch_tx,
@@ -2322,30 +2306,11 @@ impl SharedReceiptStore {
             .map_err(|_| io::Error::other("receipt writer thread unavailable"))?
     }
 
-    /// Retires a verified receipt key after Core ACK on the dedicated writer thread.
-    pub fn ack(&self, key: &str) -> io::Result<()> {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        self.writer_tx
-            .send(ReceiptWriterCmd::Ack {
-                key: key.to_owned(),
-                reply: WriterReply::Sync(tx),
-            })
-            .map_err(|_| io::Error::other("receipt writer thread unavailable"))?;
-        rx.recv()
-            .map_err(|_| io::Error::other("receipt writer thread unavailable"))?
-    }
-
-    /// Enqueues T18 receipt retirement verified against the known target's sandbox/epoch (U2).
-    pub fn enqueue_ack_verified(
-        &self,
-        key: String,
-        expected_sandbox_id: String,
-        expected_origin_epoch: String,
-    ) {
+    /// Enqueues T18 receipt retirement verified against the complete typed original (U2 / U9 / H1).
+    pub fn enqueue_ack_verified(&self, key: ReceiptKey, expected_origin_epoch: String) {
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let _ = self.writer_tx.send(ReceiptWriterCmd::AckVerified {
             key,
-            expected_sandbox_id,
             expected_origin_epoch,
             reply: WriterReply::Async(tx),
         });
@@ -2768,7 +2733,19 @@ mod tests {
         first.admit(&q, EPOCH_1, &original).unwrap();
         drop(first);
         let mut second = fixture.open(EPOCH_2).unwrap();
-        second.ack(&q).unwrap();
+        let create_key = ReceiptKey::Create {
+            request_id: q.clone(),
+            attempt_id: original["leaseId"].as_str().unwrap().to_owned(),
+            sandbox_id: original["sandboxId"].as_str().unwrap().to_owned(),
+            storage_ref: original["storage"]["storageRef"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            attachment_generation: original["storage"]["attachmentGeneration"]
+                .as_u64()
+                .unwrap(),
+        };
+        second.ack_verified(&create_key, EPOCH_1).unwrap();
         assert_eq!(second.lookup(&q).0, "retired");
         assert!(!second.record_path(&q).exists());
         drop(second);
@@ -2849,7 +2826,17 @@ mod tests {
         let mut changed = input.clone();
         changed["environment"]["WITNESS"] = json!("different");
         assert!(reopened.admit(&key, epoch, &changed).is_err());
-        reopened.ack(&key).unwrap();
+        let create_key = ReceiptKey::Create {
+            request_id: key.clone(),
+            attempt_id: input["leaseId"].as_str().unwrap().to_owned(),
+            sandbox_id: input["sandboxId"].as_str().unwrap().to_owned(),
+            storage_ref: input["storage"]["storageRef"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            attachment_generation: input["storage"]["attachmentGeneration"].as_u64().unwrap(),
+        };
+        reopened.ack_verified(&create_key, epoch).unwrap();
         assert_eq!(
             reopened.report(std::slice::from_ref(&key))["reports"][0]["status"],
             "retired"
