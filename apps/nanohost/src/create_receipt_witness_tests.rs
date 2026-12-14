@@ -3038,3 +3038,70 @@ fn check_pending_receipt(
         })
     });
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn r2_06_inspection_reply_does_not_stall_restart() {
+    use crate::boundary_tests::host_u3_cases_a_tests::{LIMIT, root, run_in_child};
+    use crate::exec_core::test_points as points;
+    if run_in_child() {
+        return;
+    }
+    let dir = root("reply-restart");
+    let receipts = receipt_root(&dir.0);
+    let (mut coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let mut monitor = tokio::process::Command::new("sleep")
+        .arg("20")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let inspection = crate::observe::InspectionState::new(
+        coordinator.physical_epoch().to_owned(),
+        monitor.id().unwrap(),
+    )
+    .unwrap();
+    coordinator.fixture_attach_inspection_state(inspection.clone());
+    // End the established session with a retryable Core response while
+    // the reply worker still holds its guard. Time from before the 503.
+    let (ready, measurement) = std::sync::mpsc::channel();
+    let mut peer = CorePeer::start(move |seen, previous| {
+        if seen.connection == 0 && previous.iter().any(|e| e.path == EXCHANGE) {
+            let (held, release) = inspection.fixture_hold_reply_guard();
+            held.recv_timeout(LIMIT).expect("inspection reply not ready");
+            ready
+                .send((std::time::Instant::now(), points::completed_ticks(), release))
+                .unwrap();
+            return Reply::Status(503);
+        }
+        exchange(seen, 1, &[])
+    })
+    .await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let initial = host
+        .wait(&mut peer, LIMIT, |log| {
+            log.iter()
+                .filter(|e| e.connection == 0 && e.path == EXCHANGE)
+                .count()
+                >= 2
+        })
+        .await;
+    assert!(matches!(initial, Waited::Met), "missing established session");
+    let (start, before, release) = measurement.try_recv().unwrap();
+    tokio::select! {
+        () = tokio::time::sleep(Duration::from_millis(900)) => {}
+        _ = host.future.as_mut().unwrap().as_mut() => panic!("Host ended during restart"),
+    }
+    let elapsed = start.elapsed();
+    let ticks = points::completed_ticks() - before;
+    let held = release.send(()).is_ok();
+    assert!(
+        held && elapsed < Duration::from_secs(2) && ticks >= 2,
+        "inspection reply stalled the driver during restart: {elapsed:?}, {ticks} ticks"
+    );
+    let next = host
+        .wait(&mut peer, LIMIT, |log| {
+            log.iter().any(|e| e.connection == 1 && e.path == EXCHANGE)
+        })
+        .await;
+    assert!(matches!(next, Waited::Met), "missing successor exchange");
+    monitor.kill().await.unwrap();
+}
