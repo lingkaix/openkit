@@ -31,6 +31,6 @@ export async function publishCoreJournal(
       productOwner: scope.owner,
       contentMount: scope.contentMount,
     });
-    return client.coreJournal(database, snapshot, frozenOptions);
+    return (await client.coreJournal(database, snapshot, frozenOptions)).result;
   });
 }

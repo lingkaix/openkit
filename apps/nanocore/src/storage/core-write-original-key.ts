@@ -81,11 +81,6 @@ export interface CoreWriteLostAckReconciler {
     readonly originalKey: CoreWriteOriginalKey;
     readonly inputDigest: string;
   }): Promise<CoreWriteReadbackEvidence>;
-  /** Returns the canonical input digest frozen & posted by the sealed entry for `(databaseKey, originalKey)`. */
-  lastSubmittedInputDigest?(
-    databaseKey: string,
-    originalKey: CoreWriteOriginalKey
-  ): string | undefined;
   /** Settles a late valid ACK at most once; duplicate late ACKs return `false`. */
   settleLateAckOnce(ack: CommandFinalAck): boolean;
 }

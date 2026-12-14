@@ -1169,16 +1169,18 @@ export function createNanoHostObjectExchange(
           knowledgeBaseId: null,
         },
       });
-      return client.coreJournal(
-        database,
-        { kind: 'host-desired-objects', mutation },
-        {
-          originalKey,
-          expectedTenure: tenure,
-          deadline,
-          ...(options?.signal ? { signal: options.signal } : {}),
-        }
-      );
+      return (
+        await client.coreJournal(
+          database,
+          { kind: 'host-desired-objects', mutation },
+          {
+            originalKey,
+            expectedTenure: tenure,
+            deadline,
+            ...(options?.signal ? { signal: options.signal } : {}),
+          }
+        )
+      ).result;
     });
     if (raw === null) {
       throw new NanoHostObjectExchangeError(

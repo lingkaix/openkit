@@ -102,7 +102,6 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
   private readonly isolatedHosts = new Map<number, IsolatedHostRecord>();
   private readonly reattachFailedHosts = new Set<number>();
   private readonly postedIncarnationByKey = new Map<string, string>();
-  private readonly postedInputDigestByKey = new Map<string, string>();
   private readonly settledLateAcks = new Set<string>();
   private readonly settledLateAckCells = new WeakSet<object>();
   private productReadbackExecutor: ProductReadbackRouteExecutor | undefined;
@@ -125,30 +124,6 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
       if (oldest !== undefined) this.postedIncarnationByKey.delete(oldest);
     }
     this.postedIncarnationByKey.set(key, hostIncarnation);
-  }
-
-  /** Records the exact canonical input digest frozen & posted by the sealed entry for `(databaseKey, originalKey)` (RB26, R4). */
-  recordSubmittedInputDigest(
-    databaseKey: string,
-    originalKey: CoreWriteOriginalKey,
-    inputDigest: string
-  ): void {
-    const key = postedIncarnationKey(databaseKey, originalKey);
-    if (this.postedInputDigestByKey.has(key)) {
-      this.postedInputDigestByKey.delete(key);
-    } else if (this.postedInputDigestByKey.size >= MAX_POSTED_INCARNATION_KEYS) {
-      const oldest = this.postedInputDigestByKey.keys().next().value;
-      if (oldest !== undefined) this.postedInputDigestByKey.delete(oldest);
-    }
-    this.postedInputDigestByKey.set(key, inputDigest);
-  }
-
-  /** Returns the canonical input digest frozen & posted by the sealed entry for `(databaseKey, originalKey)`. */
-  lastSubmittedInputDigest(
-    databaseKey: string,
-    originalKey: CoreWriteOriginalKey
-  ): string | undefined {
-    return this.postedInputDigestByKey.get(postedIncarnationKey(databaseKey, originalKey));
   }
 
   /** Wires or replaces the product readback router (off-Main read worker). */
@@ -320,7 +295,6 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     this.isolatedHosts.clear();
     this.reattachFailedHosts.clear();
     this.postedIncarnationByKey.clear();
-    this.postedInputDigestByKey.clear();
     this.settledLateAcks.clear();
   }
 }

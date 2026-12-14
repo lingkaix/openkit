@@ -296,6 +296,7 @@ import { deadlineFromTimeoutMs } from './core-write-time.js';
 import type {
   ControlProvenanceInput,
   ControlSqlStatement,
+  CoreWriteOperationOutcome,
   CoreWriteSqlOutcome,
   ServerOwnerDescriptor,
   UnscopedOpenFile,
@@ -8867,13 +8868,27 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   }
 
   /** Joins the exact lifecycle tuple to the existing Core writer after migrations, before close. */
-  async coreBootAudit(db: CoreDb, input: ControlBootAuditInput): Promise<void> {
+  async coreBootAudit(
+    db: CoreDb,
+    input: ControlBootAuditInput,
+    rawOptions?: CoreWriteCallOptions
+  ): Promise<CoreWriteOperationOutcome<void>> {
     input = freezeEntry(input);
+    let options: CoreWriteCallOptions | undefined;
+    try {
+      options = freezeCallOptions(rawOptions);
+    } catch (error) {
+      if (error instanceof CoreWriteEntryError) {
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+      }
+      throw error;
+    }
+    this.entry.assertAdmitted(options);
     const scope = nativeProductScope(db.dataRoot, { kind: 'server' });
     const database = `core:${scope.path}`;
     const admitted = this.openings.get(database);
     if (!admitted) {
-      await Promise.all([
+      const [, outcome] = await Promise.all([
         this.open({
           database,
           path: scope.path,
@@ -8883,9 +8898,13 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           productOwner: scope.owner,
           contentMount: scope.contentMount,
         }),
-        this.entry.execute({ operation: 'boot-audit', database, input }),
+        this.entry.executeWithOutcome<'boot-audit', void>(
+          { operation: 'boot-audit', database, input },
+          () => undefined,
+          { callOptions: options }
+        ),
       ]);
-      return;
+      return outcome;
     }
     if (
       admitted.command.path !== scope.path ||
@@ -8893,7 +8912,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       !isDeepStrictEqual(admitted.command.productOwner, scope.owner)
     )
       throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-    await this.entry.execute({ operation: 'boot-audit', database, input });
+    return this.entry.executeWithOutcome<'boot-audit', void>(
+      { operation: 'boot-audit', database, input },
+      () => undefined,
+      { callOptions: options }
+    );
   }
 
   /** Uses the existing Core physical owner for the closed Server ledger cases. */
@@ -9456,7 +9479,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     database: string,
     rawInput: ControlCoreJournalInput | ControlCoreImageResult,
     rawOptions?: CoreWriteCallOptions
-  ): Promise<string | null> {
+  ): Promise<CoreWriteOperationOutcome<string | null>> {
     rawInput = freezeEntry(rawInput);
     let options: CoreWriteCallOptions | undefined;
     try {
@@ -9476,11 +9499,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       throw new ControlStoreWorkerError('precondition', 'not-committed');
     this.assertAccepting();
     if (input.kind === 'read-original-allocation') {
-      const reply = await this.entry.execute(
+      return this.entry.executeWithOutcome<'core-journal', string | null>(
         { operation: 'core-journal', database, input },
+        (reply) => reply.result,
         { callOptions: options }
       );
-      return (reply as Extract<Success, { operation: 'core-journal' }>).result;
     }
     let release: (() => void) | undefined;
     let nativeRead: Opening | undefined;
@@ -9566,18 +9589,17 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       if ((input.kind === 'image-result' || input.kind === 'idle-intent') && !nativeRead)
         throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
       return await this.runOperation(
-        async () => {
-          const reply = await this.entry.execute(
+        async () =>
+          this.entry.executeWithOutcome<'core-journal', string | null>(
             {
               operation: 'core-journal',
               database,
               input,
               ...(nativeRead?.identity ? { nanoHostOwnerIdentity: nativeRead.identity } : {}),
             },
+            (reply) => reply.result,
             { callOptions: options }
-          );
-          return (reply as Extract<Success, { operation: 'core-journal' }>).result;
-        },
+          ),
         undefined,
         nativeRead ? nativeDatabase : undefined,
         undefined,
