@@ -260,6 +260,14 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     const liveInFlight =
       hostIndex !== undefined &&
       this.hooks.hasLiveInFlight?.(hostIndex, input.databaseKey, input.originalKey) === true;
+    // R6 / RA22: While the original attempt is still pending/live, readback MUST stay `still-unknown`.
+    if (liveInFlight) {
+      return {
+        kind: 'still-unknown',
+        originalKey: input.originalKey,
+        reason: 'worker-alive',
+      };
+    }
     const postedIncarnation = this.postedIncarnationByKey.get(
       postedIncarnationKey(input.databaseKey, input.originalKey)
     );

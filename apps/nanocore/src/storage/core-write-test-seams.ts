@@ -396,3 +396,80 @@ export function emitCoreWriteDecisionTransition(event: CoreWriteDecisionTransiti
     }
   }
 }
+
+/** Per-database worker execution counters observed on Main (S3 NEEDS-POINT: RB01, RB24, growth). */
+export interface CoreWriteWorkerCounters {
+  readonly coreWrites: number;
+  readonly receiptInserts: number;
+  readonly fullTransactions: number;
+}
+
+const workerCountersByDatabase = new Map<
+  string,
+  { coreWrites: number; receiptInserts: number; fullTransactions: number }
+>();
+
+/** Internal accumulation invoked by `core-write-entry.ts` when a worker reply arrives. */
+export function recordCoreWriteWorkerCountersDelta(
+  databaseKey: string,
+  delta: CoreWriteWorkerCounters
+): void {
+  const existing = workerCountersByDatabase.get(databaseKey);
+  if (existing) {
+    existing.coreWrites += delta.coreWrites;
+    existing.receiptInserts += delta.receiptInserts;
+    existing.fullTransactions += delta.fullTransactions;
+    return;
+  }
+  workerCountersByDatabase.set(databaseKey, {
+    coreWrites: delta.coreWrites,
+    receiptInserts: delta.receiptInserts,
+    fullTransactions: delta.fullTransactions,
+  });
+}
+
+/** Internal reader backing `core-write-test-points.ts`. */
+export function readCoreWriteWorkerCountersInternal(databaseKey: string): CoreWriteWorkerCounters {
+  const current = workerCountersByDatabase.get(databaseKey);
+  return Object.freeze({
+    coreWrites: current?.coreWrites ?? 0,
+    receiptInserts: current?.receiptInserts ?? 0,
+    fullTransactions: current?.fullTransactions ?? 0,
+  });
+}
+
+/** Internal reset backing `core-write-test-points.ts`. */
+export function resetCoreWriteWorkerCountersInternal(databaseKey?: string): void {
+  if (databaseKey === undefined) {
+    workerCountersByDatabase.clear();
+    return;
+  }
+  workerCountersByDatabase.delete(databaseKey);
+}
+
+const frozenPayloadWeakRefs = new Map<string, WeakRef<object>>();
+
+function retentionKey(originalKey: CoreWriteOriginalKey): string {
+  return `${originalKey.kind}\0${originalKey.scope}\0${originalKey.key}`;
+}
+
+/** Holds ONLY a `WeakRef` to the frozen payload object for an `originalKey` (15:37Z NEEDS-POINT: D5, A18). */
+export function trackFrozenPayloadRetention(
+  originalKey: CoreWriteOriginalKey,
+  frozenPayload: unknown
+): void {
+  if (frozenPayload === null || typeof frozenPayload !== 'object') return;
+  frozenPayloadWeakRefs.set(retentionKey(originalKey), new WeakRef(frozenPayload));
+}
+
+/** Read-only probe returning `true` iff the `WeakRef` for `originalKey` still resolves to a live object. */
+export function isFrozenPayloadRetainedInternal(originalKey: CoreWriteOriginalKey): boolean {
+  const key = retentionKey(originalKey);
+  const ref = frozenPayloadWeakRefs.get(key);
+  if (!ref) return false;
+  const alive = ref.deref() !== undefined;
+  if (!alive) {
+    frozenPayloadWeakRefs.delete(key);
+  }
+  return alive;
+}

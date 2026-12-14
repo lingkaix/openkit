@@ -424,7 +424,17 @@ CREATE TABLE `lifecycle_original_commits` (
 	`committed_state` text NOT NULL,
 	`intent_json` text NOT NULL,
 	`receipt_digest` text NOT NULL,
-	`committed_at` text NOT NULL
+	`committed_at` text NOT NULL,
+	`acknowledged_at` text,
+	`expires_at` text,
+	`receipt_seq` integer
+);
+--> statement-breakpoint
+CREATE TABLE `receipt_prune_horizon` (
+	`id` integer PRIMARY KEY NOT NULL CHECK (`id` = 1),
+	`pruned_through_seq` integer DEFAULT 0 NOT NULL,
+	`pruned_through_ms` integer DEFAULT 0 NOT NULL,
+	`prune_generation` integer DEFAULT 0 NOT NULL
 );
 --> statement-breakpoint
 CREATE INDEX `lifecycle_original_commits_request_idx` ON `lifecycle_original_commits` (`request_id`);

@@ -44,7 +44,23 @@ export interface CoreWriteReceiptRecord {
   readonly stages: readonly StageCommitOutcome[];
   readonly responseJson: string | null;
   readonly createdAt: string;
+  readonly acknowledgedAt: string | null;
+  readonly expiresAt: string | null;
+  readonly receiptSeq: number | null;
+}
+
+/** Explicit batched ACK stamp delivered from Main to the worker after caller ACK delivery (R6, RA08, RA09). */
+export interface AcknowledgedReceiptStamp {
+  readonly requestKey: string;
+  readonly acknowledgedAt: string;
   readonly expiresAt: string;
+}
+
+/** Persisted single-row prune horizon preventing false `proved-not-committed` after pruning (R6, RA09). */
+export interface ReceiptPruneHorizon {
+  readonly prunedThroughSeq: number;
+  readonly prunedThroughMs: number;
+  readonly pruneGeneration: number;
 }
 
 /** Exact in-transaction receipt lookup outcome before mutating domain rows (A-P5, B-P4, D4, I6). */
@@ -236,11 +252,85 @@ function normalizeDisposition(raw: string): CoreWriteReceiptDisposition {
   return 'product-committed';
 }
 
-function computeExpiresAtIso(observedAt: string, replayRetentionMs: number): string {
-  const baseMs = Date.parse(observedAt);
-  const effectiveBase = Number.isFinite(baseMs) ? baseMs : Date.now();
-  const safeRetention = Math.max(1_000, Math.floor(replayRetentionMs));
-  return new Date(effectiveBase + safeRetention).toISOString();
+function nextReceiptSeqInTx(sqlite: Database.Database, tableName: string): number {
+  const orm = drizzle(sqlite);
+  const maxTableSeq =
+    orm.get<{ readonly maxSeq: number | null }>(
+      tableName === 'lifecycle_original_commits'
+        ? sql`SELECT MAX(receipt_seq) AS maxSeq FROM lifecycle_original_commits`
+        : sql`SELECT MAX(receipt_seq) AS maxSeq FROM idempotency_requests`
+    )?.maxSeq ?? 0;
+  let horizonSeq = 0;
+  if (hasReceiptOwnerTable(sqlite, 'receipt_prune_horizon')) {
+    horizonSeq =
+      orm.get<{ readonly prunedThroughSeq: number }>(
+        sql`SELECT pruned_through_seq AS prunedThroughSeq FROM receipt_prune_horizon WHERE id = 1`
+      )?.prunedThroughSeq ?? 0;
+  }
+  return Math.max(maxTableSeq, horizonSeq) + 1;
+}
+
+/** Reads the durable prune horizon for deciding receipts in this database (R6, RA09). */
+export function readReceiptPruneHorizon(sqlite: Database.Database): ReceiptPruneHorizon | null {
+  if (!hasReceiptOwnerTable(sqlite, 'receipt_prune_horizon')) {
+    return null;
+  }
+  const row = drizzle(sqlite).get<{
+    readonly prunedThroughSeq: number;
+    readonly prunedThroughMs: number;
+    readonly pruneGeneration: number;
+  }>(sql`
+    SELECT pruned_through_seq AS prunedThroughSeq,
+           pruned_through_ms AS prunedThroughMs,
+           prune_generation AS pruneGeneration
+    FROM receipt_prune_horizon
+    WHERE id = 1
+  `);
+  if (!row) {
+    return { prunedThroughSeq: 0, prunedThroughMs: 0, pruneGeneration: 0 };
+  }
+  return {
+    prunedThroughSeq: row.prunedThroughSeq,
+    prunedThroughMs: row.prunedThroughMs,
+    pruneGeneration: row.pruneGeneration,
+  };
+}
+
+/** Stamps explicit batched caller ACKs onto deciding receipts inside an existing write transaction (R6, RA08, RA09). */
+export function acknowledgeDecidingReceiptsInTx(
+  sqlite: Database.Database,
+  ownerKind: CoreWriteReceiptOwnerKind,
+  stamps: readonly AcknowledgedReceiptStamp[]
+): number {
+  if (stamps.length === 0) return 0;
+  const orm = drizzle(sqlite);
+  let updated = 0;
+  if (ownerKind === 'nanohost-native-original-owner') {
+    if (!hasReceiptOwnerTable(sqlite, 'lifecycle_original_commits')) return 0;
+    for (const stamp of stamps) {
+      updated += orm.run(sql`
+        UPDATE lifecycle_original_commits
+        SET acknowledged_at = COALESCE(acknowledged_at, ${stamp.acknowledgedAt}),
+            expires_at = COALESCE(expires_at, ${stamp.expiresAt})
+        WHERE original_key = ${stamp.requestKey}
+          AND object_name = 'CoreWriteReceipt'
+          AND acknowledged_at IS NULL
+      `).changes;
+    }
+    return updated;
+  }
+  if (!hasReceiptOwnerTable(sqlite, 'idempotency_requests')) return 0;
+  for (const stamp of stamps) {
+    updated += orm.run(sql`
+      UPDATE idempotency_requests
+      SET acknowledged_at = COALESCE(acknowledged_at, ${stamp.acknowledgedAt}),
+          expires_at = COALESCE(expires_at, ${stamp.expiresAt})
+      WHERE request_key = ${stamp.requestKey}
+        AND command_name = ${CORE_WRITE_RECEIPT_COMMAND_NAME}
+        AND acknowledged_at IS NULL
+    `).changes;
+  }
+  return updated;
 }
 
 function originalKeysEqual(a: CoreWriteOriginalKey, b: CoreWriteOriginalKey): boolean {
@@ -269,10 +359,14 @@ export function readDecidingReceiptRow(
       readonly intentJson: string;
       readonly receiptDigest: string;
       readonly committedAt: string;
+      readonly acknowledgedAt: string | null;
+      readonly expiresAt: string | null;
+      readonly receiptSeq: number | null;
     }>(sql`
       SELECT original_key AS originalKey, committed_state AS committedState,
              intent_json AS intentJson, receipt_digest AS receiptDigest,
-             committed_at AS committedAt
+             committed_at AS committedAt, acknowledged_at AS acknowledgedAt,
+             expires_at AS expiresAt, receipt_seq AS receiptSeq
       FROM lifecycle_original_commits
       WHERE original_key = ${requestKey}
       LIMIT 1
@@ -293,7 +387,9 @@ export function readDecidingReceiptRow(
       stages: Array.isArray(meta.stages) ? meta.stages : [],
       responseJson: row.intentJson,
       createdAt: row.committedAt,
-      expiresAt: meta.expiresAt ?? row.committedAt,
+      acknowledgedAt: row.acknowledgedAt ?? null,
+      expiresAt: row.expiresAt ?? null,
+      receiptSeq: typeof row.receiptSeq === 'number' ? row.receiptSeq : null,
     };
   }
 
@@ -307,12 +403,15 @@ export function readDecidingReceiptRow(
     readonly responseKind: string;
     readonly responseJson: string | null;
     readonly createdAt: string;
+    readonly acknowledgedAt: string | null;
     readonly expiresAt: string | null;
+    readonly receiptSeq: number | null;
   }>(sql`
     SELECT request_key AS requestKey, command_name AS commandName,
            input_hash AS inputHash, response_kind AS responseKind,
            response_json AS responseJson, created_at AS createdAt,
-           expires_at AS expiresAt
+           acknowledged_at AS acknowledgedAt, expires_at AS expiresAt,
+           receipt_seq AS receiptSeq
     FROM idempotency_requests
     WHERE request_key = ${requestKey} AND command_name = ${CORE_WRITE_RECEIPT_COMMAND_NAME}
     LIMIT 1
@@ -333,7 +432,9 @@ export function readDecidingReceiptRow(
     stages: Array.isArray(meta.stages) ? meta.stages : [],
     responseJson: row.responseJson,
     createdAt: row.createdAt,
-    expiresAt: row.expiresAt ?? row.createdAt,
+    acknowledgedAt: row.acknowledgedAt ?? null,
+    expiresAt: row.expiresAt ?? null,
+    receiptSeq: typeof row.receiptSeq === 'number' ? row.receiptSeq : null,
   };
 }
 
@@ -359,30 +460,24 @@ export function lookupDecidingReceiptInTx(
   return { status: 'match', receipt };
 }
 
-/** Persists a deciding receipt inside the same SQLite transaction as the write (A-P5, B-P4, D4, D6, D22, D24). */
+/** Persists a deciding receipt inside the same SQLite transaction as the write (A-P5, B-P4, D4, D6, D22, D24, R6). */
 export function recordDecidingReceiptInTx(
   sqlite: Database.Database,
   input: RecordDecidingReceiptInput
 ): CoreWriteReceiptRecord {
-  const existing = lookupDecidingReceiptInTx(
-    sqlite,
-    input.ownerKind,
-    input.originalKey,
-    input.inputDigest
-  );
-  if (existing.status === 'match') {
-    return existing.receipt;
-  }
-  if (existing.status === 'input-conflict') {
+  const existing = readDecidingReceiptRow(sqlite, input.ownerKind, input.originalKey);
+  if (existing !== null) {
+    if (existing.inputDigest === input.inputDigest) {
+      return existing;
+    }
     throw new CoreWriteReceiptConflictError(
       input.originalKey,
       input.inputDigest,
-      existing.observedDigest
+      existing.inputDigest
     );
   }
 
   const requestKey = formatCoreWriteReceiptKey(input.originalKey);
-  const expiresAt = computeExpiresAtIso(input.observedAt, input.replayRetentionMs);
   let serializedMeta = input.responseJson ?? null;
   if (serializedMeta === null) {
     const encodedReply =
@@ -396,7 +491,6 @@ export function recordDecidingReceiptInTx(
         disposition: input.disposition,
         revision: input.revision ?? null,
         stages: input.stages,
-        expiresAt,
         ...(withReply && encodedReply.ok
           ? { replayReply: encodedReply.value }
           : { replyNotRetained: true }),
@@ -409,29 +503,35 @@ export function recordDecidingReceiptInTx(
     serializedMeta = candidate;
   }
   const responseJson = serializedMeta;
+  let receiptSeq: number | null = null;
 
   if (input.ownerKind === 'nanohost-native-original-owner') {
     if (hasReceiptOwnerTable(sqlite, 'lifecycle_original_commits')) {
+      receiptSeq = nextReceiptSeqInTx(sqlite, 'lifecycle_original_commits');
       drizzle(sqlite).run(sql`
         INSERT INTO lifecycle_original_commits (
           original_key, owner_module, object_name, edge_id, request_id,
-          committed_state, intent_json, receipt_digest, committed_at
+          committed_state, intent_json, receipt_digest, committed_at,
+          acknowledged_at, expires_at, receipt_seq
         ) VALUES (
           ${requestKey}, 'NanoHost', 'CoreWriteReceipt', NULL, ${input.originalKey.key},
-          ${input.disposition}, ${responseJson}, ${input.inputDigest}, ${input.observedAt}
+          ${input.disposition}, ${responseJson}, ${input.inputDigest}, ${input.observedAt},
+          NULL, NULL, ${receiptSeq}
         )
       `);
     }
   } else if (hasReceiptOwnerTable(sqlite, 'idempotency_requests')) {
+    receiptSeq = nextReceiptSeqInTx(sqlite, 'idempotency_requests');
     const scopeJson = JSON.stringify(input.originalKey);
     drizzle(sqlite).run(sql`
       INSERT INTO idempotency_requests (
         request_key, command_name, request_id, scope_json, input_hash,
-        response_kind, response_id, response_json, created_at, expires_at
+        response_kind, response_id, response_json, created_at,
+        acknowledged_at, expires_at, receipt_seq
       ) VALUES (
         ${requestKey}, ${CORE_WRITE_RECEIPT_COMMAND_NAME}, ${input.originalKey.key}, ${scopeJson},
         ${input.inputDigest}, ${input.disposition}, ${input.originalKey.key}, ${responseJson},
-        ${input.observedAt}, ${expiresAt}
+        ${input.observedAt}, NULL, NULL, ${receiptSeq}
       )
     `);
   }
@@ -447,11 +547,31 @@ export function recordDecidingReceiptInTx(
     stages: [...input.stages],
     responseJson,
     createdAt: input.observedAt,
-    expiresAt,
+    acknowledgedAt: null,
+    expiresAt: null,
+    receiptSeq,
   };
 }
 
-/** Prunes only settled, acknowledged receipts whose replay window has ended (SUP-W1-RECEIPTS-1214). */
+function advanceReceiptPruneHorizonInTx(
+  sqlite: Database.Database,
+  maxDeletedSeq: number,
+  nowIso: string
+): void {
+  if (!hasReceiptOwnerTable(sqlite, 'receipt_prune_horizon')) return;
+  const parsedMs = Date.parse(nowIso);
+  const prunedThroughMs = Number.isFinite(parsedMs) ? Math.floor(parsedMs) : Date.now();
+  drizzle(sqlite).run(sql`
+    INSERT INTO receipt_prune_horizon (id, pruned_through_seq, pruned_through_ms, prune_generation)
+    VALUES (1, ${maxDeletedSeq}, ${prunedThroughMs}, 1)
+    ON CONFLICT(id) DO UPDATE SET
+      pruned_through_seq = MAX(pruned_through_seq, excluded.pruned_through_seq),
+      pruned_through_ms = MAX(pruned_through_ms, excluded.pruned_through_ms),
+      prune_generation = prune_generation + 1
+  `);
+}
+
+/** Prunes only settled, explicitly acknowledged receipts whose replay window has ended, advancing `receipt_prune_horizon` in the same tx (R6, RA08, RA09). */
 export function pruneSettledDecidingReceiptsInTx(
   sqlite: Database.Database,
   input: PruneDecidingReceiptsInput
@@ -463,45 +583,72 @@ export function pruneSettledDecidingReceiptsInTx(
   if (input.ownerKind === 'nanohost-native-original-owner') {
     if (!hasReceiptOwnerTable(sqlite, 'lifecycle_original_commits')) return 0;
     const orm = drizzle(sqlite);
-    const rows = orm.all<{ readonly requestKey: string; readonly intentJson: string }>(sql`
-      SELECT original_key AS requestKey, intent_json AS intentJson
+    const rows = orm.all<{
+      readonly requestKey: string;
+      readonly receiptSeq: number | null;
+    }>(sql`
+      SELECT original_key AS requestKey, receipt_seq AS receiptSeq
       FROM lifecycle_original_commits
       WHERE object_name = 'CoreWriteReceipt'
-      ORDER BY committed_at ASC
+        AND acknowledged_at IS NOT NULL
+        AND expires_at IS NOT NULL
+        AND expires_at <= ${input.nowIso}
+      ORDER BY expires_at ASC
       LIMIT ${limit * 2}
     `);
     let deleted = 0;
+    let maxDeletedSeq = 0;
     for (const row of rows) {
       if (deleted >= limit) break;
       if (excluded.has(row.requestKey)) continue;
-      const meta = parseReceiptMeta(row.intentJson);
-      if (meta.expiresAt && meta.expiresAt <= input.nowIso) {
-        deleted += orm.run(
-          sql`DELETE FROM lifecycle_original_commits WHERE original_key = ${row.requestKey}`
-        ).changes;
+      const changes = orm.run(
+        sql`DELETE FROM lifecycle_original_commits WHERE original_key = ${row.requestKey} AND acknowledged_at IS NOT NULL`
+      ).changes;
+      if (changes > 0) {
+        deleted += changes;
+        if (typeof row.receiptSeq === 'number' && row.receiptSeq > maxDeletedSeq) {
+          maxDeletedSeq = row.receiptSeq;
+        }
       }
+    }
+    if (deleted > 0) {
+      advanceReceiptPruneHorizonInTx(sqlite, maxDeletedSeq, input.nowIso);
     }
     return deleted;
   }
 
   if (!hasReceiptOwnerTable(sqlite, 'idempotency_requests')) return 0;
   const orm = drizzle(sqlite);
-  const rows = orm.all<{ readonly requestKey: string }>(sql`
-    SELECT request_key AS requestKey
+  const rows = orm.all<{
+    readonly requestKey: string;
+    readonly receiptSeq: number | null;
+  }>(sql`
+    SELECT request_key AS requestKey, receipt_seq AS receiptSeq
     FROM idempotency_requests
     WHERE command_name = ${CORE_WRITE_RECEIPT_COMMAND_NAME}
+      AND acknowledged_at IS NOT NULL
       AND expires_at IS NOT NULL
       AND expires_at <= ${input.nowIso}
     ORDER BY expires_at ASC
     LIMIT ${limit * 2}
   `);
   let deleted = 0;
+  let maxDeletedSeq = 0;
   for (const row of rows) {
     if (deleted >= limit) break;
     if (excluded.has(row.requestKey)) continue;
-    deleted += orm.run(
-      sql`DELETE FROM idempotency_requests WHERE request_key = ${row.requestKey} AND command_name = ${CORE_WRITE_RECEIPT_COMMAND_NAME}`
+    const changes = orm.run(
+      sql`DELETE FROM idempotency_requests WHERE request_key = ${row.requestKey} AND command_name = ${CORE_WRITE_RECEIPT_COMMAND_NAME} AND acknowledged_at IS NOT NULL`
     ).changes;
+    if (changes > 0) {
+      deleted += changes;
+      if (typeof row.receiptSeq === 'number' && row.receiptSeq > maxDeletedSeq) {
+        maxDeletedSeq = row.receiptSeq;
+      }
+    }
+  }
+  if (deleted > 0) {
+    advanceReceiptPruneHorizonInTx(sqlite, maxDeletedSeq, input.nowIso);
   }
   return deleted;
 }

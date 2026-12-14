@@ -101,6 +101,7 @@ import {
   type CoreWritePortKind,
   type CoreWriteSubmitResult,
   type CoreWriteWireCommandEnvelope,
+  type CoreWriteWorkerCountersDelta,
 } from './core-write-ports.js';
 import { registerDefaultRevokeConnectionCommands } from './core-write-publication.js';
 import type {
@@ -118,7 +119,12 @@ import {
   requiresCurrentReadyTenure,
   resolveHostAuthorityWriteFamily,
 } from './core-write-tenure.js';
-import { bindCoreWriteTestSeams, emitCoreWriteEntryObservation } from './core-write-test-seams.js';
+import {
+  bindCoreWriteTestSeams,
+  emitCoreWriteEntryObservation,
+  recordCoreWriteWorkerCountersDelta,
+  trackFrozenPayloadRetention,
+} from './core-write-test-seams.js';
 import {
   type AbsoluteMonotonicDeadline,
   deadlineFromTimeoutMs,
@@ -323,6 +329,13 @@ interface PendingEntry<TRecovery = unknown> {
   callerSettledEarly?: boolean | undefined;
   expiredAfterDeciding?: boolean | undefined;
   onInternalFinalAck?: ((ack: CommandFinalAck) => void) | undefined;
+  piggybackedReceiptAcks?:
+    | readonly {
+        readonly requestKey: string;
+        readonly acknowledgedAt: string;
+        readonly expiresAt: string;
+      }[]
+    | undefined;
   resolve(reply: SuccessReply): void;
   reject(
     error:
@@ -566,6 +579,77 @@ export function createCoreWriteEntry<
   });
 
   const pending = new Map<number, PendingEntry<TRecovery>>();
+  const pendingReceiptAcks = new Map<
+    string,
+    Map<
+      string,
+      { readonly requestKey: string; readonly acknowledgedAt: string; readonly expiresAt: string }
+    >
+  >();
+  const DEFAULT_ACK_RETENTION_MS = 24 * 60 * 60 * 1000;
+  const formatReceiptAckKey = (originalKey: CoreWriteOriginalKey): string =>
+    `core-write.receipt:${JSON.stringify([originalKey.kind, originalKey.scope, originalKey.key])}`;
+  const enqueueReceiptAck = (databaseKey: string, originalKey: CoreWriteOriginalKey): void => {
+    let byKey = pendingReceiptAcks.get(databaseKey);
+    if (!byKey) {
+      byKey = new Map();
+      pendingReceiptAcks.set(databaseKey, byKey);
+    }
+    const requestKey = formatReceiptAckKey(originalKey);
+    if (byKey.has(requestKey)) return;
+    const nowMs = Date.now();
+    byKey.set(requestKey, {
+      requestKey,
+      acknowledgedAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + DEFAULT_ACK_RETENTION_MS).toISOString(),
+    });
+  };
+  const drainReceiptAcks = (
+    databaseKey: string
+  ):
+    | readonly {
+        readonly requestKey: string;
+        readonly acknowledgedAt: string;
+        readonly expiresAt: string;
+      }[]
+    | undefined => {
+    const byKey = pendingReceiptAcks.get(databaseKey);
+    if (!byKey || byKey.size === 0) return undefined;
+    const batch: {
+      readonly requestKey: string;
+      readonly acknowledgedAt: string;
+      readonly expiresAt: string;
+    }[] = [];
+    for (const [k, stamp] of byKey.entries()) {
+      batch.push(stamp);
+      byKey.delete(k);
+      if (batch.length >= 64) break;
+    }
+    if (byKey.size === 0) pendingReceiptAcks.delete(databaseKey);
+    return batch;
+  };
+  const requeueReceiptAcks = (
+    databaseKey: string,
+    batch:
+      | readonly {
+          readonly requestKey: string;
+          readonly acknowledgedAt: string;
+          readonly expiresAt: string;
+        }[]
+      | undefined
+  ): void => {
+    if (!batch || batch.length === 0) return;
+    let byKey = pendingReceiptAcks.get(databaseKey);
+    if (!byKey) {
+      byKey = new Map();
+      pendingReceiptAcks.set(databaseKey, byKey);
+    }
+    for (const stamp of batch) {
+      if (!byKey.has(stamp.requestKey)) {
+        byKey.set(stamp.requestKey, stamp);
+      }
+    }
+  };
   const outstanding = new Map<string, number>();
   const backing = new Map<string | undefined, DatabaseBacking>();
   const backupTickets = new Map<string, CoreWriteDatabaseHold<TRecovery>>();
@@ -1532,17 +1616,20 @@ export function createCoreWriteEntry<
     let wireAck: CommandFinalAck | undefined;
     let wireOutcome: CoreWriteClassifiedOutcome | undefined;
     let wireHostIncarnation: string | undefined;
+    let wireCountersDelta: CoreWriteWorkerCountersDelta | undefined;
     if (isCoreWriteWireReplyEnvelope(rawValue)) {
       const replyEnv = rawValue as {
         readonly reply: ControlWorkerReply;
         readonly ack?: CommandFinalAck | undefined;
         readonly outcome?: CoreWriteClassifiedOutcome | undefined;
         readonly hostIncarnation?: string | undefined;
+        readonly workerCountersDelta?: CoreWriteWorkerCountersDelta | undefined;
       };
       value = replyEnv.reply;
       wireAck = replyEnv.ack;
       wireOutcome = replyEnv.outcome;
       wireHostIncarnation = replyEnv.hostIncarnation;
+      wireCountersDelta = replyEnv.workerCountersDelta;
     } else if (isControlWorkerReply(rawValue)) {
       value = rawValue;
     } else {
@@ -1601,6 +1688,10 @@ export function createCoreWriteEntry<
       return;
     }
     const ack: CommandFinalAck = wireAck;
+    const entryDbKey = 'database' in entry.command ? entry.command.database : 'control-store';
+    if (wireCountersDelta) {
+      recordCoreWriteWorkerCountersDelta(entryDbKey, wireCountersDelta);
+    }
     const emitAckTransitions = () => {
       observeDecisionCellWorkerSettlement(entry.stagePlan ?? entry.decisionCell, ack);
     };
@@ -1639,6 +1730,10 @@ export function createCoreWriteEntry<
       return;
     }
     if (value.status === 'error') {
+      if (entry.piggybackedReceiptAcks) {
+        requeueReceiptAcks(entryDbKey, entry.piggybackedReceiptAcks);
+        entry.piggybackedReceiptAcks = undefined;
+      }
       complete(
         value.id,
         undefined,
@@ -1680,6 +1775,22 @@ export function createCoreWriteEntry<
                 )
       );
     } else {
+      if (entry.piggybackedReceiptAcks && ack.decisionState !== 'COMMITTED') {
+        requeueReceiptAcks(entryDbKey, entry.piggybackedReceiptAcks);
+        entry.piggybackedReceiptAcks = undefined;
+      } else {
+        entry.piggybackedReceiptAcks = undefined;
+      }
+      // R6 / RA08 / RA09: Record explicit caller ACK ONLY when final ACK is actually delivered
+      // to a live caller (never on lost ACK or killed worker).
+      if (
+        ack.decisionState === 'COMMITTED' &&
+        'database' in entry.command &&
+        entry.command.operation !== 'close' &&
+        entry.command.operation !== 'open'
+      ) {
+        enqueueReceiptAck(entry.command.database, entry.originalKey);
+      }
       entry.onInternalFinalAck?.(ack);
       complete(value.id, value);
     }
@@ -2009,6 +2120,17 @@ export function createCoreWriteEntry<
           }
         }
       }
+      const isPlainShutdown =
+        request.operation === 'shutdown-readers' ||
+        (request.operation === 'shutdown' && !request.coldUsers?.length);
+      const acknowledgedReceipts =
+        !isPlainShutdown &&
+        'database' in request &&
+        request.operation !== 'open' &&
+        request.operation !== 'close'
+          ? drainReceiptAcks(request.database)
+          : undefined;
+      entry.piggybackedReceiptAcks = acknowledgedReceipts;
       const envelope: CoreWriteWireCommandEnvelope = {
         kind: 'core-write-command',
         protocolVersion: CONTROL_WORKER_VERSION,
@@ -2028,11 +2150,9 @@ export function createCoreWriteEntry<
         deadline: entry.deadline,
         decisionCell: entry.decisionCell,
         stagePlan: entry.stagePlan,
+        ...(acknowledgedReceipts ? { acknowledgedReceipts } : {}),
         command: innerCommand,
       };
-      const isPlainShutdown =
-        request.operation === 'shutdown-readers' ||
-        (request.operation === 'shutdown' && !request.coldUsers?.length);
       entry.postedAsEnvelope = !isPlainShutdown;
       const wireMessage: ControlWorkerRequest | CoreWriteWireCommandEnvelope = isPlainShutdown
         ? request
@@ -2577,6 +2697,7 @@ export function createCoreWriteEntry<
         payload: posted,
       });
       internalFlags?.captureInputDigest?.(inputDigest);
+      trackFrozenPayloadRetention(originalKey, admittedRequest);
 
       const result = new Promise<SuccessReply>((resolvePromise, rejectPromise) => {
         if (fundsProgress) {

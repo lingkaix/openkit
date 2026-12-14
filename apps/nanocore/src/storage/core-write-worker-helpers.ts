@@ -113,6 +113,13 @@ export interface CoreWriteV101Context {
   readonly deadline: AbsoluteMonotonicDeadline;
   readonly decisionCell: DecisionCellRef;
   readonly stagePlan: MultiStageDecisionPlan | null;
+  readonly acknowledgedReceipts?:
+    | readonly {
+        readonly requestKey: string;
+        readonly acknowledgedAt: string;
+        readonly expiresAt: string;
+      }[]
+    | undefined;
   readonly stages: StageCommitOutcome[];
   /** Explicit product/audit flags kept separate for CommandFinalAck (D1-W4, A12). */
   productWritten: boolean | 'unknown';
@@ -122,6 +129,13 @@ export interface CoreWriteV101Context {
   verifiedNoWrite?: boolean | undefined;
   exactReplay?: boolean | undefined;
   replyNotRetained?: boolean | undefined;
+  workerCountersDelta?:
+    | {
+        coreWrites: number;
+        receiptInserts: number;
+        fullTransactions: number;
+      }
+    | undefined;
 }
 
 export type StageDecisionPermit = DecisionCellRef;
@@ -573,6 +587,7 @@ export function createWorkerSeamRuntime<Owner extends WorkerOwnerLike>(deps: {
       ack,
       reply: workerReply,
       ...(outcome ? { outcome } : {}),
+      ...(v101.workerCountersDelta ? { workerCountersDelta: v101.workerCountersDelta } : {}),
     };
 
     const seamCtx = {

@@ -144,7 +144,21 @@ export interface CoreWriteWireCommandEnvelope<
   readonly deadline: AbsoluteMonotonicDeadline;
   readonly decisionCell: DecisionCellRef;
   readonly stagePlan: MultiStageDecisionPlan | null;
+  readonly acknowledgedReceipts?:
+    | readonly {
+        readonly requestKey: string;
+        readonly acknowledgedAt: string;
+        readonly expiresAt: string;
+      }[]
+    | undefined;
   readonly command: TCommand;
+}
+
+/** Per-command worker execution counters delta reported back to Main on private reply envelopes (S3 NEEDS-POINT). */
+export interface CoreWriteWorkerCountersDelta {
+  readonly coreWrites: number;
+  readonly receiptInserts: number;
+  readonly fullTransactions: number;
 }
 
 /** Structured-cloneable final reply sent from worker (C2a) back to Main (C1) (A2). */
@@ -161,6 +175,7 @@ export interface CoreWriteWireReplyEnvelope<
   readonly ack: CommandFinalAck;
   readonly reply: TReply;
   readonly outcome?: CoreWriteClassifiedOutcome | undefined;
+  readonly workerCountersDelta?: CoreWriteWorkerCountersDelta | undefined;
 }
 
 const VALID_ORIGINAL_KEY_KINDS: ReadonlySet<string> = new Set<CoreWriteOriginalKeyKind>([
