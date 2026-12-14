@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { openCoreDb } from '../storage/db.js';
+import { openCoreDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
 import {
@@ -18,8 +18,13 @@ import {
   readNanoHostDesiredSet,
 } from '../storage/nanohost-desired-objects-native.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { nativeProductScope } from '../storage/workspace-file-records.js';
+import {
+  currentAdmittedTestNanoHostStorage,
+  openAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
 import { createModeledNanoHostObjectExchange } from '../test-support/stock-nanohost-peer.js';
 import { createTestStore, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -49,11 +54,16 @@ import { workerEnvironmentEffectRequestId } from './nanohost-effect-identity.js'
 import { createNanoHostObjectExchange } from './nanohost-object-exchange.js';
 
 const TEST_EPOCH = 'hepoch_01950000-0000-7000-8000-000000000099';
-const TEST_STORE = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
+// Same receipt store recordTestNativeRuntimeTarget writes when it marks the target ready.
+const TEST_STORE = 'b'.repeat(64);
 const TEST_DIGEST = `sha256:${'c'.repeat(64)}`;
 const SRC_ROOT = fileURLToPath(new URL('../', import.meta.url));
 
 const tempDirs: string[] = [];
+
+function rememberTemp(dir: string): void {
+  tempDirs.push(realpathSync(dir));
+}
 
 /** One refused Host report for an object and sequence. S7 records that evidence and does not Forget. */
 function refusedEvidenceRows(
@@ -82,10 +92,20 @@ function executionStepState(
     .get(executionId, stepId);
 }
 
-afterEach(() => {
+// The worker's Host tenure read uses the first admitted NanoHost in the process.
+// Close that registration before the next test opens another, or later writes see a stale file.
+afterEach(async () => {
+  const worker = getControlStoreWorkerClient();
   while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) rmSync(dir, { recursive: true, force: true });
+    const root = tempDirs.pop();
+    if (!root) continue;
+    await worker
+      .close(`server-owner:${serverStoragePath(root, 'nanohost')}`)
+      .catch(() => undefined);
+    await worker
+      .close(`core:${nativeProductScope(root, { kind: 'server' }).path}`)
+      .catch(() => undefined);
+    if (existsSync(root)) rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -243,29 +263,35 @@ async function writeOpenCoreIdleDeleteIntent(
 describe('W1-U3 deciding invariants: discharge only inside owner transaction', () => {
   it('S7 a never_started after the Host reported the object does not fail the exchange', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u3-contact-'));
-    tempDirs.push(dir);
+    rememberTemp(dir);
     const coreDb = openCoreDb(dir);
     applyMigrations(coreDb);
     const { deploymentId } = readDataRootLayoutMarker(dir);
-    const admitted = await openAdmittedTestNanoHost(coreDb);
     try {
       const targetId = 'host-u3-contact';
       const conn = {};
       let leaseRenewals = 0;
-      const readiness = {
-        targetId,
-        identityId: targetId,
+      const runtimeTarget = await recordTestNativeRuntimeTarget(coreDb, targetId, {
         deploymentId,
-        connectionGeneration: 1,
+        identityId: targetId,
         physicalEpoch: TEST_EPOCH,
-        receiptStoreId: TEST_STORE,
-        nativeStorage: admitted.value,
+      });
+      const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
+      if (!nativeStorage) throw new Error(`NanoHost admission missing for ${targetId}`);
+      const readiness = {
+        targetId: runtimeTarget.targetId,
+        identityId: runtimeTarget.identityId,
+        deploymentId: runtimeTarget.deploymentId,
+        connectionGeneration: runtimeTarget.connectionGeneration,
+        physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
+        receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
+        nativeStorage,
       };
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => targetId,
-        readNativeStorage: () => admitted.value,
+        readNativeStorage: () => nativeStorage,
         readCoreDb: () => coreDb,
         onHealthySync: () => {
           leaseRenewals += 1;
@@ -282,7 +308,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       // Sync 1: Sandbox is running -> ever_contacted becomes true.
       const sync1 = HostObjectInventorySchema.parse({
         schemaVersion: 1,
-        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
         seq: 1,
         appliedRevision: 1,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
@@ -308,7 +338,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       // Sync 2: never_started after the Host already reported this object is a per-object non-proof.
       const forgedSync2 = HostObjectInventorySchema.parse({
         schemaVersion: 1,
-        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
         seq: 2,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
@@ -332,7 +366,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       // The next sequence's exact_stop still discharges want->forget and bumps rev once.
       const validSync2 = HostObjectInventorySchema.parse({
         schemaVersion: 1,
-        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
         seq: 3,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
@@ -366,29 +404,35 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
 
   it('S2 a mark-zero withdrawal forgets and cancels, and a late exact_stop leaves that step without a receipt', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u3-a5a6-'));
-    tempDirs.push(dir);
+    rememberTemp(dir);
     const coreDb = openCoreDb(dir);
     applyMigrations(coreDb);
     const { deploymentId } = readDataRootLayoutMarker(dir);
-    const admitted = await openAdmittedTestNanoHost(coreDb);
     try {
       const targetId = 'host-u3-a5a6';
       const conn = {};
       let leaseRenewals = 0;
-      const readiness = {
-        targetId,
-        identityId: targetId,
+      const runtimeTarget = await recordTestNativeRuntimeTarget(coreDb, targetId, {
         deploymentId,
-        connectionGeneration: 1,
+        identityId: targetId,
         physicalEpoch: TEST_EPOCH,
-        receiptStoreId: TEST_STORE,
-        nativeStorage: admitted.value,
+      });
+      const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
+      if (!nativeStorage) throw new Error(`NanoHost admission missing for ${targetId}`);
+      const readiness = {
+        targetId: runtimeTarget.targetId,
+        identityId: runtimeTarget.identityId,
+        deploymentId: runtimeTarget.deploymentId,
+        connectionGeneration: runtimeTarget.connectionGeneration,
+        physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
+        receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
+        nativeStorage,
       };
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => targetId,
-        readNativeStorage: () => admitted.value,
+        readNativeStorage: () => nativeStorage,
         readCoreDb: () => coreDb,
         onHealthySync: () => {
           leaseRenewals += 1;
@@ -426,7 +470,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       // never_started does not fail the exchange, does not Forget again, and renews once.
       const forgedNeverStarted = HostObjectInventorySchema.parse({
         schemaVersion: 1,
-        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
         seq: 1,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
@@ -449,7 +497,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       // It must not consume a receipt on the step the withdrawal already cancelled, or bump the revision.
       const lateExactStop = HostObjectInventorySchema.parse({
         schemaVersion: 1,
-        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
         seq: 2,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
@@ -492,29 +544,35 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
 
   it('S3 an exact_stop consumes the idle-delete receipt of a Sandbox the Sync listed', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u3-receipt-'));
-    tempDirs.push(dir);
+    rememberTemp(dir);
     const coreDb = openCoreDb(dir);
     applyMigrations(coreDb);
     const { deploymentId } = readDataRootLayoutMarker(dir);
-    const admitted = await openAdmittedTestNanoHost(coreDb);
     try {
       const targetId = 'host-u3-receipt';
       const conn = {};
       let leaseRenewals = 0;
-      const readiness = {
-        targetId,
-        identityId: targetId,
+      const runtimeTarget = await recordTestNativeRuntimeTarget(coreDb, targetId, {
         deploymentId,
-        connectionGeneration: 1,
+        identityId: targetId,
         physicalEpoch: TEST_EPOCH,
-        receiptStoreId: TEST_STORE,
-        nativeStorage: admitted.value,
+      });
+      const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
+      if (!nativeStorage) throw new Error(`NanoHost admission missing for ${targetId}`);
+      const readiness = {
+        targetId: runtimeTarget.targetId,
+        identityId: runtimeTarget.identityId,
+        deploymentId: runtimeTarget.deploymentId,
+        connectionGeneration: runtimeTarget.connectionGeneration,
+        physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
+        receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
+        nativeStorage,
       };
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => targetId,
-        readNativeStorage: () => admitted.value,
+        readNativeStorage: () => nativeStorage,
         readCoreDb: () => coreDb,
         onHealthySync: () => {
           leaseRenewals += 1;
@@ -532,7 +590,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       const listedRevision = readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
       const listed = HostObjectInventorySchema.parse({
         schemaVersion: 1,
-        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
         seq: 1,
         appliedRevision: listedRevision,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
@@ -571,7 +633,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       const journalSpy = vi.spyOn(workerClient, 'coreJournal');
       const exactStop = HostObjectInventorySchema.parse({
         schemaVersion: 1,
-        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
         seq: 2,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
@@ -620,29 +686,35 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
 
   it('open Core retirement-inspection obligation rejects wrong storageRef atomically and settles receipt+forget+revision in one commit', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u3-retire-'));
-    tempDirs.push(dir);
+    rememberTemp(dir);
     const coreDb = openCoreDb(dir);
     applyMigrations(coreDb);
     const { deploymentId } = readDataRootLayoutMarker(dir);
-    const admitted = await openAdmittedTestNanoHost(coreDb);
     try {
       const targetId = 'host-u3-retire';
       const conn = {};
       let leaseRenewals = 0;
-      const readiness = {
-        targetId,
-        identityId: targetId,
+      const runtimeTarget = await recordTestNativeRuntimeTarget(coreDb, targetId, {
         deploymentId,
-        connectionGeneration: 1,
+        identityId: targetId,
         physicalEpoch: TEST_EPOCH,
-        receiptStoreId: TEST_STORE,
-        nativeStorage: admitted.value,
+      });
+      const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
+      if (!nativeStorage) throw new Error(`NanoHost admission missing for ${targetId}`);
+      const readiness = {
+        targetId: runtimeTarget.targetId,
+        identityId: runtimeTarget.identityId,
+        deploymentId: runtimeTarget.deploymentId,
+        connectionGeneration: runtimeTarget.connectionGeneration,
+        physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
+        receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
+        nativeStorage,
       };
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => targetId,
-        readNativeStorage: () => admitted.value,
+        readNativeStorage: () => nativeStorage,
         readCoreDb: () => coreDb,
         onHealthySync: () => {
           leaseRenewals += 1;
@@ -664,7 +736,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
           identityId: targetId,
           deploymentId,
           physicalEpoch: TEST_EPOCH,
-          connectionGeneration: 1,
+          connectionGeneration: runtimeTarget.connectionGeneration,
           receiptStoreId: TEST_STORE,
         },
         storageRef,
@@ -716,7 +788,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       // Forged storageRef in inspect result MUST reject atomically with zero trace and zero H1 renewal.
       const forgedInspect = HostObjectInventorySchema.parse({
         schemaVersion: 1,
-        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
         seq: 1,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
@@ -754,7 +830,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       // Valid inspect result settles Core retirement inspection receipt + advances want->forget + bumps rev ONCE.
       const validInspect = HostObjectInventorySchema.parse({
         schemaVersion: 1,
-        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
         seq: 1,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
@@ -799,29 +879,35 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
 
   it('S7 a forged export digest does not fail the exchange', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u3-batch-'));
-    tempDirs.push(dir);
+    rememberTemp(dir);
     const coreDb = openCoreDb(dir);
     applyMigrations(coreDb);
     const { deploymentId } = readDataRootLayoutMarker(dir);
-    const admitted = await openAdmittedTestNanoHost(coreDb);
     try {
       const targetId = 'host-u3-batch';
       const conn = {};
       let leaseRenewals = 0;
-      const readiness = {
-        targetId,
-        identityId: targetId,
+      const runtimeTarget = await recordTestNativeRuntimeTarget(coreDb, targetId, {
         deploymentId,
-        connectionGeneration: 1,
+        identityId: targetId,
         physicalEpoch: TEST_EPOCH,
-        receiptStoreId: TEST_STORE,
-        nativeStorage: admitted.value,
+      });
+      const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
+      if (!nativeStorage) throw new Error(`NanoHost admission missing for ${targetId}`);
+      const readiness = {
+        targetId: runtimeTarget.targetId,
+        identityId: runtimeTarget.identityId,
+        deploymentId: runtimeTarget.deploymentId,
+        connectionGeneration: runtimeTarget.connectionGeneration,
+        physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
+        receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
+        nativeStorage,
       };
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => targetId,
-        readNativeStorage: () => admitted.value,
+        readNativeStorage: () => nativeStorage,
         readCoreDb: () => coreDb,
         onHealthySync: () => {
           leaseRenewals += 1;
@@ -838,7 +924,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       const listedRevision = readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
       const listed = HostObjectInventorySchema.parse({
         schemaVersion: 1,
-        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
         seq: 1,
         appliedRevision: listedRevision,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
@@ -889,7 +979,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       // The exchange stands, the sibling exact_stop still forgets, and the transfer goes to absent.
       const mixedBadSync = HostObjectInventorySchema.parse({
         schemaVersion: 1,
-        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
         seq: 2,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
@@ -942,29 +1036,35 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
 
   it('exact_stop and a matching export digest discharge both objects in one revision', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u3-batch-ok-'));
-    tempDirs.push(dir);
+    rememberTemp(dir);
     const coreDb = openCoreDb(dir);
     applyMigrations(coreDb);
     const { deploymentId } = readDataRootLayoutMarker(dir);
-    const admitted = await openAdmittedTestNanoHost(coreDb);
     try {
       const targetId = 'host-u3-batch-ok';
       const conn = {};
       let leaseRenewals = 0;
-      const readiness = {
-        targetId,
-        identityId: targetId,
+      const runtimeTarget = await recordTestNativeRuntimeTarget(coreDb, targetId, {
         deploymentId,
-        connectionGeneration: 1,
+        identityId: targetId,
         physicalEpoch: TEST_EPOCH,
-        receiptStoreId: TEST_STORE,
-        nativeStorage: admitted.value,
+      });
+      const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
+      if (!nativeStorage) throw new Error(`NanoHost admission missing for ${targetId}`);
+      const readiness = {
+        targetId: runtimeTarget.targetId,
+        identityId: runtimeTarget.identityId,
+        deploymentId: runtimeTarget.deploymentId,
+        connectionGeneration: runtimeTarget.connectionGeneration,
+        physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
+        receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
+        nativeStorage,
       };
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => targetId,
-        readNativeStorage: () => admitted.value,
+        readNativeStorage: () => nativeStorage,
         readCoreDb: () => coreDb,
         onHealthySync: () => {
           leaseRenewals += 1;
@@ -980,7 +1080,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       const listedRevision = readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
       const listed = HostObjectInventorySchema.parse({
         schemaVersion: 1,
-        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
         seq: 1,
         appliedRevision: listedRevision,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
@@ -1030,7 +1134,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       const journalSpy = vi.spyOn(workerClient, 'coreJournal');
       const validBatchSync = HostObjectInventorySchema.parse({
         schemaVersion: 1,
-        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
         seq: 2,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
@@ -1082,29 +1190,35 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
 
   it('A5 consumer forgery refused and absent status on want=run object is rejected atomically', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u3-forged-'));
-    tempDirs.push(dir);
+    rememberTemp(dir);
     const coreDb = openCoreDb(dir);
     applyMigrations(coreDb);
     const { deploymentId } = readDataRootLayoutMarker(dir);
-    const admitted = await openAdmittedTestNanoHost(coreDb);
     try {
       const targetId = 'host-u3-forged';
       const conn = {};
       let leaseRenewals = 0;
-      const readiness = {
-        targetId,
-        identityId: targetId,
+      const runtimeTarget = await recordTestNativeRuntimeTarget(coreDb, targetId, {
         deploymentId,
-        connectionGeneration: 1,
+        identityId: targetId,
         physicalEpoch: TEST_EPOCH,
-        receiptStoreId: TEST_STORE,
-        nativeStorage: admitted.value,
+      });
+      const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
+      if (!nativeStorage) throw new Error(`NanoHost admission missing for ${targetId}`);
+      const readiness = {
+        targetId: runtimeTarget.targetId,
+        identityId: runtimeTarget.identityId,
+        deploymentId: runtimeTarget.deploymentId,
+        connectionGeneration: runtimeTarget.connectionGeneration,
+        physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
+        receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
+        nativeStorage,
       };
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => targetId,
-        readNativeStorage: () => admitted.value,
+        readNativeStorage: () => nativeStorage,
         readCoreDb: () => coreDb,
         onHealthySync: () => {
           leaseRenewals += 1;
@@ -1126,7 +1240,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       // Reporting absent while want is still 'run' is rejected atomically.
       const prematureAbsent = HostObjectInventorySchema.parse({
         schemaVersion: 1,
-        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
         seq: 1,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
@@ -1141,7 +1259,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       // Running sandbox stays want='run' despite rogue consumer returning markSettledAndForget.
       const runningSync = HostObjectInventorySchema.parse({
         schemaVersion: 1,
-        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
         seq: 1,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
@@ -1179,29 +1301,35 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
 
   it('A8 witness: rejects conflicting-content seq replay with zero trace and accepts identical-content replay idempotently', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u3-a8-'));
-    tempDirs.push(dir);
+    rememberTemp(dir);
     const coreDb = openCoreDb(dir);
     applyMigrations(coreDb);
     const { deploymentId } = readDataRootLayoutMarker(dir);
-    const admitted = await openAdmittedTestNanoHost(coreDb);
     try {
       const targetId = 'host-u3-a8';
       const conn = {};
       let leaseRenewals = 0;
-      const readiness = {
-        targetId,
-        identityId: targetId,
+      const runtimeTarget = await recordTestNativeRuntimeTarget(coreDb, targetId, {
         deploymentId,
-        connectionGeneration: 1,
+        identityId: targetId,
         physicalEpoch: TEST_EPOCH,
-        receiptStoreId: TEST_STORE,
-        nativeStorage: admitted.value,
+      });
+      const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
+      if (!nativeStorage) throw new Error(`NanoHost admission missing for ${targetId}`);
+      const readiness = {
+        targetId: runtimeTarget.targetId,
+        identityId: runtimeTarget.identityId,
+        deploymentId: runtimeTarget.deploymentId,
+        connectionGeneration: runtimeTarget.connectionGeneration,
+        physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
+        receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
+        nativeStorage,
       };
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => targetId,
-        readNativeStorage: () => admitted.value,
+        readNativeStorage: () => nativeStorage,
         readCoreDb: () => coreDb,
         onHealthySync: () => {
           leaseRenewals += 1;
@@ -1221,7 +1349,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
 
       const sync1 = HostObjectInventorySchema.parse({
         schemaVersion: 1,
-        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
+        session: {
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: runtimeTarget.connectionGeneration,
+          receiptStoreId: TEST_STORE,
+        },
         seq: 1,
         appliedRevision: revBefore,
         health: { status: 'healthy', ownerReviewLagMs: 0 },
@@ -1270,27 +1402,33 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
 
   it('Part TS A3 + U2 identity: refuses mismatched withdraw spec, non-entity/mismatched backendSessionId upsert, and originalExecutionRef rebind', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u3-part-ts-a3-'));
-    tempDirs.push(dir);
+    rememberTemp(dir);
     const coreDb = openCoreDb(dir);
     applyMigrations(coreDb);
     const { deploymentId } = readDataRootLayoutMarker(dir);
-    const admitted = await openAdmittedTestNanoHost(coreDb);
     try {
       const targetId = 'host-u3-a3';
-      const readiness = {
-        targetId,
-        identityId: targetId,
+      const runtimeTarget = await recordTestNativeRuntimeTarget(coreDb, targetId, {
         deploymentId,
-        connectionGeneration: 1,
+        identityId: targetId,
         physicalEpoch: TEST_EPOCH,
-        receiptStoreId: TEST_STORE,
-        nativeStorage: admitted.value,
+      });
+      const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
+      if (!nativeStorage) throw new Error(`NanoHost admission missing for ${targetId}`);
+      const readiness = {
+        targetId: runtimeTarget.targetId,
+        identityId: runtimeTarget.identityId,
+        deploymentId: runtimeTarget.deploymentId,
+        connectionGeneration: runtimeTarget.connectionGeneration,
+        physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
+        receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
+        nativeStorage,
       };
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => targetId,
-        readNativeStorage: () => admitted.value,
+        readNativeStorage: () => nativeStorage,
         readCoreDb: () => coreDb,
         onHealthySync: () => {},
         readSettledPreparedImage: async () => null,
@@ -1365,29 +1503,35 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
 
   it('Part TS A9: rejects invalid storage capacity, short deleteRequestId for stop receiver, and invalid Create storageEvidence with zero rows changed and zero H1 renewal', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u3-part-ts-a9-'));
-    tempDirs.push(dir);
+    rememberTemp(dir);
     const coreDb = openCoreDb(dir);
     applyMigrations(coreDb);
     const { deploymentId } = readDataRootLayoutMarker(dir);
-    const admitted = await openAdmittedTestNanoHost(coreDb);
     try {
       const targetId = 'host-u3-a9';
       const conn = {};
       let leaseRenewals = 0;
-      const readiness = {
-        targetId,
-        identityId: targetId,
+      const runtimeTarget = await recordTestNativeRuntimeTarget(coreDb, targetId, {
         deploymentId,
-        connectionGeneration: 1,
+        identityId: targetId,
         physicalEpoch: TEST_EPOCH,
-        receiptStoreId: TEST_STORE,
-        nativeStorage: admitted.value,
+      });
+      const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
+      if (!nativeStorage) throw new Error(`NanoHost admission missing for ${targetId}`);
+      const readiness = {
+        targetId: runtimeTarget.targetId,
+        identityId: runtimeTarget.identityId,
+        deploymentId: runtimeTarget.deploymentId,
+        connectionGeneration: runtimeTarget.connectionGeneration,
+        physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
+        receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
+        nativeStorage,
       };
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => targetId,
-        readNativeStorage: () => admitted.value,
+        readNativeStorage: () => nativeStorage,
         readCoreDb: () => coreDb,
         onHealthySync: () => {
           leaseRenewals += 1;
@@ -1416,7 +1560,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
                 schemaVersion: 1,
                 session: {
                   physicalEpoch: TEST_EPOCH,
-                  connectionGeneration: 1,
+                  connectionGeneration: runtimeTarget.connectionGeneration,
                   receiptStoreId: TEST_STORE,
                 },
                 seq: 1,
@@ -1465,7 +1609,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
                 schemaVersion: 1,
                 session: {
                   physicalEpoch: TEST_EPOCH,
-                  connectionGeneration: 1,
+                  connectionGeneration: runtimeTarget.connectionGeneration,
                   receiptStoreId: TEST_STORE,
                 },
                 seq: 1,
@@ -1510,7 +1654,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
                 schemaVersion: 1,
                 session: {
                   physicalEpoch: TEST_EPOCH,
-                  connectionGeneration: 1,
+                  connectionGeneration: runtimeTarget.connectionGeneration,
                   receiptStoreId: TEST_STORE,
                 },
                 seq: 1,
@@ -1552,7 +1696,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
               schemaVersion: 1,
               session: {
                 physicalEpoch: TEST_EPOCH,
-                connectionGeneration: 1,
+                connectionGeneration: runtimeTarget.connectionGeneration,
                 receiptStoreId: TEST_STORE,
               },
               seq: 1,
@@ -1643,12 +1787,11 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
 
   it('U2 A1: Core Sandbox allocation decision and desired Run commit atomically in core.sqlite and refuse closed authority', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u3-a1-alloc-'));
-    tempDirs.push(dir);
+    rememberTemp(dir);
     const coreDb = openCoreDb(dir);
     applyMigrations(coreDb);
     const store = createTestStore({ dataRoot: dir });
     const { deploymentId } = readDataRootLayoutMarker(dir);
-    const admitted = await openAdmittedTestNanoHost(coreDb);
     try {
       const targetId = 'host-u3-a1';
       const userId = ensureLocalUser(coreDb);
@@ -1694,20 +1837,27 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         sandboxBindingRef: 'bind-u3-a1',
       };
       const executionId = `sandbox-allocation:${createRequestId}`;
-      const readiness = {
-        targetId,
-        identityId: targetId,
+      const runtimeTarget = await recordTestNativeRuntimeTarget(coreDb, targetId, {
         deploymentId,
-        connectionGeneration: 1,
+        identityId: targetId,
         physicalEpoch: TEST_EPOCH,
-        receiptStoreId: TEST_STORE,
-        nativeStorage: admitted.value,
+      });
+      const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
+      if (!nativeStorage) throw new Error(`NanoHost admission missing for ${targetId}`);
+      const readiness = {
+        targetId: runtimeTarget.targetId,
+        identityId: runtimeTarget.identityId,
+        deploymentId: runtimeTarget.deploymentId,
+        connectionGeneration: runtimeTarget.connectionGeneration,
+        physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
+        receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
+        nativeStorage,
       };
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => targetId,
-        readNativeStorage: () => admitted.value,
+        readNativeStorage: () => nativeStorage,
         readCoreDb: () => coreDb,
         onHealthySync: () => {},
         readSettledPreparedImage: async () => null,
@@ -1785,7 +1935,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
 
   it('U2 A4: cancelling an image intent via image-abandon(accepted:false) atomically withdraws its desired Run', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openkit-u3-a4-image-'));
-    tempDirs.push(dir);
+    rememberTemp(dir);
     const coreDb = openCoreDb(dir);
     applyMigrations(coreDb);
     const { deploymentId } = readDataRootLayoutMarker(dir);
@@ -2052,20 +2202,27 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       ).toBeUndefined();
       expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, requestId3)).toBeNull();
 
-      const readiness = {
-        targetId,
-        identityId: targetId,
+      const runtimeTarget = await recordTestNativeRuntimeTarget(coreDb, targetId, {
         deploymentId,
-        connectionGeneration: 1,
+        identityId: targetId,
         physicalEpoch: TEST_EPOCH,
-        receiptStoreId: TEST_STORE,
-        nativeStorage: admitted.value,
+      });
+      const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
+      if (!nativeStorage) throw new Error(`NanoHost admission missing for ${targetId}`);
+      const readiness = {
+        targetId: runtimeTarget.targetId,
+        identityId: runtimeTarget.identityId,
+        deploymentId: runtimeTarget.deploymentId,
+        connectionGeneration: runtimeTarget.connectionGeneration,
+        physicalEpoch: runtimeTarget.physicalEpoch ?? TEST_EPOCH,
+        receiptStoreId: runtimeTarget.receiptStoreId ?? TEST_STORE,
+        nativeStorage,
       };
       const exchange = createNanoHostObjectExchange({
         requireExchangeReadiness: () => readiness,
         readCurrentReadiness: () => readiness,
         readFallbackTargetId: () => targetId,
-        readNativeStorage: () => admitted.value,
+        readNativeStorage: () => nativeStorage,
         readCoreDb: () => coreDb,
         onHealthySync: () => {},
         admitCoreImageJournal: async () => ({
