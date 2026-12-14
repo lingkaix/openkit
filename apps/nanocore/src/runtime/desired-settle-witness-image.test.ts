@@ -436,6 +436,8 @@ async function settleImage(mode: 'acquire' | 'acquire-ok' | 'build' | 'build-ok'
     .get() as { want: string; last_observed_seq: number | null; settled: number };
   // S8: the fault must roll the decision back. Measure that before the replay, which is allowed to write.
   const unchanged = before === desiredTables(f.db.sqlite);
+  const stepsBeforeReplay = imageSteps(f.db.sqlite);
+  const settledBeforeReplay = readSettlement(f.db, objectId);
   const again = await exchange.exchange(f.physical, wire).catch((error: unknown) => error);
   return {
     f,
@@ -445,27 +447,31 @@ async function settleImage(mode: 'acquire' | 'acquire-ok' | 'build' | 'build-ok'
     again,
     row,
     unchanged,
+    stepsBeforeReplay,
+    settledBeforeReplay,
   };
 }
 
 it('S8 an aborted image outcome write rolls the decision back and the identical replay completes', async () => {
-  const { f, objectId, first, again, row, unchanged } = await settleImage('acquire');
+  const { f, objectId, first, again, row, unchanged, stepsBeforeReplay, settledBeforeReplay } =
+    await settleImage('acquire');
   expect(first).toBeInstanceOf(Error);
   expect(unchanged).toBe(true);
   expect(row).toMatchObject({ want: 'run', last_observed_seq: null, settled: 0 });
-  expect(imageSteps(f.db.sqlite)).toEqual(['intent']);
-  expect(readSettlement(f.db, objectId)).toBeFalsy();
+  expect(stepsBeforeReplay).toEqual(['intent']);
+  expect(settledBeforeReplay).toBeFalsy();
   expect(again).not.toBeInstanceOf(Error);
   expect(readSettlement(f.db, objectId)).toBeTruthy();
   expect(imageSteps(f.db.sqlite)).toEqual(['completed']);
 });
 
 it('S8 an aborted image build receipt rolls the decision back and the identical replay completes', async () => {
-  const { f, objectId, first, again, row, unchanged } = await settleImage('build');
+  const { f, objectId, first, again, row, unchanged, settledBeforeReplay } =
+    await settleImage('build');
   expect(first).toBeInstanceOf(Error);
   expect(unchanged).toBe(true);
   expect(row).toMatchObject({ want: 'run', last_observed_seq: null, settled: 0 });
-  expect(readSettlement(f.db, objectId)).toBeFalsy();
+  expect(settledBeforeReplay).toBeFalsy();
   expect(again).not.toBeInstanceOf(Error);
   expect(readSettlement(f.db, objectId)).toBeTruthy();
 });
