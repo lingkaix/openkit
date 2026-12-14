@@ -643,3 +643,25 @@ fn r1_h07_withdrawn_unclaimed_job_exits_before_capacity_returns() {
         assert_eq!(observed["phase"], "absent");
     });
 }
+
+#[tokio::test(start_paused = true)]
+async fn r1_h08_accepted_revision_does_not_run_deadlines_until_tick() {
+    let dir = root("h08-tick");
+    let (_host, mut s) = session(&dir.0);
+    let objects = vec![sandbox(ID, Run), transfer("queued", ID)];
+    send(&mut s, 1, objects.clone()).await;
+    assert_eq!(status(&mut s, "queued")["phase"], "queued");
+    let event = frame(&mut s, 2, objects).await;
+    tokio::time::advance(Duration::from_secs(301)).await;
+    let actions = s.control.step(event, s.clock.now());
+    s.apply_control_actions(actions, None, None).unwrap();
+    let before = status(&mut s, "queued");
+    s.handle_tick(None, None).unwrap();
+    let expired = status(&mut s, "queued");
+    assert_eq!(expired["phase"], "failed");
+    assert_eq!(expired["cause"], "deadline_exceeded_before_start");
+    assert_eq!(
+        before["phase"], "queued",
+        "accepted input ran T24 before Tick"
+    );
+}
