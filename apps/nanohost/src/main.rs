@@ -3533,18 +3533,17 @@ mod tests {
         assert!(session_call.contains("coordinator.lock().await.wait().await"));
         assert!(session_call.contains("run_object_exchange("));
         assert!(session_call.contains("route_projection.bind("));
-        let executors = include_str!("object_executors.rs");
-        let transfer = executors
-            .split_once("async fn run_transfer_object(")
+        let file_transfer = include_str!("file_transfer.rs");
+        let export = file_transfer
+            .split_once("pub(crate) async fn run_transfer_export_attempt(")
             .unwrap()
             .1;
-        let export = transfer.split_once("coordinator.export_file(").unwrap().1;
-        let arguments = export.split_once(") {").unwrap().0;
         for required in [
-            "terminal_barrier_proved.unwrap_or(false)",
-            "final_status_accepted.unwrap_or(false)",
+            "terminal_barrier_proved",
+            "final_status_accepted",
+            "max_byte_length",
         ] {
-            assert!(arguments.contains(required), "export bypassed {required}");
+            assert!(export.contains(required), "export bypassed {required}");
         }
         assert!(!production.contains("process_group_absent"));
         let epoch_source = include_str!("epoch_coordinator.rs");
@@ -3559,11 +3558,12 @@ mod tests {
             !export_owner.contains("monitor_exit"),
             "per-Turn export must not consume the Harness-lifetime monitor exit"
         );
-        let bridge_owner = executors
-            .split_once("async fn run_sandbox_start(")
+        let sandbox_worker = include_str!("sandbox_worker.rs");
+        let bridge_owner = sandbox_worker
+            .split_once("async fn run_sandbox_start_inner(")
             .unwrap()
             .1
-            .split_once("async fn run_sandbox_stop(")
+            .split_once("async fn issue_sandbox_create(")
             .unwrap()
             .0;
         assert!(bridge_owner.contains("WorkerBootstrapRequest"));
@@ -3572,9 +3572,8 @@ mod tests {
         assert!(!session_call.contains("workerInferenceToken"));
         assert!(!session_call.contains("spawn_blocking(move ||"));
         assert!(!after_session_call.contains("coordinator.wait()"));
-        assert!(transfer.contains("fetch_transfer_import_bytes("));
-        assert!(export.contains("upload_transfer_export_bytes("));
-        assert!(export.contains("max_byte_length"));
+        assert!(file_transfer.contains("fetch_transfer_import_bytes_with_ctx("));
+        assert!(file_transfer.contains("upload_transfer_export_bytes_with_ctx("));
         let session = include_str!("nanocore_session.rs");
         let upload = session
             .split_once("async fn upload_transfer_export_bytes(")
@@ -4050,22 +4049,22 @@ mod tests {
 
     #[test]
     fn wp5_r8_orders_verified_image_input_before_build_and_retains_only_results() {
-        let executors = include_str!("object_executors.rs");
-        let build = executors
-            .split_once("async fn run_image_build(")
+        let image_acq = include_str!("image_acquisition.rs");
+        let build = image_acq
+            .split_once("pub(crate) async fn run_image_build_attempt(")
             .unwrap()
             .1
-            .split_once("async fn run_image_inspect(")
+            .split_once("pub(crate) async fn run_image_inspect_attempt(")
             .unwrap()
             .0;
-        let fetch = build.find("fetch_object_build_input(").unwrap();
+        let fetch = build.find("fetch_build_input(").unwrap();
         let definition = build.find("let definition = BuildDefinition").unwrap();
-        let execute = build.find("handle.build_image_blocking(").unwrap();
+        let execute = build.find("execute_and_admit_with_ctx(").unwrap();
         assert!(fetch < definition && definition < execute);
         assert!(build[definition..execute].contains("context_ref"));
         assert!(build[definition..execute].contains("dockerfile,"));
         assert!(!build.contains("string(\"dockerfile\")"));
-        let result = build[execute..].split_once("match result").unwrap().1;
+        let result = build[execute..].split_once("match disposition.into_kind()").unwrap().1;
         assert!(result.contains("ExecutorOutcome::Succeeded"));
         assert!(result.contains("ExecutorOutcome::Failed"));
         assert!(result.contains("ExecutorOutcome::Unknown"));
@@ -4193,7 +4192,7 @@ mod tests {
         let retry_timer = connect.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             retry_timer.contains("let retry_deadline = tokio::time::Instant::now() + OUTER_SESSION_RECONNECT_DELAY; let retry_deadline = if initial_startup_deadline.is_some() { retry_deadline.min(startup_deadline) } else { retry_deadline };")
-                && connect.contains("tokio::time::sleep_until(retry_deadline)")
+                && connect.contains("ExecDeadline::from_std_deadline(retry_deadline.into_std())")
         );
         assert!(connect.contains("Err(reason) =>"));
         assert!(connect.contains("OuterSessionFailure::terminal("));
@@ -4202,15 +4201,20 @@ mod tests {
         assert!(connect.contains("reason"));
         assert!(connect.contains(".into()"));
         assert!(!connect.contains(".await?;"));
-        let executors = include_str!("object_executors.rs");
+        let sandbox_worker = include_str!("sandbox_worker.rs");
         for owner in [
-            "run_sandbox_start(",
-            "run_sandbox_stop(",
-            "execute_incarnation_bridge(",
-            "fetch_transfer_import_bytes(",
-            "upload_transfer_export_bytes(",
+            "run_sandbox_start_attempt(",
+            "run_sandbox_stop_attempt(",
+            "execute_lifecycle_effect_with_ctx(",
         ] {
-            assert!(executors.contains(owner), "missing special path {owner}");
+            assert!(sandbox_worker.contains(owner), "missing special path {owner}");
+        }
+        let file_transfer = include_str!("file_transfer.rs");
+        for owner in [
+            "fetch_transfer_import_bytes_with_ctx(",
+            "upload_transfer_export_bytes_with_ctx(",
+        ] {
+            assert!(file_transfer.contains(owner), "missing special path {owner}");
         }
         let session = run.split_once("async fn run_sessions(").unwrap().1;
         assert!(session.contains("KernelEvent::SessionDisconnected"));

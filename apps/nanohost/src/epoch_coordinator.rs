@@ -13491,11 +13491,12 @@ mod tests {
             "self .current_sandbox .as_ref() .is_some_and(|sandbox| sandbox.name.as_str() == name)"
         ));
         assert!(definite_deletion.contains("if !exact_current_sandbox"));
-        let build = source
-            .split_once("pub(crate) fn build_image_blocking(")
+        let image_acq = include_str!("image_acquisition.rs");
+        let build = image_acq
+            .split_once("pub(crate) async fn run_image_build_attempt(")
             .expect("attempt-local image build owner")
             .1
-            .split_once("let acquired_at = SystemTime::now()")
+            .split_once("let acquired_at =")
             .expect("end of image build owner")
             .0;
         let context_ref = build
@@ -13829,130 +13830,155 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn c6_cas_commits_refuse_mismatched_exec_id_generation_or_native_id() {
-        let root = std::env::temp_dir().join(format!("openkit-c7-apply-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let (mut coordinator, _) = super::EpochCoordinator::collection_fixture_for(
-            &root,
-            super::EpochCoordinator::COLLECTION_FIXTURE_NAME,
-        );
-        coordinator.fixture_invalidation_reports(&root);
-        let object_id = "sandbox-obj-1";
+    #[test]
+    fn c6_cas_commits_refuse_mismatched_exec_id_generation_or_native_id() {
+        use crate::exec_ctx::{Clock, EpochCancelToken, ManualClock};
+        use crate::host_control::{
+            AttemptId, AttemptKey, AttemptResidue, AttemptReturns, ControlAction, ControlEvent,
+            HostControl, PublicationDecision, PublicationProposal, SandboxFacts,
+            SandboxStorageTuple,
+        };
+        use crate::host_kernel::ExecutorOutcome;
+        use crate::object_contract::{
+            HostDesiredObject, HostDesiredSet, HostObjectKind, HostObjectWant, HostSessionRef,
+            canonical_json_string,
+        };
+        use crate::staging::SecretBuf;
+
+        let epoch = "hepoch_019af584-0000-7abc-8123-456789abcdef";
         let id = super::EpochCoordinator::COLLECTION_FIXTURE_ID;
-        let name = super::EpochCoordinator::COLLECTION_FIXTURE_NAME;
-        let epoch = coordinator.physical_epoch().to_owned();
-        let storage = crate::persistent_volume::StorageAttachmentRequest {
-            storage_ref: "storage-one".to_owned(),
-            scope_digest: format!("sha256:{}", "b".repeat(64)),
-            layout_digest: format!("sha256:{}", "c".repeat(64)),
-            attachment_generation: 1,
-            targets: vec![crate::persistent_volume::StorageTargetBinding {
-                target: "/workspace".to_owned(),
-                volume_ref: "vol-one".to_owned(),
+        let clock = Arc::new(ManualClock::new(1_000));
+        let epoch_cancel = EpochCancelToken::new();
+        let mut control = HostControl::new(2, clock.clone() as Arc<dyn Clock>, epoch_cancel);
+        let _ = control.step(
+            ControlEvent::SessionConnected {
+                physical_epoch: epoch.to_owned(),
+                connection_generation: 1,
+                receipt_store_id: "store-1".to_owned(),
+            },
+            clock.now(),
+        );
+        let desired = HostDesiredSet {
+            schema_version: 1,
+            revision: 1,
+            session: HostSessionRef {
+                physical_epoch: epoch.to_owned(),
+                connection_generation: 1,
+            },
+            objects: vec![HostDesiredObject {
+                id: id.to_owned(),
+                kind: HostObjectKind::Sandbox,
+                want: HostObjectWant::Run,
+                spec: serde_json::json!({
+                    "incarnationId": id,
+                    "sandboxId": id,
+                    "attemptId": "lease-1",
+                    "leaseId": "lease-1",
+                    "packageSnapshotId": "snap-1",
+                    "backendSessionId": id,
+                    "originPhysicalEpoch": epoch,
+                    "createRequestId": "ab".repeat(32),
+                    "deleteRequestId": "cd".repeat(32),
+                    "imageDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+                    "sandboxBindingRef": "sbx-bind-1",
+                    "sandboxIntegrationBindingRef": "int-bind-1",
+                    "policyIntent": { "version": 1, "filesystem": { "readOnly": [], "readWrite": ["/workspace"] } },
+                    "storage": {
+                        "storageRef": "storage-one",
+                        "scopeDigest": format!("sha256:{}", "b".repeat(64)),
+                        "attachmentGeneration": 1,
+                        "layoutDigest": format!("sha256:{}", "c".repeat(64)),
+                        "targets": [{ "target": "/workspace", "volumeRef": "vol-one" }]
+                    }
+                }),
             }],
         };
-        let request = crate::openshell_client::LifecycleEffectRequest::new(
-            &"ab".repeat(32),
-            "attempt_00000000-0000-7000-8000-000000000001",
-            name,
-            crate::openshell_client::LifecycleEffectKind::CreateSandbox,
+        let canonical = canonical_json_string(&serde_json::to_value(&desired).unwrap());
+        let actions = control.step(
+            ControlEvent::DesiredReceived {
+                desired,
+                canonical_bytes: canonical,
+                core_remaining_ms: Default::default(),
+            },
+            clock.now(),
+        );
+        let grant = actions
+            .into_iter()
+            .find_map(|a| match a {
+                ControlAction::SpawnAttempt { grant, .. } => Some(grant),
+                _ => None,
+            })
+            .expect("spawn attempt");
+
+        let facts = SandboxFacts {
+            incarnation_id: id.to_owned(),
+            sandbox_id: id.to_owned(),
+            sandbox_binding_ref: "sbx-bind-1".to_owned(),
+            sandbox_integration_binding_ref: "int-bind-1".to_owned(),
+            origin_physical_epoch: epoch.to_owned(),
+            native_id: Some("native-1".to_owned()),
+            storage: SandboxStorageTuple {
+                storage_ref: "storage-one".to_owned(),
+                attachment_generation: 1,
+                scope_digest: format!("sha256:{}", "b".repeat(64)),
+                layout_digest: format!("sha256:{}", "c".repeat(64)),
+            },
+            credential_view: None,
+            bridge_open: false,
+            static_provider_names: Vec::new(),
+            standing_services: Vec::new(),
+            cleanup_facts: None,
+        };
+
+        // 1. Mismatched object_id or AttemptId refuses NewSandboxFacts without invalidating Epoch.
+        let wrong_object = AttemptKey::new("sandbox-obj-other", grant.key.attempt_id);
+        assert!(matches!(
+            control.publish(
+                wrong_object,
+                PublicationProposal::NewSandboxFacts {
+                    sandbox_id: id.to_owned(),
+                    facts: facts.clone(),
+                    carrier: None,
+                },
+                clock.now(),
+            ),
+            PublicationDecision::Revoked(_)
+        ));
+        let wrong_attempt = AttemptKey::new(id, AttemptId::for_test(99));
+        assert!(matches!(
+            control.publish(
+                wrong_attempt.clone(),
+                PublicationProposal::NewSandboxFacts {
+                    sandbox_id: id.to_owned(),
+                    facts: facts.clone(),
+                    carrier: None,
+                },
+                clock.now(),
+            ),
+            PublicationDecision::Revoked(_)
+        ));
+        assert!(control.is_epoch_healthy());
+        assert!(control.sandbox_facts(id).is_none());
+
+        // Exact AttemptKey commits NewSandboxFacts.
+        assert_eq!(
+            control.publish(
+                grant.key.clone(),
+                PublicationProposal::NewSandboxFacts {
+                    sandbox_id: id.to_owned(),
+                    facts,
+                    carrier: None,
+                },
+                clock.now(),
+            ),
+            PublicationDecision::Accepted
+        );
+        assert_eq!(
+            control.sandbox_facts(id).and_then(|f| f.native_id.as_deref()),
+            Some("native-1")
         );
 
-        let (client, gateway) = crate::openshell_client::tests::create_gateway_fixture_for(
-            "ready-collection",
-            name,
-            Some((id, &epoch)),
-        )
-        .await;
-        let sandbox = client.workspace("default").get_sandbox(name).await.unwrap();
-        coordinator.fixture_gateway(client);
-
-        let plan = coordinator
-            .begin_create_plan_for_object(object_id, id, &epoch, &request, &storage, 10)
-            .expect("create plan reserved");
-
-        // 1. Mismatch on ANY of the 6 identity dimensions refuses CreateBindReady & CreateUncertain with ZERO fence!
-        let mut wrong_object = plan.identity.clone();
-        wrong_object.object_id = "sandbox-obj-other".to_owned();
-        assert!(matches!(
-            coordinator.apply_host_mutation(
-                &wrong_object,
-                super::HostMutation::CreateBindReady {
-                    sandbox: sandbox.clone(),
-                    carrier: None,
-                },
-            ),
-            Err(super::HostApplyError::Mismatch(_))
-        ));
-        let mut wrong_exec = plan.identity.clone();
-        wrong_exec.exec_id = 99;
-        assert!(matches!(
-            coordinator.apply_host_mutation(
-                &wrong_exec,
-                super::HostMutation::CreateUncertain {
-                    request: request.clone(),
-                    carrier: None,
-                    loss: super::CreateCertaintyLossPoint::CreateRequestUnproved,
-                    elapsed: Duration::from_millis(10),
-                },
-            ),
-            Err(super::HostApplyError::Mismatch(_))
-        ));
-        assert!(
-            !coordinator.member_failure_signal().is_failed(),
-            "A12: mismatched CreateUncertain must NOT request a fence"
-        );
-        let mut wrong_gen = plan.identity.clone();
-        wrong_gen.attachment_generation = 2;
-        assert!(matches!(
-            coordinator.apply_host_mutation(
-                &wrong_gen,
-                super::HostMutation::CreateBindReady {
-                    sandbox: sandbox.clone(),
-                    carrier: None,
-                },
-            ),
-            Err(super::HostApplyError::Mismatch(_))
-        ));
-        // A12 atomicity: if live_sandboxes row is missing, admitted_slots stays untouched!
-        let removed_row = coordinator.live_sandboxes.remove(id).unwrap();
-        assert!(matches!(
-            coordinator.apply_host_mutation(
-                &plan.identity,
-                super::HostMutation::CreateBindReady {
-                    sandbox: sandbox.clone(),
-                    carrier: None,
-                },
-            ),
-            Err(super::HostApplyError::Mismatch(_))
-        ));
-        let slot_after = coordinator
-            .incarnation_bindings()
-            .unwrap()
-            .admitted_slots
-            .get(id)
-            .unwrap();
-        assert_eq!(slot_after.native_id, None);
-        assert_eq!(slot_after.owner_exec_id, Some(10));
-        coordinator.live_sandboxes.insert(id.to_owned(), removed_row);
-
-        // Exact 6-tuple commits CreateBindReady.
-        assert!(matches!(
-            coordinator.apply_host_mutation(
-                &plan.identity,
-                super::HostMutation::CreateBindReady {
-                    sandbox,
-                    carrier: None,
-                },
-            ),
-            Ok(super::HostApplyOutcome::Unit)
-        ));
-
-        // 2. Static provider commit requires transfer_exec_id + exact 6-tuple.
-        let import_plan = coordinator
-            .plan_transfer_import(id, 1, 11)
-            .expect("import plan");
+        // 2. Mismatched AttemptKey refuses NewProviderMaterial and zeroes rejected SecretBuf.
         let binding = crate::openshell_provider_delivery::StaticProviderBinding {
             metadata: serde_json::json!({}),
             profile: openshell_sdk::raw::proto::ProviderProfile::default(),
@@ -13964,127 +13990,47 @@ mod tests {
             expires_at_ms: None,
             comparison_values: Vec::new(),
         };
-        let mut wrong_native = import_plan.prove.identity.clone();
-        wrong_native.expected_native_id = Some("native-other".to_owned());
+        let secret = SecretBuf::from_string("secret-1".to_owned());
+        let observer = secret.wipe_observer();
         assert!(matches!(
-            coordinator.apply_host_mutation(
-                &wrong_native,
-                super::HostMutation::CommitStaticProviderEvidence {
-                    binding: binding.clone(),
-                    material: super::ZeroizingString::new("secret-1".to_owned()),
-                },
-            ),
-            Err(super::HostApplyError::Mismatch(_))
-        ));
-        let mut wrong_transfer = import_plan.prove.identity.clone();
-        wrong_transfer.expected_transfer_exec_id = Some(999);
-        assert!(matches!(
-            coordinator.apply_host_mutation(
-                &wrong_transfer,
-                super::HostMutation::CommitStaticProviderEvidence {
+            control.publish(
+                wrong_attempt.clone(),
+                PublicationProposal::NewProviderMaterial {
+                    sandbox_id: id.to_owned(),
                     binding,
-                    material: super::ZeroizingString::new("secret-1".to_owned()),
+                    material: secret,
                 },
+                clock.now(),
             ),
-            Err(super::HostApplyError::Mismatch(_))
+            PublicationDecision::Revoked(_)
         ));
-        assert!(coordinator.live_sandboxes[id].providers.is_empty());
-        assert!(matches!(
-            coordinator.apply_host_mutation(
-                &import_plan.prove.identity,
-                super::HostMutation::ReleaseTransferClaim,
-            ),
-            Ok(super::HostApplyOutcome::Unit)
-        ));
+        assert!(observer.is_wiped());
+        assert_eq!(control.provider_material_count(id), 0);
 
-        // 3. Stop plan claims owner_exec_id=12; mismatched StopOriginalPending/Deleted refuse with ZERO fence!
-        let stop_plan = coordinator.begin_stop_plan(
-            id,
-            &epoch,
-            name,
-            std::time::Instant::now() + std::time::Duration::from_secs(30),
-            12,
+        // 3. Stale AttemptExited with mismatched AttemptId is ignored without clobbering live facts.
+        let stale_actions = control.exited(
+            wrong_attempt,
+            ExecutorOutcome::Unknown {
+                what: "stale".to_owned(),
+                inspection: "none".to_owned(),
+                detail: None,
+            },
+            AttemptReturns {
+                sandbox_id: Some(id.to_owned()),
+                carrier: None,
+                bridge: None,
+                late_native_id: Some("native-stale".to_owned()),
+                cleanup_facts: None,
+            },
+            AttemptResidue::Unknown,
+            None,
+            clock.now(),
         );
-        let super::StopPlan::Original(original_plan) = stop_plan else {
-            panic!("expected StopPlan::Original");
-        };
-        let mut wrong_stop_exec = original_plan.identity.clone();
-        wrong_stop_exec.exec_id = 13;
-        assert!(matches!(
-            coordinator.apply_host_mutation(
-                &wrong_stop_exec,
-                super::HostMutation::StopOriginalPending {
-                    resources: super::IncarnationResources::default(),
-                    shared_host_dead: true,
-                },
-            ),
-            Err(super::HostApplyError::Mismatch(_))
-        ));
-        assert!(
-            !coordinator.member_failure_signal().is_failed(),
-            "A12: mismatched StopOriginalPending must NOT request a fence"
+        assert!(stale_actions.is_empty());
+        assert_eq!(
+            control.sandbox_facts(id).and_then(|f| f.native_id.as_deref()),
+            Some("native-1")
         );
-        assert!(matches!(
-            coordinator.apply_host_mutation(
-                &wrong_stop_exec,
-                super::HostMutation::StopOriginalDeleted {
-                    name: name.to_owned(),
-                },
-            ),
-            Err(super::HostApplyError::Mismatch(_))
-        ));
-        assert!(coordinator.admitted_storage(id, &epoch).is_some());
-        assert!(matches!(
-            coordinator.apply_host_mutation(
-                &original_plan.identity,
-                super::HostMutation::StopOriginalDeleted {
-                    name: name.to_owned(),
-                },
-            ),
-            Ok(super::HostApplyOutcome::Storage(_))
-        ));
-        assert!(coordinator.stopped_storage(id, &epoch).is_some());
-
-        // 4. Reprove plan claims owner_exec_id=14 on stopped row; mismatched StopReprovePending/Deleted refuse with ZERO fence!
-        let reprove_plan = coordinator.begin_stop_plan(
-            id,
-            &epoch,
-            name,
-            std::time::Instant::now() + std::time::Duration::from_secs(30),
-            14,
-        );
-        let super::StopPlan::Reprove(reprove_plan) = reprove_plan else {
-            panic!("expected StopPlan::Reprove");
-        };
-        let mut wrong_reprove = reprove_plan.identity.clone();
-        wrong_reprove.expected_native_id = Some("native-other".to_owned());
-        assert!(matches!(
-            coordinator.apply_host_mutation(
-                &wrong_reprove,
-                super::HostMutation::StopReprovePending {
-                    shared_host_dead: true,
-                },
-            ),
-            Err(super::HostApplyError::Mismatch(_))
-        ));
-        assert!(
-            !coordinator.member_failure_signal().is_failed(),
-            "A12: mismatched StopReprovePending must NOT request a fence"
-        );
-        assert!(matches!(
-            coordinator.apply_host_mutation(&wrong_reprove, super::HostMutation::StopReproveDeleted),
-            Err(super::HostApplyError::Mismatch(_))
-        ));
-        assert!(matches!(
-            coordinator.apply_host_mutation(
-                &reprove_plan.identity,
-                super::HostMutation::StopReproveDeleted,
-            ),
-            Ok(super::HostApplyOutcome::Storage(_))
-        ));
-
-        gateway.peer.abort();
-        drop(coordinator);
-        let _ = std::fs::remove_dir_all(root);
+        assert!(control.is_epoch_healthy());
     }
 }
