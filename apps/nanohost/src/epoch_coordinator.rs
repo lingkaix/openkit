@@ -2845,13 +2845,13 @@ impl EpochCoordinator {
             let inc = SandboxIncarnation {
                 id: snap.incarnation_id,
                 original_request: snap.original_request,
-                attempt: String::new(),
+                attempt: snap.attempt_id,
                 storage: crate::persistent_volume::StorageAttachmentRequest {
                     storage_ref: snap.storage.storage_ref,
                     scope_digest: snap.storage.scope_digest,
                     attachment_generation: snap.storage.attachment_generation,
                     layout_digest: snap.storage.layout_digest,
-                    targets: Vec::new(),
+                    targets: snap.storage_targets,
                 },
                 native_id: snap.native_id,
                 stop_deadline: snap.stop_in_progress.then(Instant::now),
@@ -3056,24 +3056,16 @@ impl EpochCoordinator {
         })
     }
 
-    /// Commits a verified off-loop readiness snapshot purely in memory on the owner loop (O1).
+    /// Commits a verified off-loop readiness snapshot purely in memory on the owner loop (O1, H-P2).
+    ///
+    /// Live Sandboxes are already authenticated against `HostControl`'s admitted target records,
+    /// active mounts, volume ledger, and confirmed Create receipts during `execute_readiness_check_shared`;
+    /// no secondary `admitted_slots` filter is applied.
     pub(crate) fn commit_readiness_check(
         &mut self,
         output: ReadinessCheckOutput,
     ) -> Result<(), &'static str> {
-        let bindings = self
-            .incarnation_bindings()
-            .ok_or("Sandbox readiness ledger unavailable")?;
-        let live_sandboxes: Vec<String> = output
-            .confirmed_ids
-            .into_iter()
-            .filter(|id| {
-                bindings
-                    .admitted_slots
-                    .values()
-                    .any(|entry| entry.id == *id && entry.stop_deadline.is_none())
-            })
-            .collect();
+        let live_sandboxes: Vec<String> = output.confirmed_ids;
         if live_sandboxes.is_empty()
             && output.live_mounts.is_empty()
             && output.has_containers_or_mounts

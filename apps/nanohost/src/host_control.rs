@@ -22,6 +22,7 @@ use crate::object_contract::{
 };
 use crate::openshell_client::WorkerBootstrapMonitor;
 use crate::openshell_provider_delivery::StaticProviderBinding;
+use crate::persistent_volume::StorageTargetBinding;
 use crate::receipt_store::StorageEvidence;
 use crate::sandbox_bridge::OpenSandboxBridge;
 use crate::staging::{RevocableView, SecretBuf, SecretRegistry};
@@ -147,7 +148,7 @@ pub(crate) struct RetainedCleanupFacts {
     pub native_id: Option<String>,
 }
 
-/// Immutable snapshot of one tracked Sandbox for off-loop readiness census (O1, D1).
+/// Immutable snapshot of one tracked Sandbox for off-loop readiness census (O1, D1, H-P2).
 #[derive(Clone)]
 #[allow(dead_code)]
 pub(crate) struct ReadinessSandboxSnapshot {
@@ -157,16 +158,23 @@ pub(crate) struct ReadinessSandboxSnapshot {
     pub sandbox_name: String,
     pub native_id: Option<String>,
     pub original_request: String,
+    pub attempt_id: String,
     pub storage: SandboxStorageTuple,
+    pub storage_targets: Vec<StorageTargetBinding>,
     pub credential_view: Option<CredentialMountView>,
     pub stop_in_progress: bool,
 }
 
-/// Private Sandbox custody row kept exclusively inside `HostControl` (D1, D2, SC5).
+/// Private Sandbox custody target record created at T04 admission and kept exclusively
+/// inside `HostControl` (D1, D2, H-P2, SC5).
 struct OwnedSandboxState {
     object_id: String,
     sandbox_name: String,
     original_request: String,
+    lease_id: String,
+    storage_targets: Vec<StorageTargetBinding>,
+    /// False at T04 admission (grants NO access); becomes true only after accepted publication.
+    published: bool,
     facts: SandboxFacts,
     carrier: Option<CredentialCarrier>,
     bridge: Option<OpenSandboxBridge>,
@@ -538,6 +546,34 @@ impl HostControl {
                     material.zero_now();
                     return PublicationDecision::Revoked(refusal);
                 }
+                // H-P2: match the transfer attempt's admitted target (Import operation,
+                // sandboxId, incarnationId, attachmentGeneration) AND the live target record.
+                let target_matches = self
+                    .kernel
+                    .object_spec(&key.object_id)
+                    .and_then(|spec| parse_transfer_spec(spec).ok())
+                    .is_some_and(|parsed| match parsed {
+                        HostTransferObjectSpec::Import {
+                            sandbox_id: target_sbx,
+                            incarnation_id: target_inc,
+                            attachment_generation: target_gen,
+                            ..
+                        } => {
+                            target_sbx == sandbox_id
+                                && self.sandbox_state.get(&sandbox_id).is_some_and(|owned| {
+                                    owned.published
+                                        && !owned.stop_in_progress
+                                        && owned.facts.sandbox_id == target_sbx
+                                        && owned.facts.incarnation_id == target_inc
+                                        && owned.facts.storage.attachment_generation == target_gen
+                                })
+                        }
+                        _ => false,
+                    });
+                if !target_matches {
+                    material.zero_now();
+                    return PublicationDecision::Revoked(PublicationRefusal::AttemptMismatch);
+                }
                 let provider_name = binding.provider_name.clone();
                 self.provider_material
                     .entry(sandbox_id.clone())
@@ -559,31 +595,41 @@ impl HostControl {
                 if let Err(refusal) = self.check_publication_gate(&key, now) {
                     return PublicationDecision::Revoked(refusal);
                 }
-                let existing = self.sandbox_state.remove(&sandbox_id);
-                let sandbox_name = crate::openshell_address::sandbox_name(&facts.incarnation_id)
-                    .unwrap_or_else(|_| facts.incarnation_id.clone());
-                let (bridge, bootstrap, original_request, stop_in_progress) = match existing {
-                    Some(prev) => (
-                        prev.bridge,
-                        prev.bootstrap,
-                        prev.original_request,
-                        prev.stop_in_progress,
-                    ),
-                    None => (None, None, String::new(), false),
+                // H-P2: match the full admitted T04 target record before modifying or publishing.
+                let Some(owned) = self.sandbox_state.get_mut(&sandbox_id) else {
+                    return PublicationDecision::Revoked(PublicationRefusal::ObjectNotFound);
                 };
-                self.sandbox_state.insert(
-                    sandbox_id,
-                    OwnedSandboxState {
-                        object_id: key.object_id,
-                        sandbox_name,
-                        original_request,
-                        facts,
-                        carrier,
-                        bridge,
-                        bootstrap,
-                        stop_in_progress,
-                    },
-                );
+                let native_consistent = match (&owned.facts.native_id, &facts.native_id) {
+                    (Some(existing), Some(proposed)) => existing == proposed,
+                    _ => true,
+                };
+                let target_matches = owned.object_id == key.object_id
+                    && owned.facts.sandbox_id == sandbox_id
+                    && owned.facts.sandbox_id == facts.sandbox_id
+                    && owned.facts.incarnation_id == facts.incarnation_id
+                    && owned.facts.origin_physical_epoch == facts.origin_physical_epoch
+                    && owned.facts.storage.storage_ref == facts.storage.storage_ref
+                    && owned.facts.storage.attachment_generation
+                        == facts.storage.attachment_generation
+                    && owned.facts.storage.scope_digest == facts.storage.scope_digest
+                    && native_consistent;
+                if !target_matches {
+                    return PublicationDecision::Revoked(PublicationRefusal::AttemptMismatch);
+                }
+                let preserved_native = owned.facts.native_id.clone();
+                let preserved_cleanup = owned.facts.cleanup_facts.clone();
+                let mut merged = facts;
+                if merged.native_id.is_none() {
+                    merged.native_id = preserved_native;
+                }
+                if merged.cleanup_facts.is_none() {
+                    merged.cleanup_facts = preserved_cleanup;
+                }
+                owned.facts = merged;
+                if let Some(next_carrier) = carrier {
+                    owned.carrier = Some(next_carrier);
+                }
+                owned.published = true;
                 PublicationDecision::Accepted
             }
             PublicationProposal::AdoptStandingService {
@@ -594,7 +640,10 @@ impl HostControl {
                 if let Err(refusal) = self.check_publication_gate(&key, now) {
                     return PublicationDecision::Revoked(refusal);
                 }
-                if let Some(owned) = self.sandbox_state.get_mut(&sandbox_id) {
+                if let Some(owned) = self.sandbox_state.get_mut(&sandbox_id)
+                    && owned.object_id == key.object_id
+                    && owned.facts.incarnation_id == service.incarnation_id
+                {
                     if service.kind == StandingServiceKind::Bridge {
                         owned.facts.bridge_open = true;
                         if let Some(open_bridge) = bridge {
@@ -620,26 +669,16 @@ impl HostControl {
                     return PublicationDecision::Revoked(PublicationRefusal::AttemptMismatch);
                 }
                 let active_op = meta.active_op;
-                if let Some(owned) = self.sandbox_state.get_mut(&sandbox_id) {
-                    if let Some(id) = native_id {
-                        let native_matches = owned.object_id == key.object_id
-                            && active_op == Some(AttemptOp::StartObject)
-                            && (owned.facts.native_id.is_none()
-                                || owned.facts.native_id.as_deref() == Some(id.as_str()));
-                        if !native_matches {
-                            return PublicationDecision::Revoked(
-                                PublicationRefusal::AttemptMismatch,
-                            );
-                        }
-                        owned.facts.native_id = Some(id);
-                    }
-                    if let Some(facts) = cleanup_facts
-                        && owned.object_id == key.object_id
-                    {
-                        owned.facts.cleanup_facts = Some(facts);
-                    }
+                match self.attach_late_evidence(
+                    &key,
+                    active_op,
+                    &sandbox_id,
+                    native_id,
+                    cleanup_facts,
+                ) {
+                    Ok(()) => PublicationDecision::Accepted,
+                    Err(refusal) => PublicationDecision::Revoked(refusal),
                 }
-                PublicationDecision::Accepted
             }
         }
     }
@@ -1046,6 +1085,10 @@ impl HostControl {
                         cancel,
                         self.epoch_cancel.clone(),
                     );
+                    if kind == HostObjectKind::Sandbox {
+                        // H-P2: T04 creates the target record at admission (grants no access).
+                        self.ensure_sandbox_target_record(&id, &spec);
+                    }
                     let (sandbox_facts, loans) = self.prepare_start_loans(kind, &id, &spec);
                     out.push(ControlAction::SpawnAttempt {
                         grant: AttemptGrant {
@@ -1088,6 +1131,9 @@ impl HostControl {
                         cancel,
                         self.epoch_cancel.clone(),
                     );
+                    if kind == HostObjectKind::Sandbox {
+                        self.ensure_sandbox_target_record(&id, &spec);
+                    }
                     let (sandbox_facts, loans) = self.prepare_stop_loans_for_spec(&id, &spec);
                     out.push(ControlAction::SpawnAttempt {
                         grant: AttemptGrant {
@@ -1214,7 +1260,9 @@ impl HostControl {
             let _ = id;
             return (None, AttemptLoans::default());
         };
-        let identity_matches = owned.facts.sandbox_id == target_sandbox_id
+        let identity_matches = owned.published
+            && !owned.stop_in_progress
+            && owned.facts.sandbox_id == target_sandbox_id
             && owned.facts.incarnation_id == target_incarnation_id
             && req_gen.is_none_or(|g| owned.facts.storage.attachment_generation == g)
             && req_storage.is_none_or(|(sref, scope)| {
@@ -1277,34 +1325,116 @@ impl HostControl {
         }
     }
 
+    /// H-P2: creates the T04 target record from the admitted Sandbox spec if not yet present.
+    /// The record has `published = false` and grants NO access until accepted publication.
+    fn ensure_sandbox_target_record(&mut self, object_id: &str, spec: &Value) {
+        let Ok(parsed) = parse_sandbox_spec(spec) else {
+            return;
+        };
+        if self.sandbox_state.contains_key(&parsed.sandbox_id) {
+            return;
+        }
+        let sandbox_name = crate::openshell_address::sandbox_name(&parsed.incarnation_id)
+            .unwrap_or_else(|_| parsed.incarnation_id.clone());
+        let storage_targets: Vec<StorageTargetBinding> = parsed
+            .storage
+            .targets
+            .iter()
+            .map(|row| StorageTargetBinding {
+                target: row.target.clone(),
+                volume_ref: row.volume_ref.clone(),
+            })
+            .collect();
+        let facts = SandboxFacts {
+            incarnation_id: parsed.incarnation_id.clone(),
+            sandbox_id: parsed.sandbox_id.clone(),
+            sandbox_binding_ref: parsed.sandbox_binding_ref.clone(),
+            sandbox_integration_binding_ref: parsed.sandbox_integration_binding_ref.clone(),
+            origin_physical_epoch: parsed.origin_physical_epoch.clone(),
+            native_id: None,
+            storage: SandboxStorageTuple {
+                storage_ref: parsed.storage.storage_ref.clone(),
+                attachment_generation: parsed.storage.attachment_generation,
+                scope_digest: parsed.storage.scope_digest.clone(),
+                layout_digest: parsed.storage.layout_digest.clone(),
+            },
+            credential_view: None,
+            bridge_open: false,
+            static_provider_names: Vec::new(),
+            standing_services: Vec::new(),
+            cleanup_facts: None,
+        };
+        self.sandbox_state.insert(
+            parsed.sandbox_id,
+            OwnedSandboxState {
+                object_id: object_id.to_owned(),
+                sandbox_name,
+                original_request: parsed.create_request_id,
+                lease_id: parsed.lease_id,
+                storage_targets,
+                published: false,
+                facts,
+                carrier: None,
+                bridge: None,
+                bootstrap: None,
+                stop_in_progress: false,
+            },
+        );
+    }
+
+    /// Single cleanup-only late evidence attach path (H-P2 / Delta 1 D7): attaches matching
+    /// native ID and cleanup facts to the T04 target record without reopening access.
+    fn attach_late_evidence(
+        &mut self,
+        key: &AttemptKey,
+        active_op: Option<AttemptOp>,
+        sandbox_id: &str,
+        native_id: Option<String>,
+        cleanup_facts: Option<RetainedCleanupFacts>,
+    ) -> Result<(), PublicationRefusal> {
+        let Some(owned) = self.sandbox_state.get_mut(sandbox_id) else {
+            return Ok(());
+        };
+        if let Some(id) = native_id {
+            let native_matches = owned.object_id == key.object_id
+                && active_op == Some(AttemptOp::StartObject)
+                && (owned.facts.native_id.is_none()
+                    || owned.facts.native_id.as_deref() == Some(id.as_str()));
+            if !native_matches {
+                return Err(PublicationRefusal::AttemptMismatch);
+            }
+            owned.facts.native_id = Some(id);
+        }
+        if let Some(facts) = cleanup_facts
+            && owned.object_id == key.object_id
+        {
+            owned.facts.cleanup_facts = Some(facts);
+        }
+        Ok(())
+    }
+
     fn reclaim_returns(
         &mut self,
         key: &AttemptKey,
         active_op: Option<AttemptOp>,
         returns: AttemptReturns,
     ) {
-        if let Some(sbx_id) = returns.sandbox_id
-            && let Some(owned) = self.sandbox_state.get_mut(&sbx_id)
-        {
-            if let Some(carrier) = returns.carrier {
-                owned.carrier = Some(carrier);
+        if let Some(sbx_id) = returns.sandbox_id {
+            if let Some(owned) = self.sandbox_state.get_mut(&sbx_id) {
+                if let Some(carrier) = returns.carrier {
+                    owned.carrier = Some(carrier);
+                }
+                if let Some(bridge) = returns.bridge {
+                    owned.bridge = Some(bridge);
+                }
             }
-            if let Some(bridge) = returns.bridge {
-                owned.bridge = Some(bridge);
-            }
-            if let Some(native_id) = returns.late_native_id
-                && active_op == Some(AttemptOp::StartObject)
-                && owned.object_id == key.object_id
-                && (owned.facts.native_id.is_none()
-                    || owned.facts.native_id.as_deref() == Some(native_id.as_str()))
-            {
-                owned.facts.native_id = Some(native_id);
-            }
-            if let Some(facts) = returns.cleanup_facts
-                && owned.object_id == key.object_id
-            {
-                owned.facts.cleanup_facts = Some(facts);
-            }
+            let _ = self.attach_late_evidence(
+                key,
+                active_op,
+                &sbx_id,
+                returns.late_native_id,
+                returns.cleanup_facts,
+            );
         }
     }
 
@@ -1327,9 +1457,12 @@ impl HostControl {
         matches!(self.epoch_health, EpochHealth::Healthy) && !self.epoch_cancel.is_invalidated()
     }
 
-    /// Returns a read-only view of standing Sandbox facts owned by `HostControl`.
+    /// Returns a read-only view of standing Sandbox facts owned by `HostControl` (only after publication).
     pub(crate) fn sandbox_facts(&self, sandbox_id: &str) -> Option<&SandboxFacts> {
-        self.sandbox_state.get(sandbox_id).map(|s| &s.facts)
+        self.sandbox_state
+            .get(sandbox_id)
+            .filter(|s| s.published)
+            .map(|s| &s.facts)
     }
 
     /// Returns the number of active provider material entries for `sandbox_id` (without exposing bytes).
@@ -1453,7 +1586,7 @@ impl HostControl {
     pub(crate) fn incarnation_by_sandbox_name(&self) -> BTreeMap<String, String> {
         self.sandbox_state
             .values()
-            .filter(|owned| !owned.sandbox_name.is_empty())
+            .filter(|owned| owned.published && !owned.sandbox_name.is_empty())
             .map(|owned| (owned.sandbox_name.clone(), owned.facts.incarnation_id.clone()))
             .collect()
     }
@@ -1494,19 +1627,24 @@ impl HostControl {
             .unwrap_or_default()
     }
 
-    /// Pure check whether `HostControl` currently owns a live (non-stopping) Sandbox with `sandbox_name`.
+    /// Pure check whether `HostControl` currently owns a live (published, non-stopping) Sandbox with `sandbox_name`.
     #[allow(dead_code)]
     pub(crate) fn has_live_sandbox_named(&self, sandbox_name: &str) -> bool {
         self.sandbox_state
             .values()
-            .any(|owned| owned.sandbox_name == sandbox_name && !owned.stop_in_progress)
+            .any(|owned| owned.published && owned.sandbox_name == sandbox_name && !owned.stop_in_progress)
     }
 
-    /// Pure snapshot of tracked Sandboxes for off-loop readiness census (O1).
+    /// Pure snapshot of tracked Sandboxes from T04 target records for off-loop readiness census (O1, H-P2).
     #[allow(dead_code)]
     pub(crate) fn readiness_known_sandboxes(&self) -> Vec<ReadinessSandboxSnapshot> {
         self.sandbox_state
             .values()
+            .filter(|owned| {
+                owned.published
+                    || owned.facts.native_id.is_some()
+                    || owned.facts.cleanup_facts.is_some()
+            })
             .map(|owned| ReadinessSandboxSnapshot {
                 object_id: owned.object_id.clone(),
                 incarnation_id: owned.facts.incarnation_id.clone(),
@@ -1514,7 +1652,9 @@ impl HostControl {
                 sandbox_name: owned.sandbox_name.clone(),
                 native_id: owned.facts.native_id.clone(),
                 original_request: owned.original_request.clone(),
+                attempt_id: owned.lease_id.clone(),
                 storage: owned.facts.storage.clone(),
+                storage_targets: owned.storage_targets.clone(),
                 credential_view: owned.facts.credential_view.clone(),
                 stop_in_progress: owned.stop_in_progress,
             })

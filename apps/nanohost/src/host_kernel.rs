@@ -489,6 +489,11 @@ impl HostKernel {
         self.objects.get(id).map(|obj| obj.admitted_at_ms)
     }
 
+    /// Returns the validated immutable spec stored by the kernel for `id` (H-P2).
+    pub(crate) fn object_spec(&self, id: &str) -> Option<&Value> {
+        self.objects.get(id).map(|obj| &obj.spec)
+    }
+
     /// Returns the earliest pending admission or release deadline across tracked objects (H-P1).
     pub(crate) fn next_deadline_ms(&self) -> Option<u64> {
         self.objects
@@ -866,6 +871,72 @@ impl HostKernel {
                     ..
                 } if detail.get("neverStarted").and_then(Value::as_bool) == Some(true)
             )
+    }
+
+    /// Single enforcement point for H-P2 T20 target verification: verifies that a Sandbox
+    /// Stop absence proof matches the admitted original target, both Epochs, writer, and
+    /// storage generation before standing claims may be released.
+    fn verify_stop_absence_proof(&self, obj: &ManagedObject, proof: &HostObjectAbsenceProof) -> bool {
+        if obj.kind != HostObjectKind::Sandbox {
+            return false;
+        }
+        let Ok(spec) = parse_sandbox_spec(&obj.spec) else {
+            return false;
+        };
+        let session_epoch = self.session.as_ref().map(|s| s.physical_epoch.as_str());
+        match proof {
+            HostObjectAbsenceProof::ExactStop {
+                incarnation_id,
+                sandbox_id,
+                origin_physical_epoch,
+                observing_physical_epoch,
+                writer_observation,
+                ..
+            } => {
+                if incarnation_id != &spec.incarnation_id
+                    || sandbox_id != &spec.sandbox_id
+                    || origin_physical_epoch != &spec.origin_physical_epoch
+                    || observing_physical_epoch != origin_physical_epoch
+                {
+                    return false;
+                }
+                if let Some(current_epoch) = session_epoch
+                    && observing_physical_epoch != current_epoch
+                {
+                    return false;
+                }
+                let Some(obs) = writer_observation.as_object() else {
+                    return false;
+                };
+                if let Some(sref) = obs.get("storageRef").and_then(Value::as_str)
+                    && sref != spec.storage.storage_ref
+                {
+                    return false;
+                }
+                if let Some(scope) = obs.get("scopeDigest").and_then(Value::as_str)
+                    && scope != spec.storage.scope_digest
+                {
+                    return false;
+                }
+                if let Some(gen_val) = obs.get("attachmentGeneration").and_then(Value::as_u64)
+                    && gen_val != spec.storage.attachment_generation
+                {
+                    return false;
+                }
+                true
+            }
+            HostObjectAbsenceProof::EpochReplacement {
+                origin_physical_epoch,
+                observing_physical_epoch,
+                ..
+            } => {
+                origin_physical_epoch == &spec.origin_physical_epoch
+                    && origin_physical_epoch != observing_physical_epoch
+                    && session_epoch.is_none_or(|e| observing_physical_epoch == e)
+            }
+            HostObjectAbsenceProof::OperatorFence { .. } => true,
+            HostObjectAbsenceProof::NeverStarted => false,
+        }
     }
 
     /// Single enforcement point for I1: constructs `ObjectPhaseState::Absent` only with a
@@ -1612,6 +1683,24 @@ impl HostKernel {
                     ExecutorOutcome::Absent { proof }
                         if !matches!(proof, HostObjectAbsenceProof::NeverStarted) =>
                     {
+                        // H-P2 / T20: verify original target, both Epochs, writer and generation
+                        // BEFORE releasing standing pools; mismatch -> T21 keeping standing claims.
+                        let proof_matches = self
+                            .objects
+                            .get(id)
+                            .is_some_and(|obj| self.verify_stop_absence_proof(obj, &proof));
+                        if !proof_matches {
+                            if let Some(obj) = self.objects.get_mut(id) {
+                                obj.phase = ObjectPhaseState::UnknownReleaseFailed {
+                                    attempt: wire_attempt,
+                                    what: "sandbox_release_target_mismatch".to_string(),
+                                    inspection: "epoch_replacement_required".to_string(),
+                                    detail: None,
+                                };
+                                self.dirty = true;
+                            }
+                            return;
+                        }
                         // T20 (I1, I2): sole path releasing Sandbox standing_pools.
                         self.release_standing_pools(id, &proof);
                         if let Some(obj) = self.objects.get_mut(id)

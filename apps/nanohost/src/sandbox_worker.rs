@@ -813,6 +813,82 @@ pub(crate) fn storage_targets_allowed(
 }
 
 /// Projects writer absence independently from initialized or readable retained bytes.
+/// Verifies that every duplicated identity, image, policy, and storage target field in
+/// `createInput` matches the admitted outer `HostSandboxObjectSpec` (H-P2 / B1).
+fn verify_create_input_matches_spec(
+    spec: &HostSandboxObjectSpec,
+    input: &Value,
+    storage: &StorageAttachmentRequest,
+) -> Result<(), &'static str> {
+    if input.get("incarnationId").and_then(Value::as_str) != Some(spec.incarnation_id.as_str())
+        || input.get("sandboxId").and_then(Value::as_str) != Some(spec.sandbox_id.as_str())
+        || input.get("backendSessionId").and_then(Value::as_str)
+            != Some(spec.backend_session_id.as_str())
+        || input.get("packageSnapshotId").and_then(Value::as_str)
+            != Some(spec.package_snapshot_id.as_str())
+        || input.get("leaseId").and_then(Value::as_str) != Some(spec.lease_id.as_str())
+        || input.get("imageDigest").and_then(Value::as_str) != Some(spec.image_digest.as_str())
+    {
+        return Err("sandbox Create input identity disagrees with admitted spec");
+    }
+    if let Some(input_policy) = input.get("policyIntent")
+        && crate::object_contract::canonical_json_string(input_policy)
+            != crate::object_contract::canonical_json_string(&spec.policy_intent)
+    {
+        return Err("sandbox Create input policy disagrees with admitted spec");
+    }
+    if storage.storage_ref != spec.storage.storage_ref
+        || storage.attachment_generation != spec.storage.attachment_generation
+        || storage.scope_digest != spec.storage.scope_digest
+        || storage.layout_digest != spec.storage.layout_digest
+    {
+        return Err("sandbox Create input storage disagrees with admitted spec");
+    }
+    if spec.storage.targets.len() != storage.targets.len()
+        || spec
+            .storage
+            .targets
+            .iter()
+            .zip(storage.targets.iter())
+            .any(|(expected, actual)| {
+                actual.target != expected.target || actual.volume_ref != expected.volume_ref
+            })
+    {
+        return Err("sandbox Create input storage targets disagree with admitted spec");
+    }
+    Ok(())
+}
+
+/// Single H-P2 helper verifying settled Stop receipt storage/generation/epoch match before
+/// constructing `HostObjectAbsenceProof::ExactStop`.
+fn exact_stop_proof_from_settled(
+    spec: &HostSandboxObjectSpec,
+    observing_physical_epoch: &str,
+    storage_ref: &str,
+    scope_digest: &str,
+    attachment_generation: u64,
+) -> Result<HostObjectAbsenceProof, &'static str> {
+    if spec.origin_physical_epoch != observing_physical_epoch
+        || storage_ref != spec.storage.storage_ref
+        || scope_digest != spec.storage.scope_digest
+        || attachment_generation != spec.storage.attachment_generation
+    {
+        return Err("sandbox_stop_receipt_target_mismatch");
+    }
+    Ok(HostObjectAbsenceProof::ExactStop {
+        incarnation_id: spec.incarnation_id.clone(),
+        sandbox_id: spec.sandbox_id.clone(),
+        origin_physical_epoch: spec.origin_physical_epoch.clone(),
+        observing_physical_epoch: observing_physical_epoch.to_owned(),
+        writer_observation: stopped_writer_projection(
+            storage_ref,
+            scope_digest,
+            attachment_generation,
+        ),
+        resource_summary: None,
+    })
+}
+
 pub(crate) fn stopped_writer_projection(
     storage_ref: &str,
     scope_digest: &str,
@@ -1093,6 +1169,14 @@ async fn run_sandbox_start_inner(
                         };
                     }
                 };
+                // H-P2 / B1: verify every duplicated identity, image, policy, and storage field
+                // in `createInput` matches the admitted outer spec BEFORE receipt admission.
+                if let Err(reason) = verify_create_input_matches_spec(spec_ref, input_ref, &storage)
+                {
+                    return ValidateDecision::Refused {
+                        cause: reason.to_owned(),
+                    };
+                }
                 if !storage_targets_allowed(&policy, &storage) {
                     return ValidateDecision::Refused {
                         cause: "sandbox storage targets not writable by policy".to_owned(),
@@ -2581,14 +2665,16 @@ async fn run_sandbox_stop_inner(
     };
 
     if spec.origin_physical_epoch != deps.physical_epoch {
-        let proof = HostObjectAbsenceProof::EpochReplacement {
-            origin_physical_epoch: spec.origin_physical_epoch,
-            observing_physical_epoch: deps.physical_epoch.clone(),
-            fence_ref: deps.physical_epoch.clone(),
-        };
+        // H-P2: never fabricate Absent(EpochReplacement) locally on Stop; cross-Epoch
+        // replacement requires Core qualification. Report Unknown so T21 keeps standing claims.
         return AttemptWorkResult {
-            outcome: ExecutorOutcome::Absent {
-                proof: proof.clone(),
+            outcome: ExecutorOutcome::Unknown {
+                what: "sandbox_stop_epoch_mismatch".to_owned(),
+                inspection: "epoch_replacement_required".to_owned(),
+                detail: Some(json!({
+                    "originPhysicalEpoch": spec.origin_physical_epoch,
+                    "observingPhysicalEpoch": deps.physical_epoch,
+                })),
             },
             returns: AttemptReturns {
                 sandbox_id: loans.sandbox_id.take(),
@@ -2597,8 +2683,8 @@ async fn run_sandbox_stop_inner(
                 late_native_id: None,
                 cleanup_facts: None,
             },
-            residue: AttemptResidue::None,
-            proof: Some(AttemptProof::PhysicalAbsence(proof)),
+            residue: AttemptResidue::Unknown,
+            proof: None,
         };
     }
 
@@ -2672,32 +2758,48 @@ async fn run_sandbox_stop_inner(
             attachment_generation,
             outcome_digest,
         }))) if !outcome_digest.is_empty() => {
-            let proof = HostObjectAbsenceProof::ExactStop {
-                incarnation_id: spec.incarnation_id,
-                sandbox_id: spec.sandbox_id,
-                origin_physical_epoch: deps.physical_epoch.clone(),
-                observing_physical_epoch: deps.physical_epoch.clone(),
-                writer_observation: stopped_writer_projection(
-                    &storage_ref,
-                    &scope_digest,
-                    attachment_generation,
-                ),
-                resource_summary: None,
-            };
-            return AttemptWorkResult {
-                outcome: ExecutorOutcome::Absent {
-                    proof: proof.clone(),
-                },
-                returns: AttemptReturns {
-                    sandbox_id: loans.sandbox_id.take(),
-                    carrier: loans.carrier.take(),
-                    bridge: loans.bridge.take(),
-                    late_native_id: None,
-                    cleanup_facts: None,
-                },
-                residue: AttemptResidue::None,
-                proof: Some(AttemptProof::PhysicalAbsence(proof)),
-            };
+            match exact_stop_proof_from_settled(
+                &spec,
+                &deps.physical_epoch,
+                &storage_ref,
+                &scope_digest,
+                attachment_generation,
+            ) {
+                Ok(proof) => {
+                    return AttemptWorkResult {
+                        outcome: ExecutorOutcome::Absent {
+                            proof: proof.clone(),
+                        },
+                        returns: AttemptReturns {
+                            sandbox_id: loans.sandbox_id.take(),
+                            carrier: loans.carrier.take(),
+                            bridge: loans.bridge.take(),
+                            late_native_id: None,
+                            cleanup_facts: None,
+                        },
+                        residue: AttemptResidue::None,
+                        proof: Some(AttemptProof::PhysicalAbsence(proof)),
+                    };
+                }
+                Err(reason) => {
+                    return AttemptWorkResult {
+                        outcome: ExecutorOutcome::Unknown {
+                            what: reason.to_owned(),
+                            inspection: "epoch_replacement_required".to_owned(),
+                            detail: None,
+                        },
+                        returns: AttemptReturns {
+                            sandbox_id: loans.sandbox_id.take(),
+                            carrier: loans.carrier.take(),
+                            bridge: loans.bridge.take(),
+                            late_native_id: None,
+                            cleanup_facts: None,
+                        },
+                        residue: AttemptResidue::Unknown,
+                        proof: None,
+                    };
+                }
+            }
         }
         Ok(Ok(state)) => state,
         Ok(Err(_)) | Err(_) => {
@@ -2755,28 +2857,22 @@ async fn run_sandbox_stop_inner(
     }
 
     // Step 2: Run guarded Stop admission / pending recovery + physical absence proof loop.
+    // H-P2: always derive Stop storage targets from the admitted spec (never override from facts).
+    let parsed_targets: Vec<StorageTargetBinding> = spec
+        .storage
+        .targets
+        .iter()
+        .map(|row| StorageTargetBinding {
+            target: row.target.clone(),
+            volume_ref: row.volume_ref.clone(),
+        })
+        .collect();
     let storage_req = StorageAttachmentRequest {
-        storage_ref: grant
-            .sandbox_facts
-            .as_ref()
-            .map(|f| f.storage.storage_ref.clone())
-            .unwrap_or_else(|| spec.storage.storage_ref.clone()),
-        scope_digest: grant
-            .sandbox_facts
-            .as_ref()
-            .map(|f| f.storage.scope_digest.clone())
-            .unwrap_or_else(|| spec.storage.scope_digest.clone()),
-        attachment_generation: grant
-            .sandbox_facts
-            .as_ref()
-            .map(|f| f.storage.attachment_generation)
-            .unwrap_or(spec.storage.attachment_generation),
-        layout_digest: grant
-            .sandbox_facts
-            .as_ref()
-            .map(|f| f.storage.layout_digest.clone())
-            .unwrap_or_else(|| spec.storage.layout_digest.clone()),
-        targets: Vec::new(),
+        storage_ref: spec.storage.storage_ref.clone(),
+        scope_digest: spec.storage.scope_digest.clone(),
+        attachment_generation: spec.storage.attachment_generation,
+        layout_digest: spec.storage.layout_digest.clone(),
+        targets: parsed_targets,
     };
     let mut carrier = loans.carrier.take();
     let native_id = grant
@@ -2878,17 +2974,26 @@ async fn run_sandbox_stop_inner(
                         attachment_generation,
                         ..
                     }),
-                ) => HostObjectAbsenceProof::ExactStop {
-                    incarnation_id: spec.incarnation_id,
-                    sandbox_id: spec.sandbox_id,
-                    origin_physical_epoch: spec.origin_physical_epoch,
-                    observing_physical_epoch: deps.physical_epoch.clone(),
-                    writer_observation: stopped_writer_projection(
-                        &storage_ref,
-                        &scope_digest,
-                        attachment_generation,
-                    ),
-                    resource_summary: None,
+                ) => match exact_stop_proof_from_settled(
+                    &spec,
+                    &deps.physical_epoch,
+                    &storage_ref,
+                    &scope_digest,
+                    attachment_generation,
+                ) {
+                    Ok(proof) => proof,
+                    Err(reason) => {
+                        return AttemptWorkResult {
+                            outcome: ExecutorOutcome::Unknown {
+                                what: reason.to_owned(),
+                                inspection: "epoch_replacement_required".to_owned(),
+                                detail: None,
+                            },
+                            returns,
+                            residue: AttemptResidue::Unknown,
+                            proof: None,
+                        };
+                    }
                 },
                 _ => {
                     return AttemptWorkResult {
@@ -3644,8 +3749,8 @@ mod tests {
             storage: SandboxStorageTuple {
                 storage_ref: "vol-1".to_owned(),
                 attachment_generation: 1,
-                scope_digest: "sha256:bbbb".to_owned(),
-                layout_digest: "sha256:aaaa".to_owned(),
+                scope_digest: format!("sha256:{}", "b".repeat(64)),
+                layout_digest: format!("sha256:{}", "a".repeat(64)),
             },
             credential_view: None,
             bridge_open: false,
