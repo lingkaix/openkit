@@ -729,6 +729,9 @@ fn w4_withdrawal_and_deadline_revoke_queued_credential_publication() {
             continue;
         }
         assert!(matches!(decision, PublicationDecision::Revoked(_)));
+        assert!(!d.h.observe().secret_wipes[0].1);
+        assert!(view.byte_len().is_err());
+        crate::boundary_tests::host_acceptance_a_tests::finish_provider_cleanup(d.h.control_mut());
         assert!(d.h.observe().secret_wipes[0].1);
         assert!(view.byte_len().is_err());
         assert_eq!(d.h.control().provider_material_count("s"), 0);

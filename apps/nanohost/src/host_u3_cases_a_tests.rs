@@ -704,3 +704,39 @@ async fn r1_h11_move_does_not_report_wipe_before_delivery_ends() {
     assert!(source.is_scrubbed());
     assert_eq!(early, (false, false), "reported scrub before drop");
 }
+
+#[tokio::test]
+async fn r1_h12_rejected_publication_cleans_up_off_loop() {
+    if run_in_child() {
+        return;
+    }
+    use crate::boundary_tests::host_u3_cases_b_tests as service;
+    use crate::exec_core::PublicationProposal;
+    use crate::workers::ControlPublicationMsg;
+    let dir = root("h12-loop");
+    let (_host, mut s, _calls) = service::gateway_session(&dir.0, false, true).await;
+    service::start_import(&mut s, true, false).await;
+    let msg = timeout(LIMIT, s.owner_rx.recv()).await.unwrap().unwrap();
+    let ControlPublicationMsg::Publish {
+        proposal: PublicationProposal::NewProviderMaterial { material, .. },
+        ..
+    } = &msg
+    else {
+        panic!("expected publication")
+    };
+    let observed = material.wipe_observer();
+    assert!(!observed.is_read_denied());
+    send(&mut s, 3, vec![sandbox(ID, Run), import(Absent, true)]).await;
+    assert!(observed.is_read_denied());
+    let before = observed.is_wiped();
+    assert!(!before, "queued material unit already cleaned up");
+    s.handle_owner_msg(msg, None, None).unwrap();
+    let after = observed.is_wiped();
+    join(&mut s).await;
+    assert!(observed.is_wiped());
+    assert_eq!(s.control.provider_material_count(ID), 0);
+    assert_eq!(
+        before, after,
+        "cleanup inside the control handler with no worker poll"
+    );
+}

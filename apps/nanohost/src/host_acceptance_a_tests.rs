@@ -525,6 +525,17 @@ exit 0
     assert!(!root.0.join("effect").exists(), "a child of the probe wrote after AttemptExited");
 }
 
+// U7/U8. Direct control tests run the returned cleanup work after the decision.
+pub(super) fn finish_provider_cleanup(control: &mut crate::exec_core::HostControl) {
+    for action in control.drain_off_loop_cleanup() {
+        if let ControlAction::ScrubProviderMaterial { buffers } = action {
+            for buffer in buffers {
+                buffer.scrub_now();
+            }
+        }
+    }
+}
+
 // D4, D7, D8. A Transfer for A must not publish material to the live Sandbox B.
 #[tokio::test]
 async fn refuse_provider_for_wrong_sandbox_and_wipe_it() {
@@ -562,9 +573,12 @@ async fn refuse_provider_for_wrong_sandbox_and_wipe_it() {
         },
         material,
     }, s.clock.now());
-    assert!(matches!(decision, PublicationDecision::Revoked(_)) && observer.is_wiped()
-        && s.control.provider_secret_views(other).is_empty(),
-        "wrong Sandbox received material: {decision:?}, wiped={}", observer.is_wiped());
+    assert!(matches!(decision, PublicationDecision::Revoked(_)), "{decision:?}");
+    assert!(observer.is_read_denied());
+    assert!(!observer.is_wiped());
+    assert!(s.control.provider_secret_views(other).is_empty());
+    finish_provider_cleanup(&mut s.control);
+    assert!(observer.is_wiped());
 }
 
 // O1. Finish a real storage inspection while the successor waits for admission.
