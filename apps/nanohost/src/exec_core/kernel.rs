@@ -995,8 +995,8 @@ impl HostKernel {
     }
 
     /// Expires any `Queued` object (`want == Run`, `start_allowed`) whose admission deadline has
-    /// elapsed (`T24`, Delta 1 D12), acquiring zero resource pools and emitting no `StartObject`.
-    pub(super) fn expire_queued_deadlines(&mut self, now_ms: u64) -> usize {
+    /// elapsed (`T24`, U2 / H8: invoked ONLY on `KernelEvent::Tick`).
+    fn expire_queued_deadlines(&mut self, now_ms: u64) -> usize {
         let expired_ids: Vec<String> = self
             .objects
             .iter()
@@ -2323,14 +2323,6 @@ impl HostKernel {
     ) {
         // U2: decide settled Stop from the read-only receipt index BEFORE counting exec:aggregate.
         self.resolve_settled_stops_from_index(now_ms, receipt_index, actions);
-
-        // Delta 1 D12 / T24: expire queued Run objects whose admission deadline has elapsed
-        // BEFORE dispatching any new StartObject on this scheduling pass (rejected DesiredReceived
-        // snapshots never call schedule(), preserving A01).
-        if self.expire_queued_deadlines(now_ms) > 0 {
-            self.dirty = true;
-            actions.push(KernelAction::SendExchange);
-        }
 
         let aggregate_limit = self.max_concurrent_executors();
         let mut active_executors = self.active_executor_count();
@@ -4508,7 +4500,7 @@ mod tests {
                 && detail.get("neverStarted").and_then(Value::as_bool) == Some(true)
         ));
         // Now img-a finishes at t=5000 (past img-c's 4100 deadline, WITHOUT an intervening Tick).
-        // Delta 1 D12: scheduling pass checks expiry before T04 so img-c MUST NOT start!
+        // U2 / H8: scheduling keeps expired img-c ineligible to start, while T24 transition waits for Tick!
         let finish_actions = kernel.decide(
             KernelEvent::ExecutorFinished {
                 id: "img-a".to_string(),
@@ -4524,6 +4516,22 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "img-c")),
             "expired queued img-c must never start when slot frees"
+        );
+        let inv2_before_tick = kernel.snapshot_inventory(5_000).unwrap();
+        let status_c_before = inv2_before_tick
+            .objects
+            .iter()
+            .find(|s| status_id(s) == "img-c")
+            .unwrap();
+        assert!(
+            matches!(status_c_before, HostObjectStatus::Queued { .. }),
+            "T24 must not transition img-c before Tick; got {status_c_before:?}"
+        );
+        let tick2_actions = kernel.decide(KernelEvent::Tick, 5_000);
+        assert!(
+            tick2_actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::SendExchange))
         );
         let inv2 = kernel.snapshot_inventory(5_000).unwrap();
         let status_c = inv2.objects.iter().find(|s| status_id(s) == "img-c").unwrap();

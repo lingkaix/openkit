@@ -1461,10 +1461,6 @@ impl HostControl {
                     if stop_proved_absent {
                         self.targets.finish_proved_stop_for_object(&key.object_id);
                     }
-                    // Delta 1 D12: check queued expiry before freed slot can promote a queued object.
-                    if self.expire_queued_deadlines(now) > 0 {
-                        actions.push(ControlAction::SendExchange);
-                    }
                     // H-P3 / Ruling (C) / R4 (A03): T08/T19 (`ExecutorRunning` / `release_transient_pools`)
                     // is reached EXCLUSIVELY here on the joined exit of Sandbox StartObject, and
                     // `running_attempt` is derived strictly from HostKernel's post-transition state.
@@ -1584,10 +1580,6 @@ impl HostControl {
 
     /// Expires any `queued` (`want == Run`, never started) object whose admission deadline has
     /// elapsed (`T24`, Delta 1 D12). Single authority lives in `HostKernel`.
-    pub(super) fn expire_queued_deadlines(&mut self, now: Instant) -> usize {
-        self.kernel.expire_queued_deadlines(self.clock_ms_for(now))
-    }
-
     fn translate_kernel_actions(
         &mut self,
         kernel_actions: Vec<KernelAction>,
@@ -2326,6 +2318,17 @@ mod tests {
             matches!(a, ControlAction::SpawnAttempt { grant, .. } if grant.key.object_id == "obj-b")
         });
         assert!(!spawned_b, "expired queued obj-b must never start when slot frees");
+        let inv_before = ctrl.snapshot_inventory(clock.now_ms()).expect("inventory");
+        let status_b_before = inv_before
+            .objects
+            .iter()
+            .find(|s| test_status_id(s) == "obj-b")
+            .expect("obj-b status");
+        assert!(
+            matches!(status_b_before, HostObjectStatus::Queued { .. }),
+            "T24 must not transition obj-b before Tick; got {status_b_before:?}"
+        );
+        ctrl.step(ControlEvent::Tick, clock.now());
         let inv = ctrl.snapshot_inventory(clock.now_ms()).expect("inventory");
         let status_b = inv
             .objects
