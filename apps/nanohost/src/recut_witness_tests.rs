@@ -730,7 +730,7 @@ fn w4_withdrawal_and_deadline_revoke_queued_credential_publication() {
         }
         assert!(matches!(decision, PublicationDecision::Revoked(_)));
         assert!(d.h.observe().secret_wipes[0].1);
-        assert!(view.with_unsealed_bytes(|_| ()).is_err());
+        assert!(view.byte_len().is_err());
         assert_eq!(d.h.control().provider_material_count("s"), 0);
         d.finish(key, failed("revoked".into(), FailureResidue::None));
         d.add(collect("after", "s"));
@@ -965,7 +965,7 @@ async fn w7_saturated_execution_cannot_delay_wipe_or_publish_absence_before_clea
     let event = d.exchange(BTreeMap::new());
     let start = Instant::now();
     d.step(event);
-    let revoked = view.is_revoked() && view.with_unsealed_bytes(|_| ()).is_err();
+    let revoked = view.is_revoked() && view.byte_len().is_err();
     let wipe_time = start.elapsed();
     timeout(WATCHDOG, d.h.barriers().wait_reached(BarrierPoint::Exit, 1)).await.unwrap();
     assert!(path.join("payload").is_file());

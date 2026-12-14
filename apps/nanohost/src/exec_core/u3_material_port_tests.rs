@@ -12,7 +12,7 @@ fn secret_registry_drop_zeroes_secrets_and_releases_arc_without_leak() {
     };
     assert!(observer.is_wiped());
     assert_eq!(
-        view.with_unsealed_bytes(|_| ()),
+        view.byte_len(),
         Err(SecretBufError::Zeroed)
     );
     drop(view);
@@ -26,14 +26,14 @@ fn secret_registry_revokes_registered_view_synchronously() {
     let view = unit.revocable_view();
     let observer = view.wipe_observer();
     assert!(!observer.is_wiped());
-    assert_eq!(view.with_unsealed_bytes(|bytes| bytes.len()), Ok(4));
+    assert_eq!(view.byte_len(), Ok(4));
     scope.revoke_object();
     assert!(observer.is_revoked());
-    assert!(view.with_unsealed_bytes(|_| ()).is_err());
+    assert!(view.byte_len().is_err());
     drop(unit);
     assert!(observer.is_wiped());
     assert_eq!(
-        view.with_unsealed_bytes(|_| ()),
+        view.byte_len(),
         Err(SecretBufError::Zeroed)
     );
 }

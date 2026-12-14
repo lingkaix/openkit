@@ -155,9 +155,7 @@ async fn write_credential_slot_secret_seals_at_delivery_and_cleans_staged_dirs_o
             assert_eq!(slot, CredentialSlot::A);
             assert_eq!(token_id, "tok_offloop");
             assert_eq!(issuance_generation, 4);
-            secret
-                .with_unsealed_bytes(|b| assert_eq!(b, SECRET_A.as_bytes()))
-                .unwrap();
+            assert!(secret.equals_utf8(SECRET_A).unwrap());
         }
         SelectedSecretCredential::Empty => panic!("expected installed slot to be usable"),
     }

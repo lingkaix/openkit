@@ -83,6 +83,7 @@ use crate::workers::{OpenShellTransferClient, TransferImportFetcher, TransferImp
 
     #[tokio::test]
     async fn invalidation_does_not_join_worker_read_lock() {
+        if run_in_child() { return; }
         let dir = root("lock");
         let (_host, mut s, _peer) = boundary::gateway_session(&dir.0,false,true).await;
         start_import(&mut s,true,false).await;
@@ -91,22 +92,30 @@ use crate::workers::{OpenShellTransferClient, TransferImportFetcher, TransferImp
         assert_eq!(exit.key().object_id, boundary::import(HostObjectWant::Run,true).id);
         s.handle_attempt_exit(exit, None, None).unwrap();
         let view = s.control.provider_secret_views(ID).pop().unwrap();
-        let (ready, entered) = std::sync::mpsc::channel();
-        let (release, wait) = std::sync::mpsc::channel::<()>();
-        let reader = std::thread::spawn(move || {
-            // Pause inside the same borrow as SecretChecker::push_literals.
-            view.with_unsealed_bytes(|b| {
-                assert!(!b.is_empty());
-                ready.send(()).unwrap();
+        assert!(view.byte_len().unwrap() > 0);
+        let observer = view.wipe_observer();
+        let (_guard, pause) = crate::exec_core::test_points::arm_material_controlled_read();
+        let reader = std::thread::spawn(move || view.byte_len());
+        assert!(pause.wait_arrived_blocking(LIMIT));
+        assert_eq!(pause.arrived_count(), 1);
+        // Bound the pause even if close starts waiting for the reader again.
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn({
+            let pause = pause.clone();
+            move || {
                 let _ = wait.recv_timeout(Duration::from_millis(180));
-            }).unwrap();
+                pause.release();
+            }
         });
-        entered.recv_timeout(LIMIT).unwrap();
         let start = Instant::now();
         let _ = s.control.close_epoch("fixture");
         let elapsed = start.elapsed();
-        drop(release);
-        reader.join().unwrap();
+        let denied = observer.is_read_denied();
+        drop(done);
+        watchdog.join().unwrap();
+        assert_eq!(reader.join().unwrap(), Err(crate::exec_core::SecretBufError::Zeroed));
+        assert!(denied);
+        assert!(observer.is_wiped());
         assert!(elapsed <= Duration::from_millis(20), "driver waited {elapsed:?} for worker");
     }
 

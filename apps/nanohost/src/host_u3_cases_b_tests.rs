@@ -648,7 +648,7 @@ pub(super) async fn check_material_stop(partial: bool) {
     };
     let live: Vec<_> = points::observe_material_units()
         .into_iter()
-        .filter(|unit| unit.kind == kind && !unit.revoked && !unit.scrubbed)
+        .filter(|unit| unit.kind == kind && !unit.revoked && !unit.scrubbed && !unit.read_denied)
         .collect();
     assert!(!live.is_empty(), "missing live material unit");
     send(&mut s, 3, vec![sandbox(ID, Run), import(Absent, false)]).await;
@@ -659,7 +659,7 @@ pub(super) async fn check_material_stop(partial: bool) {
     for unit in live {
         let at_stop = stopped.iter().rev().find(|u| u.id == unit.id).unwrap();
         let at_end = ended.iter().rev().find(|u| u.id == unit.id).unwrap();
-        assert!(at_stop.revoked, "material unit still available at stop");
+        assert!(at_stop.revoked && at_stop.read_denied, "material unit still available at stop");
         assert!(at_end.scrubbed, "cleanup incomplete at join");
     }
 }
@@ -847,7 +847,7 @@ async fn withdrawal_does_not_wait_for_registration() {
     let units = points::observe_material_units();
     assert!(!units.is_empty());
     assert!(
-        units.iter().all(|unit| unit.revoked && unit.scrubbed),
+        units.iter().all(|unit| unit.revoked && unit.read_denied && unit.scrubbed),
         "{units:?}"
     );
 }
@@ -901,7 +901,8 @@ pub(super) async fn queued_publication(end_epoch: bool) {
     let live = units
         .iter()
         .find(|u| {
-            u.kind == points::MaterialUnitKind::QueuedPublication && !u.revoked && !u.scrubbed
+            u.kind == points::MaterialUnitKind::QueuedPublication
+                && !u.revoked && !u.scrubbed && !u.read_denied
         })
         .expect("publication unit");
     if end_epoch {
@@ -921,7 +922,7 @@ pub(super) async fn queued_publication(end_epoch: bool) {
     }
     let revoked = points::observe_material_units()
         .iter()
-        .any(|u| u.id == live.id && u.revoked);
+        .any(|u| u.id == live.id && u.revoked && u.read_denied);
     pause.release();
     let exit = timeout(LIMIT, fixture::next_exit(&mut s))
         .await
