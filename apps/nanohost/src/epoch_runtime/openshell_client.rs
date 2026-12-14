@@ -879,19 +879,15 @@ impl NanoHostOpenShellClient {
                 .as_str()
                 .ok_or(ProviderRefusal::InvalidProjection)?;
             let provider = material
-                .with_unsealed_utf8(|secret| {
-                    project_instance(
-                        &binding.deployment,
-                        &binding.workspace,
-                        &binding.grant,
-                        &projection,
-                        key,
-                        secret,
-                        binding.expires_at_ms,
-                    )
-                })
-                .map_err(|_| ProviderRefusal::NativeUnproved)?
-                .map_err(|_| ProviderRefusal::InvalidProjection)??;
+                .project_provider_instance(
+                    &binding.deployment,
+                    &binding.workspace,
+                    &binding.grant,
+                    &projection,
+                    key,
+                    binding.expires_at_ms,
+                )
+                .map_err(|_| ProviderRefusal::NativeUnproved)??;
             dormant_provider_create_inner(client, &binding.deployment, provider).await?;
             client
                 .raw_grpc()
@@ -995,8 +991,7 @@ impl NanoHostOpenShellClient {
             .and_then(|value| value.split_once('_'))
             .ok_or(unproved)?;
         let leaks_material = material
-            .with_unsealed_utf8(|secret| placeholder == secret)
-            .unwrap_or(Ok(true))
+            .equals_utf8(placeholder)
             .unwrap_or(true);
         if completion.exit_status != 0
             || leaks_material

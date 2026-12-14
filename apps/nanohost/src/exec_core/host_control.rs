@@ -1655,6 +1655,20 @@ impl HostControl {
         out: &mut Vec<ControlAction>,
     ) {
         let now_ms = self.clock_ms_for(now);
+        // U6: process expired queued Stop escalations FIRST and close the single Epoch owner
+        // BEFORE translating any same-batch `StartObject`, so same-batch work not yet started
+        // is refused immediately and close completes before notification.
+        for (id, deadline_ms) in self.kernel.take_expired_queued_stop_escalations() {
+            let reason = format!(
+                "queued sandbox stop for {id} exceeded release deadline without starting"
+            );
+            let invalidations = self.close_epoch(reason);
+            out.extend(invalidations);
+            out.push(ControlAction::EscalateExpiredQueuedStop {
+                object_id: id,
+                deadline_at: self.instant_for_ms(deadline_ms),
+            });
+        }
         #[cfg(test)]
         let mut dispatched_this_pass: Vec<(String, HostObjectKind, AttemptOp)> = Vec::new();
         for action in kernel_actions {
@@ -1862,19 +1876,6 @@ impl HostControl {
         #[cfg(test)]
         if !dispatched_this_pass.is_empty() {
             super::test_points::record_first_pass_dispatches(&dispatched_this_pass);
-        }
-        for (id, deadline_ms) in self.kernel.take_expired_queued_stop_escalations() {
-            // U6: close the single Epoch owner BEFORE emitting escalation / waking monitor,
-            // so same-batch work not yet started is refused immediately.
-            let reason = format!(
-                "queued sandbox stop for {id} exceeded release deadline without starting"
-            );
-            let invalidations = self.close_epoch(reason);
-            out.extend(invalidations);
-            out.push(ControlAction::EscalateExpiredQueuedStop {
-                object_id: id,
-                deadline_at: self.instant_for_ms(deadline_ms),
-            });
         }
         let retired_custody = self.targets.take_pending_retired_custody();
         if !retired_custody.is_empty() {

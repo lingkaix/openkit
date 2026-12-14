@@ -300,6 +300,14 @@
       "guard": "physical_labeled_object_not_in_host_table",
       "to": "unknown",
       "actions": ["record_untracked_census", "send_sync"]
+    },
+    {
+      "id": "T26",
+      "from": "queued|failed|unknown",
+      "event": "desired_omitted",
+      "guard": "prior_epoch_sandbox_and_start_barrier_proved_and_no_live_attempt",
+      "to": "none",
+      "actions": ["release_held_claims", "delete_object_record_keep_receipts", "send_sync"]
     }
   ]
 }

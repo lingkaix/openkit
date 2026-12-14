@@ -4534,6 +4534,98 @@ mod tests {
             })
         ));
     }
+
+    #[test]
+    fn t26_prior_epoch_omission_releases_claims_while_same_epoch_unknown_stays() {
+        let mut kernel = connected_kernel(1);
+        let mut prior = sandbox_obj("sbx-prior", "vol-shared", HostObjectWant::Run);
+        prior.spec["originPhysicalEpoch"] = json!("hepoch_00000000-0000-7000-8000-000000000000");
+        let start_actions = kernel.decide(desired_event(1, vec![prior.clone()]), 10);
+        let exec = start_exec_id(&start_actions, "sbx-prior");
+        let _ = kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "sbx-prior".to_owned(),
+                attempt: exec,
+                outcome: ExecutorOutcome::Failed {
+                    cause: "prior_epoch_receipt".to_owned(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+            },
+            20,
+        );
+        // Core sends Forget -> Stop runs and fails closed to UnknownReleaseFailed (no local retirement).
+        let mut forget = prior.clone();
+        forget.want = HostObjectWant::Forget;
+        let stop_actions = kernel.decide(desired_event(2, vec![forget]), 30);
+        let stop_exec = stop_exec_id(&stop_actions, "sbx-prior");
+        let _ = kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "sbx-prior".to_owned(),
+                attempt: stop_exec,
+                outcome: ExecutorOutcome::Unknown {
+                    what: "sandbox_stop_epoch_mismatch".to_owned(),
+                    inspection: "epoch_replacement_required".to_owned(),
+                    detail: None,
+                },
+            },
+            40,
+        );
+        // T26: Core omits prior-Epoch Sandbox after reconcile and requests replacement on same volume.
+        let replacement = sandbox_obj("sbx-new", "vol-shared", HostObjectWant::Run);
+        let omit_actions = kernel.decide(desired_event(3, vec![replacement.clone()]), 50);
+        assert!(
+            omit_actions.iter().any(|a| matches!(
+                a,
+                KernelAction::PriorEpochReconciledOmitted { id } if id == "sbx-prior"
+            )),
+            "T26 must remove omitted quiescent prior-Epoch Sandbox"
+        );
+        assert!(
+            !omit_actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::RetireSandboxReceipts { .. })),
+            "T26 must NEVER retire prior-Epoch receipts"
+        );
+        assert!(
+            omit_actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbx-new")),
+            "T26 must return slot:sandbox and vol:vol-shared capacity immediately"
+        );
+
+        // Negative control: same-Epoch Sandbox in UnknownReleaseFailed omitted from full snapshot
+        // MUST remain in the table with claims pinned (T06/I10 unchanged).
+        let new_exec = start_exec_id(&omit_actions, "sbx-new");
+        let _ = kernel.decide(
+            KernelEvent::ExecutorFinished {
+                id: "sbx-new".to_owned(),
+                attempt: new_exec,
+                outcome: ExecutorOutcome::Unknown {
+                    what: "create_uncertain".to_owned(),
+                    inspection: "inspect_host".to_owned(),
+                    detail: None,
+                },
+            },
+            60,
+        );
+        let same_omit = kernel.decide(
+            desired_event(4, vec![sandbox_obj("sbx-other", "vol-shared", HostObjectWant::Run)]),
+            70,
+        );
+        assert!(
+            !same_omit
+                .iter()
+                .any(|a| matches!(a, KernelAction::PriorEpochReconciledOmitted { .. })),
+            "same-Epoch unknown object must NOT be removed on omission"
+        );
+        assert!(
+            !same_omit
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbx-other")),
+            "same-Epoch unknown claims must remain pinned across omission"
+        );
+    }
 }
 
 #[cfg(test)]

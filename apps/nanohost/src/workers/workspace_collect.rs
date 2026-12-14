@@ -157,7 +157,7 @@ pub(crate) fn execute_collect_direct_with_ctx(
     }
     for view in native_provider_views {
         if !matches!(
-            view.with_unsealed_bytes(|bytes| std::str::from_utf8(bytes).is_ok()),
+            view.is_valid_utf8(),
             Ok(true)
         ) {
             return effect_failed(request_id);
@@ -3463,7 +3463,7 @@ impl SecretChecker {
     /// Extends the native substring checker with revocable views without copying secret bytes (SC6).
     fn include_private_views(&mut self, views: &[crate::exec_core::RevocableView]) {
         for view in views {
-            if let Ok(len) = view.with_unsealed_bytes(|bytes| bytes.len())
+            if let Ok(len) = view.byte_len()
                 && len > 0
             {
                 self.overlap = self.overlap.max(len.saturating_sub(1));
@@ -3515,11 +3515,7 @@ impl SecretChecker {
         }
         for view in &self.revocable_needles {
             let matched = view
-                .with_unsealed_bytes(|needle| {
-                    !needle.is_empty()
-                        && needle.len() <= window.len()
-                        && window.windows(needle.len()).any(|item| item == needle)
-                })
+                .contains_in_haystack(&window)
                 .unwrap_or(true);
             if matched {
                 self.hit = true;

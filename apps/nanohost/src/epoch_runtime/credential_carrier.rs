@@ -494,9 +494,7 @@ impl CredentialCarrier {
             .map_err(CarrierImportError::PreWriteRefused)?;
         // Pre-delivery validation while unsealed; refusal leaves the buffer unsealed.
         let valid = secret
-            .with_unsealed_bytes(|bytes| {
-                !bytes.is_empty() && format!("sha256:{:x}", Sha256::digest(bytes)) == expected_digest
-            })
+            .matches_non_empty_sha256(expected_digest)
             .map_err(|_| CarrierImportError::PreWriteRefused(INVALID))?;
         if !valid {
             return Err(CarrierImportError::PreWriteRefused(INVALID));
