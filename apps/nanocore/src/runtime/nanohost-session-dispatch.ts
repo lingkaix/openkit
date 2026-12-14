@@ -353,10 +353,10 @@ export type NanoHostHarnessLoginHandler = (
 export interface NanoHostSessionDispatch {
   /** Durable desired-object exchange engine (transport revision 5). */
   readonly objectExchange: NanoHostObjectExchange;
+  /** Bound authoritative Sandbox allocation admission on this dispatcher's own exchange. */
+  readonly admitSandboxAllocation?: NanoHostObjectExchange['admitSandboxObject'] | undefined;
   /** Returns the current admitted Native transport storage for classified route reconciliation (B11). */
   readNativeStorage?(): AdmittedNanoHostTransportStorage | null | undefined;
-  /** Returns the current authenticated Host tenure binding when a Ready connection is active (WB4). */
-  readCurrentTenure?(): HostTenureBinding | null;
   /** Arms the monotonic lease_ttl timer after Core boot without treating restart as Host loss (H1). */
   armBootLeaseTimer?(runtimeTarget: NanoHostReadinessRuntimeTarget, bootObservedAt: string): void;
   /** Installs the one Core lifecycle dependency after construction; never an ambient service registry. */
@@ -1206,8 +1206,8 @@ export function createNanoHostSessionDispatch(
 
   return {
     objectExchange,
+    admitSandboxAllocation: objectExchange.admitSandboxObject,
     readNativeStorage: readNativeStorageForObjects,
-    readCurrentTenure: () => (currentReadiness ? toTenureBinding(currentReadiness) : null),
     ...(input.orderReleaseRefusalRecycle
       ? {
           async recordSandboxReleaseRefusal(

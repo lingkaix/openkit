@@ -2230,11 +2230,15 @@ export function applyNanoHostDesiredObjectsMutation(
         'Core Sandbox allocation admission requires its owning Core journal context.'
       );
     }
-    const admitted = obligationHooks.admitSandboxAllocation({
-      targetId: input.targetId,
-      spec: input.spec,
-      observedAt: input.observedAt,
-    });
+    const hasAttempt =
+      obligationHooks.hasSchedulerExecutionAttempt?.(input.spec.attemptId) === true;
+    const admitted = hasAttempt
+      ? obligationHooks.admitSandboxAllocation({
+          targetId: input.targetId,
+          spec: input.spec,
+          observedAt: input.observedAt,
+        })
+      : null;
     const upserted = applyNanoHostDesiredObjectsMutation(
       sqlite,
       {
@@ -2247,14 +2251,18 @@ export function applyNanoHostDesiredObjectsMutation(
           want: 'run',
           spec: input.spec,
         },
-        settlementMeta: {
-          originalExecutionRef: {
-            executionId: admitted.executionId,
-            stepId: admitted.stepId,
-          },
-          attemptId: input.spec.attemptId,
-          createRequestId: input.spec.createRequestId,
-        },
+        ...(admitted
+          ? {
+              settlementMeta: {
+                originalExecutionRef: {
+                  executionId: admitted.executionId,
+                  stepId: admitted.stepId,
+                },
+                attemptId: input.spec.attemptId,
+                createRequestId: input.spec.createRequestId,
+              },
+            }
+          : {}),
         observedAt: input.observedAt,
       },
       obligationHooks
@@ -2269,8 +2277,8 @@ export function applyNanoHostDesiredObjectsMutation(
       kind: 'admit-sandbox-allocation',
       revision: upserted.revision,
       record: upserted.record,
-      executionId: admitted.executionId,
-      stepId: admitted.stepId,
+      executionId: admitted?.executionId ?? `sandbox-allocation:${input.spec.createRequestId}`,
+      stepId: admitted?.stepId ?? `admit:${input.spec.incarnationId}`,
     };
   }
 

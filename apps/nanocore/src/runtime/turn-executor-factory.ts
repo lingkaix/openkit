@@ -6802,28 +6802,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           },
         });
         submittedAllocationSpec = allocationSpec;
-        const allocationOriginalKey = {
-          kind: 'host-desired-object' as const,
-          scope: target.targetId,
-          key: incarnationId,
-        };
-        const allocationTenure = this.sessionDispatch?.readCurrentTenure?.() ?? null;
-        await publishCoreJournal(
-          this.coreDb,
-          {
-            kind: 'host-desired-objects',
-            mutation: {
-              kind: 'admit-sandbox-allocation',
-              targetId: target.targetId,
-              spec: allocationSpec,
-              observedAt: new Date().toISOString(),
-            },
-          },
-          {
-            originalKey: allocationOriginalKey,
-            ...(allocationTenure ? { expectedTenure: allocationTenure } : {}),
-          }
-        );
+        const admitSandbox =
+          this.sessionDispatch?.admitSandboxAllocation ??
+          this.sessionDispatch?.objectExchange.admitSandboxObject;
+        if (!admitSandbox) {
+          throw new Error('NanoHost object exchange is unavailable for Sandbox allocation.');
+        }
+        await admitSandbox({
+          targetId: target.targetId,
+          spec: allocationSpec,
+        });
         storageBinding = selectedChoice
           ? await reserveWorkerStorageAttachment(
               this.coreDb,

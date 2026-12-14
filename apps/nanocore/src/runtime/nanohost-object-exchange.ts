@@ -1,7 +1,7 @@
 import { addAbortListener } from 'node:events';
 import { join } from 'node:path';
 import { canonicalJsonText, isEntityId } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import {
   type HostDesiredObject,
   type HostDesiredSet,
@@ -1055,12 +1055,12 @@ export function createNanoHostObjectExchange(
     }
     const storage = effectiveReadiness?.nativeStorage ?? deps.readNativeStorage();
     const v2 = storage?.v2;
-    if (v2) {
-      const deadline = options?.deadline ?? deadlineFromTimeoutMs(EXCHANGE_WRITE_TIMEOUT_MS);
-      const hasExplicitConnectionId = Boolean(effectiveReadiness?.connectionId);
-      const tenure = buildHostTenureBinding(effectiveReadiness);
-      const originalKey = options?.originalKey ?? buildMutationOriginalKey(mutation);
-      const barrier = v2.publicationBarrier ?? storage?.publicationBarrier;
+    const deadline = options?.deadline ?? deadlineFromTimeoutMs(EXCHANGE_WRITE_TIMEOUT_MS);
+    const hasExplicitConnectionId = Boolean(effectiveReadiness?.connectionId);
+    const tenure = buildHostTenureBinding(effectiveReadiness);
+    const originalKey = options?.originalKey ?? buildMutationOriginalKey(mutation);
+    const barrier = v2?.publicationBarrier ?? storage?.publicationBarrier;
+    if (v2 && mutation.kind !== 'admit-sandbox-allocation') {
       let lastTemporaryOutcome:
         | Extract<CoreWriteClassifiedOutcome, { readonly outcomeClass: 'temporary' }>
         | undefined;
@@ -1148,6 +1148,25 @@ export function createNanoHostObjectExchange(
       }
     }
 
+    if (options?.signal?.aborted || remainingTimeMs(deadline) <= 0) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_object_write_cancelled',
+        'Desired-object write was cancelled or expired before commit.'
+      );
+    }
+    if (
+      hasExplicitConnectionId &&
+      tenure &&
+      barrier &&
+      !barrier.isOriginalConnectionCurrent(tenure)
+    ) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_object_session_mismatch',
+        'Host connection tenure was revoked before desired-object write.'
+      );
+    }
     const serverRoot = join(coreDb.dataRoot, 'server');
     const path = join(serverRoot, 'db', 'core.sqlite');
     const database = `core:${path}`;
@@ -1166,7 +1185,16 @@ export function createNanoHostObjectExchange(
           knowledgeBaseId: null,
         },
       });
-      return client.coreJournal(database, { kind: 'host-desired-objects', mutation });
+      return client.coreJournal(
+        database,
+        { kind: 'host-desired-objects', mutation },
+        {
+          originalKey,
+          expectedTenure: tenure,
+          deadline,
+          ...(options?.signal ? { signal: options.signal } : {}),
+        }
+      );
     });
     if (raw === null) {
       throw new NanoHostObjectExchangeError(
@@ -2762,30 +2790,54 @@ export function createNanoHostObjectExchange(
     }
     assertFrozenEntryActive(entry, 'sandbox.create', spec.createRequestId);
     try {
-      const revision = await upsertDesiredObject(
+      const existing = await readDesiredObjectAsync(
         targetId,
+        spec.incarnationId,
+        entry.signal
+      ).catch(() => null);
+      if (
+        existing !== null &&
+        existing.kind === 'sandbox' &&
+        existing.want === 'run' &&
+        existing.originEpochId === spec.originPhysicalEpoch &&
+        existing.specDigest === sha256CanonicalJson(spec)
+      ) {
+        cacheCommittedRecord(existing);
+        return {
+          targetId,
+          objectId: spec.incarnationId,
+          revision: existing.desiredRevision,
+          status: committedStatusOf(existing),
+        };
+      }
+      const coreDb = requireCoreDb();
+      const reply = await mutateHostDesiredObjects(
+        coreDb,
         {
-          id: spec.incarnationId,
-          kind: 'sandbox',
-          want: 'run',
+          kind: 'admit-sandbox-allocation',
+          targetId,
           spec,
+          observedAt: now(),
         },
-        null,
-        undefined,
-        undefined,
         {
           readiness: entry.readiness,
           readinessFrozen: true,
           deadline: entry.deadline,
           signal: entry.signal,
         }
-      );
-      const record = readDesiredObject(targetId, spec.incarnationId);
+      ).catch((error) => translateRefusal(error));
+      if (reply.kind !== 'admit-sandbox-allocation') {
+        throw new NanoHostObjectExchangeError(
+          500,
+          'nanohost_object_protocol_fault',
+          'Unexpected desired-object mutation result for Sandbox admission.'
+        );
+      }
       return {
         targetId,
         objectId: spec.incarnationId,
-        revision,
-        status: committedStatusOf(record),
+        revision: reply.revision,
+        status: committedStatusOf(reply.record),
       };
     } catch (error) {
       if (
@@ -3289,6 +3341,24 @@ export function createNanoHostObjectExchange(
     assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
     if (typeof recheckAfter === 'function') recheckAfter();
     assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);
+
+    const existing = await readDesiredObjectAsync(targetId, frozen.objectId, entry.signal).catch(
+      () => null
+    );
+    if (
+      existing !== null &&
+      existing.kind === 'storage' &&
+      existing.want === 'run' &&
+      existing.specDigest === sha256CanonicalJson(spec)
+    ) {
+      cacheCommittedRecord(existing);
+      return {
+        targetId,
+        objectId: frozen.objectId,
+        revision: existing.desiredRevision,
+        status: committedStatusOf(existing),
+      };
+    }
 
     const metaPayload: Record<string, unknown> | null =
       frozen.retirementInspection || admission?.writerHold
