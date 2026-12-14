@@ -38,6 +38,9 @@ it('D20 follows the reporting run across tied and reversed clocks and ignores a 
   const selected = { agentId, runtimeKind: agentSetup.manifest.runtime.kind, adapter: 'opencode' };
   const resume = () => {
     const plan = selectThreadSessionPlan(threadId, selected, db);
+    if (plan.mode === 'refuse') {
+      throw new Error(`Unexpected resume refusal: ${plan.reason}: ${plan.message}`);
+    }
     return plan.mode === 'resume' ? plan.resumeSource : null;
   };
   const digest = 'a'.repeat(64);
@@ -78,7 +81,13 @@ it('D20 follows the reporting run across tied and reversed clocks and ignores a 
   };
   try {
     const first = await launch('first', '2026-10-17T15:00:00.000Z');
-    expect(resume()).toBeNull();
+    expect(selectThreadSessionPlan(threadId, selected, db)).toMatchObject({
+      mode: 'fresh',
+      reason: 'no_prior_report',
+      requestedSession: null,
+      sourceReportRunId: null,
+      resumeSource: null,
+    });
     first.report(digest);
     first.finish();
     const delayed = await launch('delayed', '2026-10-17T15:00:00.000Z');
