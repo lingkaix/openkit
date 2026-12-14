@@ -513,6 +513,16 @@
       "gapOrLimit": "Full Data Root backup preserves these copies. Logical Workspace export excludes them. Restored older kernel formats require explicit upgrade."
     },
     {
+      "family": "Host desired objects (FORMAT-02)",
+      "predecessorLocation": "Core SQLite: `host_desired_objects` (alongside `host_desired_revisions` FORMAT-01 and `host_object_blobs` FORMAT-03)",
+      "predecessorOwner": "docs/decisions/20261213-nanohost_object_exchange.md",
+      "class": "canonical backend-neutral desired-object and exposure authority",
+      "versionMarkerOrIdentity": "SQL schema_version 1; J(core); monotonic want (`run`, `absent`, `forget`), immutable `origin_epoch_id`, and monotonic `ever_contacted` domain `{0 = never emitted, 1 = possibly delivered, 2 = Host reported}`",
+      "readerBoundary": "C/storage/nanohost-desired-objects-native.ts validates markers, immutable spec/origin/settlement metadata, and tri-state `ever_contacted` `{0, 1, 2}` before decoding or deciding",
+      "fixtureSources": "C/runtime/host-desired-objects-u2.test.ts; C/runtime/host-desired-objects-u3.test.ts; C/storage/core-write-c2b.test.ts",
+      "gapOrLimit": "Fresh-install v0.2.0 format (`ENG-RC-DATA-1213`; rc data disposable; no migration path). Forgotten rows remain retained in `host_desired_objects` until journal retention closes."
+    },
+    {
       "family": "Native migration journals",
       "predecessorLocation": "`__drizzle_migrations` in each Core/User/Workspace/App database",
       "predecessorOwner": "L",

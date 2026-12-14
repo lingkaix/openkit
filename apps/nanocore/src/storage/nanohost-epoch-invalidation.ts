@@ -4,6 +4,11 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import type { ControlKernelStore } from './control-kernel-port.js';
+import type {
+  CurrentHostReadyFacts,
+  HostTenureBinding,
+  HostTenureCheckResult,
+} from './core-write-tenure.js';
 import { executeRegisteredCommitWithReadback } from './lifecycle-commit-p03.js';
 import {
   NanoHostEpochPlacementSchema as epochPlacement,
@@ -463,4 +468,103 @@ export function matchesNanoHostEpochReceipt(
         [...intent.target.holderReceiptIds].sort()
       ))
   );
+}
+
+/**
+ * Pure W5 / A11 tenure comparison helper for `'current-ready-and-connection'` Host-authority writes.
+ * Checks exact deployment/identity/target, live Ready + predecessorFenced state, exact physicalEpoch,
+ * exact connectionGeneration (closing X4 stale gen-1 empty first Sync while Ready gen-2 is committed),
+ * exact receiptStoreId, and non-empty live connectionId.
+ */
+export function evaluateCurrentReadyHostTenure(
+  expected: HostTenureBinding | null,
+  current: CurrentHostReadyFacts | null
+): HostTenureCheckResult {
+  if (!expected) {
+    return {
+      ok: false,
+      code: 'tenure_mismatch',
+      reason: 'Current-ready Host-authority operation requires an explicit HostTenureBinding.',
+    };
+  }
+  if (!expected.connectionId || expected.connectionId.length === 0) {
+    return {
+      ok: false,
+      code: 'connection_revoked',
+      reason: 'HostTenureBinding has no active authenticated connectionId.',
+    };
+  }
+  if (!current) {
+    return {
+      ok: false,
+      code: 'target_not_ready',
+      reason: `RuntimeTarget ${expected.targetId} is absent in the fresh Native snapshot.`,
+    };
+  }
+  if (
+    current.deploymentId !== expected.deploymentId ||
+    current.identityId !== expected.identityId ||
+    current.targetId !== expected.targetId
+  ) {
+    return {
+      ok: false,
+      code: 'tenure_mismatch',
+      reason: `RuntimeTarget identity (${current.targetId}) disagrees with expected Host tenure (${expected.targetId}).`,
+    };
+  }
+  if (!current.ready || !current.predecessorFenced) {
+    return {
+      ok: false,
+      code: 'target_not_ready',
+      reason: `RuntimeTarget ${expected.targetId} is not ready or predecessor is not fenced.`,
+    };
+  }
+  if (current.physicalEpoch === null || current.physicalEpoch !== expected.physicalEpoch) {
+    return {
+      ok: false,
+      code: 'epoch_fenced',
+      reason: `RuntimeTarget physicalEpoch (${current.physicalEpoch ?? 'null'}) does not match expected Epoch (${expected.physicalEpoch}).`,
+    };
+  }
+  if (current.connectionGeneration !== expected.connectionGeneration) {
+    return {
+      ok: false,
+      code: 'tenure_mismatch',
+      reason: `RuntimeTarget connectionGeneration (${current.connectionGeneration}) does not match expected generation (${expected.connectionGeneration}).`,
+    };
+  }
+  if (current.receiptStoreId === null || current.receiptStoreId !== expected.receiptStoreId) {
+    return {
+      ok: false,
+      code: 'receipt_store_mismatch',
+      reason: `RuntimeTarget receiptStoreId (${current.receiptStoreId ?? 'null'}) does not match expected store (${expected.receiptStoreId}).`,
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * Pure W5 / A11 tenure comparison helper for `'original-record-or-allocation'` Host-authority writes.
+ * Never blocks original-record settlement, recovery, or Epoch-transition writes merely because a Host
+ * reconnected on a newer connectionGeneration or went offline; only rejects cross-target identity conflicts.
+ */
+export function evaluateOriginalRecordHostTenure(
+  expected: HostTenureBinding | null,
+  current: CurrentHostReadyFacts | null
+): HostTenureCheckResult {
+  if (!expected || !current) {
+    return { ok: true };
+  }
+  if (
+    current.deploymentId !== expected.deploymentId ||
+    current.identityId !== expected.identityId ||
+    current.targetId !== expected.targetId
+  ) {
+    return {
+      ok: false,
+      code: 'tenure_mismatch',
+      reason: `Original-record operation target (${expected.targetId}) conflicts with RuntimeTarget (${current.targetId}).`,
+    };
+  }
+  return { ok: true };
 }
