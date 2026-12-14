@@ -187,7 +187,7 @@ fn export_endpoint(
 }
 
 /// Builds the stock bounded in-memory pipeline with no ambient resource capture.
-fn provider_for_endpoint(
+pub(super) fn provider_for_endpoint(
     endpoint: &str,
 ) -> Result<opentelemetry_sdk::trace::SdkTracerProvider, opentelemetry_otlp::ExporterBuildError> {
     use opentelemetry_otlp::{Protocol, RetryPolicy, WithExportConfig, WithHttpConfig};

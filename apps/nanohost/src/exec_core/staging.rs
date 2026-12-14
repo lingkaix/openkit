@@ -13,6 +13,8 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, compiler_fence};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ring::rand::{SecureRandom, SystemRandom};
@@ -116,6 +118,50 @@ struct SecretSlot {
     scrubbed: AtomicBool,
     sealed: AtomicBool,
     handed_off: AtomicBool,
+    /// Test-only read-only observation set at `VerifiedFile::from_secret` after digest check (15:00Z).
+    #[cfg(test)]
+    verified_complete: AtomicBool,
+    #[cfg(test)]
+    complete_length: AtomicU64,
+    /// Test-only live worker owner refcount (`MaterialUnit` + `SecretBuf` + `RevocableView`) (15:00Z).
+    #[cfg(test)]
+    live_worker_refs: AtomicUsize,
+}
+
+/// RAII worker-side owner reference to a `SecretSlot` that maintains exact `live_worker_refs`.
+struct WorkerSlotRef(Arc<SecretSlot>);
+
+impl WorkerSlotRef {
+    fn new(slot: Arc<SecretSlot>) -> Self {
+        #[cfg(test)]
+        slot.live_worker_refs.fetch_add(1, Ordering::SeqCst);
+        Self(slot)
+    }
+
+    fn arc(&self) -> &Arc<SecretSlot> {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for WorkerSlotRef {
+    type Target = SecretSlot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Clone for WorkerSlotRef {
+    fn clone(&self) -> Self {
+        Self::new(Arc::clone(&self.0))
+    }
+}
+
+impl Drop for WorkerSlotRef {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        self.0.live_worker_refs.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// RAII guard that scrubs the backing secret allocation on drop if revoked while borrowed (U7).
@@ -161,6 +207,12 @@ impl SecretSlot {
             scrubbed: AtomicBool::new(initially_scrubbed),
             sealed: AtomicBool::new(false),
             handed_off: AtomicBool::new(false),
+            #[cfg(test)]
+            verified_complete: AtomicBool::new(false),
+            #[cfg(test)]
+            complete_length: AtomicU64::new(0),
+            #[cfg(test)]
+            live_worker_refs: AtomicUsize::new(0),
         }
     }
 
@@ -382,7 +434,7 @@ impl SecretSlot {
             },
         );
         Ok(SecretBuf {
-            slot: Arc::clone(slot),
+            slot: WorkerSlotRef::new(Arc::clone(slot)),
             disarmed: AtomicBool::new(false),
         })
     }
@@ -418,7 +470,7 @@ fn scrub_vec(buf: &mut Vec<u8>) {
 
 /// Owned secret byte buffer that zeroes synchronously on withdrawal, settlement, or drop (D8).
 pub(crate) struct SecretBuf {
-    slot: Arc<SecretSlot>,
+    slot: WorkerSlotRef,
     disarmed: AtomicBool,
 }
 
@@ -426,7 +478,7 @@ impl SecretBuf {
     /// Creates a new unsealed `SecretBuf` taking ownership of secret bytes.
     pub(crate) fn new(bytes: Vec<u8>) -> Self {
         Self {
-            slot: Arc::new(SecretSlot::new(bytes, None)),
+            slot: WorkerSlotRef::new(Arc::new(SecretSlot::new(bytes, None))),
             disarmed: AtomicBool::new(false),
         }
     }
@@ -445,7 +497,7 @@ impl SecretBuf {
             },
         );
         Self {
-            slot,
+            slot: WorkerSlotRef::new(slot),
             disarmed: AtomicBool::new(false),
         }
     }
@@ -533,14 +585,14 @@ impl SecretBuf {
     /// Returns a synchronous revocation handle for `HostControl` / `SecretRegistry`.
     pub(crate) fn zero_handle(&self) -> SecretZeroHandle {
         SecretZeroHandle {
-            slot: Arc::clone(&self.slot),
+            slot: Arc::clone(self.slot.arc()),
         }
     }
 
     /// Returns a worker-facing `RevocableView` sharing the same zeroable slot.
     pub(crate) fn revocable_view(&self) -> RevocableView {
         RevocableView {
-            slot: Arc::clone(&self.slot),
+            slot: self.slot.clone(),
         }
     }
 
@@ -566,7 +618,7 @@ impl SecretBuf {
     /// Returns an independent observer for witnesses to check wipe status without exposing bytes.
     pub(crate) fn wipe_observer(&self) -> SecretWipeObserver {
         SecretWipeObserver {
-            slot: Arc::clone(&self.slot),
+            slot: Arc::clone(self.slot.arc()),
         }
     }
 }
@@ -664,7 +716,7 @@ impl fmt::Debug for SecretZeroHandle {
 /// Worker-side view of a registered `SecretBuf` returned by `register_secret(Key, Buf)`.
 #[derive(Clone)]
 pub(crate) struct RevocableView {
-    slot: Arc<SecretSlot>,
+    slot: WorkerSlotRef,
 }
 
 impl RevocableView {
@@ -753,7 +805,7 @@ impl RevocableView {
     /// `HostControl` publication after activation proof (H-P5 / R9 / B6). The returned `SecretBuf`
     /// remains attached to the attempt's revocation unit until `HostControl::publish` accepts it.
     pub(crate) fn take_for_standing_commit(&self) -> Result<SecretBuf, SecretBufError> {
-        SecretSlot::take_for_standing_commit(&self.slot)
+        SecretSlot::take_for_standing_commit(self.slot.arc())
     }
 
     /// Synchronously zeroes the underlying secret buffer if still in transient attempt custody.
@@ -794,7 +846,7 @@ impl RevocableView {
     /// Returns an independent wipe observer for witness verification.
     pub(crate) fn wipe_observer(&self) -> SecretWipeObserver {
         SecretWipeObserver {
-            slot: Arc::clone(&self.slot),
+            slot: Arc::clone(self.slot.arc()),
         }
     }
 }
@@ -828,7 +880,7 @@ impl Drop for ScrubbedBytes {
 
 impl PartialEq for RevocableView {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.slot, &other.slot)
+        Arc::ptr_eq(self.slot.arc(), other.slot.arc())
     }
 }
 
@@ -864,6 +916,22 @@ impl SecretWipeObserver {
     pub(crate) fn is_read_denied(&self) -> bool {
         self.slot.is_revoked() || self.slot.is_sealed()
     }
+
+    /// Returns `Some(length)` once `VerifiedFile::from_secret` has completed after digest verification (15:00Z).
+    #[cfg(test)]
+    pub(super) fn complete_len(&self) -> Option<u64> {
+        if self.slot.verified_complete.load(Ordering::SeqCst) {
+            Some(self.slot.complete_length.load(Ordering::SeqCst))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the live worker owner reference count (`MaterialUnit` + `SecretBuf` + `RevocableView`) (15:00Z).
+    #[cfg(test)]
+    pub(super) fn live_worker_refs(&self) -> usize {
+        self.slot.live_worker_refs.load(Ordering::SeqCst)
+    }
 }
 
 impl fmt::Debug for SecretWipeObserver {
@@ -883,8 +951,9 @@ impl fmt::Debug for SecretWipeObserver {
 /// - Physical scrub runs on drop or `scrub_now()` on the owning worker task; `is_scrubbed()`
 ///   becomes true ONLY after bytes are physically overwritten with zeros.
 pub(crate) struct MaterialUnit {
-    slot: Arc<SecretSlot>,
+    slot: WorkerSlotRef,
     max_bytes: usize,
+    disarmed: AtomicBool,
 }
 
 impl MaterialUnit {
@@ -913,7 +982,11 @@ impl MaterialUnit {
                 },
             );
         }
-        Self { slot, max_bytes }
+        Self {
+            slot: WorkerSlotRef::new(slot),
+            max_bytes,
+            disarmed: AtomicBool::new(false),
+        }
     }
 
     /// Appends one chunk while checking the lock-free revocation flag BEFORE and AFTER copy.
@@ -963,7 +1036,7 @@ impl MaterialUnit {
     /// Returns an independent observer for wipe/revocation status.
     pub(crate) fn wipe_observer(&self) -> SecretWipeObserver {
         SecretWipeObserver {
-            slot: Arc::clone(&self.slot),
+            slot: Arc::clone(self.slot.arc()),
         }
     }
 
@@ -978,11 +1051,9 @@ impl MaterialUnit {
             self.slot.scrub_blocking();
             return Err(SecretBufError::Zeroed);
         }
-        let slot = Arc::clone(&self.slot);
-        // Prevent Drop from scrubbing the handed-off slot; `SecretBuf` now owns its lifecycle.
-        std::mem::forget(self);
+        self.disarmed.store(true, Ordering::SeqCst);
         Ok(SecretBuf {
-            slot,
+            slot: self.slot.clone(),
             disarmed: AtomicBool::new(false),
         })
     }
@@ -990,7 +1061,9 @@ impl MaterialUnit {
 
 impl Drop for MaterialUnit {
     fn drop(&mut self) {
-        self.slot.scrub_blocking();
+        if !self.disarmed.load(Ordering::SeqCst) {
+            self.slot.scrub_blocking();
+        }
     }
 }
 
@@ -1373,6 +1446,11 @@ pub(crate) struct VerifiedFile {
 impl VerifiedFile {
     /// Wraps a verified lock-free revocable `SecretBuf` streamed directly from H2 chunks (U7).
     pub(crate) fn from_secret(secret: SecretBuf, digest: String, length: u64) -> Self {
+        #[cfg(test)]
+        {
+            secret.slot.complete_length.store(length, Ordering::SeqCst);
+            secret.slot.verified_complete.store(true, Ordering::SeqCst);
+        }
         Self {
             backing: VerifiedBacking::Secret { secret, length },
             digest,

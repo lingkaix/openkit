@@ -228,6 +228,10 @@ pub(crate) struct MaterialUnitSnapshot {
     pub scrubbed: bool,
     /// Computed by the exact same lock-free read gate a real controlled read uses (12:39Z SUP-ANSWER).
     pub read_denied: bool,
+    /// `Some(length)` once `VerifiedFile::from_secret` completed after digest check (15:00Z SUP-ANSWER).
+    pub complete_len: Option<u64>,
+    /// Live worker owner refcount (`MaterialUnit` + `SecretBuf` + `RevocableView`); `0` after join (15:00Z SUP-ANSWER).
+    pub live_worker_refs: usize,
 }
 
 struct LiveMaterialUnitEntry {
@@ -371,6 +375,8 @@ pub(crate) fn observe_material_units() -> Vec<MaterialUnitSnapshot> {
             revoked: entry.observer.is_revoked(),
             scrubbed: entry.observer.is_wiped(),
             read_denied: entry.observer.is_read_denied(),
+            complete_len: entry.observer.complete_len(),
+            live_worker_refs: entry.observer.live_worker_refs(),
         })
         .collect()
 }
