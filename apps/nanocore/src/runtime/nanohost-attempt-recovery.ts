@@ -6,6 +6,7 @@ import type { z } from 'zod';
 import type { BootNanoHostRecovery } from '../bootstrap/nanohost-recovery.js';
 import type { UndeliveredRefusalSuccessorSchema } from '../storage/core-journal-codecs.js';
 import type { NanoHostFinalCloseDecision } from '../storage/core-journal-native.js';
+import type { StorageResult } from '../storage/core-write-ports.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import {
   type NanoHostRecoveryLease,
@@ -15,7 +16,6 @@ import {
   type readNanoHostRecoveryLease,
 } from '../storage/nanohost-recovery-native.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
-import type { StorageResult } from '../storage/storage-owner.js';
 import {
   requireSchedulerExecutionAttempt,
   type SchedulerExecutionAttemptRecord,

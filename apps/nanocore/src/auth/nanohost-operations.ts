@@ -20,11 +20,10 @@ import {
   type NanoHostRuntimeTargetRecord,
   readConfiguredNanoHostRuntimeTargetStatusAsync,
 } from '../runtime/nanohost-runtime-target-records.js';
-import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
+import type { NanoHostCoreReads, StorageResult } from '../storage/core-write-ports.js';
 import type { AsyncReadResult } from '../storage/core-write-reads.js';
 import { type CoreDb, readDataRootDeploymentId } from '../storage/db.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
-import type { StorageResult } from '../storage/storage-owner.js';
 import {
   DeploymentAdminRequiredError,
   requireCurrentDeploymentAdmin,

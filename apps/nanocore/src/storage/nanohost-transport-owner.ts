@@ -8,7 +8,6 @@ import type {
 } from '../auth/nanohost-transport-codecs.js';
 import type { NanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
 import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
-import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import type {
   ControlCoreIdleDeleteResult,
@@ -17,36 +16,35 @@ import type {
   RetirementInspectionIntent,
   SandboxReleaseRefusalAttachmentSchema,
 } from './core-journal-codecs.js';
-import { freezePlainEntryValue } from './core-write-command.js';
-import type { CoreWriteClassifiedOutcome } from './core-write-outcomes.js';
-import type { AdmittedNanoHostOwnerV2, CoreWriteClientPort } from './core-write-ports.js';
 import type {
-  ExactCloseIdentity,
-  TargetPublicationBarrier,
-  TargetPublicationDiagnostic,
-  TargetPublicationStage,
-  TargetPublicationToken,
-  TargetPublicationWaitResult,
-} from './core-write-publication.js';
-import type { HostTenureBinding } from './core-write-tenure.js';
+  AdmittedNanoHostOwnerV2,
+  CoreWriteClassifiedOutcome,
+  HostTenureBinding,
+  StorageResult,
+} from './core-write-ports.js';
 import {
   type AbsoluteMonotonicDeadline,
   deadlineFromTimeoutMs,
+  type ExactCloseIdentity,
+  freezePlainEntryValue,
+  getDefaultRevokeConnectionCommands,
   nowMonotonicMs,
   remainingTimeMs,
-} from './core-write-time.js';
+  type TargetPublicationBarrier,
+  type TargetPublicationDiagnostic,
+  type TargetPublicationStage,
+  type TargetPublicationToken,
+  type TargetPublicationWaitResult,
+} from './core-write-ports.js';
 import type { ControlHarnessLifecycleInputSchema } from './harness-lifecycle-codecs.js';
 import type { NanoHostRuntimeTargetEpochKernel } from './nanohost-epoch-invalidation.js';
-import {
-  type NanoHostRuntimeTargetTransition,
-  prepareNanoHostRuntimeTargetTransition,
-} from './nanohost-epoch-invalidation-native.js';
+import type { NanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-codecs.js';
+import { prepareNanoHostRuntimeTargetTransition } from './nanohost-epoch-transition-prep.js';
 import {
   type ControlRuntimeTargetInput,
   type ControlRuntimeTargetResult,
   RuntimeTargetRefusal,
 } from './runtime-target-codecs.js';
-import type { StorageResult } from './storage-owner.js';
 
 /** Typed classified write error surfacing Database `CoreWriteClassifiedOutcome` to route projectors (W9, D1-W9, A12). */
 export class NanoHostClassifiedWriteError extends Error {
@@ -471,25 +469,6 @@ export function createTargetPublicationBarrier(
   };
 }
 
-/**
- * Returns the C1-implemented `CoreWriteClientPort` when merged onto `getControlStoreWorkerClient()`,
- * or `null` while running isolated on pre-merge base `de66b5848` (A1).
- */
-export function resolveCoreWriteClientPort(): CoreWriteClientPort | null {
-  const candidate = getControlStoreWorkerClient() as unknown as Partial<CoreWriteClientPort>;
-  if (
-    typeof candidate.submitWrite === 'function' &&
-    typeof candidate.submitBarrier === 'function' &&
-    typeof candidate.bindAdmittedNanoHostOwnerV2 === 'function' &&
-    typeof candidate.revokeConnectionCommands === 'function' &&
-    candidate.reader !== undefined &&
-    candidate.reconciler !== undefined
-  ) {
-    return candidate as CoreWriteClientPort;
-  }
-  return null;
-}
-
 const DEFAULT_PUBLICATION_BARRIER_WAIT_MS = 10_000;
 const defaultBarriersByOwner = new WeakMap<object, TargetPublicationBarrierController>();
 
@@ -520,10 +499,10 @@ export function resolveTargetPublicationBarrier(
     }
     let existing = defaultBarriersByOwner.get(storageOrOwner.owner);
     if (!existing) {
-      const port = resolveCoreWriteClientPort();
+      const revoke = getDefaultRevokeConnectionCommands();
       existing = createTargetPublicationBarrier({
         owner: 'nanohost-transport-owner',
-        ...(port ? { revokeConnectionCommands: (id) => port.revokeConnectionCommands(id) } : {}),
+        ...(revoke ? { revokeConnectionCommands: revoke } : {}),
       });
       defaultBarriersByOwner.set(storageOrOwner.owner, existing);
     }

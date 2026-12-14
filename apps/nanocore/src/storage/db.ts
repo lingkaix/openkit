@@ -20,7 +20,7 @@ import { type DataRootLock, retainDataRootLock } from '../bootstrap/lock.js';
 import { assertScopeAdmitted, isScopeAdmitted } from '../bootstrap/readiness.js';
 import { resolveDataRoot } from '../config/data-root.js';
 import { BootConfigError } from '../config/mode.js';
-import { configureOwnedSqlite } from './control-store.js';
+import { configureOwnedSqlite } from './control-store-config.js';
 import {
   bindWorkspaceProductReaderResetHook,
   openControlStoreProductReadHandle,
@@ -305,31 +305,10 @@ export function openSupportedScopeReadOnlySqlite(
   return openOwnedSqlite(path, scope, { fileMustExist: true, readonly: true }, busyTimeoutMs);
 }
 
-/** Supplies SQLite's writable last close for a User read only through Vault. */
-export function closeColdVaultUser(
-  path: string,
-  identity: string,
-  ownedPaths: ReadonlySet<string>
-): void {
+/** Opens an admitted writable User SQLite handle for the database worker's cold-Vault close. */
+export function openAdmittedUserWritableSqliteForWorker(path: string): Database.Database {
   if (isMainThread) throw new Error('Cold Vault User close requires the database Worker.');
-  const home = dirname(dirname(path));
-  const root = dirname(dirname(home));
-  if (!ownedPaths.has(coreDbPath(root)) || ownedPaths.has(path)) return;
-  const current = lstatSync(path, { throwIfNoEntry: false });
-  if (!current || `${current.dev}:${current.ino}` !== identity) return;
-  const id = basename(home);
-  if (
-    !isEntityId('usr', id) ||
-    path !== userDbPath(root, id) ||
-    !current.isFile() ||
-    current.nlink !== 1 ||
-    realpathSync(path) !== path
-  )
-    throw new Error('Cold Vault User database path is not canonical.');
-  // Another admitted close may have discharged this reader since it was evicted.
-  if (!sqlitePathExists(`${path}-wal`) && !sqlitePathExists(`${path}-shm`)) return;
-  assertScopeAdmitted(root, 'user', id);
-  openOwnedSqlite(path, 'user', { fileMustExist: true }).close();
+  return openOwnedSqlite(path, 'user', { fileMustExist: true });
 }
 
 /**

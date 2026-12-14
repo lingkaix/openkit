@@ -78,10 +78,10 @@ import { createRecoveryOperationImplementations } from './runtime/worker-recover
 import { createWorkspaceSyncOperationImplementations } from './runtime/workspace-sync-operations.js';
 import { createServerThreadOperations } from './server-thread-operations.js';
 import type { FileStorageAdmission } from './storage/artifacts/file-admission.js';
+import type { StorageResult } from './storage/core-write-ports.js';
 import type { AsyncReadResult } from './storage/core-write-reads.js';
 import { createDataRootAdminOperationImplementations } from './storage/data-root-admin-operations.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
-import type { StorageResult } from './storage/storage-owner.js';
 import { createWorkspaceSnapshotOperationImplementations } from './storage/workspace-backup.js';
 import { createWorkspaceRestoreOperationImplementations } from './storage/workspace-restore.js';
 import { createWorkspaceTransferOperationImplementations } from './storage/workspace-transfer-operations.js';

@@ -1,13 +1,15 @@
 import { readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import type { NanoHostCaptureGateInput } from '../storage/control-store-worker-protocol.js';
-import type { OpeningGeneration } from '../storage/core-write-lifecycle.js';
-import type { AdmittedNanoHostOwnerV2 } from '../storage/core-write-ports.js';
-import type { AsyncReadResult } from '../storage/core-write-reads.js';
+import type {
+  AdmittedNanoHostOwnerV2,
+  NanoHostCaptureGateInput,
+  OpeningGeneration,
+} from '../storage/core-write-ports.js';
 import {
   type AbsoluteMonotonicDeadline,
   deadlineFromTimeoutMs,
-} from '../storage/core-write-time.js';
+} from '../storage/core-write-ports.js';
+import type { AsyncReadResult } from '../storage/core-write-reads.js';
 import { nanoHostIncarnationIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import { requireStoredNanoHostPhysicalEpoch } from './nanohost-runtime-target.js';
 import {

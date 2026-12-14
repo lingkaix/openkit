@@ -30,6 +30,8 @@ import {
   writeCanonicalFileAtomic,
 } from '@openkit/storage';
 import Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { ZodError } from 'zod';
 import { ArtifactReviewError } from '../artifact-review-codecs.js';
 import {
@@ -59,11 +61,11 @@ import {
   setUserPersonalWorkspaceIdInDb,
 } from '../auth/canonical-user-records.js';
 import { applyControlLocalIdentity } from '../auth/identity.js';
+import { isNanoHostTransportAuditInput } from '../auth/nanohost-physical-connections.js';
 import { isNanoHostTransportAdminRefusal } from '../auth/nanohost-transport-codecs.js';
 import {
   applyControlNanoHostTransport,
   applyNanoHostTransportMutation,
-  isNanoHostTransportAuditInput,
 } from '../auth/nanohost-transport-native.js';
 import { assertWritable, mapAppSqliteError } from '../generative-kernel/app-model.js';
 import { KernelCommandError } from '../generative-kernel/errors.js';
@@ -244,6 +246,7 @@ import {
   isUserPolicyCommand,
   prepareControlCapabilityCommand,
 } from './control-store-capability.js';
+import { closeColdVaultUser } from './control-store-cold-vault-close.js';
 import { commandInputHash, readControlScalarText } from './control-store-input.js';
 import {
   applyControlPendingTransition,
@@ -431,12 +434,32 @@ import {
   hasRemainingTime,
   nowMonotonicMs,
 } from './core-write-time.js';
+import {
+  ALWAYS_TRUE,
+  buildCandidateClassifiedOutcome,
+  type CoreWriteV101Context,
+  createWorkerSeamRuntime,
+  dispatchWorkerOpenBarrier,
+  enforceHostTenureInTxHelper,
+  finalizeCellPreDecidingNotCommitted,
+  HostTenureCheckRefusalError,
+  makeEarlyResponder,
+  makeMaintainReplySender,
+  makeMigrationRevokeWindowCloser,
+  observeWorkerPressure,
+  primarySqlStageFor,
+  type StageDecisionPermit,
+  StagePreCommitAbortedError,
+  selectReadyPendingRequest,
+  stageCellFor,
+  summarizeEarlierStages,
+  trackOwnerPreparation,
+} from './core-write-worker-helpers.js';
 import { workspaceRecoveryCandidateDigest } from './data-root-backup.js';
 import {
   bindCoreSqlite,
   bindWorkspaceSqlite,
   type CoreDb,
-  closeColdVaultUser,
   inspectServerOwnerFile,
   openAdmittedWorkspaceReadDb,
   openCoreReadDb,
@@ -657,679 +680,6 @@ const CORE_WRITE_COMMIT_STAGE_INVENTORY: Readonly<Record<CoreWriteCommitStageKin
   });
 void CORE_WRITE_COMMIT_STAGE_INVENTORY;
 
-/** Typed domain refusal thrown when an in-transaction W5 Host tenure predicate rejects a write. */
-class HostTenureCheckRefusalError extends Error {
-  constructor(
-    readonly code: HostTenureFailureCode,
-    message: string
-  ) {
-    super(message);
-    this.name = 'HostTenureCheckRefusalError';
-  }
-}
-
-/** Typed non-commit refusal thrown when a multi-stage pre-commit gate is revoked or expired. */
-class StagePreCommitAbortedError extends Error {
-  constructor(
-    readonly stage: CoreWriteCommitStageKind,
-    readonly reason: 'revoked' | 'expired',
-    message: string
-  ) {
-    super(message);
-    this.name = 'StagePreCommitAbortedError';
-  }
-}
-
-/** Per-command v101 envelope context carried across preparation, FIFO, and multi-stage commits. */
-interface CoreWriteV101Context {
-  readonly hostIncarnation: string;
-  readonly portKind: CoreWritePortKind;
-  readonly crossPortOrder: CoreWriteCrossPortOrder;
-  readonly originalKey: CoreWriteOriginalKey;
-  readonly inputDigest: string;
-  readonly expectedTenure: HostTenureBinding | null;
-  readonly deadline: AbsoluteMonotonicDeadline;
-  readonly decisionCell: DecisionCellRef;
-  readonly stagePlan: MultiStageDecisionPlan | null;
-  readonly stages: StageCommitOutcome[];
-  /** Explicit product/audit flags kept separate for CommandFinalAck (D1-W4, A12). */
-  productWritten: boolean | 'unknown';
-  auditWritten: boolean | 'unknown';
-  decisionState: DecisionWordFinalStateName;
-  classifiedOutcome?: CoreWriteClassifiedOutcome | undefined;
-  verifiedNoWrite?: boolean | undefined;
-}
-
-interface ArmedPauseSeam {
-  readonly handleId: string;
-  readonly cutpoint: WorkerPauseCutpoint;
-  readonly target?: WorkerSeamTarget | undefined;
-  readonly gateView: Int32Array;
-  fired: boolean;
-}
-
-interface ArmedKillSeam {
-  readonly handleId: string;
-  readonly target: WorkerSeamTarget;
-}
-
-interface ArmedDropSeam {
-  readonly handleId: string;
-  readonly target: WorkerSeamTarget;
-}
-
-interface WithheldReplyEntry {
-  readonly handleId: string;
-  readonly envelope: CoreWriteWireReplyEnvelope;
-  delivered: boolean;
-}
-
-const armedPauses = new Map<string, ArmedPauseSeam>();
-const armedKills = new Map<string, ArmedKillSeam>();
-const armedDrops = new Map<string, ArmedDropSeam>();
-const withheldReplies = new Map<string, WithheldReplyEntry>();
-
-type StageDecisionPermit = DecisionCellRef;
-
-function stageCellFor(
-  v101: CoreWriteV101Context,
-  stage: CoreWriteCommitStageKind
-): DecisionCellRef {
-  if (v101.stagePlan) {
-    const matched = v101.stagePlan.stages.find((entry) => entry.stage === stage);
-    if (!matched) {
-      throw new Error(`Missing stage decision cell for commit stage "${stage}".`);
-    }
-    return matched.cell;
-  }
-  const singleStageCell = v101.decisionCell;
-  return singleStageCell;
-}
-
-function finalizeCellPreDecidingNotCommitted(cell: DecisionCellRef): void {
-  if (!sealDecisionFinal(cell, 'OPEN', 'NOT_COMMITTED')) {
-    sealDecisionFinal(cell, 'REVOKED', 'NOT_COMMITTED');
-  }
-}
-
-function primarySqlStageFor(owner: OwnedDatabase): CoreWriteCommitStageKind {
-  if (owner.serverOwner === 'nanohost') return 'nanohost-native-sql';
-  if (owner.scopeDb?.scope === 'core') return 'outer-core-sql';
-  return 'workspace-sql';
-}
-
-function matchesSeamTarget(
-  target: WorkerSeamTarget | undefined,
-  ctx: {
-    readonly databaseKey: string;
-    readonly operation: string;
-    readonly originalKey: CoreWriteOriginalKey;
-  }
-): boolean {
-  if (!target) return true;
-  if (target.hostIndex !== undefined && target.hostIndex !== workerHostIndex) return false;
-  if (target.databaseKey !== undefined && target.databaseKey !== ctx.databaseKey) return false;
-  if (target.operation !== undefined && target.operation !== ctx.operation) return false;
-  if (target.originalKey !== undefined) {
-    if (
-      target.originalKey.kind !== ctx.originalKey.kind ||
-      target.originalKey.scope !== ctx.originalKey.scope ||
-      target.originalKey.key !== ctx.originalKey.key
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function emitTestSeamEvent(event: CoreWriteTestSeamEventMessage): void {
-  port.postMessage(event);
-}
-
-/** Synchronous deterministic pause for in-transaction and post-commit cutpoints (C0 R1/R2). */
-function maybePauseSyncAtCutpoint(
-  cutpoint: Exclude<WorkerPauseCutpoint, 'before-dequeue'>,
-  ctx: {
-    readonly hostIncarnation: string;
-    readonly databaseKey: string;
-    readonly commandId: number;
-    readonly operation: string;
-    readonly originalKey: CoreWriteOriginalKey;
-    readonly decisionCell: DecisionCellRef;
-  }
-): void {
-  for (const seam of armedPauses.values()) {
-    if (seam.fired || seam.cutpoint !== cutpoint) continue;
-    if (!matchesSeamTarget(seam.target, ctx)) continue;
-    seam.fired = true;
-    const observation: WorkerPauseObservation = {
-      hostIndex: workerHostIndex,
-      hostIncarnation: ctx.hostIncarnation,
-      databaseKey: ctx.databaseKey,
-      commandId: ctx.commandId,
-      operation: ctx.operation,
-      cutpoint,
-      decisionWord: readDecisionWord(ctx.decisionCell),
-      observedAtMs: nowMonotonicMs(),
-    };
-    emitTestSeamEvent({
-      kind: 'core-write-test-seam-event',
-      protocolVersion: CONTROL_WORKER_VERSION,
-      event: 'pause-reached',
-      handleId: seam.handleId,
-      observation,
-    });
-    while (Atomics.load(seam.gateView, 0) === 0) {
-      Atomics.wait(seam.gateView, 0, 0, 50);
-    }
-    armedPauses.delete(seam.handleId);
-    break;
-  }
-}
-
-/** Non-blocking pause at `before-dequeue` so unrelated lanes/commands continue progressing (X1/X2). */
-function isPausedBeforeDequeue(owner: OwnedDatabase, request: WriteRequest): boolean {
-  if (!request.v101) return false;
-  if (request.pausedBeforeDequeueGate) {
-    if (Atomics.load(request.pausedBeforeDequeueGate.gateView, 0) !== 0) {
-      const handleId = request.pausedBeforeDequeueGate.handleId;
-      delete request.pausedBeforeDequeueGate;
-      armedPauses.delete(handleId);
-      return false;
-    }
-    return true;
-  }
-  const ctx = {
-    databaseKey: request.database,
-    operation: request.operation,
-    originalKey: request.v101.originalKey,
-  };
-  for (const seam of armedPauses.values()) {
-    if (seam.fired || seam.cutpoint !== 'before-dequeue') continue;
-    if (!matchesSeamTarget(seam.target, ctx)) continue;
-    seam.fired = true;
-    request.pausedBeforeDequeueGate = { handleId: seam.handleId, gateView: seam.gateView };
-    const observation: WorkerPauseObservation = {
-      hostIndex: workerHostIndex,
-      hostIncarnation: request.v101.hostIncarnation,
-      databaseKey: request.database,
-      commandId: request.id,
-      operation: request.operation,
-      cutpoint: 'before-dequeue',
-      decisionWord: readDecisionWord(request.v101.decisionCell),
-      observedAtMs: nowMonotonicMs(),
-    };
-    emitTestSeamEvent({
-      kind: 'core-write-test-seam-event',
-      protocolVersion: CONTROL_WORKER_VERSION,
-      event: 'pause-reached',
-      handleId: seam.handleId,
-      observation,
-    });
-    const timer = setInterval(() => {
-      if (Atomics.load(seam.gateView, 0) !== 0 || !armedPauses.has(seam.handleId)) {
-        clearInterval(timer);
-        delete request.pausedBeforeDequeueGate;
-        armedPauses.delete(seam.handleId);
-        schedule(owner);
-      }
-    }, 5);
-    timer.unref();
-    return true;
-  }
-  return false;
-}
-
-function handleTestSeamControl(message: CoreWriteTestSeamControlMessage): void {
-  switch (message.action) {
-    case 'arm-pause': {
-      armedPauses.set(message.handleId, {
-        handleId: message.handleId,
-        cutpoint: message.cutpoint,
-        target: message.target,
-        gateView: new Int32Array(message.gateBuffer),
-        fired: false,
-      });
-      return;
-    }
-    case 'disarm-pause': {
-      const existing = armedPauses.get(message.handleId);
-      if (existing) {
-        Atomics.store(existing.gateView, 0, 1);
-        Atomics.notify(existing.gateView, 0);
-        armedPauses.delete(message.handleId);
-      }
-      for (const owner of databases.values()) schedule(owner);
-      return;
-    }
-    case 'arm-kill-after-commit': {
-      armedKills.set(message.handleId, {
-        handleId: message.handleId,
-        target: message.target,
-      });
-      return;
-    }
-    case 'disarm-kill-after-commit': {
-      armedKills.delete(message.handleId);
-      return;
-    }
-    case 'arm-drop-reply': {
-      armedDrops.set(message.handleId, {
-        handleId: message.handleId,
-        target: message.target,
-      });
-      return;
-    }
-    case 'disarm-drop-reply': {
-      armedDrops.delete(message.handleId);
-      withheldReplies.delete(message.handleId);
-      return;
-    }
-    case 'deliver-late-reply': {
-      const entry = withheldReplies.get(message.handleId);
-      if (entry && !entry.delivered) {
-        entry.delivered = true;
-        withheldReplies.delete(message.handleId);
-        port.postMessage(entry.envelope);
-      }
-      return;
-    }
-  }
-}
-
-function buildCommandFinalAck(
-  v101: CoreWriteV101Context,
-  commandId: number,
-  operation: string
-): CommandFinalAck {
-  return {
-    hostIncarnation: v101.hostIncarnation,
-    commandId,
-    operation,
-    originalKey: v101.originalKey,
-    decisionState: v101.decisionState,
-    stages: [...v101.stages],
-    productWritten: v101.productWritten,
-    auditWritten: v101.auditWritten,
-    observedAtMs: nowMonotonicMs(),
-  };
-}
-
-/** Emits a v101 correlated reply envelope, honoring post-COMMIT kill and drop-reply-keep-alive seams (C0 R1/R2). */
-function replyV101(
-  databaseKey: string,
-  commandId: number,
-  operation: ControlWorkerRequest['operation'],
-  v101: CoreWriteV101Context,
-  workerReply: ControlWorkerReply,
-  candidateOutcome?: CoreWriteClassifiedOutcome
-): void {
-  pendingIds.delete(commandId);
-  const ack = buildCommandFinalAck(v101, commandId, operation);
-  const outcome =
-    workerReply.status === 'error'
-      ? classifyOutcomeFromAckEvidence({
-          originalKey: v101.originalKey,
-          ack,
-          candidate: candidateOutcome ?? {
-            outcomeClass: 'unknown',
-            reason: 'unclassified-driver-error',
-            originalKey: v101.originalKey,
-            stages: ack.stages,
-            productWritten: ack.productWritten,
-            auditWritten: ack.auditWritten,
-          },
-        })
-      : undefined;
-  const envelope: CoreWriteWireReplyEnvelope = {
-    kind: 'core-write-reply',
-    protocolVersion: CONTROL_WORKER_VERSION,
-    hostIncarnation: v101.hostIncarnation,
-    id: commandId,
-    operation,
-    originalKey: v101.originalKey,
-    ack,
-    reply: workerReply,
-    ...(outcome ? { outcome } : {}),
-  };
-
-  const seamCtx = {
-    databaseKey,
-    operation,
-    originalKey: v101.originalKey,
-  };
-  const hasCommittedStage = ack.stages.some((stage) => stage.disposition === 'committed');
-  if (hasCommittedStage) {
-    for (const [handleId, seam] of armedKills.entries()) {
-      if (!matchesSeamTarget(seam.target, seamCtx)) continue;
-      armedKills.delete(handleId);
-      const observation: PostCommitKillObservation = {
-        hostIndex: workerHostIndex,
-        hostIncarnation: v101.hostIncarnation,
-        databaseKey,
-        commandId,
-        originalKey: v101.originalKey,
-        committedAtMs: nowMonotonicMs(),
-      };
-      emitTestSeamEvent({
-        kind: 'core-write-test-seam-event',
-        protocolVersion: CONTROL_WORKER_VERSION,
-        event: 'kill-fired',
-        handleId,
-        observation,
-      });
-      // Terminate strictly after COMMIT and before sending the reply (X6).
-      setImmediate(() => process.exit(137));
-      return;
-    }
-    for (const [handleId, seam] of armedDrops.entries()) {
-      if (!matchesSeamTarget(seam.target, seamCtx)) continue;
-      armedDrops.delete(handleId);
-      withheldReplies.set(handleId, { handleId, envelope, delivered: false });
-      const observation: LostReplyLiveWorkerObservation = {
-        hostIndex: workerHostIndex,
-        hostIncarnation: v101.hostIncarnation,
-        databaseKey,
-        commandId,
-        originalKey: v101.originalKey,
-        workerPid: process.pid,
-        droppedAtMs: nowMonotonicMs(),
-      };
-      emitTestSeamEvent({
-        kind: 'core-write-test-seam-event',
-        protocolVersion: CONTROL_WORKER_VERSION,
-        event: 'reply-dropped',
-        handleId,
-        observation,
-      });
-      // Keep worker alive; reply stays withheld unless Main invokes `deliver-late-reply` (D1-W8, X6).
-      return;
-    }
-  }
-  port.postMessage(envelope);
-}
-
-function emitBarrierReply(hostIncarnation: string, replyPayload: WorkerBarrierReply): void {
-  const wire: CoreWriteWireBarrierReplyMessage = {
-    kind: 'core-write-barrier-reply',
-    protocolVersion: CONTROL_WORKER_VERSION,
-    hostIncarnation,
-    reply: replyPayload,
-  };
-  port.postMessage(wire);
-}
-
-function emitOriginalSlotMessage(hostIncarnation: string, message: OriginalSlotMessage): void {
-  const wire: CoreWriteOriginalSlotWireMessage = {
-    kind: 'core-write-original-slot',
-    protocolVersion: CONTROL_WORKER_VERSION,
-    hostIncarnation,
-    message,
-  };
-  port.postMessage(wire);
-}
-
-/**
- * Reads fresh `CurrentHostReadyFacts` inside a synchronous host-0 Core or Native transaction (D1-W5).
- * Never reuses pre-transaction preparation views; opens a short `query_only` snapshot of host-0 Native when called on Core.
- */
-function readHost0CurrentReadyFactsInTx(
-  owner: OwnedDatabase,
-  sqlite: Database.Database,
-  targetId?: string
-): CurrentHostReadyFacts | null {
-  if (owner.serverOwner === 'nanohost') {
-    return readCurrentHostReadyFactsFromNative(sqlite, targetId);
-  }
-  if (owner.scopeDb?.scope !== 'core') return null;
-  // Locate the co-located host-0 NanoHost extension database for THIS Core dataRoot (D1-W5).
-  const expectedNativePath = serverStoragePath(owner.scopeDb.dataRoot, 'nanohost');
-  let nativePath: string | undefined;
-  let nativeIdentity: string | undefined;
-  for (const candidate of databases.values()) {
-    if (candidate.serverOwner === 'nanohost' && candidate.path === expectedNativePath) {
-      nativePath = candidate.path;
-      nativeIdentity = candidate.identity;
-      break;
-    }
-  }
-  if (!nativePath) {
-    nativePath = expectedNativePath;
-    const stat = lstatSync(nativePath, { bigint: true, throwIfNoEntry: false });
-    if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) return null;
-    nativeIdentity = `${stat.dev}:${stat.ino}`;
-  }
-  return withCurrentPeerRead(nativePath, nativeIdentity!, (nativeSqlite) =>
-    nativeSqlite
-      .transaction(() => readCurrentHostReadyFactsFromNative(nativeSqlite, targetId))
-      .deferred()
-  );
-}
-
-function invokeHostTenurePredicate<Family extends keyof HostTenurePredicateRegistry>(
-  registry: HostTenurePredicateRegistry,
-  family: Family,
-  expected: HostTenureBinding | null,
-  current: CurrentHostReadyFacts | null
-) {
-  const predicate = registry[family];
-  return predicate({
-    family,
-    discipline: HOST_AUTHORITY_OPERATION_DISCIPLINE[family],
-    expected,
-    current,
-  });
-}
-
-/** Extracts the actual RuntimeTarget id addressed by the mutation payload itself (D1-W5, A12). */
-function extractActualTargetIdFromRequest(request: WriteRequest): string | undefined {
-  if (request.operation === 'core-journal') {
-    const input = request.input;
-    if (input.kind === 'host-desired-objects') {
-      return 'targetId' in input.mutation && typeof input.mutation.targetId === 'string'
-        ? input.mutation.targetId
-        : undefined;
-    }
-    if (input.kind === 'image-intent' || input.kind === 'sandbox-release-refusal') {
-      return input.target.targetId;
-    }
-    if (input.kind === 'idle-intent') {
-      return input.identity.runtimeTargetId;
-    }
-    if (
-      input.kind === 'containment-intent' &&
-      'targetId' in input &&
-      typeof input.targetId === 'string'
-    ) {
-      return input.targetId;
-    }
-    return undefined;
-  }
-  if (request.operation === 'nanohost-owner') {
-    const mutation = request.mutation;
-    if (mutation.kind === 'runtime-target') {
-      return 'targetId' in mutation.input.input ? mutation.input.input.targetId : undefined;
-    }
-    if (mutation.kind === 'harness-lifecycle') {
-      return 'runtimeTargetId' in mutation.input &&
-        typeof mutation.input.runtimeTargetId === 'string'
-        ? mutation.input.runtimeTargetId
-        : undefined;
-    }
-    if (
-      (mutation.kind === 'stage-invalidation' ||
-        mutation.kind === 'settle-invalidation' ||
-        mutation.kind === 'begin-retirement') &&
-      'targetId' in mutation.input &&
-      typeof mutation.input.targetId === 'string'
-    ) {
-      return mutation.input.targetId;
-    }
-  }
-  return undefined;
-}
-
-/**
- * Invokes C2b's imported `HOST_TENURE_PREDICATE_REGISTRY` synchronously inside the transaction (W5, D1-W5, A11, A12).
- * Extracts the actual mutation target from the payload, verifies agreement with the frozen tenure binding and
- * original key scope, and checks Ready facts for that exact target.
- */
-function enforceHostTenureInTx(
-  owner: OwnedDatabase,
-  sqlite: Database.Database,
-  request: WriteRequest
-): void {
-  if (!request.v101) return;
-  const family = resolveHostAuthorityWriteFamily(request);
-  if (family === null) return;
-  const discipline = HOST_AUTHORITY_OPERATION_DISCIPLINE[family];
-  const expected = request.v101.expectedTenure;
-  if (discipline === 'current-ready-and-connection' && expected === null) {
-    throw new HostTenureCheckRefusalError(
-      'tenure_mismatch',
-      `Host-authority operation ${family} requires an authenticated HostTenureBinding.`
-    );
-  }
-  const actualTargetId = extractActualTargetIdFromRequest(request);
-  if (actualTargetId !== undefined) {
-    if (expected !== null && expected.targetId !== actualTargetId) {
-      throw new HostTenureCheckRefusalError(
-        'tenure_mismatch',
-        `Host-authority mutation target (${actualTargetId}) disagrees with expected Host tenure (${expected.targetId}).`
-      );
-    }
-    if (
-      (request.v101.originalKey.kind === 'host-desired-object' ||
-        (request.operation === 'core-journal' &&
-          request.input.kind === 'host-desired-objects' &&
-          request.v101.originalKey.kind === 'revision')) &&
-      request.v101.originalKey.scope !== actualTargetId
-    ) {
-      throw new HostTenureCheckRefusalError(
-        'tenure_mismatch',
-        `Host-authority original key scope (${request.v101.originalKey.scope}) disagrees with mutation target (${actualTargetId}).`
-      );
-    }
-  }
-  if (discipline === 'current-ready-and-connection' && actualTargetId === undefined) {
-    throw new HostTenureCheckRefusalError(
-      'tenure_mismatch',
-      `Host-authority operation ${family} did not declare an actual targetId in its payload.`
-    );
-  }
-  const lookupTargetId = actualTargetId;
-  const current = readHost0CurrentReadyFactsInTx(owner, sqlite, lookupTargetId);
-  const verdict = invokeHostTenurePredicate(
-    HOST_TENURE_PREDICATE_REGISTRY,
-    family,
-    expected,
-    current
-  );
-  if (!verdict.ok) {
-    throw new HostTenureCheckRefusalError(verdict.code, verdict.reason);
-  }
-}
-
-/** Projects a worker error into a F258-strict `CoreWriteClassifiedOutcome` candidate (W9, D1-W9, A12). */
-function buildCandidateClassifiedOutcome(input: {
-  readonly v101: CoreWriteV101Context;
-  readonly provedNotStarted: boolean;
-  readonly domain?: ControlWorkerDomainRefusal | undefined;
-  readonly error?: unknown;
-  readonly reason?: string | undefined;
-  readonly auditWritten: boolean;
-}): CoreWriteClassifiedOutcome {
-  const { v101, provedNotStarted, domain, error, reason, auditWritten } = input;
-  const hasAnyCommittedStage = v101.stages.some((stage) => stage.disposition === 'committed');
-  if (
-    provedNotStarted &&
-    !hasAnyCommittedStage &&
-    !auditWritten &&
-    v101.decisionState === 'NOT_COMMITTED'
-  ) {
-    if (reason === 'checkpoint-pressure' || error instanceof ControlStoreBusyError) {
-      return {
-        outcomeClass: 'temporary',
-        provedNotStarted: true,
-        selfClearingCause: 'checkpoint-pressure',
-        retryableWithinBudget: true,
-        detail: 'Control store checkpoint pressure blocked admission before start.',
-      };
-    }
-    if (reason === 'busy-before-start') {
-      return {
-        outcomeClass: 'temporary',
-        provedNotStarted: true,
-        selfClearingCause: 'wal-busy-before-start',
-        retryableWithinBudget: true,
-        detail: 'SQLite WAL lock was busy before handler start.',
-      };
-    }
-    if (reason === 'worker-slot-saturated') {
-      return {
-        outcomeClass: 'temporary',
-        provedNotStarted: true,
-        selfClearingCause: 'worker-slot-saturated',
-        retryableWithinBudget: true,
-        detail: 'Owner worker pending queue reached its bounded capacity before start.',
-      };
-    }
-  }
-  if (
-    !hasAnyCommittedStage &&
-    v101.decisionState === 'NOT_COMMITTED' &&
-    error instanceof HostTenureCheckRefusalError
-  ) {
-    return {
-      outcomeClass: 'refused',
-      provedNotCommitted: true,
-      productWritten: false,
-      auditWritten,
-      domainCode: error.code,
-      message: error.message,
-    };
-  }
-  if (!hasAnyCommittedStage && v101.decisionState === 'NOT_COMMITTED' && domain) {
-    return {
-      outcomeClass: 'refused',
-      provedNotCommitted: true,
-      productWritten: false,
-      auditWritten,
-      domainCode: domain.code,
-      message:
-        'message' in domain && typeof domain.message === 'string' ? domain.message : domain.code,
-    };
-  }
-  if (
-    !hasAnyCommittedStage &&
-    v101.decisionState === 'NOT_COMMITTED' &&
-    (reason === 'revoked' || reason === 'expired' || reason === 'authority-revoked')
-  ) {
-    return {
-      outcomeClass: 'refused',
-      provedNotCommitted: true,
-      productWritten: false,
-      auditWritten,
-      domainCode: reason === 'authority-revoked' ? 'connection_revoked' : reason,
-      message: `Command settled as ${reason} with proved non-commit.`,
-    };
-  }
-  const driver = controlStoreDriverFailure(error);
-  return {
-    outcomeClass: 'unknown',
-    reason: hasAnyCommittedStage
-      ? 'partial-stage-unknown'
-      : v101.decisionState === 'UNKNOWN'
-        ? 'post-deciding-error'
-        : 'unclassified-driver-error',
-    originalKey: v101.originalKey,
-    stages: [...v101.stages],
-    productWritten: v101.productWritten,
-    auditWritten: v101.auditWritten,
-    ...(typeof driver === 'string' ? { driverCode: driver } : {}),
-  };
-}
-
 /** A queued transition, not a durable request or a second command receipt. */
 type WriteCommand = Extract<
   ControlWorkerRequest,
@@ -1533,6 +883,21 @@ type OpenRequest = Extract<ControlWorkerRequest, { operation: 'open' }> & {
     | undefined;
 };
 const pendingIds = new Map<number, OpenRequest | null>();
+const {
+  maybePauseSyncAtCutpoint,
+  isPausedBeforeDequeue,
+  handleTestSeamControl,
+  replyV101,
+  emitBarrierReply,
+  emitOriginalSlotMessage,
+  makeDecisionCutpointHook,
+} = createWorkerSeamRuntime({
+  port,
+  workerHostIndex,
+  pendingIds,
+  databases,
+  schedule,
+});
 let shutdownPhase: 'draining' | 'readers-closed' | undefined;
 
 /** Binds the admitted physical App to this exact existing owner connection. */
@@ -4420,71 +3785,7 @@ function complete(owner: OwnedDatabase, request: WriteRequest, result: ControlWo
 
 /** Selects one ready causal head without passing an earlier lane or an uncompleted cross-port predecessor. */
 function readyHead(owner: OwnedDatabase): WriteRequest | undefined {
-  const laneBlockers = new Map<string, WriteRequest[]>();
-  const recordBlocker = (request: WriteRequest): void => {
-    for (const lane of request.lanes) {
-      const list = laneBlockers.get(lane);
-      if (list) list.push(request);
-      else laneBlockers.set(lane, [request]);
-    }
-  };
-  const isBlockedFor = (candidate: WriteRequest): boolean => {
-    for (const lane of candidate.lanes) {
-      const blockers = laneBlockers.get(lane);
-      if (!blockers) continue;
-      for (const blocker of blockers) {
-        const blockerPred = blocker.v101?.crossPortOrder.predecessorCommandId;
-        const waitingOnCandidate =
-          blockerPred !== undefined &&
-          blockerPred !== null &&
-          !owner.completedCommandIds.has(blockerPred) &&
-          blockerPred === candidate.id;
-        if (!waitingOnCandidate) {
-          return true;
-        }
-      }
-    }
-    return false;
-  };
-  let first = true;
-  for (const request of owner.pending) {
-    if (yieldingSchema(request)) continue;
-    // A REVOKED or expired v101 command can always settle NOT_COMMITTED immediately (W3, W4).
-    const revokedOrExpired =
-      request.v101 !== undefined &&
-      (readDecisionWord(request.v101.decisionCell).state === 'REVOKED' ||
-        !hasRemainingTime(request.v101.deadline));
-    if (revokedOrExpired && request.ready) {
-      return request;
-    }
-    const crossPortPred = request.v101?.crossPortOrder.predecessorCommandId;
-    if (
-      crossPortPred !== undefined &&
-      crossPortPred !== null &&
-      !owner.completedCommandIds.has(crossPortPred)
-    ) {
-      first = false;
-      recordBlocker(request);
-      continue;
-    }
-    if (request.barrier) {
-      if (!first || !request.ready) return undefined;
-      if (isPausedBeforeDequeue(owner, request)) return undefined;
-      return request;
-    }
-    if (request.ready && !isBlockedFor(request)) {
-      if (isPausedBeforeDequeue(owner, request)) {
-        // Pause ONLY the matched command; keep its lanes blocked while unrelated lanes advance (X1/X2).
-        first = false;
-        recordBlocker(request);
-        continue;
-      }
-      return request;
-    }
-    first = false;
-    recordBlocker(request);
-  }
-  return undefined;
+  return selectReadyPendingRequest(owner, yieldingSchema, isPausedBeforeDequeue);
 }
 
 /** Refuses only already admitted successors; a fresh later invocation gets its normal SQL checks. */
@@ -5222,6 +4523,20 @@ const transactionHandlers: {
                             originalKey: v101.originalKey,
                             decisionCell: stageCellFor(v101, 'outer-core-sql'),
                           }),
+                        withFreshReadOnlyNative: <Value>(
+                          nativePath: string,
+                          read: (freshNative: Database.Database) => Value
+                        ): Value => {
+                          const freshNative = new Database(nativePath, { readonly: true });
+                          try {
+                            drizzle(freshNative).run(sql`PRAGMA query_only = ON`);
+                            return drizzle(freshNative).transaction(() => read(freshNative), {
+                              behavior: 'deferred',
+                            });
+                          } finally {
+                            freshNative.close();
+                          }
+                        },
                       }
                     : undefined;
                   return sqlite
@@ -5240,7 +4555,24 @@ const transactionHandlers: {
                 return applyControlCoreJournal(db, input, owner.runtimePolicy, nanoHostReads);
               }
             )
-          : applyControlCoreJournal(db, journalInput, owner.runtimePolicy);
+          : applyControlCoreJournal(db, journalInput, owner.runtimePolicy, undefined, undefined, {
+              readAuthoritativeTargetEpoch: (dataRoot: string, targetId: string) => {
+                const nativePath = serverStoragePath(dataRoot, 'nanohost');
+                const stat = lstatSync(nativePath, { bigint: true, throwIfNoEntry: false });
+                if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) {
+                  return undefined;
+                }
+                const ro = new Database(nativePath, { readonly: true, fileMustExist: true });
+                try {
+                  const target = readCurrentHostReadyFactsFromNative(ro, targetId);
+                  return target && target.ready && target.physicalEpoch
+                    ? target.physicalEpoch
+                    : null;
+                } finally {
+                  ro.close();
+                }
+              },
+            });
     return {
       version: CONTROL_WORKER_VERSION,
       id: request.id,
@@ -6572,16 +5904,8 @@ function flush(owner: OwnedDatabase): void {
         deadline: v101.deadline,
         stage: sqlStage,
         originalKey: v101.originalKey,
-        isVerifiedNoWrite: isApplySync ? () => true : undefined,
-        onCutpoint: (cutpoint: ControlStoreDecisionCutpoint) =>
-          maybePauseSyncAtCutpoint(cutpoint, {
-            hostIncarnation: v101.hostIncarnation,
-            databaseKey: request.database,
-            commandId: request.id,
-            operation: request.operation,
-            originalKey: v101.originalKey,
-            decisionCell: stageCell,
-          }),
+        isVerifiedNoWrite: isApplySync ? ALWAYS_TRUE : undefined,
+        onCutpoint: makeDecisionCutpointHook(v101, request, stageCell),
       },
       (sqlite) => {
         bodyStarted = true;
@@ -6589,7 +5913,7 @@ function flush(owner: OwnedDatabase): void {
           apply(sqlite, [request.protocolAudit!]);
           return refusal!;
         }
-        enforceHostTenureInTx(owner, sqlite, request);
+        enforceHostTenureInTxHelper(owner, sqlite, request, databases, withCurrentPeerRead);
         const receiptOwnerKind: CoreWriteReceiptOwnerKind | null = isAuditOnly
           ? null
           : owner.serverOwner === 'nanohost'
@@ -6632,7 +5956,8 @@ function flush(owner: OwnedDatabase): void {
         }
         const changesBefore =
           receiptOwnerKind !== null && isApplySync
-            ? (sqlite.prepare('SELECT total_changes()').pluck().get() as number)
+            ? (drizzle(sqlite).get<{ readonly c: number }>(sql`SELECT total_changes() AS c`)?.c ??
+              0)
             : 0;
         const result = applyRequest(request.operation, owner, sqlite, request);
         if (!isControlWorkerReply(result)) throw new Error('Invalid database writer result.');
@@ -6643,7 +5968,8 @@ function flush(owner: OwnedDatabase): void {
           result.status === 'ok'
         ) {
           const changesAfter = isApplySync
-            ? (sqlite.prepare('SELECT total_changes()').pluck().get() as number)
+            ? (drizzle(sqlite).get<{ readonly c: number }>(sql`SELECT total_changes() AS c`)?.c ??
+              0)
             : 1;
           const shouldRecord = isApplySync
             ? changesAfter > changesBefore &&
@@ -6681,12 +6007,7 @@ function flush(owner: OwnedDatabase): void {
     );
 
     v101.stages.push(txResult.stageOutcome);
-    const earlierCommitted = v101.stages
-      .slice(0, -1)
-      .some((stage) => stage.disposition === 'committed');
-    const earlierUnknown = v101.stages
-      .slice(0, -1)
-      .some((stage) => stage.disposition === 'unknown');
+    const { earlierCommitted, earlierUnknown } = summarizeEarlierStages(v101.stages);
 
     let outcome: ControlWorkerReply;
     let commitSucceeded = false;
@@ -6790,25 +6111,8 @@ function flush(owner: OwnedDatabase): void {
       }
     }
 
-    if ((commitSucceeded || checkpointBlocked) && owner.pressureTelemetry) {
-      const cutoff =
-        outcome.status === 'ok' &&
-        (outcome.operation === 'observation' || outcome.operation === 'provenance'
-          ? 'disposition' in outcome.result && outcome.result.disposition === 'truncated'
-          : outcome.operation === 'server-work-owner' &&
-            outcome.result.kind === 'append-observation' &&
-            outcome.result.value.disposition === 'truncated');
-      owner.pressureTelemetry.observe(
-        commitSucceeded ? owner.writer.lastCommitMs : undefined,
-        cutoff ? 1 : 0,
-        performance.now(),
-        () => ({
-          ...owner.writer.pressure(),
-          checkpointAgeMs: owner.writer.checkpointAgeMs,
-          queued: owner.pending.length,
-          open: databases.size,
-        })
-      );
+    if (commitSucceeded || checkpointBlocked) {
+      observeWorkerPressure(owner, commitSucceeded, outcome, databases.size);
     }
     complete(owner, request, outcome);
     if (owner.poisoned) refusePoisonedPending(owner);
@@ -6853,23 +6157,7 @@ function maintainDatabase(
   owner: OwnedDatabase
 ): void {
   const v101 = request.v101;
-  const sendMaintainReply = (
-    workerReply: ControlWorkerReply,
-    candidateOutcome?: CoreWriteClassifiedOutcome
-  ): void => {
-    if (v101) {
-      replyV101(
-        request.database,
-        request.id,
-        request.operation,
-        v101,
-        workerReply,
-        candidateOutcome
-      );
-    } else {
-      reply(workerReply);
-    }
-  };
+  const sendMaintainReply = makeMaintainReplySender(request, replyV101, reply);
   if (
     request.operation === 'close' ||
     request.operation === 'recovery-seal' ||
@@ -6984,8 +6272,8 @@ function maintainDatabase(
             identity.digest !== input.change.definitionVersion
           )
             throw new ControlProductPreconditionError();
-          if (v101) {
-            const candidateCell = stageCellFor(v101, 'app-candidate-commit');
+          const candidateCell = v101 ? stageCellFor(v101, 'app-candidate-commit') : null;
+          if (v101 && candidateCell) {
             const candidateDecision = tryWorkerDecide(candidateCell);
             if (!candidateDecision.won || !hasRemainingTime(v101.deadline)) {
               if (candidateDecision.won) {
@@ -7004,29 +6292,29 @@ function maintainDatabase(
                 'App rollback candidate stage aborted before COMMIT.'
               );
             }
-            try {
-              result = sqlite
-                .transaction(() => applyControlApp({ ...db, sqlite }, input, {}))
-                .immediate();
+          }
+          try {
+            result = sqlite
+              .transaction(() => applyControlApp({ ...db, sqlite }, input, {}))
+              .immediate();
+            if (v101 && candidateCell) {
               sealDecisionFinal(candidateCell, 'DECIDING', 'COMMITTED');
               v101.stages.push({
                 stage: 'app-candidate-commit',
                 disposition: 'committed',
                 originalKey: v101.originalKey,
               });
-            } catch (candidateError) {
+            }
+          } catch (candidateError) {
+            if (v101 && candidateCell) {
               sealDecisionFinal(candidateCell, 'DECIDING', 'UNKNOWN');
               v101.stages.push({
                 stage: 'app-candidate-commit',
                 disposition: 'unknown',
                 originalKey: v101.originalKey,
               });
-              throw candidateError;
             }
-          } else {
-            result = sqlite
-              .transaction(() => applyControlApp({ ...db, sqlite }, input, {}))
-              .immediate();
+            throw candidateError;
           }
         } finally {
           sqlite.close();
@@ -7765,40 +7053,7 @@ async function openDatabase(request: OpenRequest): Promise<void> {
       );
     }
     let migrate = false;
-    const closeMigrationRevokeWindow = (): DecisionCellRef => {
-      const migrationCell = request.v101
-        ? stageCellFor(request.v101, 'migration')
-        : request.barrierContext?.barrier.decisionCell;
-      const migrationDeadline = request.v101?.deadline ?? request.barrierContext?.barrier.deadline;
-      if (!migrationCell || !migrationDeadline) {
-        throw new StagePreCommitAbortedError(
-          'migration',
-          'revoked',
-          'Migration/provisioning requires an explicit framed migration stage permit.'
-        );
-      }
-      const decision = tryWorkerDecide(migrationCell);
-      if (!decision.won || !hasRemainingTime(migrationDeadline)) {
-        if (decision.won) {
-          sealDecisionFinal(migrationCell, 'DECIDING', 'NOT_COMMITTED');
-        } else {
-          finalizeCellPreDecidingNotCommitted(migrationCell);
-        }
-        if (request.v101) {
-          request.v101.stages.push({
-            stage: 'migration',
-            disposition: 'proved-not-committed',
-            originalKey: request.v101.originalKey,
-          });
-        }
-        throw new StagePreCommitAbortedError(
-          'migration',
-          decision.won ? 'expired' : 'revoked',
-          'Migration stage aborted before irreversible DDL/provisioning.'
-        );
-      }
-      return migrationCell;
-    };
+    const closeMigrationRevokeWindow = makeMigrationRevokeWindowCloser(request);
     let migrationDecidedCell: DecisionCellRef | null = null;
     if (split) {
       if (!existing) {
@@ -8024,79 +7279,6 @@ async function openDatabase(request: OpenRequest): Promise<void> {
   }
 }
 
-/** Handles framed `open` lifecycle barrier messages (A-P2: all duplicate worker pause/capture/lifecycle barrier wires deleted). */
-function handleWorkerBarrier(wire: CoreWriteWireBarrierMessage): void {
-  const { hostIncarnation, barrier } = wire;
-  const failBarrier = (
-    code: 'generation-mismatch' | 'busy' | 'unavailable' | 'precondition' | 'expired',
-    reason: string
-  ): void => {
-    finalizeCellPreDecidingNotCommitted(barrier.decisionCell);
-    emitBarrierReply(hostIncarnation, {
-      ok: false,
-      barrierId: barrier.barrierId,
-      barrierKind: barrier.barrierKind,
-      databaseKey: barrier.databaseKey,
-      code,
-      reason,
-    });
-  };
-
-  const preWord = readDecisionWord(barrier.decisionCell);
-  if (preWord.generation !== barrier.decisionCell.generation || preWord.state === 'REVOKED') {
-    failBarrier('precondition', `Barrier ${barrier.barrierKind} was revoked before execution.`);
-    return;
-  }
-  if (!hasRemainingTime(barrier.deadline)) {
-    failBarrier('expired', `Barrier ${barrier.barrierKind} deadline expired before execution.`);
-    return;
-  }
-
-  if (barrier.barrierKind !== 'open') {
-    failBarrier(
-      'precondition',
-      `Worker barrier kind "${barrier.barrierKind}" is deleted; Main owns pause/cut/lifecycle tickets.`
-    );
-    return;
-  }
-
-  const openId = Number(barrier.openingGeneration);
-  if (pendingIds.has(openId)) {
-    failBarrier('busy', `Duplicate opening id ${openId}.`);
-    return;
-  }
-  const openReq: OpenRequest = {
-    ...barrier.openInput,
-    version: CONTROL_WORKER_VERSION,
-    id: openId,
-    ready: false,
-    openingGeneration: barrier.openingGeneration,
-    barrierContext: { hostIncarnation, barrier },
-  };
-  pendingIds.set(openId, openReq);
-  openReq.preparation = openDatabase(openReq);
-  void openReq.preparation.catch((error) => {
-    pendingIds.delete(openId);
-    finalizeCellPreDecidingNotCommitted(barrier.decisionCell);
-    const code = failureCode(error, [openId]);
-    emitBarrierReply(hostIncarnation, {
-      ok: false,
-      barrierId: barrier.barrierId,
-      barrierKind: 'open',
-      databaseKey: barrier.databaseKey,
-      code:
-        error instanceof StagePreCommitAbortedError && error.reason === 'expired'
-          ? 'expired'
-          : code === 'busy'
-            ? 'busy'
-            : code === 'precondition'
-              ? 'precondition'
-              : 'unavailable',
-      reason: error instanceof Error ? error.message : `Open barrier failed (${code}).`,
-    });
-  });
-}
-
 /** Original-slot continuations bypass the SQL FIFO, including its parked close barrier. */
 /** Routes trusted protocol messages without transporting connections or executing caller code. */
 function receive(value: unknown, privateResultPort = false): void {
@@ -8129,7 +7311,12 @@ function receive(value: unknown, privateResultPort = false): void {
     return;
   }
   if (isCoreWriteWireBarrierMessage(value)) {
-    handleWorkerBarrier(value);
+    dispatchWorkerOpenBarrier(value, {
+      pendingIds,
+      openDatabase,
+      failureCode,
+      emitBarrierReply,
+    });
     return;
   }
   if (
@@ -8211,44 +7398,7 @@ function receive(value: unknown, privateResultPort = false): void {
     throw new Error('Duplicate database writer message identity.');
   }
   const valueReq = incoming;
-  const respondEarly = (
-    workerReply: ControlWorkerReply,
-    reason?: string,
-    error?: unknown
-  ): void => {
-    if (v101) {
-      finalizeCellPreDecidingNotCommitted(v101.decisionCell);
-      if (v101.stagePlan) {
-        for (const entry of v101.stagePlan.stages) {
-          finalizeCellPreDecidingNotCommitted(entry.cell);
-        }
-      }
-      v101.decisionState = workerReply.status === 'ok' ? 'COMMITTED' : 'NOT_COMMITTED';
-      v101.productWritten = false;
-      v101.auditWritten = false;
-      const candidateOutcome =
-        workerReply.status === 'error'
-          ? buildCandidateClassifiedOutcome({
-              v101,
-              provedNotStarted: true,
-              domain: workerReply.domain,
-              error,
-              reason,
-              auditWritten: false,
-            })
-          : undefined;
-      replyV101(
-        'database' in valueReq ? valueReq.database : 'worker',
-        valueReq.id,
-        valueReq.operation,
-        v101,
-        workerReply,
-        candidateOutcome
-      );
-    } else {
-      reply(workerReply);
-    }
-  };
+  const respondEarly = makeEarlyResponder(valueReq, v101, replyV101, reply);
 
   pendingIds.set(valueReq.id, null);
   try {
@@ -9159,10 +8309,7 @@ function receive(value: unknown, privateResultPort = false): void {
             else schedule(owner);
           }
         };
-        let preparation: Promise<void>;
-        preparation = prepare().finally(() => owner.preparations.delete(preparation));
-        queued.preparation = preparation;
-        owner.preparations.add(preparation);
+        trackOwnerPreparation(owner, queued, prepare);
       }
       return;
     }

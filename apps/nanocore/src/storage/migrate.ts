@@ -8,7 +8,7 @@ import { readMigrationFiles } from 'drizzle-orm/migrator';
 import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
 import { prepareAuditEventStatement } from '../audit-events.js';
 import { BootConfigError } from '../config/mode.js';
-import { configureOwnedSqlite } from './control-store.js';
+import { configureOwnedSqlite } from './control-store-config.js';
 import type { PreparedKnowledgeAuthorityTransfer } from './control-store-knowledge.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
 import type { StorageOwner, StorageUnavailable } from './storage-owner.js';

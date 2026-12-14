@@ -14,9 +14,9 @@ import {
   requireAdministratorOperation,
 } from '../auth/operation-authorizer.js';
 import { OperationError } from '../operation-error.js';
+import type { StorageResult } from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
-import type { StorageResult } from '../storage/storage-owner.js';
 import {
   readSchedulerExecutionAttemptPrefix,
   type SchedulerExecutionAttemptRecord,

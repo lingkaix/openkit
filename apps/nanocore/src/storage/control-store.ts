@@ -1,6 +1,8 @@
 import { realpathSync, statSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import {
   type CoreWriteCommitStageKind,
   type DecisionCellRef,
@@ -57,58 +59,27 @@ export interface ControlStoreDecisionCommitResult<Result> {
   readonly error?: unknown;
 }
 
-/** Measured admission and checkpoint budgets for one owning control database. */
-export interface ControlStoreBudget {
-  readonly checkpointBytes: number;
-  readonly checkpointAgeMs: number;
-  readonly maxWalBytes: number;
-  readonly maxWalAgeMs: number;
-  readonly maxReadMs: number;
-}
+import {
+  CONTROL_STORE_BUDGET,
+  type ControlCheckpoint,
+  type ControlStoreBudget,
+  ControlStoreBusyError,
+  ControlStoreNoSpaceError,
+  type ControlStorePressure,
+  configureOwnedSqlite,
+  controlStoreDriverFailure,
+} from './control-store-config.js';
 
-/** Initial qualification profile; final limits require the concurrent-load evidence. */
-export const CONTROL_STORE_BUDGET: ControlStoreBudget = {
-  checkpointBytes: 8 * 1024 * 1024,
-  checkpointAgeMs: 1000,
-  maxWalBytes: 32 * 1024 * 1024,
-  maxWalAgeMs: 5000,
-  maxReadMs: 250,
+export {
+  CONTROL_STORE_BUDGET,
+  type ControlCheckpoint,
+  type ControlStoreBudget,
+  ControlStoreBusyError,
+  ControlStoreNoSpaceError,
+  type ControlStorePressure,
+  configureOwnedSqlite,
+  controlStoreDriverFailure,
 };
-
-/** Scope-local overload; no transition was admitted when this error is thrown. */
-export class ControlStoreBusyError extends Error {
-  constructor() {
-    super('Control database admission is blocked by checkpoint pressure.');
-    this.name = 'ControlStoreBusyError';
-  }
-}
-
-/** A physical-capacity refusal with proved rollback; the original failure remains private. */
-export class ControlStoreNoSpaceError extends Error {
-  /** Only the owning transaction can establish this definite non-commit classification. */
-  constructor(cause: unknown) {
-    super('Control database storage capacity is unavailable.', { cause });
-    this.name = 'ControlStoreNoSpaceError';
-  }
-}
-
-/** Keep driver failures out of domain refusals. A wrapper's own application code
- * cannot hide the first SQLite code, including an unrecognized extended code. */
-export function controlStoreDriverFailure(
-  error: unknown
-): ControlStoreBusyError | ControlStoreNoSpaceError | string | undefined {
-  const seen = new Set<object>();
-  let cause = error;
-  while (cause !== null && typeof cause === 'object' && seen.size < 8 && !seen.has(cause)) {
-    seen.add(cause);
-    if (cause instanceof ControlStoreBusyError || cause instanceof ControlStoreNoSpaceError)
-      return cause;
-    const code = 'code' in cause ? cause.code : undefined;
-    if (typeof code === 'string' && (code.startsWith('SQLITE_') || code === 'ENOSPC')) return code;
-    cause = 'cause' in cause ? cause.cause : undefined;
-  }
-  return undefined;
-}
 
 /** Recognizes only actual filesystem or SQLite capacity failures, without causal inference. */
 function isNoSpace(error: unknown): boolean {
@@ -119,40 +90,8 @@ function isNoSpace(error: unknown): boolean {
   );
 }
 
-/** Current physical WAL size and conservative age since its last complete checkpoint. */
-export interface ControlStorePressure {
-  readonly walBytes: number;
-  readonly walAgeMs: number;
-}
-
-/** SQLite's observed checkpoint progress, not proof that an external effect completed. */
-export interface ControlCheckpoint extends ControlStorePressure {
-  readonly busy: number;
-  readonly log: number;
-  readonly checkpointed: number;
-}
-
 const fileWriters = new Map<string, ControlStore>();
 const memoryWriters = new WeakMap<Database.Database, ControlStore>();
-
-/**
- * Applies owned-connection durability without converting an existing database.
- *
- * Incremental auto-vacuum must precede the first schema page. Existing authority
- * keeps its format; the authorized reset supplies fresh databases at cutover.
- *
- * @param sqlite Owned writable connection outside a transaction.
- */
-export function configureOwnedSqlite(sqlite: Database.Database): void {
-  if (sqlite.inTransaction) throw new Error('Database configuration requires no transaction.');
-  if (sqlite.pragma('page_count', { simple: true }) === 0) {
-    sqlite.pragma('auto_vacuum = INCREMENTAL');
-  }
-  sqlite.pragma('secure_delete = ON');
-  sqlite.pragma('journal_mode = WAL');
-  sqlite.pragma('synchronous = FULL');
-  sqlite.pragma('foreign_keys = ON');
-}
 
 /**
  * Returns the single process-local writer for an existing physical database.
@@ -415,7 +354,8 @@ class ControlStore implements CoreWriteControlStoreDecisionPort {
       }
 
       const changesBefore = input.isVerifiedNoWrite
-        ? ((this.sqlite.prepare('SELECT total_changes()').pluck().get() as number | undefined) ?? 0)
+        ? (drizzle(this.sqlite).get<{ readonly c: number }>(sql`SELECT total_changes() AS c`)?.c ??
+          0)
         : 0;
       handlerStarted = true;
       const result = apply(this.sqlite);
@@ -423,7 +363,8 @@ class ControlStore implements CoreWriteControlStoreDecisionPort {
 
       if (input.isVerifiedNoWrite?.(result)) {
         const changesAfter =
-          (this.sqlite.prepare('SELECT total_changes()').pluck().get() as number | undefined) ?? 0;
+          drizzle(this.sqlite).get<{ readonly c: number }>(sql`SELECT total_changes() AS c`)?.c ??
+          0;
         if (changesAfter === changesBefore) {
           this.sqlite.exec('ROLLBACK');
           finalizePreDecidingNotCommitted();

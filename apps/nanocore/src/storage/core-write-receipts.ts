@@ -1,4 +1,6 @@
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { StageCommitOutcome } from './core-write-decision-word.js';
 import type {
   CoreWriteFinalAckKind,
@@ -138,9 +140,9 @@ interface StoredReceiptMeta {
 
 function hasReceiptOwnerTable(sqlite: Database.Database, tableName: string): boolean {
   return (
-    sqlite
-      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
-      .get(tableName) !== undefined
+    drizzle(sqlite).get(
+      sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ${tableName}`
+    ) !== undefined
   );
 }
 
@@ -193,24 +195,20 @@ export function readDecidingReceiptRow(
     if (!hasReceiptOwnerTable(sqlite, 'lifecycle_original_commits')) {
       return null;
     }
-    const row = sqlite
-      .prepare(
-        `SELECT original_key AS originalKey, committed_state AS committedState,
-                intent_json AS intentJson, receipt_digest AS receiptDigest,
-                committed_at AS committedAt
-         FROM lifecycle_original_commits
-         WHERE original_key = ?
-         LIMIT 1`
-      )
-      .get(requestKey) as
-      | {
-          readonly originalKey: string;
-          readonly committedState: string;
-          readonly intentJson: string;
-          readonly receiptDigest: string;
-          readonly committedAt: string;
-        }
-      | undefined;
+    const row = drizzle(sqlite).get<{
+      readonly originalKey: string;
+      readonly committedState: string;
+      readonly intentJson: string;
+      readonly receiptDigest: string;
+      readonly committedAt: string;
+    }>(sql`
+      SELECT original_key AS originalKey, committed_state AS committedState,
+             intent_json AS intentJson, receipt_digest AS receiptDigest,
+             committed_at AS committedAt
+      FROM lifecycle_original_commits
+      WHERE original_key = ${requestKey}
+      LIMIT 1
+    `);
     if (!row) return null;
     const meta = parseReceiptMeta(row.intentJson);
     return {
@@ -231,27 +229,23 @@ export function readDecidingReceiptRow(
   if (!hasReceiptOwnerTable(sqlite, 'idempotency_requests')) {
     return null;
   }
-  const row = sqlite
-    .prepare(
-      `SELECT request_key AS requestKey, command_name AS commandName,
-              input_hash AS inputHash, response_kind AS responseKind,
-              response_json AS responseJson, created_at AS createdAt,
-              expires_at AS expiresAt
-       FROM idempotency_requests
-       WHERE request_key = ? AND command_name = ?
-       LIMIT 1`
-    )
-    .get(requestKey, CORE_WRITE_RECEIPT_COMMAND_NAME) as
-    | {
-        readonly requestKey: string;
-        readonly commandName: string;
-        readonly inputHash: string;
-        readonly responseKind: string;
-        readonly responseJson: string | null;
-        readonly createdAt: string;
-        readonly expiresAt: string | null;
-      }
-    | undefined;
+  const row = drizzle(sqlite).get<{
+    readonly requestKey: string;
+    readonly commandName: string;
+    readonly inputHash: string;
+    readonly responseKind: string;
+    readonly responseJson: string | null;
+    readonly createdAt: string;
+    readonly expiresAt: string | null;
+  }>(sql`
+    SELECT request_key AS requestKey, command_name AS commandName,
+           input_hash AS inputHash, response_kind AS responseKind,
+           response_json AS responseJson, created_at AS createdAt,
+           expires_at AS expiresAt
+    FROM idempotency_requests
+    WHERE request_key = ${requestKey} AND command_name = ${CORE_WRITE_RECEIPT_COMMAND_NAME}
+    LIMIT 1
+  `);
   if (!row) return null;
   const meta = parseReceiptMeta(row.responseJson);
   return {
@@ -327,45 +321,28 @@ export function recordDecidingReceiptInTx(
 
   if (input.ownerKind === 'nanohost-native-original-owner') {
     if (hasReceiptOwnerTable(sqlite, 'lifecycle_original_commits')) {
-      sqlite
-        .prepare(
-          `INSERT INTO lifecycle_original_commits (
-             original_key, owner_module, object_name, edge_id, request_id,
-             committed_state, intent_json, receipt_digest, committed_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      drizzle(sqlite).run(sql`
+        INSERT INTO lifecycle_original_commits (
+          original_key, owner_module, object_name, edge_id, request_id,
+          committed_state, intent_json, receipt_digest, committed_at
+        ) VALUES (
+          ${requestKey}, 'NanoHost', 'CoreWriteReceipt', NULL, ${input.originalKey.key},
+          ${input.disposition}, ${responseJson}, ${input.inputDigest}, ${input.observedAt}
         )
-        .run(
-          requestKey,
-          'NanoHost',
-          'CoreWriteReceipt',
-          null,
-          input.originalKey.key,
-          input.disposition,
-          responseJson,
-          input.inputDigest,
-          input.observedAt
-        );
+      `);
     }
   } else if (hasReceiptOwnerTable(sqlite, 'idempotency_requests')) {
-    sqlite
-      .prepare(
-        `INSERT INTO idempotency_requests (
-           request_key, command_name, request_id, scope_json, input_hash,
-           response_kind, response_id, response_json, created_at, expires_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    const scopeJson = JSON.stringify(input.originalKey);
+    drizzle(sqlite).run(sql`
+      INSERT INTO idempotency_requests (
+        request_key, command_name, request_id, scope_json, input_hash,
+        response_kind, response_id, response_json, created_at, expires_at
+      ) VALUES (
+        ${requestKey}, ${CORE_WRITE_RECEIPT_COMMAND_NAME}, ${input.originalKey.key}, ${scopeJson},
+        ${input.inputDigest}, ${input.disposition}, ${input.originalKey.key}, ${responseJson},
+        ${input.observedAt}, ${expiresAt}
       )
-      .run(
-        requestKey,
-        CORE_WRITE_RECEIPT_COMMAND_NAME,
-        input.originalKey.key,
-        JSON.stringify(input.originalKey),
-        input.inputDigest,
-        input.disposition,
-        input.originalKey.key,
-        responseJson,
-        input.observedAt,
-        expiresAt
-      );
+    `);
   }
 
   return {
@@ -394,48 +371,46 @@ export function pruneSettledDecidingReceiptsInTx(
 
   if (input.ownerKind === 'nanohost-native-original-owner') {
     if (!hasReceiptOwnerTable(sqlite, 'lifecycle_original_commits')) return 0;
-    const rows = sqlite
-      .prepare(
-        `SELECT original_key AS requestKey, intent_json AS intentJson
-         FROM lifecycle_original_commits
-         WHERE object_name = 'CoreWriteReceipt'
-         ORDER BY committed_at ASC
-         LIMIT ?`
-      )
-      .all(limit * 2) as Array<{ readonly requestKey: string; readonly intentJson: string }>;
+    const orm = drizzle(sqlite);
+    const rows = orm.all<{ readonly requestKey: string; readonly intentJson: string }>(sql`
+      SELECT original_key AS requestKey, intent_json AS intentJson
+      FROM lifecycle_original_commits
+      WHERE object_name = 'CoreWriteReceipt'
+      ORDER BY committed_at ASC
+      LIMIT ${limit * 2}
+    `);
     let deleted = 0;
-    const del = sqlite.prepare('DELETE FROM lifecycle_original_commits WHERE original_key = ?');
     for (const row of rows) {
       if (deleted >= limit) break;
       if (excluded.has(row.requestKey)) continue;
       const meta = parseReceiptMeta(row.intentJson);
       if (meta.expiresAt && meta.expiresAt <= input.nowIso) {
-        deleted += del.run(row.requestKey).changes;
+        deleted += orm.run(
+          sql`DELETE FROM lifecycle_original_commits WHERE original_key = ${row.requestKey}`
+        ).changes;
       }
     }
     return deleted;
   }
 
   if (!hasReceiptOwnerTable(sqlite, 'idempotency_requests')) return 0;
-  const rows = sqlite
-    .prepare(
-      `SELECT request_key AS requestKey
-       FROM idempotency_requests
-       WHERE command_name = ? AND expires_at IS NOT NULL AND expires_at <= ?
-       ORDER BY expires_at ASC
-       LIMIT ?`
-    )
-    .all(CORE_WRITE_RECEIPT_COMMAND_NAME, input.nowIso, limit * 2) as Array<{
-    readonly requestKey: string;
-  }>;
+  const orm = drizzle(sqlite);
+  const rows = orm.all<{ readonly requestKey: string }>(sql`
+    SELECT request_key AS requestKey
+    FROM idempotency_requests
+    WHERE command_name = ${CORE_WRITE_RECEIPT_COMMAND_NAME}
+      AND expires_at IS NOT NULL
+      AND expires_at <= ${input.nowIso}
+    ORDER BY expires_at ASC
+    LIMIT ${limit * 2}
+  `);
   let deleted = 0;
-  const del = sqlite.prepare(
-    'DELETE FROM idempotency_requests WHERE request_key = ? AND command_name = ?'
-  );
   for (const row of rows) {
     if (deleted >= limit) break;
     if (excluded.has(row.requestKey)) continue;
-    deleted += del.run(row.requestKey, CORE_WRITE_RECEIPT_COMMAND_NAME).changes;
+    deleted += orm.run(
+      sql`DELETE FROM idempotency_requests WHERE request_key = ${row.requestKey} AND command_name = ${CORE_WRITE_RECEIPT_COMMAND_NAME}`
+    ).changes;
   }
   return deleted;
 }

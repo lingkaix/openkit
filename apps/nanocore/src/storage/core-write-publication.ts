@@ -100,3 +100,17 @@ export interface TargetPublicationBarrier {
    */
   isOriginalConnectionCurrent(expected: HostTenureBinding): boolean;
 }
+
+let defaultRevokeConnectionCommands: ((connectionId: string) => number) | null = null;
+
+/** Registers the Database-owned connection-command revocation callback without creating a Hosts->Database cycle. */
+export function registerDefaultRevokeConnectionCommands(
+  revoke: (connectionId: string) => number
+): void {
+  defaultRevokeConnectionCommands = revoke;
+}
+
+/** Returns the registered connection-command revocation callback, if any. */
+export function getDefaultRevokeConnectionCommands(): ((connectionId: string) => number) | null {
+  return defaultRevokeConnectionCommands;
+}

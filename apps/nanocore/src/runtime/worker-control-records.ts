@@ -25,11 +25,11 @@ import type Database from 'better-sqlite3';
 import { OperationError } from '../operation-error.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import type { StorageResult } from '../storage/core-write-ports.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import { readNanoHostRecoveryLease } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
-import type { StorageResult } from '../storage/storage-owner.js';
 import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import {
   appendWorkObservation,

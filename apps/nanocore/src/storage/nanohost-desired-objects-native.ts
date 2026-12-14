@@ -19,7 +19,7 @@ import {
   NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS,
 } from '@openkit/worker-protocol';
 import type Database from 'better-sqlite3';
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import { assertControlProductWriter } from './control-product-writer.js';
@@ -1159,14 +1159,13 @@ function pruneUnreferencedObjectBlobs(
     }
   }
   if (candidateDigests.size === 0) return;
-  const checkStmt = sqlite.prepare(
-    `SELECT 1 FROM host_desired_objects
-     WHERE forgotten_at IS NULL
-       AND json_extract(spec_json, '$.dockerfileDigest') = ?
-     LIMIT 1`
-  );
   for (const digest of candidateDigests) {
-    const stillReferenced = checkStmt.get(digest);
+    const stillReferenced = orm.get(sql`
+      SELECT 1 FROM host_desired_objects
+      WHERE forgotten_at IS NULL
+        AND json_extract(spec_json, '$.dockerfileDigest') = ${digest}
+      LIMIT 1
+    `);
     if (!stillReferenced) {
       orm.delete(hostObjectBlobs).where(eq(hostObjectBlobs.digest, digest)).run();
     }
@@ -3283,16 +3282,17 @@ export function readbackHostDesiredObjectByOriginalKey(
       reason: 'worker-alive',
     };
   }
-  const revRow = sqlite
-    .prepare('SELECT revision FROM host_desired_revisions WHERE target_id = ?')
-    .get(targetId) as { revision: number } | undefined;
+  const orm = drizzle(sqlite);
+  const revRow = orm.get<{ revision: number }>(
+    sql`SELECT revision FROM host_desired_revisions WHERE target_id = ${targetId}`
+  );
   if (revRow && revRow.revision > 0) {
-    const stats = sqlite
-      .prepare(
-        'SELECT COUNT(*) AS count, MAX(desired_revision) AS maxRev FROM host_desired_objects WHERE target_id = ?'
-      )
-      .get(targetId) as { count: number; maxRev: number | null };
-    if (stats.count === 0 || stats.maxRev === null || stats.maxRev < revRow.revision) {
+    const stats = orm.get<{ count: number; maxRev: number | null }>(sql`
+      SELECT COUNT(*) AS count, MAX(desired_revision) AS maxRev
+      FROM host_desired_objects
+      WHERE target_id = ${targetId}
+    `);
+    if (!stats || stats.count === 0 || stats.maxRev === null || stats.maxRev < revRow.revision) {
       return {
         kind: 'still-unknown',
         originalKey,
@@ -3344,25 +3344,21 @@ export function readbackHostDesiredSyncByOriginalKey(
     return undefined;
   })();
 
-  const revRow = sqlite
-    .prepare(
-      `SELECT revision,
-              last_sync_epoch AS lastSyncEpoch,
-              last_sync_generation AS lastSyncGeneration,
-              last_sync_seq AS lastSyncSeq,
-              last_sync_digest AS lastSyncDigest
-       FROM host_desired_revisions
-       WHERE target_id = ?`
-    )
-    .get(targetId) as
-    | {
-        revision: number;
-        lastSyncEpoch: string | null;
-        lastSyncGeneration: number | null;
-        lastSyncSeq: number | null;
-        lastSyncDigest: string | null;
-      }
-    | undefined;
+  const revRow = drizzle(sqlite).get<{
+    revision: number;
+    lastSyncEpoch: string | null;
+    lastSyncGeneration: number | null;
+    lastSyncSeq: number | null;
+    lastSyncDigest: string | null;
+  }>(sql`
+    SELECT revision,
+           last_sync_epoch AS lastSyncEpoch,
+           last_sync_generation AS lastSyncGeneration,
+           last_sync_seq AS lastSyncSeq,
+           last_sync_digest AS lastSyncDigest
+    FROM host_desired_revisions
+    WHERE target_id = ${targetId}
+  `);
 
   if (
     revRow &&

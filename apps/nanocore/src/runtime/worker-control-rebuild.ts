@@ -9,11 +9,11 @@ import type {
 import type Database from 'better-sqlite3';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
+import type { StorageResult } from '../storage/core-write-ports.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
 import { readNanoHostRecoveryLease } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
-import type { StorageResult } from '../storage/storage-owner.js';
 import { AgentEnvironmentSnapshotReadError } from '../storage/workspace-file-records.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import type { NanoHostExecutionAttemptRecord } from './nanohost-attempt-records.js';

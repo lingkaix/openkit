@@ -14,10 +14,13 @@ import type { AcceptedWorkerFinalStatus } from '../runtime/worker-control-final-
 import type { WorkerImageSettlement } from '../runtime/worker-image-settlements.js';
 import type { WorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
 import type { VerifiedWorkspaceCapture } from '../runtime/workspace-reconciliation-read.js';
-import type { NanoHostCaptureGateInput } from './control-store-worker-protocol.js';
-import type { OpeningGeneration, ReaderGeneration } from './core-write-lifecycle.js';
-import type { CoreWriteOriginalKey } from './core-write-original-key.js';
-import type { AbsoluteMonotonicDeadline } from './core-write-time.js';
+import type {
+  AbsoluteMonotonicDeadline,
+  CoreWriteOriginalKey,
+  NanoHostCaptureGateInput,
+  OpeningGeneration,
+  ReaderGeneration,
+} from './core-write-ports.js';
 import type { readDurableOriginalCommitByRequestId } from './lifecycle-commit-p03.js';
 import type {
   readNanoHostDesiredSet,

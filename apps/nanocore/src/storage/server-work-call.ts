@@ -14,6 +14,7 @@ import { ControlCapabilityCommandInputSchema } from './control-store-capability.
 import { presentControlFacts } from './control-store-input.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
+import type { StorageResult } from './core-write-ports.js';
 import { publishServerWorkCommand } from './server-work-command.js';
 import {
   isServerWorkPublished,
@@ -28,7 +29,6 @@ import type {
   ServerWorkReceipt,
   ServerWorkStore,
 } from './server-work-port.js';
-import type { StorageResult } from './storage-owner.js';
 
 type PublishCommandInput = Parameters<typeof publishServerWorkCommand<ServerCallAdmission>>[0];
 type AppliedCallReceipt = Extract<

@@ -1026,26 +1026,22 @@ export function readbackNativeSandboxAllocationByCreateKey(
     readonly sandboxBindingRef?: string | undefined;
   }
 ): NativeSandboxAllocationReadbackResult {
-  const row = sqlite
-    .prepare(
-      `SELECT sandbox_runtime_id AS sandboxRuntimeId,
-              sandbox_binding_ref AS sandboxBindingRef,
-              lifecycle_state AS lifecycleState,
-              runtime_target_id AS runtimeTargetId,
-              origin_physical_epoch AS originPhysicalEpoch
-       FROM sandbox_runtime_records
-       WHERE create_request_id = ?
-       LIMIT 1`
-    )
-    .get(createRequestId) as
-    | {
-        readonly sandboxRuntimeId: string;
-        readonly sandboxBindingRef: string;
-        readonly lifecycleState: string;
-        readonly runtimeTargetId: string;
-        readonly originPhysicalEpoch: string;
-      }
-    | undefined;
+  const row = drizzle(sqlite).get<{
+    readonly sandboxRuntimeId: string;
+    readonly sandboxBindingRef: string;
+    readonly lifecycleState: string;
+    readonly runtimeTargetId: string;
+    readonly originPhysicalEpoch: string;
+  }>(sql`
+    SELECT sandbox_runtime_id AS sandboxRuntimeId,
+           sandbox_binding_ref AS sandboxBindingRef,
+           lifecycle_state AS lifecycleState,
+           runtime_target_id AS runtimeTargetId,
+           origin_physical_epoch AS originPhysicalEpoch
+    FROM sandbox_runtime_records
+    WHERE create_request_id = ${createRequestId}
+    LIMIT 1
+  `);
   if (!row) {
     return { state: 'absent' };
   }

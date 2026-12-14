@@ -20,20 +20,20 @@ import {
   NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
 } from '@openkit/worker-protocol';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import type {
+  CoreWriteClassifiedOutcome,
+  CoreWriteOriginalKey,
+  HostTenureBinding,
+} from '../storage/core-write-ports.js';
 import {
+  type AbsoluteMonotonicDeadline,
+  deadlineFromTimeoutMs,
   freezeCoreWriteCommand,
   freezeEntry,
   freezePlainEntryValue,
   projectFrozenCommandPayloadCopy,
-} from '../storage/core-write-command.js';
-import type { CoreWriteOriginalKey } from '../storage/core-write-original-key.js';
-import type { CoreWriteClassifiedOutcome } from '../storage/core-write-outcomes.js';
-import type { HostTenureBinding } from '../storage/core-write-tenure.js';
-import {
-  type AbsoluteMonotonicDeadline,
-  deadlineFromTimeoutMs,
   remainingTimeMs,
-} from '../storage/core-write-time.js';
+} from '../storage/core-write-ports.js';
 import {
   type ControlNanoHostDesiredObjectsInput,
   type ControlNanoHostDesiredObjectsResult,

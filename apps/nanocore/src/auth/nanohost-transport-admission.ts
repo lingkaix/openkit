@@ -12,15 +12,8 @@ import {
   recordNanoHostRuntimeTargetConnectionClose,
 } from '../runtime/nanohost-runtime-target.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import {
-  type CoreWriteClassifiedOutcome,
-  projectOutcomeForRoute,
-} from '../storage/core-write-outcomes.js';
-import type {
-  ExactCloseIdentity,
-  TargetPublicationToken,
-} from '../storage/core-write-publication.js';
-import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
+import type { ExactCloseIdentity, StorageResult } from '../storage/core-write-ports.js';
+import { deadlineFromTimeoutMs, projectOutcomeForRoute } from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   type AdmittedNanoHostTransportStorage,
@@ -28,8 +21,11 @@ import {
   resolveTargetPublicationBarrier,
   transitionAdmittedNanoHostRuntimeTarget,
 } from '../storage/nanohost-transport-owner.js';
-import type { StorageResult } from '../storage/storage-owner.js';
 import type { AuthVariables } from './middleware.js';
+import {
+  createAdmissionPublicationTracker,
+  mapTransportAdmissionProjection,
+} from './nanohost-transport-helpers.js';
 import transportRevision from './nanohost-transport-revision.json' with { type: 'json' };
 import type { NanoHostTransportSessionAuthority } from './nanohost-transport-session.js';
 import {
@@ -163,26 +159,7 @@ export async function admitNativeNanoHostTransportConnection(
 ): Promise<AdmitNanoHostTransportConnectionResult> {
   const { owner, v2 } = storage;
   const barrier = resolveTargetPublicationBarrier(storage);
-  let activeOwnAllocToken: TargetPublicationToken | undefined;
-  let activeOwnAllocCleanup: (() => void) | undefined;
-  const releaseOwnAllocToken = (generation: number) => {
-    activeOwnAllocCleanup?.();
-    activeOwnAllocCleanup = undefined;
-    const token = activeOwnAllocToken;
-    activeOwnAllocToken = undefined;
-    if (token && barrier) {
-      barrier.completePublication(token, generation);
-    }
-  };
-  const waitBeforeNativeRead = async () => {
-    if (activeOwnAllocToken) return;
-    if (!barrier || !barrier.hasActivePublication()) return;
-    const waited = await barrier.awaitAnyActivePublication(
-      deadlineFromTimeoutMs(ADMISSION_READ_TIMEOUT_MS),
-      input.signal
-    );
-    if (waited.state !== 'published') throw new NanoHostTransportStorageUnavailable();
-  };
+  const tracker = createAdmissionPublicationTracker(barrier, input.signal);
   const transition = async (
     target: Parameters<typeof transitionAdmittedNanoHostRuntimeTarget>[1],
     closeIdentity?: ExactCloseIdentity
@@ -200,7 +177,10 @@ export async function admitNativeNanoHostTransportConnection(
     return await admitTransportConnection(
       {
         async verify(secret, options) {
-          await waitBeforeNativeRead();
+          await tracker.waitBeforeNativeRead(
+            ADMISSION_READ_TIMEOUT_MS,
+            () => new NanoHostTransportStorageUnavailable()
+          );
           const request = requireNativeResult(
             owner.read((sqlite) =>
               prepareNanoHostTransportVerification({ sqlite }, secret, options)
@@ -236,7 +216,10 @@ export async function admitNativeNanoHostTransportConnection(
               ? token
               : null;
           }
-          await waitBeforeNativeRead();
+          await tracker.waitBeforeNativeRead(
+            ADMISSION_READ_TIMEOUT_MS,
+            () => new NanoHostTransportStorageUnavailable()
+          );
           return requireNativeResult(
             owner.read((sqlite) => readCurrentTransportToken({ sqlite }, tokenId, now))
           );
@@ -257,17 +240,17 @@ export async function admitNativeNanoHostTransportConnection(
             occurrenceKey,
             'allocating'
           );
-          activeOwnAllocToken = allocToken;
+          tracker.setActiveToken(allocToken);
           const onConnectionClose = () => {
-            releaseOwnAllocToken(0);
+            tracker.releaseOwnAllocToken(0);
           };
           if (connection.closed || connection.destroyed) {
-            releaseOwnAllocToken(0);
+            tracker.releaseOwnAllocToken(0);
           } else {
             connection.once('close', onConnectionClose);
-            activeOwnAllocCleanup = () => {
+            tracker.setActiveCleanup(() => {
               connection.off('close', onConnectionClose);
-            };
+            });
           }
           try {
             const allocated = await owner.allocateTransportConnection(
@@ -279,10 +262,10 @@ export async function admitNativeNanoHostTransportConnection(
               target: allocated.target,
               occurrenceKey,
               finishAllocationPublication: () => {
-                releaseOwnAllocToken(allocated.target.connectionGeneration);
+                tracker.releaseOwnAllocToken(allocated.target.connectionGeneration);
               },
               closeDisconnected: async (authoritativeGeneration, closeIdentity) => {
-                releaseOwnAllocToken(allocated.target.connectionGeneration);
+                tracker.releaseOwnAllocToken(allocated.target.connectionGeneration);
                 const identity: ExactCloseIdentity = closeIdentity ?? {
                   originalOccurrenceKey: `close-disconnected:${occurrenceKey}`,
                   closedGeneration: allocated.target.connectionGeneration,
@@ -332,21 +315,12 @@ export async function admitNativeNanoHostTransportConnection(
               },
             };
           } catch (err) {
-            activeOwnAllocCleanup?.();
-            activeOwnAllocCleanup = undefined;
-            const failedToken = activeOwnAllocToken;
-            activeOwnAllocToken = undefined;
-            if (failedToken && barrier) {
-              barrier.markPublicationLost(
-                failedToken,
-                err instanceof Error ? err.message : 'allocate_failed'
-              );
-            }
+            tracker.failOwnAllocToken(err instanceof Error ? err.message : 'allocate_failed');
             throw err;
           }
         },
         async close(target, closeIdentity) {
-          releaseOwnAllocToken(target.closedGeneration);
+          tracker.releaseOwnAllocToken(target.closedGeneration);
           const identity: ExactCloseIdentity = closeIdentity ?? {
             originalOccurrenceKey: `session-close:${target.targetId}:${target.closedGeneration}:${randomUUID()}`,
             closedGeneration: target.closedGeneration,
@@ -371,45 +345,19 @@ export async function admitNativeNanoHostTransportConnection(
       input
     );
   } catch (error) {
-    releaseOwnAllocToken(0);
+    tracker.releaseOwnAllocToken(0);
     if (error instanceof NanoHostClassifiedWriteError) {
-      return mapClassifiedAdmissionOutcome(error.outcome);
+      const projection = projectOutcomeForRoute('transport-admission', error.outcome, {
+        headersSent: false,
+        streamClosed: false,
+        destroyed: false,
+      });
+      return mapTransportAdmissionProjection(error.outcome, projection);
     }
     // A missing read, refused epoch or unknown owner commit cannot admit the physical connection.
     return { ok: false, reason: 'storage_unavailable' };
   } finally {
-    releaseOwnAllocToken(0);
-  }
-}
-
-/** Projects a classified storage write outcome into the closed admission failure union (D1-W9, A12). */
-function mapClassifiedAdmissionOutcome(
-  outcome: CoreWriteClassifiedOutcome
-): AdmitNanoHostTransportConnectionFailure {
-  const projection = projectOutcomeForRoute('transport-admission', outcome, {
-    headersSent: false,
-    streamClosed: false,
-    destroyed: false,
-  });
-  switch (projection.outcomeClass) {
-    case 'temporary':
-      return { ok: false, reason: 'storage_unavailable' };
-    case 'refused': {
-      const code = outcome.outcomeClass === 'refused' ? outcome.domainCode : '';
-      if (code === 'unauthorized' || code === 'nanohost_transport_admission_unauthorized') {
-        return { ok: false, reason: 'unauthorized' };
-      }
-      if (code === 'nanohost_protocol_mismatch') {
-        return { ok: false, reason: 'nanohost_protocol_mismatch' };
-      }
-      return { ok: false, reason: 'rejected' };
-    }
-    case 'unknown':
-      return { ok: false, reason: 'storage_unavailable' };
-    default: {
-      const exhaustive: never = projection.outcomeClass;
-      throw new Error(`Unhandled transport-admission outcome class: ${String(exhaustive)}`);
-    }
+    tracker.releaseOwnAllocToken(0);
   }
 }
 

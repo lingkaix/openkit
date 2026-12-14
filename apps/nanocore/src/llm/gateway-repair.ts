@@ -7,7 +7,7 @@ import type {
   RepairCallOutcome,
   RepairCallReservation,
 } from '../storage/control-kernel-port.js';
-import type { StorageResult } from '../storage/storage-owner.js';
+import type { StorageResult } from '../storage/core-write-ports.js';
 import type { LLMGatewayTransportContext } from './provider-dispatcher.js';
 
 type RepairTransport = Required<

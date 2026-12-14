@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { canonicalJsonText, isEntityId, SandboxPhysicalStopResultSchema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { HostSandboxObjectSpecSchema } from '@openkit/worker-protocol';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import {
@@ -41,11 +41,12 @@ import {
   RetirementInspectionIntentSchema,
   RetirementInspectionReceiptSchema,
 } from './core-journal-codecs.js';
-import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
 import type {
+  CoreWriteOriginalKey,
+  CoreWriteReadbackEvidence,
   DesiredAllocationTransition,
   DesiredStepTransition,
-} from './desired-object-decide.js';
+} from './core-write-ports.js';
 import {
   applyNanoHostDesiredObjectsMutation,
   doesRetainedExactStopCoverSandboxRequest,
@@ -896,9 +897,9 @@ export function readCoreSandboxAllocationByCreateKey(
   if (!hasControlExecution(db, executionId)) return null;
   const root = readExecutionJournalRoot(db, { owner: { kind: 'server' }, executionId });
   if (root.definitionVersion !== CORE_SANDBOX_ALLOCATION_EXECUTION_DEFINITION) return null;
-  const stepRow = db.sqlite
-    .prepare('SELECT step_id FROM control_execution_steps WHERE execution_id = ? LIMIT 1')
-    .get(executionId) as { step_id: string } | undefined;
+  const stepRow = drizzle(db.sqlite).get<{ step_id: string }>(
+    sql`SELECT step_id FROM control_execution_steps WHERE execution_id = ${executionId} LIMIT 1`
+  );
   if (!stepRow) return null;
   const step = readExecutionJournalInvocation(db, {
     execution: { owner: { kind: 'server' }, executionId },

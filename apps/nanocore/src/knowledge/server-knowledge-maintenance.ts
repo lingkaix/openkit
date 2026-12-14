@@ -26,6 +26,7 @@ import {
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { ControlKnowledgeAdmissionInputSchema } from '../storage/control-store-admission-codecs.js';
 import { frameControlScalarText } from '../storage/control-store-input.js';
+import type { StorageResult } from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   requireAppliedServerWork,
@@ -33,7 +34,6 @@ import {
   settleStagedServerWorkCommand,
   withServerWorkProducer,
 } from '../storage/server-work-command.js';
-import type { StorageResult } from '../storage/storage-owner.js';
 import { KnowledgeNotebook, NotebookError } from './notebook.js';
 import {
   createNotebookAgentEditing,

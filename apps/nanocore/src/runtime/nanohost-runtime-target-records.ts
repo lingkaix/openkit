@@ -6,7 +6,7 @@ import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
 import { isEntityId, verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import type { CoreMode } from '../config/mode.js';
-import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
+import type { NanoHostCoreReads } from '../storage/core-write-ports.js';
 import type { AsyncReadResult } from '../storage/core-write-reads.js';
 import {
   commitInSingleFileTransaction,

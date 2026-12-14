@@ -1,10 +1,9 @@
-import { lstatSync } from 'node:fs';
+import { lstat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import Database from 'better-sqlite3';
 import type {
   CoreWriteReadWorkerReply,
   CoreWriteReadWorkerRequest,
@@ -506,13 +505,66 @@ export class CoreWriteC1TestSeamController implements CoreWriteTestSeams {
     dbPath: string,
     mode: SqliteExternalLockMode = 'immediate'
   ): Promise<SqliteExternalLockHandle> {
-    const sqlite = new Database(dbPath);
-    try {
-      sqlite.exec(mode === 'exclusive' ? 'BEGIN EXCLUSIVE' : 'BEGIN IMMEDIATE');
-    } catch (error) {
-      sqlite.close();
-      throw error;
-    }
+    const workerScript = [
+      "const { parentPort, workerData } = require('node:worker_threads');",
+      "const { createRequire } = require('node:module');",
+      'const req = createRequire(workerData.resolveFrom);',
+      "const Database = req('better-sqlite3');",
+      'const sqlite = new Database(workerData.dbPath);',
+      'try {',
+      "  sqlite.exec(workerData.mode === 'exclusive' ? 'BEGIN EXCLUSIVE' : 'BEGIN IMMEDIATE');",
+      '  parentPort.postMessage({ ok: true });',
+      '} catch (error) {',
+      '  try { sqlite.close(); } catch {}',
+      "  parentPort.postMessage({ ok: false, message: error instanceof Error ? error.message : String(error), code: error && typeof error === 'object' ? error.code : undefined });",
+      '  process.exit(0);',
+      '}',
+      "parentPort.on('message', (msg) => {",
+      "  if (msg === 'release') {",
+      "    try { if (sqlite.inTransaction) sqlite.exec('ROLLBACK'); } finally { try { if (sqlite.open) sqlite.close(); } catch {} process.exit(0); }",
+      '  }',
+      '});',
+    ].join('\n');
+    const worker = new Worker(workerScript, {
+      eval: true,
+      workerData: { dbPath, mode, resolveFrom: import.meta.url },
+    });
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const onMessage = (msg: { ok: boolean; message?: string; code?: string }) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (msg.ok) {
+          resolve();
+        } else {
+          const err = new Error(msg.message ?? 'Failed to acquire external SQLite lock.');
+          if (msg.code) (err as Error & { code?: string }).code = msg.code;
+          void worker.terminate();
+          reject(err);
+        }
+      };
+      const onError = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      };
+      const onExit = (code: number) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error(`SQLite lock worker exited before acquiring lock (${code}).`));
+      };
+      const cleanup = () => {
+        worker.off('message', onMessage);
+        worker.off('error', onError);
+        worker.off('exit', onExit);
+      };
+      worker.on('message', onMessage);
+      worker.on('error', onError);
+      worker.on('exit', onExit);
+    });
     let released = false;
     const handle: SqliteExternalLockHandle = {
       dbPath,
@@ -522,10 +574,11 @@ export class CoreWriteC1TestSeamController implements CoreWriteTestSeams {
         released = true;
         this.activeSqliteLocks.delete(handle);
         try {
-          if (sqlite.inTransaction) sqlite.exec('ROLLBACK');
-        } finally {
-          if (sqlite.open) sqlite.close();
+          worker.postMessage('release');
+        } catch {
+          void worker.terminate();
         }
+        worker.unref();
       },
     };
     this.activeSqliteLocks.add(handle);
@@ -760,7 +813,7 @@ export class CoreWriteC1ReadWorkerClient {
     }
     let identity = opening.identity;
     if (!identity) {
-      const stat = lstatSync(opening.path, { bigint: true, throwIfNoEntry: false });
+      const stat = await lstat(opening.path, { bigint: true }).catch(() => undefined);
       if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) {
         return {
           ok: false,

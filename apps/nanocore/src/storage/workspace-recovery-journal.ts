@@ -33,7 +33,7 @@ import {
 import type { FileStorageAdmission } from './artifacts/file-admission.js';
 import { reserveCanonicalFileWrite } from './canonical-write-capacity.js';
 import { configuredFileStorageAdmission } from './configured-file-admission.js';
-import { configureOwnedSqlite } from './control-store.js';
+import { configureOwnedSqlite } from './control-store-config.js';
 import { commandInputHash } from './control-store-input.js';
 import {
   closeWorkspaceProductReadHandles,

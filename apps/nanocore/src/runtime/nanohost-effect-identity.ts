@@ -5,12 +5,14 @@ import { sha256Hex } from '@openkit/protocol/digest';
 import { commandInputHash } from '../storage/control-store-input.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 
+export const NANOHOST_SANDBOX_DELETE_OPERATION = 'sandbox.delete' as const;
+
 /** Standing Sandbox lifecycle operations owned by the `sandbox` object (compare.md Correction 1). */
 export const NANOHOST_SANDBOX_OBJECT_OPERATIONS = [
   'sandbox.create',
   'bridge.open',
   'bridge.close',
-  'sandbox.delete',
+  NANOHOST_SANDBOX_DELETE_OPERATION,
 ] as const;
 
 export type NanoHostSandboxObjectOperation = (typeof NANOHOST_SANDBOX_OBJECT_OPERATIONS)[number];

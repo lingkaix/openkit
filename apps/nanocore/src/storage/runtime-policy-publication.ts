@@ -10,15 +10,16 @@ import { sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
+import type { CoreWriteOriginalKey } from './core-write-ports.js';
 import {
+  type AbsoluteMonotonicDeadline,
   type DecisionCellRef,
+  hasRemainingTime,
   readDecisionWord,
   type StageCommitOutcome,
   sealDecisionFinal,
   tryWorkerDecide,
-} from './core-write-decision-word.js';
-import type { CoreWriteOriginalKey } from './core-write-original-key.js';
-import { type AbsoluteMonotonicDeadline, hasRemainingTime } from './core-write-time.js';
+} from './core-write-ports.js';
 
 /** Loaded authority content only; unrelated snapshot versions and preferences supply no lifetime. */
 export const RuntimePolicyIdentitySchema = z

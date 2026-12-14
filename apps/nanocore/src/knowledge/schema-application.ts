@@ -36,7 +36,7 @@ import {
   getCommandRequestRecordFromDb,
   prepareControlCommandRequestStatement,
 } from '../storage/command-request-records.js';
-import { CONTROL_STORE_BUDGET } from '../storage/control-store.js';
+import { CONTROL_STORE_BUDGET } from '../storage/control-store-config.js';
 import {
   controlKnowledgeHeadStatements,
   readControlKnowledgeHead,

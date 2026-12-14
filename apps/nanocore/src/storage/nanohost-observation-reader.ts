@@ -1,14 +1,12 @@
 import type Database from 'better-sqlite3';
-import type { CoreWriteOwnerRef } from './core-write-command.js';
-import type { OpeningGeneration } from './core-write-lifecycle.js';
+import type { CoreWriteOwnerRef, OpeningGeneration, StorageResult } from './core-write-ports.js';
+import { type AbsoluteMonotonicDeadline, deadlineFromTimeoutMs } from './core-write-ports.js';
 import type {
   AsyncReadResult,
   BoundedSnapshotReader,
   CoreWriteReadQueryMap,
   CoreWriteReadQueryName,
 } from './core-write-reads.js';
-import { type AbsoluteMonotonicDeadline, deadlineFromTimeoutMs } from './core-write-time.js';
-import type { StorageResult } from './storage-owner.js';
 
 const DEFAULT_SNAPSHOT_READ_TIMEOUT_MS = 10_000;
 

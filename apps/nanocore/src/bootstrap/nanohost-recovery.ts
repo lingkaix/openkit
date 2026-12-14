@@ -32,6 +32,7 @@ import { ControlProductPreconditionError } from '../storage/control-store-produc
 import type { NanoHostOwnerBinding } from '../storage/control-store-worker-client.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import type { NanoHostFinalCloseDecision } from '../storage/core-journal-native.js';
+import type { StorageResult } from '../storage/core-write-ports.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import type {
   NanoHostCleanupOccurrence,
@@ -52,7 +53,6 @@ import {
   readUnenqueuedNanoHostCleanup,
   readVerifiedStopCompleteDelete,
 } from '../storage/nanohost-recovery-native.js';
-import type { StorageResult } from '../storage/storage-owner.js';
 
 type RecoveryWriteResult = Awaited<ReturnType<AdmittedNanoHostAttemptRecovery['commit']>>;
 type PhysicalTransition = Extract<NanoHostRecoveryMutation, { kind: 'transition' }>;

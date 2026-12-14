@@ -29,11 +29,11 @@ import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
+import type { StorageResult } from '../storage/core-write-ports.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import type { CapabilityCallFamily } from '../storage/schema/index.js';
 import { serverWorkUnavailable } from '../storage/server-work-command.js';
 import { serverWorkProductScope } from '../storage/server-work-product-reads.js';
-import type { StorageResult } from '../storage/storage-owner.js';
 
 import {
   assertWorkspaceCapabilityActor,

@@ -1,7 +1,8 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
-import { z } from 'zod';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { NanoHostTransportTokenRow } from '../auth/nanohost-transport-codecs.js';
 import { readNanoHostTransportTokenRecord } from '../auth/nanohost-transport-codecs.js';
 import {
@@ -10,10 +11,7 @@ import {
 } from '../auth/nanohost-transport-token-store.js';
 import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
 import { isRc2SandboxIngressSealed } from '../runtime/nanohost-harness-records.js';
-import {
-  getNanoHostRuntimeTarget,
-  requireStoredNanoHostPhysicalEpoch,
-} from '../runtime/nanohost-runtime-target-records.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   getWorkerBackendSession,
   getWorkerBackendSessionByPackage,
@@ -29,13 +27,22 @@ import {
   type VerifiedWorkspaceCapture,
   verifyWorkspaceCaptureAtGateInDb,
 } from '../runtime/workspace-reconciliation-read.js';
-import type { NanoHostCoreReads } from './control-kernel-port.js';
-import { controlStoreDriverFailure } from './control-store.js';
+import { controlStoreDriverFailure } from './control-store-config.js';
 import { openControlStoreProductReadHandle } from './control-store-product-records.js';
-import type { NanoHostCaptureGateInput } from './control-store-worker-protocol.js';
-import { readbackCoreJournalByOriginalKey } from './core-journal-native.js';
-import type { OpeningGeneration, ReaderGeneration } from './core-write-lifecycle.js';
-import type { CoreWriteOriginalKey, CoreWriteReadbackEvidence } from './core-write-original-key.js';
+import { readbackCoreJournalByOriginalKey } from './core-journal-readback.js';
+import type {
+  CoreWriteOriginalKey,
+  CoreWriteReadbackEvidence,
+  CurrentHostReadyFacts,
+  NanoHostCaptureGateInput,
+  OpeningGeneration,
+  ReaderGeneration,
+} from './core-write-ports.js';
+import {
+  clampRemainingMs,
+  hasRemainingTime,
+  readDecidingReceiptAsEvidence,
+} from './core-write-ports.js';
 import type {
   AsyncReadResult,
   BoundedSnapshotReadRequest,
@@ -44,9 +51,6 @@ import type {
   CoreWriteReadQueryName,
   SandboxRuntimeSnapshotRow,
 } from './core-write-reads.js';
-import { readDecidingReceiptAsEvidence } from './core-write-receipts.js';
-import type { CurrentHostReadyFacts } from './core-write-tenure.js';
-import { clampRemainingMs, hasRemainingTime } from './core-write-time.js';
 import { bindWorkspaceSqlite } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
 import {
@@ -66,17 +70,6 @@ import {
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
 } from './nanohost-epoch-invalidation-native.js';
-import type { StorageResult } from './storage-owner.js';
-
-const bindingRef = z.string().min(1);
-const pageLimit = z.number().int().min(1).max(128);
-const resident = z.object({
-  binding: bindingRef,
-  origin: z.string().transform(requireStoredNanoHostPhysicalEpoch),
-  target: z.string().min(1),
-  drain: z.enum(['accepting', 'draining']),
-  refusalDrained: z.union([z.literal(0), z.literal(1)]).transform((value) => value === 1),
-});
 
 /** Verified physical opening descriptor bound to a bounded off-Main snapshot reader (W6). */
 export interface VerifiedReadOpening {
@@ -101,9 +94,9 @@ export function readCurrentHostReadyFactsFromNative(
     targetId !== undefined
       ? getNanoHostRuntimeTarget({ sqlite: nativeSqlite }, targetId)
       : (() => {
-          const single = nativeSqlite
-            .prepare('SELECT target_id AS targetId FROM nanohost_runtime_targets LIMIT 2')
-            .all() as { targetId: string }[];
+          const single = drizzle(nativeSqlite).all<{ targetId: string }>(
+            sql`SELECT target_id AS targetId FROM nanohost_runtime_targets LIMIT 2`
+          );
           if (single.length !== 1) return null;
           return getNanoHostRuntimeTarget({ sqlite: nativeSqlite }, single[0]!.targetId);
         })();
@@ -405,9 +398,9 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
             request.params as CoreWriteReadQueryMap['nanohost.runtime-target']['params'];
           let targetId = params.targetId;
           if (!targetId) {
-            const single = sqlite
-              .prepare('SELECT target_id AS targetId FROM nanohost_runtime_targets LIMIT 2')
-              .all() as { targetId: string }[];
+            const single = drizzle(sqlite).all<{ targetId: string }>(
+              sql`SELECT target_id AS targetId FROM nanohost_runtime_targets LIMIT 2`
+            );
             if (single.length === 0)
               return valueResult(null) as AsyncReadResult<
                 CoreWriteReadQueryMap[QueryName]['result']
@@ -436,27 +429,25 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
             >;
           }
           if (params.mode === 'verify-prepare') {
-            const row = sqlite
-              .prepare('SELECT * FROM nanohost_transport_tokens WHERE token_hash = ?')
-              .get(params.tokenHash) as NanoHostTransportTokenRow | undefined;
+            const row = drizzle(sqlite).get<NanoHostTransportTokenRow>(
+              sql`SELECT * FROM nanohost_transport_tokens WHERE token_hash = ${params.tokenHash}`
+            );
             if (!row)
               return absent() as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
             return valueResult(readNanoHostTransportTokenRecord(row)) as AsyncReadResult<
               CoreWriteReadQueryMap[QueryName]['result']
             >;
           }
-          const row = sqlite
-            .prepare(
-              `SELECT t.* FROM nanohost_transport_tokens t
-               JOIN nanohost_integration_identities i
-                 ON i.identity_id = t.owner_nanohost_identity_id
-                AND i.deployment_id = t.deployment_id
-               WHERE t.owner_nanohost_identity_id = ?
-                 AND i.status = 'active'
-                 AND t.status = 'active'
-               ORDER BY t.issued_at DESC LIMIT 1`
-            )
-            .get(params.identityId) as NanoHostTransportTokenRow | undefined;
+          const row = drizzle(sqlite).get<NanoHostTransportTokenRow>(sql`
+            SELECT t.* FROM nanohost_transport_tokens t
+            JOIN nanohost_integration_identities i
+              ON i.identity_id = t.owner_nanohost_identity_id
+             AND i.deployment_id = t.deployment_id
+            WHERE t.owner_nanohost_identity_id = ${params.identityId}
+              AND i.status = 'active'
+              AND t.status = 'active'
+            ORDER BY t.issued_at DESC LIMIT 1
+          `);
           return (
             row ? valueResult(readNanoHostTransportTokenRecord(row)) : absent()
           ) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
@@ -512,14 +503,12 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
         case 'nanohost.pending-harness-delivery': {
           const params =
             request.params as CoreWriteReadQueryMap['nanohost.pending-harness-delivery']['params'];
-          const row = sqlite
-            .prepare(
-              `SELECT harness_binding_ref AS harnessBindingRef FROM harness_instance_records
-               WHERE harness_instance_id = ? AND operation_id = ? AND operation_state = 'dispatched'`
-            )
-            .get(params.harnessInstanceId, params.operationId) as
-            | { readonly harnessBindingRef: string }
-            | undefined;
+          const row = drizzle(sqlite).get<{ readonly harnessBindingRef: string }>(sql`
+            SELECT harness_binding_ref AS harnessBindingRef FROM harness_instance_records
+            WHERE harness_instance_id = ${params.harnessInstanceId}
+              AND operation_id = ${params.operationId}
+              AND operation_state = 'dispatched'
+          `);
           return (row === undefined ? absent() : valueResult(row)) as AsyncReadResult<
             CoreWriteReadQueryMap[QueryName]['result']
           >;
@@ -586,22 +575,20 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
         case 'nanohost.sandbox-runtime-records': {
           const params =
             request.params as CoreWriteReadQueryMap['nanohost.sandbox-runtime-records']['params'];
-          const rows = sqlite
-            .prepare(
-              `SELECT runtime_target_id AS targetId,
-                 sandbox_binding_ref AS sandboxBindingRef,
-                 sandbox_runtime_id AS incarnationId,
-                 origin_physical_epoch AS physicalEpoch
-               FROM sandbox_runtime_records
-               WHERE runtime_target_id = ?
-               ORDER BY sandbox_binding_ref`
-            )
-            .all(params.targetId) as {
+          const rows = drizzle(sqlite).all<{
             targetId: string;
             sandboxBindingRef: string;
             incarnationId: string;
             physicalEpoch: string;
-          }[];
+          }>(sql`
+            SELECT runtime_target_id AS targetId,
+              sandbox_binding_ref AS sandboxBindingRef,
+              sandbox_runtime_id AS incarnationId,
+              origin_physical_epoch AS physicalEpoch
+            FROM sandbox_runtime_records
+            WHERE runtime_target_id = ${params.targetId}
+            ORDER BY sandbox_binding_ref
+          `);
           const mapped: SandboxRuntimeSnapshotRow[] = rows.map((row) => ({
             ...row,
             ingressSealed: isRc2SandboxIngressSealed({ sqlite }, row.incarnationId),
@@ -636,35 +623,31 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
           const params =
             request.params as CoreWriteReadQueryMap['nanohost.harness-records']['params'];
           if (params.mode === 'sealed-inspection-slot') {
-            const row = sqlite
-              .prepare(
-                `SELECT h.harness_instance_id AS harnessInstanceId,
-                   h.harness_binding_ref AS bindingRef,
-                   h.operation_id AS operationId,
-                   h.next_sequence AS sequence,
-                   h.command_fingerprint AS commandFingerprint,
-                   h.command_body_json AS commandBodyJson
-                 FROM sandbox_runtime_records s
-                 JOIN harness_instance_records h ON h.sandbox_runtime_id = s.sandbox_runtime_id
-                 WHERE s.sandbox_binding_ref = ?
-                   AND h.operation_state = 'queued'
-                   AND h.operation = 'session.inspect'
-                   AND h.operation_id IS NOT NULL
-                   AND h.operation_sequence = h.next_sequence
-                   AND h.command_fingerprint IS NOT NULL
-                   AND h.command_body_json IS NOT NULL
-                 LIMIT 1`
-              )
-              .get(params.sandboxBindingRef) as
-              | {
-                  harnessInstanceId: string;
-                  bindingRef: string;
-                  operationId: string;
-                  sequence: number;
-                  commandFingerprint: string;
-                  commandBodyJson: string;
-                }
-              | undefined;
+            const row = drizzle(sqlite).get<{
+              harnessInstanceId: string;
+              bindingRef: string;
+              operationId: string;
+              sequence: number;
+              commandFingerprint: string;
+              commandBodyJson: string;
+            }>(sql`
+              SELECT h.harness_instance_id AS harnessInstanceId,
+                 h.harness_binding_ref AS bindingRef,
+                 h.operation_id AS operationId,
+                 h.next_sequence AS sequence,
+                 h.command_fingerprint AS commandFingerprint,
+                 h.command_body_json AS commandBodyJson
+               FROM sandbox_runtime_records s
+               JOIN harness_instance_records h ON h.sandbox_runtime_id = s.sandbox_runtime_id
+               WHERE s.sandbox_binding_ref = ${params.sandboxBindingRef}
+                 AND h.operation_state = 'queued'
+                 AND h.operation = 'session.inspect'
+                 AND h.operation_id IS NOT NULL
+                 AND h.operation_sequence = h.next_sequence
+                 AND h.command_fingerprint IS NOT NULL
+                 AND h.command_body_json IS NOT NULL
+               LIMIT 1
+            `);
             if (!row) {
               return absent() as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
             }
@@ -703,11 +686,9 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
               packageSnapshotId: session.packageSnapshotId,
             }
           );
-          const row = sqlite
-            .prepare(
-              `SELECT worker_route_binding_json AS route FROM worker_backend_sessions WHERE attempt_id = ?`
-            )
-            .get(params.attemptId) as { route: string | null } | undefined;
+          const row = drizzle(sqlite).get<{ route: string | null }>(
+            sql`SELECT worker_route_binding_json AS route FROM worker_backend_sessions WHERE attempt_id = ${params.attemptId}`
+          );
           return valueResult({
             acceptedFinalStatus,
             cleanupOnly: row?.route === null && session.state !== 'cleaned',
@@ -748,12 +729,10 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
         case 'nanohost.workspace-reconciliation': {
           const params =
             request.params as CoreWriteReadQueryMap['nanohost.workspace-reconciliation']['params'];
-          const residentRow = sqlite
-            .prepare(
-              `SELECT 1 FROM worker_backend_sessions
-               WHERE workspace_id = ? AND state <> 'cleaned' LIMIT 1`
-            )
-            .get(params.workspaceId);
+          const residentRow = drizzle(sqlite).get(sql`
+            SELECT 1 FROM worker_backend_sessions
+            WHERE workspace_id = ${params.workspaceId} AND state <> 'cleaned' LIMIT 1
+          `);
           const hasActiveResident = residentRow !== undefined;
           let verifiedCaptures: readonly VerifiedWorkspaceCapture[] = [];
           if (params.attemptId && opening.dataRoot) {
@@ -838,10 +817,10 @@ export function executeProductReadback(
       if (input.c2bDelegate) {
         return input.c2bDelegate(sqlite, originalKey, inputDigest);
       }
+      const orm = drizzle(sqlite);
       const hasTable = (table: string): boolean =>
-        sqlite
-          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
-          .get(table) !== undefined;
+        orm.get(sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ${table}`) !==
+        undefined;
 
       // A-P5 / B-P4: Check existing deciding receipt owner (`idempotency_requests` internal verb scope) first.
       if (hasTable('idempotency_requests')) {
@@ -859,11 +838,9 @@ export function executeProductReadback(
             originalKey.key.startsWith('sync:') &&
             hasTable('host_desired_revisions')
           ) {
-            const revRow = sqlite
-              .prepare(
-                'SELECT last_sync_digest AS lastSyncDigest FROM host_desired_revisions WHERE target_id = ?'
-              )
-              .get(originalKey.scope) as { readonly lastSyncDigest: string | null } | undefined;
+            const revRow = orm.get<{ readonly lastSyncDigest: string | null }>(
+              sql`SELECT last_sync_digest AS lastSyncDigest FROM host_desired_revisions WHERE target_id = ${originalKey.scope}`
+            );
             if (!revRow || revRow.lastSyncDigest === null) {
               return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
             }
@@ -894,11 +871,9 @@ export function executeProductReadback(
       switch (originalKey.kind) {
         case 'receipt': {
           if (hasTable('idempotency_requests')) {
-            const row = sqlite
-              .prepare(
-                'SELECT request_key AS requestKey, input_hash AS inputHash FROM idempotency_requests WHERE request_key = ?'
-              )
-              .get(originalKey.key) as { requestKey: string; inputHash: string } | undefined;
+            const row = orm.get<{ requestKey: string; inputHash: string }>(
+              sql`SELECT request_key AS requestKey, input_hash AS inputHash FROM idempotency_requests WHERE request_key = ${originalKey.key}`
+            );
             if (row) {
               if (row.inputHash !== inputDigest) {
                 return {
@@ -949,11 +924,9 @@ export function executeProductReadback(
           if (!hasTable('app_metadata')) {
             return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
           }
-          const row = sqlite
-            .prepare(
-              'SELECT app_revision AS appRevision, schema_digest AS schemaDigest FROM app_metadata LIMIT 1'
-            )
-            .get() as { appRevision: number; schemaDigest: string } | undefined;
+          const row = orm.get<{ appRevision: number; schemaDigest: string }>(
+            sql`SELECT app_revision AS appRevision, schema_digest AS schemaDigest FROM app_metadata LIMIT 1`
+          );
           if (!row) {
             return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
           }
@@ -1075,62 +1048,4 @@ export function executeProductReadback(
   }
 }
 
-/** The owning admission rechecks the captured query-only opening for each read. */
-export function createNanoHostCoreReads(owner: {
-  read<Value>(query: (sqlite: Database.Database) => Value): StorageResult<'nanohost', Value>;
-}): NanoHostCoreReads {
-  return {
-    readTarget: (targetId) =>
-      owner.read((sqlite) => getNanoHostRuntimeTarget({ sqlite }, targetId)),
-    readBackendSession: (key) =>
-      owner.read((sqlite) =>
-        'attemptId' in key
-          ? getWorkerBackendSession({ sqlite }, key.attemptId)
-          : getWorkerBackendSessionByPackage({ sqlite }, key.packageSnapshotId)
-      ),
-    readCreator: (session) =>
-      owner.read((sqlite) => readNanoHostCreatorForSession({ sqlite }, session)),
-    readOriginalStop: (requestId) =>
-      owner.read((sqlite) => readDurableOriginalCommitByKey(sqlite, `stop-complete:${requestId}`)),
-    readResident: (binding) =>
-      owner.read((sqlite) => {
-        const row = sqlite
-          .prepare(
-            `SELECT sandbox_binding_ref AS binding, origin_physical_epoch AS origin,
-               runtime_target_id AS target, drain_state AS drain,
-               lifecycle_state='open' AND health_state='ready' AND cleanup_state='clean'
-               AND drain_state='draining' AND NOT EXISTS (
-                 SELECT 1 FROM harness_instance_records h
-                 WHERE h.sandbox_runtime_id=s.sandbox_runtime_id AND
-                   (h.drain_state <> 'draining' OR h.lifecycle_state <> 'failed')
-               ) AS refusalDrained
-             FROM sandbox_runtime_records s WHERE sandbox_binding_ref = ?`
-          )
-          .get(bindingRef.parse(binding));
-        return row === undefined ? null : resident.parse(row);
-      }),
-    listDrainingResidents: (after, limit) =>
-      owner.read((sqlite) => {
-        const size = pageLimit.parse(limit);
-        const select =
-          "SELECT sandbox_binding_ref FROM sandbox_runtime_records WHERE drain_state = 'draining' AND lifecycle_state <> 'stopped'";
-        const rows =
-          after === null
-            ? sqlite
-                .prepare(`${select} ORDER BY sandbox_binding_ref LIMIT ?`)
-                .pluck()
-                .all(size + 1)
-            : sqlite
-                .prepare(
-                  `${select} AND sandbox_binding_ref > ? ORDER BY sandbox_binding_ref LIMIT ?`
-                )
-                .pluck()
-                .all(bindingRef.parse(after), size + 1);
-        const bindings = rows.map((binding) => bindingRef.parse(binding));
-        return {
-          bindings: bindings.slice(0, size),
-          next: bindings.length > size ? bindings[size - 1]! : null,
-        };
-      }),
-  };
-}
+export { createNanoHostCoreReads } from './nanohost-core-reads-factory.js';

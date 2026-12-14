@@ -5,10 +5,10 @@ import {
   isAdmittedServerWorkProductReader,
 } from './control-store-product-records.js';
 import type { getControlStoreWorkerClient } from './control-store-worker-client.js';
+import type { StorageResult } from './core-write-ports.js';
 import { serverStoragePath } from './db.js';
 import { ServerOwnerAdmissionError } from './migrate.js';
 import { serverWorkUnavailable } from './server-work-command.js';
-import type { StorageResult } from './storage-owner.js';
 import type { NativeProductScope } from './workspace-file-records.js';
 
 /** Takes one query-only product reader from the acknowledged Server-work worker generation. */

@@ -4,8 +4,8 @@ import {
   type HostsPort,
   recordNanoHostRuntimeTargetConnectionClose,
 } from '../runtime/nanohost-runtime-target.js';
-import type { ExactCloseIdentity } from '../storage/core-write-publication.js';
-import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
+import type { ExactCloseIdentity } from '../storage/core-write-ports.js';
+import { deadlineFromTimeoutMs } from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import {
@@ -14,6 +14,11 @@ import {
   transitionAdmittedNanoHostRuntimeTarget,
 } from '../storage/nanohost-transport-owner.js';
 import type { Actor } from './identity.js';
+import {
+  type NanoHostFencingStorage,
+  readFencingTarget,
+  readFencingToken,
+} from './nanohost-transport-helpers.js';
 import type { NanoHostTransportSessionAuthority } from './nanohost-transport-session.js';
 import {
   clearNanoHostCredentialSlot,
@@ -73,9 +78,6 @@ export interface FenceNanoHostTransportOnTokenUnusableResult {
   readonly fenced: boolean;
 }
 
-type NanoHostFencingStorage = CoreDb | AdmittedNanoHostTransportStorage;
-
-const FENCING_READ_TIMEOUT_MS = 10_000;
 const FENCING_CLOSE_TIMEOUT_MS = 10_000;
 
 function readFencingStorage<Value>(
@@ -87,56 +89,6 @@ function readFencingStorage<Value>(
   const result = storage.owner.read((sqlite) => read({ sqlite }));
   if (result.state !== 'ready') throw new Error('NanoHost transport storage is unavailable.');
   return result.value;
-}
-
-async function readFencingTarget(
-  storage: NanoHostFencingStorage,
-  identityId: string
-): Promise<{ readonly connectionGeneration: number; readonly targetId: string } | undefined> {
-  if ('owner' in storage && storage.v2) {
-    const observed = await storage.v2.readNanoHostSnapshot(
-      'nanohost.runtime-target',
-      { targetId: identityId },
-      deadlineFromTimeoutMs(FENCING_READ_TIMEOUT_MS)
-    );
-    if (observed.state === 'proved-absent') return undefined;
-    if (observed.state !== 'value') throw new Error('NanoHost transport storage is unavailable.');
-    return observed.value && observed.value.identityId === identityId
-      ? {
-          targetId: observed.value.targetId,
-          connectionGeneration: observed.value.connectionGeneration,
-        }
-      : undefined;
-  }
-  return readFencingStorage(
-    storage,
-    ({ sqlite }) =>
-      sqlite
-        .prepare(
-          `SELECT target_id AS targetId, connection_generation AS connectionGeneration
-         FROM nanohost_runtime_targets WHERE identity_id = ?`
-        )
-        .get(identityId) as
-        | { readonly connectionGeneration: number; readonly targetId: string }
-        | undefined
-  );
-}
-
-async function readFencingToken(
-  storage: NanoHostFencingStorage,
-  tokenId: string
-): Promise<NanoHostTransportTokenRecord | null> {
-  if ('owner' in storage && storage.v2) {
-    const observed = await storage.v2.readNanoHostSnapshot(
-      'nanohost.transport-token',
-      { mode: 'by-id', tokenId },
-      deadlineFromTimeoutMs(FENCING_READ_TIMEOUT_MS)
-    );
-    if (observed.state === 'proved-absent') return null;
-    if (observed.state !== 'value') throw new Error('NanoHost transport storage is unavailable.');
-    return observed.value;
-  }
-  return readFencingStorage(storage, (owner) => getNanoHostTransportTokenRecord(owner, tokenId));
 }
 
 /** Fences process authority before attempting the exact durable readiness close. */

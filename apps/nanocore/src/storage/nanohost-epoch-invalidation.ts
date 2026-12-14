@@ -8,7 +8,7 @@ import type {
   CurrentHostReadyFacts,
   HostTenureBinding,
   HostTenureCheckResult,
-} from './core-write-tenure.js';
+} from './core-write-ports.js';
 import { executeRegisteredCommitWithReadback } from './lifecycle-commit-p03.js';
 import {
   NanoHostEpochPlacementSchema as epochPlacement,

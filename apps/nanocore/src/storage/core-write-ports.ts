@@ -465,3 +465,84 @@ export interface AdmittedNanoHostOwnerV2 {
     readonly liveControl?: CoreWriteLiveControl | undefined;
   }): Promise<CoreWriteSubmitResult<CoreWriteOperationOkReply<'nanohost-owner'>>>;
 }
+
+/**
+ * Pure structural guard verifying that an already-obtained client instance implements
+ * `CoreWriteClientPort` (zero cycle back to `control-store-worker-client.ts`).
+ */
+export function resolveCoreWriteClientPort(client: unknown): CoreWriteClientPort | null {
+  if (!client || typeof client !== 'object') return null;
+  const candidate = client as Partial<CoreWriteClientPort>;
+  if (
+    typeof candidate.submitWrite === 'function' &&
+    typeof candidate.submitBarrier === 'function' &&
+    typeof candidate.bindAdmittedNanoHostOwnerV2 === 'function' &&
+    typeof candidate.revokeConnectionCommands === 'function' &&
+    candidate.reader !== undefined &&
+    candidate.reconciler !== undefined
+  ) {
+    return candidate as CoreWriteClientPort;
+  }
+  return null;
+}
+
+// Public Database C0 port re-exports (single boundary for cross-module Core-write consumers).
+export type { NanoHostCoreReads } from './control-kernel-port.js';
+export type { NanoHostCaptureGateInput } from './control-store-worker-protocol.js';
+export {
+  type CoreWriteOwnerRef,
+  freezeCallOptions,
+  freezeCoreWriteCommand,
+  freezeEntry,
+  freezePlainEntryValue,
+  projectFrozenCommandPayloadCopy,
+} from './core-write-command.js';
+export {
+  createCommandDecisionCell,
+  type DecisionCellRef,
+  readDecisionWord,
+  type StageCommitOutcome,
+  sealDecisionFinal,
+  tryWorkerDecide,
+} from './core-write-decision-word.js';
+export type { OpeningGeneration, ReaderGeneration } from './core-write-lifecycle.js';
+export type {
+  CoreWriteOriginalKey,
+  CoreWriteReadbackEvidence,
+} from './core-write-original-key.js';
+export {
+  type CoreWriteClassifiedOutcome,
+  type CoreWriteRouteKind,
+  projectOutcomeForRoute,
+  type RouteOutcomeProjection,
+  type RouteResponseWritability,
+} from './core-write-outcomes.js';
+export {
+  type ExactCloseIdentity,
+  getDefaultRevokeConnectionCommands,
+  type TargetPublicationBarrier,
+  type TargetPublicationDiagnostic,
+  type TargetPublicationStage,
+  type TargetPublicationToken,
+  type TargetPublicationWaitResult,
+} from './core-write-publication.js';
+export { readDecidingReceiptAsEvidence } from './core-write-receipts.js';
+export type {
+  CurrentHostReadyFacts,
+  HostTenureBinding,
+  HostTenureCheckResult,
+  HostTenurePredicateRegistry,
+} from './core-write-tenure.js';
+export {
+  type AbsoluteMonotonicDeadline,
+  clampRemainingMs,
+  deadlineFromTimeoutMs,
+  hasRemainingTime,
+  nowMonotonicMs,
+  remainingTimeMs,
+} from './core-write-time.js';
+export type {
+  DesiredAllocationTransition,
+  DesiredStepTransition,
+} from './desired-object-decide.js';
+export type { StorageResult } from './storage-owner.js';

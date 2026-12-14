@@ -12,13 +12,13 @@ import { randomUUID } from 'node:crypto';
 import { Http2ServerRequest } from 'node:http2';
 
 import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
-
 import type {
   ExactCloseIdentity,
+  HostTenureBinding,
   TargetPublicationBarrier,
-} from '../storage/core-write-publication.js';
-import type { HostTenureBinding } from '../storage/core-write-tenure.js';
+} from '../storage/core-write-ports.js';
 import { isLoopbackHost } from './loopback-host.js';
+import { createNanoHostSessionAuthorityExtensions } from './nanohost-transport-helpers.js';
 
 /** Role of one connection generation for a NanoHost identity. */
 export type NanoHostTransportSessionRole = 'authoritative' | 'candidate' | 'fenced' | 'rejected';
@@ -202,8 +202,18 @@ interface SessionRecord {
   onClose?: AdmitNanoHostTransportSessionInput['onClose'];
 }
 
-/** Native HTTP/2 sessions created by the Node server accept path. */
-const nativePhysicalConnections = new WeakMap<object, boolean>();
+import {
+  consumeNanoHostPhysicalConnectionAdmission,
+  hasConsumedNanoHostPhysicalAdmission,
+  isNanoHostPhysicalConnectionContext,
+  markNanoHostPhysicalConnection,
+} from './nanohost-physical-connections.js';
+
+export {
+  consumeNanoHostPhysicalConnectionAdmission,
+  hasConsumedNanoHostPhysicalAdmission,
+  isNanoHostPhysicalConnectionContext,
+};
 
 /**
  * Reads and brands the opaque physical connection from a native H2 request context.
@@ -223,30 +233,8 @@ export function readNanoHostPhysicalConnectionContext(incoming: unknown): object
   if (!session || session.destroyed) {
     return null;
   }
-  if (!nativePhysicalConnections.has(session)) nativePhysicalConnections.set(session, true);
+  markNanoHostPhysicalConnection(session);
   return session;
-}
-
-/**
- * Returns whether a value came from the native HTTP/2 accept context.
- *
- * @param physicalConnection Candidate physical connection value.
- * @returns True only for a server-created, process-local H2 session identity.
- */
-export function isNanoHostPhysicalConnectionContext(physicalConnection: object): boolean {
-  return nativePhysicalConnections.has(physicalConnection);
-}
-
-/** Checks that the real connection has already entered its single allocation producer. */
-export function hasConsumedNanoHostPhysicalAdmission(connection: object): boolean {
-  return nativePhysicalConnections.get(connection) === false;
-}
-
-/** Consumes existing native eligibility before the allocation await; an unknown outcome requires a fresh connection. */
-export function consumeNanoHostPhysicalConnectionAdmission(connection: object): boolean {
-  if (nativePhysicalConnections.get(connection) !== true) return false;
-  nativePhysicalConnections.set(connection, false);
-  return true;
 }
 
 /**
@@ -264,39 +252,8 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
   const sessionsByConnection = new WeakMap<object, SessionRecord>();
   const authoritativeByIdentity = new Map<string, number>();
   const pendingSuccessorByIdentity = new Map<string, number>();
-  let publicationBarrier: TargetPublicationBarrier | undefined;
-
-  const toTenureBinding = (record: SessionRecord): HostTenureBinding => ({
-    targetId: record.targetId,
-    deploymentId: record.deploymentId,
-    identityId: record.identityId,
-    physicalEpoch: record.physicalEpoch,
-    connectionGeneration: record.connectionGeneration,
-    connectionId: record.connectionId,
-    receiptStoreId: record.receiptStoreId,
-  });
-
-  /** Synchronously revokes the session connectionId in Main before any async close/wait (W4, W7, D1-W5). */
-  const revokeRecordSynchronously = (
-    record: SessionRecord,
-    observedAuthorityGeneration: number | null,
-    entry: ExactCloseIdentity['entry'] = 'session-close'
-  ): string => {
-    const originalOccurrenceKey =
-      record.closeOccurrenceKey ??
-      `${entry}:${record.targetId}:${record.connectionGeneration}:${record.connectionId}`;
-    record.closeOccurrenceKey = originalOccurrenceKey;
-    if (!record.revokedSynchronously) {
-      record.revokedSynchronously = true;
-      publicationBarrier?.revokeSessionSynchronously(toTenureBinding(record), {
-        originalOccurrenceKey,
-        closedGeneration: record.connectionGeneration,
-        observedAuthorityGeneration,
-        entry,
-      });
-    }
-    return originalOccurrenceKey;
-  };
+  const extensions = createNanoHostSessionAuthorityExtensions(sessionsByConnection);
+  const { revokeRecordSynchronously } = extensions;
 
   /** Fences a predecessor and promotes only its exact pending successor. */
   const fenceAndPromote = (identityId: string, predecessorGeneration: number): number | null => {
@@ -427,7 +384,7 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
         role: 'rejected',
       });
       if (
-        !nativePhysicalConnections.has(input.physicalConnection) ||
+        !isNanoHostPhysicalConnectionContext(input.physicalConnection) ||
         sessionsByConnection.has(input.physicalConnection) ||
         !Number.isSafeInteger(input.connectionGeneration) ||
         input.connectionGeneration < 1
@@ -512,23 +469,7 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
       return sessionsByConnection.get(physicalConnection)?.connectionGeneration ?? null;
     },
 
-    connectionId(physicalConnection) {
-      return sessionsByConnection.get(physicalConnection)?.connectionId ?? null;
-    },
-
-    bindPublicationBarrier(barrier) {
-      publicationBarrier = barrier;
-    },
-
-    bindSessionTargetTenure(physicalConnection, tenure) {
-      const record = sessionsByConnection.get(physicalConnection);
-      if (!record) return null;
-      record.targetId = tenure.targetId;
-      record.deploymentId = tenure.deploymentId;
-      record.physicalEpoch = tenure.physicalEpoch;
-      record.receiptStoreId = tenure.receiptStoreId;
-      return toTenureBinding(record);
-    },
+    ...extensions.methods,
 
     fencePredecessor(identityId, predecessorGeneration) {
       fenceAndPromote(identityId, predecessorGeneration);

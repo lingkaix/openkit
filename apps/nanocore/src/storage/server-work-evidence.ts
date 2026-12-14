@@ -4,13 +4,13 @@ import {
 } from '@openkit/app-api-schemas';
 import type Database from 'better-sqlite3';
 import { assertControlProductWriter } from './control-store-products.js';
+import type { StorageResult } from './core-write-ports.js';
 import {
   assertEvidenceBundleDirectoryId,
   evidenceBundleFromRow,
   insertEvidenceBundle,
   readEvidenceBundleRow,
 } from './evidence-bundle-records.js';
-import type { StorageResult } from './storage-owner.js';
 
 function parseContainmentHandoff(record: ServerEvidenceBundleRecord): ServerEvidenceBundleRecord {
   const parsed = ServerEvidenceBundleRecordSchema.parse(record);

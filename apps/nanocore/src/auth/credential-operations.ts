@@ -21,8 +21,8 @@ import type { WorkerControlGateway } from '../runtime/worker-control-gateway.js'
 import { findSchedulerAdmissionForTurn } from '../scheduler-records.js';
 import { presentControlFacts } from '../storage/control-store-input.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import type { StorageResult } from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
-import type { StorageResult } from '../storage/storage-owner.js';
 import { interruptProductTurn } from '../turn-routes.js';
 import {
   AccessTokenScopeError,

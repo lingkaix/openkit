@@ -9,8 +9,8 @@ import {
   type CoreIdleHarnessConsumptionEvidence,
   CoreJournalRefusal,
 } from '../storage/core-journal-codecs.js';
+import type { DesiredStepTransition } from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
-import type { DesiredStepTransition } from '../storage/desired-object-decide.js';
 import {
   CORE_HARNESS_CONSUME_EXECUTION_DEFINITION,
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,

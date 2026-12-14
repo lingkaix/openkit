@@ -19,7 +19,7 @@ import type { WithCommunicationBinding } from './communication-discord.js';
 import { requireChannelStorage } from './communication-inbound.js';
 import type { CommunicationBinding } from './communication-pairing-native.js';
 import type { CommunicationStore } from './communication-port.js';
-import type { StorageResult } from './storage-owner.js';
+import type { StorageResult } from './core-write-ports.js';
 
 type Claim = z.infer<typeof CommunicationAttentionClaimSchema>;
 type ClaimSnapshot = z.infer<typeof AttentionClaimedDeliverySchema>;

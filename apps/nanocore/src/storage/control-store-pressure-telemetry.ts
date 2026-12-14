@@ -1,6 +1,6 @@
 import { stat } from 'node:fs/promises';
 import type Database from 'better-sqlite3';
-import { CONTROL_STORE_BUDGET, type ControlStorePressure } from './control-store.js';
+import { CONTROL_STORE_BUDGET, type ControlStorePressure } from './control-store-config.js';
 
 const SAMPLE_INTERVAL_MS = 5_000;
 const COMMIT_WINDOW = 128;

@@ -24,7 +24,7 @@ import {
   verifyWorkspaceCaptureAtGateInDb,
 } from '../runtime/workspace-reconciliation-read.js';
 
-import { controlStoreDriverFailure } from './control-store.js';
+import { controlStoreDriverFailure } from './control-store-config.js';
 import { presentControlFacts } from './control-store-input.js';
 import {
   ControlProductPreconditionError,

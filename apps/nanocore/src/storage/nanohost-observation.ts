@@ -1,13 +1,13 @@
 import type Database from 'better-sqlite3';
 import { OperationError } from '../operation-error.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
-import type { TargetPublicationBarrier } from './core-write-publication.js';
+import type { TargetPublicationBarrier } from './core-write-ports.js';
+import { type AbsoluteMonotonicDeadline, deadlineFromTimeoutMs } from './core-write-ports.js';
 import type {
   AsyncReadResult,
   CoreWriteReadQueryMap,
   CoreWriteReadQueryName,
 } from './core-write-reads.js';
-import { type AbsoluteMonotonicDeadline, deadlineFromTimeoutMs } from './core-write-time.js';
 import type { CoreDb } from './db.js';
 import {
   bindNanoHostObservationReader,

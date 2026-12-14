@@ -27,15 +27,7 @@ import type {
   VerifiedNanoHostTransportTokenRecord,
 } from './nanohost-transport-token-store.js';
 
-/** Distinguishes audit-only transport writes (`refusal-audit` / `auditWritten: true`) from Native token mutations (D1-W4). */
-export function isNanoHostTransportAuditInput(
-  input: ControlNanoHostTransportInput
-): input is Extract<
-  ControlNanoHostTransportInput,
-  { readonly kind: 'lifecycle-audit' | 'decommission-audit' }
-> {
-  return input.kind === 'lifecycle-audit' || input.kind === 'decommission-audit';
-}
+export { isNanoHostTransportAuditInput } from './nanohost-physical-connections.js';
 
 /** Applies one original credential tuple or separate Audit stage in the existing native savepoint. */
 export function applyControlNanoHostTransport(

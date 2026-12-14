@@ -60,11 +60,13 @@ import {
   getControlStoreWorkerClient,
   type WorkspaceFrozenAdmission,
 } from '../storage/control-store-worker-client.js';
-import { createCommandDecisionCell } from '../storage/core-write-decision-word.js';
-import type { OpeningGeneration } from '../storage/core-write-lifecycle.js';
-import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
+import type { OpeningGeneration } from '../storage/core-write-ports.js';
+import {
+  createCommandDecisionCell,
+  deadlineFromTimeoutMs,
+  resolveCoreWriteClientPort,
+} from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
-import { resolveCoreWriteClientPort } from '../storage/nanohost-transport-owner.js';
 import {
   type RuntimePolicyPublicationResult,
   runtimePolicyIdentityForSnapshot,
@@ -745,7 +747,7 @@ export function createRuntimeConfigManager(
     const submitPolicyPublication = async (
       input: Parameters<typeof client.runtimePolicyPublication>[1]
     ): Promise<RuntimePolicyPublicationResult> => {
-      const port = resolveCoreWriteClientPort();
+      const port = resolveCoreWriteClientPort(client);
       if (port) {
         const databaseKey = `core:${join(db.dataRoot, 'server', 'db', 'core.sqlite')}`;
         const barrierSeq = policyBarrierSeq++;

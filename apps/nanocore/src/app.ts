@@ -319,7 +319,7 @@ import {
   nanoHostTerminalReleaseWorkspaceStep,
   readContainmentEvidenceHandoff,
 } from './storage/core-journal-native.js';
-import { deadlineFromTimeoutMs } from './storage/core-write-time.js';
+import { deadlineFromTimeoutMs, resolveCoreWriteClientPort } from './storage/core-write-ports.js';
 import {
   type CoreDb,
   openAdmittedWorkspaceReadDb,
@@ -342,7 +342,6 @@ import {
   type AdmittedNanoHostTransportStorage,
   createTargetPublicationBarrier,
   registerOwnerPublicationBarrier,
-  resolveCoreWriteClientPort,
 } from './storage/nanohost-transport-owner.js';
 import {
   resolveAdmittedNanoHostFinalBinding,
@@ -950,7 +949,7 @@ export async function prepareNanoHostOwner(
   );
   if (owner.state !== 'ready') return owner;
   const dataRoot = resolve(coreDb.dataRoot);
-  const coreWritePort = resolveCoreWriteClientPort();
+  const coreWritePort = resolveCoreWriteClientPort(getControlStoreWorkerClient());
   const publicationBarrier = createTargetPublicationBarrier({
     owner: 'nanohost-app-owner',
     ...(coreWritePort

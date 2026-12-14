@@ -1,5 +1,7 @@
 import { type Item, readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from './db.js';
 import { StoredServerEventV1Schema } from './retained-server-work-v1.js';
 import { StoredEventV1Schema } from './retained-work-events-v1.js';
@@ -20,9 +22,9 @@ export function listWorkspaceExecutionIdsByWorkId(
   db: WorkspaceDb,
   workId: string
 ): readonly { readonly id: string }[] {
-  return db.sqlite
-    .prepare('SELECT id FROM control_executions WHERE work_id=? LIMIT 2')
-    .all(workId) as { readonly id: string }[];
+  return drizzle(db.sqlite).all<{ readonly id: string }>(
+    sql`SELECT id FROM control_executions WHERE work_id=${workId} LIMIT 2`
+  );
 }
 
 /** Reads the single Sandbox runtime resident matching integration + sandbox binding refs. */
@@ -31,23 +33,25 @@ export function readSandboxResidentByBindingRefs(
   integrationBindingRef: string,
   sandboxBindingRef: string
 ): { readonly targetId: string; readonly epoch: string; readonly bindingRef: string } | undefined {
-  return sqlite
-    .prepare(
-      `SELECT runtime_target_id AS targetId, origin_physical_epoch AS epoch,
-              sandbox_binding_ref AS bindingRef FROM sandbox_runtime_records
-       WHERE sandbox_integration_binding_ref=? AND sandbox_binding_ref=?`
-    )
-    .get(integrationBindingRef, sandboxBindingRef) as
-    | { readonly targetId: string; readonly epoch: string; readonly bindingRef: string }
-    | undefined;
+  return drizzle(sqlite).get<{
+    readonly targetId: string;
+    readonly epoch: string;
+    readonly bindingRef: string;
+  }>(sql`
+    SELECT runtime_target_id AS targetId, origin_physical_epoch AS epoch,
+           sandbox_binding_ref AS bindingRef
+    FROM sandbox_runtime_records
+    WHERE sandbox_integration_binding_ref=${integrationBindingRef}
+      AND sandbox_binding_ref=${sandboxBindingRef}
+  `);
 }
 
 /** Returns whether an execution step exists in Core `control_execution_steps`. */
 export function hasCoreExecutionStep(db: CoreDb, executionId: string, stepId: string): boolean {
   return (
-    db.sqlite
-      .prepare('SELECT 1 FROM control_execution_steps WHERE execution_id = ? AND step_id = ?')
-      .get(executionId, stepId) !== undefined
+    drizzle(db.sqlite).get(
+      sql`SELECT 1 FROM control_execution_steps WHERE execution_id = ${executionId} AND step_id = ${stepId}`
+    ) !== undefined
   );
 }
 
