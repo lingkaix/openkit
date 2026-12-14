@@ -45,6 +45,72 @@ impl SettledStopLookup for EmptySettledStopLookup {
     }
 }
 
+/// Non-forgeable mint key handed by `exec_core` to `epoch_runtime::stop_verifier` (U3 / U10 R5).
+///
+/// Private fields, `!Clone`, `!Copy`, `!Default`, `!Deserialize`. Only the Stop verifier holding
+/// this key (or `exec_core`'s own settled-Stop receipt verifier) may mint an `ExactStopProof`.
+#[derive(Debug)]
+pub(crate) struct StopVerifierMintKey {
+    _sealed: (),
+}
+
+impl StopVerifierMintKey {
+    pub(super) const fn new() -> Self {
+        Self { _sealed: () }
+    }
+}
+
+/// Verified physical `ExactStop` absence proof for Sandbox T20 release (U3 / U10 R5).
+///
+/// Carries private fields with no `Default`, `Deserialize`, or `From<HostObjectAbsenceProof>`,
+/// so `HostObjectAbsenceProof::OperatorFence` / `EpochReplacement` cannot be passed to
+/// `ExecutorOutcome::Absent` or `AttemptProof::PhysicalAbsence` at compile time (A06).
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(transparent)]
+pub(crate) struct ExactStopProof {
+    inner: HostObjectAbsenceProof,
+}
+
+impl ExactStopProof {
+    /// Mints an `ExactStopProof` using the `StopVerifierMintKey` held by `epoch_runtime::stop_verifier`.
+    pub(crate) fn mint(
+        _key: &StopVerifierMintKey,
+        proof: HostObjectAbsenceProof,
+    ) -> Result<Self, &'static str> {
+        if !matches!(proof, HostObjectAbsenceProof::ExactStop { .. }) {
+            return Err("only ExactStop may be minted for local Sandbox release");
+        }
+        Ok(Self { inner: proof })
+    }
+
+    /// Mints an `ExactStopProof` inside `exec_core` from a verified settled Stop receipt.
+    pub(super) fn from_settled_exact_stop(proof: HostObjectAbsenceProof) -> Result<Self, &'static str> {
+        if !matches!(proof, HostObjectAbsenceProof::ExactStop { .. }) {
+            return Err("only ExactStop may be constructed from settled Stop");
+        }
+        Ok(Self { inner: proof })
+    }
+
+    /// Read-only view of the underlying wire `HostObjectAbsenceProof::ExactStop`.
+    pub(crate) fn as_wire_proof(&self) -> &HostObjectAbsenceProof {
+        &self.inner
+    }
+
+    /// Consumes this verified proof into its wire `HostObjectAbsenceProof::ExactStop`.
+    pub(super) fn into_wire_proof(self) -> HostObjectAbsenceProof {
+        self.inner
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_kernel_test(proof: HostObjectAbsenceProof) -> Self {
+        assert!(
+            matches!(proof, HostObjectAbsenceProof::ExactStop { .. }),
+            "for_kernel_test requires ExactStop"
+        );
+        Self { inner: proof }
+    }
+}
+
 /// Outcome reported by an off-loop executor when an object finishes or releases.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ExecutorOutcome {
@@ -57,13 +123,20 @@ pub(crate) enum ExecutorOutcome {
         detail: Option<Value>,
     },
     Absent {
-        proof: HostObjectAbsenceProof,
+        proof: ExactStopProof,
     },
     Unknown {
         what: String,
         inspection: String,
         detail: Option<Value>,
     },
+}
+
+/// Closed acceptance outcome for `HostKernel::handle_desired` (U2).
+enum DesiredAccept {
+    Accepted { withdrawn_ids: Vec<String> },
+    Conflict,
+    Rejected,
 }
 
 /// Every input event fed into the pure kernel reducer.
@@ -567,11 +640,11 @@ impl HostKernel {
     pub(super) fn verify_stop_absence_proof_for_id(
         &self,
         id: &str,
-        proof: &HostObjectAbsenceProof,
+        proof: &ExactStopProof,
     ) -> bool {
         self.objects
             .get(id)
-            .is_some_and(|obj| self.verify_stop_absence_proof(obj, proof))
+            .is_some_and(|obj| self.verify_stop_absence_proof(obj, proof.as_wire_proof()))
     }
 
     /// Applies a `DesiredReceived` snapshot with optional per-object Core remaining budgets and
@@ -587,14 +660,19 @@ impl HostKernel {
             return (Vec::new(), Vec::new());
         }
         let mut actions = Vec::new();
-        let Some(withdrawn_ids) =
-            self.handle_desired(desired, core_remaining_ms, now_ms, &mut actions)
-        else {
-            return (Vec::new(), Vec::new());
+        let withdrawn_ids = match self.handle_desired(desired, core_remaining_ms, now_ms, &mut actions) {
+            DesiredAccept::Rejected => return (Vec::new(), Vec::new()),
+            DesiredAccept::Conflict => {
+                // U2: equal-revision conflict reports Ending without running T24 or scheduling.
+                if self.dirty && self.connected && !self.exchange_in_flight {
+                    actions.push(KernelAction::SendExchange);
+                }
+                return (actions, Vec::new());
+            }
+            DesiredAccept::Accepted { withdrawn_ids } => withdrawn_ids,
         };
         self.exchange_in_flight = false;
         self.last_review_at_ms = now_ms;
-        let _ = self.expire_queued_deadlines(now_ms);
         self.schedule(now_ms, receipt_index, &mut actions);
         if self.generation_ended {
             return (actions, withdrawn_ids);
@@ -710,13 +788,19 @@ impl HostKernel {
                 canonical_bytes: _,
             } => {
                 let empty_budgets = BTreeMap::new();
-                let Some(_) = self.handle_desired(desired, &empty_budgets, now_ms, &mut actions)
-                else {
-                    return Vec::new();
-                };
+                match self.handle_desired(desired, &empty_budgets, now_ms, &mut actions) {
+                    DesiredAccept::Rejected => return Vec::new(),
+                    DesiredAccept::Conflict => {
+                        // U2: equal-revision conflict reports Ending without running T24 or scheduling.
+                        if self.dirty && self.connected && !self.exchange_in_flight {
+                            actions.push(KernelAction::SendExchange);
+                        }
+                        return actions;
+                    }
+                    DesiredAccept::Accepted { .. } => {}
+                }
                 self.exchange_in_flight = false;
                 self.last_review_at_ms = now_ms;
-                let _ = self.expire_queued_deadlines(now_ms);
                 self.schedule(now_ms, receipt_index, &mut actions);
                 if self.generation_ended {
                     return actions;
@@ -1026,18 +1110,11 @@ impl HostKernel {
                 }
                 true
             }
-            HostObjectAbsenceProof::EpochReplacement {
-                origin_physical_epoch,
-                observing_physical_epoch,
-                fence_ref,
-            } => {
-                !fence_ref.is_empty()
-                    && origin_physical_epoch == &spec.origin_physical_epoch
-                    && origin_physical_epoch != observing_physical_epoch
-                    && session_epoch.is_none_or(|e| observing_physical_epoch == e)
-            }
-            HostObjectAbsenceProof::OperatorFence { .. } => true,
-            HostObjectAbsenceProof::NeverStarted => false,
+            // U3: EpochReplacement and OperatorFence stay readable wire variants in `contract`
+            // and NEVER grant local Sandbox T20 release.
+            HostObjectAbsenceProof::EpochReplacement { .. }
+            | HostObjectAbsenceProof::OperatorFence { .. }
+            | HostObjectAbsenceProof::NeverStarted => false,
         }
     }
 
@@ -1070,9 +1147,7 @@ impl HostKernel {
                         | ReleasingState::CancellingStopRunning { .. },
                     ..
                 },
-                HostObjectAbsenceProof::ExactStop { .. }
-                | HostObjectAbsenceProof::EpochReplacement { .. }
-                | HostObjectAbsenceProof::OperatorFence { .. },
+                HostObjectAbsenceProof::ExactStop { .. },
             ) if obj.kind == HostObjectKind::Sandbox => true,
             _ => false,
         };
@@ -1119,24 +1194,26 @@ impl HostKernel {
         core_remaining_ms: &BTreeMap<String, u64>,
         now_ms: u64,
         actions: &mut Vec<KernelAction>,
-    ) -> Option<Vec<String>> {
+    ) -> DesiredAccept {
         if !self.connected {
-            return None;
+            return DesiredAccept::Rejected;
         }
-        let session = self.session.as_ref()?;
+        let Some(session) = self.session.as_ref() else {
+            return DesiredAccept::Rejected;
+        };
         if desired.schema_version != OBJECT_SCHEMA_VERSION
             || desired.session.physical_epoch != session.physical_epoch
             || desired.session.connection_generation != session.connection_generation
             || desired.objects.len() > MAX_OBJECTS
         {
-            return None;
+            return DesiredAccept::Rejected;
         }
         // Stale revision is ignored (R2 / R3: refused with zero side effects).
         if desired.revision < self.applied_revision {
-            return None;
+            return DesiredAccept::Rejected;
         }
         let content_canonical = Self::canonical_desired_content(&desired);
-        // Equal revision must match desired content byte-for-byte independent of session generation (R2).
+        // Equal revision must match desired content byte-for-byte independent of session generation (R2 / U2).
         if desired.revision == self.applied_revision {
             if let Some(prev) = &self.last_desired_canonical {
                 if prev != &content_canonical {
@@ -1144,13 +1221,16 @@ impl HostKernel {
                         self.ending_cause = Some("desired_revision_conflict");
                         self.dirty = true;
                     }
-                    return Some(Vec::new());
+                    self.exchange_in_flight = false;
+                    return DesiredAccept::Conflict;
                 }
             } else {
                 self.last_desired_canonical = Some(content_canonical);
             }
             self.awaiting_first_desired = false;
-            return Some(Vec::new());
+            return DesiredAccept::Accepted {
+                withdrawn_ids: Vec::new(),
+            };
         }
 
         // Pre-validate duplicate IDs, spec immutability, and monotonic wants before mutating (I10, R2, R3).
@@ -1158,7 +1238,7 @@ impl HostKernel {
         let mut validated = Vec::with_capacity(desired.objects.len());
         for entry in desired.objects {
             if entry.id.is_empty() || entry.id.len() > 256 || !seen_ids.insert(entry.id.clone()) {
-                return None;
+                return DesiredAccept::Rejected;
             }
             let spec_canonical = canonical_json_string(&entry.spec);
             if let Some(existing) = self.objects.get(&entry.id) {
@@ -1166,7 +1246,7 @@ impl HostKernel {
                     || existing.spec_canonical != spec_canonical
                     || !existing.want.allows_transition_to(entry.want)
                 {
-                    return None;
+                    return DesiredAccept::Rejected;
                 }
             } else if (entry.kind == HostObjectKind::Image
                 && parse_image_spec(&entry.spec).is_err())
@@ -1177,7 +1257,7 @@ impl HostKernel {
                 || (entry.kind == HostObjectKind::Transfer
                     && parse_transfer_spec(&entry.spec).is_err())
             {
-                return None;
+                return DesiredAccept::Rejected;
             }
             validated.push((entry, spec_canonical));
         }
@@ -1333,7 +1413,7 @@ impl HostKernel {
                 }
             }
         }
-        Some(withdrawn_ids)
+        DesiredAccept::Accepted { withdrawn_ids }
     }
 
     /// Single withdrawal choke point (I1, I2, I3, I7) driving every object with `want >= Absent`.
@@ -1788,15 +1868,14 @@ impl HostKernel {
                 // OQ-1: release transient Stop executor slot on BOTH T20 and T21.
                 self.release_transient_pools(id);
                 match outcome {
-                    ExecutorOutcome::Absent { proof }
-                        if !matches!(proof, HostObjectAbsenceProof::NeverStarted) =>
-                    {
-                        // H-P2 / T20: verify original target, both Epochs, writer and generation
+                    ExecutorOutcome::Absent { proof } => {
+                        let wire_proof = proof.into_wire_proof();
+                        // H-P2 / T20 / U3: verify original target, both Epochs, writer and generation
                         // BEFORE releasing standing pools; mismatch -> T21 keeping standing claims.
                         let proof_matches = self
                             .objects
                             .get(id)
-                            .is_some_and(|obj| self.verify_stop_absence_proof(obj, &proof));
+                            .is_some_and(|obj| self.verify_stop_absence_proof(obj, &wire_proof));
                         if !proof_matches {
                             if let Some(obj) = self.objects.get_mut(id) {
                                 obj.phase = ObjectPhaseState::UnknownReleaseFailed {
@@ -1810,9 +1889,9 @@ impl HostKernel {
                             return;
                         }
                         // T20 (I1, I2): sole path releasing Sandbox standing_pools.
-                        self.release_standing_pools(id, &proof);
+                        self.release_standing_pools(id, &wire_proof);
                         if let Some(obj) = self.objects.get_mut(id)
-                            && Self::transition_to_absent(obj, proof).is_ok()
+                            && Self::transition_to_absent(obj, wire_proof).is_ok()
                         {
                             self.dirty = true;
                         }
@@ -2200,18 +2279,14 @@ impl HostKernel {
             }
         }
 
-        // T24 / T04 (Delta 1 D12): expire queued objects past their admission deadline on every
-        // scheduling pass before promoting any queued object into Attempting.
-        let _ = self.expire_queued_deadlines(now_ms);
-
         // T04 (synced_and_want_run_and_not_deadline_exceeded_and_all_resources_available) + R2/R6:
         // do not start new queued work while offline, before the first full Desired snapshot after
-        // connect, or while ending.
+        // connect, or while ending. T24 expiry runs only on Tick (`check_deadlines`).
         if !self.connected || self.awaiting_first_desired || self.ending_cause.is_some() {
             return;
         }
 
-        // Phase 2: FIFO over Queued objects whose start_allowed is true.
+        // Phase 2: FIFO over Queued objects whose start_allowed is true and deadline has not passed.
         let mut queued: Vec<(u64, String)> = self
             .objects
             .values()
@@ -2221,8 +2296,9 @@ impl HostKernel {
                         obj.phase,
                         ObjectPhaseState::Queued {
                             start_allowed: true,
+                            deadline_ms,
                             ..
-                        }
+                        } if now_ms < deadline_ms
                     )
             })
             .map(|obj| (obj.admitted_order, obj.id.clone()))
@@ -2860,7 +2936,7 @@ mod tests {
             id: running.id.clone(),
             attempt,
             outcome: ExecutorOutcome::Absent {
-                proof: HostObjectAbsenceProof::ExactStop {
+                proof: ExactStopProof::for_kernel_test(HostObjectAbsenceProof::ExactStop {
                     incarnation_id: running.id.clone(),
                     sandbox_id: running.id.clone(),
                     origin_physical_epoch: TEST_EPOCH.into(),
@@ -2873,7 +2949,7 @@ mod tests {
                         "layoutDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                     }),
                     resource_summary: None,
-                },
+                }),
             },
         };
         let create_id = start_exec_id(&admitted, &running.id);
@@ -3534,7 +3610,7 @@ mod tests {
             id: "old".into(),
             attempt: stop,
             outcome: ExecutorOutcome::Absent {
-                proof: HostObjectAbsenceProof::ExactStop {
+                proof: ExactStopProof::for_kernel_test(HostObjectAbsenceProof::ExactStop {
                     incarnation_id: "old".into(),
                     sandbox_id: "old".into(),
                     origin_physical_epoch: TEST_EPOCH.into(),
@@ -3547,7 +3623,7 @@ mod tests {
                         "layoutDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                     }),
                     resource_summary: None,
-                },
+                }),
             },
         };
         assert_eq!(starts(&kernel.decide(joined, 135_005)), ["next"]);
@@ -3717,7 +3793,7 @@ mod tests {
                 id: "sbxi_1".to_string(),
                 attempt: stop_id,
                 outcome: ExecutorOutcome::Absent {
-                    proof: HostObjectAbsenceProof::ExactStop {
+                    proof: ExactStopProof::for_kernel_test(HostObjectAbsenceProof::ExactStop {
                         incarnation_id: "sbxi_1".to_string(),
                         sandbox_id: "sbxi_1".to_string(),
                         origin_physical_epoch: TEST_EPOCH.to_string(),
@@ -3729,7 +3805,7 @@ mod tests {
                             "attachmentGeneration": 1,
                         }),
                         resource_summary: None,
-                    },
+                    }),
                 },
             },
             60,
@@ -3895,7 +3971,7 @@ mod tests {
                 id: "sbxi_vol".to_string(),
                 attempt: stop_id,
                 outcome: ExecutorOutcome::Absent {
-                    proof: HostObjectAbsenceProof::ExactStop {
+                    proof: ExactStopProof::for_kernel_test(HostObjectAbsenceProof::ExactStop {
                         incarnation_id: "sbxi_vol".to_string(),
                         sandbox_id: "sbxi_vol".to_string(),
                         origin_physical_epoch: TEST_EPOCH.to_string(),
@@ -3907,7 +3983,7 @@ mod tests {
                             "attachmentGeneration": 1,
                         }),
                         resource_summary: None,
-                    },
+                    }),
                 },
             },
             30,

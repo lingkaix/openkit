@@ -22,6 +22,14 @@ use super::docker_ingress::container_id;
 use super::credential_carrier::in_mount_namespace;
 use super::source_projection::{CGROUP_ROOT, ContainerState, daemon_client, daemon_inventory, inspect_container};
 
+/// Single process-wide `StopVerifierMintKey` owned exclusively by `epoch_runtime::stop_verifier`
+/// (U3 / U10 R5: `stop_verifier` is named ONLY by `epoch_runtime/mod.rs`).
+fn stop_verifier_key() -> &'static crate::exec_core::StopVerifierMintKey {
+    static KEY: std::sync::OnceLock<crate::exec_core::StopVerifierMintKey> =
+        std::sync::OnceLock::new();
+    KEY.get_or_init(crate::exec_core::init_stop_verifier_key)
+}
+
 /// Fixed production systemd cgroup parent selected by the private daemon.
 pub(crate) struct StopContainers {
     client: reqwest::Client,
@@ -33,6 +41,27 @@ pub(crate) struct StopContainers {
 }
 
 impl StopContainers {
+    /// Mints a verified `ExactStopProof` after exact physical absence and writer detachment (U3 / U10 R5).
+    pub(crate) fn mint_exact_stop_proof(
+        spec: &crate::contract::HostSandboxObjectSpec,
+        observing_physical_epoch: &str,
+        writer_observation: serde_json::Value,
+        resource_summary: Option<serde_json::Value>,
+    ) -> Result<crate::exec_core::ExactStopProof, &'static str> {
+        if spec.origin_physical_epoch != observing_physical_epoch {
+            return Err("cross_epoch_exact_stop_refused");
+        }
+        let proof = crate::contract::HostObjectAbsenceProof::ExactStop {
+            incarnation_id: spec.incarnation_id.clone(),
+            sandbox_id: spec.sandbox_id.clone(),
+            origin_physical_epoch: spec.origin_physical_epoch.clone(),
+            observing_physical_epoch: observing_physical_epoch.to_owned(),
+            writer_observation,
+            resource_summary,
+        };
+        crate::exec_core::ExactStopProof::mint(stop_verifier_key(), proof)
+    }
+
     /// Unions the private daemon census with IDs observed at the ingress before it closed.
     pub(crate) async fn observe(
         socket: &Path,

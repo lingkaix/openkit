@@ -203,33 +203,6 @@ pub(crate) struct ReceiptRecord {
     extensions: serde_json::Map<String, Value>,
 }
 
-impl ReceiptRecord {
-    /// Returns true iff this retained record proves that the exact prior-Epoch Sandbox Create
-    /// durably settled as an unmaterialized failure (`NotTouched` or `PriorAvailable`) (H-P2).
-    pub(crate) fn matches_prior_epoch_unmaterialized_create(
-        &self,
-        origin_physical_epoch: &str,
-        lease_id: &str,
-        sandbox_id: &str,
-        storage_ref: &str,
-        attachment_generation: u64,
-    ) -> bool {
-        self.operation == "sandbox.create"
-            && self.origin_physical_epoch == origin_physical_epoch
-            && self.attempt_id == lease_id
-            && self.sandbox_id == sandbox_id
-            && self.storage_ref == storage_ref
-            && self.attachment_generation == attachment_generation
-            && matches!(
-                self.outcome,
-                Some(CreateOutcome::EffectFailed {
-                    storage_evidence: StorageEvidence::NotTouched | StorageEvidence::PriorAvailable,
-                    ..
-                })
-            )
-    }
-}
-
 /// Admission either authorizes a first effect or returns an already settled decision.
 #[cfg(test)]
 pub(super) enum CreateAdmission {
@@ -1923,6 +1896,8 @@ impl SharedReceiptStore {
                 current.version = current.version.saturating_add(1);
                 committed_version_writer.store(current.version, AtomicOrdering::SeqCst);
                 let snapshot = Arc::new(current.clone());
+                #[cfg(test)]
+                super::test_points::hit_writer_before_index_publish_blocking();
                 let _ = watch_tx.send(Arc::clone(&snapshot));
                 #[cfg(test)]
                 super::test_points::hit_writer_index_before_driver_copy_blocking();
@@ -1949,6 +1924,8 @@ impl SharedReceiptStore {
                         {
                             continue;
                         }
+                        #[cfg(test)]
+                        super::test_points::hit_writer_before_admission_blocking();
                         if let Err(reason) = ctx.check() {
                             reply.send(Ok(Err(reason)));
                             continue;
@@ -1994,6 +1971,8 @@ impl SharedReceiptStore {
                         reply.send(res);
                     }
                     ReceiptWriterCmd::AcquireRecoveryPermit { ctx, key, reply } => {
+                        #[cfg(test)]
+                        super::test_points::hit_writer_before_admission_blocking();
                         if let Err(reason) = ctx.check() {
                             reply.send(Ok(Err(reason)));
                             continue;

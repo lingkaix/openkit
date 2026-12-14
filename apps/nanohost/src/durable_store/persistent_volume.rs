@@ -30,7 +30,7 @@ use crate::exec_core::ExecutorOutcome;
 use crate::contract::{
     CredentialBinding, FailureResidue, HostStorageOperation, PERSISTENT_VOLUME_ROOT,
     StorageAttachmentRequest, StorageTargetBinding, VolumeMount, parse_storage_spec,
-    valid_collection_identity, validate_digest, validate_opaque_ref, validate_target,
+    valid_collection_identity, validate_credential_target, validate_digest, validate_opaque_ref,
 };
 
 
@@ -646,7 +646,7 @@ impl PersistentVolumeStore {
         let invalid = "credential mount target unavailable";
         let mut files = Vec::new();
         for binding in bindings {
-            validate_target(&binding.target_path)?;
+            validate_credential_target(&binding.target_path)?;
             let mount = mounts
                 .iter()
                 .find(|mount| Path::new(&binding.target_path).starts_with(&mount.target))
@@ -2275,6 +2275,51 @@ fn validate_attachment_request(
 }
 
 /// Admits canonical retained targets, including only the exact Thread/native/capture root under /openkit.
+fn validate_target(target: &str) -> Result<(), &'static str> {
+    if target.len() < 2
+        || target.len() > 4096
+        || !target.starts_with('/')
+        || target.ends_with('/')
+        || target.contains("//")
+        || target.chars().any(char::is_control)
+    {
+        return Err("persistent storage target invalid");
+    }
+    let path = Path::new(target);
+    if path
+        .components()
+        .any(|component| !matches!(component, Component::RootDir | Component::Normal(_)))
+    {
+        return Err("persistent storage target invalid");
+    }
+    // Control and input siblings remain disposable; neither /openkit nor descendants of
+    // the retained root are independently image-selectable mounts.
+    if target == "/openkit/threads" {
+        return Ok(());
+    }
+    for forbidden in [
+        "/openkit",
+        "/bin",
+        "/boot",
+        "/etc",
+        "/lib",
+        "/lib64",
+        "/opt",
+        "/proc",
+        "/sbin",
+        "/sys",
+        "/usr",
+        "/dev",
+        "/run",
+        "/var/run",
+        "/var/lib/openkit",
+    ] {
+        if path == Path::new(forbidden) || path.starts_with(forbidden) {
+            return Err("persistent storage target reserved");
+        }
+    }
+    Ok(())
+}
 
 /// Validates the non-path storage identity used by attachment, inspection, and purge.
 ///

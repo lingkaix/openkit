@@ -28,7 +28,7 @@ use super::capabilities::{
     StandingServiceRecord,
 };
 use super::exec_ctx::{ExecCtx, OwnerBudget};
-use super::kernel::ExecutorOutcome;
+use super::kernel::{ExactStopProof, ExecutorOutcome};
 use super::receipt_store::StorageEvidence;
 use super::staging::{MaterialRevocationScope, RevocableView, StagedTempDir};
 use crate::contract::{
@@ -160,7 +160,7 @@ impl From<AttemptResidue> for FailureResidue {
 pub(crate) enum AttemptProof {
     CreateReceipt { outcome_digest: String },
     StorageEvidence(StorageEvidence),
-    PhysicalAbsence(HostObjectAbsenceProof),
+    PhysicalAbsence(ExactStopProof),
     NeverStarted,
 }
 

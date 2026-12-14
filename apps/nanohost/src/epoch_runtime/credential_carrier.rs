@@ -23,7 +23,7 @@ const TMPFS_MAGIC: libc::c_long = 0x0102_1994;
 
 use crate::contract::{
     CHUNK_BYTES, CredentialBinding, FILE_BYTES, PERSISTENT_VOLUME_ROOT, VolumeMount, parse_bindings,
-    validate_target,
+    validate_credential_target as validate_target,
 };
 
 /// One NanoHost-derived fixed writable bind mount (retained volume or tmpfs credential mount).

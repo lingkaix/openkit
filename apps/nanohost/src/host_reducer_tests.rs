@@ -1,5 +1,5 @@
 //! Pure reducer unit tests. I/O scenarios remain in release_recut_tests.
-use super::{ExecutorOutcome, HostKernel, KernelAction, KernelEvent};
+use super::{ExactStopProof, ExecutorOutcome, HostKernel, KernelAction, KernelEvent};
 use crate::epoch_runtime::EpochCoordinator;
 use crate::contract::{
     FailureResidue, HostDesiredObject, HostDesiredSet, HostObjectAbsenceProof, HostObjectKind,
@@ -106,7 +106,7 @@ fn proof(attempt: u64) -> KernelEvent {
         ORIGINAL,
         attempt,
         ExecutorOutcome::Absent {
-            proof: HostObjectAbsenceProof::ExactStop {
+            proof: ExactStopProof::for_kernel_test(HostObjectAbsenceProof::ExactStop {
                 incarnation_id: ORIGINAL.into(),
                 sandbox_id: ORIGINAL.into(),
                 origin_physical_epoch: EPOCH.into(),
@@ -118,7 +118,7 @@ fn proof(attempt: u64) -> KernelEvent {
                     "attachmentGeneration": 1,
                 }),
                 resource_summary: None,
-            },
+            }),
         },
     )
 }

@@ -90,7 +90,7 @@ pub(crate) use shared_values::{
     WORKER_CONTROL_IN_FLIGHT_BYTES, WORKSPACE_SCAN_ROOT, collect_result_is_admissible, hex_id,
     host_oci_platform_tuple, is_physical_epoch, parse_bindings, route_family, route_stream_limit,
     valid_collection_identity, valid_sandbox_bridge_binding, validate_digest, validate_opaque_ref,
-    validate_target,
+    validate_credential_target,
 };
 
 #[cfg(test)]

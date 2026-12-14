@@ -22,7 +22,8 @@ use super::capabilities::{
 };
 use super::exec_ctx::{AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, OwnerBudget};
 use super::kernel::{
-    ExecutorOutcome, HostKernel, KernelAction, KernelEvent, T24_DEADLINE_BEFORE_START_CAUSE,
+    ExactStopProof, ExecutorOutcome, HostKernel, KernelAction, KernelEvent,
+    T24_DEADLINE_BEFORE_START_CAUSE,
 };
 use super::receipt_store::ReceiptIndexSnapshot;
 use super::staging::{MaterialRevocationScope, RevocableView, SecretBuf};
@@ -945,7 +946,7 @@ pub(crate) enum PublicationProposal {
         sandbox_id: String,
         native_id: Option<String>,
         cleanup_facts: Option<RetainedCleanupFacts>,
-        release_proof: Option<HostObjectAbsenceProof>,
+        release_proof: Option<ExactStopProof>,
     },
 }
 
@@ -1057,7 +1058,7 @@ struct ObjectControlMeta {
     kernel_exec_id: Option<u64>,
     running_attempt: Option<(AttemptId, u64)>,
     running_facts: Option<Value>,
-    late_release_proof: Option<HostObjectAbsenceProof>,
+    late_release_proof: Option<ExactStopProof>,
 }
 
 /// Sole control-plane owner uniting `HostKernel`, standing Sandbox facts, provider material,
@@ -1562,11 +1563,7 @@ impl HostControl {
                 // (Unknown, Failed, etc.); only an established PhysicalAbsence proof may report.
                 let has_established_absence =
                     matches!(proof, Some(AttemptProof::PhysicalAbsence(_)))
-                        || matches!(
-                            &outcome,
-                            ExecutorOutcome::Absent { proof }
-                                if !matches!(proof, HostObjectAbsenceProof::NeverStarted)
-                        );
+                        || matches!(&outcome, ExecutorOutcome::Absent { .. });
                 let suppress_unproved_stop = !self.is_epoch_healthy()
                     && active_op == Some(AttemptOp::StopObject)
                     && !has_established_absence;
