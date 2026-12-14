@@ -81,9 +81,6 @@ import {
 } from '../storage/core-journal-native.js';
 import type { NanoHostCaptureGateInput, StorageResult } from '../storage/core-write-ports.js';
 import {
-  type AbsoluteMonotonicDeadline,
-  computeCanonicalOperationDigest,
-  deadlineFromTimeoutMs,
   readClassifiedWriteInputDigest,
   resolveCoreWriteClientPort,
 } from '../storage/core-write-ports.js';
@@ -6914,32 +6911,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             scope: target.targetId,
             key: incarnationId,
           };
-          const classifiedDigest = readClassifiedWriteInputDigest(error);
           const decidingDigest =
-            classifiedDigest ||
-            computeCanonicalOperationDigest({
-              operation: 'core-journal',
-              databaseKey: coreDatabaseKey,
-              originalKey,
-              payload: {
-                database: coreDatabaseKey,
-                operation: 'core-journal' as const,
-                input: {
-                  kind: 'host-desired-objects' as const,
-                  mutation: {
-                    kind: 'upsert' as const,
-                    targetId: target.targetId,
-                    object: {
-                      kind: 'sandbox' as const,
-                      id: incarnationId,
-                      want: 'run' as const,
-                      spec: submittedAllocationSpec,
-                    },
-                  },
-                },
-              },
-            });
-          if (coreWritePort) {
+            readClassifiedWriteInputDigest(error) ??
+            coreWritePort?.reconciler.lastSubmittedInputDigest?.(coreDatabaseKey, originalKey);
+          if (coreWritePort && decidingDigest) {
             try {
               const readback = await coreWritePort.reconciler.readbackByOriginalKey({
                 databaseKey: coreDatabaseKey,

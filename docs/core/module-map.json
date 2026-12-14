@@ -172,7 +172,6 @@
         "apps/nanocore/src/storage/control-store-worker-protocol.ts",
         "apps/nanocore/src/storage/control-store-worker.ts",
         "apps/nanocore/src/storage/control-store.ts",
-        "apps/nanocore/src/storage/core-write-c1-client.ts",
         "apps/nanocore/src/storage/core-write-c1-reconciler.ts",
         "apps/nanocore/src/storage/core-write-c2a-read-worker.ts",
         "apps/nanocore/src/storage/core-write-command.ts",
@@ -235,7 +234,12 @@
         {
           "id": "P33",
           "path": "apps/nanocore/src/storage/control-store-input.ts",
-          "exports": ["commandInputHash", "presentControlFacts"]
+          "exports": [
+            "commandInputHash",
+            "presentControlFacts",
+            "workerCollectionLossKind",
+            "workerCollectionOperations"
+          ]
         },
         {
           "id": "P03",
@@ -679,6 +683,7 @@
         "apps/nanocore/src/storage/thread-dashboard-records.ts",
         "apps/nanocore/src/storage/thread-read-receipts.ts",
         "apps/nanocore/src/storage/thread-segmentation.ts",
+        "apps/nanocore/src/storage/work-observation-codecs.ts",
         "apps/nanocore/src/storage/work-observations.ts",
         "apps/nanocore/src/thread-operation-implementations.ts",
         "apps/nanocore/src/thread-read-state.ts",
@@ -700,6 +705,17 @@
           "id": "P75",
           "path": "apps/nanocore/src/storage/control-store-server-work-authority.ts",
           "exports": ["resolveCurrentServerWorkActor"]
+        },
+        {
+          "id": "P99",
+          "path": "apps/nanocore/src/storage/work-observation-codecs.ts",
+          "exports": [
+            "ControlWorkObservationChunkInputSchema",
+            "ControlWorkObservationInputSchema",
+            "ObservationTruncation",
+            "ObservationTruncationSchema",
+            "parseWorkObservationRecord"
+          ]
         },
         {
           "id": "P56",
@@ -1166,7 +1182,8 @@
           "exports": [
             "ControlCoreImageResult",
             "ControlCoreJournalInput",
-            "ControlCoreNanoHostResultInput"
+            "ControlCoreNanoHostResultInput",
+            "isNanoHostResultCoreJournalKind"
           ]
         },
         {
@@ -2170,7 +2187,7 @@
       "to": "Entry",
       "importers": [
         "apps/nanocore/src/storage/control-store-cold-vault-close.ts",
-        "apps/nanocore/src/storage/core-write-c1-client.ts"
+        "apps/nanocore/src/storage/core-write-entry.ts"
       ],
       "targets": [
         "apps/nanocore/src/bootstrap/readiness.ts",
@@ -2182,9 +2199,9 @@
       "to": "Execution",
       "importers": [
         "apps/nanocore/src/storage/control-store-worker-client.ts",
-        "apps/nanocore/src/storage/core-write-c1-client.ts",
         "apps/nanocore/src/storage/core-write-c1-reconciler.ts",
         "apps/nanocore/src/storage/core-write-c2a-read-worker.ts",
+        "apps/nanocore/src/storage/core-write-entry.ts",
         "apps/nanocore/src/storage/core-write-operation-table.ts",
         "apps/nanocore/src/storage/core-write-ports.ts",
         "apps/nanocore/src/storage/core-write-reader-entry.ts",
@@ -2200,7 +2217,7 @@
       "from": "Database",
       "to": "Files",
       "importers": [
-        "apps/nanocore/src/storage/core-write-c1-client.ts",
+        "apps/nanocore/src/storage/core-write-entry.ts",
         "apps/nanocore/src/storage/core-write-reader-entry.ts"
       ],
       "targets": ["apps/nanocore/src/runtime/workspace-reconciliation-read.ts"]
@@ -2208,8 +2225,14 @@
     {
       "from": "Database",
       "to": "History",
-      "importers": ["apps/nanocore/src/storage/core-write-c1-client.ts"],
-      "targets": ["apps/nanocore/src/runtime/pending-request-error.ts"]
+      "importers": [
+        "apps/nanocore/src/storage/control-store-worker-protocol.ts",
+        "apps/nanocore/src/storage/core-write-entry.ts"
+      ],
+      "targets": [
+        "apps/nanocore/src/runtime/pending-request-error.ts",
+        "apps/nanocore/src/storage/work-observation-codecs.ts"
+      ]
     },
     {
       "from": "Database",
@@ -2217,7 +2240,7 @@
       "importers": [
         "apps/nanocore/src/storage/control-store-worker-client.ts",
         "apps/nanocore/src/storage/control-store-worker.ts",
-        "apps/nanocore/src/storage/core-write-c1-client.ts",
+        "apps/nanocore/src/storage/core-write-entry.ts",
         "apps/nanocore/src/storage/core-write-operation-table.ts",
         "apps/nanocore/src/storage/core-write-worker-helpers.ts"
       ],
@@ -2231,16 +2254,13 @@
     {
       "from": "Database",
       "to": "Policy",
-      "importers": [
-        "apps/nanocore/src/storage/core-write-c1-client.ts",
-        "apps/nanocore/src/storage/core-write-lifecycle.ts"
-      ],
+      "importers": ["apps/nanocore/src/storage/core-write-lifecycle.ts"],
       "targets": ["apps/nanocore/src/storage/runtime-policy-publication.ts"]
     },
     {
       "from": "Database",
       "to": "Workspace",
-      "importers": ["apps/nanocore/src/storage/core-write-c1-client.ts"],
+      "importers": ["apps/nanocore/src/storage/core-write-entry.ts"],
       "targets": ["apps/nanocore/src/storage/workspace-file-records.ts"]
     },
     {

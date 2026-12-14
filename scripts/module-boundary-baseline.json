@@ -2885,7 +2885,6 @@
       "apps/nanocore/src/storage/control-kernel-proof-codecs.ts|KernelInputStepSchema": 1,
       "apps/nanocore/src/storage/control-kernel-proof-codecs.ts|SelectedKernelInputSchema": 1,
       "apps/nanocore/src/storage/control-store-input.ts|WorkerCollectionOperation": 1,
-      "apps/nanocore/src/storage/control-store-input.ts|workerCollectionLossKind": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/fs-layout.ts|readDataRootLayoutMarker": 1,
       "apps/nanocore/src/storage/storage-owner.ts|StorageDecision": 1,
@@ -4839,12 +4838,9 @@
       "apps/nanocore/src/storage/vault-native-codecs.ts|ControlVaultInput": 1,
       "apps/nanocore/src/storage/vault-native-codecs.ts|ControlVaultResult": 1,
       "apps/nanocore/src/storage/work-observation-collection.ts|ObservationOmissionResultSchema": 1,
-      "apps/nanocore/src/storage/work-observations.ts|ControlWorkObservationChunkInputSchema": 1,
       "apps/nanocore/src/storage/work-observations.ts|ControlWorkObservationCommandInput": 1,
-      "apps/nanocore/src/storage/work-observations.ts|ControlWorkObservationInputSchema": 1,
       "apps/nanocore/src/storage/work-observations.ts|ControlWorkObservationResult": 1,
       "apps/nanocore/src/storage/work-observations.ts|RetainedWorkObservation": 1,
-      "apps/nanocore/src/storage/work-observations.ts|parseWorkObservationRecord": 1,
       "apps/nanocore/src/storage/worker-backend-session-codecs.ts|ControlBackendSessionInput": 1,
       "apps/nanocore/src/storage/worker-backend-session-codecs.ts|ControlBackendSessionRefusalSchema": 1,
       "apps/nanocore/src/storage/worker-backend-session-codecs.ts|ControlBackendSessionResult": 1,
@@ -4894,8 +4890,7 @@
       "apps/nanocore/src/storage/workspace-takeover-codecs.ts|ControlWorkspaceTakeover": 1,
       "apps/nanocore/src/storage/workspace-takeover-codecs.ts|ControlWorkspaceTakeoverRefusalSchema": 1,
       "apps/nanocore/src/workspace-materials.ts|ControlMaterialCommandResult": 1,
-      "apps/nanocore/src/workspace-materials.ts|ControlMaterialWireInput": 1,
-      "apps/nanocore/src/workspace-materials.ts|controlMaterialTextSpans": 1
+      "apps/nanocore/src/workspace-materials.ts|ControlMaterialWireInput": 1
     },
     "apps/nanocore/src/storage/control-store-worker-repair.ts": {
       "apps/nanocore/src/administration/authority-decision.ts|readCurrentRepairAllocation": 1,
@@ -5815,8 +5810,6 @@
     "apps/nanocore/src/storage/work-observations.ts": {
       "apps/nanocore/src/internal-agents/redaction.ts|redactInternalAgentText": 1,
       "apps/nanocore/src/operation-error-core.ts|OperationError": 1,
-      "apps/nanocore/src/storage/control-store-input.ts|workerCollectionLossKind": 1,
-      "apps/nanocore/src/storage/control-store-input.ts|workerCollectionOperations": 1,
       "apps/nanocore/src/storage/control-store-worker-client.ts|*": 2,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/native-thread-login.ts|NATIVE_THREAD_LOGIN_FEATURE": 1,
@@ -10315,12 +10308,7 @@
       "apps/nanocore/src/storage/app-db.ts": 1,
       "apps/nanocore/src/storage/control-store-capability.ts": 1,
       "apps/nanocore/src/storage/control-store-products.ts": 1,
-      "apps/nanocore/src/storage/control-store-worker-protocol.ts": 1,
       "apps/nanocore/src/storage/workspace-file-records.ts": 1,
-      "apps/nanocore/src/workspace-materials.ts": 1
-    },
-    "apps/nanocore/src/storage/control-store-worker-protocol.ts": {
-      "apps/nanocore/src/storage/work-observations.ts": 1,
       "apps/nanocore/src/workspace-materials.ts": 1
     },
     "apps/nanocore/src/storage/security-canary-audit-native.ts": {

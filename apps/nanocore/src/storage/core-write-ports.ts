@@ -2,10 +2,8 @@ import { types } from 'node:util';
 import type Database from 'better-sqlite3';
 import type { ControlWorkerCommand, ControlWorkerReply } from './control-store-worker-protocol.js';
 import type {
-  CoreWriteFamily,
   CoreWriteLiveControl,
   CoreWriteOwnerRef,
-  FrozenCoreWriteCommand,
   OriginalSlotMessage,
 } from './core-write-command.js';
 import {
@@ -17,11 +15,7 @@ import {
   type MultiStageDecisionPlan,
   type StageCommitOutcome,
 } from './core-write-decision-word.js';
-import type {
-  WorkerBarrierEntry,
-  WorkerBarrierKind,
-  WorkerBarrierReply,
-} from './core-write-lifecycle.js';
+import type { WorkerBarrierEntry, WorkerBarrierReply } from './core-write-lifecycle.js';
 import type {
   CoreWriteLostAckReconciler,
   CoreWriteOriginalKey,
@@ -365,27 +359,26 @@ export type BindAdmittedNanoHostOwnerV2 = (
  * and consumed by **C3** (runtime, auth, transport, routes) (A1, A5, A16, A17).
  */
 export interface CoreWriteClientPort {
-  submitWrite<Op extends ControlWorkerCommand['operation'], Family extends CoreWriteFamily>(
-    command: FrozenCoreWriteCommand<Family, CoreWriteOperationCommand<Op>, Op>,
-    liveControl?: CoreWriteLiveControl
-  ): Promise<CoreWriteSubmitResult<CoreWriteOperationOkReply<Op>>>;
-
-  submitBarrier<Kind extends WorkerBarrierKind>(
-    barrier: Extract<WorkerBarrierEntry, { readonly barrierKind: Kind }>,
-    liveControl?: CoreWriteLiveControl
-  ): Promise<WorkerBarrierReply<Kind>>;
-
-  /** Callable V2 NanoHost owner binding implemented by C1 and consumed by C3 (A1). */
+  /** Callable V2 NanoHost owner binding implemented by the sealed entry and consumed by C3 (R1). */
   bindAdmittedNanoHostOwnerV2: BindAdmittedNanoHostOwnerV2;
 
-  /** Registers an in-flight command cell under `connectionId` before posting so C3 session revocation can revoke it synchronously (A1, D1-W5). */
-  registerConnectionCommand(
-    connectionId: string,
-    cell: DecisionCellRef | MultiStageDecisionPlan
-  ): () => void;
-
-  /** Synchronously revokes every undecided command registered under `connectionId` (A1, D1-W5, D1-W7). */
+  /** Synchronously revokes every undecided command registered under `connectionId` (R4). */
   revokeConnectionCommands(connectionId: string): number;
+
+  /** Typed Core-journal mutation returning classified outcome + canonical input digest (R1, R2). */
+  coreJournalClassified(
+    database: string,
+    input: Extract<ControlWorkerCommand, { readonly operation: 'core-journal' }>['input'],
+    options?: {
+      readonly signal?: AbortSignal | undefined;
+      readonly deadline?: AbsoluteMonotonicDeadline | undefined;
+      readonly expectedTenure?: HostTenureBinding | null | undefined;
+      readonly originalKey?: CoreWriteOriginalKey | undefined;
+    }
+  ): Promise<{
+    readonly result: CoreWriteSubmitResult<CoreWriteOperationOkReply<'core-journal'>>;
+    readonly inputDigest: string;
+  }>;
 
   readonly reader: BoundedSnapshotReader;
   readonly reconciler: CoreWriteLostAckReconciler;
@@ -484,8 +477,7 @@ export function resolveCoreWriteClientPort(client: unknown): CoreWriteClientPort
   if (!client || typeof client !== 'object') return null;
   const candidate = client as Partial<CoreWriteClientPort>;
   if (
-    typeof candidate.submitWrite === 'function' &&
-    typeof candidate.submitBarrier === 'function' &&
+    typeof candidate.coreJournalClassified === 'function' &&
     typeof candidate.bindAdmittedNanoHostOwnerV2 === 'function' &&
     typeof candidate.revokeConnectionCommands === 'function' &&
     candidate.reader !== undefined &&

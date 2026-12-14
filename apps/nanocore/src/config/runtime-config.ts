@@ -60,12 +60,6 @@ import {
   getControlStoreWorkerClient,
   type WorkspaceFrozenAdmission,
 } from '../storage/control-store-worker-client.js';
-import type { OpeningGeneration } from '../storage/core-write-ports.js';
-import {
-  createCommandDecisionCell,
-  deadlineFromTimeoutMs,
-  resolveCoreWriteClientPort,
-} from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   type RuntimePolicyPublicationResult,
@@ -743,33 +737,9 @@ export function createRuntimeConfigManager(
     const { db, publisherId } = publicationBinding;
     const client = getControlStoreWorkerClient();
     const identity = runtimePolicyIdentityForSnapshot(next);
-    let policyBarrierSeq = 1;
     const submitPolicyPublication = async (
       input: Parameters<typeof client.runtimePolicyPublication>[1]
     ): Promise<RuntimePolicyPublicationResult> => {
-      const port = resolveCoreWriteClientPort(client);
-      if (port) {
-        const databaseKey = `core:${join(db.dataRoot, 'server', 'db', 'core.sqlite')}`;
-        const barrierSeq = policyBarrierSeq++;
-        const submitted = await port.submitBarrier({
-          commandClass: 'lifecycle-barrier',
-          barrierKind: 'policy-publication',
-          barrierId: `policy-publication:${publisherId}:${barrierSeq}`,
-          databaseKey,
-          openingGeneration: 0 as OpeningGeneration,
-          crossPortOrder: { barrierEpoch: barrierSeq },
-          deadline: deadlineFromTimeoutMs(10_000),
-          decisionCell: createCommandDecisionCell(BigInt(barrierSeq)),
-          input,
-        });
-        if (!submitted.ok) {
-          throw new ControlStoreWorkerError(
-            submitted.code === 'busy' ? 'busy' : 'unavailable',
-            submitted.code === 'unavailable' ? 'unknown' : 'not-committed'
-          );
-        }
-        return submitted.result;
-      }
       return client.runtimePolicyPublication(db, input);
     };
     const handoff = (async () => {

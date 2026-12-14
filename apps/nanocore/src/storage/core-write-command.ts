@@ -983,23 +983,25 @@ export function freezePlainEntryValue<T>(value: T, capsOverride?: Partial<CoreWr
   return cloneAndFreezePlainValue(value, 0, caps, counters, new Set()).privateValue as T;
 }
 
-/** Frozen live-control + metadata call options snapshot produced synchronously before any `await` (A-P1, A17, D13, D17). */
+/** Frozen live-control + business call options snapshot produced synchronously before any `await` (R1, R2). */
 export interface FrozenCoreWriteCallOptions {
   readonly signal?: AbortSignal | undefined;
   readonly deadline?: AbsoluteMonotonicDeadline | undefined;
   readonly originalKey?: CoreWriteOriginalKey | undefined;
   readonly expectedTenure?: HostTenureBinding | null | undefined;
-  readonly decisionCell?: DecisionCellRef | undefined;
-  readonly stagePlan?: MultiStageDecisionPlan | null | undefined;
-  readonly stagePermit?: unknown;
-  readonly continuation?: OriginalSlotContinuation | null | undefined;
-  readonly internalReattachOpen?: boolean | undefined;
 }
 
+const ALLOWED_CALL_OPTION_KEYS = new Set<PropertyKey>([
+  'signal',
+  'deadline',
+  'originalKey',
+  'expectedTenure',
+]);
+
 /**
- * Synchronously validates own data descriptors on caller `options` (refusing accessors without
- * invoking getters) and copies + freezes every plain metadata field (`deadline`, `originalKey`,
- * `expectedTenure`, `continuation`) before the first `await` (A-P1, A17, D13, D17).
+ * Synchronously validates own data descriptors on caller `options` (refusing accessors and
+ * forbidden internal control fields without invoking getters) and copies + freezes every plain
+ * metadata field (`deadline`, `originalKey`, `expectedTenure`) before the first `await` (R1, R2).
  */
 export function freezeCallOptions<T extends FrozenCoreWriteCallOptions | undefined>(
   rawOptions: T,
@@ -1010,7 +1012,8 @@ export function freezeCallOptions<T extends FrozenCoreWriteCallOptions | undefin
   const caps = resolveValidatedCaps(capsOverride);
   const counters: FreezeBudgetCounters = { keysVisited: 0, bytesVisited: 0 };
 
-  // Validate every own property descriptor up front so no getter can hide on options.
+  // Validate every own property descriptor and key allowlist up front so no getter or leaked
+  // internal control field (decisionCell, stagePlan, stagePermit, onFinalAck, etc.) can enter.
   for (const key of Reflect.ownKeys(outer)) {
     const desc = Object.getOwnPropertyDescriptor(outer, key);
     if (!desc || 'get' in desc || 'set' in desc || !('value' in desc)) {
@@ -1019,55 +1022,18 @@ export function freezeCallOptions<T extends FrozenCoreWriteCallOptions | undefin
         `Call options property "${String(key)}" must be a plain data property.`
       );
     }
+    if (!ALLOWED_CALL_OPTION_KEYS.has(key)) {
+      throw new CoreWriteEntryError(
+        'forbidden_value',
+        `Call options property "${String(key)}" is forbidden on the public call surface.`
+      );
+    }
   }
 
   const signal = readOwnDataField(outer, 'signal') as AbortSignal | undefined;
-  const decisionCell = readOwnDataField(outer, 'decisionCell') as DecisionCellRef | undefined;
-  const stagePlan = readOwnDataField(outer, 'stagePlan') as
-    | MultiStageDecisionPlan
-    | null
-    | undefined;
-  const rawStagePermit = readOwnDataField(outer, 'stagePermit');
-  let stagePermit: unknown;
-  if (rawStagePermit !== undefined) {
-    const permitOuter = assertPlainOuterObject(rawStagePermit, 'CoreWriteStagePermit');
-    const permitCopy: Record<string, unknown> = Object.create(null);
-    for (const key of Reflect.ownKeys(permitOuter)) {
-      if (typeof key === 'symbol') {
-        throw new CoreWriteEntryError(
-          'forbidden_value',
-          'Symbol keys are forbidden on stagePermit.'
-        );
-      }
-      const desc = Object.getOwnPropertyDescriptor(permitOuter, key);
-      if (!desc || 'get' in desc || 'set' in desc || !('value' in desc)) {
-        throw new CoreWriteEntryError(
-          'accessor_or_proxy',
-          `Stage permit property "${key}" must be a plain data property.`
-        );
-      }
-      if (key === 'decisionCell') {
-        permitCopy[key] = desc.value;
-      } else if (desc.value !== undefined) {
-        permitCopy[key] = cloneAndFreezePlainValue(
-          desc.value,
-          0,
-          caps,
-          counters,
-          new Set()
-        ).privateValue;
-      }
-    }
-    stagePermit = Object.freeze(permitCopy);
-  }
-  const internalReattachOpen = readOwnDataField(outer, 'internalReattachOpen') as
-    | boolean
-    | undefined;
-
   const rawDeadline = readOwnDataField(outer, 'deadline');
   const rawOriginalKey = readOwnDataField(outer, 'originalKey');
   const rawExpectedTenure = readOwnDataField(outer, 'expectedTenure');
-  const rawContinuation = readOwnDataField(outer, 'continuation');
 
   const deadline =
     rawDeadline === undefined
@@ -1100,24 +1066,11 @@ export function freezeCallOptions<T extends FrozenCoreWriteCallOptions | undefin
         : (cloneAndFreezePlainValue(rawExpectedTenure, 0, caps, counters, new Set())
             .privateValue as HostTenureBinding);
 
-  const continuation =
-    rawContinuation === undefined
-      ? undefined
-      : rawContinuation === null
-        ? null
-        : (cloneAndFreezePlainValue(rawContinuation, 0, caps, counters, new Set())
-            .privateValue as OriginalSlotContinuation);
-
   return Object.freeze({
     ...(signal !== undefined ? { signal } : {}),
     ...(deadline !== undefined ? { deadline } : {}),
     ...(originalKey !== undefined ? { originalKey } : {}),
     ...(expectedTenure !== undefined ? { expectedTenure } : {}),
-    ...(decisionCell !== undefined ? { decisionCell } : {}),
-    ...(stagePlan !== undefined ? { stagePlan } : {}),
-    ...(stagePermit !== undefined ? { stagePermit } : {}),
-    ...(continuation !== undefined ? { continuation } : {}),
-    ...(internalReattachOpen !== undefined ? { internalReattachOpen } : {}),
   }) as T;
 }
 
