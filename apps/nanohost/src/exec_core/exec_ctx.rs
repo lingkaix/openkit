@@ -12,8 +12,8 @@ use std::fmt;
 use std::future::Future;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
@@ -331,53 +331,96 @@ impl RegisteredPid {
     }
 }
 
+static NEXT_EPOCH_CANCEL_ID: AtomicU64 = AtomicU64::new(1);
+
+enum PidKillerCmd {
+    RegisterEpochAttempt {
+        epoch_id: u64,
+        state: Weak<AttemptCancelState>,
+    },
+    KillAttempt(Arc<AttemptCancelState>),
+    KillEpoch(u64),
+}
+
+fn enqueue_pid_killer(cmd: PidKillerCmd) {
+    static PID_KILLER_TX: OnceLock<std::sync::mpsc::Sender<PidKillerCmd>> = OnceLock::new();
+    let tx = PID_KILLER_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<PidKillerCmd>();
+        let _ = std::thread::Builder::new()
+            .name("nanohost-pid-killer".to_owned())
+            .spawn(move || {
+                let mut by_epoch: std::collections::HashMap<u64, Vec<Weak<AttemptCancelState>>> =
+                    std::collections::HashMap::new();
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        PidKillerCmd::RegisterEpochAttempt { epoch_id, state } => {
+                            let list = by_epoch.entry(epoch_id).or_default();
+                            list.retain(|w| w.strong_count() > 0);
+                            list.push(state);
+                        }
+                        PidKillerCmd::KillAttempt(state) => {
+                            state.kill_all_registered();
+                        }
+                        PidKillerCmd::KillEpoch(epoch_id) => {
+                            if let Some(states) = by_epoch.remove(&epoch_id) {
+                                for weak in states {
+                                    if let Some(state) = weak.upgrade() {
+                                        state.kill_all_registered();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        tx
+    });
+    let _ = tx.send(cmd);
+}
+
 struct EpochCancelInner {
+    epoch_id: u64,
     invalidated: AtomicBool,
     /// Shared lock-free Epoch material revocation flag (U6 / U7): set BEFORE notifying waiters.
     material_revoked: Arc<AtomicBool>,
+    /// Set atomically by workers on `register_child` so `close` only messages the killer when needed.
+    has_registered_pids: AtomicBool,
     /// First latched cause of Epoch close (U6).
     first_cause: OnceLock<String>,
-    /// Weak/strong child attempt cancel handles notified immediately on Epoch invalidation.
-    children: Mutex<Vec<AttemptCancelHandle>>,
-    /// Direct monitor wake hook installed by `EpochCoordinator` so `close(reason)` wakes the
-    /// monitor without forwarding through any owner message queue (U6).
+    /// Direct monitor wake hook installed once by `EpochCoordinator` (U6, lock-free `OnceLock`).
     #[allow(clippy::type_complexity)]
-    monitor_wake: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    monitor_wake: OnceLock<Arc<dyn Fn(&str) + Send + Sync>>,
+    monitor_woken: AtomicBool,
     notify: Notify,
 }
 
 impl Default for EpochCancelInner {
     fn default() -> Self {
         Self {
+            epoch_id: NEXT_EPOCH_CANCEL_ID.fetch_add(1, Ordering::Relaxed),
             invalidated: AtomicBool::new(false),
             material_revoked: Arc::new(AtomicBool::new(false)),
+            has_registered_pids: AtomicBool::new(false),
             first_cause: OnceLock::new(),
-            children: Mutex::new(Vec::new()),
-            monitor_wake: Mutex::new(None),
+            monitor_wake: OnceLock::new(),
+            monitor_woken: AtomicBool::new(false),
             notify: Notify::new(),
         }
     }
 }
 
 impl EpochCancelInner {
-    /// Single Epoch close sequence (U6):
-    /// 1. Record first cause.
+    /// Single Epoch close sequence (U6 / U8):
+    /// 1. Record first cause (lock-free `OnceLock`).
     /// 2. Mark all Epoch material revoked (lock-free atomic store).
-    /// 3. Close Epoch permits (`invalidated = true`) and signal active attempt handles.
-    /// 4. Wake async waiters and the Epoch monitor directly (no owner-queue forwarding).
+    /// 3. Close Epoch permits (`invalidated = true`) and enqueue off-loop child-PID kill if any.
+    /// 4. Wake async waiters and the Epoch monitor directly (zero mutexes, zero syscalls inline).
     fn close(&self, reason: String) {
         let _ = self.first_cause.set(reason.clone());
         self.material_revoked.store(true, Ordering::SeqCst);
         let was_already_closed = self.invalidated.swap(true, Ordering::SeqCst);
-        let handles = {
-            let mut guard = self
-                .children
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            std::mem::take(&mut *guard)
-        };
-        for handle in handles {
-            handle.signal_epoch_failed();
+        if self.has_registered_pids.load(Ordering::SeqCst) {
+            enqueue_pid_killer(PidKillerCmd::KillEpoch(self.epoch_id));
         }
         #[cfg(test)]
         {
@@ -395,20 +438,16 @@ impl EpochCancelInner {
             super::test_points::hit_epoch_close_notification_blocking();
         }
         self.notify.notify_waiters();
-        if !was_already_closed {
-            let wake = self
-                .monitor_wake
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            if let Some(wake) = wake {
-                let first = self
-                    .first_cause
-                    .get()
-                    .map(String::as_str)
-                    .unwrap_or(reason.as_str());
-                wake(first);
-            }
+        if !was_already_closed
+            && let Some(wake) = self.monitor_wake.get()
+            && !self.monitor_woken.swap(true, Ordering::SeqCst)
+        {
+            let first = self
+                .first_cause
+                .get()
+                .map(String::as_str)
+                .unwrap_or(reason.as_str());
+            wake(first);
         }
     }
 }
@@ -462,16 +501,10 @@ impl EpochOwner {
 
     /// Installs the direct monitor wake hook invoked synchronously when `close(reason)` runs.
     pub fn attach_monitor_wake(&self, wake: Arc<dyn Fn(&str) + Send + Sync>) {
-        let already_closed = {
-            let mut guard = self
-                .inner
-                .monitor_wake
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *guard = Some(Arc::clone(&wake));
-            self.inner.invalidated.load(Ordering::SeqCst)
-        };
-        if already_closed {
+        let _ = self.inner.monitor_wake.set(Arc::clone(&wake));
+        if self.inner.invalidated.load(Ordering::SeqCst)
+            && !self.inner.monitor_woken.swap(true, Ordering::SeqCst)
+        {
             let reason = self
                 .inner
                 .first_cause
@@ -532,27 +565,6 @@ impl EpochCancelToken {
     pub fn reason(&self) -> Option<String> {
         self.inner.first_cause.get().cloned()
     }
-
-    fn register_attempt(&self, handle: AttemptCancelHandle) {
-        if self.is_invalidated() {
-            handle.signal_epoch_failed();
-            return;
-        }
-        let mut guard = self
-            .inner
-            .children
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Re-check under the lock to linearize with `close()`, which stores `invalidated = true`
-        // before locking and draining `children`.
-        if self.is_invalidated() {
-            drop(guard);
-            handle.signal_epoch_failed();
-            return;
-        }
-        guard.retain(|existing| !existing.is_closed());
-        guard.push(handle);
-    }
 }
 
 impl fmt::Debug for EpochCancelToken {
@@ -565,15 +577,32 @@ impl fmt::Debug for EpochCancelToken {
 
 struct AttemptCancelState {
     cancelled: AtomicBool,
-    epoch_failed: AtomicBool,
-    closed: AtomicBool,
     /// Lock-free material revocation flag flipped immediately on cancel or Epoch fail (U7).
     material_revoked: Arc<AtomicBool>,
+    /// Set atomically by workers in `register_child` so `cancel()` only messages the killer when needed.
+    has_pids: AtomicBool,
+    /// Ensures this attempt is registered with the off-loop killer for its Epoch at most once.
+    epoch_pid_registered: AtomicBool,
     notify: Notify,
     pids: Mutex<Vec<RegisteredPid>>,
 }
 
-/// Level-triggered per-attempt cancel handle owned by `HostControl` (never blocks, zero I/O).
+impl AttemptCancelState {
+    fn kill_all_registered(&self) {
+        let snapshot: Vec<RegisteredPid> = {
+            let guard = self
+                .pids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.clone()
+        };
+        for entry in snapshot {
+            entry.kill();
+        }
+    }
+}
+
+/// Level-triggered per-attempt cancel handle owned by `HostControl` (never blocks, zero locks/I/O).
 #[derive(Clone)]
 pub struct AttemptCancelHandle {
     state: Arc<AttemptCancelState>,
@@ -585,9 +614,9 @@ impl AttemptCancelHandle {
         Self {
             state: Arc::new(AttemptCancelState {
                 cancelled: AtomicBool::new(false),
-                epoch_failed: AtomicBool::new(false),
-                closed: AtomicBool::new(false),
                 material_revoked: Arc::new(AtomicBool::new(false)),
+                has_pids: AtomicBool::new(false),
+                epoch_pid_registered: AtomicBool::new(false),
                 notify: Notify::new(),
                 pids: Mutex::new(Vec::new()),
             }),
@@ -599,49 +628,25 @@ impl AttemptCancelHandle {
         Arc::clone(&self.state.material_revoked)
     }
 
-    /// Latches cancellation, flips lock-free material revocation flag, SIGKILLs registered
-    /// children, and wakes all waiters on the bound `ExecCtx` (U7: zero cancel hooks / zero I/O).
+    /// Latches cancellation, flips lock-free material revocation flag, wakes async waiters, and
+    /// enqueues off-loop SIGKILL for registered children (U7 / U8: zero mutexes, zero syscalls inline).
     pub fn cancel(&self) {
         self.state.material_revoked.store(true, Ordering::SeqCst);
         self.state.cancelled.store(true, Ordering::SeqCst);
-        self.kill_all_registered();
         self.state.notify.notify_waiters();
+        if self.state.has_pids.load(Ordering::SeqCst) {
+            enqueue_pid_killer(PidKillerCmd::KillAttempt(Arc::clone(&self.state)));
+        }
     }
 
-    /// Marks this cancel handle closed after attempt exit so the Epoch root can prune it.
+    /// Marks this cancel handle closed after attempt exit (lock-free atomic store).
     pub fn close(&self) {
         self.state.material_revoked.store(true, Ordering::SeqCst);
-        self.state.closed.store(true, Ordering::SeqCst);
     }
 
     /// Returns true if cancellation has been latched.
     pub fn is_cancelled(&self) -> bool {
         self.state.cancelled.load(Ordering::SeqCst)
-    }
-
-    fn is_closed(&self) -> bool {
-        self.state.closed.load(Ordering::SeqCst)
-    }
-
-    fn signal_epoch_failed(&self) {
-        self.state.material_revoked.store(true, Ordering::SeqCst);
-        self.state.epoch_failed.store(true, Ordering::SeqCst);
-        self.kill_all_registered();
-        self.state.notify.notify_waiters();
-    }
-
-    fn kill_all_registered(&self) {
-        let snapshot: Vec<RegisteredPid> = {
-            let guard = self
-                .state
-                .pids
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.clone()
-        };
-        for entry in snapshot {
-            entry.kill();
-        }
     }
 }
 
@@ -672,13 +677,13 @@ pub struct ExecDeadline {
 
 impl ExecDeadline {
     /// Creates an execution deadline bound to an existing clock, cancel handle, and Epoch latch.
+    /// Zero locks (U8): cancellation and Epoch invalidation are observed via lock-free atomics/Notify.
     pub fn bind_deadline(
         deadline_at: Instant,
         clock: Arc<dyn Clock>,
         cancel: AttemptCancelHandle,
         epoch: EpochCancelToken,
     ) -> Self {
-        epoch.register_attempt(cancel.clone());
         Self {
             deadline_at,
             clock,
@@ -725,9 +730,7 @@ impl ExecDeadline {
 
     /// Checks Epoch health, level-triggered cancellation, and absolute deadline in priority order.
     pub fn check(&self) -> Result<(), ExecAbortReason> {
-        if self.epoch.as_ref().is_some_and(EpochCancelToken::is_invalidated)
-            || self.cancel.state.epoch_failed.load(Ordering::SeqCst)
-        {
+        if self.epoch.as_ref().is_some_and(EpochCancelToken::is_invalidated) {
             return Err(ExecAbortReason::EpochFailed);
         }
         if self.cancel.is_cancelled() {
@@ -745,6 +748,13 @@ impl ExecDeadline {
             let notified = self.cancel.state.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            let epoch_notified = async {
+                match self.epoch.as_ref() {
+                    Some(ep) => ep.wait_invalidated().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(epoch_notified);
             if let Some(clock_notify) = self.clock.tick_notify() {
                 let tick = clock_notify.notified();
                 tokio::pin!(tick);
@@ -754,6 +764,7 @@ impl ExecDeadline {
                 }
                 tokio::select! {
                     biased;
+                    () = &mut epoch_notified => {}
                     () = &mut notified => {}
                     () = &mut tick => {}
                 }
@@ -764,6 +775,7 @@ impl ExecDeadline {
                 let sleep_target = tokio::time::Instant::from_std(self.deadline_at);
                 tokio::select! {
                     biased;
+                    () = &mut epoch_notified => {}
                     () = &mut notified => {}
                     () = tokio::time::sleep_until(sleep_target) => {}
                 }
@@ -799,6 +811,13 @@ impl ExecDeadline {
             let notified = self.cancel.state.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            let epoch_notified = async {
+                match self.epoch.as_ref() {
+                    Some(ep) => ep.wait_invalidated().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(epoch_notified);
             if let Some(clock_notify) = self.clock.tick_notify() {
                 let tick = clock_notify.notified();
                 tokio::pin!(tick);
@@ -809,6 +828,7 @@ impl ExecDeadline {
                 }
                 tokio::select! {
                     biased;
+                    () = &mut epoch_notified => {}
                     () = &mut notified => {}
                     () = &mut tick => {}
                 }
@@ -820,6 +840,7 @@ impl ExecDeadline {
                 let sleep_target = tokio::time::Instant::from_std(target_instant);
                 tokio::select! {
                     biased;
+                    () = &mut epoch_notified => {}
                     () = &mut notified => {}
                     () = tokio::time::sleep_until(sleep_target) => {}
                 }
@@ -875,6 +896,20 @@ impl ExecDeadline {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.push(entry);
+        }
+        self.cancel.state.has_pids.store(true, Ordering::SeqCst);
+        if let Some(ep) = &self.epoch
+            && !self
+                .cancel
+                .state
+                .epoch_pid_registered
+                .swap(true, Ordering::SeqCst)
+        {
+            ep.inner.has_registered_pids.store(true, Ordering::SeqCst);
+            enqueue_pid_killer(PidKillerCmd::RegisterEpochAttempt {
+                epoch_id: ep.inner.epoch_id,
+                state: Arc::downgrade(&self.cancel.state),
+            });
         }
         if let Err(reason) = self.check() {
             entry.kill();
