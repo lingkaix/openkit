@@ -195,6 +195,7 @@ import type {
   CommunicationWriterReply,
 } from './communication-writer.js';
 import type { ControlKernelStore, WorkInputRef } from './control-kernel-port.js';
+import type { ControlWriteReceiptAction } from './control-product-writer.js';
 import {
   type CommandReceipt,
   CommandReceiptSchema,
@@ -635,6 +636,7 @@ interface ControlWorkspaceLifecycleCall {
   readonly workspaceInitialization:
     | Extract<ControlPrivateWorkspaceInput, { action: 'activate' | 'bind' }>
     | undefined;
+  readonly receiptAction?: ControlWriteReceiptAction | undefined;
 }
 const recoveryTargetRegistrationCall = Symbol('recovery-target-registration-call');
 /** The current live freeze, or the original stopped root-lock lifetime, bound to one exact Core selection. */
@@ -2659,7 +2661,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         ? command.operation === 'private-workspace' &&
           isDeepStrictEqual(command.input, recovery.workspaceInitialization)
         : command.operation === 'write' &&
-          isDeepStrictEqual(command.workspaceRestore, recovery.workspaceRestore);
+          isDeepStrictEqual(command.workspaceRestore, recovery.workspaceRestore) &&
+          isDeepStrictEqual(command.receiptAction, recovery.receiptAction);
       if (
         !matches ||
         physical !== recovery.opening ||
@@ -6715,7 +6718,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     freeze: WorkspaceFrozenAdmission,
     assertCurrent: () => void,
     workspaceRestore?: ControlWorkspaceLifecycleCall['workspaceRestore'],
-    workspaceInitialization?: ControlWorkspaceLifecycleCall['workspaceInitialization']
+    workspaceInitialization?: ControlWorkspaceLifecycleCall['workspaceInitialization'],
+    receiptAction?: ControlWriteReceiptAction
   ): ControlWorkspaceLifecycleCall {
     const opening = this.openings.get(database);
     if (
@@ -6732,6 +6736,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       assertCurrent,
       workspaceRestore,
       workspaceInitialization,
+      ...(receiptAction ? { receiptAction } : {}),
     };
   }
 
@@ -6747,27 +6752,30 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     database: string,
     statements: readonly ControlSqlStatement[],
     recovery?: ControlRecoveryNativeCall | ControlWorkspaceLifecycleCall,
-    callOptions?: CoreWriteCallOptions
+    callOptions?: CoreWriteCallOptions,
+    receiptAction?: ControlWriteReceiptAction
   ): Promise<CoreWriteSqlOutcome> {
     statements = freezeEntry(statements);
     recovery = freezeEntry(recovery);
     callOptions = freezeCallOptions(callOptions);
+    receiptAction = freezeEntry(receiptAction);
     // Class 5 / A10: Copy and validate the entire statement array as plain data through the sole entry constructor,
     // refusing accessors/proxies/functions before executing any caller code.
     const frozenStatements = this.entry.copyPublicInput(database, statements);
     // Existing producers keep their original context/credits; exact recovery keeps its frozen owner.
     if (recovery || this.operationContext.getStore()?.active)
-      return this.writeFrozen(database, frozenStatements, recovery, callOptions);
+      return this.writeFrozen(database, frozenStatements, recovery, callOptions, receiptAction);
     const opening = this.openings.get(database)?.command;
     const physical = opening?.physicalScope ?? opening?.productOwner;
     if (!opening?.dataRoot || (physical?.kind !== 'workspace' && physical?.kind !== 'app'))
-      return this.writeFrozen(database, frozenStatements, recovery, callOptions);
+      return this.writeFrozen(database, frozenStatements, recovery, callOptions, receiptAction);
     const owner = this.workspaceMutations(opening.dataRoot);
     const release = this.enterScope(owner, physical.workspaceId, 'capture');
     // Preserve the original typed refusal and its exact binding checks.
-    if (!release) return this.writeFrozen(database, frozenStatements, recovery, callOptions);
+    if (!release)
+      return this.writeFrozen(database, frozenStatements, recovery, callOptions, receiptAction);
     return this.runOperation(
-      () => this.writeFrozen(database, frozenStatements, recovery, callOptions),
+      () => this.writeFrozen(database, frozenStatements, recovery, callOptions, receiptAction),
       undefined,
       undefined,
       undefined,
@@ -6781,18 +6789,25 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     database: string,
     statements: readonly ControlSqlStatement[],
     recovery?: ControlFrozenNativeCall,
-    callOptions?: CoreWriteCallOptions
+    callOptions?: CoreWriteCallOptions,
+    receiptAction?: ControlWriteReceiptAction
   ): Promise<CoreWriteSqlOutcome> {
     const workspaceRestore =
       recovery && 'kind' in recovery && recovery.kind === 'workspace-lifecycle'
         ? recovery.workspaceRestore
         : undefined;
+    const effectiveReceiptAction =
+      receiptAction ??
+      (recovery && 'kind' in recovery && recovery.kind === 'workspace-lifecycle'
+        ? recovery.receiptAction
+        : undefined);
     return this.entry.executeSqlWrite(
       {
         operation: 'write',
         database,
         statements,
         ...(workspaceRestore ? { workspaceRestore } : {}),
+        ...(effectiveReceiptAction ? { receiptAction: effectiveReceiptAction } : {}),
       },
       { recovery, callOptions }
     );

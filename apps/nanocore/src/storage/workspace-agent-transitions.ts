@@ -6,9 +6,9 @@ import type { ControlAgentStart } from './control-store-product-records.js';
 import { ControlProductPreconditionError, readProduct } from './control-store-product-records.js';
 import {
   commitInSingleFileTransaction,
-  readDurableOriginalCommitByKey,
   recordDurableOriginalCommitInTransaction,
-} from './lifecycle-commit-p03.js';
+} from './legacy-receipt-writes.js';
+import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 import { controlProductEntries, controlTurns } from './schema/work-product.js';
 import type { WorkLifecycleOwner, WorkTurnLifecycleEdgeId } from './work-lifecycle-native.js';
 import {

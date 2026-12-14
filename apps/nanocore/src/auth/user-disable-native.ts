@@ -1,14 +1,12 @@
 import { isDeepStrictEqual } from 'node:util';
 import { commandRequestKey } from '../lib/store.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
-import {
-  getCommandRequestRecordFromDb,
-  recordControlCommandRequestRecordInDb,
-} from '../storage/command-request-records.js';
+import { getCommandRequestRecordFromDb } from '../storage/command-request-records.js';
 import { commandInputHash, presentControlFacts } from '../storage/control-store-input.js';
 import { ControlProductPreconditionError } from '../storage/control-store-product-records.js';
 import { assertControlProductWriter } from '../storage/control-store-products.js';
 import type { CoreDb } from '../storage/db.js';
+import { recordControlCommandRequestRecordInDb } from '../storage/legacy-receipt-writes.js';
 import type {
   ControlCoreSharing,
   ControlCoreSharingResult,

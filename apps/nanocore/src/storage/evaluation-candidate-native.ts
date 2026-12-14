@@ -7,10 +7,7 @@ import {
 } from '@openkit/app-api-schemas';
 import { commandRequestKey } from '../lib/store.js';
 import { IdempotencyKeyConflictError } from '../operation-error.js';
-import {
-  getCommandRequestRecordFromDb,
-  recordControlCommandRequestRecordInDb,
-} from './command-request-records.js';
+import { getCommandRequestRecordFromDb } from './command-request-records.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
 import type { WorkspaceDb } from './db.js';
@@ -19,6 +16,7 @@ import {
   ControlEvaluationCandidateSchema,
   EvaluationCandidateCommandError,
 } from './evaluation-candidate-codecs.js';
+import { recordControlCommandRequestRecordInDb } from './legacy-receipt-writes.js';
 
 /** Reads one exact owning row on the writer connection, preserving raw descriptive history for append. */
 function read(db: WorkspaceDb, candidateSetId: string) {

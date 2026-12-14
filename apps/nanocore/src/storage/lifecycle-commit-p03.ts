@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import type { CommitOutcome, CoreOwnerModuleId, OriginalKeyReadback } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { type SQL, sql } from 'drizzle-orm';
@@ -32,60 +31,6 @@ export interface DurableOriginalCommitRecord {
   readonly intentJson: string;
   readonly receiptDigest: string;
   readonly committedAt: string;
-}
-
-function digestOriginalCommit(intentJson: string, receiptDigest?: string): string {
-  if (receiptDigest && receiptDigest.length > 0) return receiptDigest;
-  return `sha256:${createHash('sha256').update(intentJson).digest('hex')}`;
-}
-
-/** Persists the durable original intent + receipt digest inside the active single-file transaction (S-1). */
-export function recordDurableOriginalCommitInTransaction(
-  sqlite: Database.Database,
-  input: DurableOriginalCommitInput
-): void {
-  const intentJson = JSON.stringify(input.intent);
-  const digest = digestOriginalCommit(intentJson, input.receiptDigest);
-  const existing = sqlite
-    .prepare(
-      `SELECT original_key AS originalKey, owner_module AS ownerModule, object_name AS objectName,
-              edge_id AS edgeId, request_id AS requestId, committed_state AS committedState,
-              intent_json AS intentJson, receipt_digest AS receiptDigest, committed_at AS committedAt
-       FROM lifecycle_original_commits WHERE original_key = ?`
-    )
-    .get(input.originalKey) as DurableOriginalCommitRecord | undefined;
-  if (existing) {
-    if (
-      existing.ownerModule === input.ownerModule &&
-      existing.objectName === input.objectName &&
-      existing.committedState === input.committedState &&
-      existing.intentJson === intentJson &&
-      existing.receiptDigest === digest
-    ) {
-      return;
-    }
-    throw new Error(
-      `Durable original commit key ${input.originalKey} conflicts with an existing commit.`
-    );
-  }
-  sqlite
-    .prepare(
-      `INSERT INTO lifecycle_original_commits (
-         original_key, owner_module, object_name, edge_id, request_id,
-         committed_state, intent_json, receipt_digest, committed_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      input.originalKey,
-      input.ownerModule,
-      input.objectName,
-      input.edgeId ?? null,
-      input.requestId ?? null,
-      input.committedState,
-      intentJson,
-      digest,
-      input.committedAt
-    );
 }
 
 /** Reads an exact key, or the greatest decimal-suffixed key in an inclusive common-prefix range. */
@@ -144,50 +89,12 @@ export type SingleFileTransactionDecision<TEvidence, TResult> =
   | { readonly kind: 'idempotent'; readonly value: TResult }
   | { readonly kind: 'proceed'; readonly evidence: TEvidence };
 
-/**
- * P03 single-file SQLite commit executor.
- * Ensures evidence read, fail-closed P01 gate verification, and durable state + original intent/receipt
- * write happen atomically inside one single-file FULL SQLite transaction (S-1).
- */
-export function commitInSingleFileTransaction<TEvidence, TResult>(
-  sqlite: Database.Database,
-  readEvidence: (sqlite: Database.Database) => SingleFileTransactionDecision<TEvidence, TResult>,
-  verifyGate: (evidence: TEvidence) => void,
-  commitDurableState: (sqlite: Database.Database, evidence: TEvidence) => TResult,
-  recordOriginalCommit?: (
-    evidence: TEvidence,
-    result: TResult
-  ) => DurableOriginalCommitInput | null | undefined
-): TResult {
-  const run = (): TResult => {
-    const decision = readEvidence(sqlite);
-    if (decision.kind === 'idempotent') {
-      return decision.value;
-    }
-    verifyGate(decision.evidence);
-    const result = commitDurableState(sqlite, decision.evidence);
-    if (recordOriginalCommit) {
-      const record = recordOriginalCommit(decision.evidence, result);
-      if (record) {
-        recordDurableOriginalCommitInTransaction(sqlite, record);
-      }
-    }
-    return result;
-  };
-  if (sqlite.inTransaction) {
-    return run();
-  }
-  return sqlite.transaction(run)();
-}
-
 /** Retains one read snapshot for all contributing owners without publishing a decision. */
 export function readSingleFileSnapshot<T>(sqlite: Database.Database, read: () => T): T {
-  return commitInSingleFileTransaction(
-    sqlite,
-    () => ({ kind: 'proceed', evidence: null }),
-    () => {},
-    read
-  );
+  if (sqlite.inTransaction) {
+    return read();
+  }
+  return sqlite.transaction(read)();
 }
 export interface RegisteredCommitWithReadbackOptions<TCommitted, TEffectResult = void> {
   readonly originalKey: string;

@@ -13,7 +13,7 @@ import { z } from 'zod';
 import { findCapabilityCallById } from '../capability/usage-ledger-native.js';
 import { openControlStoreProductReadHandle } from './control-store-product-records.js';
 import { workspaceDbPath } from './fs-layout.js';
-import { recordDurableOriginalCommitInTransaction } from './lifecycle-commit-p03.js';
+import { recordDurableOriginalCommitInTransaction } from './legacy-receipt-writes.js';
 import { goalCardTasks } from './schema/goals.js';
 import {
   controlProductEntries,

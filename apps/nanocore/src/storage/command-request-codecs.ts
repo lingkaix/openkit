@@ -3,6 +3,7 @@ import {
   ArtifactIdSchema,
   ArtifactReviewIdSchema,
   AuthenticationSessionIdSchema,
+  compareCodeUnits,
   InvitationIdSchema,
   KnowledgeReviewIdSchema,
   KnowledgeSourceIdSchema,
@@ -10,6 +11,7 @@ import {
   MaterialRevisionIdSchema,
   PresentationIdSchema,
   ResourceCandidateIdSchema,
+  readRetainedV1,
   ThreadIdSchema,
   TurnIdSchema,
   UserIdSchema,
@@ -19,21 +21,213 @@ import {
   WorkspaceIdSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
+import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import type {
-  CommandRequestName,
-  CommandRequestRecord,
-  CommandRequestResponse,
-  CommandRequestResponseKind,
-  CommandRequestScope,
-  ConversationCommandReceiptMetadata,
-} from '../lib/store.js';
+
+/** Stable command names tracked by the app-local idempotency ledger. */
+export type CommandRequestName =
+  | 'task.steer'
+  | 'knowledge.tell'
+  | 'knowledge.maintain'
+  | 'knowledge.server.maintain'
+  | 'knowledge.server.tell'
+  | 'administration.server-mcp-create'
+  | 'administration.server-mcp-stage-version'
+  | 'administration.server-mcp-select-version'
+  | 'administration.server-mcp-update-binding'
+  | 'administration.server-mcp-remove'
+  | 'vault.server-mcp-secret-create'
+  | 'vault.server-mcp-secret-rotate'
+  | 'vault.server-mcp-secret-revoke'
+  | 'vault.server-mcp-grant-create'
+  | 'vault.server-mcp-grant-revoke'
+  | 'vault.server-mcp-grant-narrow'
+  | 'catalog.shared-mcp-set-disabled'
+  | 'catalog.skill-import'
+  | 'catalog.skill-select'
+  | 'catalog.skill-pin'
+  | 'catalog.skill-remove'
+  | 'catalog.skill-purge'
+  | 'catalog.skill-candidate-submit'
+  | 'catalog.skill-candidate-decide'
+  | 'catalog.skill-candidate-withdraw'
+  | 'workspace.create'
+  | 'workspace.update'
+  | 'workspace.invitation.create'
+  | 'workspace.invitation.accept'
+  | 'workspace.invitation.decline'
+  | 'workspace.invitation.revoke'
+  | 'workspace.member.remove'
+  | 'workspace.leave'
+  | 'workspace.ownership.transfer'
+  | 'workspace.access.recover'
+  | 'workspace.delete'
+  | 'workspace.retire-quarantined'
+  | 'user.disable'
+  | 'knowledge.notebook.create'
+  | 'knowledge.notebook.delete'
+  | 'knowledge.package.import'
+  | 'knowledge.notebook.update'
+  | 'knowledge.notebook.restore'
+  | 'knowledge.schema.apply'
+  | 'knowledge.source.register'
+  | 'thread.create'
+  | 'thread.update'
+  | 'thread.archive'
+  | 'conversation.submit'
+  | 'task.start'
+  | 'turn.start'
+  | 'turn.input.submit'
+  | 'turn.interrupt'
+  | 'approval.respond'
+  | 'user_input.answer'
+  | 'pending_request.withdraw'
+  | 'workspace_sync.review.decide'
+  | 'workspace_sync.recovery.decide'
+  | 'knowledge.proposal.draft'
+  | 'knowledge.proposal.decide'
+  | 'knowledge.proposal.reverse'
+  | 'goal.create'
+  | 'goal.card.create'
+  | 'goal.card.edit'
+  | 'goal.card.cancel'
+  | 'goal.plan.propose'
+  | 'goal.cancel'
+  | 'goal.completion.accept'
+  | 'goal.plan.approve'
+  | 'goal.intent.revise'
+  | 'worker.recovery.retry'
+  | 'worker_environment.purge'
+  | 'worker_environment.prepare'
+  | 'administration.configuration.apply'
+  | 'worker_environment.activate'
+  | 'artifact.import'
+  | 'artifact.version-commit'
+  | 'artifact.version-file-commit'
+  | 'evaluation.candidate-set-create'
+  | 'evaluation.candidate-set-select'
+  | 'evaluation.judgement-add'
+  | 'material.range-correct'
+  | 'artifact.introduce'
+  | 'artifact.submit'
+  | 'artifact.review.decide'
+  | 'artifact.review.select'
+  | 'material.create'
+  | 'material.save'
+  | 'material.bind'
+  | 'material.unbind'
+  | 'material.exclude'
+  | 'material.restore'
+  | 'kernel.apps.create'
+  | 'kernel.schema.update'
+  | 'kernel.snapshots.rollback'
+  | 'kernel.format.upgrade'
+  | 'catalog.light-app-import'
+  | 'catalog.light-app-history-import'
+  | 'catalog.light-app-select'
+  | 'catalog.light-app-pin'
+  | 'kernel.apps.retire'
+  | 'kernel.records.create'
+  | 'kernel.records.update'
+  | 'kernel.records.batch'
+  | 'generative-ui.publish';
+
+/** Resource kind returned by an idempotent command. */
+export type CommandRequestResponseKind =
+  | 'catalog_mcp'
+  | 'vault_reference'
+  | 'vault_grant'
+  | 'light_app_definition'
+  | 'light_app_catalog'
+  | 'skill_version'
+  | 'skill_catalog'
+  | 'skill_candidate'
+  | 'workspace'
+  | 'workspace_invitation'
+  | 'workspace_member'
+  | 'workspace_recovery'
+  | 'workspace_deletion'
+  | 'user'
+  | 'knowledge'
+  | 'knowledge_notebook_revision'
+  | 'knowledge_schema_report'
+  | 'knowledge_source'
+  | 'thread'
+  | 'turn'
+  | 'approval'
+  | 'pending_request'
+  | 'git_push_record'
+  | 'artifact'
+  | 'artifact_review'
+  | 'evaluation_candidate_set'
+  | 'evaluation_judgement'
+  | 'workspace_sync_review'
+  | 'knowledge_proposal'
+  | 'knowledge_proposal_review'
+  | 'goal'
+  | 'goal_plan'
+  | 'goal_review'
+  | 'steering_terminal_outcome'
+  | 'material'
+  | 'material_revision'
+  | 'thread_material_binding'
+  | 'light_app'
+  | 'light_app_record'
+  | 'light_app_batch'
+  | 'generative_presentation'
+  | 'worker_environment';
+
+/** Non-secret scope identifiers used to isolate idempotency keys. */
+export type CommandRequestScope = Readonly<Record<string, string>>;
+
+/** Bounded, non-authoritative metadata retained only by a `conversation.submit` receipt. */
+export interface ConversationCommandReceiptMetadata {
+  readonly targetRef: string;
+  readonly logicalModelId: string | null;
+  readonly receivingWorkspaceId: string;
+  readonly receivingThreadId: string;
+  readonly downstream:
+    | { readonly kind: 'task'; readonly turnId: string }
+    | { readonly kind: 'goal'; readonly goalId: string; readonly turnId: string }
+    | null;
+  readonly resultKind:
+    | 'knowledge-answer'
+    | 'provider-answer'
+    | 'clarification'
+    | 'task-handoff'
+    | 'goal-handoff'
+    | 'worker-turn'
+    | 'goal-intent'
+    | 'goal-steering'
+    | 'refused';
+  readonly status: 200 | 202;
+}
 
 /** Exact original authentication credential, never a replacement principal or secret. */
 export const SchedulerCredentialRefSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('token'), id: AccessTokenIdSchema }).strict(),
   z.object({ kind: z.literal('session'), id: AuthenticationSessionIdSchema }).strict(),
 ]);
+
+/** Resource pointer stored for replaying an idempotent command response. */
+export interface CommandRequestResponse {
+  kind: CommandRequestResponseKind;
+  id: string;
+  conversationMetadata?: ConversationCommandReceiptMetadata | undefined;
+  credentialRef?: z.infer<typeof SchedulerCredentialRefSchema> | null | undefined;
+}
+
+/** Persisted idempotency ledger record. */
+export interface CommandRequestRecord {
+  key: string;
+  command: CommandRequestName;
+  requestId: string;
+  scope: CommandRequestScope;
+  inputHash: string;
+  response: CommandRequestResponse;
+  createdAt: string;
+  expiresAt: string | null;
+}
 
 /** Exact physical owner selected by one command request scope. */
 export type CommandRequestOwner =
@@ -247,4 +441,118 @@ export function commandRequestValues(record: CommandRequestRecord) {
     created_at: record.createdAt,
     expires_at: record.expiresAt,
   };
+}
+
+/** Raw SQLite row for one command idempotency request. */
+export type CommandRequestRow = {
+  readonly schemaVersion?: number;
+  readonly key: string;
+  readonly command: CommandRequestName;
+  readonly requestId: string;
+  readonly scopeJson: string;
+  readonly inputHash: string;
+  readonly responseKind: CommandRequestResponseKind;
+  readonly responseId: string;
+  readonly responseJson: string | null;
+  readonly preparationOpen?: number;
+  readonly createdAt: string;
+  readonly expiresAt: string | null;
+};
+
+/** Structural scoped database handle for command idempotency requests. */
+export type CommandRequestDbHandle =
+  | { readonly scope: 'core'; readonly sqlite: Database.Database }
+  | { readonly scope: 'user'; readonly userId: string; readonly sqlite: Database.Database }
+  | {
+      readonly scope: 'workspace';
+      readonly workspaceId: string;
+      readonly sqlite: Database.Database;
+    }
+  | {
+      readonly scope: 'app';
+      readonly workspaceId: string;
+      readonly appId: string;
+      readonly sqlite: Database.Database;
+    };
+
+/** Raw row shape stored in `idempotency_requests` for workspace-membership & admission owners. */
+export interface StoredIdempotencyReceiptRow {
+  readonly request_key: string;
+  readonly command_name: string;
+  readonly request_id: string;
+  readonly scope_json: string;
+  readonly input_hash: string;
+  readonly response_kind: string;
+  readonly response_id: string | null;
+  readonly response_json: string | null;
+  readonly created_at: string;
+  readonly expires_at: string | null;
+}
+
+export function assertCommandRequestDbOwner(
+  db: CommandRequestDbHandle,
+  scope: CommandRequestScope
+): void {
+  const owner = commandRequestOwner(scope);
+  if (db.scope === 'core' && owner.scope === 'core') return;
+  if (db.scope === 'user' && owner.scope === 'user' && owner.userId === db.userId) return;
+  if (
+    db.scope === 'workspace' &&
+    owner.scope === 'workspace' &&
+    owner.workspaceId === db.workspaceId
+  )
+    return;
+  if (
+    db.scope === 'app' &&
+    owner.scope === 'app' &&
+    owner.workspaceId === db.workspaceId &&
+    owner.appId === db.appId
+  )
+    return;
+  throw new Error('Command request scope does not match its owning database.');
+}
+
+export function decodeCommandRequestPayloadV1(row: CommandRequestRow): CommandRequestRecord {
+  const scope = parseCommandScope(row.command, JSON.parse(row.scopeJson));
+  if (row.expiresAt === null) {
+    throw new Error('An ordinary command receipt has no expiry.');
+  }
+  return {
+    key: row.key,
+    command: row.command,
+    requestId: row.requestId,
+    scope,
+    inputHash: row.inputHash,
+    response: normalizeCommandRequestResponse(row.command, {
+      kind: row.responseKind,
+      id: row.responseId,
+      ...(row.responseJson === null
+        ? {}
+        : readCommandResponseMetadata(row.command, row.responseJson)),
+    }),
+    createdAt: row.createdAt,
+    expiresAt: row.expiresAt,
+  };
+}
+
+export function mapCommandRequestRow(row: CommandRequestRow): CommandRequestRecord {
+  return readRetainedV1(row, () => decodeCommandRequestPayloadV1(row));
+}
+
+const COMMAND_REQUEST_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function commandRequestKey(
+  command: CommandRequestName,
+  requestId: string,
+  scope: CommandRequestScope
+): string {
+  const scopeKey = Object.entries(scope)
+    .sort(([left], [right]) => compareCodeUnits(left, right))
+    .map(([key, value]) => `${key}=${value}`)
+    .join('&');
+  return `${command}|${requestId}|${scopeKey}`;
+}
+
+export function commandRequestExpiresAt(createdAt: string): string {
+  return new Date(new Date(createdAt).getTime() + COMMAND_REQUEST_RETENTION_MS).toISOString();
 }

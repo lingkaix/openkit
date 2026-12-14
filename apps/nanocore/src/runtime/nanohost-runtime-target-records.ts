@@ -8,10 +8,8 @@ import type Database from 'better-sqlite3';
 import type { CoreMode } from '../config/mode.js';
 import type { NanoHostCoreReads } from '../storage/core-write-ports.js';
 import type { AsyncReadResult } from '../storage/core-write-reads.js';
-import {
-  commitInSingleFileTransaction,
-  readDurableOriginalCommitByKey,
-} from '../storage/lifecycle-commit-p03.js';
+import { commitInSingleFileTransaction } from '../storage/legacy-receipt-writes.js';
+import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
 import {
   type ControlRuntimeTargetInput,
   RuntimeTargetRefusal,

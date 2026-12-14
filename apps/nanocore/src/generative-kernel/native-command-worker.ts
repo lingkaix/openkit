@@ -22,10 +22,10 @@ import { type AppDb, assertAppAuthority, lightAppRoot } from '../storage/app-db.
 import {
   commandRequestKey,
   getCommandRequestRecordFromDb,
-  recordCommandRequestRecordInDb,
 } from '../storage/command-request-records.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import type { ControlPhysicalForecastFiles } from '../storage/control-store-worker-protocol.js';
+import { recordCommandRequestRecordInDb } from '../storage/legacy-receipt-writes.js';
 import { applyAppMigrations, hasPendingAppMigrations } from '../storage/migrate.js';
 import {
   assertWritable,

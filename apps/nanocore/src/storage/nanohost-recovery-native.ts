@@ -69,7 +69,7 @@ import {
   ControlProductPreconditionError,
 } from './control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
-import { commitInSingleFileTransaction } from './lifecycle-commit-p03.js';
+import { commitInSingleFileTransaction } from './legacy-receipt-writes.js';
 import { ServerOwnerAdmissionError } from './migrate.js';
 import {
   type NanoHostCleanupOccurrence,

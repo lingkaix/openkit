@@ -40,15 +40,13 @@ import {
   transferWorkspaceOwnership,
 } from '../workspace-sharing.js';
 import { accessDenied, applyControlWorkspaceRetirement } from '../workspace-sharing-operations.js';
-import {
-  getCommandRequestRecordFromDb,
-  recordControlCommandRequestRecordInDb,
-} from './command-request-records.js';
+import { getCommandRequestRecordFromDb } from './command-request-records.js';
 import { commandInputHash, presentControlFacts } from './control-store-input.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
 import type { CoreDb } from './db.js';
 import { openWorkspaceGenerationSqliteForWorker, readWorkspaceLifecycle } from './db.js';
+import { recordControlCommandRequestRecordInDb } from './legacy-receipt-writes.js';
 import {
   type ControlCoreSharing,
   type ControlCoreSharingResult,

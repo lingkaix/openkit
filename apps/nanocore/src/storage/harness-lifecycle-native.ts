@@ -41,7 +41,7 @@ import {
 import {
   commitInSingleFileTransaction,
   recordDurableOriginalCommitInTransaction,
-} from './lifecycle-commit-p03.js';
+} from './legacy-receipt-writes.js';
 import { matchesNanoHostCleanupInspection } from './nanohost-recovery-native.js';
 import {
   expireAllocatingSandboxesInTransaction,

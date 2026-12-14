@@ -22,7 +22,6 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
-import type { CommandRequestName, CommandRequestResponse } from '../lib/store.js';
 import {
   StoredGoalCardV1Schema,
   StoredGoalPlanVersionV1Schema,
@@ -30,6 +29,7 @@ import {
 } from '../runtime/goal-retained-v1.js';
 import { ControlPendingCommandInputSchema } from '../runtime/pending-request-codecs.js';
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
+import type { CommandRequestName, CommandRequestResponse } from './command-request-codecs.js';
 import { SchedulerCredentialRefSchema } from './command-request-codecs.js';
 import {
   CONTROL_PRODUCT_LIMITS,

@@ -12,8 +12,10 @@ import {
 } from '../runtime/worker-storage-binding-records.js';
 import {
   commitInSingleFileTransaction,
-  readDurableOriginalCommitByKey,
   recordDurableOriginalCommitInTransaction,
+} from './legacy-receipt-writes.js';
+import {
+  readDurableOriginalCommitByKey,
   registerHostLossCommitHook,
 } from './lifecycle-commit-p03.js';
 import {

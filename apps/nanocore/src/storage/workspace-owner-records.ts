@@ -4,7 +4,7 @@ import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import type { WorkspaceMembershipSnapshot } from '../auth/identity-port.js';
 import { insertInitialWorkspaceRegistry } from '../workspace-sharing.js';
 import { type CoreDb, readWorkspaceLifecycle } from './db.js';
-import { commitInSingleFileTransaction } from './lifecycle-commit-p03.js';
+import { commitInSingleFileTransaction } from './legacy-receipt-writes.js';
 
 const workspaceInitializations = new WeakMap<object, Map<string, number>>();
 
