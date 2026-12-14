@@ -46,7 +46,7 @@ export type HostTenureCheckDiscipline =
 export const HOST_AUTHORITY_OPERATION_DISCIPLINE = Object.freeze({
   'core-journal.host-desired-objects.apply-sync': 'current-ready-and-connection',
   'core-journal.host-desired-objects.upsert': 'current-ready-and-connection',
-  'core-journal.host-desired-objects.advance-want': 'current-ready-and-connection',
+  'core-journal.host-desired-objects.advance-want': 'original-record-or-allocation',
   'core-journal.host-desired-objects.admit-sandbox-allocation': 'original-record-or-allocation',
   'core-journal.image-intent': 'current-ready-and-connection',
   'core-journal.image-result': 'original-record-or-allocation',
@@ -67,7 +67,7 @@ export const HOST_AUTHORITY_OPERATION_DISCIPLINE = Object.freeze({
   'nanohost-owner.stage-invalidation': 'original-record-or-allocation',
   'nanohost-owner.settle-invalidation': 'original-record-or-allocation',
   'nanohost-owner.begin-retirement': 'original-record-or-allocation',
-  'nanohost-owner.harness-lifecycle': 'current-ready-and-connection',
+  'nanohost-owner.harness-lifecycle': 'original-record-or-allocation',
   'nanohost-owner.harness-turn-lifecycle': 'original-record-or-allocation',
   'nanohost-owner.harness-idle-sandbox': 'original-record-or-allocation',
   'nanohost-owner.worker-storage-binding': 'original-record-or-allocation',
