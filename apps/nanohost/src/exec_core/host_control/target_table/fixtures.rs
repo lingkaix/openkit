@@ -8,6 +8,7 @@ use super::{
 };
 
 impl TargetTable {
+    #[allow(dead_code)]
     pub fn test_sandbox_state_len(&self) -> usize {
         self.sandbox_state.len()
     }

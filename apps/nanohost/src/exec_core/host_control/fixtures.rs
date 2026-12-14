@@ -8,6 +8,7 @@ use super::{
 };
 
 impl HostControl {
+    #[allow(dead_code)]
     pub(crate) fn target_count_for_test(&self) -> usize {
         self.targets.test_sandbox_state_len()
     }
