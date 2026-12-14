@@ -31,6 +31,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
+import { observeCoreWriteEntry } from './storage/core-write-test-points.js';
 import { openCoreDb, openWorkspaceDb, readWorkspaceLifecycle } from './storage/db.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './storage/nanohost-transport-owner.js';
@@ -862,6 +863,61 @@ it('W5/S12 (Grok 01): a retained Stopped Sandbox does not prevent re-archive', a
     expect(await archive.json()).toMatchObject({ state: 'archived' });
     expect(sandbox(originalId)).toMatchObject({ state: 'stopped' });
   } finally {
+    await f.close();
+  }
+});
+
+it('W5/S12 rejects the original archive reference after a new freeze on the same opening', async () => {
+  const f = await fixture();
+  const client = getControlStoreWorkerClient();
+  const writes = vi.spyOn(client, 'write');
+  const posts: string[] = [];
+  const detach = observeCoreWriteEntry((event) => {
+    if (event.kind === 'post' && event.operation === 'write') posts.push(event.databaseKey);
+  });
+  try {
+    const reply = await f.app.request(
+      ...operationRequest('workspace.archive', { workspaceId: f.workspaceId })
+    );
+    expect(reply.status, await reply.clone().text()).toBe(200);
+    expect(await reply.json()).toMatchObject({ state: 'archived' });
+    const commits = writes.mock.calls.filter(([, statements]) =>
+      statements.some(
+        (statement) =>
+          statement.mode === 'run' &&
+          statement.sql.includes('UPDATE workspace_registry') &&
+          statement.parameters?.[0] === 'archived'
+      )
+    );
+    expect(commits).toHaveLength(1);
+    const archive = commits[0]!;
+    expect(archive[2]).toBeDefined();
+    expect(posts).toContain(archive[0]);
+    posts.length = 0;
+    const registry = () =>
+      f.coreDb.sqlite
+        .prepare('SELECT * FROM workspace_registry WHERE workspace_id=?')
+        .get(f.workspaceId);
+    const before = registry();
+    expect(before).toMatchObject({ lifecycle_state: 'archived' });
+    const successor = client.tryFreezeWorkspace(f.dataRoot, f.workspaceId, () => []);
+    if (successor.status !== 'frozen') throw new Error('Expected a new Workspace freeze.');
+    try {
+      await expect(client.write(...archive)).rejects.toMatchObject({
+        code: 'precondition',
+        commit: 'not-committed',
+      });
+      // Without this check, the stale WHERE revision alone could account for the refusal.
+      expect(posts).not.toContain(archive[0]);
+      expect(registry()).toEqual(before);
+      expect(client.ownsWorkspaceFreeze(f.dataRoot, f.workspaceId, successor)).toBe(true);
+      expect(structuredClone(archive[2])).toEqual(archive[2]);
+    } finally {
+      successor.release();
+    }
+  } finally {
+    detach();
+    writes.mockRestore();
     await f.close();
   }
 });

@@ -1705,11 +1705,15 @@ async function retainFixtureOriginalCreate(
 }
 
 /** Attaches a modeled `NanoHostObjectExchange` in-place so late `.effect` overrides still intercept object calls. */
-function withModeledObjectExchange<T extends NanoHostSessionDispatch>(dispatch: T): T {
+function withModeledObjectExchange<T extends NanoHostSessionDispatch>(
+  dispatch: T,
+  sharedLifecycle?: Parameters<typeof createModeledNanoHostObjectExchange>[0]['sharedLifecycle']
+): T {
   const mutable = dispatch as T & {
     objectExchange?: NanoHostSessionDispatch['objectExchange'];
   };
   mutable.objectExchange = createModeledNanoHostObjectExchange({
+    ...(sharedLifecycle ? { sharedLifecycle } : {}),
     effect: (request) => dispatch.effect(request),
   });
   return dispatch;
@@ -20057,6 +20061,15 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
                   if (request.kind === 'sandbox.create') return nanoHostSandboxCreated(request);
                   throw new Error(`Unexpected old-Epoch effect: ${request.kind}`);
                 },
+              }, {
+                coreDb,
+                storage: nanoHostStorage,
+                targetId: 'target_capacity_guard',
+                identityId: 'identity_capacity_guard',
+                deploymentId,
+                physicalEpoch: origin,
+                connectionGeneration: 83,
+                receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
               }),
         workerControlGateway,
       });

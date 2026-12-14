@@ -29,6 +29,7 @@ import { createTestCoreDb, shutdownTestStoreWorker } from '../test-support/store
 import type { ControlProductContentMount } from './control-store-product-records.js';
 import type { ControlTerminalResult, ControlTerminalTransition } from './control-store-products.js';
 import {
+  ControlStoreWorkerError,
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
@@ -641,7 +642,7 @@ describe('complete native terminal owner', () => {
     ]);
   });
 
-  it(`keeps the complete Workspace terminal rollback/receipt tuple and ordered close across asynchronous native preparation`, async () => {
+  it(`revokes an undecided Workspace terminal on close and rolls back the complete tuple on receipt failure`, async () => {
     const f = fixture();
     const client = getControlStoreWorkerClient();
     cleanups.push(shutdownControlStoreWorkerClient);
@@ -663,20 +664,46 @@ describe('complete native terminal owner', () => {
     await client.open(binding);
     const terminal = client.terminal(database, input);
     const closed = client.close(database);
-    await expect(terminal).rejects.toMatchObject({
+    // close() drains readers before entry.execute, so the Worker can hit the trigger
+    // first. Once close enters, it revokes every still-undecided write (R5/A4).
+    const expectNoRows = () => {
+      for (const table of [
+        'control_turns',
+        'control_product_entries',
+        'control_work_observations',
+        'idempotency_requests',
+        'audit_events',
+      ])
+        expect(f.db.sqlite.prepare(`SELECT * FROM ${table}`).all()).toEqual([]);
+    };
+    const failure = await terminal.then(
+      () => {
+        throw new Error('Expected terminal refusal');
+      },
+      (error: unknown) => error
+    );
+    await closed;
+    expect(failure).toMatchObject({
+      commit: 'not-committed',
+      message: 'Control database writer operation failed.',
+    });
+    if (failure instanceof ControlStoreWorkerError && failure.code === 'precondition') {
+      expect(failure).toMatchObject({
+        classified: { domainCode: 'revoked', provedNotCommitted: true },
+      });
+    } else {
+      expect(failure).toMatchObject({ code: 'constraint' });
+    }
+    expectNoRows();
+    // No concurrent close here. The trigger must run and roll back all five rows.
+    await client.open(binding);
+    await expect(client.terminal(database, input)).rejects.toMatchObject({
       code: 'constraint',
       commit: 'not-committed',
       message: 'Control database writer operation failed.',
     });
-    await closed;
-    for (const table of [
-      'control_turns',
-      'control_product_entries',
-      'control_work_observations',
-      'idempotency_requests',
-      'audit_events',
-    ])
-      expect(f.db.sqlite.prepare(`SELECT * FROM ${table}`).all()).toEqual([]);
+    await client.close(database);
+    expectNoRows();
     f.db.sqlite.exec('DROP TRIGGER refuse_terminal_receipt');
     await client.open(binding);
     // Metadata creation is revision 1; the same-savepoint reap seals its observation feature at revision 2.

@@ -63,6 +63,7 @@ async function fixture() {
       register();
       const goal = await import(${JSON.stringify(moduleUrl)});
       const {CONTROL_RECEIPT_WRITERS}=await import(${JSON.stringify(new URL('../storage/receipt-table-writes.ts', import.meta.url).href)});
+      const {createWorkLifecycleOwner}=await import(${JSON.stringify(new URL('../storage/work-lifecycle-native.ts', import.meta.url).href)});
       const { ControlGoalInputSchema } = await import(${JSON.stringify(new URL('./goal-codecs.ts', import.meta.url).href)});
       const storage = await import(${JSON.stringify(dbUrl)});
       const migrations = await import(${JSON.stringify(migrationsUrl)});
@@ -86,7 +87,7 @@ async function fixture() {
           else {
             const admitted = ControlGoalInputSchema.parse(input);
             const prepared = await goal.prepareControlGoalCommand(db, admitted, workerData.mount);
-            result = db.sqlite.transaction(() => goal.applyControlGoalCommand(db, admitted, CONTROL_RECEIPT_WRITERS, prepared))();
+            result = db.sqlite.transaction(() => goal.applyControlGoalCommand(db, admitted, CONTROL_RECEIPT_WRITERS, prepared, createWorkLifecycleOwner()))();
           }
           parentPort.postMessage({ id, result });
         } catch (error) { parentPort.postMessage({ id, error: { code: error.code, message: error.message, status: error.status } }); }

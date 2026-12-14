@@ -151,7 +151,15 @@ describe('Harness delivery localization through real Core and shim owners', () =
           ? vi.spyOn(performance, 'now').mockImplementation(() => coreClock)
           : undefined;
       const responseDelayResets: number[] = [];
+      const dispatched = gate();
       const log = vi.spyOn(console, 'error').mockImplementation((line) => {
+        // The binding callback now precedes an asynchronous delivery check. Reset only
+        // once the real handoff starts, when the response observers will see the reset.
+        if (
+          shape === 'cancel-command' &&
+          JSON.parse(String(line)).event === 'worker.harness.dispatched'
+        )
+          dispatched.resolve();
         if (sampledDelay && JSON.parse(String(line)).event === 'worker.harness.response') {
           // Capture this response's window before its deferred reset can run.
           responseDelayResets.push(delaySource.resetCount);
@@ -294,7 +302,6 @@ describe('Harness delivery localization through real Core and shim owners', () =
         }
         pollCompleted.resolve();
       });
-      const committed = gate();
       const resultEntered = gate();
       const retried = gate();
       const responseFailed = gate();
@@ -322,7 +329,6 @@ describe('Harness delivery localization through real Core and shim owners', () =
           rawTokens = ['workerControlToken', 'inferenceToken', 'capabilityToken'].map(
             (name) => wireCommand.body[name] as string
           );
-          committed.resolve();
           return wireCommand;
         },
         // Model the outside Workspace consumer; this suite proves Core/shim diagnostics, not native execution.
@@ -413,7 +419,7 @@ describe('Harness delivery localization through real Core and shim owners', () =
             stream.end(body);
             if (shape === 'cancel-command' && path.endsWith('/poll') && dispatchCount === 0) {
               await Promise.race([
-                committed.promise,
+                dispatched.promise,
                 headers.then(() => {
                   throw new Error('Expected dispatch before command response.');
                 }),
