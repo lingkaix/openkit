@@ -22,6 +22,7 @@ const receipt = 'storage/core-write-receipts.ts';
 const decide = 'storage/desired-object-decide.ts';
 const desired = 'storage/nanohost-desired-objects-native.ts';
 const main = 'index.ts';
+const types = 'storage/core-write-types.ts';
 
 const rules = {
   a: 'Exact owner exports',
@@ -47,6 +48,9 @@ const ownerExports = new Map([
       'CoreWriteCallOptions',
       'DatabasePort',
       'NanoHostOwnerBinding',
+      'ServerWorkKernel',
+      'ServerWorkOwnerBinding',
+      'WorkspaceMutationLatePublisher',
       'WORKSPACE_MUTATION_LATE_PUBLISHERS',
       'WorkspaceFreezeAdmission',
       'WorkspaceFrozenAdmission',
@@ -56,6 +60,19 @@ const ownerExports = new Map([
       'readWorkspaceLifecycleAtRoot',
     ],
   ],
+  [
+    entry,
+    [
+      'ControlStorePublicationGuard',
+      'CoreWriteCallOptions',
+      'CoreWriteDatabaseHold',
+      'CoreWriteEntry',
+      'CoreWriteEntryOpening',
+      'CoreWriteHostIndex',
+      'createCoreWriteEntry',
+    ],
+  ],
+  [types, ['ControlSqlStatement', 'ControlWorkerFailureCode', 'ControlPhysicalForecastFiles']],
   [receipt, ['lookupDecidingReceiptInTx']],
   [desired, ['applyNanoHostDesiredObjectsMutation']],
   [decide, ['decideDesiredObjectTransition']],
@@ -320,6 +337,7 @@ function check(input, mainModules = []) {
   const findings = [];
   const edges = new Map();
   const imports = [];
+  const wireAccess = [];
   const reexports = [];
   const add = (rule, path, line, detail) => findings.push({ rule, path, line, detail });
   for (const path of [main, ...ownerExports.keys()]) {
@@ -337,6 +355,30 @@ function check(input, mainModules = []) {
         global: (n) => (n === 'require' ? 'require' : undefined),
       });
     const report = (rule, node, detail) => add(rule, path, line(source, node), detail);
+    if (path === types) {
+      for (const statement of source.statements) {
+        if (ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) continue;
+        if (
+          (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) &&
+          !references(statement, origin)?.[1] &&
+          (statement.moduleSpecifier || statement.isTypeOnly)
+        )
+          continue;
+        report('a', statement, 'expected a type-only declaration');
+      }
+      walk(source, (node) => {
+        if (!ts.isPropertySignature(node) && !ts.isMethodSignature(node)) return;
+        const name = ts.isComputedPropertyName(node.name)
+          ? literal(node.name.expression)
+          : node.name.text;
+        if (
+          /^(?:attemptId|requestId|commandId|wireEnvelope|envelope|protocolVersion|transferList|framing|decisionCell)$/i.test(
+            name
+          )
+        )
+          report('a', node, `wire field ${name} in public types`);
+      });
+    }
     const allowed = ownerExports.get(path);
     if (allowed) {
       const actual = exportsOf(source);
@@ -354,7 +396,8 @@ function check(input, mainModules = []) {
         const target = modulePath(path, spec, files);
         if (live && files.has(target)) deps.push(target);
         if (live && driver.test(spec)) imports.push({ path, line: line(source, node), spec });
-        if (privateModules.has(target) && path !== entry) report('c', node, `imports ${target}`);
+        if (privateModules.has(target) && path !== entry)
+          wireAccess.push([path, line(source, node), `imports ${target}`]);
         if (live && ts.isExportDeclaration(node)) {
           if (!node.exportClause) reexports.push({ path, target });
           else if (ts.isNamedExports(node.exportClause)) {
@@ -370,17 +413,7 @@ function check(input, mainModules = []) {
           }
         }
       }
-      if (
-        !path.startsWith('../') &&
-        path !== entry &&
-        !unrelatedPosts.has(path) &&
-        ![
-          worker,
-          reader,
-          'storage/core-write-worker-helpers.ts',
-          'storage/workspace-backup-worker.ts',
-        ].includes(path)
-      ) {
+      if (!path.startsWith('../') && path !== entry && !unrelatedPosts.has(path)) {
         const member = ts.isPropertyAccessExpression(node)
           ? node.name.text
           : ts.isElementAccessExpression(node)
@@ -388,15 +421,20 @@ function check(input, mainModules = []) {
             : ts.isBindingElement(node)
               ? (node.propertyName ?? node.name).text
               : undefined;
-        if (member === 'postMessage') report('c', node, 'accesses postMessage outside the entry');
+        if (member === 'postMessage')
+          wireAccess.push([path, line(source, node), 'accesses postMessage outside the entry']);
       }
       checkSql(path, node, report);
     });
   }
   const fromMain = reachable(edges, [main, ...mainModules]);
   const fromWorker = reachable(edges, workerRoots);
+  const workerOnly = (path) => fromWorker.has(path) && !fromMain.has(path);
+  for (const [path, position, detail] of wireAccess) {
+    if (!workerOnly(path)) add('c', path, position, detail);
+  }
   for (const { path, line, spec } of imports) {
-    if (fromMain.has(path) || !fromWorker.has(path))
+    if (!workerOnly(path))
       add(
         'b',
         path,
@@ -419,12 +457,24 @@ function examples() {
   const green = new Map([
     [client, stub(client)],
     [
+      reader,
+      'import type { Command } from "./control-store-worker-protocol.js"; port.postMessage(reply);',
+    ],
+    [
+      types,
+      ownerExports
+        .get(types)
+        .map((name) => `export type ${name} = { value:string };`)
+        .join('\n'),
+    ],
+    [
       main,
       "import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';",
     ],
     [
       entry,
-      "import type { Command } from './control-store-worker-protocol.js'; function send() { worker.postMessage({}); }",
+      stub(entry) +
+        "import type { Command } from './control-store-worker-protocol.js'; function send() { worker.postMessage({}); }",
     ],
     [
       worker,
@@ -442,6 +492,30 @@ function examples() {
     ['runtime/misc.test.ts', "import Database from 'better-sqlite3';"],
   ]);
   const samples = [
+    [
+      'a',
+      types,
+      'const runtime = 1; export { runtime as ControlSqlStatement };',
+      'type Local = number;',
+    ],
+    [
+      'a',
+      types,
+      'interface Request { attemptId: number }',
+      'interface Request { batchSize: number }',
+    ],
+    [
+      'c',
+      main,
+      'import type {Command} from "./storage/control-store-worker-protocol.js";',
+      'import type {ControlSqlStatement} from "./storage/core-write-types.js";',
+    ],
+    [
+      'c',
+      main,
+      'import "./storage/core-write-c2a-read-worker.js";',
+      'import type { Read } from "./storage/core-write-c2a-read-worker.js";',
+    ],
     ['a', client, 'export { request as leak };', 'const local = 1;'],
     [
       'a',
