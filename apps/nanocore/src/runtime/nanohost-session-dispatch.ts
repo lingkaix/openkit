@@ -42,15 +42,20 @@ import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-work
 import { WorkerControlGatewayError } from '../operation-error.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import {
+  type CoreWriteRouteKind,
+  projectOutcomeForRoute,
+  type RouteResponseWritability,
+} from '../storage/core-write-outcomes.js';
+import type { HostTenureBinding } from '../storage/core-write-tenure.js';
 import type { CoreDb } from '../storage/db.js';
 import { readDurableOriginalCommitByRequestId } from '../storage/lifecycle-commit-p03.js';
 import { readNanoHostDesiredObject } from '../storage/nanohost-desired-objects-native.js';
 import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
 import {
   type AdmittedNanoHostTransportStorage,
-  afterAdmittedNanoHostAcknowledgement,
   NanoHostAcknowledgementUnavailable,
-  type NanoHostJournalResult,
+  NanoHostClassifiedWriteError,
   type RetirementInspectionIntent,
   RetirementInspectionReceiptSchema,
   transitionAdmittedNanoHostRuntimeTarget,
@@ -92,6 +97,7 @@ import {
   type NanoHostObjectExchange,
   NanoHostObjectExchangeError,
   type NanoHostObjectTransferImportStream,
+  validateImageSettlementRequestId,
 } from './nanohost-object-exchange.js';
 import {
   getNanoHostRuntimeTarget,
@@ -228,6 +234,8 @@ export type SettleNanoHostPreparedImage = (input: {
     { kind: 'image-intent' }
   >['target'];
   readonly originalExecution?: ExecutionStepRef;
+  /** True when Core `image-result` already committed inside `apply-sync` (S3/S8 cross-store handoff only). */
+  readonly coreSettled?: boolean | undefined;
 }) => Promise<void>;
 
 /** Dependencies for authoritative session dispatch. */
@@ -281,6 +289,7 @@ interface NanoHostReadinessRuntimeTarget {
 /** One process-local physical readiness observation, rechecked against its durable owner. */
 interface NanoHostPhysicalReadiness {
   readonly connectionGeneration: number;
+  readonly connectionId?: string | undefined;
   readonly deleteRepeatSupported: boolean;
   readonly liveSandboxes: readonly string[];
   readonly liveMounts: readonly string[];
@@ -581,6 +590,19 @@ export function createNanoHostSessionDispatch(
   };
   let harnessLoginHandler: NanoHostHarnessLoginHandler | undefined;
 
+  function toTenureBinding(readiness: NanoHostPhysicalReadiness): HostTenureBinding | null {
+    if (!readiness.connectionId) return null;
+    return {
+      targetId: readiness.runtimeTarget.targetId,
+      deploymentId: readiness.runtimeTarget.deploymentId,
+      identityId: readiness.runtimeTarget.identityId,
+      physicalEpoch: readiness.physicalEpoch,
+      connectionGeneration: readiness.connectionGeneration,
+      connectionId: readiness.connectionId,
+      receiptStoreId: readiness.receiptStoreId,
+    };
+  }
+
   /** Repeats both native session and RuntimeTarget authority on the exact selected connection. */
   function assertCurrentCarriage(
     physical: object,
@@ -588,12 +610,21 @@ export function createNanoHostSessionDispatch(
     durableTargetSelected = false
   ): void {
     requireAuthoritativeSession(input.sessionAuthority, physical);
+    const currentConnectionId = input.sessionAuthority.connectionId?.(physical) ?? undefined;
     if (
       currentReadiness !== readiness ||
       readyPhysicalConnections.get(physical) !== readiness ||
-      input.sessionAuthority.connectionGeneration(physical) !== readiness.connectionGeneration
+      input.sessionAuthority.connectionGeneration(physical) !== readiness.connectionGeneration ||
+      (readiness.connectionId !== undefined && currentConnectionId !== readiness.connectionId)
     ) {
       throw effectTransportError(409, 'NanoHost effect connection readiness changed.');
+    }
+    const tenure = toTenureBinding(readiness);
+    const barrier =
+      readiness.runtimeTarget.nativeStorage?.v2?.publicationBarrier ??
+      readiness.runtimeTarget.nativeStorage?.publicationBarrier;
+    if (tenure && barrier && !barrier.isOriginalConnectionCurrent(tenure)) {
+      throw effectTransportError(409, 'NanoHost effect connection tenure was revoked.');
     }
     if (!durableTargetSelected) requireCurrentReadiness(readiness);
   }
@@ -604,6 +635,7 @@ export function createNanoHostSessionDispatch(
       identityId: readiness.runtimeTarget.identityId,
       deploymentId: readiness.runtimeTarget.deploymentId,
       connectionGeneration: readiness.connectionGeneration,
+      ...(readiness.connectionId ? { connectionId: readiness.connectionId } : {}),
       physicalEpoch: readiness.physicalEpoch,
       receiptStoreId: readiness.receiptStoreId,
       ...(readiness.runtimeTarget.nativeStorage
@@ -642,14 +674,25 @@ export function createNanoHostSessionDispatch(
     readNativeStorage: readNativeStorageForObjects,
     readCoreDb: () => input.coreDb,
     onHealthySync(readiness, observedAt) {
-      const target =
-        currentReadiness &&
-        currentReadiness.runtimeTarget.targetId === readiness.targetId &&
-        currentReadiness.physicalEpoch === readiness.physicalEpoch &&
-        currentReadiness.connectionGeneration === readiness.connectionGeneration
-          ? currentReadiness.runtimeTarget
-          : activeLeaseTarget;
-      if (target) refreshHostLeaseTimer(target, observedAt);
+      // D1-W5: Require exact current connection tenure; never fall back to a stale `activeLeaseTarget`.
+      if (
+        !currentReadiness ||
+        currentReadiness.runtimeTarget.targetId !== readiness.targetId ||
+        currentReadiness.physicalEpoch !== readiness.physicalEpoch ||
+        currentReadiness.connectionGeneration !== readiness.connectionGeneration ||
+        (readiness.connectionId !== undefined &&
+          currentReadiness.connectionId !== readiness.connectionId)
+      ) {
+        return;
+      }
+      const tenure = toTenureBinding(currentReadiness);
+      const barrier =
+        currentReadiness.runtimeTarget.nativeStorage?.v2?.publicationBarrier ??
+        currentReadiness.runtimeTarget.nativeStorage?.publicationBarrier;
+      if (tenure && barrier && !barrier.isOriginalConnectionCurrent(tenure)) {
+        return;
+      }
+      refreshHostLeaseTimer(currentReadiness.runtimeTarget, observedAt);
     },
     requireImageDecidingStorage,
     async admitCoreImageJournal({
@@ -659,6 +702,7 @@ export function createNanoHostSessionDispatch(
       imageExecution,
       settlementMeta,
     }) {
+      validateImageSettlementRequestId(objectId);
       const coreDb = input.coreDb;
       if (!coreDb) {
         throw effectTransportError(503, 'NanoHost image deciding storage is unavailable.');
@@ -794,17 +838,21 @@ export function createNanoHostSessionDispatch(
     async readSettledPreparedImage(requestId, meta) {
       const storage = readNativeStorageForObjects();
       if (!storage) return null;
-      const known = await afterAdmittedNanoHostAcknowledgement(storage, () => {
-        const read = storage.owner.read((sqlite) =>
-          readWorkerImageSettlement({ sqlite }, requestId)
-        );
-        if (read.state !== 'ready') throw new WorkerImageSettlementDeferred();
-        return read.value;
-      });
+      const read = storage.owner.read((sqlite) => readWorkerImageSettlement({ sqlite }, requestId));
+      if (read.state !== 'ready') throw new WorkerImageSettlementDeferred();
+      const known = read.value;
       if (!known) return null;
       return settledImageResult(known, meta, requestId, meta.operation);
     },
-    async settlePreparedImage({ objectId, meta, outcome, readiness, originalExecutionRef }) {
+    async settlePreparedImage({
+      objectId,
+      meta,
+      outcome,
+      readiness,
+      originalExecutionRef,
+      coreSettled,
+    }) {
+      validateImageSettlementRequestId(objectId);
       if (!input.coreDb || !input.settlePreparedImage) {
         throw new WorkerImageSettlementDeferred();
       }
@@ -833,16 +881,13 @@ export function createNanoHostSessionDispatch(
           physicalEpoch: readiness.physicalEpoch,
         },
         ...(originalExecution ? { originalExecution } : {}),
+        ...(coreSettled !== undefined ? { coreSettled } : {}),
       });
       const storage = readiness.nativeStorage ?? readNativeStorageForObjects();
       if (!storage) throw new WorkerImageSettlementDeferred();
-      const retained = await afterAdmittedNanoHostAcknowledgement(storage, () => {
-        const read = storage.owner.read((sqlite) =>
-          readWorkerImageSettlement({ sqlite }, objectId)
-        );
-        if (read.state !== 'ready') throw new WorkerImageSettlementDeferred();
-        return read.value;
-      });
+      const read = storage.owner.read((sqlite) => readWorkerImageSettlement({ sqlite }, objectId));
+      if (read.state !== 'ready') throw new WorkerImageSettlementDeferred();
+      const retained = read.value;
       if (!retained) throw new WorkerImageSettlementDeferred();
       if (JSON.stringify(retained) !== JSON.stringify(settlement)) {
         throw new WorkerImageSettlementConflict();
@@ -915,58 +960,7 @@ export function createNanoHostSessionDispatch(
       } else if (unprovedStatus) {
         await subject.hold(unprovedStatus);
       }
-    },
-    async settleSandboxStopReceipt({
-      physicalConnection,
-      readiness,
-      resultOnly,
-      result,
-      idleDeleteReceiptRequired,
-    }) {
-      const physicalReadiness = readyPhysicalConnections.get(physicalConnection);
-      const journalOwner = physicalReadiness?.runtimeTarget.nativeStorage?.owner;
-      const receiveEffectResult = journalOwner?.receiveEffectResult;
-      if (!receiveEffectResult || !physicalReadiness) {
-        if (idleDeleteReceiptRequired) {
-          throw effectTransportError(503, 'NanoHost effect receipt owner is unavailable.');
-        }
-        return false;
-      }
-      const receipt: NanoHostJournalResult = {
-        kind: 'idle-delete-result',
-        resultOnly,
-        receiptStoreId: physicalReadiness.receiptStoreId,
-        receipt: CoreIdleDeleteReceiptSchema.parse({
-          result,
-          observer: {
-            targetId: readiness.targetId,
-            identityId: readiness.identityId,
-            deploymentId: readiness.deploymentId,
-            physicalEpoch: readiness.physicalEpoch,
-            connectionGeneration: readiness.connectionGeneration,
-          },
-        }),
-      };
-      try {
-        return await receiveEffectResult(
-          physicalConnection,
-          input.sessionAuthority,
-          receipt,
-          () => {
-            assertCurrentCarriage(physicalConnection, physicalReadiness);
-          }
-        );
-      } catch (error) {
-        if (
-          error instanceof ControlStoreWorkerError &&
-          ['busy', 'unavailable', 'owner-recovery-required', 'owner-missing', 'not-open'].includes(
-            error.code
-          )
-        ) {
-          throw new NanoHostAcknowledgementUnavailable(error);
-        }
-        throw error;
-      }
+      // S3/S4: Core `idle-delete-result` receipts commit atomically inside `apply-sync` (never post-commit).
     },
     verifyStorageAdmission({
       readiness,
@@ -1052,62 +1046,6 @@ export function createNanoHostSessionDispatch(
       const owner = readiness.nativeStorage?.owner ?? readNativeStorageForObjects()?.owner;
       if (!owner) return;
       await resolveCapturedWriterHold(owner, writerHold, observed);
-    },
-    async settleRetirementInspection({
-      physicalConnection,
-      readiness,
-      requestId,
-      result,
-      required,
-    }) {
-      const physicalReadiness = readyPhysicalConnections.get(physicalConnection);
-      const receiveEffectResult =
-        physicalReadiness?.runtimeTarget.nativeStorage?.owner.receiveEffectResult;
-      if (!receiveEffectResult || !physicalReadiness) {
-        if (required) {
-          throw effectTransportError(503, 'NanoHost effect receipt owner is unavailable.');
-        }
-        return false;
-      }
-      const receipt: NanoHostJournalResult = {
-        kind: 'retirement-inspection-result',
-        receipt: RetirementInspectionReceiptSchema.parse({
-          requestId,
-          observer: {
-            targetId: readiness.targetId,
-            identityId: readiness.identityId,
-            deploymentId: readiness.deploymentId,
-            physicalEpoch: readiness.physicalEpoch,
-            connectionGeneration: readiness.connectionGeneration,
-            receiptStoreId: readiness.receiptStoreId,
-          },
-          result,
-        }),
-      };
-      try {
-        const accepted = await receiveEffectResult(
-          physicalConnection,
-          input.sessionAuthority,
-          receipt,
-          () => {
-            assertCurrentCarriage(physicalConnection, physicalReadiness, true);
-          }
-        );
-        if (!accepted && required) {
-          throw effectTransportError(503, 'NanoHost effect receipt occurrence is unavailable.');
-        }
-        return accepted;
-      } catch (error) {
-        if (
-          error instanceof ControlStoreWorkerError &&
-          ['busy', 'unavailable', 'owner-recovery-required', 'owner-missing', 'not-open'].includes(
-            error.code
-          )
-        ) {
-          throw new NanoHostAcknowledgementUnavailable(error);
-        }
-        throw error;
-      }
     },
     async stageTransferExport(spec, objectId, request, assertCurrent) {
       const metadata = readFileDataHeaders(request.headers);
@@ -1386,8 +1324,10 @@ export function createNanoHostSessionDispatch(
       if (applied.state !== 'ready' || !applied.value?.ready)
         throw effectTransportError(503, 'NanoHost RuntimeTarget readiness is unavailable.');
       requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
-      const acceptedReadiness = {
+      const connectionId = input.sessionAuthority.connectionId?.(physicalConnection) ?? undefined;
+      const acceptedReadiness: NanoHostPhysicalReadiness = {
         connectionGeneration,
+        ...(connectionId ? { connectionId } : {}),
         deleteRepeatSupported: readiness.deleteRepeat === true,
         liveSandboxes: observation.liveSandboxes,
         liveMounts: observation.liveMounts,
@@ -1399,6 +1339,15 @@ export function createNanoHostSessionDispatch(
       await native.owner.releaseRefusal?.reconcile();
       requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
       requireCurrentReadiness(acceptedReadiness);
+      const tenureBinding = input.sessionAuthority.bindSessionTargetTenure?.(physicalConnection, {
+        targetId: runtimeTarget.targetId,
+        deploymentId: runtimeTarget.deploymentId,
+        physicalEpoch,
+        receiptStoreId,
+      });
+      if (tenureBinding) {
+        native.publicationBarrier?.registerActiveConnection(tenureBinding);
+      }
       readyPhysicalConnections.set(physicalConnection, acceptedReadiness);
       currentReadiness = acceptedReadiness;
       refreshHostLeaseTimer(runtimeTarget, observation.observedAt);
@@ -1615,7 +1564,7 @@ export function registerNanoHostSessionSemanticRoutes(
     if (delivery.proofTimer) clearTimeout(delivery.proofTimer);
   };
   /** Reads exact dispatched authority; an accepted result or fenced successor always wins. */
-  const pendingDelivery = async (command: NanoHostHarnessCommand, signal?: AbortSignal) => {
+  const pendingDelivery = async (command: NanoHostHarnessCommand, _signal?: AbortSignal) => {
     const read = (sqlite: CoreDb['sqlite']) =>
       sqlite
         .prepare(
@@ -1632,11 +1581,7 @@ export function registerNanoHostSessionSemanticRoutes(
     }
     if (input.nativeStorage?.state === 'ready') {
       const storage = input.nativeStorage.value;
-      const result = await afterAdmittedNanoHostAcknowledgement(
-        storage,
-        () => storage.owner.read(read),
-        signal
-      );
+      const result = storage.owner.read(read);
       if (result.state === 'ready') return result.value;
     }
     throw effectTransportError(503, 'NanoHost Harness delivery storage is unavailable.');
@@ -1701,7 +1646,12 @@ export function registerNanoHostSessionSemanticRoutes(
       });
       return context.body(null, 204);
     } catch (error) {
-      return privateEffectError(error);
+      return await projectClassifiedRouteError(
+        'effect-other',
+        error,
+        (context.env as { readonly outgoing?: Http2ServerResponse } | undefined)?.outgoing,
+        input.nativeStorage?.state === 'ready' ? input.nativeStorage.value : undefined
+      );
     }
   });
 
@@ -2088,7 +2038,12 @@ export function registerNanoHostSessionSemanticRoutes(
         })
       );
     } catch (error) {
-      return privateEffectError(error);
+      return await projectClassifiedRouteError(
+        'effect-other',
+        error,
+        (context.env as { readonly outgoing?: Http2ServerResponse } | undefined)?.outgoing,
+        input.nativeStorage?.state === 'ready' ? input.nativeStorage.value : undefined
+      );
     }
   });
 }
@@ -2257,6 +2212,8 @@ export function registerNanoHostSessionEffectRoutes(
   };
 
   input.app.post('/api/nanohost/transport/objects/exchange', async (context) => {
+    const outgoing = (context.env as { readonly outgoing?: Http2ServerResponse } | undefined)
+      ?.outgoing;
     try {
       const path = '/api/nanohost/transport/objects/exchange';
       assertExposureAvailable(`POST ${path}`);
@@ -2283,7 +2240,7 @@ export function registerNanoHostSessionEffectRoutes(
         'content-type': 'application/json',
       });
     } catch (error) {
-      return privateEffectError(error);
+      return await projectClassifiedRouteError('objects-exchange', error, outgoing);
     }
   });
 
@@ -2324,7 +2281,7 @@ export function registerNanoHostSessionEffectRoutes(
       );
       return RESPONSE_ALREADY_SENT;
     } catch (error) {
-      return refuseNativeEffect(outgoing, error);
+      return await projectClassifiedRouteError('effect-image-result', error, outgoing);
     } finally {
       release?.();
     }
@@ -2351,7 +2308,7 @@ export function registerNanoHostSessionEffectRoutes(
       );
       return RESPONSE_ALREADY_SENT;
     } catch (error) {
-      return refuseNativeEffect(outgoing, error);
+      return await projectClassifiedRouteError('effect-import-poll', error, outgoing);
     } finally {
       release?.();
     }
@@ -2371,7 +2328,11 @@ export function registerNanoHostSessionEffectRoutes(
       assertExposureAvailable(`POST ${path}`);
       return context.body(null, 204);
     } catch (error) {
-      return privateEffectError(error);
+      return await projectClassifiedRouteError(
+        'effect-other',
+        error,
+        (context.env as { readonly outgoing?: Http2ServerResponse } | undefined)?.outgoing
+      );
     } finally {
       release?.();
     }
@@ -2393,7 +2354,11 @@ export function registerNanoHostSessionEffectRoutes(
         'x-openkit-object-id': objectId,
       });
     } catch (error) {
-      return privateEffectError(error);
+      return await projectClassifiedRouteError(
+        'effect-other',
+        error,
+        (context.env as { readonly outgoing?: Http2ServerResponse } | undefined)?.outgoing
+      );
     }
   });
 
@@ -2411,7 +2376,11 @@ export function registerNanoHostSessionEffectRoutes(
       assertExposureAvailable(`POST ${path}`);
       return context.body(null, 204);
     } catch (error) {
-      return privateEffectError(error);
+      return await projectClassifiedRouteError(
+        'effect-other',
+        error,
+        (context.env as { readonly outgoing?: Http2ServerResponse } | undefined)?.outgoing
+      );
     } finally {
       release?.();
     }
@@ -2465,6 +2434,84 @@ function refuseNativeEffect(outgoing: Http2ServerResponse | undefined, error: un
     return RESPONSE_ALREADY_SENT;
   }
   return privateEffectError(error);
+}
+
+/**
+ * Exhaustive route-outcome projector for `NanoHostClassifiedWriteError` (W9, D1-W9, A12, D1-W11-6).
+ * - Confines classified `Temporary` HTTP `503` strictly to `objects-exchange`.
+ * - Never sends a late status when headers were already sent or the H2 stream is closed/destroyed.
+ * - Routes `unknown` to W8 original-key readback with zero new public Unknown HTTP status code.
+ */
+export async function projectClassifiedRouteError(
+  route: CoreWriteRouteKind,
+  error: unknown,
+  outgoing?: Http2ServerResponse,
+  storage?: AdmittedNanoHostTransportStorage
+): Promise<Response> {
+  const responseState: RouteResponseWritability = outgoing
+    ? {
+        headersSent: outgoing.headersSent,
+        streamClosed: outgoing.stream.closed,
+        destroyed: outgoing.destroyed || outgoing.stream.destroyed,
+      }
+    : { headersSent: false, streamClosed: false, destroyed: false };
+
+  if (error instanceof NanoHostClassifiedWriteError) {
+    const projection = projectOutcomeForRoute(route, error.outcome, responseState);
+    switch (projection.action) {
+      case 'already-sent-noop':
+        if (outgoing && !outgoing.stream.closed && !outgoing.stream.destroyed) {
+          outgoing.stream.close(http2Constants.NGHTTP2_INTERNAL_ERROR);
+        }
+        return RESPONSE_ALREADY_SENT;
+      case 'reply-status':
+        return asApiError(
+          error.message,
+          'nanohost_object_exchange_temporary',
+          projection.httpStatus ?? 503
+        );
+      case 'delegate-route-refusal-mapper':
+        if (error.outcome.outcomeClass === 'refused') {
+          const status = error.originalStatus ?? 409;
+          return asApiError(error.outcome.message, error.outcome.domainCode, status);
+        }
+        return refuseNativeEffect(outgoing, error);
+      case 'keep-existing-route-failure':
+        return refuseNativeEffect(outgoing, error);
+      case 'reconcile-original-key': {
+        if (projection.triggerReadback && error.outcome.outcomeClass === 'unknown' && storage?.v2) {
+          try {
+            await storage.v2.client.reconciler.readbackByOriginalKey({
+              databaseKey: storage.v2.coreOpening.databaseKey,
+              originalKey: error.outcome.originalKey,
+              inputDigest: '',
+            });
+          } catch {
+            // Readback failure remains fail-closed without inventing a new public status.
+          }
+        }
+        if (!projection.canSendStatus) {
+          if (outgoing && !outgoing.stream.closed && !outgoing.stream.destroyed) {
+            outgoing.stream.close(http2Constants.NGHTTP2_INTERNAL_ERROR);
+          }
+          if (responseState.headersSent || responseState.streamClosed || responseState.destroyed) {
+            return RESPONSE_ALREADY_SENT;
+          }
+        }
+        return asApiError(
+          'NanoHost storage write outcome is unknown; reconciliation required.',
+          'nanohost_transport_effect_rejected',
+          409
+        );
+      }
+      default: {
+        const exhaustive: never = projection.action;
+        throw new Error(`Unhandled route outcome action: ${String(exhaustive)}`);
+      }
+    }
+  }
+
+  return refuseNativeEffect(outgoing, error);
 }
 
 /** Checks fallible header encoding before the dispatch owner can accept the operation. */
