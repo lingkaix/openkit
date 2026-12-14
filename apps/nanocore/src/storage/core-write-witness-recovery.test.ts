@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
+import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import type { CommandFinalAck } from './core-write-decision-word.js';
 import { host, physicalEpoch, targetId } from './core-write-witness-host.fixture.js';
 import { arm, journal, observe, within } from './core-write-witness-journal.fixture.js';
@@ -164,14 +165,26 @@ it('X6 D1-W8 the same business key with a different input digest is not a replay
   });
 });
 
-it('X6 D1-W8 an absent object with incomplete history is still unknown, not proof of non-commit', async () => {
+it('X6 D1-W8 deleting an object cannot undo its receipt; pruning the receipt makes the outcome unknown', async () => {
   const owner = await host();
   const f = journal(owner);
   const wire = f.observePosts();
   const id = 'missing-history';
   expect(await f.submit(id)).toMatchObject({ ok: true });
   const revision = f.object(id)!.desiredRevision;
-  // Fault after a real commit: remove only this test object's history, leaving the target cursor ahead.
+  const client = getControlStoreWorkerClient();
+  const [post] = wire.posted(id);
+  expect(post).toBeDefined();
+  const originalKey = f.target(id).originalKey;
+  const read = () =>
+    client.reconciler.readbackByOriginalKey({
+      databaseKey: f.database,
+      originalKey,
+      inputDigest: post!.inputDigest,
+    });
+  const committed = { kind: 'committed', originalKey, inputDigest: post!.inputDigest };
+  expect(await read()).toMatchObject(committed);
+  // SUP-W1-READBACK-1214: corrupt the projection while retaining the receipt.
   const removed = owner.core.sqlite
     .prepare(
       'DELETE FROM host_desired_objects WHERE target_id = ? AND object_id = ? AND desired_revision = ?'
@@ -185,10 +198,26 @@ it('X6 D1-W8 an absent object with incomplete history is still unknown, not proo
       .pluck()
       .get(targetId)
   ).toBe(revision);
-  expect(await wire.readback(id)).toMatchObject({
+  expect.soft(await read()).toMatchObject(committed);
+  const rows = () =>
+    owner.core.sqlite
+      .prepare(
+        "SELECT count(*) FROM idempotency_requests WHERE command_name='core-write.receipt' AND request_id=? AND input_hash=?"
+      )
+      .pluck()
+      .get(id, post!.inputDigest);
+  expect(rows()).toBe(1);
+  await client.transition(f.database, {
+    kind: 'command-receipt',
+    stage: 'maintenance',
+    scope: { coreId: 'server' },
+    referenceTime: new Date(Date.now() + 90 * 86400000).toISOString(),
+  });
+  expect(rows()).toBe(0);
+  expect(await read()).toMatchObject({
     kind: 'still-unknown',
-    reason: 'incomplete-history',
-    originalKey: f.target(id).originalKey,
+    reason: 'pruned-history',
+    originalKey,
   });
   expect(f.object(id)).toBeNull();
 });
