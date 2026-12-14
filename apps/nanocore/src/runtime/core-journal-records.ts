@@ -8,6 +8,7 @@ import {
   type ControlCoreIdleHarnessConsumptionInput,
   type CoreIdleHarnessConsumptionEvidence,
   CoreJournalRefusal,
+  matchesIdleDeleteScopeRefs,
 } from '../storage/core-journal-codecs.js';
 import type { DesiredStepTransition } from '../storage/core-write-ports.js';
 import type { CoreDb } from '../storage/db.js';
@@ -320,8 +321,12 @@ export function isIdleDeleteReceiptFor(
       (result.sandboxId === result.incarnationId &&
         result.originPhysicalEpoch === observer.physicalEpoch &&
         result.observingPhysicalEpoch === observer.physicalEpoch &&
-        original.control.inputRefs.at(-1) ===
-          commandInputHash({ attemptId: original.control.attemptId, sandboxId: result.sandboxId })))
+        original.control.attemptId !== null &&
+        matchesIdleDeleteScopeRefs(
+          original.control.inputRefs,
+          original.control.attemptId,
+          result.sandboxId
+        )))
   );
 }
 
