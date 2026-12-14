@@ -41,7 +41,6 @@ import {
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { WorkerControlGatewayError } from '../operation-error.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
-import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import {
   type CoreWriteRouteKind,
   projectOutcomeForRoute,
@@ -68,11 +67,10 @@ import {
   encodeExecutionJournalValue,
   executionJournalProcessWitness,
 } from './execution-journal.js';
-import {
-  CoreIdleDeleteReceiptSchema,
-  type ExecutionJournalIntent,
-  type ExecutionJournalSpan,
-  type ExecutionStepRef,
+import type {
+  ExecutionJournalIntent,
+  ExecutionJournalSpan,
+  ExecutionStepRef,
 } from './execution-step-journal.js';
 import { commandInputHash } from './idempotent-command.js';
 import {
@@ -98,6 +96,7 @@ import {
   NanoHostObjectExchangeError,
   type NanoHostObjectTransferImportStream,
   validateImageSettlementRequestId,
+  validatePreparedImageAdmission,
 } from './nanohost-object-exchange.js';
 import {
   getNanoHostRuntimeTarget,
@@ -893,6 +892,7 @@ export function createNanoHostSessionDispatch(
         throw new WorkerImageSettlementConflict();
       }
     },
+    validatePreparedImage: validatePreparedImageAdmission,
     validateSandboxSpec(spec) {
       if (
         !isEntityId('sbxi', spec.incarnationId) ||

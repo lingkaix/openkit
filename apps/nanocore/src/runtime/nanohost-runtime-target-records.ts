@@ -7,6 +7,7 @@ import { isEntityId, verifyLifecycleGate, verifyObjectFactGate } from '@openkit/
 import type Database from 'better-sqlite3';
 import type { CoreMode } from '../config/mode.js';
 import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
+import type { AsyncReadResult } from '../storage/core-write-reads.js';
 import {
   commitInSingleFileTransaction,
   readDurableOriginalCommitByKey,
@@ -860,6 +861,86 @@ export function getNanoHostRuntimeTarget(
 ): NanoHostRuntimeTargetRecord | null {
   const row = selectNanoHostRuntimeTarget(owner, targetId);
   return row ? mapNanoHostRuntimeTargetRow(row) : null;
+}
+
+/**
+ * Independent async off-Main status observation (W6): never waits on `TargetPublicationBarrier`
+ * and never fabricates absence from `unavailable` or `failed-verification`.
+ */
+export async function readConfiguredNanoHostRuntimeTargetStatusAsync(input: {
+  readonly readSnapshot: (
+    targetId: string
+  ) => Promise<AsyncReadResult<NanoHostRuntimeTargetRecord | null>>;
+  readonly mode: CoreMode;
+  readonly nanoHostConfig?: Pick<OpenKitNanoHostConfig, 'identityId' | 'deploymentId'>;
+}): Promise<NanoHostRuntimeTargetStatusObservation> {
+  if (input.mode !== 'server') {
+    return {
+      ok: false,
+      code: 'nanohost_transport_admin_server_mode_required',
+      httpStatus: 404,
+      message: 'NanoHost transport administration is only available in server mode.',
+    };
+  }
+  const unavailable = {
+    ok: false,
+    code: 'nanohost_transport_storage_unavailable',
+    httpStatus: 503,
+    message: 'NanoHost transport token storage is unavailable.',
+  } as const;
+  if (!input.nanoHostConfig) {
+    return {
+      ok: false,
+      code: 'nanohost_transport_config_unavailable',
+      httpStatus: 503,
+      message: 'NanoHost deployment configuration is unavailable.',
+    };
+  }
+  const observed = await input.readSnapshot(input.nanoHostConfig.identityId);
+  switch (observed.state) {
+    case 'unavailable':
+    case 'failed-verification':
+      return unavailable;
+    case 'proved-absent':
+      return {
+        ok: false,
+        code: 'nanohost_runtime_target_not_found',
+        httpStatus: 404,
+        message: 'Configured NanoHost RuntimeTarget is unavailable.',
+      };
+    case 'value': {
+      const target = observed.value;
+      if (
+        !target ||
+        target.identityId !== input.nanoHostConfig.identityId ||
+        target.deploymentId !== input.nanoHostConfig.deploymentId
+      ) {
+        return {
+          ok: false,
+          code: 'nanohost_runtime_target_not_found',
+          httpStatus: 404,
+          message: 'Configured NanoHost RuntimeTarget is unavailable.',
+        };
+      }
+      return {
+        ok: true,
+        status: NanoHostRuntimeTargetStatusResponseSchema.parse({
+          connectionGeneration: target.connectionGeneration,
+          deploymentId: target.deploymentId,
+          freshEmpty: target.freshEmpty,
+          identityId: target.identityId,
+          observedAt: target.observedAt,
+          physicalEpoch: target.physicalEpoch,
+          predecessorFenced: target.predecessorFenced,
+          ready: target.ready,
+        }),
+      };
+    }
+    default: {
+      const exhaustive: never = observed;
+      throw new Error(`Unhandled AsyncReadResult state: ${String(exhaustive)}`);
+    }
+  }
 }
 
 /**

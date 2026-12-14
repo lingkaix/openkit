@@ -13,6 +13,7 @@ import {
   readDurableOriginalCommitByKey,
   readDurableOriginalCommitByRequestId,
 } from '../storage/lifecycle-commit-p03.js';
+import { readNanoHostDesiredObject } from '../storage/nanohost-desired-objects-native.js';
 import { isSandboxReadyByBinding } from '../storage/sandbox-allocation-read.js';
 import { findNamedAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import {
@@ -566,8 +567,17 @@ export async function retirePreGrantCreate(
       'failed'
     );
   }
-  if (!binding || binding.attachmentGeneration < create.generation)
+  if (!binding || binding.attachmentGeneration < create.generation) {
+    // S10 / R1: A Core-only allocation decision with no Native storage reservation may retire once
+    // its Core desired object is proved absent or withdrawn.
+    const desired = readNanoHostDesiredObject(
+      coreDb.sqlite,
+      anchor.runtimeTargetId,
+      anchor.backendSessionId
+    );
+    if (!desired || desired.want !== 'run') return;
     throw new Error('NanoHost Create pre-grant release is unproved.');
+  }
 }
 
 /** Proves that the current Turn already consumed and applied this exact Create. */

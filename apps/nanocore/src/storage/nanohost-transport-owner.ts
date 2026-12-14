@@ -28,7 +28,12 @@ import type {
   TargetPublicationWaitResult,
 } from './core-write-publication.js';
 import type { HostTenureBinding } from './core-write-tenure.js';
-import { nowMonotonicMs, remainingTimeMs } from './core-write-time.js';
+import {
+  type AbsoluteMonotonicDeadline,
+  deadlineFromTimeoutMs,
+  nowMonotonicMs,
+  remainingTimeMs,
+} from './core-write-time.js';
 import type { ControlHarnessLifecycleInputSchema } from './harness-lifecycle-codecs.js';
 import type { NanoHostRuntimeTargetEpochKernel } from './nanohost-epoch-invalidation.js';
 import {
@@ -76,6 +81,13 @@ export interface TargetPublicationBarrierController extends TargetPublicationBar
   bindConnectionCommandRevoker(revoker: (connectionId: string) => number): void;
   /** Inspects the currently active publication stage for `targetId`, or `null` when idle. */
   activeStage(targetId: string): TargetPublicationStage | null;
+  /** Returns true when any target on this owner currently has an in-flight publication stage. */
+  hasActivePublication(): boolean;
+  /** Waits for all currently active publications on this owner within the caller's remaining deadline (W7). */
+  awaitAnyActivePublication(
+    deadline: AbsoluteMonotonicDeadline,
+    signal?: AbortSignal
+  ): Promise<TargetPublicationWaitResult>;
   /** Allows the transition owner holding `token` to confirm its own intermediate stage without exposing it to dependent callers (W7). */
   isOwnerTokenActive(token: TargetPublicationToken): boolean;
   /** Records one B12 diagnostic entry (`owner`, `originalKey`, `stage`, `firstFailedCheck`, `waitReason`, `posted`). */
@@ -404,6 +416,27 @@ export function createTargetPublicationBarrier(
       return activeByTarget.get(targetId)?.stage ?? null;
     },
 
+    hasActivePublication(): boolean {
+      return activeByTarget.size > 0;
+    },
+
+    async awaitAnyActivePublication(deadline, signal): Promise<TargetPublicationWaitResult> {
+      let lastPublished = 0;
+      for (;;) {
+        const activeTargetIds = [...activeByTarget.keys()];
+        if (activeTargetIds.length === 0) {
+          return { state: 'published', publishedGeneration: lastPublished };
+        }
+        const results = await Promise.all(
+          activeTargetIds.map((targetId) => this.awaitPublished(targetId, deadline, signal))
+        );
+        for (const result of results) {
+          if (result.state !== 'published') return result;
+          lastPublished = Math.max(lastPublished, result.publishedGeneration);
+        }
+      }
+    },
+
     isOwnerTokenActive(token): boolean {
       const entry = activeByTarget.get(token.targetId);
       return entry !== undefined && entry.originalOccurrenceKey === token.originalOccurrenceKey;
@@ -454,6 +487,49 @@ export function resolveCoreWriteClientPort(): CoreWriteClientPort | null {
     return candidate as CoreWriteClientPort;
   }
   return null;
+}
+
+const DEFAULT_PUBLICATION_BARRIER_WAIT_MS = 10_000;
+const defaultBarriersByOwner = new WeakMap<object, TargetPublicationBarrierController>();
+
+/**
+ * Resolves the single shared `TargetPublicationBarrierController` for an admitted NanoHost storage
+ * or owner object, lazily binding a per-owner controller when constructed outside `app.ts` (W7, X5).
+ */
+export function resolveTargetPublicationBarrier(
+  storageOrOwner:
+    | AdmittedNanoHostTransportStorage
+    | Pick<AdmittedNanoHostTransportStorage['owner'], 'read'>
+    | undefined
+): TargetPublicationBarrierController | undefined {
+  if (!storageOrOwner) return undefined;
+  if ('owner' in storageOrOwner) {
+    const explicit = storageOrOwner.publicationBarrier;
+    if (explicit) {
+      defaultBarriersByOwner.set(storageOrOwner.owner, explicit);
+      return explicit;
+    }
+    let existing = defaultBarriersByOwner.get(storageOrOwner.owner);
+    if (!existing) {
+      const port = resolveCoreWriteClientPort();
+      existing = createTargetPublicationBarrier({
+        owner: 'nanohost-transport-owner',
+        ...(port ? { revokeConnectionCommands: (id) => port.revokeConnectionCommands(id) } : {}),
+      });
+      defaultBarriersByOwner.set(storageOrOwner.owner, existing);
+    }
+    return existing;
+  }
+  let existing = defaultBarriersByOwner.get(storageOrOwner);
+  if (!existing) {
+    const port = resolveCoreWriteClientPort();
+    existing = createTargetPublicationBarrier({
+      owner: 'nanohost-transport-owner',
+      ...(port ? { revokeConnectionCommands: (id) => port.revokeConnectionCommands(id) } : {}),
+    });
+    defaultBarriersByOwner.set(storageOrOwner, existing);
+  }
+  return existing;
 }
 
 export interface NanoHostReleaseRefusal {
@@ -574,16 +650,31 @@ function publicationStageForTransition(
 
 /** Captures a distinct authenticated transport occurrence before submitting its original tuple. */
 export async function transitionAdmittedNanoHostRuntimeTarget(
-  { owner, kernel, publicationBarrier }: AdmittedNanoHostTransportStorage,
+  storage: AdmittedNanoHostTransportStorage,
   input: ControlRuntimeTargetInput,
   options?: {
     readonly occurrenceId?: string;
     readonly closeIdentity?: ExactCloseIdentity;
+    readonly signal?: AbortSignal;
   }
 ): Promise<StorageResult<'nanohost' | 'control-kernel', ControlRuntimeTargetResult>> {
+  const { owner, kernel } = storage;
+  const publicationBarrier = resolveTargetPublicationBarrier(storage);
   const occurrenceId = options?.occurrenceId ?? randomUUID();
   const stage = publicationStageForTransition(input);
   const targetId = 'targetId' in input ? input.targetId : undefined;
+  // W7: Wait for any prior in-flight publication on this target before starting a successor transition.
+  if (targetId && publicationBarrier && publicationBarrier.activeStage(targetId) !== null) {
+    const waited = await publicationBarrier.awaitPublished(
+      targetId,
+      deadlineFromTimeoutMs(DEFAULT_PUBLICATION_BARRIER_WAIT_MS),
+      options?.signal
+    );
+    if (waited.state !== 'published') {
+      if (input.kind === 'close') throw new ControlStoreWorkerError('unavailable', 'not-committed');
+      return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
+    }
+  }
   const token =
     targetId && publicationBarrier
       ? publicationBarrier.beginPublication(targetId, occurrenceId, stage)

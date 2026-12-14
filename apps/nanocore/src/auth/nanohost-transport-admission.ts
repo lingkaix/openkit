@@ -16,12 +16,16 @@ import {
   type CoreWriteClassifiedOutcome,
   projectOutcomeForRoute,
 } from '../storage/core-write-outcomes.js';
-import type { ExactCloseIdentity } from '../storage/core-write-publication.js';
+import type {
+  ExactCloseIdentity,
+  TargetPublicationToken,
+} from '../storage/core-write-publication.js';
 import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   type AdmittedNanoHostTransportStorage,
   NanoHostClassifiedWriteError,
+  resolveTargetPublicationBarrier,
   transitionAdmittedNanoHostRuntimeTarget,
 } from '../storage/nanohost-transport-owner.js';
 import type { StorageResult } from '../storage/storage-owner.js';
@@ -117,6 +121,7 @@ type TransportAdmissionStorage = {
       authoritativeGeneration: number | null,
       closeIdentity?: ExactCloseIdentity
     ): Promise<void>;
+    finishAllocationPublication?(): void;
   }>;
   close(
     input: RecordNanoHostRuntimeTargetConnectionCloseInput,
@@ -156,8 +161,28 @@ export async function admitNativeNanoHostTransportConnection(
   authority: NanoHostTransportSessionAuthority,
   input: AdmitNanoHostTransportConnectionInput
 ): Promise<AdmitNanoHostTransportConnectionResult> {
-  const { owner, v2, publicationBarrier } = storage;
-  const barrier = v2?.publicationBarrier ?? publicationBarrier;
+  const { owner, v2 } = storage;
+  const barrier = resolveTargetPublicationBarrier(storage);
+  let activeOwnAllocToken: TargetPublicationToken | undefined;
+  let activeOwnAllocCleanup: (() => void) | undefined;
+  const releaseOwnAllocToken = (generation: number) => {
+    activeOwnAllocCleanup?.();
+    activeOwnAllocCleanup = undefined;
+    const token = activeOwnAllocToken;
+    activeOwnAllocToken = undefined;
+    if (token && barrier) {
+      barrier.completePublication(token, generation);
+    }
+  };
+  const waitBeforeNativeRead = async () => {
+    if (activeOwnAllocToken) return;
+    if (!barrier || !barrier.hasActivePublication()) return;
+    const waited = await barrier.awaitAnyActivePublication(
+      deadlineFromTimeoutMs(ADMISSION_READ_TIMEOUT_MS),
+      input.signal
+    );
+    if (waited.state !== 'published') throw new NanoHostTransportStorageUnavailable();
+  };
   const transition = async (
     target: Parameters<typeof transitionAdmittedNanoHostRuntimeTarget>[1],
     closeIdentity?: ExactCloseIdentity
@@ -175,6 +200,7 @@ export async function admitNativeNanoHostTransportConnection(
     return await admitTransportConnection(
       {
         async verify(secret, options) {
+          await waitBeforeNativeRead();
           const request = requireNativeResult(
             owner.read((sqlite) =>
               prepareNanoHostTransportVerification({ sqlite }, secret, options)
@@ -210,31 +236,53 @@ export async function admitNativeNanoHostTransportConnection(
               ? token
               : null;
           }
+          await waitBeforeNativeRead();
           return requireNativeResult(
             owner.read((sqlite) => readCurrentTransportToken({ sqlite }, tokenId, now))
           );
         },
         async allocate(target, connection) {
           if (!owner.allocateTransportConnection) throw new NanoHostTransportStorageUnavailable();
+          if (barrier && barrier.activeStage(target.targetId) !== null) {
+            const waited = await barrier.awaitPublished(
+              target.targetId,
+              deadlineFromTimeoutMs(ADMISSION_CLOSE_TIMEOUT_MS),
+              input.signal
+            );
+            if (waited.state !== 'published') throw new NanoHostTransportStorageUnavailable();
+          }
           const occurrenceKey = `allocate:${target.targetId}:${randomUUID()}`;
           const allocToken = barrier?.beginPublication(
             target.targetId,
             occurrenceKey,
             'allocating'
           );
+          activeOwnAllocToken = allocToken;
+          const onConnectionClose = () => {
+            releaseOwnAllocToken(0);
+          };
+          if (connection.closed || connection.destroyed) {
+            releaseOwnAllocToken(0);
+          } else {
+            connection.once('close', onConnectionClose);
+            activeOwnAllocCleanup = () => {
+              connection.off('close', onConnectionClose);
+            };
+          }
           try {
             const allocated = await owner.allocateTransportConnection(
               storage.kernel,
               { ...target, kind: 'allocate' },
               connection
             );
-            if (allocToken && barrier) {
-              barrier.completePublication(allocToken, allocated.target.connectionGeneration);
-            }
             return {
               target: allocated.target,
               occurrenceKey,
+              finishAllocationPublication: () => {
+                releaseOwnAllocToken(allocated.target.connectionGeneration);
+              },
               closeDisconnected: async (authoritativeGeneration, closeIdentity) => {
+                releaseOwnAllocToken(allocated.target.connectionGeneration);
                 const identity: ExactCloseIdentity = closeIdentity ?? {
                   originalOccurrenceKey: `close-disconnected:${occurrenceKey}`,
                   closedGeneration: allocated.target.connectionGeneration,
@@ -252,13 +300,23 @@ export async function admitNativeNanoHostTransportConnection(
                   if (!res.ok) throw new NanoHostClassifiedWriteError(res.outcome);
                   return;
                 }
+                if (barrier && barrier.activeStage(target.targetId) !== null) {
+                  const waited = await barrier.awaitPublished(
+                    target.targetId,
+                    deadlineFromTimeoutMs(ADMISSION_CLOSE_TIMEOUT_MS),
+                    input.signal
+                  );
+                  if (waited.state !== 'published') throw new NanoHostTransportStorageUnavailable();
+                }
                 const closeToken = barrier?.beginPublication(
                   target.targetId,
                   identity.originalOccurrenceKey,
                   'closing'
                 );
                 try {
-                  await allocated.closeDisconnected(authoritativeGeneration);
+                  const latestAuthority =
+                    authority.authoritativeGeneration(target.identityId) ?? authoritativeGeneration;
+                  await allocated.closeDisconnected(latestAuthority);
                   if (closeToken && barrier) {
                     barrier.completePublication(closeToken, identity.closedGeneration);
                   }
@@ -274,9 +332,13 @@ export async function admitNativeNanoHostTransportConnection(
               },
             };
           } catch (err) {
-            if (allocToken && barrier) {
+            activeOwnAllocCleanup?.();
+            activeOwnAllocCleanup = undefined;
+            const failedToken = activeOwnAllocToken;
+            activeOwnAllocToken = undefined;
+            if (failedToken && barrier) {
               barrier.markPublicationLost(
-                allocToken,
+                failedToken,
                 err instanceof Error ? err.message : 'allocate_failed'
               );
             }
@@ -284,6 +346,7 @@ export async function admitNativeNanoHostTransportConnection(
           }
         },
         async close(target, closeIdentity) {
+          releaseOwnAllocToken(target.closedGeneration);
           const identity: ExactCloseIdentity = closeIdentity ?? {
             originalOccurrenceKey: `session-close:${target.targetId}:${target.closedGeneration}:${randomUUID()}`,
             closedGeneration: target.closedGeneration,
@@ -308,11 +371,14 @@ export async function admitNativeNanoHostTransportConnection(
       input
     );
   } catch (error) {
+    releaseOwnAllocToken(0);
     if (error instanceof NanoHostClassifiedWriteError) {
       return mapClassifiedAdmissionOutcome(error.outcome);
     }
     // A missing read, refused epoch or unknown owner commit cannot admit the physical connection.
     return { ok: false, reason: 'storage_unavailable' };
+  } finally {
+    releaseOwnAllocToken(0);
   }
 }
 
@@ -428,15 +494,16 @@ async function admitTransportConnection(
   return getControlStoreWorkerClient().runOperation(async () => {
     const targetId = request.targetId?.trim() || verified.ownerNanoHostIdentityId;
     const observedAt = (request.now ?? new Date()).toISOString();
-    const { target, occurrenceKey, closeDisconnected } = await storage.allocate(
-      {
-        deploymentId: verified.deploymentId,
-        identityId: verified.ownerNanoHostIdentityId,
-        observedAt,
-        targetId,
-      },
-      connection
-    );
+    const { target, occurrenceKey, closeDisconnected, finishAllocationPublication } =
+      await storage.allocate(
+        {
+          deploymentId: verified.deploymentId,
+          identityId: verified.ownerNanoHostIdentityId,
+          observedAt,
+          targetId,
+        },
+        connection
+      );
     const allocationOccurrenceKey =
       occurrenceKey ?? `allocate:${targetId}:${target.connectionGeneration}:${randomUUID()}`;
     const authoritativeGeneration = () =>
@@ -541,6 +608,8 @@ async function admitTransportConnection(
       await closeAllocated();
       return { ok: false, reason: 'rejected' };
     }
+
+    finishAllocationPublication?.();
 
     return {
       ok: true,

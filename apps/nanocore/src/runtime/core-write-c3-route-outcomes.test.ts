@@ -11,6 +11,7 @@ import {
 import {
   validateDesiredObjectAdmission,
   validateImageSettlementRequestId,
+  validatePreparedImageAdmission,
 } from './nanohost-object-exchange.js';
 import { projectClassifiedRouteError } from './nanohost-session-dispatch.js';
 
@@ -145,6 +146,7 @@ describe('Core Write C3 W9 route outcome projection and S4/S5 validators', () =>
           authoredContentDigest: `sha256:${'a'.repeat(64)}`,
           inputDigest: `sha256:${'b'.repeat(64)}`,
         },
+        validatePreparedImage: validatePreparedImageAdmission,
       })
     ).toThrow('64-character lowercase hex');
 
@@ -160,12 +162,10 @@ describe('Core Write C3 W9 route outcome projection and S4/S5 validators', () =>
         deleteRequestId: 'c'.repeat(64),
         imageDigest: `sha256:${'a'.repeat(64)}`,
         incarnationId: sandboxId,
+        leaseId: 'lease_01950000-0000-7000-8000-000000000301',
         originPhysicalEpoch: 'hepoch_01950000-0000-7000-8000-000000000001',
-        policyIntent: {
-          capabilities: [],
-          network: { mode: 'none' },
-          workspaceMode: 'read-write',
-        },
+        packageSnapshotId: 'pkg_01950000-0000-7000-8000-000000000301',
+        policyIntent: {},
         sandboxBindingRef: `sandbox-binding:${sandboxId}`,
         sandboxId,
         sandboxIntegrationBindingRef: `integration-binding:${sandboxId}`,
@@ -174,9 +174,8 @@ describe('Core Write C3 W9 route outcome projection and S4/S5 validators', () =>
           layoutDigest: `sha256:${'d'.repeat(64)}`,
           scopeDigest: `sha256:${'e'.repeat(64)}`,
           storageRef: 'wst_test_1',
-          targets: [{ target: 'workspace', volumeRef: 'vol_test_1' }],
+          targets: [{ target: '/openkit/threads', volumeRef: 'vol_test_1' }],
         },
-        workspaceId: 'ws_01950000-0000-7000-8000-000000000301',
       },
     };
     expect(() =>
