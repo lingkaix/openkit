@@ -19,6 +19,9 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::attempt_runtime::{AttemptHandle, JoinTicket};
+use crate::staging::{SecretBuf, SecretBufError, StagedTempDir};
+
 /// Declared execution-host credential slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialSlot {
@@ -70,6 +73,20 @@ pub enum SelectedCredential {
     Empty,
 }
 
+/// Result of runtime credential selection at connection time using `SecretBuf` custody (D8).
+#[derive(Debug)]
+pub(crate) enum SelectedSecretCredential {
+    /// Exactly one usable slot's material; secret stays in `SecretBuf` until final delivery.
+    Usable {
+        slot: CredentialSlot,
+        token_id: String,
+        issuance_generation: u64,
+        secret: SecretBuf,
+    },
+    /// Both slots empty or ambiguous; the NanoHost remains non-ready.
+    Empty,
+}
+
 /// Companion metadata on-disk projection (non-secret; no hash).
 ///
 /// Line-oriented UTF-8 with exactly these keys, one `key=value` per line:
@@ -96,37 +113,24 @@ struct CompanionMetadata {
     deployment_id: String,
 }
 
-/// Usable material loaded from exactly one declared slot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Usable material loaded from exactly one declared slot under `SecretBuf` custody (D8).
+#[derive(Debug)]
 struct UsableSlotMaterial {
     slot: CredentialSlot,
     token_id: String,
     issuance_generation: u64,
-    secret: String,
+    secret: SecretBuf,
 }
 
 /// Reads both declared slots and returns only the usable higher-generation
-/// credential for the configured identity and deployment.
-///
-/// Selection rules (accepted owner):
-/// - Read only the two declared slot paths; search nowhere else.
-/// - A slot is usable only when its secret and companion are regular non-link
-///   files owned by the effective service user with mode exactly `0600`,
-///   companion metadata parses, identity/deployment match context, and
-///   the secret is raw `okt_` material.
-/// - Missing, malformed, wrong-identity, wrong-deployment, or
-///   generation-ambiguous companion metadata is treated as empty for that slot.
-/// - Generation comes only from companion metadata, never mtime, filename, or
-///   content length.
-/// - When two usable slots share the same generation, the result is `Empty`.
-/// - This function does not fall back to the other slot after a later
-///   authentication rejection; callers present at most the selected material.
-pub fn select_usable_credential(
+/// credential inside `SecretBuf` (D8). Unselected or mismatched slot secrets are
+/// synchronously zeroed on drop.
+pub(crate) fn select_usable_credential_secret(
     paths: &SlotPairPaths,
     context: &CredentialSelectionContext,
-) -> SelectedCredential {
+) -> SelectedSecretCredential {
     let Ok(_lock) = SlotPairLock::acquire(paths) else {
-        return SelectedCredential::Empty;
+        return SelectedSecretCredential::Empty;
     };
     #[cfg(unix)]
     let service_uid = unsafe { libc::geteuid() };
@@ -149,14 +153,60 @@ pub fn select_usable_credential(
     select_from_usable_slots(slot_a, slot_b)
 }
 
+// L4-DELETE: superseded by `select_usable_credential_secret` returning `SecretBuf`
+/// Reads both declared slots and returns only the usable higher-generation
+/// credential for the configured identity and deployment.
+///
+/// Selection rules (accepted owner):
+/// - Read only the two declared slot paths; search nowhere else.
+/// - A slot is usable only when its secret and companion are regular non-link
+///   files owned by the effective service user with mode exactly `0600`,
+///   companion metadata parses, identity/deployment match context, and
+///   the secret is raw `okt_` material.
+/// - Missing, malformed, wrong-identity, wrong-deployment, or
+///   generation-ambiguous companion metadata is treated as empty for that slot.
+/// - Generation comes only from companion metadata, never mtime, filename, or
+///   content length.
+/// - When two usable slots share the same generation, the result is `Empty`.
+/// - This function does not fall back to the other slot after a later
+///   authentication rejection; callers present at most the selected material.
+pub fn select_usable_credential(
+    paths: &SlotPairPaths,
+    context: &CredentialSelectionContext,
+) -> SelectedCredential {
+    match select_usable_credential_secret(paths, context) {
+        SelectedSecretCredential::Empty => SelectedCredential::Empty,
+        SelectedSecretCredential::Usable {
+            slot,
+            token_id,
+            issuance_generation,
+            secret,
+        } => {
+            let Ok(sealed) = secret.seal_for_delivery() else {
+                return SelectedCredential::Empty;
+            };
+            let Ok(text) = sealed.as_str() else {
+                return SelectedCredential::Empty;
+            };
+            SelectedCredential::Usable {
+                slot,
+                token_id,
+                issuance_generation,
+                secret: text.to_owned(),
+            }
+        }
+    }
+}
+
 /// Chooses among at most two independently loaded usable slots.
+/// Any unselected slot's `SecretBuf` drops immediately and zeroes synchronously.
 fn select_from_usable_slots(
     slot_a: Option<UsableSlotMaterial>,
     slot_b: Option<UsableSlotMaterial>,
-) -> SelectedCredential {
+) -> SelectedSecretCredential {
     match (slot_a, slot_b) {
-        (None, None) => SelectedCredential::Empty,
-        (Some(only), None) | (None, Some(only)) => SelectedCredential::Usable {
+        (None, None) => SelectedSecretCredential::Empty,
+        (Some(only), None) | (None, Some(only)) => SelectedSecretCredential::Usable {
             slot: only.slot,
             token_id: only.token_id,
             issuance_generation: only.issuance_generation,
@@ -164,16 +214,16 @@ fn select_from_usable_slots(
         },
         (Some(a), Some(b)) => {
             if a.issuance_generation == b.issuance_generation {
-                SelectedCredential::Empty
+                SelectedSecretCredential::Empty
             } else if a.issuance_generation > b.issuance_generation {
-                SelectedCredential::Usable {
+                SelectedSecretCredential::Usable {
                     slot: a.slot,
                     token_id: a.token_id,
                     issuance_generation: a.issuance_generation,
                     secret: a.secret,
                 }
             } else {
-                SelectedCredential::Usable {
+                SelectedSecretCredential::Usable {
                     slot: b.slot,
                     token_id: b.token_id,
                     issuance_generation: b.issuance_generation,
@@ -184,7 +234,7 @@ fn select_from_usable_slots(
     }
 }
 
-/// Loads one declared slot; any usability failure yields `None` (empty).
+/// Loads one declared slot; any usability failure yields `None` (empty) and zeroes the secret.
 fn load_usable_slot(
     slot: CredentialSlot,
     secret_path: &Path,
@@ -192,8 +242,11 @@ fn load_usable_slot(
     context: &CredentialSelectionContext,
     service_uid: u32,
 ) -> Option<UsableSlotMaterial> {
-    let secret = read_service_slot_file(secret_path, service_uid)?;
-    if !usable_okt_secret(&secret) {
+    let secret = read_service_slot_secret(secret_path, service_uid)?;
+    let valid_secret = secret
+        .with_unsealed_bytes(usable_okt_secret_bytes)
+        .unwrap_or(false);
+    if !valid_secret {
         return None;
     }
     let companion =
@@ -211,7 +264,35 @@ fn load_usable_slot(
     })
 }
 
-/// Opens only the declared regular service-owned `0600` inode and reads that descriptor.
+/// Opens only the declared regular service-owned `0600` inode and reads secret bytes into `SecretBuf`.
+fn read_service_slot_secret(path: &Path, service_uid: u32) -> Option<SecretBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file()
+            || metadata.uid() != service_uid
+            || metadata.mode() & 0o7777 != REQUIRED_FILE_MODE
+        {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        Some(SecretBuf::new(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, service_uid);
+        None
+    }
+}
+
+/// Opens only the declared regular service-owned `0600` inode and reads non-secret companion UTF-8.
 ///
 /// No-follow opening prevents path substitution from redirecting the read. Nonblocking
 /// opening lets non-regular entries such as FIFOs fail validation without waiting for a writer.
@@ -242,12 +323,12 @@ fn read_service_slot_file(path: &Path, service_uid: u32) -> Option<String> {
     }
 }
 
-/// Returns whether `secret` is one presentable raw `okt_` token.
-fn usable_okt_secret(secret: &str) -> bool {
-    let Some(body) = secret.strip_prefix("okt_") else {
+/// Returns whether `secret` bytes form one presentable raw `okt_` token.
+fn usable_okt_secret_bytes(secret: &[u8]) -> bool {
+    let Some(body) = secret.strip_prefix(b"okt_") else {
         return false;
     };
-    !body.is_empty() && secret.bytes().all(|byte| byte.is_ascii_graphic())
+    !body.is_empty() && secret.iter().all(|byte| byte.is_ascii_graphic())
 }
 
 /// Parses the frozen std-only companion projection.
@@ -329,6 +410,139 @@ impl std::fmt::Display for SlotWriteError {
 
 impl std::error::Error for SlotWriteError {}
 
+/// Material written once into a named execution-host credential slot under `SecretBuf` custody (D8).
+#[derive(Debug)]
+pub(crate) struct SlotSecretWriteMaterial {
+    /// Durable Token id recorded in companion metadata.
+    pub token_id: String,
+    /// Issuance generation recorded in companion metadata.
+    pub issuance_generation: u64,
+    /// Owning NanoHost identity id.
+    pub identity_id: String,
+    /// Declared deployment id.
+    pub deployment_id: String,
+    /// Raw `okt_` secret held in `SecretBuf` until the final delivery gate.
+    pub secret: SecretBuf,
+}
+
+/// Writes raw `SecretBuf` and companion metadata into one declared slot at mode `0600` using
+/// `StagedTempDir` staging (D8).
+///
+/// Validates the unsealed secret before sealing, seals only at final delivery (zeroing the
+/// `SecretBuf` and dropping `SealedSecret` immediately after writing), and schedules each
+/// `StagedTempDir` on `cleanup_handle` off-loop when running inside an attempt (or removes
+/// them synchronously when `cleanup_handle` is `None`).
+pub(crate) fn write_credential_slot_secret(
+    paths: &SlotPairPaths,
+    slot: CredentialSlot,
+    material: SlotSecretWriteMaterial,
+    cleanup_handle: Option<&AttemptHandle>,
+) -> Result<Vec<JoinTicket>, SlotWriteError> {
+    if material.issuance_generation == 0 {
+        return Err(SlotWriteError {
+            message: "credential slot write requires a positive issuance generation".to_string(),
+        });
+    }
+    match material.secret.with_unsealed_bytes(usable_okt_secret_bytes) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(SlotWriteError {
+                message: "credential slot write requires raw okt_ secret material".to_string(),
+            });
+        }
+        Err(SecretBufError::Zeroed) => {
+            return Err(SlotWriteError {
+                message: "credential slot secret was zeroed before delivery".to_string(),
+            });
+        }
+        Err(SecretBufError::AlreadySealed) => {
+            return Err(SlotWriteError {
+                message: "credential slot secret was already sealed".to_string(),
+            });
+        }
+    }
+
+    let (secret_path, companion_path) = match slot {
+        CredentialSlot::A => (&paths.slot_a_secret, &paths.slot_a_companion),
+        CredentialSlot::B => (&paths.slot_b_secret, &paths.slot_b_companion),
+    };
+    let companion = format!(
+        "{COMPANION_TOKEN_ID_KEY}={}\n\
+         {COMPANION_ISSUANCE_GENERATION_KEY}={}\n\
+         {COMPANION_IDENTITY_ID_KEY}={}\n\
+         {COMPANION_DEPLOYMENT_ID_KEY}={}\n",
+        material.token_id,
+        material.issuance_generation,
+        material.identity_id,
+        material.deployment_id
+    );
+
+    #[cfg(unix)]
+    {
+        let companion_staged = stage_mode_0600_bytes(companion_path, companion.as_bytes())
+            .map_err(|message| SlotWriteError { message })?;
+        // Seal strictly at the final delivery gate; source `SecretBuf` is zeroed simultaneously.
+        let sealed = match material.secret.seal_for_delivery() {
+            Ok(sealed) => sealed,
+            Err(err) => {
+                let _ =
+                    cleanup_stage_dirs(vec![companion_staged.into_cleanup_stage()], cleanup_handle);
+                return Err(SlotWriteError {
+                    message: format!("credential slot secret unavailable at delivery: {err}"),
+                });
+            }
+        };
+        let secret_staged = match stage_mode_0600_bytes(secret_path, sealed.as_bytes()) {
+            Ok(staged) => {
+                drop(sealed);
+                staged
+            }
+            Err(message) => {
+                drop(sealed);
+                let _ =
+                    cleanup_stage_dirs(vec![companion_staged.into_cleanup_stage()], cleanup_handle);
+                return Err(SlotWriteError { message });
+            }
+        };
+        let (publish_result, cleanup_dirs) = publish_staged_pair(
+            paths,
+            secret_path,
+            secret_staged,
+            companion_path,
+            companion_staged,
+        );
+        let tickets = cleanup_stage_dirs(cleanup_dirs, cleanup_handle);
+        publish_result?;
+        Ok(tickets)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (secret_path, companion_path, companion, cleanup_handle);
+        Err(SlotWriteError {
+            message: "credential slot write requires unix 0600 file semantics".to_string(),
+        })
+    }
+}
+
+#[cfg(unix)]
+fn cleanup_stage_dirs(
+    stages: Vec<StagedTempDir>,
+    cleanup_handle: Option<&AttemptHandle>,
+) -> Vec<JoinTicket> {
+    let mut tickets = Vec::new();
+    for stage in stages {
+        if let Some(handle) = cleanup_handle {
+            if let Some(ticket) = handle.cleanup(stage) {
+                tickets.push(ticket);
+            }
+        } else {
+            let _ = stage.remove_now();
+        }
+    }
+    tickets
+}
+
+// L4-DELETE: superseded by `write_credential_slot_secret` taking `SlotSecretWriteMaterial` (`SecretBuf`)
 /// Writes raw secret and companion metadata into one declared slot at mode `0600`.
 ///
 /// This is the execution-host same-owner delivery surface that matches
@@ -349,51 +563,23 @@ pub fn write_credential_slot(
             message: "credential slot write requires raw okt_ secret material".to_string(),
         });
     }
-    if material.issuance_generation == 0 {
-        return Err(SlotWriteError {
-            message: "credential slot write requires a positive issuance generation".to_string(),
-        });
-    }
-
-    let (secret_path, companion_path) = match slot {
-        CredentialSlot::A => (&paths.slot_a_secret, &paths.slot_a_companion),
-        CredentialSlot::B => (&paths.slot_b_secret, &paths.slot_b_companion),
-    };
-    let companion = format!(
-        "{COMPANION_TOKEN_ID_KEY}={}\n\
-         {COMPANION_ISSUANCE_GENERATION_KEY}={}\n\
-         {COMPANION_IDENTITY_ID_KEY}={}\n\
-         {COMPANION_DEPLOYMENT_ID_KEY}={}\n",
-        material.token_id,
-        material.issuance_generation,
-        material.identity_id,
-        material.deployment_id
-    );
-
-    #[cfg(unix)]
-    {
-        let secret_staged = stage_mode_0600(secret_path, &material.secret)
-            .map_err(|message| SlotWriteError { message })?;
-        let companion_staged = stage_mode_0600(companion_path, &companion)
-            .map_err(|message| SlotWriteError { message })?;
-        publish_staged_pair(
-            paths,
-            secret_path,
-            secret_staged,
-            companion_path,
-            companion_staged,
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (secret_path, companion_path, companion);
-        Err(SlotWriteError {
-            message: "credential slot write requires unix 0600 file semantics".to_string(),
-        })
-    }
+    write_credential_slot_secret(
+        paths,
+        slot,
+        SlotSecretWriteMaterial {
+            token_id: material.token_id.clone(),
+            issuance_generation: material.issuance_generation,
+            identity_id: material.identity_id.clone(),
+            deployment_id: material.deployment_id.clone(),
+            secret: SecretBuf::from_string(material.secret.clone()),
+        },
+        None,
+    )?;
+    Ok(())
 }
 
-/// Publishes a staged secret and companion as one pair.
+/// Publishes a staged secret and companion as one pair, returning their `StagedTempDir`s
+/// for off-loop or synchronous cleanup regardless of success or failure.
 ///
 /// The process-shared slot lock covers companion invalidation and both renames.
 /// The old companion is removed before the secret is replaced, so a writer that
@@ -404,28 +590,37 @@ pub fn write_credential_slot(
 fn publish_staged_pair(
     paths: &SlotPairPaths,
     secret_path: &Path,
-    secret_staged: StagedSlotFile,
+    mut secret_staged: StagedSlotFile,
     companion_path: &Path,
-    companion_staged: StagedSlotFile,
-) -> Result<(), SlotWriteError> {
-    let _lock = SlotPairLock::acquire(paths)?;
-    before_companion_invalidation();
-    remove_published_file(companion_path)?;
-    secret_staged
-        .publish(secret_path)
-        .map_err(|message| SlotWriteError { message })?;
-    between_pair_publication();
-    if companion_publication_rejected() {
-        remove_published_file(secret_path)?;
-        return Err(SlotWriteError {
-            message: "credential companion publication failed".to_string(),
-        });
-    }
-    if let Err(message) = companion_staged.publish(companion_path) {
-        remove_published_file(secret_path)?;
-        return Err(SlotWriteError { message });
-    }
-    Ok(())
+    mut companion_staged: StagedSlotFile,
+) -> (Result<(), SlotWriteError>, Vec<StagedTempDir>) {
+    let result = (|| {
+        let _lock = SlotPairLock::acquire(paths)?;
+        before_companion_invalidation();
+        remove_published_file(companion_path)?;
+        secret_staged
+            .publish(secret_path)
+            .map_err(|message| SlotWriteError { message })?;
+        between_pair_publication();
+        if companion_publication_rejected() {
+            remove_published_file(secret_path)?;
+            return Err(SlotWriteError {
+                message: "credential companion publication failed".to_string(),
+            });
+        }
+        if let Err(message) = companion_staged.publish(companion_path) {
+            remove_published_file(secret_path)?;
+            return Err(SlotWriteError { message });
+        }
+        Ok(())
+    })();
+    (
+        result,
+        vec![
+            secret_staged.into_cleanup_stage(),
+            companion_staged.into_cleanup_stage(),
+        ],
+    )
 }
 
 fn before_companion_invalidation() {
@@ -558,87 +753,58 @@ impl Drop for SlotPairLock {
     }
 }
 
-/// A mode-`0600` temp that becomes the destination only after [`StagedSlotFile::publish`].
+/// A mode-`0600` file staged inside an owner-private `StagedTempDir` that becomes the
+/// destination only after [`StagedSlotFile::publish`].
 #[cfg(unix)]
 struct StagedSlotFile {
-    temp: PathBuf,
-    published: bool,
-}
-
-#[cfg(unix)]
-impl Drop for StagedSlotFile {
-    fn drop(&mut self) {
-        if !self.published {
-            let _ = fs::remove_file(&self.temp);
-        }
-    }
+    dir: StagedTempDir,
+    file_name: String,
 }
 
 #[cfg(unix)]
 impl StagedSlotFile {
-    fn publish(mut self, path: &Path) -> Result<(), String> {
-        fs::rename(&self.temp, path).map_err(|error| error.to_string())?;
-        self.published = true;
-        Ok(())
+    fn publish(&mut self, path: &Path) -> Result<(), String> {
+        self.dir
+            .publish_file(&self.file_name, path)
+            .map_err(|error| error.to_string())
+    }
+
+    fn into_cleanup_stage(self) -> StagedTempDir {
+        self.dir
     }
 }
 
-/// Stages UTF-8 contents in a new mode-`0600` temp beside `path` without publishing it.
+/// Stages bytes in a new mode-`0600` file inside a `StagedTempDir` beside `path` without
+/// publishing it.
 ///
 /// An existing inode is not truncated in place, so a permissive mode cannot
 /// observe the new bytes before the mode is `0600`.
 #[cfg(unix)]
-fn stage_mode_0600(path: &Path, contents: &str) -> Result<StagedSlotFile, String> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
+fn stage_mode_0600_bytes(path: &Path, bytes: &[u8]) -> Result<StagedSlotFile, String> {
+    use std::os::unix::fs::PermissionsExt;
 
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let parent = path
         .parent()
-        .filter(|parent| !parent.as_os_str().is_empty());
-    if let Some(parent) = parent {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let file_name = path
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_name = path
         .file_name()
-        .ok_or_else(|| "credential slot path has no file name".to_string())?;
-    let parent = parent.unwrap_or_else(|| Path::new("."));
-    let nonce = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty() && !name.contains('/') && *name != "." && *name != "..")
+        .ok_or_else(|| "credential slot path has invalid file name".to_string())?;
+    let dir = StagedTempDir::create(parent, ".slot-stage").map_err(|error| error.to_string())?;
+    let staged_path = dir
+        .stage_file(base_name, bytes)
+        .map_err(|error| error.to_string())?;
+    let mut permissions = fs::metadata(&staged_path)
         .map_err(|error| error.to_string())?
-        .as_nanos();
-    let mut temp_name = std::ffi::OsString::from(".");
-    temp_name.push(file_name);
-    temp_name.push(format!(".{}.{nanos}.{nonce}.tmp", std::process::id()));
-    let temp_path = parent.join(temp_name);
-    let write_result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(REQUIRED_FILE_MODE)
-            .open(&temp_path)
-            .map_err(|error| error.to_string())?;
-        file.write_all(contents.as_bytes())
-            .map_err(|error| error.to_string())?;
-        let mut permissions = file
-            .metadata()
-            .map_err(|error| error.to_string())?
-            .permissions();
-        permissions.set_mode(REQUIRED_FILE_MODE);
-        fs::set_permissions(&temp_path, permissions).map_err(|error| error.to_string())?;
-        file.sync_all().map_err(|error| error.to_string())?;
-        Ok(StagedSlotFile {
-            temp: temp_path.clone(),
-            published: false,
-        })
-    })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&temp_path);
-    }
-    write_result
+        .permissions();
+    permissions.set_mode(REQUIRED_FILE_MODE);
+    fs::set_permissions(&staged_path, permissions).map_err(|error| error.to_string())?;
+    Ok(StagedSlotFile {
+        dir,
+        file_name: base_name.to_owned(),
+    })
 }
 
 /// Clears one declared credential slot so it no longer holds usable material.
@@ -1476,5 +1642,192 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600, "the shared slot lock stays mode 0600");
+    }
+
+    #[test]
+    fn select_usable_credential_secret_returns_secret_buf_and_zeroes_on_seal_and_drop() {
+        let fixture = Fixture::new();
+        fixture.write_usable_slot(CredentialSlot::A, "tok_a", 1, SECRET_A);
+        fixture.write_usable_slot(CredentialSlot::B, "tok_b", 2, SECRET_B);
+
+        let selected = select_usable_credential_secret(&fixture.paths, &fixture.context);
+        let SelectedSecretCredential::Usable {
+            slot,
+            token_id,
+            issuance_generation,
+            secret,
+        } = selected
+        else {
+            panic!("expected Usable SecretBuf credential");
+        };
+        assert_eq!(slot, CredentialSlot::B);
+        assert_eq!(token_id, "tok_b");
+        assert_eq!(issuance_generation, 2);
+        let observer = secret.wipe_observer();
+        assert!(!observer.is_wiped());
+        secret
+            .with_unsealed_bytes(|bytes| assert_eq!(bytes, SECRET_B.as_bytes()))
+            .expect("unsealed bytes readable before delivery");
+        let sealed = secret.seal_for_delivery().expect("seal once at delivery");
+        assert_eq!(sealed.as_bytes(), SECRET_B.as_bytes());
+        assert!(observer.is_wiped());
+        assert!(secret.is_sealed());
+        drop(sealed);
+
+        // Generation tie returns Empty (both loaded SecretBufs dropped and zeroed).
+        fixture.write_usable_slot(CredentialSlot::A, "tok_a", 2, SECRET_A);
+        assert!(matches!(
+            select_usable_credential_secret(&fixture.paths, &fixture.context),
+            SelectedSecretCredential::Empty
+        ));
+    }
+
+    #[tokio::test]
+    async fn write_credential_slot_secret_seals_at_delivery_and_cleans_staged_dirs_off_loop() {
+        use crate::attempt_runtime::{AttemptRuntime, AttemptWorkResult, LaneConfig, SpawnOutcome};
+        use crate::exec_ctx::{
+            AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget,
+        };
+        use crate::host_control::{AttemptGrant, AttemptId, AttemptKey, AttemptOp, AttemptResidue};
+        use crate::host_kernel::ExecutorOutcome;
+        use crate::object_contract::HostObjectKind;
+
+        let fixture = Fixture::new();
+
+        // 1. Pre-zeroed SecretBuf fails closed without writing slot files.
+        let withdrawn = SecretBuf::from_string(SECRET_A.to_owned());
+        withdrawn.zero_now();
+        let err = write_credential_slot_secret(
+            &fixture.paths,
+            CredentialSlot::A,
+            SlotSecretWriteMaterial {
+                token_id: "tok_withdrawn".to_owned(),
+                issuance_generation: 1,
+                identity_id: IDENTITY.to_owned(),
+                deployment_id: DEPLOYMENT.to_owned(),
+                secret: withdrawn,
+            },
+            None,
+        )
+        .err()
+        .expect("zeroed secret must be refused");
+        assert!(err.message.contains("zeroed"));
+        assert!(!fixture.paths.slot_a_secret.exists());
+
+        // 2. Invalid secret fails before sealing and leaves no files.
+        let invalid = SecretBuf::from_string("not-okt-prefix".to_owned());
+        let invalid_view = invalid.revocable_view();
+        let invalid_obs = invalid.wipe_observer();
+        assert!(
+            write_credential_slot_secret(
+                &fixture.paths,
+                CredentialSlot::A,
+                SlotSecretWriteMaterial {
+                    token_id: "tok_bad".to_owned(),
+                    issuance_generation: 1,
+                    identity_id: IDENTITY.to_owned(),
+                    deployment_id: DEPLOYMENT.to_owned(),
+                    secret: invalid,
+                },
+                None,
+            )
+            .is_err()
+        );
+        assert!(!invalid_view.is_sealed(), "invalid secret must not be sealed");
+        assert!(invalid_obs.is_wiped(), "dropped invalid secret must be zeroed");
+
+        // 3. Valid SecretBuf seals at delivery and schedules StagedTempDirs off-loop via AttemptRuntime.
+        let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
+        let clock = Arc::new(ManualClock::new(0));
+        let budget = OwnerBudget::new(5_000, None, None);
+        let admitted_at = clock.now();
+        let deadline_at = budget.deadline_from(admitted_at);
+        let attempt_id = AttemptId::for_test(55);
+        let grant = AttemptGrant {
+            key: AttemptKey::new("slot-write-obj", attempt_id),
+            kind: HostObjectKind::Transfer,
+            op: AttemptOp::StartObject,
+            spec: serde_json::json!({}),
+            budget,
+            admitted_at,
+            deadline_at,
+            ctx: ExecCtx::bind_deadline(
+                attempt_id,
+                deadline_at,
+                clock,
+                AttemptCancelHandle::new(),
+                EpochCancelToken::new(),
+            ),
+            sandbox_facts: None,
+        };
+
+        let paths = fixture.paths.clone();
+        let secret = SecretBuf::from_string(SECRET_A.to_owned());
+        let observer = secret.wipe_observer();
+        let view = secret.revocable_view();
+        let outcome = runtime.spawn(grant, Default::default(), move |_grant, _loans, handle| async move {
+            let tickets = write_credential_slot_secret(
+                &paths,
+                CredentialSlot::A,
+                SlotSecretWriteMaterial {
+                    token_id: "tok_offloop".to_owned(),
+                    issuance_generation: 4,
+                    identity_id: IDENTITY.to_owned(),
+                    deployment_id: DEPLOYMENT.to_owned(),
+                    secret,
+                },
+                Some(&handle),
+            )
+            .expect("write_credential_slot_secret off-loop");
+            assert_eq!(tickets.len(), 2, "both staged dirs scheduled as cleanup stages");
+            for ticket in tickets {
+                let _ = ticket.mark_joined(true, None);
+            }
+            AttemptWorkResult::simple(
+                ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({}),
+                },
+                AttemptResidue::None,
+            )
+        });
+        assert!(matches!(outcome, SpawnOutcome::Registered { .. }));
+
+        let notice = done_rx
+            .recv()
+            .await
+            .expect("AttemptExited emitted after off-loop staged dir cleanup");
+        assert_eq!(notice.key.attempt_id.as_u64(), 55);
+        assert!(view.is_sealed(), "delivered secret must be sealed");
+        assert!(observer.is_wiped(), "delivered secret buffer must be wiped");
+
+        // Verify no leftover .slot-stage-* directories remain under fixture.root.
+        let leftover_stages: Vec<_> = fs::read_dir(&fixture.root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains("slot-stage"))
+            .collect();
+        assert!(
+            leftover_stages.is_empty(),
+            "all StagedTempDirs must be removed before AttemptExited: {leftover_stages:?}"
+        );
+
+        // Verify installed slot is selectable.
+        let selected = select_usable_credential_secret(&fixture.paths, &fixture.context);
+        match selected {
+            SelectedSecretCredential::Usable {
+                slot,
+                token_id,
+                issuance_generation,
+                secret,
+            } => {
+                assert_eq!(slot, CredentialSlot::A);
+                assert_eq!(token_id, "tok_offloop");
+                assert_eq!(issuance_generation, 4);
+                secret
+                    .with_unsealed_bytes(|b| assert_eq!(b, SECRET_A.as_bytes()))
+                    .unwrap();
+            }
+            SelectedSecretCredential::Empty => panic!("expected installed slot to be usable"),
+        }
     }
 }

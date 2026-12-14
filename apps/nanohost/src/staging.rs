@@ -56,12 +56,12 @@ impl SecretSlot {
 
     /// Overwrites every byte in the backing allocation using volatile writes and clears the buffer.
     fn zero_now(&self) {
-        self.zeroed.store(true, Ordering::SeqCst);
         let mut guard = self
             .bytes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         scrub_vec(&mut guard);
+        self.zeroed.store(true, Ordering::SeqCst);
     }
 
     fn is_zeroed(&self) -> bool {
@@ -130,8 +130,8 @@ impl Drop for SecretSlot {
     }
 }
 
-fn scrub_vec(buf: &mut Vec<u8>) {
-    // Scrub both initialized length and spare capacity up to initialized bytes.
+/// Overwrites every byte in `buf` using volatile writes followed by a compiler fence.
+pub(crate) fn scrub_slice(buf: &mut [u8]) {
     for slot in buf.iter_mut() {
         // SAFETY: `slot` is a valid, aligned, exclusively borrowed mutable reference to a `u8`.
         unsafe {
@@ -139,12 +139,17 @@ fn scrub_vec(buf: &mut Vec<u8>) {
         }
     }
     compiler_fence(Ordering::SeqCst);
+}
+
+fn scrub_vec(buf: &mut Vec<u8>) {
+    scrub_slice(buf.as_mut_slice());
     buf.clear();
 }
 
 /// Owned secret byte buffer that zeroes synchronously on withdrawal, settlement, or drop (D8).
 pub(crate) struct SecretBuf {
     slot: Arc<SecretSlot>,
+    disarmed: AtomicBool,
 }
 
 impl SecretBuf {
@@ -152,6 +157,7 @@ impl SecretBuf {
     pub(crate) fn new(bytes: Vec<u8>) -> Self {
         Self {
             slot: Arc::new(SecretSlot::new(bytes)),
+            disarmed: AtomicBool::new(false),
         }
     }
 
@@ -215,6 +221,15 @@ impl SecretBuf {
         }
     }
 
+    /// Transfers custody of the underlying `SecretSlot` into a `(SecretZeroHandle, RevocableView)`
+    /// pair without triggering `SecretBuf::drop`'s zeroing and without leaking an `Arc` refcount.
+    pub(crate) fn into_handle_and_view(self) -> (SecretZeroHandle, RevocableView) {
+        let handle = self.zero_handle();
+        let view = self.revocable_view();
+        self.disarmed.store(true, Ordering::SeqCst);
+        (handle, view)
+    }
+
     /// Returns an independent observer for witnesses to check wipe status without exposing bytes.
     pub(crate) fn wipe_observer(&self) -> SecretWipeObserver {
         SecretWipeObserver {
@@ -225,7 +240,9 @@ impl SecretBuf {
 
 impl Drop for SecretBuf {
     fn drop(&mut self) {
-        self.slot.zero_now();
+        if !self.disarmed.load(Ordering::SeqCst) {
+            self.slot.zero_now();
+        }
     }
 }
 
@@ -248,6 +265,11 @@ impl SealedSecret {
     /// Returns the sealed bytes strictly for final delivery.
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// Returns the sealed bytes as UTF-8 strictly for final delivery.
+    pub(crate) fn as_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.bytes)
     }
 
     /// Returns the sealed byte length.
@@ -389,11 +411,7 @@ impl SecretRegistry {
     /// Registers a `SecretBuf` under `key`, retaining the synchronous revocation handle
     /// and returning the worker-facing `RevocableView` (Delta 1: `register_secret(Key, Buf) -> RevocableView`).
     pub(crate) fn register_secret(&mut self, key: AttemptKey, buf: SecretBuf) -> RevocableView {
-        let handle = buf.zero_handle();
-        let view = buf.revocable_view();
-        // Transfer ownership of the underlying `Arc<SecretSlot>` into the handle/view pair
-        // without triggering `SecretBuf::drop`'s zeroing.
-        std::mem::forget(buf);
+        let (handle, view) = buf.into_handle_and_view();
         self.by_key.entry(key).or_default().push(handle);
         view
     }
@@ -444,11 +462,30 @@ impl SecretRegistry {
     }
 }
 
+impl Drop for SecretRegistry {
+    fn drop(&mut self) {
+        self.revoke_all();
+    }
+}
+
+/// Independent observer for checking whether a `StagedTempDir` has been cleaned off-loop.
+#[derive(Clone, Debug)]
+pub(crate) struct StagedDirCleanupObserver {
+    cleaned: Arc<AtomicBool>,
+}
+
+impl StagedDirCleanupObserver {
+    /// Returns true once `StagedTempDir::remove_now()` has succeeded.
+    pub(crate) fn is_cleaned(&self) -> bool {
+        self.cleaned.load(Ordering::SeqCst)
+    }
+}
+
 /// Non-secret disk staging directory removed on the isolated cleanup lane before `AttemptExited` (D8).
 #[derive(Debug)]
 pub(crate) struct StagedTempDir {
     path: PathBuf,
-    cleaned: AtomicBool,
+    cleaned: Arc<AtomicBool>,
 }
 
 impl StagedTempDir {
@@ -466,7 +503,7 @@ impl StagedTempDir {
         DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self {
             path,
-            cleaned: AtomicBool::new(false),
+            cleaned: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -474,13 +511,20 @@ impl StagedTempDir {
     pub(crate) fn from_existing(path: PathBuf) -> Self {
         Self {
             path,
-            cleaned: AtomicBool::new(false),
+            cleaned: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Returns the root path of the staging directory.
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Returns an independent observer for off-loop cleanup completion.
+    pub(crate) fn cleanup_observer(&self) -> StagedDirCleanupObserver {
+        StagedDirCleanupObserver {
+            cleaned: Arc::clone(&self.cleaned),
+        }
     }
 
     /// Writes a non-secret file inside the staging directory with `0o600` permissions.
@@ -499,10 +543,28 @@ impl StagedTempDir {
             .create_new(true)
             .write(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&file_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(file_path)
+    }
+
+    /// Atomically publishes a staged single-segment file to `destination`.
+    ///
+    /// The `StagedTempDir` itself remains live until removed via `remove_now()` or
+    /// handed to `AttemptRuntime::cleanup` off-loop.
+    pub(crate) fn publish_file(&self, name: &str, destination: &Path) -> io::Result<()> {
+        if self.is_cleaned() {
+            return Err(io::Error::other("staged temp dir has already been cleaned"));
+        }
+        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staged file name must be a single path segment",
+            ));
+        }
+        fs::rename(self.path.join(name), destination)
     }
 
     /// Removes the staging directory recursively; idempotent if already removed.
@@ -614,6 +676,104 @@ mod tests {
         assert!(stage.is_cleaned());
         assert!(!stage.path().exists());
         stage.remove_now().expect("second remove is idempotent");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn secret_registry_drop_zeroes_secrets_and_releases_arc_without_leak() {
+        let observer;
+        let view;
+        {
+            let mut registry = SecretRegistry::new();
+            let key = AttemptKey {
+                object_id: "transfer-drop".to_owned(),
+                attempt_id: AttemptId::for_test(9),
+            };
+            view = registry.register_secret(key, SecretBuf::from_string("drop-on-registry".to_owned()));
+            observer = view.wipe_observer();
+            assert!(!observer.is_wiped());
+            // Registry holds 1 handle, view holds 1, observer holds 1 -> strong_count == 3 (no leaked forget).
+            assert_eq!(Arc::strong_count(&observer.slot), 3);
+        }
+        assert!(
+            observer.is_wiped(),
+            "dropping SecretRegistry must synchronously zero registered secrets"
+        );
+        assert_eq!(view.with_unsealed_bytes(|_| ()), Err(SecretBufError::Zeroed));
+        drop(view);
+        assert_eq!(Arc::strong_count(&observer.slot), 1);
+    }
+
+    #[tokio::test]
+    async fn staged_temp_dir_cleaned_off_loop_via_attempt_runtime_before_attempt_exited() {
+        use crate::attempt_runtime::{AttemptRuntime, AttemptWorkResult, LaneConfig, SpawnOutcome};
+        use crate::exec_ctx::{
+            AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget,
+        };
+        use crate::host_control::{AttemptGrant, AttemptOp, AttemptResidue};
+        use crate::host_kernel::ExecutorOutcome;
+        use crate::object_contract::HostObjectKind;
+
+        let root = std::env::temp_dir().join(format!(
+            "nanohost-staging-offloop-{}",
+            std::process::id()
+        ));
+        let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
+        let clock = Arc::new(ManualClock::new(0));
+        let budget = OwnerBudget::new(5_000, None, None);
+        let admitted_at = clock.now();
+        let deadline_at = budget.deadline_from(admitted_at);
+        let attempt_id = AttemptId::for_test(41);
+        let grant = AttemptGrant {
+            key: AttemptKey::new("stage-cleanup-obj", attempt_id),
+            kind: HostObjectKind::Transfer,
+            op: AttemptOp::StartObject,
+            spec: serde_json::json!({}),
+            budget,
+            admitted_at,
+            deadline_at,
+            ctx: ExecCtx::bind_deadline(
+                attempt_id,
+                deadline_at,
+                clock,
+                AttemptCancelHandle::new(),
+                EpochCancelToken::new(),
+            ),
+            sandbox_facts: None,
+        };
+
+        let root_clone = root.clone();
+        let (obs_tx, obs_rx) = tokio::sync::oneshot::channel();
+        let outcome = runtime.spawn(grant, Default::default(), move |_grant, _loans, handle| async move {
+            let stage = StagedTempDir::create(&root_clone, "offloop").expect("create staged dir");
+            let stage_path = stage.path().to_path_buf();
+            stage
+                .stage_file("artifact.bin", b"non-secret-data")
+                .expect("stage file");
+            let observer = stage.cleanup_observer();
+            let ticket = handle.cleanup(stage).expect("schedule off-loop cleanup");
+            let _ = obs_tx.send((observer, stage_path));
+            let _ = ticket.mark_joined(true, None);
+            AttemptWorkResult::simple(
+                ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({}),
+                },
+                AttemptResidue::None,
+            )
+        });
+        assert!(matches!(outcome, SpawnOutcome::Registered { .. }));
+
+        let (observer, stage_path) = obs_rx.await.expect("receive stage observer");
+        let notice = done_rx.recv().await.expect("AttemptExited emitted after cleanup");
+        assert_eq!(notice.key.attempt_id.as_u64(), 41);
+        assert!(
+            observer.is_cleaned(),
+            "off-loop StagedTempDir cleanup must finish before AttemptExited"
+        );
+        assert!(
+            !stage_path.exists(),
+            "staged temp dir must be removed before AttemptExited"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

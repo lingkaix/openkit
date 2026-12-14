@@ -6,15 +6,17 @@
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+use crate::staging::{RevocableView, SecretBuf, SecretZeroHandle, scrub_slice};
 
 const INVALID: &str = "credential carrier proof unavailable";
 const MAX_BINDINGS: usize = 32;
@@ -168,6 +170,8 @@ pub struct CredentialMount {
     device: u64,
     inode: u64,
     namespace: Option<Arc<OwnedFd>>,
+    #[cfg(test)]
+    skip_tmpfs_check_for_test: bool,
 }
 
 impl PartialEq for CredentialMount {
@@ -196,7 +200,17 @@ impl CredentialMount {
     fn verify_source(&self) -> Result<(), &'static str> {
         let file = open_file(&self.source, false)?;
         let metadata = file.metadata().map_err(|_| INVALID)?;
-        verify_memory_file(&file)?;
+        #[cfg(test)]
+        let skip_tmpfs = self.skip_tmpfs_check_for_test;
+        #[cfg(not(test))]
+        let skip_tmpfs = false;
+        if skip_tmpfs {
+            if !metadata.is_file() || metadata.nlink() != 1 || metadata.mode() & 0o777 != 0o400 {
+                return Err(INVALID);
+            }
+        } else {
+            verify_memory_file(&file)?;
+        }
         if metadata.dev() != self.device || metadata.ino() != self.inode {
             return Err(INVALID);
         }
@@ -217,6 +231,13 @@ pub struct CredentialCarrier {
     bindings: Vec<(CredentialBinding, CredentialMount, File, Option<String>)>,
     mount_points: Vec<File>,
     projection: Option<(PathBuf, usize)>,
+    staged_secrets: Mutex<Vec<SecretZeroHandle>>,
+}
+
+impl Drop for CredentialCarrier {
+    fn drop(&mut self) {
+        self.zero_staged_secrets();
+    }
 }
 
 impl CredentialCarrier {
@@ -281,6 +302,7 @@ impl CredentialCarrier {
             bindings: Vec::new(),
             mount_points,
             projection: None,
+            staged_secrets: Mutex::new(Vec::new()),
         };
         let prepared = (|| {
             let directory = File::open(&carrier.root).map_err(|_| INVALID)?;
@@ -309,6 +331,8 @@ impl CredentialCarrier {
                     device: metadata.dev(),
                     inode: metadata.ino(),
                     namespace: None,
+                    #[cfg(test)]
+                    skip_tmpfs_check_for_test: false,
                 };
                 carrier.bindings.push((binding, mount, file, None));
             }
@@ -333,6 +357,84 @@ impl CredentialCarrier {
             .collect()
     }
 
+    /// Registers a `SecretBuf` under this carrier so withdrawal, teardown, or `Drop`
+    /// zeroes its RAM bytes synchronously (D8).
+    #[allow(dead_code)]
+    pub(crate) fn stage_secret(&self, secret: SecretBuf) -> RevocableView {
+        let (handle, view) = secret.into_handle_and_view();
+        self.staged_secrets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(handle);
+        view
+    }
+
+    fn zero_staged_secrets(&self) {
+        let handles = {
+            let mut guard = self
+                .staged_secrets
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for handle in handles {
+            handle.zero_now();
+        }
+    }
+
+    /// Delivers a `RevocableView` secret once into the admitted mounted inode (D8).
+    ///
+    /// Validates sandbox, binding, mount inode, and expected SHA-256 digest while unsealed,
+    /// seals the `SecretBuf` strictly at the final delivery gate, writes the sealed bytes,
+    /// scrubs the readback verification buffer, and drops the `SealedSecret` immediately.
+    #[allow(dead_code)]
+    pub(crate) fn import_secret(
+        &mut self,
+        sandbox_id: &str,
+        relative: &Path,
+        secret: &RevocableView,
+        expected_digest: &str,
+    ) -> Result<CredentialMount, &'static str> {
+        self.write_secret_binding(sandbox_id, relative, secret, expected_digest, false)
+    }
+
+    /// Replaces a delivered credential inode using a `RevocableView` after receipt check (D8).
+    #[allow(dead_code)]
+    pub(crate) fn replace_secret(
+        &mut self,
+        sandbox_id: &str,
+        address: &Path,
+        expected_receipt: &str,
+        receipt: &str,
+        secret: &RevocableView,
+        expected_digest: &str,
+    ) -> Result<CredentialMount, &'static str> {
+        let index = self
+            .bindings
+            .iter()
+            .position(|(binding, _, _, _)| {
+                serde_json::to_vec(&[
+                    &binding.declaration_id,
+                    &binding.plan_id,
+                    &binding.receipt_id,
+                ])
+                .is_ok_and(|bytes| {
+                    address.to_str() == Some(format!("{:x}", Sha256::digest(bytes)).as_str())
+                })
+            })
+            .ok_or(INVALID)?;
+        if self.bindings[index].3.as_deref() != Some(expected_receipt)
+            || expected_receipt == receipt
+        {
+            return Err(INVALID);
+        }
+        let mount =
+            self.write_secret_binding(sandbox_id, address, secret, expected_digest, true)?;
+        self.bindings[index].3 = Some(receipt.to_string());
+        Ok(mount)
+    }
+
+    // L4-DELETE: superseded by `import_secret` taking `&RevocableView` / `SecretBuf`
     /// Imports once into the admitted mounted inode after full private verification.
     pub fn import(
         &mut self,
@@ -356,6 +458,7 @@ impl CredentialCarrier {
         self.write_binding(sandbox_id, relative, source, true)
     }
 
+    // L4-DELETE: superseded by `replace_secret` taking `&RevocableView` / `SecretBuf`
     /// The existing carrier owns the current receipt generation; compare it before changing bytes.
     pub fn replace(
         &mut self,
@@ -396,17 +499,51 @@ impl CredentialCarrier {
         source: &crate::file_transfer::VerifiedFile,
         replacement: bool,
     ) -> Result<CredentialMount, &'static str> {
-        let namespace = self.namespace.clone();
-        in_mount_namespace(namespace.as_ref(), || {
-            self.write_binding_in_namespace(sandbox_id, relative, source, replacement)
-        })
+        if source.length() == 0 || source.length() > crate::file_transfer::FILE_BYTES {
+            return Err(INVALID);
+        }
+        let mut reader = source.reader().map_err(|_| INVALID)?;
+        let expected_len = usize::try_from(source.length()).map_err(|_| INVALID)?;
+        let mut raw = Vec::with_capacity(expected_len);
+        let read = reader.read_to_end(&mut raw).map_err(|_| INVALID)?;
+        let secret = SecretBuf::new(raw);
+        if read != expected_len {
+            return Err(INVALID);
+        }
+        let view = secret.revocable_view();
+        let result =
+            self.write_secret_binding(sandbox_id, relative, &view, source.digest(), replacement);
+        // `secret` zeroes synchronously on drop here (settlement/error).
+        drop(secret);
+        result
     }
 
-    fn write_binding_in_namespace(
+    fn write_secret_binding(
         &mut self,
         sandbox_id: &str,
         relative: &Path,
-        source: &crate::file_transfer::VerifiedFile,
+        secret: &RevocableView,
+        expected_digest: &str,
+        replacement: bool,
+    ) -> Result<CredentialMount, &'static str> {
+        let namespace = self.namespace.clone();
+        in_mount_namespace(namespace.as_ref(), || {
+            self.write_secret_binding_in_namespace(
+                sandbox_id,
+                relative,
+                secret,
+                expected_digest,
+                replacement,
+            )
+        })
+    }
+
+    fn write_secret_binding_in_namespace(
+        &mut self,
+        sandbox_id: &str,
+        relative: &Path,
+        secret: &RevocableView,
+        expected_digest: &str,
         replacement: bool,
     ) -> Result<CredentialMount, &'static str> {
         if sandbox_id != self.sandbox_id {
@@ -426,30 +563,44 @@ impl CredentialCarrier {
                     .is_ok_and(|bytes| format!("{:x}", Sha256::digest(bytes)) == address)
             })
             .ok_or(INVALID)?;
-        if imported.is_some() != replacement || source.length() == 0 {
+        if imported.is_some() != replacement {
             return Err(INVALID);
         }
         mount.verify_source()?;
-        let mut reader = source.reader().map_err(|_| INVALID)?;
+        // Pre-delivery validation while unsealed; refusal leaves the buffer unsealed.
+        let valid = secret
+            .with_unsealed_bytes(|bytes| {
+                !bytes.is_empty() && format!("sha256:{:x}", Sha256::digest(bytes)) == expected_digest
+            })
+            .map_err(|_| INVALID)?;
+        if !valid {
+            return Err(INVALID);
+        }
+        // Final delivery gate: seal once; source `SecretBuf` is zeroed simultaneously.
+        let sealed = secret.seal_for_delivery().map_err(|_| INVALID)?;
         // The binding remains the same inode. No rename or remount can update a
         // read-only single-file bind; callers must stop readers around this write.
         file.seek(SeekFrom::Start(0)).map_err(|_| INVALID)?;
         file.set_len(0).map_err(|_| INVALID)?;
-        if std::io::copy(&mut reader, file).map_err(|_| INVALID)? != source.length() {
-            return Err(INVALID);
-        }
+        file.write_all(sealed.as_bytes()).map_err(|_| INVALID)?;
         file.sync_all().map_err(|_| INVALID)?;
+        drop(sealed);
         let mut check = open_file(&mount.source, false)?;
         let mut digest = Sha256::new();
         let mut bytes = [0_u8; crate::file_transfer::CHUNK_BYTES];
         loop {
-            let read = check.read(&mut bytes).map_err(|_| INVALID)?;
+            let read = check.read(&mut bytes).map_err(|_| {
+                scrub_slice(&mut bytes);
+                INVALID
+            })?;
             if read == 0 {
                 break;
             }
             digest.update(&bytes[..read]);
+            scrub_slice(&mut bytes[..read]);
         }
-        if format!("sha256:{:x}", digest.finalize()) != source.digest() {
+        scrub_slice(&mut bytes);
+        if format!("sha256:{:x}", digest.finalize()) != expected_digest {
             return Err(INVALID);
         }
         if imported.is_none() {
@@ -513,9 +664,26 @@ impl CredentialCarrier {
     }
 
     /// Withdraws the original carrier files before kill without releasing backing Volumes.
+    ///
+    /// Synchronously zeroes all staged `SecretBuf` handles in RAM, zeroes each tmpfs inode
+    /// in place before truncating, and unlinks each carrier source path (D8).
     pub(crate) fn withdraw_sources(&self) -> Result<(), &'static str> {
+        self.zero_staged_secrets();
         in_mount_namespace(self.namespace.as_ref(), || {
-            for (_, mount, _, _) in &self.bindings {
+            let zeros = [0_u8; 4096];
+            for (_, mount, file, _) in &self.bindings {
+                if let Ok(meta) = file.metadata() {
+                    let len = meta.len();
+                    if len > 0 {
+                        let mut offset = 0u64;
+                        while offset < len {
+                            let chunk = ((len - offset) as usize).min(zeros.len());
+                            let _ = file.write_all_at(&zeros[..chunk], offset);
+                            offset += chunk as u64;
+                        }
+                        let _ = file.set_len(0);
+                    }
+                }
                 match fs::remove_file(&mount.source) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -528,6 +696,7 @@ impl CredentialCarrier {
 
     /// Unmount only after proved Sandbox absence; uncertainty is fenced by caller.
     pub fn remove_after_absence(&mut self) -> Result<(), &'static str> {
+        self.zero_staged_secrets();
         let namespace = self.namespace.clone();
         in_mount_namespace(namespace.as_ref(), || self.remove_in_namespace())
     }
@@ -748,4 +917,192 @@ pub(crate) fn remove_fenced_epoch_carriers(run_root: &Path) -> std::io::Result<(
         fs::remove_dir(entry.path())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::staging::StagedTempDir;
+
+    impl CredentialCarrier {
+        fn for_unit_test(
+            stage: &StagedTempDir,
+            sandbox_id: &str,
+            bindings: Vec<CredentialBinding>,
+        ) -> Self {
+            let mut carrier = Self {
+                namespace: None,
+                root: stage.path().to_path_buf(),
+                sandbox_id: sandbox_id.to_owned(),
+                bindings: Vec::new(),
+                mount_points: Vec::new(),
+                projection: None,
+                staged_secrets: Mutex::new(Vec::new()),
+            };
+            for (index, binding) in bindings.into_iter().enumerate() {
+                let source = carrier.root.join(index.to_string());
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o400)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&source)
+                    .expect("create test carrier file");
+                fs::set_permissions(&source, fs::Permissions::from_mode(0o400))
+                    .expect("set 0400 mode");
+                let metadata = file.metadata().expect("metadata");
+                let mount = CredentialMount {
+                    source,
+                    target: binding.target_path.clone(),
+                    device: metadata.dev(),
+                    inode: metadata.ino(),
+                    namespace: None,
+                    skip_tmpfs_check_for_test: true,
+                };
+                carrier.bindings.push((binding, mount, file, None));
+            }
+            carrier
+        }
+    }
+
+    fn binding_address(binding: &CredentialBinding) -> PathBuf {
+        let bytes = serde_json::to_vec(&[
+            &binding.declaration_id,
+            &binding.plan_id,
+            &binding.receipt_id,
+        ])
+        .unwrap();
+        PathBuf::from(format!("{:x}", Sha256::digest(bytes)))
+    }
+
+    fn test_binding(id: &str) -> CredentialBinding {
+        CredentialBinding {
+            declaration_id: format!("decl-{id}"),
+            plan_id: format!("plan-{id}"),
+            receipt_id: format!("rcpt-{id}"),
+            target_path: format!("/sandbox/.secret-{id}"),
+        }
+    }
+
+    #[test]
+    fn import_secret_validates_before_sealing_seals_at_delivery_and_zeroes_on_withdrawal() {
+        let parent = std::env::temp_dir().join(format!(
+            "nanohost-carrier-secret-{}",
+            std::process::id()
+        ));
+        let stage = StagedTempDir::create(&parent, "carrier").expect("staged temp dir");
+        let binding = test_binding("1");
+        let address = binding_address(&binding);
+        let mut carrier =
+            CredentialCarrier::for_unit_test(&stage, "sbx-1", vec![binding.clone()]);
+
+        let secret_bytes = b"carrier-token-v1".to_vec();
+        let digest = format!("sha256:{:x}", Sha256::digest(&secret_bytes));
+        let view = carrier.stage_secret(SecretBuf::new(secret_bytes.clone()));
+        let observer = view.wipe_observer();
+        assert!(!observer.is_wiped());
+        assert!(!view.is_sealed());
+
+        // 1. Validation refusal (wrong digest) must NOT seal or touch the carrier inode.
+        let wrong_digest = format!("sha256:{}", "0".repeat(64));
+        assert!(
+            carrier
+                .import_secret("sbx-1", &address, &view, &wrong_digest)
+                .is_err()
+        );
+        assert!(!view.is_sealed(), "refused import must not seal SecretBuf");
+        assert!(!observer.is_wiped());
+        assert_eq!(fs::read(&carrier.bindings[0].1.source).unwrap().len(), 0);
+
+        // 2. Valid import seals strictly at final delivery and zeroes source SecretBuf.
+        let mount = carrier
+            .import_secret("sbx-1", &address, &view, &digest)
+            .expect("import_secret succeeds");
+        assert!(view.is_sealed());
+        assert!(observer.is_wiped(), "source SecretBuf zeroed upon delivery seal");
+        assert_eq!(fs::read(&mount.source).unwrap(), secret_bytes);
+
+        // 3. Stage a second secret for replacement, then withdraw -> synchronously zeroed!
+        let next_view = carrier.stage_secret(SecretBuf::from_string("carrier-token-v2".to_owned()));
+        let next_observer = next_view.wipe_observer();
+        assert!(!next_observer.is_wiped());
+        carrier.withdraw_sources().expect("withdraw sources");
+        assert!(
+            next_observer.is_wiped(),
+            "withdraw_sources must synchronously zero staged SecretBufs"
+        );
+        assert!(
+            !mount.source.exists(),
+            "withdraw_sources must unlink carrier file"
+        );
+        // Subsequent delivery with withdrawn view fails closed.
+        assert!(
+            carrier
+                .replace_secret(
+                    "sbx-1",
+                    &address,
+                    &format!("{:x}", Sha256::digest(binding.receipt_id.as_bytes())),
+                    "rcpt-2",
+                    &next_view,
+                    &format!("sha256:{:x}", Sha256::digest(b"carrier-token-v2")),
+                )
+                .is_err()
+        );
+
+        drop(carrier);
+        stage.remove_now().expect("clean test stage");
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn replace_secret_checks_receipt_before_sealing_and_carrier_drop_zeroes_staged_secrets() {
+        let parent = std::env::temp_dir().join(format!(
+            "nanohost-carrier-replace-{}",
+            std::process::id()
+        ));
+        let stage = StagedTempDir::create(&parent, "carrier-repl").expect("staged temp dir");
+        let binding = test_binding("2");
+        let address = binding_address(&binding);
+        let initial_receipt = format!("{:x}", Sha256::digest(binding.receipt_id.as_bytes()));
+        let pending_observer;
+        {
+            let mut carrier =
+                CredentialCarrier::for_unit_test(&stage, "sbx-2", vec![binding.clone()]);
+            let v1 = carrier.stage_secret(SecretBuf::from_string("first-secret".to_owned()));
+            let d1 = format!("sha256:{:x}", Sha256::digest(b"first-secret"));
+            carrier
+                .import_secret("sbx-2", &address, &v1, &d1)
+                .expect("initial import");
+
+            let v2 = carrier.stage_secret(SecretBuf::from_string("second-secret".to_owned()));
+            let d2 = format!("sha256:{:x}", Sha256::digest(b"second-secret"));
+            // Wrong expected_receipt fails BEFORE sealing v2.
+            assert!(
+                carrier
+                    .replace_secret("sbx-2", &address, "wrong-receipt", "rcpt-next", &v2, &d2)
+                    .is_err()
+            );
+            assert!(!v2.is_sealed());
+
+            // Correct expected_receipt delivers v2 and seals/zeroes it.
+            let mount = carrier
+                .replace_secret("sbx-2", &address, &initial_receipt, "rcpt-next", &v2, &d2)
+                .expect("replace_secret succeeds");
+            assert!(v2.is_sealed());
+            assert!(v2.wipe_observer().is_wiped());
+            assert_eq!(fs::read(&mount.source).unwrap(), b"second-secret");
+
+            // Staged but undelivered v3 must be zeroed synchronously when carrier drops.
+            let v3 = carrier.stage_secret(SecretBuf::from_string("third-secret".to_owned()));
+            pending_observer = v3.wipe_observer();
+            assert!(!pending_observer.is_wiped());
+        }
+        assert!(
+            pending_observer.is_wiped(),
+            "dropping CredentialCarrier must synchronously zero staged secrets"
+        );
+        stage.remove_now().expect("clean test stage");
+        let _ = fs::remove_dir_all(&parent);
+    }
 }
