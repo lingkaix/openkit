@@ -39,6 +39,7 @@ type Body = UnsyncBoxBody<Bytes, BoxError>;
 struct NameReservation {
     owner: String,
     committed: bool,
+    uncertain: bool,
     pending: BTreeSet<u64>,
 }
 
@@ -101,6 +102,7 @@ struct Incarnation {
     uncertain: bool,
     native: Option<String>,
     native_committed: bool,
+    native_uncertain: bool,
     native_pending: BTreeSet<u64>,
     containers: BTreeSet<String>,
     exec_ctx: Option<ExecCtx>,
@@ -446,12 +448,13 @@ impl Drop for Mutation {
         if let Ok(mut state) = self.state.lock() {
             let committed = self.dispatched && self.joined;
             if !self.dispatched && !self.joined {
-                // R8 / B4: pre-forward refusal removes ONLY this request's token.
+                // R8 / B4 / U5: pre-forward refusal removes ONLY this request's token and NEVER
+                // erases a committed, uncertain, or sibling-pending reservation.
                 if let Some(name) = self.reserved_owner_name.take()
                     && let Some(res) = state.owners.get_mut(&name)
                 {
                     res.pending.remove(&self.token);
-                    if !res.committed && res.pending.is_empty() {
+                    if !res.committed && !res.uncertain && res.pending.is_empty() {
                         state.owners.remove(&name);
                     }
                 }
@@ -459,7 +462,7 @@ impl Drop for Mutation {
                     && let Some(res) = state.volume_owners.get_mut(&name)
                 {
                     res.pending.remove(&self.token);
-                    if !res.committed && res.pending.is_empty() {
+                    if !res.committed && !res.uncertain && res.pending.is_empty() {
                         state.volume_owners.remove(&name);
                     }
                 }
@@ -468,6 +471,7 @@ impl Drop for Mutation {
                     if self.reserved_native {
                         entry.native_pending.remove(&self.token);
                         if !entry.native_committed
+                            && !entry.native_uncertain
                             && entry.native_pending.is_empty()
                             && entry.containers.is_empty()
                         {
@@ -481,18 +485,21 @@ impl Drop for Mutation {
                 {
                     res.pending.remove(&self.token);
                     res.committed |= committed;
+                    res.uncertain |= !self.joined;
                 }
                 if let Some(name) = self.reserved_volume_name.take()
                     && let Some(res) = state.volume_owners.get_mut(&name)
                 {
                     res.pending.remove(&self.token);
                     res.committed |= committed;
+                    res.uncertain |= !self.joined;
                 }
                 if let Some(entry) = state.entries.get_mut(&self.owner) {
                     entry.in_flight = entry.in_flight.saturating_sub(1);
                     if self.reserved_native {
                         entry.native_pending.remove(&self.token);
                         entry.native_committed |= committed;
+                        entry.native_uncertain |= !self.joined;
                     }
                     entry.uncertain |= !self.joined;
                 }
@@ -552,6 +559,7 @@ impl Mutation {
                         NameReservation {
                             owner: STARTUP_OWNER.to_owned(),
                             committed: false,
+                            uncertain: false,
                             pending: BTreeSet::from([token]),
                         },
                     );
@@ -605,6 +613,7 @@ impl Mutation {
                         .or_insert_with(|| NameReservation {
                             owner: scope.to_owned(),
                             committed: false,
+                            uncertain: false,
                             pending: BTreeSet::new(),
                         })
                         .pending
@@ -634,6 +643,7 @@ impl Mutation {
                         .or_insert_with(|| NameReservation {
                             owner: owner.clone(),
                             committed: false,
+                            uncertain: false,
                             pending: BTreeSet::new(),
                         })
                         .pending
@@ -649,7 +659,7 @@ impl Mutation {
                     && let Some(res) = shared.owners.get_mut(&name)
                 {
                     res.pending.remove(&token);
-                    if !res.committed && res.pending.is_empty() {
+                    if !res.committed && !res.uncertain && res.pending.is_empty() {
                         shared.owners.remove(&name);
                     }
                 }
@@ -657,7 +667,7 @@ impl Mutation {
                     && let Some(res) = shared.volume_owners.get_mut(&name)
                 {
                     res.pending.remove(&token);
-                    if !res.committed && res.pending.is_empty() {
+                    if !res.committed && !res.uncertain && res.pending.is_empty() {
                         shared.volume_owners.remove(&name);
                     }
                 }
@@ -666,6 +676,7 @@ impl Mutation {
                 {
                     entry.native_pending.remove(&token);
                     if !entry.native_committed
+                        && !entry.native_uncertain
                         && entry.native_pending.is_empty()
                         && entry.containers.is_empty()
                     {
@@ -713,6 +724,7 @@ impl Mutation {
             .or_insert_with(|| NameReservation {
                 owner: self.owner.clone(),
                 committed: true,
+                uncertain: false,
                 pending: BTreeSet::new(),
             });
         res.committed = true;

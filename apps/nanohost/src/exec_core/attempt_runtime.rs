@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use std::time::Instant;
 
@@ -439,6 +439,7 @@ struct SharedAttemptEntry {
     ctx: super::exec_ctx::ExecCtx,
     done_tx: mpsc::UnboundedSender<AttemptExitNotice>,
     reaper_tx: mpsc::UnboundedSender<ReapSignal>,
+    runtime: Weak<AttemptRuntimeInner>,
 }
 
 impl SharedAttemptEntry {
@@ -451,6 +452,19 @@ impl SharedAttemptEntry {
             guard.take_exit_notice()
         };
         if let Some(notice) = notice {
+            // U5: remove from `active` strictly BEFORE sending `AttemptExitNotice` so any
+            // receiver observing the exit immediately sees `active_attempt_count() == 0`.
+            if let Some(runtime) = self.runtime.upgrade() {
+                let mut active = runtime
+                    .active
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(current) = active.get(notice.key())
+                    && std::ptr::eq(Arc::as_ptr(current), self as *const Self)
+                {
+                    active.remove(notice.key());
+                }
+            }
             let _ = self.done_tx.send(notice);
         }
     }
@@ -1325,6 +1339,7 @@ impl AttemptRuntime {
             ctx: ctx_for_attempt.clone(),
             done_tx: self.inner.done_tx.clone(),
             reaper_tx: self.inner.reaper_tx.clone(),
+            runtime: Arc::downgrade(&self.inner),
         });
         {
             let mut active = self

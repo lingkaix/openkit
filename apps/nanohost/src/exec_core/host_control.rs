@@ -1663,6 +1663,11 @@ impl HostControl {
                 KernelAction::SettledStopRetired { id } => {
                     self.targets.finish_proved_stop_for_object(&id);
                 }
+                KernelAction::PriorEpochReconciledOmitted { id } => {
+                    self.targets.finish_proved_stop_for_object(&id);
+                    self.objects.remove(&id);
+                    self.object_revoked.remove(&id);
+                }
                 KernelAction::StartObject {
                     id,
                     kind,
