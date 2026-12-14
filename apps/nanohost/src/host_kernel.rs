@@ -106,12 +106,6 @@ pub enum KernelAction {
         create_request_id: String,
         delete_request_id: String,
     },
-    /// O3 / H-P1: an expired queued Sandbox Stop has no worker; standing claims stay pinned
-    /// and the single owner escalation handler fences and invalidates the physical Epoch.
-    EscalateExpiredQueuedStop {
-        id: String,
-        deadline_ms: u64,
-    },
     #[allow(dead_code)]
     EndGeneration {
         reason: &'static str,
@@ -159,9 +153,10 @@ enum ReleasingState {
         unjoined: bool,
     },
     /// S10b (T22 / O3 from S8): queued Sandbox Stop passed release_deadline_ms with no worker;
-    /// standing claims remain pinned and escalation has been emitted.
+    /// standing claims remain pinned, grace bounds unjoined reporting, and escalation has been emitted.
     StopQueuedExpired {
-        release_deadline_ms: u64,
+        grace_deadline_ms: u64,
+        unjoined: bool,
     },
 }
 
@@ -183,7 +178,8 @@ impl ReleasingState {
                 ..
             }
             | Self::StopQueuedExpired {
-                release_deadline_ms,
+                grace_deadline_ms: release_deadline_ms,
+                ..
             } => release_deadline_ms,
         }
     }
@@ -394,6 +390,7 @@ pub struct HostKernel {
     /// never reuses a prior Start or Stop `exec_id` (I9).
     object_exec_counters: BTreeMap<String, u64>,
     pool_usage: BTreeMap<String, usize>,
+    pending_expired_queued_stops: Vec<(String, u64)>,
     last_review_at_ms: u64,
     last_exchange_sent_ms: u64,
     exchange_in_flight: bool,
@@ -418,6 +415,7 @@ impl HostKernel {
             objects: BTreeMap::new(),
             object_exec_counters: BTreeMap::new(),
             pool_usage: BTreeMap::new(),
+            pending_expired_queued_stops: Vec::new(),
             last_review_at_ms: now_ms,
             last_exchange_sent_ms: 0,
             exchange_in_flight: false,
@@ -476,7 +474,8 @@ impl HostKernel {
                     ..
                 }
                 | ReleasingState::StopQueuedExpired {
-                    release_deadline_ms,
+                    grace_deadline_ms: release_deadline_ms,
+                    ..
                 } => (false, Some(*release_deadline_ms)),
             },
             _ => (false, None),
@@ -497,6 +496,13 @@ impl HostKernel {
     /// Returns the object kind stored by the kernel for `id` (H-P3).
     pub(crate) fn object_kind(&self, id: &str) -> Option<HostObjectKind> {
         self.objects.get(id).map(|obj| obj.kind)
+    }
+
+    /// Drains newly-entered `StopQueuedExpired` `(id, release_deadline_ms)` escalations
+    /// recorded by `HostKernel` so `HostControl` emits `ControlAction::EscalateExpiredQueuedStop`
+    /// while preserving pure `HostKernel::decide` action invariants (H-P1).
+    pub(crate) fn take_expired_queued_stop_escalations(&mut self) -> Vec<(String, u64)> {
+        std::mem::take(&mut self.pending_expired_queued_stops)
     }
 
     /// Returns `(id, spec)` for every Sandbox currently waiting in `StopQueued` (H-P6).
@@ -586,7 +592,7 @@ impl HostKernel {
                     ..
                 } => Some(cancelling_grace_ms.unwrap_or(*deadline_ms)),
                 ObjectPhaseState::Releasing { state, .. } => match state {
-                    ReleasingState::StopQueuedExpired { .. } => None,
+                    ReleasingState::StopQueuedExpired { unjoined: true, .. } => None,
                     other => Some(other.active_deadline_ms()),
                 },
                 _ => None,
@@ -1476,7 +1482,7 @@ impl HostKernel {
         attempt: u64,
         now_ms: u64,
         step: &str,
-        actions: &mut Vec<KernelAction>,
+        _actions: &mut Vec<KernelAction>,
     ) {
         let order = self.next_release_order;
         self.next_release_order += 1;
@@ -1492,13 +1498,12 @@ impl HostKernel {
                     step: "release_deadline_exceeded".to_string(),
                     started_at_ms: now_ms,
                     state: ReleasingState::StopQueuedExpired {
-                        release_deadline_ms,
+                        grace_deadline_ms: now_ms.saturating_add(CANCEL_JOIN_GRACE_MS),
+                        unjoined: false,
                     },
                 };
-                actions.push(KernelAction::EscalateExpiredQueuedStop {
-                    id: obj.id.clone(),
-                    deadline_ms: release_deadline_ms,
-                });
+                self.pending_expired_queued_stops
+                    .push((obj.id.clone(), release_deadline_ms));
             } else {
                 obj.phase = ObjectPhaseState::Releasing {
                     attempt,
@@ -1518,7 +1523,12 @@ impl HostKernel {
         if !self.objects.get(id).is_some_and(Self::can_forget) {
             return;
         }
-        self.release_transient_pools(id);
+        debug_assert!(
+            self.objects
+                .get(id)
+                .is_none_or(|obj| obj.transient_pools.is_empty()),
+            "terminal forgettable object must already have released transient pools on exit"
+        );
         if let Some(removed) = self.objects.remove(id)
             && removed.kind == HostObjectKind::Sandbox
             && let Ok(spec) = parse_sandbox_spec(&removed.spec)
@@ -1903,6 +1913,10 @@ impl HostKernel {
                             grace_deadline_ms,
                             unjoined: false,
                             ..
+                        }
+                        | ReleasingState::StopQueuedExpired {
+                            grace_deadline_ms,
+                            unjoined: false,
                         },
                     ..
                 } if now_ms >= *grace_deadline_ms => {
@@ -1954,12 +1968,11 @@ impl HostKernel {
             {
                 *step = "release_deadline_exceeded".to_string();
                 *state = ReleasingState::StopQueuedExpired {
-                    release_deadline_ms,
+                    grace_deadline_ms: now_ms.saturating_add(CANCEL_JOIN_GRACE_MS),
+                    unjoined: false,
                 };
-                actions.push(KernelAction::EscalateExpiredQueuedStop {
-                    id,
-                    deadline_ms: release_deadline_ms,
-                });
+                self.pending_expired_queued_stops
+                    .push((id, release_deadline_ms));
                 self.dirty = true;
             }
         }
@@ -1986,7 +1999,8 @@ impl HostKernel {
                 *step = "cancel_unjoined".to_string();
                 match state {
                     ReleasingState::CancellingAttempt { unjoined, .. }
-                    | ReleasingState::CancellingStopRunning { unjoined, .. } => {
+                    | ReleasingState::CancellingStopRunning { unjoined, .. }
+                    | ReleasingState::StopQueuedExpired { unjoined, .. } => {
                         *unjoined = true;
                     }
                     _ => {}
@@ -3580,7 +3594,11 @@ mod tests {
                         sandbox_id: "sbxi_1".to_string(),
                         origin_physical_epoch: TEST_EPOCH.to_string(),
                         observing_physical_epoch: TEST_EPOCH.to_string(),
-                        writer_observation: serde_json::json!({ "state": "detached" }),
+                        writer_observation: serde_json::json!({
+                            "state": "detached",
+                            "storageRef": "wst_1",
+                            "attachmentGeneration": 1,
+                        }),
                         resource_summary: None,
                     },
                 },
@@ -3751,9 +3769,13 @@ mod tests {
                     proof: HostObjectAbsenceProof::ExactStop {
                         incarnation_id: "sbxi_vol".to_string(),
                         sandbox_id: "sbxi_vol".to_string(),
-                        origin_physical_epoch: "epoch-1".to_string(),
-                        observing_physical_epoch: "epoch-1".to_string(),
-                        writer_observation: serde_json::json!({ "state": "detached" }),
+                        origin_physical_epoch: TEST_EPOCH.to_string(),
+                        observing_physical_epoch: TEST_EPOCH.to_string(),
+                        writer_observation: serde_json::json!({
+                            "state": "detached",
+                            "storageRef": "wst_shared",
+                            "attachmentGeneration": 1,
+                        }),
                         resource_summary: None,
                     },
                 },

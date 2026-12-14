@@ -1399,10 +1399,10 @@ pub(crate) async fn run_transfer_import_attempt(
                 let digest = file.digest().to_string();
                 let len = file.length();
                 read_verified_file_into_secret(file, FILE_BYTES).and_then(|deliver_buf| {
-                    let verify_bytes = deliver_buf
-                        .with_unsealed_bytes(|b| b.to_vec())
+                    let verify_buf = deliver_buf
+                        .try_duplicate_revocable()
                         .map_err(|_| "reference.import secret revoked")?;
-                    Ok((deliver_buf, SecretBuf::new(verify_bytes), digest, len))
+                    Ok((deliver_buf, verify_buf, digest, len))
                 })
             }
             _ => Err("reference.import credential carriage invalid"),

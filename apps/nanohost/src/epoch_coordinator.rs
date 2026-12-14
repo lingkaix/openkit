@@ -15,14 +15,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use opentelemetry::trace::TraceContextExt;
 use opentelemetry::{Context, KeyValue};
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
-use tokio::time::sleep;
 
 use crate::environment_provider::EnvironmentProvider;
 use crate::epoch_evidence::{REBUILD_FENCE_STARTED_PATH, record_fence_started_at};
@@ -991,12 +990,12 @@ fn run_image_metadata_command_cancellable(
     stdout
         .set_nonblocking(true)
         .map_err(|_| ImageImportError::Inspect)?;
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::from(OwnedFd::from(writer)))
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|_| ImageImportError::Inspect)?;
+        .stderr(Stdio::inherit());
+    let mut child =
+        crate::exec_ctx::spawn_command_pgid(&mut command).map_err(|_| ImageImportError::Inspect)?;
     drop(command);
     let result = (|| {
         let mut output = Vec::new();
@@ -1036,7 +1035,7 @@ fn run_image_metadata_command_cancellable(
                 Ok(_) => {}
                 Err(_) => return Err(ImageImportError::Inspect),
             }
-            thread::sleep(Duration::from_millis(5));
+            crate::exec_ctx::sleep_blocking_step(Duration::from_millis(5));
         }
     })();
     if result.is_err() {
@@ -1059,12 +1058,12 @@ fn run_bounded_probe_cancellable(
     if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) || Instant::now() >= deadline {
         return Err(ImageImportError::Probe);
     }
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|_| ImageImportError::Probe)?;
+        .stderr(Stdio::inherit());
+    let mut child =
+        crate::exec_ctx::spawn_command_pgid(&mut command).map_err(|_| ImageImportError::Probe)?;
     loop {
         if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
             let _ = child.kill();
@@ -1078,7 +1077,7 @@ fn run_bounded_probe_cancellable(
                 let _ = child.wait();
                 return Err(ImageImportError::Probe);
             }
-            Ok(None) => thread::sleep(Duration::from_millis(5)),
+            Ok(None) => crate::exec_ctx::sleep_blocking_step(Duration::from_millis(5)),
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -1126,9 +1125,9 @@ impl DockerImageBackend {
     /// Builds a direct Docker command bound only to the epoch-private daemon.
     fn command(&self) -> Command {
         #[cfg(test)]
-        let mut command = Command::new(&self.program);
+        let mut command = crate::exec_ctx::command_pgid(&self.program);
         #[cfg(not(test))]
-        let mut command = Command::new("/usr/bin/docker");
+        let mut command = crate::exec_ctx::command_pgid("/usr/bin/docker");
         command.env(
             "DOCKER_HOST",
             format!("unix://{}", self.docker_socket.display()),
@@ -1681,13 +1680,12 @@ impl DockerImageBackend {
         if Instant::now() >= deadline {
             return Err(GatedLoadError::DeadlineBeforeContact);
         }
-        let mut child = self
-            .command()
-            .args(["image", "load"])
+        let mut cmd = self.command();
+        cmd.args(["image", "load"])
             .stdin(Stdio::from(content))
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
+            .stderr(Stdio::inherit());
+        let mut child = crate::exec_ctx::spawn_command_pgid(&mut cmd)
             .map_err(|_| GatedLoadError::FailedBeforeContact)?;
         if let Some(contacted) = backend_contacted {
             contacted.store(true, Ordering::SeqCst);
@@ -2265,7 +2263,9 @@ impl EpochMemberMonitor {
                         MemberObservation::ProofUnavailable(MemberProofKind::MonitorDisconnected),
                     )));
                 }
-                Err(mpsc::TryRecvError::Empty) => sleep(Duration::from_millis(50)).await,
+                Err(mpsc::TryRecvError::Empty) => {
+                    crate::exec_ctx::sleep_async_step(Duration::from_millis(50)).await
+                }
             }
         }
     }
@@ -2366,7 +2366,7 @@ fn observe_fresh_writer_renewal(
     docker: &DockerImageBackend,
     startup_deadline: tokio::time::Instant,
 ) -> Result<WriterAbsenceProof<'static>, EpochFault> {
-    tokio::task::block_in_place(|| {
+    crate::attempt_runtime::run_startup_block_in_place(|| {
         runtime.block_on(await_gateway_health(startup_deadline, async {
             if !client.report_inventory().await?.observed.is_empty() {
                 return Err(EpochFault::PartialStart);
@@ -2609,7 +2609,7 @@ impl EpochCoordinator {
                 return Err(EpochFault::PartialStart);
             }
 
-            let health = tokio::task::block_in_place(|| {
+            let health = crate::attempt_runtime::run_startup_block_in_place(|| {
                 runtime.block_on(async {
                     await_gateway_health(startup_deadline, async {
                         loop {
@@ -2623,7 +2623,8 @@ impl EpochCoordinator {
                                     break Err(EpochFault::IdentityMismatch);
                                 }
                                 Err(EpochFault::PartialStart | EpochFault::MemberExited(_)) => {
-                                    sleep(Duration::from_millis(50)).await;
+                                    crate::exec_ctx::sleep_async_step(Duration::from_millis(50))
+                                        .await;
                                 }
                                 Err(fault) => break Err(fault),
                             }
@@ -5273,7 +5274,9 @@ fn fence_initiated(children: &mut [Child], fault: &EpochFault, fence_started_pat
 /// Writes one diagnostic line on a detached thread, so a blocked stderr never
 /// delays a fence or the fault return that follows it. A failed spawn drops the line.
 fn log_detached(line: String) {
-    let _ = thread::Builder::new().spawn(move || eprintln!("{line}"));
+    let _ = crate::attempt_runtime::spawn_epoch_thread("log-detached", move || {
+        eprintln!("{line}")
+    });
 }
 
 /// Names the epoch fault in the invalidation log line.
@@ -5787,7 +5790,7 @@ fn retain_private_namespaces(child: &mut Child) -> io::Result<PrivateNamespaceDe
                 mount: Arc::new(OwnedFd::from(mount)),
             });
         }
-        thread::sleep(Duration::from_millis(25));
+        crate::exec_ctx::sleep_blocking_step(Duration::from_millis(25));
     }
     Err(io::Error::other("private namespace proof timed out"))
 }
@@ -5821,7 +5824,7 @@ fn wait_for_member_namespaces(
         {
             return true;
         }
-        thread::sleep(Duration::from_millis(25));
+        crate::exec_ctx::sleep_blocking_step(Duration::from_millis(25));
     }
     false
 }
@@ -5883,7 +5886,7 @@ fn wait_for_socket(child: &mut Child, socket: &Path) -> bool {
         if !matches!(child.try_wait(), Ok(None)) {
             return false;
         }
-        thread::sleep(Duration::from_millis(25));
+        crate::exec_ctx::sleep_blocking_step(Duration::from_millis(25));
     }
     false
 }
@@ -5900,7 +5903,7 @@ fn wait_for_success(child: &mut Child) -> Result<(), &'static str> {
             Ok(Some(status)) => {
                 return status.success().then_some(()).ok_or("nonzero");
             }
-            Ok(None) => thread::sleep(Duration::from_millis(25)),
+            Ok(None) => crate::exec_ctx::sleep_blocking_step(Duration::from_millis(25)),
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -5918,7 +5921,7 @@ fn wait_for_child_success(child: &mut Child, deadline: Instant) -> bool {
     while std::time::Instant::now() < deadline {
         match child.try_wait() {
             Ok(Some(status)) => return status.success() && Instant::now() < deadline,
-            Ok(None) => thread::sleep(
+            Ok(None) => crate::exec_ctx::sleep_blocking_step(
                 deadline
                     .saturating_duration_since(Instant::now())
                     .min(Duration::from_millis(25)),
@@ -5944,7 +5947,7 @@ fn wait_for_child_success_cancellable(
                     && Instant::now() < deadline
                     && !cancelled.load(Ordering::SeqCst);
             }
-            Ok(None) => thread::sleep(
+            Ok(None) => crate::exec_ctx::sleep_blocking_step(
                 deadline
                     .saturating_duration_since(Instant::now())
                     .min(Duration::from_millis(10)),
@@ -6644,15 +6647,27 @@ mod tests {
 
         // R7: member failure has priority over publishing a ready inventory.
         // The failure branch awaits the same coordinator before returning.
-        let publication = include_str!("main.rs")
+        let main_src = include_str!("main.rs");
+        let driver = main_src
+            .split_once("async fn drive_while<")
+            .unwrap()
+            .1
+            .split_once("fn drain_object_events(")
+            .unwrap()
+            .0;
+        let select = driver.split_once("biased;").unwrap().1;
+        assert!(select.contains("member_failure.cancelled()"));
+        let publication = main_src
             .split_once("async fn run_object_exchange(")
             .unwrap()
             .1
-            .split_once("res = nanocore_session::exchange_objects(")
+            .split_once("match exchanged {")
             .unwrap()
             .0;
-        let select = publication.split_once("biased;").unwrap().1;
-        let checkpoint = select.split_once("member_failure.cancelled()").unwrap().1;
+        let checkpoint = publication
+            .split_once("Err(DriveInterrupt::MemberFailed) => {")
+            .unwrap()
+            .1;
         let (joined, failure) = checkpoint
             .split_once("return Err(attach_member_failure(")
             .unwrap();

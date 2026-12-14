@@ -1187,8 +1187,9 @@ impl HostControl {
                     let key = AttemptKey::new(id.clone(), attempt_id);
                     // H-P5: arm the synchronous revocation unit at T04 BEFORE material exists.
                     self.secret_registry.arm_attempt(&key);
-                    let deadline_at = self.instant_for_ms(deadline_ms);
-                    let budget = OwnerBudget::new(deadline_ms.saturating_sub(now_ms), None, None);
+                    let remaining_ms = deadline_ms.saturating_sub(now_ms);
+                    let deadline_at = now + std::time::Duration::from_millis(remaining_ms);
+                    let budget = OwnerBudget::new(remaining_ms, None, None);
                     let meta = self.objects.entry(id.clone()).or_default();
                     meta.active_attempt = Some(attempt_id);
                     meta.active_op = Some(AttemptOp::StopObject);
@@ -1232,12 +1233,6 @@ impl HostControl {
                         cancel.cancel();
                     }
                 }
-                KernelAction::EscalateExpiredQueuedStop { id, deadline_ms } => {
-                    out.push(ControlAction::EscalateExpiredQueuedStop {
-                        object_id: id,
-                        deadline_at: self.instant_for_ms(deadline_ms),
-                    });
-                }
                 KernelAction::RetireSandboxReceipts {
                     id,
                     create_request_id,
@@ -1278,6 +1273,12 @@ impl HostControl {
                     out.extend(invalidations);
                 }
             }
+        }
+        for (id, deadline_ms) in self.kernel.take_expired_queued_stop_escalations() {
+            out.push(ControlAction::EscalateExpiredQueuedStop {
+                object_id: id,
+                deadline_at: self.instant_for_ms(deadline_ms),
+            });
         }
     }
 

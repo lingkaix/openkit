@@ -206,7 +206,7 @@ impl DockerIngress {
                             let Ok((peer, _)) = peer else { break };
                             let state = serve_state.clone();
                             let upstream = upstream.clone();
-                            jobs.spawn(async move {
+                            crate::attempt_runtime::spawn_in_join_set(&mut jobs, async move {
                                 let service = service_fn(|request| {
                                     relay(request, state.clone(), upstream.clone())
                                 });

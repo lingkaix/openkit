@@ -7,7 +7,6 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
@@ -1463,7 +1462,7 @@ impl BuildCapabilities {
         deadline: &ExecDeadline,
     ) -> Result<Self, AcquisitionError> {
         validate_owned_path(docker_socket)?;
-        let mut buildx = Command::new("/usr/bin/docker");
+        let mut buildx = crate::exec_ctx::command_pgid("/usr/bin/docker");
         buildx
             .args(["buildx", "version"])
             .env("DOCKER_HOST", format!("unix://{}", docker_socket.display()))
@@ -1476,7 +1475,7 @@ impl BuildCapabilities {
         let buildx_version =
             first_semver(&buildx_output).ok_or(AcquisitionError::UnsupportedBuildCapability)?;
 
-        let mut inspect = Command::new("/usr/bin/docker");
+        let mut inspect = crate::exec_ctx::command_pgid("/usr/bin/docker");
         inspect
             .args(["buildx", "inspect", "--bootstrap"])
             .env("DOCKER_HOST", format!("unix://{}", docker_socket.display()))
@@ -1682,16 +1681,16 @@ impl BuildPlan {
                 self.policy_contents.as_bytes(),
             )?;
             ctx.check().map_err(|_| AcquisitionError::Backend)?;
-            let mut cmd = Command::new(&self.program);
+            let mut cmd = crate::exec_ctx::command_pgid(&self.program);
             cmd.args(&args)
                 .envs(self.env.iter().cloned())
                 .env_remove("BUILDX_BUILDER")
                 .current_dir(&self.build_root)
                 .stdin(Stdio::null())
                 .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .process_group(0);
-            let child = cmd.spawn().map_err(|_| AcquisitionError::Backend)?;
+                .stderr(Stdio::inherit());
+            let child =
+                crate::exec_ctx::spawn_command_pgid(&mut cmd).map_err(|_| AcquisitionError::Backend)?;
             mutated.store(true, std::sync::atomic::Ordering::SeqCst);
             let registered = ctx
                 .register_child(child, true)
@@ -2376,12 +2375,11 @@ fn bounded_command_output_with_deadline(
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(output_path)?;
-    let child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::from(output))
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
+        .stderr(Stdio::null());
+    let child = crate::exec_ctx::spawn_command_pgid(command)
         .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
     let registered = deadline
         .register_child(child, true)
@@ -5678,7 +5676,7 @@ mod tests {
             .find(".current_dir(&self.build_root)")
             .expect("Buildx policy cwd");
         let spawn = execute_source
-            .find(".spawn()")
+            .find("spawn_command_pgid(&mut cmd)")
             .expect("direct Buildx spawn");
         assert!(current_dir < spawn);
         let root_create = execute_source
@@ -6517,7 +6515,7 @@ mod tests {
         assert!(!capability_source.contains("oci_exporter"));
         assert_eq!(
             capability_source
-                .matches("Command::new(\"/usr/bin/docker\")")
+                .matches("command_pgid(\"/usr/bin/docker\")")
                 .count(),
             2,
             "capability proof must remain only Buildx version plus inspect"

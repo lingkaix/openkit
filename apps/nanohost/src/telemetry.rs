@@ -230,11 +230,9 @@ fn provider_for_endpoint(
 /// Starts a bounded best-effort flush without extending any product shutdown bound.
 pub(crate) fn shutdown(provider: Option<opentelemetry_sdk::trace::SdkTracerProvider>) {
     if let Some(provider) = provider {
-        let _ = std::thread::Builder::new()
-            .name("nanohost-telemetry-shutdown".into())
-            .spawn(move || {
-                let _ = provider.shutdown_with_timeout(std::time::Duration::from_secs(1));
-            });
+        let _ = crate::attempt_runtime::spawn_epoch_thread("nanohost-telemetry-shutdown", move || {
+            let _ = provider.shutdown_with_timeout(std::time::Duration::from_secs(1));
+        });
     }
 }
 

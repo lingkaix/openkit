@@ -225,19 +225,8 @@ async fn docker_metadata(
 ) -> Option<String> {
     use tokio::io::AsyncReadExt;
     let host = format!("unix://{}", socket.display());
-    let mut child = tokio::process::Command::new(binary)
-        .args(["--host", &host])
-        .args(args)
-        .env_remove("DOCKER_CONTEXT")
-        .env_remove("DOCKER_TLS_VERIFY")
-        .env_remove("DOCKER_CERT_PATH")
-        .env_remove("DOCKER_TLS")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
+    let mut child =
+        crate::exec_ctx::spawn_docker_metadata_command(binary, &host, args).ok()?;
     let mut output = Vec::new();
     child
         .stdout

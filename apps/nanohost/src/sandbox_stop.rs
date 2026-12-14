@@ -557,7 +557,7 @@ impl StopContainers {
                 }
             }
             if attempt < 2 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                crate::exec_ctx::sleep_async_step(Duration::from_millis(20)).await;
             }
         }
         Err("Live Sandbox container has no proved cgroup")
@@ -966,7 +966,7 @@ fn wait_state_with_ctx(
         if wait.is_zero() {
             return Err("Sandbox cgroup transition unproved at deadline");
         }
-        std::thread::sleep(wait);
+        crate::exec_ctx::sleep_blocking_step(wait);
     }
 }
 

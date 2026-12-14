@@ -7,7 +7,6 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 #[cfg(test)]
 use std::process::Child;
@@ -1487,14 +1486,12 @@ impl PersistentVolumeStore {
         ctx: &ExecCtx,
     ) -> Result<(), &'static str> {
         ctx.check().map_err(|_| "private Docker command aborted")?;
-        let child = self
-            .docker_command()
-            .args(arguments)
+        let mut cmd = self.docker_command();
+        cmd.args(arguments)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .process_group(0)
-            .spawn()
+            .stderr(Stdio::inherit());
+        let child = crate::exec_ctx::spawn_command_pgid(&mut cmd)
             .map_err(|_| "private Docker command failed")?;
         let registered = ctx
             .register_child(child, true)
@@ -1516,14 +1513,12 @@ impl PersistentVolumeStore {
     ) -> Result<Vec<u8>, &'static str> {
         ctx.check()
             .map_err(|_| "private Docker inspection aborted")?;
-        let mut child = self
-            .docker_command()
-            .args(arguments)
+        let mut cmd = self.docker_command();
+        cmd.args(arguments)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .process_group(0)
-            .spawn()
+            .stderr(Stdio::inherit());
+        let mut child = crate::exec_ctx::spawn_command_pgid(&mut cmd)
             .map_err(|_| "private Docker inspection failed")?;
         let stdout = child
             .stdout
@@ -1560,13 +1555,12 @@ impl PersistentVolumeStore {
         }
         let source = format!("{container}:{target}/.");
         let mut command = self.docker_command();
-        command.args(["cp", "--archive", &source, "-"]);
-        let mut child = command
+        command
+            .args(["cp", "--archive", &source, "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .process_group(0)
-            .spawn()
+            .stderr(Stdio::inherit());
+        let mut child = crate::exec_ctx::spawn_command_pgid(&mut command)
             .map_err(|_| SeedCopyFailure::CopyFailed)?;
         let stdout = child.stdout.take().ok_or(SeedCopyFailure::CopyFailed)?;
         let registered = ctx
@@ -1643,7 +1637,7 @@ impl PersistentVolumeStore {
     }
 
     fn docker_command(&self) -> Command {
-        let mut command = Command::new("/usr/bin/docker");
+        let mut command = crate::exec_ctx::command_pgid("/usr/bin/docker");
         command.env(
             "DOCKER_HOST",
             format!("unix://{}", self.docker_socket.display()),

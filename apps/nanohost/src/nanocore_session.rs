@@ -1568,10 +1568,9 @@ impl EstablishedOuterSession {
             Some(self.generation),
         )
     }
-}
 
-impl Drop for EstablishedOuterSession {
-    fn drop(&mut self) {
+    /// Explicitly stops the HTTP/2 connection driver after dispatch finishes.
+    pub fn close(self) {
         self.connection.abort();
     }
 }
@@ -2092,7 +2091,7 @@ where
         // The observation guard must outlive dispatch. Dropping it with the
         // pre-dispatch future clears the admission the caller just published.
         if let Some(inspection) = &_inspection_lifetime {
-            inspection.admit(
+            inspection.record_admission(
                 &context.identity_id,
                 &context.deployment_id,
                 connection_generation,
@@ -2222,7 +2221,7 @@ where
     let sender = established.sender.clone();
     let dispatch_fut = dispatch(generation, sender);
     tokio::pin!(dispatch_fut);
-    tokio::select! {
+    let out = tokio::select! {
         biased;
         result = &mut dispatch_fut => {
             result.map_err(|mut failure| {
@@ -2237,7 +2236,9 @@ where
             Ok(generation)
         }
         closed = established.wait_closed() => Err(closed),
-    }
+    };
+    established.close();
+    out
 }
 
 /// Polls the next fixed effect path in fair round-robin order.
@@ -2933,14 +2934,8 @@ async fn fetch_transfer_import_bytes_inner(
             {
                 return Err("transfer.import length mismatch");
             }
-            struct ZeroizingBytes(Vec<u8>);
-            impl Drop for ZeroizingBytes {
-                fn drop(&mut self) {
-                    self.0.fill(0);
-                }
-            }
             let mut provider_metadata =
-                ZeroizingBytes(Vec::with_capacity(provider_metadata_length));
+                crate::staging::ScrubbedBytes::with_capacity(provider_metadata_length);
             let mut response_body = response.into_body();
             let mut stage = if matches!(
                 slot.as_str(),
@@ -2955,11 +2950,9 @@ async fn fetch_transfer_import_bytes_inner(
             while let Some(chunk) = response_body.data().await {
                 let chunk = chunk.map_err(|_| "transfer.import response failed")?;
                 let metadata_bytes =
-                    (provider_metadata_length - provider_metadata.0.len()).min(chunk.len());
+                    (provider_metadata_length - provider_metadata.len()).min(chunk.len());
                 if metadata_bytes > 0 {
-                    provider_metadata
-                        .0
-                        .extend_from_slice(&chunk[..metadata_bytes]);
+                    provider_metadata.extend_from_slice(&chunk[..metadata_bytes]);
                     response_body
                         .flow_control()
                         .release_capacity(metadata_bytes)
@@ -2979,12 +2972,13 @@ async fn fetch_transfer_import_bytes_inner(
                         .map_err(|_| "transfer.import flow control failed")?;
                 }
             }
-            if provider_metadata.0.len() != provider_metadata_length {
+            if provider_metadata.len() != provider_metadata_length {
                 return Err("transfer.import provider metadata truncated");
             }
             if provider_metadata_length > 0 {
-                let metadata: serde_json::Value = serde_json::from_slice(&provider_metadata.0)
-                    .map_err(|_| "transfer.import provider metadata invalid")?;
+                let metadata: serde_json::Value =
+                    serde_json::from_slice(provider_metadata.as_slice())
+                        .map_err(|_| "transfer.import provider metadata invalid")?;
                 crate::openshell_provider_delivery::prepare_static_binding(&metadata)
                     .map_err(|_| "transfer.import provider intent invalid")?;
                 provider_binding = Some(metadata);
@@ -5443,7 +5437,7 @@ mod tests {
             .find("/api/nanohost/transport/session/readiness")
             .expect("durable readiness request");
         let dispatch = source
-            .find("dispatch(connection_generation, sender)")
+            .find("dispatch(generation, sender)")
             .expect("first effect dispatcher boundary");
         assert!(admission < readiness_gate && readiness_gate < readiness && readiness < dispatch);
         let readiness_exchange = &source[readiness..dispatch];
@@ -5472,7 +5466,7 @@ mod tests {
             .find("EpochCoordinator::start(")
             .expect("fresh Runtime Epoch start");
         let session_start = main_source
-            .find("run_outer_session(")
+            .find("establish_outer_session(")
             .expect("authoritative outer session activation");
         assert!(epoch_start < session_start);
     }
@@ -6321,7 +6315,7 @@ mod tests {
             .split_once("impl std::fmt::Display for OuterSessionFailure")
             .expect("closed outer-session display")
             .1
-            .split_once("pub async fn run_outer_session")
+            .split_once("pub struct EstablishedOuterSession")
             .expect("end of failure display")
             .0;
         for forbidden in [

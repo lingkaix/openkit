@@ -2600,8 +2600,39 @@ async fn run_sandbox_stop_inner(
     };
 
     if spec.origin_physical_epoch != deps.physical_epoch {
-        // H-P2: never fabricate Absent(EpochReplacement) locally on Stop; cross-Epoch
-        // replacement requires Core qualification. Report Unknown so T21 keeps standing claims.
+        // H-P2: never fabricate Absent(EpochReplacement) locally on Stop without durable proof.
+        // Only when the exact prior-Epoch Create durably settled as an unmaterialized failure
+        // (NotTouched or PriorAvailable) in ReceiptStore does the successor Epoch hold genuine
+        // durable proof that the prior-Epoch Sandbox never existed and can be forgotten.
+        if let ("settled", Some(record)) = deps.receipts.lookup_receipt(&spec.create_request_id)
+            && record.matches_prior_epoch_unmaterialized_create(
+                &spec.origin_physical_epoch,
+                &spec.lease_id,
+                &spec.sandbox_id,
+                &spec.storage.storage_ref,
+                spec.storage.attachment_generation,
+            )
+        {
+            let proof = HostObjectAbsenceProof::EpochReplacement {
+                origin_physical_epoch: spec.origin_physical_epoch,
+                observing_physical_epoch: deps.physical_epoch.clone(),
+                fence_ref: deps.physical_epoch.clone(),
+            };
+            return AttemptWorkResult {
+                outcome: ExecutorOutcome::Absent {
+                    proof: proof.clone(),
+                },
+                returns: AttemptReturns {
+                    sandbox_id: loans.sandbox_id.take(),
+                    carrier: loans.carrier.take(),
+                    bridge: loans.bridge.take(),
+                    late_native_id: None,
+                    cleanup_facts: None,
+                },
+                residue: AttemptResidue::None,
+                proof: Some(AttemptProof::PhysicalAbsence(proof)),
+            };
+        }
         return AttemptWorkResult {
             outcome: ExecutorOutcome::Unknown {
                 what: "sandbox_stop_epoch_mismatch".to_owned(),
@@ -2989,7 +3020,12 @@ async fn issue_sandbox_stop(
     carrier_slot: &mut Option<CredentialCarrier>,
     ctx: &ExecCtx,
 ) -> IssueResult<HostObjectAbsenceProof> {
-    if grant.sandbox_facts.is_none() {
+    if grant
+        .sandbox_facts
+        .as_ref()
+        .and_then(|f| f.native_id.as_deref())
+        .is_none()
+    {
         let settled_evidence = deps.receipts.settled_unmaterialized_create_evidence(
             &spec.create_request_id,
             &spec.origin_physical_epoch,

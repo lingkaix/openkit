@@ -127,6 +127,8 @@ pub struct CollectCommand {
     pub loopback_digests: [String; 2],
     /// Native-only raw-frame Provider evidence. Never included by `input()` or any wire schema.
     native_provider_values: Vec<String>,
+    /// Revocable Provider views checked directly without copying secret bytes (SC6).
+    native_provider_views: Vec<crate::staging::RevocableView>,
 }
 
 impl CollectCommand {
@@ -465,6 +467,7 @@ fn validate_collect_value(value: &serde_json::Value) -> Result<CollectCommand, &
         runtime_env: values,
         loopback_digests,
         native_provider_values: Vec::new(),
+        native_provider_views: Vec::new(),
     })
 }
 
@@ -548,23 +551,15 @@ pub(crate) fn execute_collect_direct_with_ctx(
     if ctx.check().is_err() {
         return effect_failed(request_id);
     }
-    let mut provider_values = Vec::with_capacity(native_provider_views.len());
     for view in native_provider_views {
-        let extracted = view.with_unsealed_bytes(|bytes| {
-            std::str::from_utf8(bytes).map(str::to_owned).ok()
-        });
-        match extracted {
-            Ok(Some(secret)) => provider_values.push(secret),
-            _ => {
-                for mut value in provider_values {
-                    // SAFETY: overwriting every byte with 0 preserves valid UTF-8.
-                    scrub_slice(unsafe { value.as_bytes_mut() });
-                }
-                return effect_failed(request_id);
-            }
+        if !matches!(
+            view.with_unsealed_bytes(|bytes| std::str::from_utf8(bytes).is_ok()),
+            Ok(true)
+        ) {
+            return effect_failed(request_id);
         }
     }
-    command.native_provider_values = provider_values;
+    command.native_provider_views = native_provider_views.to_vec();
     let delivery = (|| {
         let git_bin = match pinned_git() {
             Ok(path) => path,
@@ -1140,14 +1135,10 @@ fn verify_git_capability_with_deadline(
     }
     let exec_deadline = match override_deadline {
         Some(deadline) => deadline.clone(),
-        None => ExecDeadline::from_budget(
-            OwnerBudget::new(timeout.saturating_mul(1_000), None, None),
-            Arc::new(SystemClock::new()),
-            EpochCancelToken::new(),
-        ),
+        None => ExecDeadline::from_std_deadline(Instant::now() + Duration::from_secs(timeout)),
     };
     let cancel_ctx = CollectCancelCtx::Exec(exec_deadline.clone());
-    let mut command = Command::new(path);
+    let mut command = crate::exec_ctx::command_pgid(path);
     command.arg("--version").env_clear();
     let observed = capture_with_ctx(
         &mut command,
@@ -1546,6 +1537,7 @@ impl WorkspaceCollector {
         };
         let mut checker = SecretChecker::new(&command.runtime_env, &command.loopback_digests);
         checker.include_private(&command.native_provider_values);
+        checker.include_private_views(&command.native_provider_views);
         let mut ids = BTreeSet::new();
         ids.extend(first.blobs.values().cloned());
         ids.extend(second.blobs.values().cloned());
@@ -2062,6 +2054,7 @@ impl WorkspaceCollector {
         }
         let mut checker = SecretChecker::new(&command.runtime_env, &command.loopback_digests);
         checker.include_private(&command.native_provider_values);
+        checker.include_private_views(&command.native_provider_views);
         for oid in ids {
             if self.blob_hits(&oid, &mut checker)? {
                 return Ok(true);
@@ -2930,7 +2923,7 @@ fn git_bare_init(git: &GitStore, deadline: Instant) -> Result<(), ScanFault> {
 }
 
 fn scrubbed_git(bin: &Path, home: &Path, config: &Path) -> Command {
-    let mut command = Command::new(bin);
+    let mut command = crate::exec_ctx::command_pgid(bin);
     command.env_clear();
     command.env("HOME", home);
     command.env("GIT_CONFIG_GLOBAL", config);
@@ -3077,7 +3070,7 @@ fn capture_with_ctx(
     });
     command.stdout(Stdio::piped());
     command.stderr(Stdio::null());
-    let mut child = command.spawn().map_err(|_| ScanFault::Failed)?;
+    let mut child = crate::exec_ctx::spawn_command_pgid(command).map_err(|_| ScanFault::Failed)?;
     let child_stdin = if has_stdin {
         Some(child.stdin.take().ok_or_else(|| {
             let pid = child.id();
@@ -3847,6 +3840,7 @@ fn snapshot_differs(left: Option<&TreeObject>, right: Option<&TreeObject>) -> bo
 
 struct SecretChecker {
     needles: Vec<Vec<u8>>,
+    revocable_needles: Vec<crate::staging::RevocableView>,
     digests: [[u8; 32]; 2],
     overlap: usize,
     tail: Vec<u8>,
@@ -3865,6 +3859,7 @@ impl SecretChecker {
         let overlap = longest.max(LOOPBACK_WINDOW_BYTES).saturating_sub(1);
         Self {
             needles,
+            revocable_needles: Vec::new(),
             digests: [decode_hex32(&digests[0]), decode_hex32(&digests[1])],
             overlap,
             tail: Vec::new(),
@@ -3878,6 +3873,18 @@ impl SecretChecker {
         for value in values.iter().filter(|value| !value.is_empty()) {
             self.overlap = self.overlap.max(value.len().saturating_sub(1));
             self.needles.push(value.as_bytes().to_vec());
+        }
+    }
+
+    /// Extends the native substring checker with revocable views without copying secret bytes (SC6).
+    fn include_private_views(&mut self, views: &[crate::staging::RevocableView]) {
+        for view in views {
+            if let Ok(len) = view.with_unsealed_bytes(|bytes| bytes.len())
+                && len > 0
+            {
+                self.overlap = self.overlap.max(len.saturating_sub(1));
+                self.revocable_needles.push(view.clone());
+            }
         }
     }
 
@@ -3907,7 +3914,7 @@ impl SecretChecker {
     }
 
     fn push_literals(&mut self, chunk: &[u8]) {
-        if self.needles.is_empty() {
+        if self.needles.is_empty() && self.revocable_needles.is_empty() {
             return;
         }
         let mut window = std::mem::take(&mut self.tail);
@@ -3918,6 +3925,19 @@ impl SecretChecker {
                     .windows(needle.len())
                     .any(|item| item == needle.as_slice())
             {
+                self.hit = true;
+                return;
+            }
+        }
+        for view in &self.revocable_needles {
+            let matched = view
+                .with_unsealed_bytes(|needle| {
+                    !needle.is_empty()
+                        && needle.len() <= window.len()
+                        && window.windows(needle.len()).any(|item| item == needle)
+                })
+                .unwrap_or(true);
+            if matched {
                 self.hit = true;
                 return;
             }
@@ -5199,6 +5219,7 @@ mod tests {
             runtime_env: Vec::new(),
             loopback_digests: dummy_digests(),
             native_provider_values: Vec::new(),
+        native_provider_views: Vec::new(),
         }
     }
 

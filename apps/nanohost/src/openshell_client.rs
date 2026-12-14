@@ -3654,17 +3654,7 @@ pub(crate) mod tests {
     #[test]
     fn nhc_imp_5o_connects_only_through_one_namespace_entering_thread() {
         let production = include_str!("openshell_client.rs")
-            .split_once("\n#[cfg(test)]\n/// Classification of static provider activation failure at the delivery point (H-P4 / H-P5).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StaticProviderActivationError {
-    /// Read-only preflight refused or aborted BEFORE any Gateway provider write RPC was sent.
-    PreWriteRefused(crate::openshell_provider::ProviderRefusal),
-    /// Failed or aborted AT OR AFTER the first Gateway provider write RPC (`ImportProviderProfiles`,
-    /// `CreateProvider`, `AttachSandboxProvider`, or post-write confirmation).
-    PostWriteUnproved(crate::openshell_provider::ProviderRefusal),
-}
-
-impl NanoHostOpenShellClient {")
+            .split_once("\n#[cfg(test)]\nimpl NanoHostOpenShellClient {")
             .expect("OpenShell client production section")
             .0;
         let setns_declaration = production
@@ -4112,17 +4102,7 @@ impl NanoHostOpenShellClient {")
     #[test]
     fn wp4_stock_bridge_orders_session_issue_forward_and_revocation_on_one_client() {
         let source = include_str!("openshell_client.rs")
-            .split_once("\n#[cfg(test)]\n/// Classification of static provider activation failure at the delivery point (H-P4 / H-P5).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StaticProviderActivationError {
-    /// Read-only preflight refused or aborted BEFORE any Gateway provider write RPC was sent.
-    PreWriteRefused(crate::openshell_provider::ProviderRefusal),
-    /// Failed or aborted AT OR AFTER the first Gateway provider write RPC (`ImportProviderProfiles`,
-    /// `CreateProvider`, `AttachSandboxProvider`, or post-write confirmation).
-    PostWriteUnproved(crate::openshell_provider::ProviderRefusal),
-}
-
-impl NanoHostOpenShellClient {")
+            .split_once("\n#[cfg(test)]\nimpl NanoHostOpenShellClient {")
             .expect("OpenShell client production section")
             .0;
         let bridge = source
@@ -4306,17 +4286,7 @@ impl NanoHostOpenShellClient {")
             .split_once("async fn execute_lifecycle_effect")
             .expect("the additive lifecycle effect handler must exist")
             .1
-            .split_once("\n#[cfg(test)]\n/// Classification of static provider activation failure at the delivery point (H-P4 / H-P5).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StaticProviderActivationError {
-    /// Read-only preflight refused or aborted BEFORE any Gateway provider write RPC was sent.
-    PreWriteRefused(crate::openshell_provider::ProviderRefusal),
-    /// Failed or aborted AT OR AFTER the first Gateway provider write RPC (`ImportProviderProfiles`,
-    /// `CreateProvider`, `AttachSandboxProvider`, or post-write confirmation).
-    PostWriteUnproved(crate::openshell_provider::ProviderRefusal),
-}
-
-impl NanoHostOpenShellClient {")
+            .split_once("\n#[cfg(test)]\nimpl NanoHostOpenShellClient {")
             .expect("the handler remains production code")
             .0;
         for existing_owner in [
@@ -4391,17 +4361,7 @@ impl NanoHostOpenShellClient {")
         assert_eq!(open_bridge.matches("tokio::select!").count(), 1);
         assert_eq!(open_bridge.matches("exec_monitor.is_live()").count(), 1);
         let production = source
-            .split_once("\n#[cfg(test)]\n/// Classification of static provider activation failure at the delivery point (H-P4 / H-P5).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StaticProviderActivationError {
-    /// Read-only preflight refused or aborted BEFORE any Gateway provider write RPC was sent.
-    PreWriteRefused(crate::openshell_provider::ProviderRefusal),
-    /// Failed or aborted AT OR AFTER the first Gateway provider write RPC (`ImportProviderProfiles`,
-    /// `CreateProvider`, `AttachSandboxProvider`, or post-write confirmation).
-    PostWriteUnproved(crate::openshell_provider::ProviderRefusal),
-}
-
-impl NanoHostOpenShellClient {")
+            .split_once("\n#[cfg(test)]\nimpl NanoHostOpenShellClient {")
             .expect("OpenShell client production section")
             .0;
         let create_owner = production

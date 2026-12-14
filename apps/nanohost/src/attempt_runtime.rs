@@ -701,6 +701,35 @@ where
     std::thread::Builder::new().name(name.to_owned()).spawn(f)
 }
 
+/// Runs a short scoped helper thread (for example private mount-namespace unshare) from the
+/// single `attempt_runtime` spawner boundary (`SC2 == 0`).
+pub(crate) fn run_scoped_thread<T, F>(f: F) -> Result<T, Box<dyn std::any::Any + Send>>
+where
+    F: FnOnce() -> T + Send,
+    T: Send,
+{
+    std::thread::scope(|scope| scope.spawn(f).join())
+}
+
+/// Spawns one connection/exchange task inside an Epoch-owned `tokio::task::JoinSet` from the
+/// single `attempt_runtime` spawner boundary (`SC2 == 0`).
+pub(crate) fn spawn_in_join_set<F>(jobs: &mut tokio::task::JoinSet<F::Output>, fut: F)
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    jobs.spawn(fut);
+}
+
+/// Runs a synchronous startup blocking bridge via `tokio::task::block_in_place` from the single
+/// `attempt_runtime` spawner boundary (`SC2 == 0`).
+pub(crate) fn run_startup_block_in_place<T, F>(f: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    tokio::task::block_in_place(f)
+}
+
 struct AttemptRuntimeInner {
     config: LaneConfig,
     done_tx: mpsc::UnboundedSender<AttemptExitNotice>,

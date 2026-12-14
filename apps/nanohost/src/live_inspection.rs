@@ -12,7 +12,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{SocketAddr, UnixListener as StdListener};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -273,7 +273,7 @@ impl ConnectionObservation {
     }
 
     /// A transport that ended before readiness cannot republish a stale binding.
-    pub(crate) fn admit(&self, identity: &str, deployment: &str, generation: u64) {
+    pub(crate) fn record_admission(&self, identity: &str, deployment: &str, generation: u64) {
         if let Ok(mut current) = self.state.current.lock()
             && current.alive
             && self.version == Some(current.version)
@@ -380,7 +380,7 @@ impl InspectionServer {
                         let state = Arc::clone(&observed);
                         let sources = sources.clone();
                         let slots = Arc::clone(&slots);
-                        exchanges.spawn(async move {
+                        crate::attempt_runtime::spawn_in_join_set(&mut exchanges, async move {
                             let deadline = Instant::now() + SERVER_LIMIT;
                             let _ = crate::exec_ctx::ExecDeadline::from_std_deadline(deadline)
                                 .run_cancellable(
@@ -761,8 +761,8 @@ const UNIT_ABSENT_WHEN_EMPTY: [&str; 2] = ["ExecStop", "DeviceAllow"];
 /// Invokes only a fixed read, with a bounded nonblocking stdout and killed child on error.
 fn systemd_observation(deadline: Instant) -> Result<String, Failure> {
     check_deadline(deadline).map_err(|_| Failure::UnitUnavailable)?;
-    let mut child = Command::new("/usr/bin/systemctl")
-        .env_clear()
+    let mut cmd = crate::exec_ctx::command_pgid("/usr/bin/systemctl");
+    cmd.env_clear()
         .env("LC_ALL", "C")
         .args(["--no-pager", "--all", "show"])
         .arg(format!(
@@ -776,8 +776,8 @@ fn systemd_observation(deadline: Instant) -> Result<String, Failure> {
         .args(["--", "openkit-nanohost.service"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    let mut child = crate::exec_ctx::spawn_command_pgid(&mut cmd)
         .map_err(|_| Failure::UnitUnavailable)?;
     let result = (|| {
         use std::os::fd::AsRawFd;
@@ -799,7 +799,7 @@ fn systemd_observation(deadline: Instant) -> Result<String, Failure> {
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5))
+                    crate::exec_ctx::sleep_blocking_step(Duration::from_millis(5))
                 }
                 Err(_) => return Err(Failure::UnitUnavailable),
             }
@@ -809,7 +809,7 @@ fn systemd_observation(deadline: Instant) -> Result<String, Failure> {
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => break,
                 Ok(Some(_)) | Err(_) => return Err(Failure::UnitUnavailable),
-                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Ok(None) => crate::exec_ctx::sleep_blocking_step(Duration::from_millis(5)),
             }
         }
         String::from_utf8(bytes).map_err(|_| Failure::UnitUnavailable)

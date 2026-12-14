@@ -63,7 +63,7 @@ fn require_previous_failure_group_gone_with_wait(
     self_cgroup_path: &Path,
     self_pid: u32,
     elapsed: impl Fn() -> Duration,
-    mut sleep: impl FnMut(Duration),
+    mut wait_step: impl FnMut(Duration),
     mut read_sibling: impl FnMut(&fs::DirEntry) -> Result<Option<String>, &'static str>,
 ) -> Result<(), &'static str> {
     loop {
@@ -78,7 +78,7 @@ fn require_previous_failure_group_gone_with_wait(
         if remaining.is_zero() {
             return Err(POPULATED);
         }
-        sleep(DRAIN_POLL_INTERVAL.min(remaining));
+        wait_step(DRAIN_POLL_INTERVAL.min(remaining));
     }
 }
 

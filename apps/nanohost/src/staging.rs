@@ -246,6 +246,12 @@ impl SecretBuf {
         (handle, view)
     }
 
+    /// Duplicates an unsealed `SecretBuf` into a second revocable `SecretBuf` inside `staging`
+    /// so callers never copy raw bytes out of `with_unsealed_bytes` (SC6).
+    pub(crate) fn try_duplicate_revocable(&self) -> Result<SecretBuf, SecretBufError> {
+        self.slot.with_unsealed_bytes(|b| SecretBuf::new(b.to_vec()))
+    }
+
     /// Returns an independent observer for witnesses to check wipe status without exposing bytes.
     pub(crate) fn wipe_observer(&self) -> SecretWipeObserver {
         SecretWipeObserver {
@@ -390,6 +396,12 @@ impl RevocableView {
         self.slot.is_sealed()
     }
 
+    /// Duplicates an unsealed `SecretBuf` into a second revocable `SecretBuf` inside `staging`
+    /// so callers never copy raw bytes out of `with_unsealed_bytes` (SC6).
+    pub(crate) fn try_duplicate_revocable(&self) -> Result<SecretBuf, SecretBufError> {
+        self.slot.with_unsealed_bytes(|b| SecretBuf::new(b.to_vec()))
+    }
+
     /// Returns an independent wipe observer for witness verification.
     pub(crate) fn wipe_observer(&self) -> SecretWipeObserver {
         SecretWipeObserver {
@@ -397,6 +409,41 @@ impl RevocableView {
         }
     }
 }
+
+/// Transient byte buffer owned by staging that scrubs all bytes on drop (SC6).
+pub(crate) struct ScrubbedBytes(Vec<u8>);
+
+impl ScrubbedBytes {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self(Vec::with_capacity(capacity))
+    }
+
+    pub(crate) fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.0.extend_from_slice(bytes);
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl Drop for ScrubbedBytes {
+    fn drop(&mut self) {
+        scrub_vec(&mut self.0);
+    }
+}
+
+impl PartialEq for RevocableView {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.slot, &other.slot)
+    }
+}
+
+impl Eq for RevocableView {}
 
 impl fmt::Debug for RevocableView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

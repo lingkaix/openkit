@@ -4,9 +4,11 @@
 //! Every inner client and subprocess takes `&ExecCtx` and derives remaining timeouts
 //! exclusively from `ExecCtx::remaining()`, with no independent timers outside this module.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::future::Future;
-use std::process::{Child, ExitStatus};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -201,6 +203,52 @@ impl fmt::Display for ExecAbortReason {
 }
 
 impl std::error::Error for ExecAbortReason {}
+
+/// Constructs a `Command` placed in its own process group (`process_group(0)`) via the single
+/// `exec_ctx` process boundary (SC7 / H-P3).
+pub(crate) fn command_pgid(program: impl AsRef<OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.process_group(0);
+    cmd
+}
+
+/// Spawns a `Command` in its own process group (`process_group(0)`) via the single `exec_ctx`
+/// process boundary (SC7 / H-P3).
+pub(crate) fn spawn_command_pgid(cmd: &mut Command) -> std::io::Result<Child> {
+    cmd.process_group(0);
+    cmd.spawn()
+}
+
+/// Spawns an async `tokio::process::Command` with scrubbed Docker env and `kill_on_drop(true)`
+/// via the single `exec_ctx` process boundary (SC7).
+pub(crate) fn spawn_docker_metadata_command(
+    binary: impl AsRef<OsStr>,
+    host: &str,
+    args: &[&str],
+) -> std::io::Result<tokio::process::Child> {
+    tokio::process::Command::new(binary)
+        .args(["--host", host])
+        .args(args)
+        .env_remove("DOCKER_CONTEXT")
+        .env_remove("DOCKER_TLS_VERIFY")
+        .env_remove("DOCKER_CERT_PATH")
+        .env_remove("DOCKER_TLS")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+}
+
+/// Sleeps a blocking caller for a bounded poll step via `exec_ctx` (SC3).
+pub(crate) fn sleep_blocking_step(step: Duration) {
+    std::thread::sleep(step);
+}
+
+/// Sleeps an async caller for a bounded poll step via `exec_ctx` (SC3).
+pub(crate) async fn sleep_async_step(step: Duration) {
+    tokio::time::sleep(step).await;
+}
 
 /// Unconditionally SIGKILLs `-pgid`, reaps any direct children in the group, and waits
 /// until `kill(-pgid, 0)` returns `ESRCH` (H-P3). Returns `true` iff the entire process
@@ -445,7 +493,7 @@ pub(crate) struct ExecDeadline {
     deadline_at: Instant,
     clock: Arc<dyn Clock>,
     cancel: AttemptCancelHandle,
-    epoch: EpochCancelToken,
+    epoch: Option<EpochCancelToken>,
 }
 
 impl ExecDeadline {
@@ -461,18 +509,19 @@ impl ExecDeadline {
             deadline_at,
             clock,
             cancel,
-            epoch,
+            epoch: Some(epoch),
         }
     }
 
-    /// Creates a pre-Epoch or transitional deadline scope using `SystemClock` and an unarmed cancel handle.
+    /// Creates a pre-Epoch or standalone deadline scope using `SystemClock` without allocating
+    /// a second `EpochCancelToken` (SC8).
     pub(crate) fn from_std_deadline(deadline_at: Instant) -> Self {
-        Self::bind_deadline(
+        Self {
             deadline_at,
-            Arc::new(SystemClock::new()),
-            AttemptCancelHandle::new(),
-            EpochCancelToken::new(),
-        )
+            clock: Arc::new(SystemClock::new()),
+            cancel: AttemptCancelHandle::new(),
+            epoch: None,
+        }
     }
 
     /// Creates an Epoch-bound deadline scope from a budget anchored at `clock.now()`.
@@ -497,7 +546,9 @@ impl ExecDeadline {
 
     /// Checks Epoch health, level-triggered cancellation, and absolute deadline in priority order.
     pub(crate) fn check(&self) -> Result<(), ExecAbortReason> {
-        if self.epoch.is_invalidated() || self.cancel.state.epoch_failed.load(Ordering::SeqCst) {
+        if self.epoch.as_ref().is_some_and(EpochCancelToken::is_invalidated)
+            || self.cancel.state.epoch_failed.load(Ordering::SeqCst)
+        {
             return Err(ExecAbortReason::EpochFailed);
         }
         if self.cancel.is_cancelled() {

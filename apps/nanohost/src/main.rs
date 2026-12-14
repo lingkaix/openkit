@@ -1815,9 +1815,7 @@ async fn run_sessions(
                 }
                 // Bind resident Harness and capability route projection after the initial
                 // reconnect object exchange reconciles this connection generation (R2).
-                route_projection
-                    .bind(authority, established.sender.clone())
-                    .await;
+                route_projection.bind(authority, established.sender.clone()).await;
                 loop {
                     let worker_sender = established.sender.clone();
                     if drain_object_events(&mut session_loop, Some(authority), Some(&worker_sender))
@@ -1930,7 +1928,7 @@ async fn run_sessions(
                     // H-P6 / SC3: bound reconnect backoff via ExecDeadline while resident driver
                     // continues servicing ticks, exits, and owner messages.
                     let reconnect_bound = exec_ctx::ExecDeadline::from_std_deadline(
-                        std::time::Instant::now() + OUTER_SESSION_RECONNECT_DELAY,
+                        (tokio::time::Instant::now() + OUTER_SESSION_RECONNECT_DELAY).into_std(),
                     );
                     match session_loop
                         .drive_while(
@@ -3771,7 +3769,7 @@ mod tests {
             .find("EpochCoordinator::start(")
             .expect("Runtime Epoch start");
         let session_activation = run
-            .find("run_outer_session(")
+            .find("establish_outer_session(")
             .expect("authoritative NanoCore HTTP/2 client activation");
         for (owner, first_effect) in [
             ("recovery observation", recovery),
@@ -4453,7 +4451,9 @@ mod tests {
             .split_once("let terminal_connect = |reason|")
             .expect("bounded rendezvous connect loop")
             .1
-            .split_once("let session_result = nanocore_session::scope_member_failure(")
+            .split_once(
+                "let session_result: Result<u64, OuterSessionFailure> = nanocore_session::scope_member_failure(",
+            )
             .expect("end of rendezvous connect handling")
             .0;
         assert!(connect.contains("connect_verified_session_transport("));

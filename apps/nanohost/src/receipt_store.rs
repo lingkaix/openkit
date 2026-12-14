@@ -87,6 +87,33 @@ pub(crate) struct ReceiptRecord {
     extensions: serde_json::Map<String, Value>,
 }
 
+impl ReceiptRecord {
+    /// Returns true iff this retained record proves that the exact prior-Epoch Sandbox Create
+    /// durably settled as an unmaterialized failure (`NotTouched` or `PriorAvailable`) (H-P2).
+    pub(crate) fn matches_prior_epoch_unmaterialized_create(
+        &self,
+        origin_physical_epoch: &str,
+        lease_id: &str,
+        sandbox_id: &str,
+        storage_ref: &str,
+        attachment_generation: u64,
+    ) -> bool {
+        self.operation == "sandbox.create"
+            && self.origin_physical_epoch == origin_physical_epoch
+            && self.attempt_id == lease_id
+            && self.sandbox_id == sandbox_id
+            && self.storage_ref == storage_ref
+            && self.attachment_generation == attachment_generation
+            && matches!(
+                self.outcome,
+                Some(CreateOutcome::EffectFailed {
+                    storage_evidence: StorageEvidence::NotTouched | StorageEvidence::PriorAvailable,
+                    ..
+                })
+            )
+    }
+}
+
 /// Admission either authorizes a first effect or returns an already settled decision.
 #[cfg(test)]
 pub(crate) enum CreateAdmission {

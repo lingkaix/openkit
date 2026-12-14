@@ -365,10 +365,7 @@ impl GuardedMutation {
                     return Self::map_replay(evidence);
                 }
                 Err(err) => {
-                    return MutationDisposition::no_issue(
-                        format!("receipt admission failed before dispatch: {err}"),
-                        None,
-                    );
+                    return Self::handle_admit_error(store, key, err, ctx.check().err());
                 }
             }
 
@@ -440,10 +437,7 @@ impl GuardedMutation {
                     return Self::map_replay(evidence);
                 }
                 Err(err) => {
-                    return MutationDisposition::no_issue(
-                        format!("receipt admission failed before dispatch: {err}"),
-                        None,
-                    );
+                    return Self::handle_admit_error(store, key, err, ctx.check().err());
                 }
             }
 
@@ -559,6 +553,48 @@ impl GuardedMutation {
                 None,
             ),
             other => MutationDisposition::proved_replay(other),
+        }
+    }
+
+    fn handle_admit_error<R: ReceiptStoreAccess, T>(
+        store: &R,
+        key: &ReceiptKey,
+        err: String,
+        abort: Option<ExecAbortReason>,
+    ) -> MutationDisposition<T> {
+        match store.readback(key) {
+            Ok(ReadbackEvidence::Absent) => MutationDisposition::no_issue(
+                format!("receipt admission failed before dispatch: {err}"),
+                None,
+            ),
+            Ok(ReadbackEvidence::Settled(evidence)) => Self::map_replay(evidence),
+            Ok(ReadbackEvidence::PendingAdmitted) => MutationDisposition::pending_recovery(
+                Some(key.clone()),
+                format!("receipt_admission_committed_reply_lost: {err}"),
+                "original_key_recovery_required".to_owned(),
+                abort,
+            ),
+            Err(readback_err) => {
+                if err.contains("key invalid")
+                    || err.contains("key mismatch")
+                    || err.contains("identity invalid")
+                    || readback_err.contains("retired in current epoch")
+                    || readback_err.contains("key invalid")
+                    || readback_err.contains("key mismatch")
+                {
+                    MutationDisposition::no_issue(
+                        format!("receipt admission failed before dispatch: {err}"),
+                        None,
+                    )
+                } else {
+                    MutationDisposition::pending_recovery(
+                        Some(key.clone()),
+                        format!("receipt_admission_unproved: {err}"),
+                        "original_key_recovery_required".to_owned(),
+                        abort,
+                    )
+                }
+            }
         }
     }
 

@@ -779,21 +779,17 @@ pub(crate) fn in_mount_namespace<T: Send>(
     let Some(namespace) = namespace else {
         return run();
     };
-    std::thread::scope(|scope| {
-        scope
-            .spawn(move || {
-                // SAFETY: detach this thread's shared fs state before changing its mount
-                // namespace. The retained descriptor pins the original backend domain.
-                if unsafe { libc::unshare(libc::CLONE_FS) } != 0
-                    || unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNS) } != 0
-                {
-                    return Err(INVALID);
-                }
-                run()
-            })
-            .join()
-            .map_err(|_| INVALID)?
+    crate::attempt_runtime::run_scoped_thread(move || {
+        // SAFETY: detach this thread's shared fs state before changing its mount
+        // namespace. The retained descriptor pins the original backend domain.
+        if unsafe { libc::unshare(libc::CLONE_FS) } != 0
+            || unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNS) } != 0
+        {
+            return Err(INVALID);
+        }
+        run()
     })
+    .map_err(|_| INVALID)?
 }
 
 fn open_file(path: &Path, write: bool) -> Result<File, &'static str> {
