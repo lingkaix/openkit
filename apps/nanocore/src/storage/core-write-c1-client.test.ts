@@ -29,7 +29,7 @@ import { observeCoreWriteEntry } from './core-write-test-points.js';
 import { CoreWriteTestSeamNotBoundError, getCoreWriteTestSeams } from './core-write-test-seams.js';
 import { deadlineFromTimeoutMs, nowMonotonicMs } from './core-write-time.js';
 import { host, targetId } from './core-write-witness-host.fixture.js';
-import { arm, journal, within } from './core-write-witness-journal.fixture.js';
+import { arm, journal, watchDecision, within } from './core-write-witness-journal.fixture.js';
 import { createTargetPublicationBarrier } from './nanohost-transport-owner.js';
 
 const tempDirs: string[] = [];
@@ -339,9 +339,11 @@ describe('Core Write Re-Cut Lane C1 (Main client, reconciler, and test seams)', 
 
     const { input, options } = f.admission('in-flight');
     const paused = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target('in-flight')));
+    const verify = watchDecision(f.database, 'core-journal');
     const inFlight = client.coreJournalClassified(f.database, input, options);
     try {
-      expect((await within(paused.reached)).decisionWord.state).toBe('OPEN');
+      const attempt = await within(paused.reached);
+      expect(attempt.decisionWord.state).toBe('OPEN');
       const closeRes = await bound.value.submitTargetClose({
         targetId,
         closeIdentity: {
@@ -360,6 +362,7 @@ describe('Core Write Re-Cut Lane C1 (Main client, reconciler, and test seams)', 
       expect(result.ok).toBe(false);
       expect(result.ack?.decisionState).toBe('NOT_COMMITTED');
       expect(f.object('in-flight')).toBeNull();
+      await verify(attempt.commandId);
     } finally {
       paused.release();
       paused.disarm();

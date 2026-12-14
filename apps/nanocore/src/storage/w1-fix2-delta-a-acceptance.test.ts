@@ -20,7 +20,13 @@ import type { OpeningGeneration } from './core-write-lifecycle.js';
 import { observeCoreWriteEntry } from './core-write-test-points.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { host, targetId } from './core-write-witness-host.fixture.js';
-import { arm, journal, observe, within } from './core-write-witness-journal.fixture.js';
+import {
+  abortPending,
+  arm,
+  journal,
+  observe,
+  within,
+} from './core-write-witness-journal.fixture.js';
 import { openCoreDb } from './db.js';
 import { createTargetPublicationBarrier } from './nanohost-transport-owner.js';
 import { nativeProductScope } from './workspace-file-records.js';
@@ -116,6 +122,9 @@ it('DA06 revoking close before entry cannot retire the live opening', async () =
   controller.abort();
   const result = await observe(
     client.close(f.database, undefined, undefined, { signal: controller.signal })
+  );
+  await abortPending(f, f.database, 'close', (signal) =>
+    client.close(f.database, undefined, undefined, { signal })
   );
   expect({ ok: result.ok, retired: !client.getOpeningRef(f.database) }).toEqual({
     ok: false,
@@ -502,7 +511,7 @@ it('DA16 a cut whose deadline passed during drain cannot acquire the hold later'
 });
 
 it('DA17 revoked open barrier cannot migrate a fresh Core using another cell', async () => {
-  const { client, h } = await setup();
+  const { client, h, f } = await setup();
   const dataRoot = join(h.core.dataRoot, 'fresh');
   const core = openCoreDb(dataRoot);
   try {
@@ -513,7 +522,7 @@ it('DA17 revoked open barrier cannot migrate a fresh Core using another cell', a
     const prior = tables();
     const controller = new AbortController();
     controller.abort();
-    const result = await observe(
+    const open = (signal: AbortSignal) =>
       client.open(
         {
           database: databaseKey,
@@ -525,9 +534,10 @@ it('DA17 revoked open barrier cannot migrate a fresh Core using another cell', a
           contentMount: scope.contentMount,
         },
         undefined,
-        { signal: controller.signal }
-      )
-    );
+        { signal }
+      );
+    const result = await observe(open(controller.signal));
+    await abortPending(f, databaseKey, 'open', open);
     expect({ ok: result.ok, tables: tables(), revoked: controller.signal.aborted }).toEqual({
       ok: false,
       tables: prior,
