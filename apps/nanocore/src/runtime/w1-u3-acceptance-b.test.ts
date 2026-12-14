@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { getRequestListener } from '@hono/node-server';
 import { allocateEntityId } from '@openkit/protocol';
 import { HostObjectInventorySchema, type HostSandboxObjectSpec } from '@openkit/worker-protocol';
+import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { settlePreparedNanoHostImage } from '../app.js';
@@ -42,6 +43,7 @@ import {
   targetId,
 } from '../storage/core-write-witness-host.fixture.js';
 import { arm, journal, observe, within } from '../storage/core-write-witness-journal.fixture.js';
+import { transport } from '../storage/core-write-witness-transport.fixture.js';
 import { openCoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
@@ -1364,3 +1366,157 @@ it.each([0, 1, 2])(
   },
   15000
 );
+
+it('RB01 WB1 a write-free heartbeat still advances the per-connection replay cursor', async () => {
+  const f = await open();
+  await f.sync(1, 0);
+  await f.sync(2, 0);
+  const retry = await observe(f.exchange.exchange(f.peer.physical, inventory(2, 1, 51)));
+  expect(retry.ok).toBe(false);
+});
+
+it('RB12 WB6 a second exchange sharing Core cannot strand a durable waiter on its cached Run', async () => {
+  const f = await host();
+  const other = f.exchangeFor(f.connection, f.readiness);
+  await f.exchange.upsertDesiredObject(targetId, simpleImage());
+  await other.exchange(
+    f.connection,
+    Buffer.from(
+      JSON.stringify({
+        ...JSON.parse(inventory().toString()),
+        appliedRevision: 1,
+        objects: [success({ digest: imageDigest })],
+      })
+    )
+  );
+  expect(f.object(objectId)?.lastStatus?.phase).toBe('succeeded');
+  const caller = new AbortController();
+  const answer = observe(
+    f.exchange.waitForImageObject({
+      targetId,
+      objectId,
+      requireDurableSettlement: true,
+      signal: caller.signal,
+    })
+  );
+  try {
+    expect(await Promise.race([answer, delay(1000, 'waiting')])).toMatchObject({
+      ok: true,
+      value: { digest: imageDigest },
+    });
+  } finally {
+    caller.abort();
+    await answer;
+  }
+});
+
+it('RB13 WB6 a status consumer cannot replace the answer to a durable waiter', async () => {
+  const f = await open();
+  const revision = await f.exchange.upsertDesiredObject(targetId, simpleImage());
+  const caller = new AbortController();
+  const request = { targetId, objectId, requireDurableSettlement: true, signal: caller.signal };
+  const answer = observe(f.exchange.waitForImageObject(request));
+  let attempted = 0;
+  f.exchange.registerStatusConsumer('image', async (record) => {
+    if (
+      record.lastStatus &&
+      'result' in record.lastStatus &&
+      record.lastStatus.result &&
+      typeof record.lastStatus.result === 'object'
+    ) {
+      attempted++;
+      Reflect.set(record.lastStatus.result, 'digest', `sha256:${'a'.repeat(64)}`);
+    }
+  });
+  try {
+    await f.sync(1, revision, success({ digest: imageDigest }));
+    expect(attempted).toBeGreaterThan(0);
+    expect(f.object(objectId)?.lastStatus).toMatchObject(success({ digest: imageDigest }));
+    expect(await Promise.race([answer, delay(1000, 'waiting')])).toMatchObject({
+      ok: true,
+      value: { digest: imageDigest },
+    });
+  } finally {
+    caller.abort();
+    await answer;
+  }
+});
+
+it('RB25 WB6 a failed create with residue does not prove bridge closure', async () => {
+  const f = await open();
+  const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
+  const { revision } = await f.exchange.admitSandboxObject({ spec });
+  await f.sync(1, revision, {
+    id: sandbox,
+    kind: 'sandbox',
+    phase: 'failed',
+    cause: 'create_failed',
+    residue: 'present',
+    attempt: 1,
+  });
+  expect(f.object(sandbox)?.lastStatus?.phase).toBe('failed');
+  const caller = new AbortController();
+  const result = observe(
+    f.exchange.closeSandboxBridge({
+      incarnationId: sandbox,
+      sandboxId: sandbox,
+      signal: caller.signal,
+    })
+  );
+  try {
+    expect(await Promise.race([result, delay(350, 'waiting')])).not.toMatchObject({
+      ok: true,
+      value: { state: 'closed' },
+    });
+  } finally {
+    caller.abort();
+    await result;
+  }
+});
+
+function targetQueries(core: ReturnType<typeof openCoreDb>) {
+  const sql = vi.spyOn(Database.prototype, 'prepare');
+  onTestFinished(() => {
+    sql.mockRestore();
+  });
+  core.sqlite.prepare('SELECT 1');
+  expect(sql).toHaveBeenCalledWith('SELECT 1');
+  sql.mockClear();
+  return {
+    read: () =>
+      sql.mock.calls
+        .map(([stmt]) => stmt)
+        .filter((stmt) => /SELECT[\s\S]*nanohost_runtime_targets/i.test(stmt)),
+  };
+}
+it('RB27 WB6 WA5 V2 storage admission must not synchronously select RuntimeTarget on Main', async () => {
+  const f = await open();
+  const sql = targetQueries(f.core);
+  await f.exchange.admitStorageObject(inspection);
+  expect(sql.read()).toEqual([]);
+});
+it('RB28 WB6 WA5 dispatch readiness must not synchronously select RuntimeTarget on Main', async () => {
+  const f = await transport();
+  const barrier = f.storage.v2!.publicationBarrier;
+  f.authority.bindPublicationBarrier!(barrier);
+  const peer = await f.connectPeer();
+  expect(await peer.admit()).toMatchObject({ ok: true, connectionGeneration: 1 });
+  const dispatch = createNanoHostSessionDispatch({
+    coreDb: f.core,
+    nativeStorage: { state: 'ready', value: f.storage },
+    sessionAuthority: f.authority,
+  });
+  const sql = targetQueries(f.core);
+  await dispatch.readiness!(
+    peer.physical,
+    Buffer.from(JSON.stringify(testNanoHostReadiness(physicalEpoch, 1, receiptStoreId))),
+    {
+      coreDb: f.core,
+      nativeStorage: f.storage,
+      deploymentId: f.deploymentId,
+      identityId: targetId,
+      targetId,
+    }
+  );
+  expect(sql.read()).toEqual([]);
+});
