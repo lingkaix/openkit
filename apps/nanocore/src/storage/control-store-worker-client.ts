@@ -9522,7 +9522,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       else if (
         input.kind !== 'containment-inspect' &&
         input.kind !== 'host-desired-objects' &&
-        input.kind !== 'complete-native-handoff-outbox' &&
         input.kind !== 'image-intent' &&
         input.kind !== 'image-result' &&
         input.kind !== 'image-abandon' &&
@@ -9573,8 +9572,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         input.kind === 'idle-intent' ||
         input.kind === 'image-intent' ||
         input.kind === 'image-result' ||
-        input.kind === 'containment-stop-outcome' ||
-        input.kind === 'complete-native-handoff-outbox'
+        input.kind === 'containment-stop-outcome'
       ) {
         const candidate = this.openings.get(nativeDatabase);
         if (
@@ -9610,11 +9608,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       );
     } catch (error) {
       if (error instanceof ControlStoreWorkerError && error.domain?.operation === 'core-journal') {
-        if (
-          (input.kind === 'host-desired-objects' ||
-            input.kind === 'complete-native-handoff-outbox') &&
-          error.domain.reasonCode
-        ) {
+        if (input.kind === 'host-desired-objects' && error.domain.reasonCode) {
           throw new NanoHostDesiredObjectsRefusal(
             error.domain.reasonCode as NanoHostDesiredObjectsRefusal['code'],
             error.domain.message ?? error.domain.code,

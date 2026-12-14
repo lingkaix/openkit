@@ -327,16 +327,56 @@ export function withdrawCancelledImageDesiredObject(
   );
 }
 
+function idleDeleteOccurrenceMatchesScope(
+  occurrence: NonNullable<ReturnType<typeof readCoreIdleDeleteOccurrenceForSync>>,
+  scope?: {
+    readonly targetId: string;
+    readonly incarnationId: string;
+    readonly sandboxBindingRef?: string | undefined;
+    readonly attemptId?: string | undefined;
+  }
+): boolean {
+  if (!scope) return true;
+  if (
+    occurrence.original.control.target?.targetId &&
+    occurrence.original.control.target.targetId !== scope.targetId
+  ) {
+    return false;
+  }
+  if (
+    scope.sandboxBindingRef &&
+    occurrence.original.carriage.bindingRef !== scope.sandboxBindingRef
+  ) {
+    return false;
+  }
+  if (scope.attemptId && occurrence.original.control.attemptId !== scope.attemptId) {
+    return false;
+  }
+  if (
+    occurrence.original.control.attemptId &&
+    occurrence.original.control.inputRefs.length > 0 &&
+    occurrence.original.control.inputRefs[0] !==
+      commandInputHash({
+        attemptId: occurrence.original.control.attemptId,
+        sandboxId: scope.incarnationId,
+      })
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /** Creates synchronous in-transaction Core obligation re-read and receipt settlement hooks for `apply-sync`. */
 export function createCoreHostObligationHooks(
   db: CoreDb,
   writers: CoreHostJournalWriters
 ): HostDesiredSyncObligationHooks {
   const hooks: HostDesiredSyncObligationHooks = {
-    hasOpenIdleDeleteObligation(deleteRequestId) {
+    hasOpenIdleDeleteObligation(deleteRequestId, scope) {
       try {
         const occurrence = readCoreIdleDeleteOccurrenceForSync(db, deleteRequestId);
         if (!occurrence) return false;
+        if (!idleDeleteOccurrenceMatchesScope(occurrence, scope)) return false;
         const root = readExecutionJournalRoot(db, occurrence.original.ref.execution);
         return root.phase !== 'closed' && occurrence.original.state === 'intent';
       } catch (error) {
@@ -346,7 +386,7 @@ export function createCoreHostObligationHooks(
         throw error;
       }
     },
-    cancelOpenIdleDeleteObligation(deleteRequestId, _decision?: DesiredStepTransition) {
+    cancelOpenIdleDeleteObligation(deleteRequestId, _decision?: DesiredStepTransition, scope?) {
       let occurrence: ReturnType<typeof readCoreIdleDeleteOccurrenceForSync>;
       try {
         occurrence = readCoreIdleDeleteOccurrenceForSync(db, deleteRequestId);
@@ -357,6 +397,7 @@ export function createCoreHostObligationHooks(
         throw error;
       }
       if (!occurrence) return false;
+      if (!idleDeleteOccurrenceMatchesScope(occurrence, scope)) return false;
       const root = readExecutionJournalRoot(db, occurrence.original.ref.execution);
       if (root.phase === 'closed' || occurrence.original.state !== 'intent') {
         return occurrence.original.state === 'cancelled';

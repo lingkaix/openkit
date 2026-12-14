@@ -114,10 +114,24 @@ export interface HostDesiredSyncObserver {
 
 /** Synchronous in-transaction Core obligation re-read and receipt settlement hooks for `apply-sync` and `advance-want`. */
 export interface HostDesiredSyncObligationHooks {
-  hasOpenIdleDeleteObligation(deleteRequestId: string): boolean;
+  hasOpenIdleDeleteObligation(
+    deleteRequestId: string,
+    scope?: {
+      readonly targetId: string;
+      readonly incarnationId: string;
+      readonly sandboxBindingRef?: string | undefined;
+      readonly attemptId?: string | undefined;
+    }
+  ): boolean;
   cancelOpenIdleDeleteObligation?(
     deleteRequestId: string,
-    decision?: DesiredStepTransition
+    decision?: DesiredStepTransition,
+    scope?: {
+      readonly targetId: string;
+      readonly incarnationId: string;
+      readonly sandboxBindingRef?: string | undefined;
+      readonly attemptId?: string | undefined;
+    }
   ): boolean;
   prepareIdleDeleteSettlement(input: {
     readonly deleteRequestId: string;
@@ -267,7 +281,13 @@ function loadDesiredObjectDecisionState(input: {
   if (
     existing.kind === 'sandbox' &&
     deleteRequestId !== null &&
-    obligationHooks?.hasOpenIdleDeleteObligation(deleteRequestId) === true
+    obligationHooks?.hasOpenIdleDeleteObligation(deleteRequestId, {
+      targetId: existing.targetId,
+      incarnationId: existing.objectId,
+      sandboxBindingRef:
+        typeof spec.sandboxBindingRef === 'string' ? spec.sandboxBindingRef : undefined,
+      attemptId: typeof spec.attemptId === 'string' ? spec.attemptId : undefined,
+    }) === true
   ) {
     obligations.push({
       kind: 'idle-delete',
@@ -861,12 +881,48 @@ export function doesRetainedExactStopCoverSandboxRequest(
 ): boolean {
   if (!record || record.kind !== 'sandbox') return false;
   const status = record.lastStatus;
-  if (!status || status.kind !== 'sandbox' || status.phase !== 'absent') return false;
-  if (status.proof.kind !== 'exact_stop') return false;
+  let proof: {
+    readonly kind: 'exact_stop';
+    readonly incarnationId: string;
+    readonly sandboxId: string;
+    readonly originPhysicalEpoch: string;
+    readonly observingPhysicalEpoch: string;
+    readonly writerObservation: Record<string, unknown>;
+  } | null = null;
+  if (
+    status &&
+    status.kind === 'sandbox' &&
+    status.phase === 'absent' &&
+    status.proof.kind === 'exact_stop'
+  ) {
+    proof = status.proof;
+  } else {
+    // RB14: After a locked creation failure (`lastStatus.phase === 'failed'`), a verified post-failure
+    // `exact_stop` is retained in `settlementMeta.retainedExactStopProof` without overwriting `lastStatus`.
+    const retained = record.settlementMeta?.retainedExactStopProof;
+    if (
+      isPlainRecord(retained) &&
+      retained.kind === 'exact_stop' &&
+      typeof retained.incarnationId === 'string' &&
+      typeof retained.sandboxId === 'string' &&
+      typeof retained.originPhysicalEpoch === 'string' &&
+      typeof retained.observingPhysicalEpoch === 'string' &&
+      isPlainRecord(retained.writerObservation)
+    ) {
+      proof = {
+        kind: 'exact_stop',
+        incarnationId: retained.incarnationId,
+        sandboxId: retained.sandboxId,
+        originPhysicalEpoch: retained.originPhysicalEpoch,
+        observingPhysicalEpoch: retained.observingPhysicalEpoch,
+        writerObservation: retained.writerObservation,
+      };
+    }
+  }
+  if (!proof) return false;
   const parsedSpec = HostSandboxObjectSpecSchema.safeParse(record.spec);
   if (!parsedSpec.success) return false;
   const spec = parsedSpec.data;
-  const proof = status.proof;
   if (
     proof.incarnationId !== record.objectId ||
     proof.incarnationId !== request.incarnationId ||
@@ -1709,11 +1765,25 @@ function transitionDesiredObjectWithdrawal(input: {
     const spec = JSON.parse(existing.specJson) as {
       readonly deleteRequestId?: unknown;
       readonly createRequestId?: unknown;
+      readonly sandboxBindingRef?: unknown;
+      readonly attemptId?: unknown;
     };
     const deleteRequestId = typeof spec.deleteRequestId === 'string' ? spec.deleteRequestId : null;
     const createRequestId = typeof spec.createRequestId === 'string' ? spec.createRequestId : null;
+    const idleScope = {
+      targetId: existing.targetId,
+      incarnationId: existing.objectId,
+      sandboxBindingRef:
+        typeof spec.sandboxBindingRef === 'string' ? spec.sandboxBindingRef : undefined,
+      attemptId: typeof spec.attemptId === 'string' ? spec.attemptId : undefined,
+    };
     let cancelled = false;
-    if (deleteRequestId && obligationHooks?.cancelOpenIdleDeleteObligation?.(deleteRequestId)) {
+    // RB03 / WB2: Bind idle-delete cancellation strictly to this exact Sandbox's scope so a mark-0
+    // sibling carrying the same deleteRequestId cannot cancel an exposed Sandbox's idle-delete step.
+    if (
+      deleteRequestId &&
+      obligationHooks?.cancelOpenIdleDeleteObligation?.(deleteRequestId, undefined, idleScope)
+    ) {
       cancelled = true;
     }
     for (const allocationTransition of decision.allocationTransitions) {
@@ -1729,7 +1799,7 @@ function transitionDesiredObjectWithdrawal(input: {
     const hadOpenCoreDuty =
       cancelled ||
       (deleteRequestId !== null &&
-        obligationHooks?.hasOpenIdleDeleteObligation(deleteRequestId) === true) ||
+        obligationHooks?.hasOpenIdleDeleteObligation(deleteRequestId, idleScope) === true) ||
       (createRequestId !== null &&
         obligationHooks?.hasOpenCoreSandboxAllocation?.(createRequestId, {
           targetId: existing.targetId,
@@ -2572,12 +2642,11 @@ export function applyNanoHostDesiredObjectsMutation(
         obligationHooks,
       }
     );
-    // WB4 / DB16: Core determines Sandbox allocation journal duty from `scheduler_execution_attempts`,
-    // never trusting a caller flag (`commitAllocationDecision`) to omit the obligation.
+    // WB4 / DB16 / RB06: Core determines Sandbox allocation journal duty from `scheduler_execution_attempts`,
+    // never allowing caller metadata (`originalExecutionRef`) to override or exempt a real Turn allocation.
     if (
       input.object.kind === 'sandbox' &&
       input.object.want === 'run' &&
-      !cleanedMeta?.originalExecutionRef &&
       obligationHooks?.admitSandboxAllocation
     ) {
       const parsedSpec = HostSandboxObjectSpecSchema.safeParse(input.object.spec);
@@ -2585,6 +2654,20 @@ export function applyNanoHostDesiredObjectsMutation(
         parsedSpec.success &&
         obligationHooks.hasSchedulerExecutionAttempt?.(parsedSpec.data.attemptId) === true
       ) {
+        const expectedExecutionId = `sandbox-allocation:${parsedSpec.data.createRequestId}`;
+        const expectedStepId = `admit:${parsedSpec.data.incarnationId}`;
+        const callerRef = isPlainRecord(cleanedMeta?.originalExecutionRef)
+          ? cleanedMeta.originalExecutionRef
+          : null;
+        if (
+          callerRef !== null &&
+          (callerRef.executionId !== expectedExecutionId || callerRef.stepId !== expectedStepId)
+        ) {
+          throw new NanoHostDesiredObjectsRefusal(
+            'nanohost_object_spec_conflict',
+            `Caller metadata originalExecutionRef cannot override Turn Sandbox allocation ${expectedExecutionId}.`
+          );
+        }
         const admitted = obligationHooks.admitSandboxAllocation({
           targetId: input.targetId,
           spec: parsedSpec.data,
@@ -2783,6 +2866,22 @@ export function applyNanoHostDesiredObjectsMutation(
     const existingMeta = existing.settlementMetaJson
       ? (JSON.parse(existing.settlementMetaJson) as Record<string, unknown>)
       : null;
+    // RB15 / WB4: Refuse mismatched Sandbox deleteRequestId on advance-want before mutating a live Sandbox.
+    if (
+      existing.kind === 'sandbox' &&
+      typeof input.settlementMetaPatch?.deleteRequestId === 'string'
+    ) {
+      const parsedSpec = HostSandboxObjectSpecSchema.safeParse(JSON.parse(existing.specJson));
+      if (
+        parsedSpec.success &&
+        input.settlementMetaPatch.deleteRequestId !== parsedSpec.data.deleteRequestId
+      ) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_spec_conflict',
+          `Sandbox desired object ${input.objectId} deleteRequestId conflicts with its immutable spec.`
+        );
+      }
+    }
     // S4 (B06 / D03 / D27): Advancing a Sandbox cannot invent an idle-delete obligation
     // without an open Core idle-delete occurrence for its deleteRequestId.
     if (
@@ -3302,6 +3401,20 @@ export function applyNanoHostDesiredObjectsMutation(
         reason: refusalEntry?.reason ?? 'Contradictory final Host report refused.',
       });
       nextMetaJson = refused.nextJson;
+    } else if (
+      preserveLockedStatus &&
+      status.kind === 'sandbox' &&
+      status.phase === 'absent' &&
+      status.proof.kind === 'exact_stop'
+    ) {
+      // RB14: Retain post-failure verified exact_stop proof in settlementMeta without overwriting locked lastStatus.
+      const baseMeta = row.settlementMetaJson
+        ? (JSON.parse(row.settlementMetaJson) as Record<string, unknown>)
+        : {};
+      nextMetaJson = canonicalJsonText({
+        ...baseMeta,
+        retainedExactStopProof: status.proof,
+      });
     }
 
     const nextWant: 'run' | 'absent' | 'forget' = isNewlyDischarged
@@ -3499,6 +3612,37 @@ export function applyNanoHostDesiredObjectsMutation(
     anyCoreWrite = true;
   }
   void anyCoreWrite;
+
+  // R8 / SUP-W1-OUTBOX-SEAL-1214: Surface any remaining pending `host_native_handoff_outbox` rows
+  // for this target so a subsequent Sync always pumps pending handoffs once Native evidence arrives.
+  const emittedPendingKeys = new Set(
+    pendingNativeHandoffs.map((h) => `${h.objectId}\0${h.handoffKind}`)
+  );
+  const pendingOutboxRows = orm
+    .select()
+    .from(hostNativeHandoffOutbox)
+    .where(
+      and(
+        eq(hostNativeHandoffOutbox.targetId, input.targetId),
+        eq(hostNativeHandoffOutbox.state, 'pending')
+      )
+    )
+    .all();
+  for (const outboxRow of pendingOutboxRows) {
+    const key = `${outboxRow.objectId}\0${outboxRow.handoffKind}`;
+    if (emittedPendingKeys.has(key)) continue;
+    emittedPendingKeys.add(key);
+    const proj = JSON.parse(outboxRow.projectionJson) as Record<string, unknown>;
+    pendingNativeHandoffs.push({
+      objectId: outboxRow.objectId,
+      handoffKind: outboxRow.handoffKind,
+      originalKey: outboxRow.originalKey,
+      resultDigest: outboxRow.resultDigest,
+      ...(typeof proj.acquisitionDecisionDigest === 'string'
+        ? { acquisitionDecisionDigest: proj.acquisitionDecisionDigest }
+        : {}),
+    });
+  }
 
   const projected = readNanoHostDesiredSet(sqlite, input.targetId);
   assertBoundedDesiredSnapshot(projected.objects);
@@ -3881,33 +4025,27 @@ export function readbackHostDesiredSyncByOriginalKey(
   };
 }
 
-/** Internal outbox-pump completion input (never exposed on public `ControlNanoHostDesiredObjectsInput`). */
-export interface CompleteNativeHandoffOutboxInput {
-  readonly targetId: string;
-  readonly objectId: string;
-  readonly handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
-  readonly originalKey: string;
-  readonly resultDigest: string;
-  readonly observedAt: string;
-  readonly settleCoreIdleDelete?: boolean | undefined;
-}
-
-/** Internal outbox-pump completion result returned to the exchange pump. */
-export interface CompleteNativeHandoffOutboxResult {
+/**
+ * Reconciles one pending `host_native_handoff_outbox` entry strictly from durable Core + Native facts
+ * (SUP-W1-OUTBOX-SEAL-1214, R5, R6, RB18, RB19).
+ * The caller supplies ONLY `(targetId, objectId, handoffKind, observedAt)` — never an originalKey,
+ * resultDigest, or completion boolean. If neither matching committed Native evidence nor a valid
+ * Core idle-delete obligation settlement holds, the outbox entry stays `'pending'` and returns `null`.
+ */
+export function reconcileNativeHandoffOutboxInTx(
+  sqlite: Database.Database,
+  input: {
+    readonly targetId: string;
+    readonly objectId: string;
+    readonly handoffKind: 'image-prepared' | 'sandbox-runtime';
+    readonly observedAt: string;
+  },
+  obligationHooks?: HostDesiredSyncObligationHooks
+): {
   readonly revision: number;
   readonly record: StoredNanoHostDesiredObject;
   readonly objects: readonly HostDesiredObject[];
-}
-
-/**
- * Completes a pending `host_native_handoff_outbox` row strictly after verifying matching committed
- * Native evidence (RB18, RB19) or settling the outbox's Core idle-delete projection inside the same tx (R8, S4).
- */
-export function completeNativeHandoffOutboxInTx(
-  sqlite: Database.Database,
-  input: CompleteNativeHandoffOutboxInput,
-  obligationHooks?: HostDesiredSyncObligationHooks
-): CompleteNativeHandoffOutboxResult {
+} | null {
   assertControlProductWriter(sqlite);
   return sqlite
     .transaction(() => {
@@ -3922,12 +4060,7 @@ export function completeNativeHandoffOutboxInTx(
           )
         )
         .get();
-      if (!existing) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_protocol_fault',
-          `Desired object ${input.objectId} does not exist for Native handoff completion.`
-        );
-      }
+      if (!existing) return null;
       const baseMeta = existing.settlementMetaJson
         ? (JSON.parse(existing.settlementMetaJson) as Record<string, unknown>)
         : {};
@@ -3944,12 +4077,7 @@ export function completeNativeHandoffOutboxInTx(
         input.handoffKind
       );
       if (!pending) {
-        if (
-          completed &&
-          completed.handoffKind === input.handoffKind &&
-          completed.originalKey === input.originalKey &&
-          completed.resultDigest === input.resultDigest
-        ) {
+        if (completed && completed.handoffKind === input.handoffKind) {
           const activeForReplay = orm
             .select()
             .from(hostDesiredObjects)
@@ -3997,93 +4125,98 @@ export function completeNativeHandoffOutboxInTx(
             objects: [...projected.objects],
           };
         }
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_spec_conflict',
-          `Desired object ${input.objectId} has no matching pending Native handoff.`
-        );
+        return null;
       }
       if (
         pending.handoffKind !== input.handoffKind ||
-        pending.originalKey !== input.originalKey ||
-        pending.resultDigest !== input.resultDigest ||
-        (outboxRow !== null &&
-          (outboxRow.originalKey !== input.originalKey ||
-            outboxRow.resultDigest !== input.resultDigest))
+        !outboxRow ||
+        outboxRow.state !== 'pending'
       ) {
-        throw new NanoHostDesiredObjectsRefusal(
-          'nanohost_object_spec_conflict',
-          `Desired object ${input.objectId} pending Native handoff conflicts with completion input.`
-        );
+        return null;
       }
+      // Derive exact originalKey and resultDigest strictly from the committed outbox row.
+      const originalKey = outboxRow.originalKey;
+      const resultDigest = outboxRow.resultDigest;
+      if (pending.originalKey !== originalKey || pending.resultDigest !== resultDigest) {
+        return null;
+      }
+
       if (input.handoffKind === 'image-prepared') {
         const nativeVerified = obligationHooks?.verifyNativeHandoffReceipt?.({
           targetId: input.targetId,
           objectId: input.objectId,
           handoffKind: input.handoffKind,
-          originalKey: input.originalKey,
-          resultDigest: input.resultDigest,
+          originalKey,
+          resultDigest,
           meta: baseMeta,
         });
         if (nativeVerified !== true) {
-          throw new NanoHostDesiredObjectsRefusal(
-            'nanohost_object_protocol_fault',
-            `Desired object ${input.objectId} cannot complete image-prepared handoff without a matching committed Native receipt.`
-          );
+          return null;
         }
-      } else if (input.handoffKind === 'sandbox-runtime') {
-        if (input.settleCoreIdleDelete === true && outboxRow && obligationHooks) {
+      } else {
+        // sandbox-runtime: verify committed Native stop receipt OR settle Core's own open idle-delete
+        // step strictly from the outbox's durable projection. If neither holds, STAY PENDING.
+        const nativeVerified =
+          obligationHooks?.verifyNativeHandoffReceipt?.({
+            targetId: input.targetId,
+            objectId: input.objectId,
+            handoffKind: input.handoffKind,
+            originalKey,
+            resultDigest,
+            meta: baseMeta,
+          }) === true;
+        let coreIdleDeleteSettled = false;
+        if (!nativeVerified && obligationHooks) {
+          const parsedSpec = HostSandboxObjectSpecSchema.safeParse(JSON.parse(existing.specJson));
           const proj = outboxRow.projection;
           const deleteRequestId =
-            typeof proj.deleteRequestId === 'string' ? proj.deleteRequestId : input.originalKey;
+            typeof proj.deleteRequestId === 'string'
+              ? proj.deleteRequestId
+              : parsedSpec.success
+                ? parsedSpec.data.deleteRequestId
+                : originalKey;
           const receiptResult = isPlainRecord(proj.receiptResult) ? proj.receiptResult : null;
           const observer = isPlainRecord(proj.observer)
             ? (proj.observer as unknown as HostDesiredSyncObserver)
             : null;
-          if (receiptResult && obligationHooks.hasOpenIdleDeleteObligation(deleteRequestId)) {
+          const idleScope = parsedSpec.success
+            ? {
+                targetId: existing.targetId,
+                incarnationId: existing.objectId,
+                sandboxBindingRef: parsedSpec.data.sandboxBindingRef,
+                attemptId: parsedSpec.data.attemptId,
+              }
+            : undefined;
+          if (
+            receiptResult &&
+            obligationHooks.hasOpenIdleDeleteObligation(deleteRequestId, idleScope)
+          ) {
             const prepared = obligationHooks.prepareIdleDeleteSettlement({
               deleteRequestId,
               receiptResult,
               observer,
             });
-            if (prepared && typeof prepared === 'object' && 'refused' in prepared) {
-              throw new NanoHostDesiredObjectsRefusal(
-                'nanohost_object_protocol_fault',
-                prepared.reason
-              );
+            if (typeof prepared === 'function') {
+              coreIdleDeleteSettled = prepared();
             }
-            prepared?.();
-          }
-        } else {
-          // RB19 / R8: External sandbox-runtime handoff MUST prove a matching committed Native stop receipt.
-          const nativeVerified = obligationHooks?.verifyNativeHandoffReceipt?.({
-            targetId: input.targetId,
-            objectId: input.objectId,
-            handoffKind: input.handoffKind,
-            originalKey: input.originalKey,
-            resultDigest: input.resultDigest,
-            meta: baseMeta,
-          });
-          if (nativeVerified !== true) {
-            throw new NanoHostDesiredObjectsRefusal(
-              'nanohost_object_protocol_fault',
-              `Desired object ${input.objectId} cannot complete sandbox-runtime handoff without a matching committed Native stop receipt.`
-            );
           }
         }
+        if (!nativeVerified && !coreIdleDeleteSettled) {
+          return null;
+        }
       }
-      if (outboxRow !== null) {
-        orm
-          .update(hostNativeHandoffOutbox)
-          .set({ state: 'completed', completedAt: input.observedAt })
-          .where(eq(hostNativeHandoffOutbox.handoffId, outboxRow.handoffId))
-          .run();
-      }
+
+      orm
+        .update(hostNativeHandoffOutbox)
+        .set({ state: 'completed', completedAt: input.observedAt })
+        .where(eq(hostNativeHandoffOutbox.handoffId, outboxRow.handoffId))
+        .run();
       const nextMeta: Record<string, unknown> = { ...baseMeta };
       delete nextMeta.pendingNativeHandoff;
       nextMeta.completedNativeHandoff = {
         handoffKind: input.handoffKind,
-        originalKey: input.originalKey,
-        resultDigest: input.resultDigest,
+        originalKey,
+        resultDigest,
         completedAt: input.observedAt,
       };
       const revRow = ensureRevisionRow(orm, input.targetId, input.observedAt);
@@ -4095,14 +4228,23 @@ export function completeNativeHandoffOutboxInTx(
         const spec = JSON.parse(existing.specJson) as {
           readonly deleteRequestId?: unknown;
           readonly createRequestId?: unknown;
+          readonly sandboxBindingRef?: unknown;
+          readonly attemptId?: unknown;
         };
         const deleteRequestId =
           typeof spec.deleteRequestId === 'string' ? spec.deleteRequestId : null;
         const createRequestId =
           typeof spec.createRequestId === 'string' ? spec.createRequestId : null;
+        const idleScope = {
+          targetId: existing.targetId,
+          incarnationId: existing.objectId,
+          sandboxBindingRef:
+            typeof spec.sandboxBindingRef === 'string' ? spec.sandboxBindingRef : undefined,
+          attemptId: typeof spec.attemptId === 'string' ? spec.attemptId : undefined,
+        };
         hasOpenObligation =
           (deleteRequestId !== null &&
-            obligationHooks?.hasOpenIdleDeleteObligation(deleteRequestId) === true) ||
+            obligationHooks?.hasOpenIdleDeleteObligation(deleteRequestId, idleScope) === true) ||
           (createRequestId !== null &&
             obligationHooks?.hasOpenCoreSandboxAllocation?.(createRequestId, {
               targetId: existing.targetId,
@@ -4130,8 +4272,8 @@ export function completeNativeHandoffOutboxInTx(
           },
           inputDigest: existing.specDigest,
           handoffKind: input.handoffKind,
-          handoffOriginalKey: input.originalKey,
-          resultDigest: input.resultDigest,
+          handoffOriginalKey: originalKey,
+          resultDigest,
           receiverDecision: 'committed',
           observedAt: input.observedAt,
         }

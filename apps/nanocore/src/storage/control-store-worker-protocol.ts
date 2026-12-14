@@ -1501,7 +1501,14 @@ export type ControlWorkerCommand =
           readonly input:
             | ControlCoreJournalInput
             | ControlCoreImageResult
-            | ControlCoreNanoHostResultInput;
+            | ControlCoreNanoHostResultInput
+            | {
+                readonly kind: '__internal-pump-native-handoff-outbox';
+                readonly targetId: string;
+                readonly objectId: string;
+                readonly handoffKind: 'image-prepared' | 'sandbox-runtime';
+                readonly observedAt: string;
+              };
           readonly nanoHostOwnerIdentity?: string;
           readonly workspaceOwnerIdentity?: string;
         }
