@@ -1,4 +1,5 @@
-use super::*;
+use crate::observe::{Observation, provider_for_endpoint};
+use opentelemetry::{Context, global};
 
 #[test]
 fn failed_stock_export_does_not_change_local_storage_result() {
@@ -19,12 +20,12 @@ fn failed_stock_export_does_not_change_local_storage_result() {
     let mut owner = runtime.block_on(async {
         let (coordinator, _) =
             crate::epoch_runtime::EpochCoordinator::admitted_collection_fixture(&root).await;
-        let mut session = crate::create_receipt_witness_tests::open_session(
+        let mut session = crate::boundary_tests::create_receipt_witness_tests::open_session(
             &root,
             &root.join("receipts"),
             &coordinator,
         );
-        crate::create_receipt_witness_tests::resident(
+        crate::boundary_tests::create_receipt_witness_tests::resident(
             &mut session,
             coordinator.fixture_native_id(
                 crate::epoch_runtime::EpochCoordinator::COLLECTION_FIXTURE_ID,
@@ -34,8 +35,8 @@ fn failed_stock_export_does_not_change_local_storage_result() {
     });
     async fn inspect(owner: &mut crate::SessionControlLoop, id: String) -> serde_json::Value {
         use crate::exec_core::ExecutorOutcome;
-        use crate::release_recut_tests::{Dispatch, Observation as WorkerObservation};
-        crate::create_receipt_witness_tests::start(
+        use crate::boundary_tests::release_recut_tests::{Dispatch, Observation as WorkerObservation};
+        crate::boundary_tests::create_receipt_witness_tests::start(
             owner,
             Dispatch::StartObject {
                 id: id.clone(),
@@ -49,7 +50,7 @@ fn failed_stock_export_does_not_change_local_storage_result() {
             None,
             None,
         );
-        let event = crate::create_receipt_witness_tests::completion(owner).await;
+        let event = crate::boundary_tests::create_receipt_witness_tests::completion(owner).await;
         let WorkerObservation::ExecutorFinished {
             id: observed,
             attempt: 1,

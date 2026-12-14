@@ -4,14 +4,14 @@
 use crate::epoch_runtime::EpochCoordinator;
 use crate::exec_core::CredentialSelectionContext;
 use crate::exec_core::ExecutorOutcome;
-use crate::release_recut_tests::{Dispatch, Observation};
+use crate::boundary_tests::release_recut_tests::{Dispatch, Observation};
 use crate::contract::HostObjectKind;
-use crate::create_receipt_witness_tests::{completion, resident, start, test_session};
+use crate::boundary_tests::create_receipt_witness_tests::{completion, resident, start, test_session};
 use crate::contract::sandbox_name;
 use crate::epoch_runtime::tests::create_gateway_fixture_for;
 use crate::exec_core::ReceiptStore;
 use crate::epoch_runtime::FILE_EFFECT_MAX_BYTES;
-use crate::session_test_peer::FixtureRoot;
+use crate::boundary_tests::session_test_peer::FixtureRoot;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 

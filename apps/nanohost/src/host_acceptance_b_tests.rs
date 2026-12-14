@@ -1,17 +1,17 @@
 //! Host re-cut, half B. D2–D8 and Delta 1 O2. Synthetic input, local peers and real workers.
 #![cfg(target_os = "linux")]
 
-use crate::create_receipt_witness_tests::{
+use crate::boundary_tests::create_receipt_witness_tests::{
     admit, next_exit, open_session, resident, sandbox_object, withdraw,
 };
 use crate::epoch_runtime::EpochCoordinator;
 use crate::exec_core::Clock;
 use crate::exec_core::ControlAction;
 use crate::exec_core::ExecutorOutcome;
-use crate::release_recut_tests::Dispatch;
+use crate::boundary_tests::release_recut_tests::Dispatch;
 use crate::contract::{FailureResidue, HostDesiredObject, HostObjectKind, HostObjectWant};
 use crate::durable_store::{PersistentVolumeStore, tests::stored_layout};
-use crate::session_test_peer::FixtureRoot;
+use crate::boundary_tests::session_test_peer::FixtureRoot;
 use crate::SessionControlLoop;
 use bytes::Bytes;
 use serde_json::{Value, json};
@@ -48,9 +48,9 @@ fn create_case(name: &str, matching_layout: bool) -> (FixtureRoot, SessionContro
     (dir, session, object)
 }
 
-fn launch(session: &mut SessionControlLoop, object: HostDesiredObject) -> crate::create_receipt_witness_tests::DispatchedAttempt {
+fn launch(session: &mut SessionControlLoop, object: HostDesiredObject) -> crate::boundary_tests::create_receipt_witness_tests::DispatchedAttempt {
     let (grant, loans) = admit(session, object);
-    let observed = crate::create_receipt_witness_tests::DispatchedAttempt::from(&grant);
+    let observed = crate::boundary_tests::create_receipt_witness_tests::DispatchedAttempt::from(&grant);
     session.apply_control_actions(
         vec![ControlAction::SpawnAttempt { grant, loans }], None, None,
     ).unwrap();
@@ -65,7 +65,7 @@ async fn create_refuses_wrong_storage_target_before_admission() {
     let q = object.spec["createRequestId"].as_str().unwrap().to_owned();
     let before = fs::read_dir(dir.0.join("volumes")).unwrap().count();
     let now = session.clock.now();
-    let actions = crate::create_receipt_witness_tests::desired(&mut session, object, now);
+    let actions = crate::boundary_tests::create_receipt_witness_tests::desired(&mut session, object, now);
     if actions.iter().any(|a| matches!(a, ControlAction::SpawnAttempt { .. })) {
         session.apply_control_actions(actions, None, None).unwrap();
         let exit = timeout(LIMIT, next_exit(&mut session)).await.unwrap();
@@ -101,7 +101,7 @@ async fn withdrawal_during_pre_dispatch_readback_still_settles_create() {
     let (dir, mut session, object) = create_case("readback", false);
     let q = object.spec["createRequestId"].as_str().unwrap().to_owned();
     let receipt = dir.0.join(format!("receipts/{q}.json"));
-    if crate::host_u3_cases_a_tests::run_in_child() {return;}
+    if crate::boundary_tests::host_u3_cases_a_tests::run_in_child() {return;}
     let (_guard,pause) = crate::exec_core::test_points::arm_writer_index_before_driver_copy();
     let grant = launch(&mut session, object);
     timeout(LIMIT,pause.wait_arrived()).await.expect("admitted Create");
@@ -404,7 +404,7 @@ fn settled_stop_readback_does_not_queue_behind_attempt_work() {
                 let _ = wait.recv_timeout(LIMIT);
             });
             ready.await.unwrap();
-            crate::create_receipt_witness_tests::start_stop(&mut session, Dispatch::StopObject {
+            crate::boundary_tests::create_receipt_witness_tests::start_stop(&mut session, Dispatch::StopObject {
                 id: object.id, kind: object.kind, spec: object.spec, attempt: 2, deadline_ms: 120_000,
             });
             let read = timeout(Duration::from_secs(1), next_exit(&mut session)).await;
@@ -481,7 +481,7 @@ async fn docker_refusal_before_forwarding_leaves_no_pending_mutation() {
 
 #[tokio::test]
 async fn withdrawal_wipes_a_secret_while_registration_is_queued() {
-    if !crate::host_u3_cases_a_tests::run_in_child() {
-        crate::host_u3_cases_b_tests::check_material_stop(false).await;
+    if !crate::boundary_tests::host_u3_cases_a_tests::run_in_child() {
+        crate::boundary_tests::host_u3_cases_b_tests::check_material_stop(false).await;
     }
 }

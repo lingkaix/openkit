@@ -1,4 +1,6 @@
-use super::*;
+use super::test_support::collect::{CollectResultScript, collect_request_id, collect_transport};
+use bytes::Bytes;
+use sha2::{Digest, Sha256};
 
 async fn collect_object(
     runtime: &mut crate::SessionControlLoop,
@@ -6,8 +8,8 @@ async fn collect_object(
     spec: serde_json::Value,
     sender: Option<&h2::client::SendRequest<Bytes>>,
 ) -> crate::exec_core::ExecutorOutcome {
-    use crate::release_recut_tests::{Dispatch, Observation as WorkerObservation};
-    crate::create_receipt_witness_tests::start(
+    use crate::boundary_tests::release_recut_tests::{Dispatch, Observation as WorkerObservation};
+    crate::boundary_tests::create_receipt_witness_tests::start(
         runtime,
         Dispatch::StartObject {
             id: id.to_string(),
@@ -21,7 +23,7 @@ async fn collect_object(
     );
     let event = tokio::time::timeout(
         std::time::Duration::from_secs(8),
-        crate::create_receipt_witness_tests::completion(runtime),
+        crate::boundary_tests::create_receipt_witness_tests::completion(runtime),
     )
     .await
     .expect("collection stalled");
@@ -45,12 +47,12 @@ async fn h1_r3_real_object_dispatch_collector_and_sender() {
     let root = std::env::temp_dir().join(format!("openkit-h1-dispatch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (coordinator, worktree) = EpochCoordinator::admitted_collection_fixture(&root).await;
-    let mut runtime = crate::create_receipt_witness_tests::open_session(
+    let mut runtime = crate::boundary_tests::create_receipt_witness_tests::open_session(
         &root,
         &root.join("receipts"),
         &coordinator,
     );
-    crate::create_receipt_witness_tests::resident(
+    crate::boundary_tests::create_receipt_witness_tests::resident(
         &mut runtime,
         coordinator.fixture_native_id(EpochCoordinator::COLLECTION_FIXTURE_ID),
     );

@@ -816,7 +816,7 @@ fn standing(create: Value, epoch: &str) -> Value {
         "sandbox-binding-w2-1",
     );
     let close = close_bridge_command_for(&create);
-    let mut object = crate::create_receipt_witness_tests::sandbox_object(create, epoch);
+    let mut object = crate::boundary_tests::create_receipt_witness_tests::sandbox_object(create, epoch);
     let spec = &mut object["spec"];
     spec["bridgeOpenRequestId"] = open["requestId"].clone();
     spec["bridgeCloseRequestId"] = close["requestId"].clone();
@@ -836,7 +836,7 @@ async fn run_plan(
     plan: Vec<Step>,
     timeout: Duration,
 ) -> (Result<(), String>, Vec<Value>, Vec<Value>, bool) {
-    use crate::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
+    use crate::boundary_tests::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
     let expected = plan.len();
     let captured = Arc::new(Mutex::new(Vec::new()));
     let mut peer = CorePeer::start({
@@ -1418,7 +1418,7 @@ fn r7_h1_slow_pull_allows_independent_create_and_exact_stop() {
 
 #[cfg(target_os = "linux")]
 async fn slow_pull_overlap() {
-    use crate::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
+    use crate::boundary_tests::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
     use tokio::time::Instant;
     let delay = match std::env::var("OPENKIT_SLOW_PULL") {
         Err(std::env::VarError::NotPresent) => Duration::ZERO,

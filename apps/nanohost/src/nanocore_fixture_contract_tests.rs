@@ -30,7 +30,7 @@ async fn import_fixture_bytes(command: serde_json::Value) -> RawImportEntry {
             "/api/nanohost/transport/objects/bytes/import"
         );
         let mut stream = request.into_body();
-        let input = crate::s5_h2_fixture_witness_tests::read_session_fixture_body(
+        let input = crate::boundary_tests::s5_h2_fixture_witness_tests::read_session_fixture_body(
             &mut connection,
             &mut stream,
             false,

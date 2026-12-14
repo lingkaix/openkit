@@ -119,12 +119,12 @@ fn witness_host(receipts: &Path, root: &Path, url: &str, coordinator: EpochCoord
     Host {
         future: Some(Box::pin(async move {
             let store = store.map_err(|_| "nanohost receipt store unavailable")?;
-            super::run_sessions(
+            crate::run_sessions(
                 inputs,
                 coordinator,
                 store,
                 None,
-                tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
+                tokio::time::Instant::now() + crate::STARTUP_READINESS_HARD_LIMIT,
             )
             .await
         })),
@@ -628,7 +628,7 @@ async fn serve_connection(
     }
 }
 
-type HostFuture = Pin<Box<dyn Future<Output = Result<(), super::NanoHostRunFailure>>>>;
+type HostFuture = Pin<Box<dyn Future<Output = Result<(), crate::NanoHostRunFailure>>>>;
 
 /// One running witness Host; `ended` holds its terminal outcome once observed.
 struct Host {
@@ -1812,7 +1812,7 @@ use crate::exec_core::{
     ControlEvent, PublicationDecision, PublicationProposal, SandboxFacts, SandboxStorageTuple,
 };
 use crate::exec_core::ExecutorOutcome;
-use crate::release_recut_tests::{Dispatch, Observation};
+use crate::boundary_tests::release_recut_tests::{Dispatch, Observation};
 use crate::contract::{
     FailureResidue, HostDesiredObject, HostDesiredSet, HostObjectKind, HostObjectWant, HostSessionRef,
 };
@@ -1900,7 +1900,7 @@ pub(crate) fn collection_facts(native_id: String) -> SandboxFacts {
 
 // Publish only the fixture's already admitted writer, never a production Create result.
 pub(crate) fn resident(session: &mut SessionControlLoop, native_id: String) {
-    let (grant, _) = admit(session, crate::release_recut_tests::sandbox(INCARNATION, HostObjectWant::Run));
+    let (grant, _) = admit(session, crate::boundary_tests::release_recut_tests::sandbox(INCARNATION, HostObjectWant::Run));
     join_fixture_create(session, grant.key, json!({"state":"created"}), Some(collection_facts(native_id)));
     assert!(session.control.has_live_sandbox_named(LOCATOR));
 }

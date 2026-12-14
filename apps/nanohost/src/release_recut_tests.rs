@@ -14,14 +14,14 @@ use crate::contract::{
     HostSessionRef, OBJECT_SCHEMA_VERSION, canonical_json_string,
 };
 use crate::SessionControlLoop;
-use crate::create_receipt_witness_tests::{
+use crate::boundary_tests::create_receipt_witness_tests::{
     admit, completion, resident, start, start_stop, test_session, withdraw as cancel_attempt,
 };
 use crate::exec_core::Clock;
 use crate::exec_core::{AttemptGrant, ControlEvent, PublicationDecision, PublicationProposal};
-use crate::create_receipt_witness_tests::DispatchedAttempt;
+use crate::boundary_tests::create_receipt_witness_tests::DispatchedAttempt;
 use crate::exec_core::ReceiptStore;
-use crate::session_test_peer::FixtureRoot;
+use crate::boundary_tests::session_test_peer::FixtureRoot;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -428,7 +428,7 @@ impl ReconnectGate {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn review_r3_a6_reconnect_and_unreceipted_stop_both_finish() {
-    use crate::create_receipt_witness_tests::{
+    use crate::boundary_tests::create_receipt_witness_tests::{
         CorePeer, Reply, exchange, reconnect_fixture, status,
     };
     use tokio::time::timeout;

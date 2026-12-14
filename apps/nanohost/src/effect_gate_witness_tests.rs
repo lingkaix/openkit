@@ -1133,7 +1133,7 @@ mod sibling_progress {
             "{:x}",
             Sha256::digest(canonical_json_string(&identity))
         ));
-        crate::create_receipt_witness_tests::sandbox_object(input, EPOCH)["spec"].clone()
+        crate::boundary_tests::create_receipt_witness_tests::sandbox_object(input, EPOCH)["spec"].clone()
     }
 
     async fn create(runtime: &mut SessionControlLoop, spec: &Value) {

@@ -1,17 +1,17 @@
 //! NanoHost object contract. Use the real receipt writer, scheduler and
 //! Docker HTTP ingress. The daemon is a local Unix socket under the fixture.
-use crate::create_receipt_witness_tests as fixture;
+use crate::boundary_tests::create_receipt_witness_tests as fixture;
 use crate::epoch_runtime::DockerIngress;
 use crate::exec_core::Clock;
 use crate::exec_core::ControlAction;
 use crate::exec_core::SharedReceiptStore;
 use crate::exec_core::{GuardedReceiptSettlement, ReceiptKey};
-use crate::host_u3_cases_a_tests::{ID, LIMIT, OTHER, frame, open, root, session, status};
+use crate::boundary_tests::host_u3_cases_a_tests::{ID, LIMIT, OTHER, frame, open, root, session, status};
 use crate::contract::{
     HostDesiredObject, HostObjectKind,
     HostObjectWant::{Absent, Run},
 };
-use crate::release_recut_tests::sandbox;
+use crate::boundary_tests::release_recut_tests::sandbox;
 use serde_json::json;
 use std::fs;
 use std::path::Path;
@@ -559,12 +559,12 @@ async fn withdrawal_does_no_file_writes_on_driver() {
     let actions = s.control.step(event, s.clock.now());
     s.apply_control_actions(actions, None, None).unwrap();
     let delta = written() - before;
-    crate::host_u3_cases_a_tests::join(&mut s).await;
+    crate::boundary_tests::host_u3_cases_a_tests::join(&mut s).await;
     assert_eq!(delta, 0, "driver wrote staged bytes while stopping import");
 }
 
 use crate::exec_core::test_points as points;
-use crate::host_u3_cases_a_tests::{join, record_hits, run_in_child, send};
+use crate::boundary_tests::host_u3_cases_a_tests::{join, record_hits, run_in_child, send};
 
 #[tokio::test]
 async fn driver_never_polls_session_io() {
@@ -859,7 +859,7 @@ async fn stop_metadata_has_release_capacity() {
     }
     let dir = root("metadata-capacity");
     let (_host, mut s, _peer, _gate) =
-        crate::host_u3_cases_a_tests::metadata_session(&dir.0, None).await;
+        crate::boundary_tests::host_u3_cases_a_tests::metadata_session(&dir.0, None).await;
     let mut holders = Vec::new();
     for _ in 0..6 {
         let (started, wait) = tokio::sync::oneshot::channel();

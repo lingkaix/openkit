@@ -1,7 +1,7 @@
 //! Host re-cut, half A. Exercise the production owner, runtime, and receipt store.
 use crate::SessionControlLoop;
 use crate::exec_core::{AttemptWorkResult, SpawnOutcome};
-use crate::create_receipt_witness_tests::{admit, collection_facts, desired, open_session, resident};
+use crate::boundary_tests::create_receipt_witness_tests::{admit, collection_facts, desired, open_session, resident};
 use crate::epoch_runtime::EpochCoordinator;
 use crate::exec_core::Clock;
 use crate::exec_core::{
@@ -18,8 +18,8 @@ use crate::contract::{
     DEADLINE_SANDBOX_RELEASE_MS, OBJECT_SCHEMA_VERSION, canonical_json_string,
 };
 use crate::exec_core::ReceiptStore;
-use crate::release_recut_tests::{sandbox, transfer};
-use crate::session_test_peer::FixtureRoot;
+use crate::boundary_tests::release_recut_tests::{sandbox, transfer};
+use crate::boundary_tests::session_test_peer::FixtureRoot;
 use crate::exec_core::{SecretBuf, StagedTempDir};
 use serde_json::json;
 use std::time::Duration;
@@ -212,7 +212,7 @@ async fn cancellation_waiting_for_store_writes_no_create_receipt() {
         request_id: "ab".repeat(32), attempt_id: "collection-fixture".into(),
         sandbox_id: ID.into(), storage_ref: "storage-one".into(), attachment_generation: 1,
     };
-    if crate::host_u3_cases_a_tests::run_in_child() { return; }
+    if crate::boundary_tests::host_u3_cases_a_tests::run_in_child() { return; }
     let (_guard, pause) = crate::exec_core::test_points::arm_writer_before_admission();
     let writer = store.clone();
     let request = key.clone();
@@ -356,7 +356,7 @@ async fn receipt_wait_does_not_stall_owner_timing() {
         request_id: "ab".repeat(32), attempt_id: "collection-fixture".into(),
         sandbox_id: ID.into(), storage_ref: "storage-one".into(), attachment_generation: 1,
     };
-    if crate::host_u3_cases_a_tests::run_in_child() { return; }
+    if crate::boundary_tests::host_u3_cases_a_tests::run_in_child() { return; }
     let (_guard, pause) = crate::exec_core::test_points::arm_writer_before_admission();
     let (request, pending) = tokio::sync::oneshot::channel();
     let spawn = s.attempt_runtime.spawn(grant, loans, move |g, _, _| async move {
@@ -571,7 +571,7 @@ async fn refuse_provider_for_wrong_sandbox_and_wipe_it() {
 // Only the Core peer and the timing of its second connection are controlled here.
 #[test]
 fn reconnect_wait_services_exits_before_first_inventory() {
-    use crate::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
+    use crate::boundary_tests::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
     use tokio::net::{TcpListener, TcpStream};
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2)
         .max_blocking_threads(1).enable_all().build().unwrap();

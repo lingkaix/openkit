@@ -4,7 +4,7 @@ use crate::epoch_runtime::{EpochCoordinator, EpochFault};
 use crate::observe::{InspectionState, ReadinessInventory};
 use crate::epoch_runtime::{WorkerBootstrapCompletion, WorkerBootstrapMonitor};
 use crate::epoch_runtime::OpenSandboxBridge;
-use crate::session_test_peer::{AppPeer, FixtureRoot, session_inputs};
+use crate::boundary_tests::session_test_peer::{AppPeer, FixtureRoot, session_inputs};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::process::Stdio;
