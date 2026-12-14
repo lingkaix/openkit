@@ -69,6 +69,7 @@ import {
   ControlProductPreconditionError,
 } from './control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
+import { runSingleFileTransaction } from './lifecycle-commit-p03.js';
 import { ServerOwnerAdmissionError } from './migrate.js';
 import {
   type NanoHostCleanupOccurrence,
@@ -82,7 +83,6 @@ import {
   nanoHostPhysicalCleanupSchema,
   nanoHostRecoveryClockSchema,
 } from './nanohost-recovery-codecs.js';
-import { commitInSingleFileTransaction } from './receipt-table-writes.js';
 import {
   listBackendWorkspaceHandles,
   listWorkspaceMaterializationRecords,
@@ -1750,7 +1750,7 @@ export function applyNanoHostRecoveryMutation(
       if (!proved || !verifyOriginalPlacement?.(session))
         throw new Error('NanoHost recovery cleanup has no exact original physical result.');
     }
-    return commitInSingleFileTransaction(
+    return runSingleFileTransaction(
       sqlite,
       () => ({ kind: 'proceed', evidence: null }),
       () => {},

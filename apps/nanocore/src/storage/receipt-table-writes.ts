@@ -228,6 +228,7 @@ export function insertNanoHostEpochFenceReservation(
   db: CoreDbHandle,
   input: EpochInvalidationHandle
 ): void {
+  assertControlProductWriter(db.sqlite);
   const intent = parseEpochFenceIntent(input);
   if (!intent) throw new Error('NanoHost Epoch census is outside its original occurrence.');
   insertKernelRequest(
@@ -352,6 +353,7 @@ export function insertChannelInboundReservation<TEnvelope extends ChannelEnvelop
   envelope: TEnvelope,
   createdAt: string
 ): void {
+  assertControlProductWriter(db.sqlite);
   insertKernelRequest(
     db,
     envelope,
@@ -401,6 +403,7 @@ export function writeChannelInboundSettlement<
   readonly result: TOutcome;
   readonly receiptDigest: string;
 } {
+  assertControlProductWriter(db.sqlite);
   const envelope = envelopeOfChannelRequest(original);
   const receipt = {
     ...storageReceipt(envelope, { disposition: 'applied' as const, result: outcome }),
@@ -441,6 +444,7 @@ export function writeServerWorkReceipt(
   receipt: unknown,
   createdAt: string
 ): void {
+  assertControlProductWriter(db.sqlite);
   const original = retainedServerWorkReceiptSchema.parse(receipt);
   insertKernelRequest(
     db,
@@ -456,6 +460,7 @@ export function writeCommandRequestRecordInDb(
   db: CommandRequestDbHandle,
   record: CommandRequestRecord
 ): void {
+  assertControlProductWriter(db.sqlite);
   const scope = parseStoredCommandScope(record.scope);
   const response = normalizeCommandRequestResponse(record.command, record.response);
   const previous = db.sqlite
@@ -589,6 +594,7 @@ export function insertWorkspaceStorageReceiptRow(
     readonly expiresAt: string | null;
   }
 ): void {
+  assertControlProductWriter(sqlite);
   sqlite
     .prepare(`INSERT INTO idempotency_requests
     (request_key, command_name, request_id, scope_json, input_hash, response_kind, response_id, response_json, created_at, expires_at)
@@ -665,6 +671,7 @@ export function insertRawIdempotencyReceiptIgnoreConflict(
     readonly expiresAt: string | null;
   }
 ): void {
+  assertControlProductWriter(sqlite);
   sqlite
     .prepare(
       `INSERT INTO idempotency_requests (
@@ -692,6 +699,7 @@ export function insertRawIdempotencyReceiptRow(
   target: Database.Database,
   row: StoredIdempotencyReceiptRow
 ): void {
+  assertControlProductWriter(target);
   target
     .prepare(
       `INSERT INTO idempotency_requests (
@@ -718,6 +726,7 @@ export function deleteCommandReceiptsByNames(
   sqlite: Database.Database,
   commands: readonly string[]
 ): void {
+  assertControlProductWriter(sqlite);
   if (commands.length === 0) return;
   const placeholders = commands.map(() => '?').join(', ');
   sqlite
@@ -734,6 +743,7 @@ export function recordWorkspaceDeletionReceiptInDb(
     readonly request: { readonly requestId: string } & Record<string, unknown>;
   }
 ): string {
+  assertControlProductWriter(db.sqlite);
   const createdAt = new Date().toISOString();
   const scope = {
     coreId: 'server',
@@ -792,6 +802,7 @@ export function recordDurableOriginalCommitInTransaction(
   sqlite: Database.Database,
   input: DurableOriginalCommitWriteInput
 ): void {
+  assertControlProductWriter(sqlite);
   const intentJson = JSON.stringify(input.intent);
   const digest = digestOriginalCommit(intentJson, input.receiptDigest);
   const existing = sqlite
@@ -851,6 +862,7 @@ export function commitInSingleFileTransaction<TEvidence, TResult>(
     result: TResult
   ) => DurableOriginalCommitWriteInput | null | undefined
 ): TResult {
+  assertControlProductWriter(sqlite);
   const run = (): TResult => {
     const decision = readEvidence(sqlite);
     if (decision.kind === 'idempotent') {
