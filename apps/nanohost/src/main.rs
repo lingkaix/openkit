@@ -1045,7 +1045,6 @@ impl SessionControlLoop {
     ) -> Result<bool, OuterSessionFailure> {
         self.drain_receipt_index_updates();
         let mut should_exchange = false;
-        self.sandbox_deps.vault.sync_health_flags();
         let standing_losses = self.control.poll_standing_health_losses();
         for (object_id, incarnation_id) in standing_losses {
             if let Some(key) = self.control.running_attempt_key(&object_id) {
@@ -1245,12 +1244,14 @@ async fn run_object_exchange(
     };
     match exchanged {
         Ok((desired, canonical_bytes)) => {
-            let actions = session_loop.control.complete_exchange(
-                result_gen,
-                ControlEvent::DesiredReceived {
-                    desired,
-                    canonical_bytes,
-                    core_remaining_ms: BTreeMap::new(),
+            let actions = session_loop.control.step(
+                ControlEvent::ExchangeCompleted {
+                    generation: result_gen,
+                    event: Box::new(ControlEvent::DesiredReceived {
+                        desired,
+                        canonical_bytes,
+                        core_remaining_ms: BTreeMap::new(),
+                    }),
                 },
                 session_loop.clock.now(),
             );
@@ -1260,9 +1261,11 @@ async fn run_object_exchange(
             Ok(should_exchange)
         }
         Err(failure) => {
-            let _ = session_loop.control.complete_exchange(
-                result_gen,
-                ControlEvent::ExchangeFailed,
+            let _ = session_loop.control.step(
+                ControlEvent::ExchangeCompleted {
+                    generation: result_gen,
+                    event: Box::new(ControlEvent::ExchangeFailed),
+                },
                 session_loop.clock.now(),
             );
             Err(failure.with_reconnect_after(Some(generation)))

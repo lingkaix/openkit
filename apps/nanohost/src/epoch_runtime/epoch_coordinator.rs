@@ -1398,7 +1398,8 @@ impl EpochCoordinator {
 pub struct ReadinessCheckInput {
     docker_socket: PathBuf,
     slot_count: usize,
-    known: BTreeMap<String, (SandboxIncarnation, Option<super::credential_carrier::CredentialMountView>)>,
+    known: BTreeMap<String, (SandboxIncarnation, Option<crate::exec_core::StandingCustodyId>)>,
+    vault: super::standing_vault::StandingResourceVault,
     projection: super::source_projection::SourceProjection,
     persistent_volumes: PersistentVolumeStore,
 }
@@ -1501,7 +1502,7 @@ impl EpochCoordinator {
             String,
             (
                 SandboxIncarnation,
-                Option<super::credential_carrier::CredentialMountView>,
+                Option<crate::exec_core::StandingCustodyId>,
             ),
         > = BTreeMap::new();
         for snap in control.readiness_known_sandboxes() {
@@ -1519,10 +1520,7 @@ impl EpochCoordinator {
                 native_id: snap.native_id,
                 stop_deadline: snap.stop_in_progress.then(SystemClock::std_now),
             };
-            let credential_view = snap
-                .credential_view_custody
-                .and_then(|id| vault.credential_view(id));
-            known.insert(snap.sandbox_name, (inc, credential_view));
+            known.insert(snap.sandbox_name, (inc, snap.credential_view_custody));
         }
         let projection = self
             .source_projection
@@ -1533,6 +1531,7 @@ impl EpochCoordinator {
             docker_socket,
             slot_count,
             known,
+            vault: vault.clone(),
             projection,
             persistent_volumes,
         }))
@@ -1557,6 +1556,7 @@ impl EpochCoordinator {
         .map_err(|_| ("Sandbox readiness receipt store unavailable", Vec::new()))?;
         let slot_count = input.slot_count;
         let known = input.known;
+        let vault = input.vault;
         let projection = input.projection;
         let persistent_volumes = input.persistent_volumes;
         let computed = crate::exec_core::AttemptRuntime::spawn_epoch_blocking("readiness-probe", move || {
@@ -1612,7 +1612,7 @@ impl EpochCoordinator {
             }
             let mut candidates = Vec::new();
             let mut live_mounts = BTreeSet::new();
-            for (name, (entry, credential_view)) in &known {
+            for (name, (entry, credential_view_id)) in &known {
                 if suspect.contains(&entry.id) {
                     continue;
                 }
@@ -1662,6 +1662,8 @@ impl EpochCoordinator {
                 if ledger_matches && volumes > 0 {
                     live_mounts.insert(entry.storage.storage_ref.clone());
                 }
+                let credential_view =
+                    credential_view_id.and_then(|id| vault.credential_view(id));
                 let (carrier_mounts_len, carrier_mounts_ok) = match credential_view {
                     Some(view) => (view.len(), view.verify_mounts(&item.mounts).is_ok()),
                     None => (0, true),

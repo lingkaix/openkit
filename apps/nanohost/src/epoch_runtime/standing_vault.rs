@@ -133,17 +133,6 @@ impl StandingResourceVault {
         guard.credential_views.get(&id).cloned()
     }
 
-    /// Updates atomic liveness flags on all standing bridge/monitor handles before T16 poll.
-    pub fn sync_health_flags(&self) {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for (bridge, alive) in guard.bridges.values() {
-            alive.store(bridge.harness_ready(), Ordering::Release);
-        }
-        for (monitor, alive) in guard.bootstraps.values() {
-            alive.store(monitor.is_live(), Ordering::Release);
-        }
-    }
-
     /// Attaches the Epoch monitor fence channel + completion latch to this vault.
     pub fn attach_epoch_fence(&self, coordinator: &super::epoch_coordinator::EpochCoordinator) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());

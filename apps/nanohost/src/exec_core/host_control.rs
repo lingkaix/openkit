@@ -904,6 +904,12 @@ pub enum ControlEvent {
         kind: HostObjectKind,
         detail: Value,
     },
+    /// Bounded off-loop exchange completion tagged with its `connection_generation` (U8).
+    /// Stale completions from prior connection generations are ignored inside `HostControl::step`.
+    ExchangeCompleted {
+        generation: u64,
+        event: Box<ControlEvent>,
+    },
 }
 
 /// Pure commands returned by `HostControl::step(event, now)` for the imperative shell (D1, O3).
@@ -1021,20 +1027,6 @@ impl HostControl {
         if snapshot.version() >= self.driver_index.version() {
             self.driver_index = snapshot;
         }
-    }
-
-    /// Applies one off-loop exchange completion tagged with its `connection_generation` (U8).
-    /// Stale completions from prior connection generations are dropped without mutating state.
-    pub fn complete_exchange(
-        &mut self,
-        generation: u64,
-        event: ControlEvent,
-        now: Instant,
-    ) -> Vec<ControlAction> {
-        if self.active_generation != Some(generation) {
-            return Vec::new();
-        }
-        self.step(event, now)
     }
 
     /// Closes the single Epoch owner atomically (U6): closes permits, revokes all Epoch material,
@@ -1281,6 +1273,12 @@ impl HostControl {
         let mut actions = Vec::new();
 
         match event {
+            ControlEvent::ExchangeCompleted { generation, event } => {
+                if self.active_generation != Some(generation) {
+                    return actions;
+                }
+                return self.step(*event, now);
+            }
             ControlEvent::SessionConnected {
                 physical_epoch,
                 connection_generation,
@@ -1944,6 +1942,12 @@ mod tests {
         let epoch = EpochCancelToken::new();
         let mut ctrl = HostControl::new(1, clock.clone(), epoch);
         ctrl.step(
+            ControlEvent::ExchangeCompleted { generation, event } => {
+                if self.active_generation != Some(generation) {
+                    return actions;
+                }
+                return self.step(*event, now);
+            }
             ControlEvent::SessionConnected {
                 physical_epoch: "epoch-1".to_owned(),
                 connection_generation: 1,
