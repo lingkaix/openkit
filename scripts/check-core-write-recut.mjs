@@ -13,7 +13,9 @@ import { bindingOrigin, bindSource } from './lib/source-bindings.mjs';
 const root = fileURLToPath(new URL('..', import.meta.url));
 const src = join(root, 'apps/nanocore/src');
 const client = 'storage/control-store-worker-client.ts';
+const c1 = 'storage/core-write-c1-client.ts';
 const worker = 'storage/control-store-worker.ts';
+const workerHelpers = 'storage/core-write-worker-helpers.ts';
 const reconciler = 'storage/core-write-c1-reconciler.ts';
 const exchange = 'runtime/nanohost-object-exchange.ts';
 const dispatch = 'runtime/nanohost-session-dispatch.ts';
@@ -30,6 +32,12 @@ const rules = {
   A4: 'Require a permit for each lifecycle stage',
   A5: 'Open reads only through the reader',
   A6: 'Prove writer exit at the exit event',
+  A7: 'Reject separate bodies, caller callbacks and uncopied reader requests',
+  A8: 'Build final ACKs only from worker outcomes',
+  A9: 'Evaluate the permission table in the worker transaction',
+  A10: 'Carry lifecycle permits through execution',
+  A11: 'Keep synchronous Native reads off the C1 Main client',
+  A12: 'Bind readback exit evidence to the original worker incarnation',
   B1: 'Apply desired rows and steps through the decision',
   B2: 'Keep SQLite off the exchange and dispatch threads',
 };
@@ -88,7 +96,7 @@ const entryCopies = new Set([
   'freezeReadInput',
 ]);
 
-function entryCheck(method, checker, callName, fail) {
+function entryCheck(method, checker, callName, fail, rule = 'A1') {
   if (
     hasModifier(method, ts.SyntaxKind.PrivateKeyword) ||
     hasModifier(method, ts.SyntaxKind.ProtectedKeyword) ||
@@ -99,9 +107,10 @@ function entryCheck(method, checker, callName, fail) {
   const copied = new Set();
   for (const p of method.parameters) {
     if (!ts.isIdentifier(p.name)) {
-      fail('A1', p, 'parameter destructuring runs before the entry copy');
+      fail(rule, p, 'parameter destructuring runs before the entry copy');
       continue;
     }
+    if (rule === 'A7' && p.name.text === 'signal') continue;
     if (
       p.type &&
       (ts.isFunctionTypeNode(p.type) ||
@@ -169,12 +178,12 @@ function entryCheck(method, checker, callName, fail) {
         parent.right.arguments.length === 1
       )
         raw.delete(p);
-      else fail('A1', node, 'the entry copy must cover every path');
+      else fail(rule, node, 'the entry copy must cover every path');
       return;
     }
     reported.add(p);
     fail(
-      'A1',
+      rule,
       node,
       nameOf(method) +
         ' uses caller ' +
@@ -182,6 +191,331 @@ function entryCheck(method, checker, callName, fail) {
         (waited || nested ? ' across a wait or callback' : ' outside the entry copy')
     );
   });
+}
+
+// Follow local aliases and alternatives without mistaking a field read (such as
+// command.deadline) for transmission of the whole command.
+function someValue(node, checker, matches, seen = new Set()) {
+  if (!node || seen.has(node)) return false;
+  seen.add(node);
+  const value = ts.skipOuterExpressions(node);
+  const test = (part) => someValue(part, checker, matches, seen);
+  if (matches(value)) return true;
+  if (ts.isIdentifier(value)) {
+    const symbol = ts.isShorthandPropertyAssignment(value.parent)
+      ? checker.getShorthandAssignmentValueSymbol(value.parent)
+      : checker.getSymbolAtLocation(value);
+    const decl = symbol?.valueDeclaration;
+    return !!decl && ts.isVariableDeclaration(decl) && test(decl.initializer);
+  }
+  if (ts.isConditionalExpression(value)) return test(value.whenTrue) || test(value.whenFalse);
+  if (
+    ts.isBinaryExpression(value) &&
+    [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(
+      value.operatorToken.kind
+    )
+  )
+    return test(value.left) || test(value.right);
+  if (ts.isObjectLiteralExpression(value))
+    return value.properties.some((p) => ts.isSpreadAssignment(p) && test(p.expression));
+  return false;
+}
+
+function separateBody(call, checker) {
+  const frozen = (arg) =>
+    someValue(
+      arg,
+      checker,
+      (v) =>
+        nameOf(v) === 'frozenCommand' ||
+        (ts.isCallExpression(v) && nameOf(v.expression) === 'freezeCoreWriteCommand') ||
+        (ts.isObjectLiteralExpression(v) && fields(v).has('frozenCommand')) ||
+        (ts.isIdentifier(v) &&
+          /\bFrozenCoreWriteCommand\b/.test(
+            checker.getSymbolAtLocation(v)?.valueDeclaration?.type?.getText() ?? ''
+          ))
+    );
+  const body = (arg) =>
+    someValue(
+      arg,
+      checker,
+      (v) =>
+        /^(?:body|payload|input|command|request|\w+(?:Body|Payload|Input|Command))$/.test(
+          nameOf(v)
+        ) ||
+        (ts.isObjectLiteralExpression(v) &&
+          v.properties.some((p) =>
+            ['operation', 'input', 'body', 'payload', 'command'].includes(nameOf(p))
+          ))
+    );
+  return call.arguments.some(
+    (arg) => frozen(arg) && call.arguments.some((other) => other !== arg && body(other))
+  );
+}
+
+const ackField =
+  /^(?:ackKind|attempt|commandId|hostIncarnation|operation|originalKey|decisionState|productWritten|auditWritten|stages|observedAtMs)$/;
+function checkAck(node, workerSide, checker, callee, fail) {
+  const isAck = (expr) => someValue(expr, checker, (v) => /(?:^ack|Ack)$/.test(nameOf(v)));
+  if (ts.isObjectLiteralExpression(node)) {
+    const keys = fields(node);
+    const ack =
+      keys.has('ackKind') ||
+      (keys.has('decisionState') && (keys.has('productWritten') || keys.has('stages')));
+    const patch =
+      node.properties.some((p) => ts.isSpreadAssignment(p) && isAck(p.expression)) &&
+      [...keys].some((key) => ackField.test(key));
+    if (!workerSide && (ack || patch))
+      fail('A8', node, 'Main cannot construct or patch a final ACK');
+    if (workerSide && ack) {
+      walk(node, (part) => {
+        if (
+          ts.isBinaryExpression(part) &&
+          nameOf(part.left) === 'status' &&
+          nameOf(part.right) === 'ok'
+        )
+          fail('A8', part, 'bare reply status does not establish a worker outcome');
+      });
+    }
+  }
+  if (workerSide) return;
+  if (
+    ts.isBinaryExpression(node) &&
+    node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+    ackField.test(nameOf(node.left)) &&
+    isAck(node.left.expression)
+  )
+    fail('A8', node, 'Main cannot overwrite a worker ACK field');
+  if (
+    ts.isCallExpression(node) &&
+    (/^(?:build|create|make)(?:CoreWrite|Command)?FinalAck$/.test(callee(node)) ||
+      (callee(node) === 'assign' && isAck(node.arguments[0])))
+  )
+    fail('A8', node, 'Main cannot synthesize a worker ACK');
+}
+
+function contains(node, predicate) {
+  let found = false;
+  walk(node, (part) => {
+    if (found || fn(part)) return false;
+    if (predicate(part)) found = true;
+  });
+  return found;
+}
+
+function refuses(statement) {
+  return contains(statement, (part) => ts.isThrowStatement(part) || ts.isReturnStatement(part));
+}
+
+// A guard for a different operation, or one before the queue drains, cannot
+// authorize a maintenance effect. Look only on the path to the effect.
+function guardedAtExecution(effect, checker, callee) {
+  for (let p = effect; p.parent && !fn(p.parent); p = p.parent) {
+    if (!ts.isBlock(p.parent)) continue;
+    const statements = p.parent.statements;
+    for (let i = statements.indexOf(p) - 1; i >= 0; i--) {
+      const previous = statements[i];
+      if (
+        ts.isIfStatement(previous) &&
+        refuses(previous.thenStatement) &&
+        contains(
+          previous.expression,
+          (part) =>
+            ts.isPropertyAccessExpression(part) &&
+            someValue(
+              part.expression,
+              checker,
+              (value) =>
+                ts.isCallExpression(value) &&
+                ((nameOf(part) === 'won' && callee(value) === 'tryWorkerDecide') ||
+                  (nameOf(part) === 'state' && callee(value) === 'readDecisionWord'))
+            )
+        )
+      )
+        return true;
+      if (
+        ts.isExpressionStatement(previous) &&
+        ts.isCallExpression(previous.expression) &&
+        /^(?:require|assert|enforce).*Permit$/.test(nameOf(previous.expression.expression))
+      )
+        return true;
+      if (contains(previous, ts.isAwaitExpression)) return false;
+    }
+  }
+  return false;
+}
+
+function checkPermit(node, path, checker, callee, fail) {
+  if (
+    path === c1 &&
+    ts.isCallExpression(node) &&
+    inMethod(node, ['submitBarrier']) &&
+    ['open', 'close', 'checkpoint', 'reclaim'].includes(callee(node))
+  ) {
+    const seen = new Set();
+    const carriesPermit = (arg) =>
+      someValue(
+        arg,
+        checker,
+        (value) => {
+          if (['entry', 'barrier'].includes(nameOf(value))) return true;
+          if (ts.isPropertyAccessExpression(value))
+            return ['stagePermit', 'permit', 'decisionCell'].includes(nameOf(value));
+          if (ts.isObjectLiteralExpression(value))
+            return value.properties.some(
+              (p) =>
+                (ts.isPropertyAssignment(p) && carriesPermit(p.initializer)) ||
+                (ts.isShorthandPropertyAssignment(p) && carriesPermit(p.name))
+            );
+          if (ts.isCallExpression(value)) return value.arguments.some(carriesPermit);
+          return false;
+        },
+        seen
+      );
+    if (!node.arguments.some(carriesPermit))
+      fail('A10', node, 'lifecycle call drops the barrier decision cell');
+  }
+  if (path === client && fn(node)) {
+    for (const param of node.parameters) {
+      const options =
+        nameOf(node) === 'request' && /\bCoreWriteCallOptions\b/.test(param.type?.getText() ?? '');
+      if (
+        !options &&
+        !/\bCoreWriteStagePermit\b/.test(param.type?.getText() ?? '') &&
+        !['permit', 'stagePermit'].includes(nameOf(param))
+      )
+        continue;
+      const symbol = checker.getSymbolAtLocation(param.name);
+      const fromPermit = (arg) =>
+        someValue(arg, checker, (value) =>
+          contains(value, (part) => {
+            if (!ts.isIdentifier(part)) return false;
+            if (ts.isShorthandPropertyAssignment(part.parent))
+              return checker.getShorthandAssignmentValueSymbol(part.parent) === symbol;
+            return (
+              checker.getSymbolAtLocation(part) === symbol &&
+              (!options || nameOf(part.parent) === 'stagePermit')
+            );
+          })
+        );
+      let used = false;
+      walk(node.body, (part) => {
+        if (used) return false;
+        if (
+          ts.isCallExpression(part) &&
+          /^(?:request|post|send|postChecked|postMessage|submitWrite|tryWorkerDecide|freeze\w*|require\w*Permit)$/.test(
+            callee(part)
+          )
+        )
+          used = part.arguments.some(fromPermit);
+        if (['decisionCell', 'stagePermit', 'rawStagePermit'].includes(nameOf(part))) {
+          if (ts.isPropertyAssignment(part)) used = fromPermit(part.initializer);
+          if (ts.isShorthandPropertyAssignment(part)) used = fromPermit(part.name);
+        }
+      });
+      if (!used) fail('A10', param, 'received lifecycle permit never reaches the command');
+    }
+  }
+  if (
+    path === workerHelpers &&
+    ts.isReturnStatement(node) &&
+    nameOf(node.expression) === 'decisionCell' &&
+    inMethod(node, ['stageCellFor', 'permitForStage'])
+  )
+    fail('A10', node, 'generic decision cell substituted for a stage permit');
+  if (path === worker && ts.isCallExpression(node) && inMethod(node, ['maintainDatabase'])) {
+    const call = callee(node);
+    const close =
+      call === 'close' &&
+      nameOf(node.expression.expression) === 'sqlite' &&
+      inside(
+        node,
+        (p) =>
+          ts.isIfStatement(p) &&
+          contains(p.expression, (n) => ts.isStringLiteral(n) && n.text === 'close')
+      );
+    if (
+      (close || call === 'checkpoint' || call === 'reclaim') &&
+      !guardedAtExecution(node, checker, callee)
+    )
+      fail('A10', node, `${call} without an execution-time decision after drain`);
+  }
+}
+
+function checkReadbackExit(node, checker, callee, fail) {
+  if (!ts.isCallExpression(node)) return;
+  const method = inMethod(node, ['readbackByOriginalKey', 'readback', 'executeProductReadback']);
+  if (!method) return;
+  const call = callee(node);
+  const key = node.arguments[0];
+  if (!key) return;
+  const byIndex = (expr) =>
+    someValue(
+      expr,
+      checker,
+      (v) =>
+        /^(?:hostIndex|index|hostId)$/.test(nameOf(v)) ||
+        (ts.isCallExpression(v) && callee(v) === 'hostIndexForDatabase')
+    );
+  const fromCurrentHost = (expr) =>
+    someValue(
+      expr,
+      checker,
+      (v) =>
+        (ts.isCallExpression(v) && callee(v) === 'getHostIncarnation') ||
+        (ts.isPropertyAccessExpression(v) &&
+          /incarnation$/i.test(nameOf(v)) &&
+          someValue(
+            v.expression,
+            checker,
+            (base) =>
+              (ts.isElementAccessExpression(base) && byIndex(base.argumentExpression)) ||
+              (ts.isCallExpression(base) && callee(base) === 'get' && byIndex(base.arguments[0]))
+          ))
+    );
+  if (!['isHostExited', 'readExitProof', 'has', 'get'].includes(call)) return;
+  if (['has', 'get'].includes(call) && !/exit|terminat/i.test(nameOf(node.expression.expression)))
+    return;
+  if (!byIndex(key) && !fromCurrentHost(key)) return;
+  // An isolation check can still refuse readback while a worker is live.
+  const guard = inside(node, ts.isIfStatement);
+  if (
+    call === 'isHostExited' &&
+    guard &&
+    contains(guard.expression, (p) => p === node) &&
+    contains(
+      guard.thenStatement,
+      (p) =>
+        ts.isReturnStatement(p) &&
+        p.expression &&
+        ts.isObjectLiteralExpression(p.expression) &&
+        p.expression.properties.some(
+          (field) => nameOf(field) === 'kind' && nameOf(field.initializer) === 'still-unknown'
+        )
+    )
+  )
+    return;
+  // An indexed lookup can supply a candidate, never proof by itself.
+  if (
+    call === 'get' &&
+    contains(method.body, (part) => {
+      if (
+        !ts.isBinaryExpression(part) ||
+        ![
+          ts.SyntaxKind.EqualsEqualsEqualsToken,
+          ts.SyntaxKind.ExclamationEqualsEqualsToken,
+        ].includes(part.operatorToken.kind)
+      )
+        return false;
+      const compares = (a, b) =>
+        someValue(a, checker, (value) => value === node) &&
+        /incarnation$/i.test(nameOf(b)) &&
+        !fromCurrentHost(b);
+      return compares(part.left, part.right) || compares(part.right, part.left);
+    })
+  )
+    return;
+  fail('A12', node, 'host-index membership cannot prove the original writer exited');
 }
 
 // Keep the one framed open route. An in-queue barrier used to order work is
@@ -253,6 +587,7 @@ function checkFile(path, text) {
   const serving = path === exchange || path === dispatch;
   const main = [
     client,
+    c1,
     reconciler,
     operationTable,
     settlement,
@@ -260,13 +595,42 @@ function checkFile(path, text) {
     'storage/core-write-command.ts',
     'runtime/core-journal-owner.ts',
   ].includes(path);
-  const sqlRule = serving ? 'B2' : 'A5';
+  const sqlRule = serving ? 'B2' : path === c1 ? 'A11' : 'A5';
   const owner = (node) => nameOf(inside(node, ts.isClassDeclaration));
   const inSettlement = (node) =>
     (path === settlement && inMethod(node, ['settleAttemptFromFinalAck'])) ||
-    (path === client && inMethod(node, ['settlePostedAttempt']));
+    ((path === client || path === c1) && inMethod(node, ['settlePostedAttempt']));
   const writeSide = path === worker || path === 'storage/control-store.ts';
   walk(source, (node) => {
+    if (main && ts.isCallExpression(node)) {
+      const call = callee(node);
+      if (
+        [
+          'coreJournal',
+          'vault',
+          'appKernel',
+          'request',
+          'postChecked',
+          'postMessage',
+          'submitWrite',
+          'write',
+          'send',
+          'post',
+        ].includes(call) &&
+        separateBody(node, checker)
+      )
+        fail('A7', node, 'second body passed separately from the frozen command');
+      if (call === 'beforeSubmit') fail('A7', node, 'caller callback after entry');
+    }
+    if (
+      [client, c1, reader].includes(path) &&
+      fn(node) &&
+      ['readSnapshot', 'readCaptureGate', 'readReceipt'].includes(nameOf(node))
+    )
+      entryCheck(node, checker, callee, fail, 'A7');
+    checkAck(node, path === worker || path === workerHelpers, checker, callee, fail);
+    checkPermit(node, path, checker, callee, fail);
+    if (path === reconciler || path === c1) checkReadbackExit(node, checker, callee, fail);
     if (
       fn(node) &&
       ((path === client &&
@@ -490,6 +854,12 @@ function checkFile(path, text) {
             'openWorkspaceDbReadOnly',
             'executeProductReadback',
           ].includes(call) ||
+          (path === c1 &&
+            [
+              'readAdmittedNanoHost',
+              'readNanoHost',
+              'prepareNanoHostRuntimeTargetTransition',
+            ].includes(call)) ||
           (['exec', 'prepare', 'pragma', 'transaction'].includes(call) &&
             /(?:^|\.)(?:\w*[dD]b|sqlite|database)\b/.test(receiverName)) ||
           (call === 'read' && /(?:\bowner|\.owner|\b[nN]ativeOwner)\b/.test(receiverName))
@@ -654,6 +1024,86 @@ function authorizedBefore(node, pattern) {
   return false;
 }
 
+// Start at the transaction callback, not the import list. Follow calls to
+// storage helpers, skipping unused functions and unrelated callback bodies.
+function permissionExecutionErrors(source, checker, table) {
+  function declaration(expr) {
+    const symbol = checker.getSymbolAtLocation(expr);
+    if (!symbol) return;
+    return (symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol)
+      .valueDeclaration;
+  }
+  function implementation(expr) {
+    const decl = declaration(expr);
+    return decl && ts.isVariableDeclaration(decl) ? decl.initializer : decl;
+  }
+  function evaluatesPermission(body, visited = new Set()) {
+    if (!body || visited.has(body)) return false;
+    visited.add(body);
+    let checked = false;
+    walk(body, (part) => {
+      if (checked || fn(part)) return false;
+      if (!ts.isCallExpression(part)) return;
+      const call = part.expression;
+      if (
+        nameOf(call) === 'evaluate' &&
+        call.expression &&
+        someValue(
+          call.expression,
+          checker,
+          (v) =>
+            ts.isElementAccessExpression(v) &&
+            !ts.isStringLiteralLike(v.argumentExpression) &&
+            someValue(v.expression, checker, (base) => declaration(base) === table)
+        )
+      ) {
+        // A discarded predicate result cannot refuse the mutation.
+        checked = contains(
+          body,
+          (branch) =>
+            ts.isIfStatement(branch) &&
+            refuses(branch.thenStatement) &&
+            contains(
+              branch.expression,
+              (use) =>
+                ts.isPropertyAccessExpression(use) &&
+                use.name.text === 'ok' &&
+                someValue(use.expression, checker, (value) => value === part)
+            )
+        );
+        return;
+      }
+      if (!ts.isIdentifier(call)) return;
+      const helper = implementation(call);
+      if (
+        helper &&
+        fn(helper) &&
+        (helper.getSourceFile() === source ||
+          helper.getSourceFile().fileName.startsWith(`${join(src, 'storage')}/`))
+      )
+        checked = evaluatesPermission(helper.body, visited);
+    });
+    return checked;
+  }
+  const errors = [];
+  let transactions = 0;
+  walk(source, (part) => {
+    if (!ts.isCallExpression(part) || nameOf(part.expression) !== 'commitWithDecisionWord') return;
+    transactions++;
+    const callback = part.arguments[1];
+    const handler = callback && (fn(callback) ? callback : implementation(callback));
+    if (!evaluatesPermission(handler?.body)) {
+      const line = source.getLineAndCharacterOfPosition(part.getStart()).line + 1;
+      errors.push({
+        rule: 'A9',
+        detail: `${worker}:${line} transaction does not check the permission table verdict`,
+      });
+    }
+  });
+  if (!transactions) errors.push({ rule: 'A9', detail: `${worker} missing deciding transaction` });
+  return errors;
+}
+
 // Compile the permission definition. A string list compiled against its own keys
 // cannot detect a new member of the protocol union.
 function permissionErrors(file, sample) {
@@ -673,7 +1123,8 @@ function permissionErrors(file, sample) {
       name === file ? ts.createSourceFile(name, sample, options.target, true) : undefined;
   }
   const contract = sample === undefined ? join(src, operationTable) : file;
-  const program = ts.createProgram([...new Set([file, contract])], options, host);
+  const execution = sample === undefined ? join(src, worker) : file;
+  const program = ts.createProgram([...new Set([file, contract, execution])], options, host);
   const source = program.getSourceFile(file);
   if (!source) throw new Error(`Missing permission definition: ${file}`);
   const errors = [];
@@ -688,13 +1139,13 @@ function permissionErrors(file, sample) {
     return errors;
   }
   const mutationKeys = required.types.map((t) => t.value);
-  let tables = 0;
+  const tables = [];
   for (const module of new Set([source, contractSource])) {
     for (const statement of module.statements) {
       if (!ts.isVariableStatement(statement)) continue;
       for (const decl of statement.declarationList.declarations) {
         if (!decl.initializer || !/\bCoreWritePermissionTable\b/.test(decl.getText())) continue;
-        tables++;
+        tables.push(decl);
         const listed = new Set();
         walk(decl.initializer, (node) => {
           if (
@@ -726,8 +1177,13 @@ function permissionErrors(file, sample) {
       });
     }
   }
-  if (tables !== 1)
-    errors.push({ rule: 'A3', detail: `expected one CoreWritePermissionTable, found ${tables}` });
+  if (tables.length !== 1)
+    errors.push({
+      rule: 'A3',
+      detail: `expected one CoreWritePermissionTable, found ${tables.length}`,
+    });
+  else if (sample === undefined || file === worker)
+    errors.push(...permissionExecutionErrors(program.getSourceFile(execution), checker, tables[0]));
   return errors;
 }
 
@@ -832,6 +1288,25 @@ const permissionSample = (keys) => `
   type CoreWriteMutationKey = Mutation['kind'];
   type CoreWritePermissionTable = { [K in CoreWriteMutationKey]: 'worker' | 'host' };
   const permissions: CoreWritePermissionTable = { ${keys} };
+`;
+const executionSample = (body) => `
+  type CoreWriteMutationKey = 'write' | 'heartbeat';
+  type Request = { kind: CoreWriteMutationKey };
+  type Permission = { evaluate(r: Request): {ok: boolean} };
+  type CoreWritePermissionTable = { [K in CoreWriteMutationKey]: Permission };
+  declare const write: Permission, heartbeat: Permission, request: Request, options: unknown;
+  declare const writer: {commitWithDecisionWord(o: unknown, run: (db: unknown) => void): void};
+  declare function apply(db: unknown, r: Request): void;
+  declare function legacyCheck(r: Request): void;
+  declare function refused(): unknown;
+  declare function refusal(v: {ok: boolean}): unknown;
+  const permissions: CoreWritePermissionTable = { write, heartbeat };
+  function enforce(request: Request) {
+    const permission = permissions[request.kind];
+    const verdict = permission.evaluate(request);
+    if (!verdict.ok) throw refusal(verdict);
+  }
+  writer.commitWithDecisionWord(options, (db) => { ${body} return apply(db, request) });
 `;
 // The same rule must reject the bad snippet for the intended reason and accept
 // the good one. Each fixture is a separate module, so names cannot leak across tests.
@@ -1004,11 +1479,173 @@ const samples = [
     'function receive() { return owner.read(sqlite => query(sqlite)) }',
     'function receive() { return reader.readSnapshot(query) }',
   ],
+  [
+    'A2',
+    c1,
+    'const deadline = (entry) => { for (const lease of entry.workspaceLeases) lease.release() }',
+    'const settlePostedAttempt = (entry) => { for (const lease of entry.workspaceLeases) lease.release() }',
+  ],
+  [
+    'A7',
+    client,
+    'const opts = ready ? {frozenCommand} : options; this.request({operation:"core-journal", input}, undefined, opts)',
+    'const opts = ready ? {deadline} : options; this.request({operation:"core-journal", input}, undefined, opts)',
+  ],
+  ['A7', client, 'postChecked(frozenCommand, body)', 'postChecked(frozenCommand, signal)'],
+  [
+    'A7',
+    c1,
+    'client.reader = {readSnapshot: (request, signal) => executeBoundedSnapshotRead(request, signal)}',
+    'client.reader = {readSnapshot: (request, signal) => executeBoundedSnapshotRead(freezeReadInput(request), signal)}',
+  ],
+  [
+    'A7',
+    c1,
+    'async function readCaptureGate(request: CaptureGateReadRequest) { await wait(); return submitRead(request) }',
+    'async function readCaptureGate(request: CaptureGateReadRequest) { const copy = freezeEntry(request); await wait(); return submitRead(copy) }',
+  ],
+  [
+    'A7',
+    client,
+    'async function vault(options) { const beforeSubmit = options.beforeSubmit; await open(); await beforeSubmit?.() }',
+    'async function vault(options) { const copy = freezeEntry(options); await open(); return submit(copy) }',
+  ],
+  [
+    'A8',
+    client,
+    'const ack: CommandFinalAck = wireAck ?? {decisionState: "COMMITTED", productWritten: reply.status === "ok", auditWritten: false}; settle(ack)',
+    'if (wireAck) settle(wireAck); else unknown()',
+  ],
+  [
+    'A8',
+    c1,
+    'const fromWorker = envelope.ack; settleAttemptFromFinalAck({...fromWorker, productWritten: true})',
+    'settleAttemptFromFinalAck(envelope.ack)',
+  ],
+  [
+    'A8',
+    settlement,
+    'function settleAttemptFromFinalAck(ack) { ack.auditWritten = false; return ack }',
+    'function settleAttemptFromFinalAck(ack) { return ack.auditWritten === false }',
+  ],
+  [
+    'A8',
+    workerHelpers,
+    'function reply(value) { return {decisionState: "COMMITTED", productWritten: value.status === "ok", auditWritten: false} }',
+    'function reply(outcome) { return {decisionState: outcome.decisionState, productWritten: outcome.productWritten, auditWritten: outcome.auditWritten} }',
+  ],
+  [
+    'A9',
+    worker,
+    executionSample('const permission = permissions[request.kind]; legacyCheck(request);'),
+    executionSample('enforce(request);'),
+  ],
+  [
+    'A9',
+    worker,
+    executionSample('permissions[request.kind].evaluate(request);'),
+    executionSample('if (!permissions[request.kind].evaluate(request).ok) throw refused();'),
+  ],
+  [
+    'A9',
+    worker,
+    executionSample(
+      'const verdict = permissions[request.kind].evaluate(request); void verdict.ok;'
+    ),
+    executionSample(
+      'const verdict = permissions[request.kind].evaluate(request); if (!verdict.ok) return;'
+    ),
+  ],
+  [
+    'A10',
+    c1,
+    'function submitBarrier(entry) { switch(entry.barrierKind) { case "close": return client.close(entry.databaseKey) } }',
+    'function submitBarrier(entry) { switch(entry.barrierKind) { case "close": return client.close(entry.databaseKey, {decisionCell: entry.decisionCell}) } }',
+  ],
+  [
+    'A10',
+    c1,
+    'function submitBarrier(entry) { return client.open(entry.openInput, {decisionCell: createCommandDecisionCell()}) }',
+    'function submitBarrier(entry) { return client.open(entry.openInput, {stagePermit: entry.stagePermit}) }',
+  ],
+  [
+    'A10',
+    c1,
+    'function submitBarrier(entry) { const decisionCell = createCommandDecisionCell(); return client.checkpoint(entry.databaseKey, {decisionCell}) }',
+    'function submitBarrier(entry) { const decisionCell = entry.decisionCell; return client.checkpoint(entry.databaseKey, {decisionCell}) }',
+  ],
+  [
+    'A10',
+    client,
+    'function request(command, stagePermit: CoreWriteStagePermit) { const cell = stagePermit.decisionCell; log(cell); return post(command, createCommandDecisionCell()) }',
+    'function request(command, stagePermit: CoreWriteStagePermit) { return post(command, stagePermit.decisionCell) }',
+  ],
+  [
+    'A10',
+    client,
+    'function request(command, options: CoreWriteCallOptions) { return post(command, options?.decisionCell ?? createCommandDecisionCell()) }',
+    'function request(command, options: CoreWriteCallOptions) { const cell = options?.stagePermit?.decisionCell; return post(command, cell) }',
+  ],
+  [
+    'A10',
+    worker,
+    'async function maintainDatabase(request) { await drain(); if (request.operation === "close") owner.sqlite.close() }',
+    'async function maintainDatabase(request) { await drain(); if (request.operation === "close") { if (!tryWorkerDecide(request.decisionCell).won) return; owner.sqlite.close() } }',
+  ],
+  [
+    'A10',
+    worker,
+    'async function maintainDatabase(request) { if (!tryWorkerDecide(request.decisionCell).won) return; await drain(); if (other.state) return; owner.writer.checkpoint() }',
+    'async function maintainDatabase(request) { await drain(); const decision = tryWorkerDecide(request.decisionCell); if (!decision.won) return; owner.writer.checkpoint() }',
+  ],
+  [
+    'A10',
+    workerHelpers,
+    'function stageCellFor(ctx, stage) { if (ctx.stagePlan) return requireCell(ctx.stagePlan, stage); return ctx.decisionCell }',
+    'function stageCellFor(ctx, stage) { return requireCell(ctx.stagePlan, stage) }',
+  ],
+  [
+    'A11',
+    c1,
+    'const read = client.readAdmittedNanoHost; read(root, sqlite => prepareClose(sqlite, input))',
+    'await client.reader.readSnapshot(request)',
+  ],
+  [
+    'A11',
+    c1,
+    'function ready() { return nativeDb.prepare(query).get() }',
+    'function ready() { return reader.readCaptureGate(request) }',
+  ],
+  [
+    'A12',
+    reconciler,
+    'function readbackByOriginalKey(input) { const workerRealExitObserved = !live && this.exitedIncarnationsByHost.has(hostIndex); return read({workerRealExitObserved}) }',
+    'function readbackByOriginalKey(input) { const workerRealExitObserved = !live && this.exitedIncarnationsByHost.get(hostIndex) === input.hostIncarnation; return read({workerRealExitObserved}) }',
+  ],
+  [
+    'A12',
+    reconciler,
+    'function readbackByOriginalKey(input) { return hooks.isHostExited(hooks.getHostIncarnation(hostIndex)) }',
+    'function readbackByOriginalKey(input) { return hooks.isHostExited(input.originalHostIncarnation) }',
+  ],
+  [
+    'A12',
+    reconciler,
+    'function readbackByOriginalKey(input) { const isolated = hosts.get(hostIndex); return hooks.isHostExited(isolated.hostIncarnation) }',
+    'function readbackByOriginalKey(input) { const writer = attempts.get(input.originalKey); return hooks.isHostExited(writer.hostIncarnation) }',
+  ],
+  [
+    'A12',
+    reconciler,
+    'function readbackByOriginalKey(input) { const id = exits.get(hostIndex); return id !== undefined }',
+    'function readbackByOriginalKey(input) { const id = exits.get(hostIndex); return id === input.originalHostIncarnation }',
+  ],
 ];
 
 for (const [rule, file, red, green] of samples) {
   for (const text of [red, green]) {
     const hits = checkFile(file, text);
+    if (rule === 'A9') hits.push(...permissionErrors(file, text));
     if (file === tenure && text.includes('type Mutation')) {
       hits.push(...permissionErrors(file, text));
       if (
