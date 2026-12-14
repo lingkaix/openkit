@@ -566,11 +566,7 @@ async fn withdrawal_does_no_file_writes_on_driver() {
 use crate::exec_core::test_points as points;
 use crate::boundary_tests::host_u3_cases_a_tests::{join, record_hits, run_in_child, send};
 
-#[tokio::test]
-async fn driver_never_polls_session_io() {
-    if run_in_child() {
-        return;
-    }
+async fn with_live_driver<T>(check: impl AsyncFnOnce(&mut fixture::CorePeer) -> T) -> T {
     let dir = root("driver");
     let receipts = dir.0.join("receipts");
     let (host, _gateway, _) = fixture::reconnect_fixture(&receipts, &dir.0).await;
@@ -586,7 +582,7 @@ async fn driver_never_polls_session_io() {
     .unwrap();
     points::clear_driver_task_ids();
     let local = tokio::task::LocalSet::new();
-    let ids = local
+    local
         .run_until(async {
             let driver = tokio::task::spawn_local(crate::run_sessions(
                 inputs,
@@ -595,7 +591,7 @@ async fn driver_never_polls_session_io() {
                 None,
                 tokio::time::Instant::now() + crate::STARTUP_READINESS_HARD_LIMIT,
             ));
-            let observed = timeout(LIMIT, async {
+            timeout(LIMIT, async {
                 while !peer
                     .seen()
                     .iter()
@@ -603,14 +599,23 @@ async fn driver_never_polls_session_io() {
                 {
                     peer.version.changed().await.unwrap();
                 }
-                points::observe_driver_and_io_task_ids()
             })
-            .await;
+            .await
+            .expect("Core exchange");
+            let observed = check(&mut peer).await;
             driver.abort();
             let _ = driver.await;
-            observed.expect("Core exchange")
+            observed
         })
-        .await;
+        .await
+}
+
+#[tokio::test]
+async fn driver_never_polls_session_io() {
+    if run_in_child() {
+        return;
+    }
+    let ids = with_live_driver(async |_| points::observe_driver_and_io_task_ids()).await;
     record_hits(25, "driver", usize::from(ids.driver_task_id.is_some()));
     let driver = ids.driver_task_id.expect("driver task");
     for (operation, task) in [
@@ -621,6 +626,89 @@ async fn driver_never_polls_session_io() {
         record_hits(25, operation, usize::from(task.is_some()));
         assert_ne!(task.expect(operation), driver, "driver polled {operation}");
     }
+}
+
+#[tokio::test]
+async fn held_vault_allows_ticks_and_core_exchange() {
+    if run_in_child() {
+        return;
+    }
+    with_live_driver(async |peer| {
+        use std::time::Instant;
+
+        // The loop reviews every 250 ms and checks the 500 ms idle threshold
+        // on a review. Allow the same 100 ms stall budget as the H1 loop probe.
+        const STALL: Duration = Duration::from_millis(100);
+        let tick_bound = crate::OBJECT_EXCHANGE_TICK_INTERVAL + STALL;
+        let exchange_bound = crate::OBJECT_EXCHANGE_IDLE_INTERVAL + tick_bound;
+        let guard: crate::epoch_runtime::VaultHoldGuard =
+            crate::epoch_runtime::hold_session_vault(Duration::from_secs(4));
+        timeout(LIMIT, async {
+            while !guard.held() {
+                assert!(!guard.released(), "vault worker ended before acquisition");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("vault worker did not acquire the live session lock");
+        assert!(!guard.released(), "vault lock already released");
+        let start = Instant::now();
+        let before = peer.seen();
+        let connection = before
+            .iter()
+            .find(|event| event.path.ends_with("/objects/exchange"))
+            .expect("first Core exchange")
+            .connection;
+        let initial_ticks = points::completed_ticks();
+        let mut ticks = initial_ticks;
+        let mut exchanges = 0;
+        let mut last_tick = start;
+        let mut last_exchange = start;
+        loop {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let now = Instant::now();
+            let completed = points::completed_ticks();
+            let observed = peer.seen();
+            let count = observed[before.len()..]
+                .iter()
+                .filter(|event| event.path.ends_with("/objects/exchange"))
+                .inspect(|event| assert_eq!(event.connection, connection, "session restarted"))
+                .count();
+            assert!(
+                now.duration_since(last_tick) <= tick_bound,
+                "Tick stalled for {:?} while worker held vault, completed={}, exchanges={count}",
+                now.duration_since(last_tick),
+                completed - initial_ticks
+            );
+            assert!(
+                now.duration_since(last_exchange) <= exchange_bound,
+                "Core exchange stalled for {:?} while worker held vault",
+                now.duration_since(last_exchange)
+            );
+            assert!(!guard.released(), "worker fallback released the vault before progress");
+            if completed > ticks {
+                last_tick = now;
+                ticks = completed;
+            }
+            if count > exchanges {
+                last_exchange = now;
+                exchanges = count;
+            }
+            if now.duration_since(start) >= Duration::from_secs(1)
+                && ticks - initial_ticks >= 4
+                && exchanges >= 2
+            {
+                eprintln!(
+                    "U3 case=U8 point=held_vault ticks={} exchanges={exchanges} held={:?}",
+                    ticks - initial_ticks,
+                    start.elapsed()
+                );
+                break;
+            }
+        }
+        drop(guard);
+    })
+    .await;
 }
 
 pub(super) async fn check_material_stop(partial: bool) {
