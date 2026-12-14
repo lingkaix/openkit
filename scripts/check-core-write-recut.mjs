@@ -47,6 +47,9 @@ const ownerExports = new Map([
       'CoreWriteCallOptions',
       'DatabasePort',
       'NanoHostOwnerBinding',
+      'ServerWorkKernel',
+      'ServerWorkOwnerBinding',
+      'WorkspaceMutationLatePublisher',
       'WORKSPACE_MUTATION_LATE_PUBLISHERS',
       'WorkspaceFreezeAdmission',
       'WorkspaceFrozenAdmission',
@@ -54,6 +57,18 @@ const ownerExports = new Map([
       'assertExistingAppReadReady',
       'nativeUserDatabasePath',
       'readWorkspaceLifecycleAtRoot',
+    ],
+  ],
+  [
+    entry,
+    [
+      'ControlStorePublicationGuard',
+      'CoreWriteCallOptions',
+      'CoreWriteDatabaseHold',
+      'CoreWriteEntry',
+      'CoreWriteEntryOpening',
+      'CoreWriteHostIndex',
+      'createCoreWriteEntry',
     ],
   ],
   [receipt, ['lookupDecidingReceiptInTx']],
@@ -424,7 +439,8 @@ function examples() {
     ],
     [
       entry,
-      "import type { Command } from './control-store-worker-protocol.js'; function send() { worker.postMessage({}); }",
+      stub(entry) +
+        "import type { Command } from './control-store-worker-protocol.js'; function send() { worker.postMessage({}); }",
     ],
     [
       worker,
