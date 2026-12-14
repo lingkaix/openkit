@@ -880,6 +880,13 @@ export type NanoHostOwnerMutation =
           readonly expectedPriorRevision?: number | null | undefined;
           readonly expectedAttachmentGeneration?: number | undefined;
           readonly expectedSandboxBindingRef?: string | undefined;
+          readonly expectedContributors?:
+            | readonly {
+                readonly workspaceId: string;
+                readonly responsibleUserId: string;
+                readonly threadId: string;
+              }[]
+            | undefined;
         };
       };
       readonly purgeAuthority?: {

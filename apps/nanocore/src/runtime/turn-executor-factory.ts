@@ -1492,17 +1492,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       write,
       read: owner.value.read,
       authorizeContributor,
-      isCurrentAttempt: () => {
-        const current = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
-        return (
-          current.phase === 'open' &&
-          current.backendId === this.id &&
-          current.deadline === null &&
-          current.bindingRef !== null &&
-          current.bindingRef === original.bindingRef &&
-          current.inputRef === identity.packageSnapshotId &&
-          current.launchId === identity.launchId
-        );
+      expectedAttempt: {
+        expectedAttemptBackendId: this.id,
+        expectedAttemptBindingRef: original.bindingRef ?? '',
+        expectedAttemptInputRef: identity.packageSnapshotId,
+        expectedAttemptLaunchId: identity.launchId,
       },
     };
   }

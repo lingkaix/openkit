@@ -62,6 +62,13 @@ export interface WorkerStorageAttachmentPrecondition {
   readonly expectedPriorRevision?: number | null | undefined;
   readonly expectedAttachmentGeneration?: number | undefined;
   readonly expectedSandboxBindingRef?: string | undefined;
+  readonly expectedContributors?:
+    | readonly {
+        readonly workspaceId: string;
+        readonly responsibleUserId: string;
+        readonly threadId: string;
+      }[]
+    | undefined;
 }
 
 export interface WorkerStoragePurgeActor {
@@ -104,7 +111,16 @@ export interface AdmittedWorkerStorageAttachment {
   readonly read: AdmittedNanoHostTransportStorage['owner']['read'];
   readonly write: WriteNanoHostStorageAttachment;
   readonly authorizeContributor: AuthorizeWorkerStorageContributor;
-  isCurrentAttempt(): boolean;
+  /** Durable Core attempt lineage checked inside the worker deciding transaction (class a). */
+  readonly expectedAttempt?:
+    | Pick<
+        WorkerStorageAttachmentPrecondition,
+        | 'expectedAttemptBackendId'
+        | 'expectedAttemptBindingRef'
+        | 'expectedAttemptInputRef'
+        | 'expectedAttemptLaunchId'
+      >
+    | undefined;
 }
 
 export {
@@ -190,30 +206,17 @@ async function prepareAttachmentPublisher(
     const { client, database } = await bindingWriter(coreDb);
     return (input: WorkerStorageAttachmentCommand) => client.workerStorageBinding(database, input);
   }
-  const { target, attemptId } = admitted;
-  const authorize = authorizeContributor ?? admitted.authorizeContributor;
+  const { target, attemptId, expectedAttempt } = admitted;
   return async (
     input: WorkerStorageAttachmentCommand,
     prior?: WorkerStorageBinding | null,
     contributors: readonly WorkerStorageContributor[] = []
   ) => {
     if (
-      (input.kind !== 'activate' &&
-        input.authorizedContributorRefs.length !== contributors.length) ||
-      !contributors.every(authorize)
-    ) {
-      throw new WorkerStorageBindingError(
-        'authorization_denied',
-        'Worker storage contributor is not currently authorized.'
-      );
-    }
-    if (
       ('runtimeTargetId' in input && input.runtimeTargetId !== target.targetId) ||
       ('deploymentId' in input && input.deploymentId !== target.deploymentId) ||
       (prior &&
-        (prior.runtimeTargetId !== target.targetId ||
-          prior.deploymentId !== target.deploymentId)) ||
-      !admitted.isCurrentAttempt()
+        (prior.runtimeTargetId !== target.targetId || prior.deploymentId !== target.deploymentId))
     ) {
       throw new WorkerStorageBindingError(
         'revision_conflict',
@@ -224,6 +227,7 @@ async function prepareAttachmentPublisher(
       attemptId,
       ...(admitted.reservation ? { reservation: admitted.reservation } : {}),
       precondition: {
+        ...expectedAttempt,
         expectedTarget: {
           targetId: target.targetId,
           connectionGeneration: target.connectionGeneration,
@@ -232,6 +236,11 @@ async function prepareAttachmentPublisher(
           physicalEpoch: target.physicalEpoch,
         },
         expectedPriorRevision: prior ? prior.revision : null,
+        expectedContributors: contributors.map((contributor) => ({
+          workspaceId: contributor.workspaceId,
+          responsibleUserId: contributor.responsibleUserId,
+          threadId: contributor.threadId,
+        })),
       },
     });
   };
