@@ -6,7 +6,6 @@ import {
   type OperationOutput,
 } from '@openkit/app-api-schemas';
 import { responsibleUserIdForActor, UserIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
-import Database from 'better-sqlite3';
 import type { z } from 'zod';
 import { classifyUnusableCredentialDenial } from './auth/operation-authorizer.js';
 import {
@@ -21,7 +20,7 @@ import type {
   OperationImplementations,
   OperationInvocationContext,
 } from './operation-contract.js';
-import { OperationError } from './operation-error.js';
+import { isSqliteError, OperationError } from './operation-error.js';
 import {
   admitInternalOperation,
   admitOperation,
@@ -168,8 +167,7 @@ export function createOperationEngine<const T extends Partial<OperationImplement
           } catch (classificationError) {
             if (
               definition.scope.kind === 'server' &&
-              (classificationError instanceof Database.SqliteError ||
-                !dependencies.coreDb?.sqlite.open)
+              (isSqliteError(classificationError) || !dependencies.coreDb?.sqlite.open)
             )
               throw new OperationError(
                 'operation_storage_unavailable',

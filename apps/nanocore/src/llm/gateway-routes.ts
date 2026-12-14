@@ -15,7 +15,6 @@ import {
   ReasoningEffortSchema,
   readRetainedV1,
 } from '@openkit/protocol';
-import Database from 'better-sqlite3';
 import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import { asApiError } from '../api-errors.js';
@@ -41,7 +40,7 @@ import {
   ModelRequestAdmissionError,
 } from '../context/model-request-admission.js';
 import type { FsStore } from '../lib/store.js';
-import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { isSqliteError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { OperationError } from '../operation-error-core.js';
 import { recordGatewayPolicyDecision } from '../policy/permission-decisions.js';
 import type {
@@ -1878,7 +1877,7 @@ function workerInferenceExceptionClass(error: unknown) {
 
 /** Projects trusted raw-stop identity without exception text or arbitrary codes. */
 function workerRawOutputExceptionClass(error: unknown): string {
-  if (error instanceof Database.SqliteError) return error.code;
+  if (isSqliteError(error)) return error.code;
   if (error instanceof WorkerRawOutputAuthorityError) return 'raw-authority';
   if (error instanceof WorkerRawOutputBudgetExceededError) return 'budget';
   if (

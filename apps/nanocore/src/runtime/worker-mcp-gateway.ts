@@ -19,12 +19,11 @@ import {
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { type ResolvedWorkspaceMcpServer, resolveWorkspaceMcpServer } from '@openkit/config-schema';
 import { type ActorRef, responsibleUserIdForActor } from '@openkit/protocol';
-import Database from 'better-sqlite3';
 
 import { prepareAuditEvent } from '../audit-events.js';
 import type { StartedCapabilityCall } from '../capability/usage-ledger.js';
 import { composeWorkspaceMcpCatalog, loadResourceCatalog } from '../catalog/resource-catalog.js';
-import { OperationError } from '../operation-error.js';
+import { isSqliteError, OperationError } from '../operation-error.js';
 import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
@@ -1698,14 +1697,13 @@ export function mcpDeniedError(): ServerProtocolError {
 /** Keeps trusted private failure identity separate from public denial and cleanup, without exception content. */
 function reportMcpCredentialFailure(error: unknown, stage: 'resolve' | 'cleanup'): void {
   try {
-    const cause =
-      error instanceof Database.SqliteError
-        ? { errorClass: 'SqliteError', code: error.code }
-        : error instanceof ControlStoreWorkerError
-          ? { errorClass: 'ControlStoreWorkerError', code: error.code }
-          : error instanceof VaultBackendError
-            ? { errorClass: 'VaultBackendError', code: error.code }
-            : { errorClass: error instanceof OperationError ? 'OperationError' : 'other' };
+    const cause = isSqliteError(error)
+      ? { errorClass: 'SqliteError', code: error.code }
+      : error instanceof ControlStoreWorkerError
+        ? { errorClass: 'ControlStoreWorkerError', code: error.code }
+        : error instanceof VaultBackendError
+          ? { errorClass: 'VaultBackendError', code: error.code }
+          : { errorClass: error instanceof OperationError ? 'OperationError' : 'other' };
     console.error(JSON.stringify({ event: 'worker.mcp.credential-failure', stage, ...cause }));
   } catch {
     // Diagnostic sink failure cannot change credential denial or cleanup certainty.

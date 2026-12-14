@@ -7,11 +7,10 @@ import {
   ImportWorkspaceArtifactResponseSchema,
 } from '@openkit/app-api-schemas';
 import { deriveEntityId, responsibleUserIdForActor } from '@openkit/protocol';
-import Database from 'better-sqlite3';
 import { ArtifactAuthorityError } from './artifact-authority.js';
 import { type CommandRequestRecord, commandRequestKey, type FsStore } from './lib/store.js';
 import type { AdmittedOperationContext } from './operation-contract.js';
-import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
+import { isSqliteError, OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 import {
   type InflightIdempotentCommand,
   runIdempotentCommand,
@@ -191,7 +190,7 @@ export async function importArtifactFile(input: {
         // A later maintenance failure can follow a committed receipt. Unknown results retain authority.
         if (
           !receipt &&
-          ((error instanceof Database.SqliteError && error.code.startsWith('SQLITE_CONSTRAINT')) ||
+          ((isSqliteError(error) && error.code.startsWith('SQLITE_CONSTRAINT')) ||
             (error instanceof ControlStoreWorkerError &&
               error.code === 'constraint' &&
               error.commit === 'not-committed'))

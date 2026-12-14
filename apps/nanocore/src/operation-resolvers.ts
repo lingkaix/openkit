@@ -5,7 +5,6 @@ import type {
   OperationTarget,
 } from '@openkit/app-api-schemas';
 import { OPERATION_DEFINITIONS, operationUsesBootstrapSecret } from '@openkit/app-api-schemas';
-import Database from 'better-sqlite3';
 import { HTTPException } from 'hono/http-exception';
 import { getOpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import { auditAuthenticationFromActor } from './auth/audit-attribution.js';
@@ -40,6 +39,7 @@ import type {
   OperationInvocationContext,
 } from './operation-contract.js';
 import {
+  isSqliteError,
   OperationError,
   TurnStartValidationError,
   WorkspaceCaptureAdmissionError,
@@ -244,10 +244,7 @@ export async function admitOperation(
       token = getOpenKitAccessTokenRecord(coreDb, entry.actor.tokenId);
     } catch (error) {
       // Binding selection reads the same Server authority as the later primary admission.
-      if (
-        definition.scope.kind === 'server' &&
-        (error instanceof Database.SqliteError || !coreDb.sqlite.open)
-      )
+      if (definition.scope.kind === 'server' && (isSqliteError(error) || !coreDb.sqlite.open))
         throw new OperationError(
           'operation_storage_unavailable',
           'Operation authority storage is unavailable.',
@@ -374,7 +371,7 @@ export async function admitOperation(
             403,
             { cause: error }
           );
-        if (error instanceof Database.SqliteError || !coreDb?.sqlite.open)
+        if (isSqliteError(error) || !coreDb?.sqlite.open)
           throw new OperationError(
             'operation_storage_unavailable',
             'Operation authority storage is unavailable.',

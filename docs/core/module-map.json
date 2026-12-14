@@ -1855,7 +1855,8 @@
             "IdempotencyKeyConflictError",
             "WORKSPACE_ACCESS_DENIED",
             "TurnStartValidationError",
-            "OperationError"
+            "OperationError",
+            "isSqliteError"
           ]
         },
         {

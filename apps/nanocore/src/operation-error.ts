@@ -7,7 +7,6 @@ export {
   WorkspaceCaptureAdmissionError,
 } from './operation-error-core.js';
 
-import Database from 'better-sqlite3';
 import type { PiAiFailure } from './llm/pi-ai-failure.js';
 import type { ControlCapabilityAdmissionFailure } from './storage/control-store-capability.js';
 import { ControlStoreNoSpaceError } from './storage/control-store-config.js';
@@ -20,11 +19,18 @@ export const WORKSPACE_ACCESS_DENIED = {
   status: 403,
 } as const;
 
+/** True when `error` is a SQLite driver error (`SqliteError` with a `SQLITE_*` code), without importing a native driver on Main. */
+export function isSqliteError(error: unknown): error is Error & { readonly code: string } {
+  if (!(error instanceof Error) || error.name !== 'SqliteError') return false;
+  const code = (error as Error & { readonly code?: unknown }).code;
+  return typeof code === 'string' && code.startsWith('SQLITE_');
+}
+
 /** Whitelists shared HTTP/MCP failure fields; only known native error classes can establish storage contention, never arbitrary thrown objects. */
 export function projectOperationError(error: unknown) {
   const storageBusy =
     (error instanceof ControlStoreWorkerError && error.code === 'busy') ||
-    (error instanceof Database.SqliteError && /^(SQLITE_BUSY|SQLITE_LOCKED)(_|$)/.test(error.code));
+    (isSqliteError(error) && /^(SQLITE_BUSY|SQLITE_LOCKED)(_|$)/.test(error.code));
   const noSpace =
     error instanceof ControlStoreNoSpaceError ||
     (error instanceof ControlStoreWorkerError &&

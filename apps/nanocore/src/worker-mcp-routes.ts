@@ -30,7 +30,6 @@ import {
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { Ajv2020 } from 'ajv/dist/2020.js';
-import Database from 'better-sqlite3';
 import type { Hono } from 'hono';
 import { prepareServerAuditEvent } from './audit-events.js';
 import {
@@ -81,6 +80,7 @@ import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import { serveStatelessMcp } from './mcp-stateless-http.js';
 import type { OperationInvocationDependencies } from './operation-composition.js';
 import {
+  isSqliteError,
   OperationError,
   projectOperationError,
   restoreControlCapabilityFailure,
@@ -1933,12 +1933,11 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
 
     const terminalPublicationError = (error: unknown, publishedCall: StartedCapabilityCall) => {
       try {
-        const cause =
-          error instanceof Database.SqliteError
-            ? { errorClass: 'SqliteError', code: error.code }
-            : error instanceof ControlStoreWorkerError
-              ? { errorClass: 'ControlStoreWorkerError', code: error.code, commit: error.commit }
-              : { errorClass: 'other' };
+        const cause = isSqliteError(error)
+          ? { errorClass: 'SqliteError', code: error.code }
+          : error instanceof ControlStoreWorkerError
+            ? { errorClass: 'ControlStoreWorkerError', code: error.code, commit: error.commit }
+            : { errorClass: 'other' };
         console.error(
           JSON.stringify({
             event: 'worker.mcp.item-publication-failure',
