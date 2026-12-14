@@ -555,6 +555,20 @@ it('S5 an exact stop of another Sandbox does not discharge an image', async () =
     operation: 'image.acquire',
     spec: { operation: 'acquire', imageReference: imageDigest },
   });
+  const sync = {
+    schemaVersion: 1,
+    session: {
+      physicalEpoch: f.target.physicalEpoch,
+      connectionGeneration: 1,
+      receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+    },
+    health: { status: 'healthy', ownerReviewLagMs: 0 },
+  };
+  // Expose Run before withdrawal so the image still requires its own cleanup proof.
+  await exchange.exchange(
+    f.physical,
+    Buffer.from(JSON.stringify({ ...sync, seq: 1, appliedRevision: 0, objects: [] }))
+  );
   await exchange.advanceDesiredWant(admitted.targetId, objectId, 'absent');
   const sandboxId = 'sbxi_01950000-0000-7000-8000-0000000000a3';
   const reply = await exchange
@@ -562,15 +576,9 @@ it('S5 an exact stop of another Sandbox does not discharge an image', async () =
       f.physical,
       Buffer.from(
         JSON.stringify({
-          schemaVersion: 1,
-          session: {
-            physicalEpoch: f.target.physicalEpoch,
-            connectionGeneration: 1,
-            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-          },
-          seq: 1,
+          ...sync,
+          seq: 2,
           appliedRevision: 2,
-          health: { status: 'healthy', ownerReviewLagMs: 0 },
           objects: [
             {
               id: objectId,

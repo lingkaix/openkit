@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -262,7 +263,7 @@ export interface RealBackedModeledExchangeConfig {
 export function createRealBackedModeledNanoHostExchange(
   config: RealBackedModeledExchangeConfig
 ): NanoHostObjectExchange {
-  const physicalConnection = {};
+  const physicalConnection = { connectionId: randomUUID() };
   const allocatedTargets = new Set<string>();
   const readyKeyByTarget = new Map<string, string>();
 
@@ -299,6 +300,7 @@ export function createRealBackedModeledNanoHostExchange(
     identityId: activeIdentityId,
     deploymentId,
     connectionGeneration,
+    connectionId: physicalConnection.connectionId,
     physicalEpoch: activePhysicalEpoch,
     receiptStoreId: sessionReceiptStoreId,
     ...(storage ? { nativeStorage: storage } : {}),
