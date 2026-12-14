@@ -2077,6 +2077,11 @@ fn harness_bridge_is_live(
 pub(crate) struct WriterAbsenceProof<'a>(Option<&'a str>);
 
 impl<'a> WriterAbsenceProof<'a> {
+    #[allow(dead_code)]
+    pub(crate) fn for_sandbox(sandbox_name: &'a str) -> Self {
+        Self(Some(sandbox_name))
+    }
+
     pub(crate) fn covers(&self, sandbox_id: &str) -> bool {
         self.0.is_none_or(|original| original == sandbox_id)
     }
@@ -3184,6 +3189,40 @@ pub(crate) struct ReadinessCheckOutput {
 }
 
 impl EpochCoordinator {
+    /// Builds immutable per-Epoch worker handles for `sandbox_worker` (zero shared mutexes, zero `EpochCoordinator` ref).
+    #[allow(dead_code)]
+    pub(crate) fn sandbox_worker_deps(
+        &self,
+        receipts: crate::receipt_store::SharedReceiptStore,
+        owner: crate::sandbox_worker::OwnerControlBridge,
+    ) -> crate::sandbox_worker::SandboxWorkerDeps {
+        crate::sandbox_worker::SandboxWorkerDeps {
+            physical_epoch: self.physical_epoch.clone(),
+            client: self.client.clone(),
+            persistent_volumes: self.persistent_volumes.clone(),
+            docker_socket: self.image_backend.docker_socket().to_path_buf(),
+            run_root: self.run_root.clone(),
+            mount_namespace: self.monitor.mount_namespace.clone(),
+            docker_ingress: self
+                .docker_ingress
+                .as_ref()
+                .map(crate::docker_ingress::DockerIngress::handle),
+            source_projection: self.source_projection.clone(),
+            route_projection: self.route_projection.clone(),
+            receipts,
+            owner,
+            startup_context: self.startup_context.clone(),
+            #[cfg(test)]
+            fixture_stop_cgroup_root: self.fixture_stop_cgroup_root.clone(),
+            #[cfg(test)]
+            fixture_storage_layout: self.fixture_storage_layout.clone(),
+            #[cfg(test)]
+            fixture_storage_failure: self.fixture_storage_failure,
+            #[cfg(test)]
+            has_s0_docker: self.docker_ingress.is_some() && self.fixture_stop_daemon.is_none(),
+        }
+    }
+
     /// Captures pure in-memory inputs for readiness census; returns `Ok(None)` for test fixtures
     /// without a real Docker ingress mount owner (O1).
     pub(crate) fn prepare_readiness_check(&self) -> Result<Option<ReadinessCheckInput>, &'static str> {

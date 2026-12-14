@@ -20,6 +20,7 @@ use crate::object_contract::{
     HostObjectInventory, HostObjectKind, HostObjectStatus, HostObjectWant, class_deadline_ms,
     parse_image_spec,
 };
+use crate::openshell_client::WorkerBootstrapMonitor;
 use crate::openshell_provider_delivery::StaticProviderBinding;
 use crate::receipt_store::StorageEvidence;
 use crate::sandbox_bridge::OpenSandboxBridge;
@@ -146,11 +147,31 @@ pub(crate) struct RetainedCleanupFacts {
     pub native_id: Option<String>,
 }
 
+/// Immutable snapshot of one tracked Sandbox for off-loop readiness census (O1, D1).
+#[derive(Clone)]
+#[allow(dead_code)]
+pub(crate) struct ReadinessSandboxSnapshot {
+    pub object_id: String,
+    pub incarnation_id: String,
+    pub sandbox_id: String,
+    pub sandbox_name: String,
+    pub native_id: Option<String>,
+    pub original_request: String,
+    pub storage: SandboxStorageTuple,
+    pub credential_view: Option<CredentialMountView>,
+    pub stop_in_progress: bool,
+}
+
 /// Private Sandbox custody row kept exclusively inside `HostControl` (D1, D2, SC5).
 struct OwnedSandboxState {
+    object_id: String,
+    sandbox_name: String,
+    original_request: String,
     facts: SandboxFacts,
     carrier: Option<CredentialCarrier>,
     bridge: Option<OpenSandboxBridge>,
+    bootstrap: Option<WorkerBootstrapMonitor>,
+    stop_in_progress: bool,
 }
 
 /// Private provider material entry kept exclusively inside `HostControl` (D1, D7, SC5).
@@ -537,16 +558,29 @@ impl HostControl {
                 if let Err(refusal) = self.check_publication_gate(&key, now) {
                     return PublicationDecision::Revoked(refusal);
                 }
-                let bridge = self
-                    .sandbox_state
-                    .get_mut(&sandbox_id)
-                    .and_then(|existing| existing.bridge.take());
+                let existing = self.sandbox_state.remove(&sandbox_id);
+                let sandbox_name = crate::openshell_address::sandbox_name(&facts.incarnation_id)
+                    .unwrap_or_else(|_| facts.incarnation_id.clone());
+                let (bridge, bootstrap, original_request, stop_in_progress) = match existing {
+                    Some(prev) => (
+                        prev.bridge,
+                        prev.bootstrap,
+                        prev.original_request,
+                        prev.stop_in_progress,
+                    ),
+                    None => (None, None, String::new(), false),
+                };
                 self.sandbox_state.insert(
                     sandbox_id,
                     OwnedSandboxState {
+                        object_id: key.object_id,
+                        sandbox_name,
+                        original_request,
                         facts,
                         carrier,
                         bridge,
+                        bootstrap,
+                        stop_in_progress,
                     },
                 );
                 PublicationDecision::Accepted
@@ -1118,7 +1152,37 @@ impl HostControl {
                         cancel,
                         self.epoch_cancel.clone(),
                     );
-                    let sandbox_facts = self.sandbox_state.get(&id).map(|s| s.facts.clone());
+                    let (sandbox_facts, loans) = if kind == HostObjectKind::Transfer {
+                        if let Some(sbx_key) = self.resolve_sandbox_key(&id, &spec) {
+                            let needs_carrier = spec.get("operation").and_then(Value::as_str)
+                                == Some("import")
+                                && spec.get("credentialSlot").and_then(Value::as_bool)
+                                    == Some(true);
+                            if let Some(owned) = self.sandbox_state.get_mut(&sbx_key) {
+                                let facts = Some(owned.facts.clone());
+                                let loans = if needs_carrier {
+                                    AttemptLoans {
+                                        sandbox_id: Some(sbx_key),
+                                        carrier: owned.carrier.take(),
+                                        bridge: None,
+                                    }
+                                } else {
+                                    AttemptLoans::default()
+                                };
+                                (facts, loans)
+                            } else {
+                                (None, AttemptLoans::default())
+                            }
+                        } else {
+                            (None, AttemptLoans::default())
+                        }
+                    } else {
+                        let facts = self
+                            .resolve_sandbox_key(&id, &spec)
+                            .and_then(|k| self.sandbox_state.get(&k))
+                            .map(|s| s.facts.clone());
+                        (facts, AttemptLoans::default())
+                    };
                     out.push(ControlAction::SpawnAttempt {
                         grant: AttemptGrant {
                             key,
@@ -1131,7 +1195,7 @@ impl HostControl {
                             ctx,
                             sandbox_facts,
                         },
-                        loans: AttemptLoans::default(),
+                        loans,
                     });
                 }
                 KernelAction::StopObject {
@@ -1166,7 +1230,10 @@ impl HostControl {
                         cancel,
                         self.epoch_cancel.clone(),
                     );
-                    let (sandbox_facts, loans) = self.prepare_stop_loans(&id);
+                    let stop_key = self
+                        .resolve_sandbox_key(&id, &spec)
+                        .unwrap_or_else(|| id.clone());
+                    let (sandbox_facts, loans) = self.prepare_stop_loans(&stop_key);
                     out.push(ControlAction::SpawnAttempt {
                         grant: AttemptGrant {
                             key,
@@ -1198,8 +1265,21 @@ impl HostControl {
                     create_request_id,
                     delete_request_id,
                 } => {
-                    self.sandbox_state.remove(&id);
-                    if let Some(entries) = self.provider_material.remove(&id) {
+                    let retire_key = if self.sandbox_state.contains_key(&id) {
+                        Some(id.clone())
+                    } else {
+                        self.sandbox_state
+                            .iter()
+                            .find(|(_, owned)| owned.object_id == id)
+                            .map(|(k, _)| k.clone())
+                    };
+                    let key_to_remove = retire_key.as_deref().unwrap_or(&id);
+                    if let Some(owned) = self.sandbox_state.remove(key_to_remove)
+                        && let Some(monitor) = owned.bootstrap
+                    {
+                        monitor.discard_after_sandbox_deletion();
+                    }
+                    if let Some(entries) = self.provider_material.remove(key_to_remove) {
                         for entry in entries {
                             entry.secret.zero_now();
                         }
@@ -1223,10 +1303,45 @@ impl HostControl {
         }
     }
 
+    fn resolve_sandbox_key(&self, id: &str, spec: &Value) -> Option<String> {
+        if self.sandbox_state.contains_key(id) {
+            return Some(id.to_owned());
+        }
+        if let Some((key, _)) = self
+            .sandbox_state
+            .iter()
+            .find(|(_, owned)| owned.object_id == id)
+        {
+            return Some(key.clone());
+        }
+        if let Some(inc) = spec.get("incarnationId").and_then(Value::as_str)
+            && let Some((key, _)) = self
+                .sandbox_state
+                .iter()
+                .find(|(_, owned)| owned.facts.incarnation_id == inc)
+        {
+            return Some(key.clone());
+        }
+        if let Some(sbx) = spec.get("sandboxId").and_then(Value::as_str) {
+            if self.sandbox_state.contains_key(sbx) {
+                return Some(sbx.to_owned());
+            }
+            if let Some((key, _)) = self
+                .sandbox_state
+                .iter()
+                .find(|(_, owned)| owned.facts.sandbox_id == sbx)
+            {
+                return Some(key.clone());
+            }
+        }
+        None
+    }
+
     fn prepare_stop_loans(&mut self, sandbox_id: &str) -> (Option<SandboxFacts>, AttemptLoans) {
         let Some(owned) = self.sandbox_state.get_mut(sandbox_id) else {
             return (None, AttemptLoans::default());
         };
+        owned.stop_in_progress = true;
         let facts = owned.facts.clone();
         let loans = AttemptLoans {
             sandbox_id: Some(sandbox_id.to_owned()),
@@ -1343,18 +1458,173 @@ impl HostControl {
         Some(AttemptKey::new(object_id, attempt_id))
     }
 
+    /// Records the `create_request_id` associated with an owned Sandbox for readiness confirmation.
+    #[allow(dead_code)]
+    pub(crate) fn set_sandbox_create_request(&mut self, sandbox_id: &str, create_request_id: String) {
+        if let Some(owned) = self.sandbox_state.get_mut(sandbox_id) {
+            owned.original_request = create_request_id;
+        }
+    }
+
+    /// Attaches a standing `WorkerBootstrapMonitor` under the D7 publication gate (D3, D7).
+    #[allow(dead_code)]
+    pub(crate) fn attach_standing_bootstrap(
+        &mut self,
+        key: &AttemptKey,
+        sandbox_id: &str,
+        monitor: WorkerBootstrapMonitor,
+        now: Instant,
+    ) -> PublicationDecision {
+        if let Err(refusal) = self.check_publication_gate(key, now) {
+            monitor.discard_after_sandbox_deletion();
+            return PublicationDecision::Revoked(refusal);
+        }
+        if let Some(owned) = self.sandbox_state.get_mut(sandbox_id) {
+            if let Some(prev) = owned.bootstrap.replace(monitor) {
+                prev.discard_after_sandbox_deletion();
+            }
+            PublicationDecision::Accepted
+        } else {
+            monitor.discard_after_sandbox_deletion();
+            PublicationDecision::Revoked(PublicationRefusal::ObjectNotFound)
+        }
+    }
+
+    /// Takes the standing `WorkerBootstrapMonitor` during Sandbox Stop so it can be discarded after absence.
+    #[allow(dead_code)]
+    pub(crate) fn take_standing_bootstrap(&mut self, sandbox_id: &str) -> Option<WorkerBootstrapMonitor> {
+        self.sandbox_state
+            .get_mut(sandbox_id)
+            .and_then(|owned| owned.bootstrap.take())
+    }
+
+    /// Pure non-blocking inspection returning `(object_id, incarnation_id)` for any live Sandbox
+    /// whose standing bridge or bootstrap monitor has exited unexpectedly (D11 T16).
+    #[allow(dead_code)]
+    pub(crate) fn poll_standing_health_losses(&self) -> Vec<(String, String)> {
+        let mut losses = Vec::new();
+        for owned in self.sandbox_state.values() {
+            if owned.stop_in_progress {
+                continue;
+            }
+            if (owned.bridge.is_some() || owned.bootstrap.is_some())
+                && !(owned
+                    .bridge
+                    .as_ref()
+                    .is_some_and(OpenSandboxBridge::harness_ready)
+                    && owned
+                        .bootstrap
+                        .as_ref()
+                        .is_some_and(WorkerBootstrapMonitor::is_live))
+            {
+                losses.push((owned.object_id.clone(), owned.facts.incarnation_id.clone()));
+            }
+        }
+        losses
+    }
+
+    /// Pure immutable snapshot mapping `sandbox_name -> incarnation_id` for `storage.inspect` (D2).
+    #[allow(dead_code)]
+    pub(crate) fn incarnation_by_sandbox_name(&self) -> BTreeMap<String, String> {
+        self.sandbox_state
+            .values()
+            .filter(|owned| !owned.sandbox_name.is_empty())
+            .map(|owned| (owned.sandbox_name.clone(), owned.facts.incarnation_id.clone()))
+            .collect()
+    }
+
+    /// Pure snapshot of active static provider bindings for `sandbox_id` (zero secret bytes).
+    #[allow(dead_code)]
+    pub(crate) fn static_provider_bindings(&self, sandbox_id: &str) -> Vec<StaticProviderBinding> {
+        self.provider_material
+            .get(sandbox_id)
+            .map(|entries| entries.iter().map(|entry| entry.binding.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Clears and zeroes all static provider material for `sandbox_id` after proved Stop removal.
+    #[allow(dead_code)]
+    pub(crate) fn clear_static_providers(&mut self, sandbox_id: &str) {
+        if let Some(entries) = self.provider_material.remove(sandbox_id) {
+            for entry in entries {
+                entry.secret.zero_now();
+            }
+        }
+        if let Some(owned) = self.sandbox_state.get_mut(sandbox_id) {
+            owned.facts.static_provider_names.clear();
+        }
+    }
+
+    /// Returns revocable views of active static provider secrets for `sandbox_id` (`transfer.collect` scrubbing, D8).
+    #[allow(dead_code)]
+    pub(crate) fn provider_secret_views(&self, sandbox_id: &str) -> Vec<RevocableView> {
+        self.provider_material
+            .get(sandbox_id)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| entry.secret.revocable_view())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Pure check whether `HostControl` currently owns a live (non-stopping) Sandbox with `sandbox_name`.
+    #[allow(dead_code)]
+    pub(crate) fn has_live_sandbox_named(&self, sandbox_name: &str) -> bool {
+        self.sandbox_state
+            .values()
+            .any(|owned| owned.sandbox_name == sandbox_name && !owned.stop_in_progress)
+    }
+
+    /// Pure snapshot of tracked Sandboxes for off-loop readiness census (O1).
+    #[allow(dead_code)]
+    pub(crate) fn readiness_known_sandboxes(&self) -> Vec<ReadinessSandboxSnapshot> {
+        self.sandbox_state
+            .values()
+            .map(|owned| ReadinessSandboxSnapshot {
+                object_id: owned.object_id.clone(),
+                incarnation_id: owned.facts.incarnation_id.clone(),
+                sandbox_id: owned.facts.sandbox_id.clone(),
+                sandbox_name: owned.sandbox_name.clone(),
+                native_id: owned.facts.native_id.clone(),
+                original_request: owned.original_request.clone(),
+                storage: owned.facts.storage.clone(),
+                credential_view: owned.facts.credential_view.clone(),
+                stop_in_progress: owned.stop_in_progress,
+            })
+            .collect()
+    }
+
     // L4-DELETE: owner-loop sync while legacy object_executors.rs still commits Sandbox facts via HostStateRequest.
     pub(crate) fn record_legacy_sandbox_facts(&mut self, sandbox_id: String, facts: SandboxFacts) {
         if !self.is_epoch_healthy() {
             return;
         }
         let existing = self.sandbox_state.remove(&sandbox_id);
+        let sandbox_name = crate::openshell_address::sandbox_name(&facts.incarnation_id)
+            .unwrap_or_else(|_| facts.incarnation_id.clone());
+        let (object_id, original_request, bridge, bootstrap, stop_in_progress) = match existing {
+            Some(s) => (
+                s.object_id,
+                s.original_request,
+                s.bridge,
+                s.bootstrap,
+                s.stop_in_progress,
+            ),
+            None => (sandbox_id.clone(), String::new(), None, None, false),
+        };
         self.sandbox_state.insert(
             sandbox_id,
             OwnedSandboxState {
+                object_id,
+                sandbox_name,
+                original_request,
                 facts,
-                carrier: existing.as_ref().and_then(|_| None),
-                bridge: existing.and_then(|s| s.bridge),
+                carrier: None,
+                bridge,
+                bootstrap,
+                stop_in_progress,
             },
         );
     }

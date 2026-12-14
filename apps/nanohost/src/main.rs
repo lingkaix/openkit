@@ -53,6 +53,7 @@ mod receipt_store;
 mod resource_summary;
 mod runtime_identity;
 mod sandbox_bridge;
+mod sandbox_worker;
 #[allow(dead_code)] // L0 interface cut (SUP-HOST-RECUT-1213); production callers migrate in L1..L4.
 mod staging;
 mod start_barrier;

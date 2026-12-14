@@ -650,6 +650,12 @@ impl ReceiptStore {
         let record = match self.read_record(request_id) {
             Ok(record) => record,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                #[cfg(test)]
+                if matches!(key, ReceiptKey::Stop { .. })
+                    && let Some(gate) = &self.reconnect_gate
+                {
+                    gate.missing_stop_receipt();
+                }
                 return Ok(ReadbackEvidence::Absent);
             }
             Err(err) => return Err(format!("receipt readback failed: {err}")),
