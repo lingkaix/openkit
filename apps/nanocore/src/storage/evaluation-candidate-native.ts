@@ -16,7 +16,7 @@ import {
   ControlEvaluationCandidateSchema,
   EvaluationCandidateCommandError,
 } from './evaluation-candidate-codecs.js';
-import { recordControlCommandRequestRecordInDb } from './legacy-receipt-writes.js';
+import { recordControlCommandRequestRecordInDb } from './receipt-table-writes.js';
 
 /** Reads one exact owning row on the writer connection, preserving raw descriptive history for append. */
 function read(db: WorkspaceDb, candidateSetId: string) {

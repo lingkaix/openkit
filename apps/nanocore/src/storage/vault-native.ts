@@ -48,14 +48,14 @@ import {
 } from './control-store-products.js';
 import { bindWorkspaceSqlite, type CoreDb, type WorkspaceDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
+import type { NanoHostCoveredReadinessClose } from './nanohost-epoch-invalidation.js';
+import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
+import { NativeThreadLoginSchema } from './native-thread-login.js';
 import {
   insertNanoHostEpochFenceReservation,
   recordControlCommandRequestRecordInDb,
   writeNanoHostEpochFenceReceipt,
-} from './legacy-receipt-writes.js';
-import type { NanoHostCoveredReadinessClose } from './nanohost-epoch-invalidation.js';
-import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
-import { NativeThreadLoginSchema } from './native-thread-login.js';
+} from './receipt-table-writes.js';
 import { type StorageDecision, storageRequestId } from './storage-owner.js';
 import { holdsGrant, repairVaultSupply, revokeGrantTokens } from './vault-derived-native.js';
 import { changeVaultRow, insertVaultGrant } from './vault-home-writer.js';

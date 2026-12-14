@@ -3,12 +3,12 @@ import type Database from 'better-sqlite3';
 import { type SQL, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
-import { recordDurableOriginalCommitInTransaction } from './legacy-receipt-writes.js';
 import {
   readDurableOriginalCommitByKey,
   readParticipantRunOriginalCommits,
   releasedPreT1BindSubquerySql,
 } from './lifecycle-commit-p03.js';
+import { recordDurableOriginalCommitInTransaction } from './receipt-table-writes.js';
 
 import {
   type SandboxTurnAdmission,

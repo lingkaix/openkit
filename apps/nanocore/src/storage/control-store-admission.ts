@@ -122,7 +122,7 @@ import {
   writeCommandRequestRecordInDb,
   writePairingAuditReceipt,
   writeServerWorkReceipt,
-} from './legacy-receipt-writes.js';
+} from './receipt-table-writes.js';
 import { StoredItemV1Schema } from './retained-work-items-v1.js';
 import type { ServerWorkIntent, ServerWorkReceipt } from './server-work-port.js';
 import { type StorageDecision, storageReceipt, storageRequestId } from './storage-owner.js';

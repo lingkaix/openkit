@@ -8,12 +8,12 @@ import type Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { SchedulerExecutionAttemptRecord } from '../runtime/execution-attempt-records.js';
+import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
+import { retireUnusedNanoHostBindSession } from './nanohost-recovery-native.js';
 import {
   commitInSingleFileTransaction,
   recordDurableOriginalCommitInTransaction,
-} from './legacy-receipt-writes.js';
-import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
-import { retireUnusedNanoHostBindSession } from './nanohost-recovery-native.js';
+} from './receipt-table-writes.js';
 import {
   readIdleParticipantForRun,
   readParticipantRunReservation,

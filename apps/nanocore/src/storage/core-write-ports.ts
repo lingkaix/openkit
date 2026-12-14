@@ -139,6 +139,7 @@ export interface CoreWriteWireCommandEnvelope<
   readonly portKind: CoreWritePortKind;
   readonly crossPortOrder: CoreWriteCrossPortOrder;
   readonly originalKey: CoreWriteOriginalKey;
+  readonly keyless?: boolean | undefined;
   readonly inputDigest: string;
   readonly expectedTenure: HostTenureBinding | null;
   readonly deadline: AbsoluteMonotonicDeadline;
@@ -322,6 +323,7 @@ export function isCoreWriteWireCommandEnvelope(
     rec.inputDigest.length === 0 ||
     !isValidCrossPortOrder(rec.crossPortOrder) ||
     !isValidOriginalKey(rec.originalKey) ||
+    (rec.keyless !== undefined && typeof rec.keyless !== 'boolean') ||
     !isValidDeadline(rec.deadline) ||
     !isValidDecisionCellRef(rec.decisionCell) ||
     (rec.stagePlan !== null &&

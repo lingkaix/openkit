@@ -14,7 +14,6 @@ import {
 } from '../runtime/nanohost-runtime-target-records.js';
 import { assertControlProductWriter } from './control-product-writer.js';
 import type { HostTenurePredicateRegistry, StorageResult } from './core-write-ports.js';
-import { commitInSingleFileTransaction } from './legacy-receipt-writes.js';
 import { notifyHostLossInTransaction } from './lifecycle-commit-p03.js';
 import {
   coversLaterNanoHostReadinessClose,
@@ -41,6 +40,7 @@ import {
   NanoHostRuntimeTargetTransitionSchema,
 } from './nanohost-epoch-invalidation-codecs.js';
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
+import { commitInSingleFileTransaction } from './receipt-table-writes.js';
 import {
   type ControlRuntimeTargetInput,
   type ControlRuntimeTargetResult,
@@ -809,7 +809,6 @@ export const HOST_TENURE_PREDICATE_REGISTRY: HostTenurePredicateRegistry = Objec
   'core-journal.retirement-inspection-intent': evaluateHostTenureByDiscipline,
   'core-journal.retirement-inspection-scope': evaluateHostTenureByDiscipline,
   'core-journal.retirement-inspection-result': evaluateHostTenureByDiscipline,
-  'core-journal.containment-intent': evaluateHostTenureByDiscipline,
   'core-journal.containment-stop-outcome': evaluateHostTenureByDiscipline,
   'core-journal.sandbox-release-refusal': evaluateHostTenureByDiscipline,
   'core-journal.sandbox-release-refusal-handoff': evaluateHostTenureByDiscipline,

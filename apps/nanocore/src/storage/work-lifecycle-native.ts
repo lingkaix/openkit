@@ -5,13 +5,13 @@ import { and, eq, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { readGoalState } from '../runtime/goal-native.js';
 import {
-  commitInSingleFileTransaction,
-  recordDurableOriginalCommitInTransaction,
-} from './legacy-receipt-writes.js';
-import {
   hasTurnSettledWithoutAdmitCommit,
   readDurableOriginalCommitByKey,
 } from './lifecycle-commit-p03.js';
+import {
+  commitInSingleFileTransaction,
+  recordDurableOriginalCommitInTransaction,
+} from './receipt-table-writes.js';
 import { retainedItemState } from './retained-work-items-v1.js';
 import { turnRowJson } from './retained-work-metadata-v1.js';
 import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';

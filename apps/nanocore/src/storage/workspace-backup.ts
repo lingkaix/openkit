@@ -142,9 +142,9 @@ import {
   withStoppedServerOwnerReadConnection,
 } from './db.js';
 import { readDataRootLayoutMarker, workspaceDbPath, workspaceFileDbPath } from './fs-layout.js';
-import { commitInSingleFileTransaction } from './legacy-receipt-writes.js';
 import { assertNativeBaseline, assertSupportedNativeLedger } from './migrate.js';
 import { readAdmittedNanoHostAttempt } from './nanohost-recovery-native.js';
+import { commitInSingleFileTransaction } from './receipt-table-writes.js';
 import {
   exportRecurringPortableHistory,
   RECURRING_PORTABLE_FEATURE,

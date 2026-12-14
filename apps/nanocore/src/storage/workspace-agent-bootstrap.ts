@@ -4,8 +4,8 @@ import {
   ControlProductPreconditionError,
   workspaceHistoryWrites,
 } from './control-store-product-records.js';
-import { commitInSingleFileTransaction } from './legacy-receipt-writes.js';
 import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
+import { commitInSingleFileTransaction } from './receipt-table-writes.js';
 import type { WorkspaceAgentBootstrap } from './workspace-agent-bootstrap-codec.js';
 
 /** Publishes one stopped private product baseline and its original, before exposing the destination. */

@@ -322,6 +322,7 @@ interface PendingEntry<TRecovery = unknown> {
   readonly stagePlan: MultiStageDecisionPlan | null;
   readonly deadline: AbsoluteMonotonicDeadline;
   readonly originalKey: CoreWriteOriginalKey;
+  readonly keyless: boolean;
   readonly inputDigest: string;
   readonly expectedTenure: HostTenureBinding | null;
   readonly internalReattachOpen: boolean;
@@ -1844,6 +1845,7 @@ export function createCoreWriteEntry<
       // R6 / RA08 / RA09: Record explicit caller ACK ONLY when final ACK is actually delivered
       // to a live caller (never on lost ACK or killed worker).
       if (
+        !entry.keyless &&
         ack.decisionState === 'COMMITTED' &&
         'database' in entry.command &&
         entry.command.operation !== 'close' &&
@@ -2205,6 +2207,7 @@ export function createCoreWriteEntry<
           ...(predecessorCommandId !== undefined ? { predecessorCommandId } : {}),
         },
         originalKey: entry.originalKey,
+        ...(entry.keyless ? { keyless: true } : {}),
         inputDigest: entry.inputDigest,
         expectedTenure: entry.expectedTenure,
         deadline: entry.deadline,
@@ -2684,6 +2687,26 @@ export function createCoreWriteEntry<
       if (!isControlWorkerRequest(request, isNanoHostResultOp)) {
         return Promise.reject(new ControlStoreWorkerError('invalid-request', 'not-committed'));
       }
+      const keyless = callOptions?.originalKey === undefined;
+      const originalKey: CoreWriteOriginalKey = callOptions?.originalKey
+        ? {
+            kind: callOptions.originalKey.kind,
+            scope: callOptions.originalKey.scope,
+            key: callOptions.originalKey.key,
+          }
+        : {
+            kind: 'receipt',
+            scope: database ?? 'control-store',
+            key: `${posted.operation}:${clientIncarnationId}:${id}`,
+          };
+      // Compute canonical digest BEFORE structuredClone transfer (which detaches ArrayBuffer content)
+      // and BEFORE reserving capacity/leases so any throw leaks nothing.
+      const inputDigest = computeCanonicalOperationDigest({
+        operation: posted.operation,
+        databaseKey: database ?? 'control-store',
+        originalKey,
+        payload: posted,
+      });
       let admittedRequest = request;
       if (
         hasRootBackupHold() ||
@@ -2723,6 +2746,7 @@ export function createCoreWriteEntry<
           ),
         ];
       } catch (error) {
+        for (const lease of workspaceLeases) lease.release();
         if (command.operation === 'private-workspace' && command.input.action === 'register-move') {
           return Promise.reject(error);
         }
@@ -2737,29 +2761,19 @@ export function createCoreWriteEntry<
         worker = startWorker(targetHost);
       } catch {
         for (const reservation of capacity) reservation.release();
+        for (const lease of workspaceLeases) lease.release();
         fail(targetHost);
         return Promise.reject(new ControlStoreWorkerError('unavailable', 'not-committed'));
       }
-      const originalKey: CoreWriteOriginalKey = callOptions?.originalKey
-        ? {
-            kind: callOptions.originalKey.kind,
-            scope: callOptions.originalKey.scope,
-            key: callOptions.originalKey.key,
-          }
-        : {
-            kind: 'receipt',
-            scope: database ?? 'control-store',
-            key: `${posted.operation}:${clientIncarnationId}:${id}`,
-          };
-      const inputDigest = computeCanonicalOperationDigest({
-        operation: posted.operation,
-        databaseKey: database ?? 'control-store',
-        originalKey,
-        payload: posted,
-      });
-      internalFlags?.captureInputDigest?.(inputDigest);
-      internalFlags?.captureOriginalKey?.(originalKey);
-      trackFrozenPayloadRetention(originalKey, admittedRequest);
+      try {
+        internalFlags?.captureInputDigest?.(inputDigest);
+        internalFlags?.captureOriginalKey?.(originalKey);
+        trackFrozenPayloadRetention(originalKey, admittedRequest);
+      } catch (error) {
+        for (const reservation of capacity) reservation.release();
+        for (const lease of workspaceLeases) lease.release();
+        return Promise.reject(error);
+      }
 
       const result = new Promise<SuccessReply>((resolvePromise, rejectPromise) => {
         if (fundsProgress) {
@@ -2816,6 +2830,7 @@ export function createCoreWriteEntry<
           stagePlan,
           deadline,
           originalKey,
+          keyless,
           inputDigest,
           expectedTenure,
           internalReattachOpen,

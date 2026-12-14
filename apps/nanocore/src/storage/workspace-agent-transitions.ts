@@ -4,11 +4,11 @@ import { and, eq, inArray, or, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { ControlAgentStart } from './control-store-product-records.js';
 import { ControlProductPreconditionError, readProduct } from './control-store-product-records.js';
+import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 import {
   commitInSingleFileTransaction,
   recordDurableOriginalCommitInTransaction,
-} from './legacy-receipt-writes.js';
-import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
+} from './receipt-table-writes.js';
 import { controlProductEntries, controlTurns } from './schema/work-product.js';
 import type { WorkLifecycleOwner, WorkTurnLifecycleEdgeId } from './work-lifecycle-native.js';
 import {

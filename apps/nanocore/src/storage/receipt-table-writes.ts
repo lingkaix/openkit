@@ -589,7 +589,6 @@ export function insertWorkspaceStorageReceiptRow(
     readonly expiresAt: string | null;
   }
 ): void {
-  assertControlProductWriter(sqlite);
   sqlite
     .prepare(`INSERT INTO idempotency_requests
     (request_key, command_name, request_id, scope_json, input_hash, response_kind, response_id, response_json, created_at, expires_at)

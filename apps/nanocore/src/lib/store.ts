@@ -34,8 +34,8 @@ import {
   isRecordedItemFailure,
   prepareControlReadMetadata,
 } from '../storage/control-store-read-metadata.js';
-import { commitInSingleFileTransaction } from '../storage/legacy-receipt-writes.js';
 import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
+import { commitInSingleFileTransaction } from '../storage/receipt-table-writes.js';
 import {
   StoredTaskSteerDispositionV1Schema,
   type TaskSteerDisposition,

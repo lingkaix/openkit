@@ -64,7 +64,6 @@ export const HOST_AUTHORITY_OPERATION_DISCIPLINE = Object.freeze({
   'core-journal.retirement-inspection-intent': 'original-record-or-allocation',
   'core-journal.retirement-inspection-scope': 'original-record-or-allocation',
   'core-journal.retirement-inspection-result': 'original-record-or-allocation',
-  'core-journal.containment-intent': 'current-ready-and-connection',
   'core-journal.containment-stop-outcome': 'original-record-or-allocation',
   'core-journal.sandbox-release-refusal': 'current-ready-and-connection',
   'core-journal.sandbox-release-refusal-handoff': 'original-record-or-allocation',

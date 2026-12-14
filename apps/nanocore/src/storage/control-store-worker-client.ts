@@ -9566,8 +9566,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         throw new ControlStoreWorkerError('invalid-request', 'not-committed');
       await this.entry.awaitOpeningHostReattach(opening);
       let workspaceId: string | undefined;
-      if (input.kind === 'containment-intent') workspaceId = input.lineage.workspaceId;
-      else if (input.kind === 'idle-intent') workspaceId = input.package.workspaceId;
+      if (input.kind === 'idle-intent') workspaceId = input.package.workspaceId;
       else if (input.kind === 'sandbox-release-refusal-handoff')
         workspaceId = input.workspaceFence.workspaceId;
       else if (

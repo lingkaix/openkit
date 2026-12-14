@@ -20,7 +20,7 @@ import {
   deleteCommandReceiptsByNames,
   insertRawIdempotencyReceiptIgnoreConflict,
   insertRawIdempotencyReceiptRow,
-} from '../storage/legacy-receipt-writes.js';
+} from '../storage/receipt-table-writes.js';
 import {
   workspaceInvitations,
   workspaceMembers,

@@ -71,14 +71,14 @@ import { prepareControlReadMetadata } from './control-store-read-metadata.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
 import { userDbPath } from './fs-layout.js';
 import {
-  recordControlCommandRequestRecordInDb,
-  writeCommandRequestRecordInDb,
-} from './legacy-receipt-writes.js';
-import {
   NATIVE_THREAD_LOGIN_FEATURE,
   NativeThreadLoginSchema,
   nextNativeThreadLogin,
 } from './native-thread-login.js';
+import {
+  recordControlCommandRequestRecordInDb,
+  writeCommandRequestRecordInDb,
+} from './receipt-table-writes.js';
 import { StoredServerEventV1Schema } from './retained-server-work-v1.js';
 import {
   StoredEventV1Schema,

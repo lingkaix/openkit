@@ -112,6 +112,7 @@ export interface CoreWriteV101Context {
   readonly portKind: CoreWritePortKind;
   readonly crossPortOrder: CoreWriteCrossPortOrder;
   readonly originalKey: CoreWriteOriginalKey;
+  readonly keyless?: boolean | undefined;
   readonly inputDigest: string;
   readonly expectedTenure: HostTenureBinding | null;
   readonly deadline: AbsoluteMonotonicDeadline;
@@ -723,13 +724,6 @@ function extractActualTargetIdFromRequest(request: ControlWorkerRequest): string
     }
     if (input.kind === 'idle-intent') {
       return input.identity.runtimeTargetId;
-    }
-    if (
-      input.kind === 'containment-intent' &&
-      'targetId' in input &&
-      typeof input.targetId === 'string'
-    ) {
-      return input.targetId;
     }
     return undefined;
   }

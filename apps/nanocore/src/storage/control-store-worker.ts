@@ -498,12 +498,6 @@ import { HarnessLifecycleRefusal } from './harness-lifecycle-codecs.js';
 import { applyControlHarnessLifecycle } from './harness-lifecycle-native.js';
 import { pendingPlanStagePath, prepareRetainedProductJson } from './immutable-content.js';
 import {
-  applyControlWriteReceiptActionInTx,
-  insertKernelRequest,
-  insertWorkspaceCommandRequestRowInTx,
-  recordWorkspaceDeletionReceiptInDb,
-} from './legacy-receipt-writes.js';
-import {
   applyAppMigrations,
   applyNativeScopeMigrations,
   applyServerOwnerJournal,
@@ -552,6 +546,12 @@ import {
 } from './nanohost-worker-binding.js';
 import { PrivateWorkspaceMessageSchema } from './private-workspace-codecs.js';
 import { applyControlPrivateWorkspaceInDb } from './private-workspace-native.js';
+import {
+  applyControlWriteReceiptActionInTx,
+  insertKernelRequest,
+  insertWorkspaceCommandRequestRowInTx,
+  recordWorkspaceDeletionReceiptInDb,
+} from './receipt-table-writes.js';
 import {
   applyResolvedAgentSetupInDb,
   type PreparedResolvedAgentSetup,
@@ -3283,7 +3283,6 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
         lanes.add(requireSchedulerExecutionAttempt(owner.scopeDb, request.input.attemptId).turnId);
       } else if (
         request.input.kind === 'containment-inspect' ||
-        request.input.kind === 'containment-intent' ||
         request.input.kind === 'containment-check' ||
         request.input.kind === 'containment-settle' ||
         request.input.kind === 'containment-cancel' ||
@@ -3293,10 +3292,6 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
         request.input.kind === 'containment-stop-outcome'
       ) {
         lanes.add('security-containment');
-        if (request.input.kind === 'containment-intent') {
-          lanes.add(request.input.lineage.turnId);
-          lanes.add(`session:${request.input.lineage.launchId}`);
-        }
       } else if (request.input.kind === 'image-abandon' || request.input.kind === 'image-result') {
         if (!owner.scopeDb) throw new ControlProductPreconditionError();
         lanes.add(readExecutionJournalRoot(owner.scopeDb, request.input.ref.execution).workId);
@@ -6106,7 +6101,7 @@ function flush(owner: OwnedDatabase): void {
           return refusal!;
         }
         enforceHostTenureInTxHelper(owner, sqlite, request, databases, withCurrentPeerRead);
-        const receiptOwnerKind: CoreWriteReceiptOwnerKind | null =
+        const ackOwnerKind: CoreWriteReceiptOwnerKind | null =
           isRefusalAudit || isPumpOutbox
             ? null
             : owner.serverOwner === 'nanohost'
@@ -6116,20 +6111,24 @@ function flush(owner: OwnedDatabase): void {
                 : owner.scopeDb?.scope === 'workspace'
                   ? 'workspace-idempotency-requests'
                   : null;
+        // SUP-W1-KEYLESS-NO-RECEIPT-1214: Keyless writes carry no original key and write no deciding receipt.
+        const writeReceiptOwnerKind: CoreWriteReceiptOwnerKind | null = v101.keyless
+          ? null
+          : ackOwnerKind;
         if (
-          receiptOwnerKind !== null &&
+          ackOwnerKind !== null &&
           !(isApplySync || isAdvanceWant) &&
           v101.acknowledgedReceipts &&
           v101.acknowledgedReceipts.length > 0
         ) {
           // R6 / RA08 / RA09: Piggyback caller ACK stamps inside the existing transaction BEFORE
           // maintenance or domain work runs (zero extra FULL transactions per ACK).
-          acknowledgeDecidingReceiptsInTx(sqlite, receiptOwnerKind, v101.acknowledgedReceipts);
+          acknowledgeDecidingReceiptsInTx(sqlite, ackOwnerKind, v101.acknowledgedReceipts);
         }
-        if (receiptOwnerKind !== null) {
+        if (writeReceiptOwnerKind !== null) {
           const existingReceipt = lookupDecidingReceiptInTx(
             sqlite,
-            receiptOwnerKind,
+            writeReceiptOwnerKind,
             v101.originalKey,
             v101.inputDigest
           );
@@ -6163,55 +6162,48 @@ function flush(owner: OwnedDatabase): void {
           }
         }
         const changesBefore =
-          (receiptOwnerKind !== null && (isApplySync || isAdvanceWant)) || isPumpOutbox
+          isApplySync || isAdvanceWant || isPumpOutbox
             ? (drizzle(sqlite).get<{ readonly c: number }>(sql`SELECT total_changes() AS c`)?.c ??
               0)
             : 0;
         const result = applyRequest(request.operation, owner, sqlite, request);
         if (!isControlWorkerReply(result)) throw new Error('Invalid database writer result.');
         structuredClone(result);
-        if (isPumpOutbox && result.status === 'ok') {
-          const changesAfter =
-            drizzle(sqlite).get<{ readonly c: number }>(sql`SELECT total_changes() AS c`)?.c ?? 0;
-          if (changesAfter > changesBefore) {
-            coreWriteCommittedInTx = true;
-          } else {
-            verifiedNoWriteInTx = true;
-          }
-        }
-        if (receiptOwnerKind !== null && result.status === 'ok') {
-          const changesAfter =
-            isApplySync || isAdvanceWant
-              ? (drizzle(sqlite).get<{ readonly c: number }>(sql`SELECT total_changes() AS c`)?.c ??
-                0)
-              : 1;
-          const hadChanges = isApplySync || isAdvanceWant ? changesAfter > changesBefore : true;
+        if (result.status === 'ok') {
+          const trackNoWrite = isApplySync || isAdvanceWant || isPumpOutbox;
+          const changesAfter = trackNoWrite
+            ? (drizzle(sqlite).get<{ readonly c: number }>(sql`SELECT total_changes() AS c`)?.c ??
+              0)
+            : 1;
+          const hadChanges = trackNoWrite ? changesAfter > changesBefore : true;
           if (!hadChanges) {
             verifiedNoWriteInTx = true;
-          }
-          if (hadChanges) {
+          } else {
             coreWriteCommittedInTx = true;
             if (
+              ackOwnerKind !== null &&
               (isApplySync || isAdvanceWant) &&
               v101.acknowledgedReceipts &&
               v101.acknowledgedReceipts.length > 0
             ) {
-              acknowledgeDecidingReceiptsInTx(sqlite, receiptOwnerKind, v101.acknowledgedReceipts);
+              acknowledgeDecidingReceiptsInTx(sqlite, ackOwnerKind, v101.acknowledgedReceipts);
             }
-            recordDecidingReceiptInTx(sqlite, {
-              ownerKind: receiptOwnerKind,
-              originalKey: v101.originalKey,
-              inputDigest: v101.inputDigest,
-              disposition: isAuditOnly ? 'audit-only-committed' : 'product-committed',
-              stages: [
-                ...v101.stages,
-                { stage: sqlStage, disposition: 'committed', originalKey: v101.originalKey },
-              ],
-              replayReply: result,
-              observedAt: new Date().toISOString(),
-              replayRetentionMs: DEFAULT_CORE_WRITE_RECEIPT_RETENTION_MS,
-            });
-            receiptInsertedInTx = true;
+            if (writeReceiptOwnerKind !== null) {
+              recordDecidingReceiptInTx(sqlite, {
+                ownerKind: writeReceiptOwnerKind,
+                originalKey: v101.originalKey,
+                inputDigest: v101.inputDigest,
+                disposition: isAuditOnly ? 'audit-only-committed' : 'product-committed',
+                stages: [
+                  ...v101.stages,
+                  { stage: sqlStage, disposition: 'committed', originalKey: v101.originalKey },
+                ],
+                replayReply: result,
+                observedAt: new Date().toISOString(),
+                replayRetentionMs: DEFAULT_CORE_WRITE_RECEIPT_RETENTION_MS,
+              });
+              receiptInsertedInTx = true;
+            }
           }
         }
         return result;
@@ -7685,6 +7677,7 @@ function receive(value: unknown, privateResultPort = false): void {
       portKind: envelope.portKind,
       crossPortOrder: envelope.crossPortOrder,
       originalKey: envelope.originalKey,
+      ...(envelope.keyless === true ? { keyless: true } : {}),
       inputDigest: envelope.inputDigest,
       expectedTenure: envelope.expectedTenure,
       deadline: envelope.deadline,

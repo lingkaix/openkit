@@ -38,11 +38,11 @@ import {
   ControlHarnessLifecycleInputSchema,
   HarnessLifecycleRefusal,
 } from './harness-lifecycle-codecs.js';
+import { matchesNanoHostCleanupInspection } from './nanohost-recovery-native.js';
 import {
   commitInSingleFileTransaction,
   recordDurableOriginalCommitInTransaction,
-} from './legacy-receipt-writes.js';
-import { matchesNanoHostCleanupInspection } from './nanohost-recovery-native.js';
+} from './receipt-table-writes.js';
 import {
   expireAllocatingSandboxesInTransaction,
   listEligibleSandboxDeleteRepeats,
