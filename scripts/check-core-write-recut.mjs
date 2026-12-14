@@ -136,7 +136,7 @@ const writeOwners = new Map([
   ['nanohost_transport_tokens', ['auth/nanohost-transport-native.ts']],
   ['nanohost_runtime_targets', ['runtime/nanohost-runtime-target-records.ts']],
 ]);
-// SUP-W1-RULEB-SCOPE-1214 (17:57Z). Direct driver/opener edges for W1.
+// SUP-W1-RULEB-SCOPE-1214 (17:59Z). Direct driver/opener edges for W1.
 // The broader read and backup graph is owned by validate-main-sync-apis.
 const sqlModules = new Set([...sqlOwners.values(), ...writeOwners.values()].flat());
 const w1Owners = new Set([
@@ -510,8 +510,11 @@ function check(input, mainModules = []) {
     if (w1Owners.has(path)) add('b', path, line, `b1 imports driver ${spec}`);
   }
   // One finding per SQL module, even when many Main modules import it.
-  const mixed = new Set(sqlModules);
-  for (const [path] of reads) if (fromWorker.has(path)) mixed.add(path);
+  // Mixed control_execution_steps readers belong to main-sync-io-1213.
+  // Main-only readers of those steps are covered by b3 below.
+  const mixed = new Set([...sqlOwners.values()].flat());
+  for (const [path, , table] of reads)
+    if (fromWorker.has(path) && table !== 'control_execution_steps') mixed.add(path);
   for (const path of mixed) {
     if (!fromMain.has(path)) continue;
     const callers = [...fromMain].filter((parent) => edges.get(parent)?.includes(path));
@@ -562,7 +565,7 @@ function examples() {
     ],
     [
       worker,
-      "import { lookupDecidingReceiptInTx as decide } from './core-write-receipts.js'; decide(); import './nanohost-desired-objects-native.js'; import '../runtime/mixed.js';",
+      "import { lookupDecidingReceiptInTx as decide } from './core-write-receipts.js'; decide(); import './nanohost-desired-objects-native.js'; import '../runtime/mixed.js'; import '../runtime/step-reader.js';",
     ],
     [
       receipt,
@@ -574,7 +577,8 @@ function examples() {
       "import * as transitions from './desired-object-decide.js'; export function applyNanoHostDesiredObjectsMutation(){ transitions.decideDesiredObjectTransition(); db.exec('DELETE FROM host_desired_objects'); }",
     ],
     ['runtime/worker-storage-bindings.ts', ''],
-    ['runtime/mixed.ts', "db.prepare('SELECT * FROM control_execution_steps')"],
+    ['runtime/mixed.ts', 'db.select().from(schema.hostDesiredObjects);'],
+    ['runtime/step-reader.ts', "db.prepare('SELECT * FROM control_execution_steps')"],
     ['storage/db.ts', "import Database from 'better-sqlite3';"],
     ['storage/bridge.ts', "export {openCoreReadDb as open} from './db.js';"],
     ['runtime/misc.test.ts', "import Database from 'better-sqlite3';"],
@@ -645,6 +649,7 @@ function examples() {
       'orm.select().from(schema.ordinary);',
     ],
     ['b', client, "import {open} from './db.js';", "import type {open} from './db.js';"],
+    ['b', main, "import './runtime/mixed.js';", "import './runtime/step-reader.js';"],
     ['b', main, "import './runtime/mixed.js';", "import type {X} from './runtime/mixed.js';"],
     ['b', main, "import './storage/core-write-receipts.js';", "import './storage/bridge.js';"],
     ['b', client, 'const db = await import("node:sqlite");', 'const db = await import("node:fs");'],
