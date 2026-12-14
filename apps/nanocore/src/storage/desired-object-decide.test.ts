@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { HostObjectStatus } from '@openkit/worker-protocol';
 import { describe, expect, it } from 'vitest';
@@ -808,4 +810,138 @@ describe('adjacent orders, rollback and ACK loss', () => {
       expect([...first.handoffsToStart, ...second.handoffsToStart]).toEqual([]);
     }
   );
+});
+
+// Host transitions describe physical state. Core projects them onto the lifetime
+// of the original claim. T17 can start release. Only its absent branch, T02/T05
+// or T20 can finish it. A failure report never replaces that proof.
+type Contract = {
+  standingKinds: Kind[];
+  runToCompletionKinds: Kind[];
+  wants: Row['want'][];
+  phases: HostObjectStatus['phase'][];
+  transitions: { id: string; from: string; guard: string; to: string }[];
+};
+type Residue = Extract<HostObjectStatus, { phase: 'failed' }>['residue'];
+
+function modelStatus(
+  kind: Kind,
+  phase: HostObjectStatus['phase'],
+  residue: Residue
+): HostObjectStatus {
+  const object = { id: ids[kind], kind };
+  switch (phase) {
+    case 'queued':
+      return { ...object, phase, waitsFor: [] };
+    case 'attempting':
+    case 'releasing':
+      return { ...object, phase, attempt: 1, step: phase, startedAtMs: 1, deadlineMs: 60_000 };
+    case 'running':
+      return { ...object, phase, attempt: 1, facts: {} };
+    case 'succeeded':
+      return { ...object, phase, attempt: 1, result: { digest: imageDigest } };
+    case 'failed':
+      return { ...object, phase, attempt: 1, cause: 'create failed', residue };
+    case 'unknown':
+      return { ...object, phase, attempt: 1, what: 'release', inspection: 'pending' };
+    case 'absent':
+      return { ...object, phase, proof: { kind: 'never_started' } };
+  }
+}
+
+it('T02/T05, T08–T10, T13–T21 keep physical release separate from a locked result', () => {
+  const contract: Contract = JSON.parse(
+    readFileSync(
+      new URL('../../../../docs/core/nanohost-object-contract.json', import.meta.url),
+      'utf8'
+    )
+  );
+  const edges = new Map(contract.transitions.map((t) => [t.id, t]));
+  const classes = [...contract.standingKinds, ...contract.runToCompletionKinds];
+  expect(classes.toSorted()).toEqual(kinds.toSorted());
+  expect(contract.wants).toEqual(['run', 'absent', 'forget']);
+  expect(edges.get('T02')).toMatchObject({ from: 'none', to: 'absent' });
+  expect(edges.get('T05')).toMatchObject({ from: 'queued', guard: 'never_started', to: 'absent' });
+  expect(edges.get('T08')?.guard).toContain('standing_kind');
+  expect(edges.get('T09')?.guard).toContain('run_to_completion');
+  expect(edges.get('T17')?.to.split('|')).toEqual(['releasing', 'absent']);
+  expect(edges.get('T18')?.guard).toBe('no_held_standing_claims');
+  const cleared = edges.get('T20');
+  expect(cleared).toMatchObject({ from: 'releasing', to: 'absent' });
+  // Cover every Host phase by a transition that can produce it.
+  const incoming = ['T01', 'T04', 'T08', 'T09', 'T10', 'T11', 'T13', 'T20'].map(
+    (id) => edges.get(id)?.to
+  );
+  expect(incoming).toEqual(contract.phases);
+  const mismatches: string[] = [];
+  for (const kind of classes) {
+    const standing = contract.standingKinds.includes(kind);
+    for (const want of contract.wants) {
+      for (const contactLevel of [0, 1, 2] as const) {
+        const forgotten = want === 'forget';
+        const active = stored(kind, {
+          want,
+          contactLevel,
+          ...(forgotten
+            ? {
+                obligations: [],
+                allocationState: 'none',
+                settledAt: createdAt,
+                forgottenAt: createdAt,
+                stepOutcome: { state: 'cancelled', reason: 'withdrawn', settledAt: createdAt },
+              }
+            : {}),
+        });
+        const withdrawal = decideDesiredObjectTransition(active, withdraw(kind));
+        const local = forgotten || contactLevel === 0;
+        const label = [kind, want, contactLevel].join('/');
+        expect(withdrawal.nextObject?.want, label).toBe(local ? 'forget' : 'absent');
+        if (!local || forgotten) expect(withdrawal.stepTransitions, label).toEqual([]);
+        else expectStep(withdrawal, kind, 'cancelled');
+
+        const afterWithdrawal = committedState(active, withdrawal);
+        if (!local) {
+          // T02/T05 require a post-Absent report before any observed attempt.
+          // A receipt-bound duty needs independent evidence even on that path.
+          const early = decideDesiredObjectTransition(
+            afterWithdrawal,
+            neverStarted(kind, withdrawal.nextRevision)
+          );
+          const canCancel = contactLevel === 1 && !duty(kind).receiptRequired;
+          expect(early.nextObject?.want, label).toBe(canCancel ? 'forget' : 'absent');
+          if (canCancel) expectStep(early, kind, 'cancelled');
+          else expect(early.stepTransitions, label).toEqual([]);
+        }
+
+        for (const residue of ['none', 'present', 'unknown'] as const) {
+          // T10 locks the create result. A later proof may release the physical
+          // claim without changing the failure. Vary the actual Host residue.
+          const failure = decideDesiredObjectTransition(
+            afterWithdrawal,
+            report(kind, modelStatus(kind, 'failed', residue), withdrawal.nextRevision, 21)
+          );
+          expect(failure.nextObject?.want, label).toBe(local ? 'forget' : 'absent');
+          if (!local) expect(failure.nextObject?.stepOutcome.state, label).toBe('failed');
+          const previous = committedState(afterWithdrawal, failure);
+          for (const phase of contract.phases) {
+            const exact = standing && phase === cleared?.to;
+            const event = exact
+              ? stop(sandbox, epoch)
+              : report(kind, modelStatus(kind, phase, residue));
+            const result = decideDesiredObjectTransition(previous, event);
+            const expected = local || exact ? 'forget' : 'absent';
+            if (
+              result.nextObject?.want !== expected ||
+              result.stepTransitions.length ||
+              result.waiterAnswers.length ||
+              !isDeepStrictEqual(result.nextObject?.stepOutcome, previous.existing?.stepOutcome)
+            ) {
+              mismatches.push([label, phase, residue, expected, result.nextObject?.want].join('/'));
+            }
+          }
+        }
+      }
+    }
+  }
+  expect(mismatches).toEqual([]);
 });
