@@ -34,6 +34,7 @@ const k8Tables = {
     'idempotency_requests',
     'openkit_access_tokens',
     'permission_decisions',
+    'receipt_prune_horizon',
     'scheduler_admission_entries',
     'scheduler_execution_attempts',
     'server_settings',
@@ -56,6 +57,7 @@ const k8Tables = {
     'nanohost_physical_epochs',
     'nanohost_runtime_targets',
     'nanohost_transport_tokens',
+    'receipt_prune_horizon',
     'sandbox_participants', // U2 rc2 exact participant claim.
     'sandbox_runtime_records',
     'worker_backend_sessions',
@@ -168,8 +170,9 @@ function expectK8AttemptSchema(sqlite: Database.Database): void {
 }
 
 // NanoHost baseline reviewed against P03/P2/L0 and the frozen V7/V8 Host-store pin; harness_handles cut per SUP-AS-REVIEW-1212 F3. Re-signed after moving backend-neutral FORMAT-01/02/03 host_desired_* tables into core.sqlite per ENG-REFRAME-AS-RECOMMENDED-1213.
+// W1-U3 S3a adds ACK, expiry, sequence and the one-row prune horizon (oracle ruling 4).
 const signedNanoHostBaselineHash =
-  '5b6380522aea8e9133799245a90dcd94cf04c2aaa24f168f67c94c388259ede0';
+  'b9ea86aac631a237b9d5b1759d9d53972410ae73043f846d90b49a91d0a343b3';
 
 describe('K8 exact Core and NanoHost schema', () => {
   it.each(['core', 'extensions/nanohost'] as const)('applies the signed %s journal', (scope) => {

@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { allocateEntityId } from '@openkit/protocol';
 import type { HostSandboxObjectSpec } from '@openkit/worker-protocol';
@@ -11,10 +12,14 @@ import {
   finalizeSchedulerExecutionAttemptInput,
 } from '../runtime/execution-attempt-records.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
+import { createDemoStore, DEMO_WORKSPACE_ID as workspaceId } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
-import { getControlStoreWorkerClient } from './control-store-worker-client.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from './control-store-worker-client.js';
 import type { OpeningGeneration } from './core-write-lifecycle.js';
 import { type CoreWriteEntryObservation, observeCoreWriteEntry } from './core-write-test-points.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
@@ -24,8 +29,12 @@ import {
   arm,
   journal,
   observe,
+  watchDecision,
   within,
 } from './core-write-witness-journal.fixture.js';
+import { openCoreDb } from './db.js';
+import { createTargetPublicationBarrier } from './nanohost-transport-owner.js';
+import { nativeProductScope } from './workspace-file-records.js';
 
 function observeEntries() {
   const events: CoreWriteEntryObservation[] = [];
@@ -352,7 +361,7 @@ it('RA15 concurrent retries of one Turn Sandbox allocation have one receipt dige
   const first = submit();
   let second: ReturnType<typeof submit>;
   try {
-    // Hold the writer until both callers have read the absent object and entered the journal.
+    // Hold the writer until both callers have entered the journal.
     await vi.waitFor(() => expect(journalEntry).toHaveBeenCalledTimes(1), { timeout: 4000 });
     await delay(10);
     second = submit();
@@ -464,3 +473,485 @@ it('RA26 checkpoint cannot invoke an accessor on a nested caller stage permit', 
   await observe(client.checkpoint(f.database, options));
   expect(reads).toBe(0);
 });
+
+async function closeSetup() {
+  const context = await setup();
+  const { client, h } = context;
+  const publicationBarrier = createTargetPublicationBarrier({
+    revokeConnectionCommands: (id) => client.revokeConnectionCommands(id),
+  });
+  const result = await client.bindAdmittedNanoHostOwnerV2({
+    dataRoot: h.core.dataRoot,
+    publicationBarrier,
+  });
+  if (result.state !== 'ready') throw new Error('Expected ready Native opening');
+  return { ...context, publicationBarrier, native: result.value };
+}
+
+it('RA04 a stale session occurrence cannot close the current generation', async () => {
+  const { h, f, native, publicationBarrier } = await closeSetup();
+  expect(await h.allocate()).toMatchObject({ state: 'ready' });
+  expect(await h.ready(2)).toMatchObject({ state: 'ready' });
+  const expectedTenure = { ...f.admission('gen2').options.expectedTenure, connectionGeneration: 2 };
+  publicationBarrier.registerActiveConnection(expectedTenure);
+  expect(h.target()).toMatchObject({ ready: true, connectionGeneration: 2 });
+  const result = await native.submitTargetClose({
+    targetId,
+    expectedTenure,
+    deadline: deadlineFromTimeoutMs(5000),
+    closeIdentity: {
+      entry: 'session-close',
+      originalOccurrenceKey: `session-close:${targetId}:1:${randomUUID()}`,
+      closedGeneration: 2,
+      observedAuthorityGeneration: null,
+    },
+  });
+  expect({ ok: result.ok, current: h.target()?.ready }).toEqual({ ok: false, current: true });
+});
+
+it('RA05 a revoked waiting backup barrier cannot acquire a hold on release', async () => {
+  const { f, client } = await setup();
+  const release = await f.pause();
+  const caller = new AbortController();
+  const pending = observe(client.pauseForDataRootBackup(f.database, { signal: caller.signal }));
+  caller.abort();
+  release();
+  const result = await within(pending);
+  if (result.ok) result.value();
+  expect(caller.signal.aborted).toBe(true);
+  expect(result).toMatchObject({ ok: false, error: { commit: 'not-committed' } });
+  (await within(f.pause()))();
+});
+
+it('RA12 a command minted by a retired client cannot run on a later opening with a reused generation', async () => {
+  const { h, f } = await setup();
+  const start = async () => {
+    await shutdownControlStoreWorkerClient();
+    const c = getControlStoreWorkerClient();
+    await c.runtimePolicyPublication(h.core, { kind: 'inspect' });
+    return c;
+  };
+  const old = await start();
+  const owner = old.getOpeningRef(f.database)!;
+  // PriorCommand rules out shipping a frozen command to another client.
+  // Retain the original public operation with its original receiver instead.
+  const write = old.write.bind(
+    old,
+    f.database,
+    [{ mode: 'run', sql: 'CREATE TABLE stale_owner(n INTEGER)', parameters: [] }],
+    undefined,
+    { originalKey: { kind: 'receipt', scope: f.database, key: 'old-opening' } }
+  );
+  const current = await start();
+  expect(current).not.toBe(old);
+  expect(current.getOpeningRef(f.database)?.openingGeneration).toBe(owner.openingGeneration);
+  const result = await observe(write());
+  const rows = h.core.sqlite
+    .prepare("SELECT count(*) FROM sqlite_schema WHERE name='stale_owner'")
+    .pluck()
+    .get();
+  expect({ ok: result.ok, rows }).toEqual({ ok: false, rows: 0 });
+});
+
+it('RA16 a worker stalled before the deciding CAS stays supervised after expiry', async () => {
+  const { f } = await setup();
+  const wire = f.observePosts();
+  const id = 'expired-before-cas';
+  const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target(id)));
+  const pending = f.submit(id, undefined, 800);
+  try {
+    await within(pause.reached);
+    const writer = wire.writer(id);
+    expect(await pending).toMatchObject({ ok: false, error: { commit: 'not-committed' } });
+    await vi.waitFor(() => expect(writer.threadId).toBe(-1), { timeout: 3500 });
+  } finally {
+    pause.release();
+    pause.disarm();
+  }
+}, 10000);
+
+it('RA19 an active connection cannot be closed by a different connection in the same generation', async () => {
+  const { h, f, publicationBarrier, native } = await closeSetup();
+  const current = f.admission('active').options.expectedTenure;
+  publicationBarrier.registerActiveConnection(current);
+  const different = { ...current, connectionId: randomUUID() };
+  expect(publicationBarrier.isOriginalConnectionCurrent(different)).toBe(false);
+  const result = await native.submitTargetClose({
+    targetId,
+    expectedTenure: different,
+    deadline: deadlineFromTimeoutMs(5000),
+    closeIdentity: {
+      entry: 'session-close',
+      originalOccurrenceKey: `session-close:${targetId}:1:${different.connectionId}`,
+      closedGeneration: 1,
+      observedAuthorityGeneration: null,
+    },
+  });
+  expect({ ok: result.ok, current: h.target()?.ready }).toEqual({ ok: false, current: true });
+});
+
+it('RA21 a root waiter cannot prevent a capture on a different database', async () => {
+  const { client, h, f } = await setup();
+  const dataRoot = join(h.core.dataRoot, 'other-capture');
+  await createDemoStore({ dataRoot, knowledge: [] });
+  const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
+  const database = `workspace:${scope.path}`;
+  await client.open({
+    database,
+    path: scope.path,
+    dataRoot,
+    create: false,
+    initialize: 'workspace',
+    productOwner: scope.owner,
+    contentMount: scope.contentMount,
+  });
+  const release = await f.pause();
+  const caller = new AbortController();
+  const before = client.tryPauseForWorkspaceCapture(database);
+  expect(before).not.toBeNull();
+  (await before!)();
+  // The backup adapter releases posting and ends capture reads separately.
+  await client.finishCaptureReads(database);
+  const root = observe(
+    client.pauseForDataRootBackup(undefined, {
+      signal: caller.signal,
+      deadline: deadlineFromTimeoutMs(5000),
+    })
+  );
+  try {
+    const capture = client.tryPauseForWorkspaceCapture(database, undefined, {
+      deadline: deadlineFromTimeoutMs(1000),
+    });
+    if (capture) (await capture)();
+    expect(capture).not.toBeNull();
+  } finally {
+    caller.abort();
+    await client.finishCaptureReads(database);
+    release();
+    const result = await root;
+    if (result.ok) result.value();
+  }
+});
+
+it('RA23 revoking a close during drain leaves the original opening usable', async () => {
+  const { client, f, owner } = await setup();
+  const caller = new AbortController();
+  const pending = observe(
+    client.close(f.database, undefined, undefined, { signal: caller.signal })
+  );
+  caller.abort();
+  expect(caller.signal.aborted).toBe(true);
+  const result = await pending;
+  expect(result).toMatchObject({ ok: false, error: { commit: 'not-committed' } });
+  const followup = await f.submit('after-revoked-close');
+  expect({
+    ok: result.ok,
+    followup: followup.ok,
+    original: client.getOpeningRef(f.database)?.openingGeneration,
+  }).toEqual({ ok: false, followup: true, original: owner.openingGeneration });
+}, 15000);
+
+it('RA24 reusing a pause token on another database cannot lose the original hold', async () => {
+  const { client, f, h } = await setup();
+  const dataRoot = join(h.core.dataRoot, 'another');
+  const core = openCoreDb(dataRoot);
+  try {
+    const scope = nativeProductScope(dataRoot, { kind: 'server' });
+    const otherKey = `core:${scope.path}`;
+    await client.open({
+      database: otherKey,
+      path: scope.path,
+      dataRoot,
+      create: false,
+      initialize: 'core',
+      productOwner: scope.owner,
+      contentMount: scope.contentMount,
+    });
+    // PauseId excludes caller-selected tokens. Reusing the first release
+    // capability must not resume the database held by the other capability.
+    const release = await f.pause();
+    try {
+      const second = await within(client.pauseForDataRootBackup(otherKey));
+      try {
+        release();
+        release();
+        expect((await within(f.submit('first-resumed'))).ok).toBe(true);
+        const blocked = await observe(
+          client.pauseForDataRootBackup(otherKey, {
+            deadline: deadlineFromTimeoutMs(200),
+          })
+        );
+        if (blocked.ok) blocked.value();
+        expect(blocked).toMatchObject({ ok: false, error: { commit: 'not-committed' } });
+      } finally {
+        second();
+      }
+    } finally {
+      release();
+    }
+    (await within(client.pauseForDataRootBackup(otherKey)))();
+  } finally {
+    core.sqlite.close();
+  }
+}, 10000);
+
+it('RA08 maintenance cannot discard a receipt whose original ACK was lost', async () => {
+  const { client, f, h, originalKey, insert, count, posts } = await sqlSetup();
+  const kill = arm((s) =>
+    s.armKillAfterCommitBeforeReply({
+      databaseKey: f.database,
+      operation: 'write',
+      originalKey,
+    })
+  );
+  try {
+    const pending = observe(insert());
+    const ended = await within(kill.killed);
+    expect(await pending).toMatchObject({ ok: false, error: { commit: 'unknown' } });
+    expect(posts()).toHaveLength(1);
+    const cmd = posts()[0]!;
+    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
+    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+      timeout: 5000,
+    });
+    expect(count()).toBe(1);
+    const receiptCount = () =>
+      h.core.sqlite
+        .prepare("SELECT count(*) FROM idempotency_requests WHERE request_id='replay-probe'")
+        .pluck()
+        .get();
+    expect(receiptCount()).toBe(1);
+    expect(
+      h.core.sqlite
+        .prepare(
+          "SELECT acknowledged_at,expires_at FROM idempotency_requests WHERE request_id='replay-probe'"
+        )
+        .get()
+    ).toEqual({ acknowledged_at: null, expires_at: null });
+    await client.transition(f.database, {
+      kind: 'command-receipt',
+      stage: 'maintenance',
+      scope: { coreId: 'server' },
+      referenceTime: new Date(Date.now() + 90 * 86400000).toISOString(),
+    });
+    const evidence = await client.reconciler.readbackByOriginalKey({
+      databaseKey: f.database,
+      originalKey: cmd.originalKey,
+      inputDigest: cmd.inputDigest,
+    });
+    expect({ rows: count(), receipts: receiptCount(), evidence: evidence.kind }).toEqual({
+      rows: 1,
+      receipts: 1,
+      evidence: 'committed',
+    });
+  } finally {
+    kill.disarm();
+  }
+});
+
+it('RA09 a maintenance-pruned acknowledged SQL write is not proof of non-commit', async () => {
+  const { client, f, h, insert, count, posts } = await sqlSetup();
+  expect((await insert()).disposition).toBe('committed');
+  expect(posts()).toHaveLength(1);
+  const cmd = posts()[0]!;
+  const rows = () =>
+    h.core.sqlite
+      .prepare("SELECT count(*) FROM idempotency_requests WHERE request_id='replay-probe'")
+      .pluck()
+      .get();
+  expect(rows()).toBe(1);
+  await client.transition(f.database, {
+    kind: 'command-receipt',
+    stage: 'maintenance',
+    scope: { coreId: 'server' },
+    referenceTime: new Date(Date.now() + 90 * 86400000).toISOString(),
+  });
+  expect.soft(rows()).toBe(0);
+  expect
+    .soft(
+      h.core.sqlite
+        .prepare('SELECT count(*) FROM receipt_prune_horizon WHERE prune_generation>0')
+        .pluck()
+        .get()
+    )
+    .toBe(1);
+  const kill = arm((s) => s.armKillAfterCommitBeforeReply(f.target('later')));
+  try {
+    const pending = f.submit('later');
+    const ended = await within(kill.killed);
+    await pending;
+    await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
+    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+      timeout: 5000,
+    });
+    const evidence = await client.reconciler.readbackByOriginalKey({
+      databaseKey: f.database,
+      originalKey: cmd.originalKey,
+      inputDigest: cmd.inputDigest,
+    });
+    expect({ rows: count(), evidence: evidence.kind }).toEqual({
+      rows: 1,
+      evidence: 'still-unknown',
+    });
+    expect(evidence).toMatchObject({ kind: 'still-unknown', reason: 'pruned-history' });
+  } finally {
+    kill.disarm();
+  }
+});
+
+it('RA22 a withheld ACK cannot be reconciled while the original attempt is still pending', async () => {
+  const { f, client } = await setup();
+  const wire = f.observePosts();
+  const id = 'before-deadline';
+  const loss = arm((s) => s.armDropReplyKeepWorkerAlive(f.target(id)));
+  const pending = f.submit(id, undefined, 10000);
+  try {
+    await within(loss.dropped);
+    expect(wire.posted(id)).toHaveLength(1);
+    const evidence = await client.reconciler.readbackByOriginalKey({
+      databaseKey: f.database,
+      originalKey: f.target(id).originalKey,
+      inputDigest: wire.posted(id)[0]!.inputDigest,
+    });
+    expect(wire.writer(id).threadId).toBeGreaterThan(0);
+    expect(evidence.kind).toBe('still-unknown');
+  } finally {
+    loss.deliverLateReply();
+    await within(pending);
+    loss.disarm();
+  }
+}, 15000);
+
+it('receipt/readback matrix uses the original attempt, receipt and connection tenure', async () => {
+  const { f, client, publicationBarrier } = await closeSetup();
+  const saved = 'model-saved';
+  const rolledBack = 'model-rolled-back';
+  const tenure = f.admission(saved).options.expectedTenure;
+  publicationBarrier.registerActiveConnection(tenure);
+  const wire = observeEntries();
+  // Capture the actual digest. Only the conflict column uses a different input.
+  async function check(id: string, live: boolean, expected: readonly [string, string]) {
+    expect(publicationBarrier.isOriginalConnectionCurrent(tenure)).toBe(live);
+    const posts = wire.events.filter(
+      (e) => e.kind === 'post' && e.databaseKey === f.database && e.originalKey.key === id
+    );
+    expect(posts).toHaveLength(1);
+    const { originalKey, inputDigest } = posts[0]!;
+    const other = inputDigest.replace(/[a-f0-9]$/, (c) => (c === 'a' ? 'b' : 'a'));
+    expect(other).not.toBe(inputDigest);
+    const kinds = [];
+    for (const digest of [inputDigest, other]) {
+      const evidence = await client.reconciler.readbackByOriginalKey({
+        databaseKey: f.database,
+        originalKey,
+        inputDigest: digest,
+      });
+      kinds.push(evidence.kind);
+    }
+    expect.soft(kinds, id + ' / live=' + live).toEqual(expected);
+  }
+  const pending = ['still-unknown', 'still-unknown'] as const;
+  const committed = ['committed', 'input-conflict'] as const;
+  const drop = arm((s) => s.armDropReplyKeepWorkerAlive(f.target(saved)));
+  const write = f.submit(saved, undefined, 12000);
+  try {
+    await within(drop.dropped);
+    expect(f.object(saved)?.want).toBe('run');
+    await check(saved, true, pending);
+  } finally {
+    drop.deliverLateReply();
+    await within(write);
+    drop.disarm();
+  }
+  expect((await write).ok).toBe(true);
+  await check(saved, true, committed);
+
+  const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target(rolledBack)));
+  const verifyJournal = watchDecision(f.database, 'core-journal');
+  const revoked = f.submit(rolledBack, undefined, 12000);
+  try {
+    await within(pause.reached);
+    await check(rolledBack, true, pending);
+    publicationBarrier.revokeSessionSynchronously(tenure, {
+      entry: 'session-close',
+      originalOccurrenceKey: randomUUID(),
+      closedGeneration: 1,
+      observedAuthorityGeneration: null,
+    });
+  } finally {
+    pause.release();
+    pause.disarm();
+    await within(revoked);
+  }
+  expect((await revoked).ok).toBe(false);
+  expect(f.object(rolledBack)).toBeNull();
+  await check(saved, false, committed);
+
+  const journalPost = wire.posted(rolledBack)[0];
+  if (journalPost?.kind !== 'post') throw new Error('missing journal post');
+  await verifyJournal(journalPost.attemptId);
+  const absent = ['proved-not-committed', 'still-unknown'] as const;
+  await check(rolledBack, false, absent);
+
+  // An unpruned SQL operation has no target revision or retained domain row.
+  const sqlKey = { kind: 'receipt' as const, scope: f.database, key: 'model-abort' };
+  const beforeCommit = arm((s) =>
+    s.pauseWorkerAt('before-deciding-cas', {
+      databaseKey: f.database,
+      operation: 'write',
+      originalKey: sqlKey,
+    })
+  );
+  const caller = new AbortController();
+  const verifySql = watchDecision(f.database, 'write');
+  const sql = observe(
+    client.write(
+      f.database,
+      [{ mode: 'run', sql: 'CREATE TABLE model_abort (n INTEGER)', parameters: [] }],
+      undefined,
+      { originalKey: sqlKey, signal: caller.signal }
+    )
+  );
+  try {
+    await within(beforeCommit.reached);
+    caller.abort();
+  } finally {
+    beforeCommit.release();
+    beforeCommit.disarm();
+    await within(sql);
+  }
+  expect(await sql).toMatchObject({ ok: false, error: { commit: 'not-committed' } });
+  const sqlPost = wire.events.find((e) => e.kind === 'post' && e.originalKey.key === sqlKey.key);
+  if (sqlPost?.kind !== 'post') throw new Error('missing SQL post');
+  await verifySql(sqlPost.attemptId);
+  await check(sqlKey.key, false, absent);
+
+  // End the original writer without issuing another request under the revoked tenure.
+  const originalKey = { kind: 'receipt' as const, scope: f.database, key: 'model-exit' };
+  const kill = arm((s) =>
+    s.armKillAfterCommitBeforeReply({ databaseKey: f.database, operation: 'write', originalKey })
+  );
+  const ending = observe(
+    client.write(
+      f.database,
+      [{ mode: 'run', sql: 'CREATE TABLE model_exit (n INTEGER)', parameters: [] }],
+      undefined,
+      { originalKey }
+    )
+  );
+  try {
+    const { hostIncarnation } = await within(kill.killed);
+    await within(ending);
+    await client.reconciler.awaitWorkerExit(hostIncarnation);
+    await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+      timeout: 5000,
+    });
+    await check(saved, false, committed);
+    // Only the original digest binds this missing receipt to the writer that ended.
+    await check(sqlKey.key, false, absent);
+    await check(rolledBack, false, absent);
+  } finally {
+    kill.disarm();
+    await ending;
+  }
+}, 20000);

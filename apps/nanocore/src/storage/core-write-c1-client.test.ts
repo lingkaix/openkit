@@ -299,6 +299,31 @@ describe('Core Write Re-Cut Lane C1 (Main client, reconciler, and test seams)', 
     expect(auditedOutcome.outcomeClass).not.toBe('temporary');
   });
 
+  it('A10 + A3 rejects an expired follow-up deadline before posting the journal write', async () => {
+    const f = journal(await host());
+    const client = getControlStoreWorkerClient();
+    const posts: string[] = [];
+    const stop = observeCoreWriteEntry((event) => {
+      if (event.kind === 'post' && event.databaseKey === f.database)
+        posts.push(event.originalKey.key);
+    });
+    try {
+      const { input, options } = f.admission('expired-parent');
+      await expect(
+        client.coreJournal(f.database, input, {
+          ...options,
+          deadline: deadlineFromTimeoutMs(0),
+        })
+      ).rejects.toMatchObject({ code: 'busy', commit: 'not-committed' });
+      expect(f.object('expired-parent')).toBeNull();
+      expect((await f.submit('live-parent')).ok).toBe(true);
+      expect(posts).toContain('live-parent');
+      expect(posts).not.toContain('expired-parent');
+    } finally {
+      stop();
+    }
+  });
+
   it('binds resume to the owned pause and revokes the live operation before publication', async () => {
     const h = await host();
     const dataRoot = h.core.dataRoot;

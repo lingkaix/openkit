@@ -17,7 +17,10 @@ import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { CONTROL_WORKER_VERSION } from './control-store-worker-protocol.js';
 import { type CommandFinalAck, createCommandDecisionCell } from './core-write-decision-word.js';
 import type { OpeningGeneration } from './core-write-lifecycle.js';
-import { observeCoreWriteDecisionTransitions } from './core-write-test-points.js';
+import {
+  isFrozenPayloadRetained,
+  observeCoreWriteDecisionTransitions,
+} from './core-write-test-points.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { host, inventory, targetId } from './core-write-witness-host.fixture.js';
 import {
@@ -25,6 +28,7 @@ import {
   journal,
   observe,
   watchDecision,
+  whilePayloadIsLive,
   within,
 } from './core-write-witness-journal.fixture.js';
 import { openCoreDb, openWorkspaceReadDb, serverStoragePath } from './db.js';
@@ -528,11 +532,13 @@ it('A18 settled commands release their payloads after close', async () => {
   async function write(index: number) {
     const { input, options } = f.admission(`settled-${index}`);
     const weak = new WeakRef(input);
-    const { result } = await client.coreJournalClassified(f.database, input, options);
+    const { result } = await whilePayloadIsLive(f, options.originalKey.key, () =>
+      client.coreJournalClassified(f.database, input, options)
+    );
     if (!result.ok) throw new Error('unexpected refusal');
-    return weak;
+    return { weak, key: options.originalKey };
   }
-  const refs: WeakRef<object>[] = [];
+  const refs = [];
   for (let i = 0; i < 12; i++) refs.push(await write(i));
   await client.close(f.database);
   // A collectible control distinguishes retention by the client from a skipped GC cycle.
@@ -546,7 +552,8 @@ it('A18 settled commands release their payloads after close', async () => {
     session.disconnect();
   }
   expect(witness.deref()).toBeUndefined();
-  expect(refs.filter((r) => r.deref() !== undefined).length).toBe(0);
+  expect(refs.filter((r) => r.weak.deref() !== undefined).length).toBe(0);
+  expect(refs.filter((r) => isFrozenPayloadRetained(r.key))).toHaveLength(0);
 }, 15000);
 
 it('A19 a first tenant commit cannot authorize a second transaction after expiry', async () => {

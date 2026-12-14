@@ -9,6 +9,7 @@ import { isCoreWriteWireCommandEnvelope } from './core-write-ports.js';
 import type { HostTenureBinding } from './core-write-tenure.js';
 import {
   type CoreWriteDecisionTransitionEvent,
+  isFrozenPayloadRetained,
   observeCoreWriteDecisionTransitions,
 } from './core-write-test-points.js';
 import {
@@ -171,6 +172,27 @@ export function journal(
   }
   const pause = () => client.pauseForDataRootBackup(database);
   return { pause, database, target, admission, submit, lock, observePosts, object: f.object };
+}
+
+// A false value after GC is evidence only if the same key was live before settlement.
+export async function whilePayloadIsLive<T>(
+  f: ReturnType<typeof journal>,
+  key: string,
+  write: () => Promise<T>
+) {
+  const target = f.target(key);
+  const pause = arm((s) => s.pauseWorkerAt('before-dequeue', target));
+  const pending = observe(write());
+  try {
+    await within(pause.reached);
+    expect(isFrozenPayloadRetained(target.originalKey)).toBe(true);
+  } finally {
+    pause.release();
+    pause.disarm();
+  }
+  const result = await within(pending);
+  if (!result.ok) throw result.error;
+  return result.value;
 }
 
 /** Observe a single owner-issued attempt. The worker may finish after the caller returns. */

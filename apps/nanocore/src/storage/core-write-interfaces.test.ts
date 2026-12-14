@@ -272,7 +272,7 @@ describe('core-write C0 shared interfaces (R1 + R2 + R3 A1-A17)', () => {
     expect(followup.continuation?.parentOriginalKey).toEqual(baseOriginalKey);
   });
 
-  it('A10 + A3: produces collision-free digests and rejects expired parent deadlines', () => {
+  it('A10 + A3: produces collision-free digests and preserves expired parent deadlines for admission', () => {
     const deadline = deadlineFromTimeoutMs(5_000);
     const bytesCmd = freezeCoreWriteCommand({
       family: 'core-journal',
@@ -315,24 +315,25 @@ describe('core-write C0 shared interfaces (R1 + R2 + R3 A1-A17)', () => {
     expect(bigintCmd.inputDigest).not.toBe(fakeBigintObjCmd.inputDigest);
 
     const expiredParent = deadlineFromTimeoutMs(0, (nowMonotonicMs() - 10) as MonotonicMs);
-    expect(() =>
-      freezeCoreWriteCommand({
-        family: 'core-journal',
-        operation: 'core-journal',
-        commandId: 24,
-        owner: baseOwner,
-        originalKey: baseOriginalKey,
-        deadline: deadlineFromTimeoutMs(8_000),
-        continuation: {
-          parentCommandId: 23,
-          parentOriginalKey: baseOriginalKey,
-          dependsOnStage: 'outer-core-sql',
-          parentDeadline: expiredParent,
-          slotKind: 'followup-submission',
-        },
-        payload: { step: 2 },
-      })
-    ).toThrow(CoreWriteEntryError);
+    const followup = freezeCoreWriteCommand({
+      family: 'core-journal',
+      operation: 'core-journal',
+      commandId: 24,
+      owner: baseOwner,
+      originalKey: baseOriginalKey,
+      deadline: deadlineFromTimeoutMs(8_000),
+      continuation: {
+        parentCommandId: 23,
+        parentOriginalKey: baseOriginalKey,
+        dependsOnStage: 'outer-core-sql',
+        parentDeadline: expiredParent,
+        slotKind: 'followup-submission',
+      },
+      payload: { step: 2 },
+    });
+    // C1 exercises the live rejection through coreJournal.
+    expect(followup.deadline.deadlineMs).toBe(expiredParent.deadlineMs);
+    expect(hasRemainingTime(followup.deadline, nowMonotonicMs())).toBe(false);
   });
 
   it('A7 + A6 + C2a #2: handles unsigned 60-bit high generations, multi-stage revoke windows, and restricts OPEN/REVOKED seal to NOT_COMMITTED only', () => {
