@@ -1058,6 +1058,25 @@ impl HostControl {
         actions
     }
 
+    /// Returns `(object_id, spec)` for every Sandbox currently in `StopQueued` (H-P6).
+    pub(crate) fn queued_sandbox_stops(&self) -> Vec<(String, Value)> {
+        self.kernel.queued_sandbox_stops()
+    }
+
+    /// Admits an already-settled Stop replay from `StopQueued` directly into `StopRunning`
+    /// without waiting for ordinary `exec:aggregate` capacity (H-P6).
+    pub(crate) fn admit_settled_stop_replay(
+        &mut self,
+        id: &str,
+        now: Instant,
+    ) -> Vec<ControlAction> {
+        let now_ms = self.clock_ms_for(now);
+        let kernel_actions = self.kernel.admit_settled_stop_replay(id, now_ms);
+        let mut actions = Vec::new();
+        self.translate_kernel_actions(kernel_actions, now, &mut actions);
+        actions
+    }
+
     /// Expires any `queued` (`want == Run`, never started) object whose admission deadline has
     /// elapsed (`T24`, Delta 1 D12). Single authority lives in `HostKernel`.
     pub(crate) fn expire_queued_deadlines(&mut self, now: Instant) -> usize {

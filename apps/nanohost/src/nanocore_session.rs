@@ -1533,17 +1533,52 @@ fn format_h2_driver_close(result: &Result<(), h2::Error>) -> String {
     )
 }
 
-/// Runs one authenticated outbound HTTP/2 connection to NanoCore.
-///
-/// # Errors
-///
-/// Invokes the caller-owned readiness gate after admission and immediately before publication.
-/// The caller's absolute startup deadline includes time already used by connection setup.
-/// Optional operator observation uses that exact admission only after the complete ACK;
-/// physical close, cancellation and return clear it without changing runtime authority.
-///
-/// Returns one bounded closed classification when the fixed session cannot continue.
-pub async fn run_outer_session<IO, R, D, F>(
+/// Active authenticated HTTP/2 outer session returned after handshake, admission, and readiness
+/// acknowledgement so the resident control driver can remain independent of I/O waits (H-P6).
+pub struct EstablishedOuterSession {
+    pub generation: u64,
+    pub sender: h2::client::SendRequest<Bytes>,
+    _admission_request: h2::SendStream<Bytes>,
+    _admission_response: h2::RecvStream,
+    _inspection_lifetime: Option<crate::live_inspection::ConnectionObservation>,
+    connection: tokio::task::JoinHandle<Result<(), h2::Error>>,
+}
+
+impl EstablishedOuterSession {
+    /// Awaits physical HTTP/2 connection closure and classifies it as a reconnectable loss.
+    pub async fn wait_closed(&mut self) -> OuterSessionFailure {
+        if let Err(error) = (&mut self.connection).await {
+            let outcome = if error.is_cancelled() {
+                "cancelled"
+            } else if error.is_panic() {
+                "panicked"
+            } else {
+                "unknown"
+            };
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "nanohost physical connection ended: source=driver_task outcome={outcome} initiator=local reason=none io=none"
+            );
+        }
+        OuterSessionFailure::reconnect(
+            OuterSessionStage::Connect,
+            OuterSessionOperation::None,
+            None,
+            "outer-session physical connection closed",
+            Some(self.generation),
+        )
+    }
+}
+
+impl Drop for EstablishedOuterSession {
+    fn drop(&mut self) {
+        self.connection.abort();
+    }
+}
+
+/// Completes HTTP/2 handshake, admission, and readiness acknowledgement without borrowing the
+/// caller's control loop, returning an `EstablishedOuterSession` (H-P6).
+pub async fn establish_outer_session<IO, R>(
     io: IO,
     authority: &str,
     context: &CredentialSelectionContext,
@@ -1556,13 +1591,10 @@ pub async fn run_outer_session<IO, R, D, F>(
         Option<Arc<crate::live_inspection::InspectionState>>,
         R,
     ),
-    dispatch: D,
-) -> Result<u64, OuterSessionFailure>
+) -> Result<EstablishedOuterSession, OuterSessionFailure>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     R: FnOnce() -> Result<Option<tokio::time::Instant>, OuterSessionFailure>,
-    D: FnOnce(u64, h2::client::SendRequest<Bytes>) -> F,
-    F: Future<Output = Result<(), OuterSessionFailure>>,
 {
     let (physical_epoch, receipt_store_id, startup_deadline, inspection, readiness_gate) =
         readiness;
@@ -2067,18 +2099,13 @@ where
             );
         }
         let _ = startup_ready.send(());
-        dispatch(connection_generation, sender)
-            .await
-            .map_err(|mut failure| {
-                if reconnect_after.is_some()
-                    && failure.disposition == OuterSessionDisposition::Reconnect
-                    && failure.reason == FIRST_EFFECT_POLL_RESPONSE_LOST
-                {
-                    failure.disposition = OuterSessionDisposition::Terminal;
-                }
-                failure.with_reconnect_after(Some(connection_generation))
-            })?;
-        Ok(connection_generation)
+        Ok((
+            connection_generation,
+            sender,
+            _admission_request,
+            _admission_response,
+            _inspection_lifetime,
+        ))
     };
     let lost_inspection = inspection.clone();
     let mut connection = crate::attempt_runtime::spawn_epoch_standing_task(
@@ -2105,16 +2132,25 @@ where
             std::future::pending::<()>().await;
         }
     };
-    tokio::select! {
+    let (
+        generation,
+        sender,
+        admission_request,
+        admission_response,
+        inspection_lifetime,
+    ) = tokio::select! {
         biased;
-        result = &mut exchange => {
-            connection.abort();
-            result
+        result = &mut exchange => match result {
+            Ok(established) => established,
+            Err(err) => {
+                connection.abort();
+                return Err(err);
+            }
         },
         () = startup_timeout => {
             connection.abort();
             let generation = admitted_generation.load(Ordering::Acquire);
-            Err(startup_failure().with_reconnect_after((generation != 0).then_some(generation).or(reconnect_after)))
+            return Err(startup_failure().with_reconnect_after((generation != 0).then_some(generation).or(reconnect_after)));
         },
         result = &mut connection => {
             if let Err(error) = result {
@@ -2128,14 +2164,79 @@ where
                 let _ = writeln!(std::io::stderr().lock(), "nanohost physical connection ended: source=driver_task outcome={outcome} initiator=local reason=none io=none");
             }
             let generation = admitted_generation.load(Ordering::Acquire);
-            Err(OuterSessionFailure::reconnect(
+            return Err(OuterSessionFailure::reconnect(
                 OuterSessionStage::Connect,
                 OuterSessionOperation::None,
                 None,
                 "outer-session physical connection closed",
                 (generation != 0).then_some(generation).or(reconnect_after),
-            ))
+            ));
         }
+    };
+    Ok(EstablishedOuterSession {
+        generation,
+        sender,
+        _admission_request: admission_request,
+        _admission_response: admission_response,
+        _inspection_lifetime: inspection_lifetime,
+        connection,
+    })
+}
+
+/// Runs one authenticated outbound HTTP/2 connection to NanoCore.
+///
+/// # Errors
+///
+/// Invokes the caller-owned readiness gate after admission and immediately before publication.
+/// The caller's absolute startup deadline includes time already used by connection setup.
+/// Optional operator observation uses that exact admission only after the complete ACK;
+/// physical close, cancellation and return clear it without changing runtime authority.
+///
+/// Returns one bounded closed classification when the fixed session cannot continue.
+#[cfg(test)]
+pub async fn run_outer_session<IO, R, D, F>(
+    io: IO,
+    authority: &str,
+    context: &CredentialSelectionContext,
+    presentation: &CredentialPresentationOutcome,
+    reconnect_after: Option<u64>,
+    readiness: (
+        &str,
+        &str,
+        tokio::time::Instant,
+        Option<Arc<crate::live_inspection::InspectionState>>,
+        R,
+    ),
+    dispatch: D,
+) -> Result<u64, OuterSessionFailure>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    R: FnOnce() -> Result<Option<tokio::time::Instant>, OuterSessionFailure>,
+    D: FnOnce(u64, h2::client::SendRequest<Bytes>) -> F,
+    F: Future<Output = Result<(), OuterSessionFailure>>,
+{
+    let mut established =
+        establish_outer_session(io, authority, context, presentation, reconnect_after, readiness)
+            .await?;
+    let generation = established.generation;
+    let sender = established.sender.clone();
+    let dispatch_fut = dispatch(generation, sender);
+    tokio::pin!(dispatch_fut);
+    tokio::select! {
+        biased;
+        result = &mut dispatch_fut => {
+            result.map_err(|mut failure| {
+                if reconnect_after.is_some()
+                    && failure.disposition == OuterSessionDisposition::Reconnect
+                    && failure.reason == FIRST_EFFECT_POLL_RESPONSE_LOST
+                {
+                    failure.disposition = OuterSessionDisposition::Terminal;
+                }
+                failure.with_reconnect_after(Some(generation))
+            })?;
+            Ok(generation)
+        }
+        closed = established.wait_closed() => Err(closed),
     }
 }
 

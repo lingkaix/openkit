@@ -706,6 +706,8 @@ struct AttemptRuntimeInner {
     done_tx: mpsc::UnboundedSender<AttemptExitNotice>,
     reaper_tx: mpsc::UnboundedSender<ReapSignal>,
     exec_lanes: Arc<Semaphore>,
+    /// Reserved release lane for approved Sandbox Stop attempts apart from ordinary attempts (H-P6).
+    release_lanes: Arc<Semaphore>,
     cleanup_lanes: Arc<Semaphore>,
     /// Dedicated OS worker channel for isolated cleanup and child reaping, independent of
     /// Tokio's blocking pool so saturated blocking workers never delay cleanup/join (D3/W7).
@@ -762,6 +764,7 @@ impl AttemptRuntime {
         let runtime = Self {
             inner: Arc::new(AttemptRuntimeInner {
                 exec_lanes: Arc::new(Semaphore::new(config.exec_aggregate_lanes())),
+                release_lanes: Arc::new(Semaphore::new(config.configured_slots.max(1))),
                 cleanup_lanes: Arc::new(Semaphore::new(config.cleanup_lane_capacity())),
                 cleanup_worker: OnceLock::new(),
                 config,
@@ -847,7 +850,12 @@ impl AttemptRuntime {
                 reason: "attempt runtime admission is closed".to_owned(),
             };
         }
-        let Ok(permit) = Arc::clone(&self.inner.exec_lanes).try_acquire_owned() else {
+        let lane_pool = if grant.op == crate::host_control::AttemptOp::StopObject {
+            &self.inner.release_lanes
+        } else {
+            &self.inner.exec_lanes
+        };
+        let Ok(permit) = Arc::clone(lane_pool).try_acquire_owned() else {
             return SpawnOutcome::Failed {
                 loans,
                 reason: "exec:aggregate lane capacity exhausted".to_owned(),

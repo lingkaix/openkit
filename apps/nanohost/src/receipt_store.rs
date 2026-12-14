@@ -1,6 +1,6 @@
 //! NanoHost's durable admission and outcome evidence for one keyed Sandbox Create.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::credential_slots::CredentialSelectionContext;
 use crate::guarded_mutation::{
@@ -871,98 +871,7 @@ impl ReceiptStore {
         })
     }
 
-    /// Reconciles an Epoch-local admission with its durable first decision or ACK tombstone.
-    pub(crate) fn confirms_live_create(
-        &self,
-        request_id: &str,
-        attempt_id: &str,
-        sandbox_id: &str,
-        storage: &crate::persistent_volume::StorageAttachmentRequest,
-    ) -> bool {
-        match self.lookup(request_id) {
-            // ACK can unlink the receipt; the same Epoch still owns its exact reservation.
-            ("retired", None) => true,
-            ("settled", Some(record)) => {
-                record.operation == "sandbox.create"
-                    && record.origin_physical_epoch == self.identity.current_physical_epoch
-                    && record.attempt_id == attempt_id
-                    && record.sandbox_id == sandbox_id
-                    && record.storage_ref == storage.storage_ref
-                    && record.attachment_generation == storage.attachment_generation
-                    && matches!(record.outcome, Some(CreateOutcome::Created { .. }))
-            }
-            _ => false,
-        }
-    }
-
-    /// Returns the closed receipt status and optional retained record for one request key (R5).
-    pub(crate) fn lookup_receipt(&self, key: &str) -> (&'static str, Option<ReceiptRecord>) {
-        if self.check_identity().is_err() {
-            return ("unknown", None);
-        }
-        self.lookup(key)
-    }
-
-    /// Returns the settled `StorageEvidence` when the exact original Create request durably
-    /// settled as a definite pre-materialization failure (`NotTouched`, `PriorAvailable`, or
-    /// `DetachedAvailable`) in this physical Epoch.
-    pub(crate) fn settled_unmaterialized_create_evidence(
-        &self,
-        request_id: &str,
-        origin_physical_epoch: &str,
-        lease_id: &str,
-        sandbox_id: &str,
-        storage_ref: &str,
-        attachment_generation: u64,
-    ) -> Option<StorageEvidence> {
-        match self.lookup_receipt(request_id) {
-            ("settled", Some(record))
-                if record.operation == "sandbox.create"
-                    && record.origin_physical_epoch == origin_physical_epoch
-                    && record.origin_physical_epoch == self.identity.current_physical_epoch
-                    && record.attempt_id == lease_id
-                    && record.sandbox_id == sandbox_id
-                    && record.storage_ref == storage_ref
-                    && record.attachment_generation == attachment_generation =>
-            {
-                match record.outcome {
-                    Some(CreateOutcome::EffectFailed {
-                        storage_evidence:
-                            ev @ (StorageEvidence::NotTouched
-                            | StorageEvidence::PriorAvailable
-                            | StorageEvidence::DetachedAvailable),
-                        ..
-                    }) => Some(ev),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
-
-    /// Returns true when the exact original Create request durably settled as a definite
-    /// pre-materialization failure (`NotTouched`, `PriorAvailable`, or `DetachedAvailable`)
-    /// in this physical Epoch, so `sandbox.release` can prove absence without an admitted slot.
-    pub(crate) fn is_settled_unmaterialized_create(
-        &self,
-        request_id: &str,
-        origin_physical_epoch: &str,
-        lease_id: &str,
-        sandbox_id: &str,
-        storage_ref: &str,
-        attachment_generation: u64,
-    ) -> bool {
-        self.settled_unmaterialized_create_evidence(
-            request_id,
-            origin_physical_epoch,
-            lease_id,
-            sandbox_id,
-            storage_ref,
-            attachment_generation,
-        )
-        .is_some()
-    }
-
+    #[cfg(test)]
     fn lookup(&self, key: &str) -> (&'static str, Option<ReceiptRecord>) {
         if !hex_id(key) || !matches!(is_missing(&self.staging_path(key)), Ok(true)) {
             return ("unknown", None);
@@ -1212,6 +1121,51 @@ impl ReceiptStore {
         )?;
         self.identity = identity;
         Ok(())
+    }
+
+    /// Builds an in-memory snapshot of all committed records, staging anomalies, and identity
+    /// at store open so `SharedReceiptStore` answers readbacks from memory with zero disk I/O (H-P6).
+    fn build_memory_index(&self) -> ReceiptMemoryIndex {
+        let mut records = BTreeMap::new();
+        let mut staged_keys = BTreeSet::new();
+        let mut corrupted_keys = BTreeSet::new();
+        if let Ok(entries) = fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if let Some(key) = name_str
+                    .strip_prefix('.')
+                    .and_then(|s| s.strip_suffix(".tmp"))
+                    .filter(|key| hex_id(key))
+                {
+                    staged_keys.insert(key.to_owned());
+                    continue;
+                }
+                if let Some(key) = name_str
+                    .strip_suffix(".json")
+                    .filter(|key| hex_id(key))
+                {
+                    match self.read_record(key) {
+                        Ok(record) => {
+                            records.insert(key.to_owned(), record);
+                        }
+                        Err(_) => {
+                            corrupted_keys.insert(key.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        ReceiptMemoryIndex {
+            identity: self.identity.clone(),
+            records,
+            staged_keys,
+            corrupted_keys,
+            #[cfg(test)]
+            reconnect_gate: self.reconnect_gate.clone(),
+        }
     }
 
     fn write_atomic(&self, temporary: &Path, destination: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -1519,79 +1473,418 @@ impl ReceiptStoreAccess for Mutex<ReceiptStore> {
     }
 }
 
-/// Worker-thread handle to `ReceiptStore` using a short store-level exclusion (D6 / EP4).
+/// In-memory index of `ReceiptStore`'s own committed records (H-P6).
 ///
-/// The lock is acquired strictly inside each individual atomic disk operation (`write_admitted`,
-/// `write_settled`, `readback`, `ack`, readiness attestation) and is NEVER held on the control
-/// loop or across any backend call.
+/// Loaded once at store open and updated in the same critical section right after each
+/// durable write on the store's dedicated writer thread. This IS the store's own memory
+/// index (not a second ledger); settled readbacks and Stop replays answer directly from
+/// memory with zero disk I/O and zero blocking-pool tasks.
+struct ReceiptMemoryIndex {
+    identity: StoreIdentity,
+    records: BTreeMap<String, ReceiptRecord>,
+    staged_keys: BTreeSet<String>,
+    corrupted_keys: BTreeSet<String>,
+    #[cfg(test)]
+    reconnect_gate: Option<Arc<crate::release_recut_tests::ReconnectGate>>,
+}
+
+impl ReceiptMemoryIndex {
+    fn lookup(&self, key: &str) -> (&'static str, Option<ReceiptRecord>) {
+        if !hex_id(key)
+            || self.staged_keys.contains(key)
+            || self.corrupted_keys.contains(key)
+        {
+            return ("unknown", None);
+        }
+        if self.identity.retired_in_current_epoch.contains(key) {
+            return ("retired", None);
+        }
+        match self.records.get(key) {
+            Some(record) if record.outcome.is_some() => ("settled", Some(record.clone())),
+            Some(record) => ("admitted", Some(record.clone())),
+            None => ("absent", None),
+        }
+    }
+
+    fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String> {
+        let request_id = match key {
+            ReceiptKey::Create { request_id, .. } => request_id.as_str(),
+            ReceiptKey::Stop {
+                delete_request_id, ..
+            } => delete_request_id.as_str(),
+        };
+        if !hex_id(request_id) {
+            return Err("receipt readback key invalid".to_owned());
+        }
+        if self.staged_keys.contains(request_id) {
+            return Err("receipt has uncommitted staging file".to_owned());
+        }
+        if self.corrupted_keys.contains(request_id) {
+            return Err("receipt readback failed: corrupt record".to_owned());
+        }
+        if self.identity.retired_in_current_epoch.contains(request_id) {
+            return Err("receipt key retired in current epoch".to_owned());
+        }
+        let Some(record) = self.records.get(request_id) else {
+            #[cfg(test)]
+            if matches!(key, ReceiptKey::Stop { .. })
+                && let Some(gate) = &self.reconnect_gate
+            {
+                gate.missing_stop_receipt();
+            }
+            return Ok(ReadbackEvidence::Absent);
+        };
+        match key {
+            ReceiptKey::Create {
+                attempt_id,
+                sandbox_id,
+                storage_ref,
+                attachment_generation,
+                ..
+            } => {
+                if record.operation != "sandbox.create"
+                    || record.origin_physical_epoch != self.identity.current_physical_epoch
+                    || record.attempt_id != *attempt_id
+                    || record.sandbox_id != *sandbox_id
+                    || record.storage_ref != *storage_ref
+                    || record.attachment_generation != *attachment_generation
+                {
+                    return Err("create receipt readback key mismatch".to_owned());
+                }
+                Ok(match &record.outcome {
+                    None => ReadbackEvidence::PendingAdmitted,
+                    Some(outcome) => {
+                        ReadbackEvidence::Settled(SettledReceiptEvidence::Create(outcome.clone()))
+                    }
+                })
+            }
+            ReceiptKey::Stop {
+                sandbox_id,
+                incarnation_id,
+                ..
+            } => {
+                if record.operation != "sandbox.delete"
+                    || record.origin_physical_epoch != self.identity.current_physical_epoch
+                    || record.sandbox_id != *sandbox_id
+                    || record.attempt_id != *incarnation_id
+                {
+                    return Err("stop receipt readback key mismatch".to_owned());
+                }
+                let scope_digest = record
+                    .extensions
+                    .get("scopeDigest")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                match &record.outcome {
+                    None => Ok(ReadbackEvidence::PendingAdmitted),
+                    Some(CreateOutcome::Created { outcome_digest }) => Ok(
+                        ReadbackEvidence::Settled(SettledReceiptEvidence::StopDeleted {
+                            storage_ref: record.storage_ref.clone(),
+                            scope_digest,
+                            attachment_generation: record.attachment_generation,
+                            outcome_digest: outcome_digest.clone(),
+                        }),
+                    ),
+                    Some(CreateOutcome::EffectFailed { .. }) => {
+                        Err("stop receipt contains invalid effect_failed outcome".to_owned())
+                    }
+                }
+            }
+        }
+    }
+
+    fn confirms_live_create(
+        &self,
+        request_id: &str,
+        attempt_id: &str,
+        sandbox_id: &str,
+        storage: &crate::persistent_volume::StorageAttachmentRequest,
+    ) -> bool {
+        match self.lookup(request_id) {
+            ("retired", None) => true,
+            ("settled", Some(record)) => {
+                record.operation == "sandbox.create"
+                    && record.origin_physical_epoch == self.identity.current_physical_epoch
+                    && record.attempt_id == attempt_id
+                    && record.sandbox_id == sandbox_id
+                    && record.storage_ref == storage.storage_ref
+                    && record.attachment_generation == storage.attachment_generation
+                    && matches!(record.outcome, Some(CreateOutcome::Created { .. }))
+            }
+            _ => false,
+        }
+    }
+
+    fn settled_unmaterialized_create_evidence(
+        &self,
+        request_id: &str,
+        origin_physical_epoch: &str,
+        lease_id: &str,
+        sandbox_id: &str,
+        storage_ref: &str,
+        attachment_generation: u64,
+    ) -> Option<StorageEvidence> {
+        match self.lookup(request_id) {
+            ("settled", Some(record))
+                if record.operation == "sandbox.create"
+                    && record.origin_physical_epoch == origin_physical_epoch
+                    && record.origin_physical_epoch == self.identity.current_physical_epoch
+                    && record.attempt_id == lease_id
+                    && record.sandbox_id == sandbox_id
+                    && record.storage_ref == storage_ref
+                    && record.attachment_generation == attachment_generation =>
+            {
+                match record.outcome {
+                    Some(CreateOutcome::EffectFailed {
+                        storage_evidence:
+                            ev @ (StorageEvidence::NotTouched
+                            | StorageEvidence::PriorAvailable
+                            | StorageEvidence::DetachedAvailable),
+                        ..
+                    }) => Some(ev),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+enum WriterReply<T> {
+    Sync(std::sync::mpsc::SyncSender<T>),
+    Async(tokio::sync::oneshot::Sender<T>),
+}
+
+impl<T> WriterReply<T> {
+    fn send(self, value: T) {
+        match self {
+            Self::Sync(tx) => {
+                let _ = tx.send(value);
+            }
+            Self::Async(tx) => {
+                let _ = tx.send(value);
+            }
+        }
+    }
+}
+
+enum ReceiptWriterCmd {
+    WriteAdmitted {
+        ctx: Option<crate::exec_ctx::ExecCtx>,
+        key: ReceiptKey,
+        reply: WriterReply<
+            Result<Result<GuardedReceiptAdmission, crate::exec_ctx::ExecAbortReason>, String>,
+        >,
+    },
+    WriteSettled {
+        key: ReceiptKey,
+        settlement: GuardedReceiptSettlement,
+        reply: WriterReply<Result<(), String>>,
+    },
+    RecordReadiness {
+        generation: u64,
+        reply: WriterReply<io::Result<()>>,
+    },
+    Ack {
+        key: String,
+        reply: WriterReply<io::Result<()>>,
+    },
+    CheckIdentity {
+        reply: WriterReply<io::Result<()>>,
+    },
+}
+
+fn receipt_key_request_id(key: &ReceiptKey) -> &str {
+    match key {
+        ReceiptKey::Create { request_id, .. } => request_id.as_str(),
+        ReceiptKey::Stop {
+            delete_request_id, ..
+        } => delete_request_id.as_str(),
+    }
+}
+
+/// Shared handle to `ReceiptStore` combining an in-memory index for zero-I/O readbacks
+/// with ONE dedicated writer thread for all durable receipt writes (D6 / H-P6).
+///
+/// Reads (`readback`, `lookup_receipt`, `confirm_live_creates`, `instance_id`) answer from
+/// memory with zero disk I/O and zero blocking-pool tasks. Writes (`write_admitted`,
+/// `write_settled`, `record_readiness`, `ack`) serialize on the single dedicated writer
+/// thread and update the in-memory index immediately after each durable write succeeds.
 #[derive(Clone)]
 pub(crate) struct SharedReceiptStore {
-    inner: Arc<Mutex<ReceiptStore>>,
+    index: Arc<RwLock<ReceiptMemoryIndex>>,
+    writer_tx: std::sync::mpsc::Sender<ReceiptWriterCmd>,
 }
 
 #[allow(dead_code)]
 impl SharedReceiptStore {
-    /// Wraps an opened `ReceiptStore` for worker-thread guarded mutations.
-    pub(crate) fn new(store: ReceiptStore) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(store)),
-        }
+    /// Wraps an opened `ReceiptStore` with its in-memory index and one dedicated writer thread.
+    pub(crate) fn new(mut store: ReceiptStore) -> Self {
+        let index = Arc::new(RwLock::new(store.build_memory_index()));
+        let index_writer = Arc::clone(&index);
+        let (writer_tx, writer_rx) = std::sync::mpsc::channel::<ReceiptWriterCmd>();
+        let _ = crate::attempt_runtime::spawn_epoch_thread("nanohost-receipt-writer", move || {
+            while let Ok(cmd) = writer_rx.recv() {
+                match cmd {
+                    ReceiptWriterCmd::WriteAdmitted { ctx, key, reply } => {
+                        if let Some(ctx) = ctx
+                            && let Err(reason) = ctx.check()
+                        {
+                            reply.send(Ok(Err(reason)));
+                            continue;
+                        }
+                        let res = store.guarded_write_admitted(&key);
+                        if matches!(res, Ok(GuardedReceiptAdmission::First)) {
+                            let req_id = receipt_key_request_id(&key);
+                            if let Ok(record) = store.read_record(req_id)
+                                && let Ok(mut idx) = index_writer.write()
+                            {
+                                idx.records.insert(req_id.to_owned(), record);
+                                idx.staged_keys.remove(req_id);
+                                idx.corrupted_keys.remove(req_id);
+                            }
+                        }
+                        reply.send(res.map(Ok));
+                    }
+                    ReceiptWriterCmd::WriteSettled {
+                        key,
+                        settlement,
+                        reply,
+                    } => {
+                        let res = store.guarded_write_settled(&key, settlement);
+                        if res.is_ok() {
+                            let req_id = receipt_key_request_id(&key);
+                            if let Ok(record) = store.read_record(req_id)
+                                && let Ok(mut idx) = index_writer.write()
+                            {
+                                idx.records.insert(req_id.to_owned(), record);
+                                idx.staged_keys.remove(req_id);
+                                idx.corrupted_keys.remove(req_id);
+                            }
+                        }
+                        reply.send(res);
+                    }
+                    ReceiptWriterCmd::RecordReadiness { generation, reply } => {
+                        let res = store.record_readiness(generation);
+                        if res.is_ok()
+                            && let Ok(mut idx) = index_writer.write()
+                        {
+                            idx.identity = store.identity.clone();
+                        }
+                        reply.send(res);
+                    }
+                    ReceiptWriterCmd::Ack { key, reply } => {
+                        let res = store.ack(&key);
+                        if res.is_ok()
+                            && let Ok(mut idx) = index_writer.write()
+                        {
+                            idx.identity = store.identity.clone();
+                            idx.records.remove(&key);
+                            idx.staged_keys.remove(&key);
+                            idx.corrupted_keys.remove(&key);
+                        }
+                        reply.send(res);
+                    }
+                    ReceiptWriterCmd::CheckIdentity { reply } => {
+                        reply.send(store.check_identity());
+                    }
+                }
+            }
+        });
+        Self { index, writer_tx }
     }
 
-    /// Returns the store pin for authenticated readiness.
+    /// Returns the store pin for authenticated readiness from memory (zero I/O).
     pub(crate) fn instance_id(&self) -> Result<String, String> {
-        let store = self
-            .inner
-            .lock()
-            .map_err(|_| "receipt store mutex poisoned".to_owned())?;
-        Ok(store.instance_id().to_owned())
+        let idx = self
+            .index
+            .read()
+            .map_err(|_| "receipt store index poisoned".to_owned())?;
+        Ok(idx.identity.store_instance_id.clone())
     }
 
-    /// Advances the readiness attestation after Core acknowledges readiness.
+    /// Advances the readiness attestation synchronously on the dedicated writer thread.
     pub(crate) fn record_readiness(&self, generation: u64) -> io::Result<()> {
-        let mut store = self
-            .inner
-            .lock()
-            .map_err(|_| io::Error::other("receipt store mutex poisoned"))?;
-        store.record_readiness(generation)
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.writer_tx
+            .send(ReceiptWriterCmd::RecordReadiness {
+                generation,
+                reply: WriterReply::Sync(tx),
+            })
+            .map_err(|_| io::Error::other("receipt writer thread unavailable"))?;
+        rx.recv()
+            .map_err(|_| io::Error::other("receipt writer thread unavailable"))?
     }
 
-    /// Verifies the store identity file is intact on disk.
+    /// Advances the readiness attestation asynchronously on the dedicated writer thread (H-P6).
+    pub(crate) async fn record_readiness_async(&self, generation: u64) -> io::Result<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.writer_tx
+            .send(ReceiptWriterCmd::RecordReadiness {
+                generation,
+                reply: WriterReply::Async(tx),
+            })
+            .map_err(|_| io::Error::other("receipt writer thread unavailable"))?;
+        rx.await
+            .map_err(|_| io::Error::other("receipt writer thread unavailable"))?
+    }
+
+    /// Verifies the store identity file is intact on disk via the dedicated writer thread.
     pub(crate) fn check_identity(&self) -> io::Result<()> {
-        let store = self
-            .inner
-            .lock()
-            .map_err(|_| io::Error::other("receipt store mutex poisoned"))?;
-        store.check_identity()
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.writer_tx
+            .send(ReceiptWriterCmd::CheckIdentity {
+                reply: WriterReply::Sync(tx),
+            })
+            .map_err(|_| io::Error::other("receipt writer thread unavailable"))?;
+        rx.recv()
+            .map_err(|_| io::Error::other("receipt writer thread unavailable"))?
     }
 
-    /// Retires a verified receipt key after Core ACK.
+    /// Retires a verified receipt key after Core ACK on the dedicated writer thread.
     pub(crate) fn ack(&self, key: &str) -> io::Result<()> {
-        let mut store = self
-            .inner
-            .lock()
-            .map_err(|_| io::Error::other("receipt store mutex poisoned"))?;
-        store.ack(key)
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.writer_tx
+            .send(ReceiptWriterCmd::Ack {
+                key: key.to_owned(),
+                reply: WriterReply::Sync(tx),
+            })
+            .map_err(|_| io::Error::other("receipt writer thread unavailable"))?;
+        rx.recv()
+            .map_err(|_| io::Error::other("receipt writer thread unavailable"))?
     }
 
-    /// Returns the closed receipt status and optional retained record for one request key.
+    /// Enqueues receipt retirement on the dedicated writer thread without waiting (H-P6).
+    pub(crate) fn enqueue_ack(&self, key: String) {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let _ = self.writer_tx.send(ReceiptWriterCmd::Ack {
+            key,
+            reply: WriterReply::Async(tx),
+        });
+    }
+
+    /// Returns the closed receipt status and optional retained record from memory (zero I/O).
     pub(crate) fn lookup_receipt(&self, key: &str) -> (&'static str, Option<ReceiptRecord>) {
-        let Ok(store) = self.inner.lock() else {
+        let Ok(idx) = self.index.read() else {
             return ("unknown", None);
         };
-        store.lookup_receipt(key)
+        idx.lookup(key)
     }
 
-    /// Confirms which live-Create candidates match settled or retired receipts in this epoch.
-    pub(crate) fn confirm_live_creates(&self, candidates: &[LiveCreateCandidate]) -> Result<Vec<String>, String> {
-        let store = self
-            .inner
-            .lock()
-            .map_err(|_| "receipt store mutex poisoned".to_owned())?;
+    /// Confirms which live-Create candidates match settled or retired receipts from memory.
+    pub(crate) fn confirm_live_creates(
+        &self,
+        candidates: &[LiveCreateCandidate],
+    ) -> Result<Vec<String>, String> {
+        let idx = self
+            .index
+            .read()
+            .map_err(|_| "receipt store index poisoned".to_owned())?;
         Ok(candidates
             .iter()
             .filter(|candidate| {
-                store.confirms_live_create(
+                idx.confirms_live_create(
                     &candidate.original_request,
                     &candidate.attempt,
                     &candidate.id,
@@ -1602,8 +1895,8 @@ impl SharedReceiptStore {
             .collect())
     }
 
-    /// Returns the settled `StorageEvidence` when a Create request settled as an unmaterialized
-    /// pre-dispatch failure in this Epoch (`NotTouched`, `PriorAvailable`, or `DetachedAvailable`).
+    /// Returns the settled `StorageEvidence` from memory when a Create request settled as an
+    /// unmaterialized pre-dispatch failure (`NotTouched`, `PriorAvailable`, or `DetachedAvailable`).
     pub(crate) fn settled_unmaterialized_create_evidence(
         &self,
         request_id: &str,
@@ -1613,10 +1906,10 @@ impl SharedReceiptStore {
         storage_ref: &str,
         attachment_generation: u64,
     ) -> Option<StorageEvidence> {
-        let Ok(store) = self.inner.lock() else {
+        let Ok(idx) = self.index.read() else {
             return None;
         };
-        store.settled_unmaterialized_create_evidence(
+        idx.settled_unmaterialized_create_evidence(
             request_id,
             origin_physical_epoch,
             lease_id,
@@ -1626,7 +1919,7 @@ impl SharedReceiptStore {
         )
     }
 
-    /// Checks whether a Create request settled as an unmaterialized pre-dispatch failure.
+    /// Checks from memory whether a Create request settled as an unmaterialized pre-dispatch failure.
     pub(crate) fn is_settled_unmaterialized_create(
         &self,
         request_id: &str,
@@ -1636,10 +1929,7 @@ impl SharedReceiptStore {
         storage_ref: &str,
         attachment_generation: u64,
     ) -> bool {
-        let Ok(store) = self.inner.lock() else {
-            return false;
-        };
-        store.is_settled_unmaterialized_create(
+        self.settled_unmaterialized_create_evidence(
             request_id,
             origin_physical_epoch,
             lease_id,
@@ -1647,12 +1937,27 @@ impl SharedReceiptStore {
             storage_ref,
             attachment_generation,
         )
+        .is_some()
     }
 }
 
 impl ReceiptStoreAccess for SharedReceiptStore {
     fn write_admitted(&self, key: &ReceiptKey) -> Result<GuardedReceiptAdmission, String> {
-        self.inner.write_admitted(key)
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.writer_tx
+            .send(ReceiptWriterCmd::WriteAdmitted {
+                ctx: None,
+                key: key.clone(),
+                reply: WriterReply::Sync(tx),
+            })
+            .map_err(|_| "receipt writer thread unavailable".to_owned())?;
+        match rx
+            .recv()
+            .map_err(|_| "receipt writer thread unavailable".to_owned())??
+        {
+            Ok(admission) => Ok(admission),
+            Err(reason) => Err(format!("receipt admission aborted: {reason}")),
+        }
     }
 
     fn write_admitted_if_permitted(
@@ -1660,7 +1965,16 @@ impl ReceiptStoreAccess for SharedReceiptStore {
         ctx: &crate::exec_ctx::ExecCtx,
         key: &ReceiptKey,
     ) -> Result<Result<GuardedReceiptAdmission, crate::exec_ctx::ExecAbortReason>, String> {
-        self.inner.write_admitted_if_permitted(ctx, key)
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.writer_tx
+            .send(ReceiptWriterCmd::WriteAdmitted {
+                ctx: Some(ctx.clone()),
+                key: key.clone(),
+                reply: WriterReply::Sync(tx),
+            })
+            .map_err(|_| "receipt writer thread unavailable".to_owned())?;
+        rx.recv()
+            .map_err(|_| "receipt writer thread unavailable".to_owned())?
     }
 
     fn write_admitted_async<'a>(
@@ -1678,15 +1992,20 @@ impl ReceiptStoreAccess for SharedReceiptStore {
                 + 'a,
         >,
     > {
-        let inner = Arc::clone(&self.inner);
+        let writer_tx = self.writer_tx.clone();
         let ctx_owned = ctx.clone();
         let key_owned = key.clone();
         Box::pin(async move {
-            crate::attempt_runtime::spawn_epoch_blocking("receipt-write-admitted", move || {
-                inner.write_admitted_if_permitted(&ctx_owned, &key_owned)
-            })
-            .await
-            .map_err(|_| "receipt writer thread unavailable".to_owned())?
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            writer_tx
+                .send(ReceiptWriterCmd::WriteAdmitted {
+                    ctx: Some(ctx_owned),
+                    key: key_owned,
+                    reply: WriterReply::Async(tx),
+                })
+                .map_err(|_| "receipt writer thread unavailable".to_owned())?;
+            rx.await
+                .map_err(|_| "receipt writer thread unavailable".to_owned())?
         })
     }
 
@@ -1695,7 +2014,16 @@ impl ReceiptStoreAccess for SharedReceiptStore {
         key: &ReceiptKey,
         settlement: GuardedReceiptSettlement,
     ) -> Result<(), String> {
-        self.inner.write_settled(key, settlement)
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.writer_tx
+            .send(ReceiptWriterCmd::WriteSettled {
+                key: key.clone(),
+                settlement,
+                reply: WriterReply::Sync(tx),
+            })
+            .map_err(|_| "receipt writer thread unavailable".to_owned())?;
+        rx.recv()
+            .map_err(|_| "receipt writer thread unavailable".to_owned())?
     }
 
     fn write_settled_async<'a>(
@@ -1703,19 +2031,28 @@ impl ReceiptStoreAccess for SharedReceiptStore {
         key: &'a ReceiptKey,
         settlement: GuardedReceiptSettlement,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
-        let inner = Arc::clone(&self.inner);
+        let writer_tx = self.writer_tx.clone();
         let key_owned = key.clone();
         Box::pin(async move {
-            crate::attempt_runtime::spawn_epoch_blocking("receipt-write-settled", move || {
-                inner.write_settled(&key_owned, settlement)
-            })
-            .await
-            .map_err(|_| "receipt writer thread unavailable".to_owned())?
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            writer_tx
+                .send(ReceiptWriterCmd::WriteSettled {
+                    key: key_owned,
+                    settlement,
+                    reply: WriterReply::Async(tx),
+                })
+                .map_err(|_| "receipt writer thread unavailable".to_owned())?;
+            rx.await
+                .map_err(|_| "receipt writer thread unavailable".to_owned())?
         })
     }
 
     fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String> {
-        self.inner.readback(key)
+        let idx = self
+            .index
+            .read()
+            .map_err(|_| "receipt store index poisoned".to_owned())?;
+        idx.readback(key)
     }
 }
 

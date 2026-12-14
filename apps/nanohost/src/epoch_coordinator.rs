@@ -1937,14 +1937,19 @@ pub(crate) struct MemberFailureSignal {
 }
 
 impl MemberFailureSignal {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn with_cancel_token(epoch_cancel: crate::exec_ctx::EpochCancelToken) -> Self {
         Self {
             failed: Arc::new(AtomicBool::new(false)),
             epoch: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             commit_gate: Arc::new(Mutex::new(())),
-            epoch_cancel: crate::exec_ctx::EpochCancelToken::new(),
+            epoch_cancel,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self::with_cancel_token(crate::exec_ctx::EpochCancelToken::new())
     }
 
     pub(crate) fn epoch_cancel_token(&self) -> crate::exec_ctx::EpochCancelToken {
@@ -2108,7 +2113,7 @@ impl EpochMemberMonitor {
             private_namespaces,
             fence_started_path,
             inspection,
-            MemberFailureSignal::new(),
+            MemberFailureSignal::with_cancel_token(crate::exec_ctx::EpochCancelToken::new()),
         )
     }
 
@@ -2128,7 +2133,8 @@ impl EpochMemberMonitor {
         let watched_tasks = Arc::clone(&harness_tasks);
         let observed_inspection = inspection.clone();
         let worker_signal = member_failure_signal.clone();
-        let fence_completed_signal = MemberFailureSignal::new();
+        let fence_completed_signal =
+            MemberFailureSignal::with_cancel_token(member_failure_signal.epoch_cancel_token());
         let worker_fence_completed = fence_completed_signal.clone();
         let worker = crate::attempt_runtime::spawn_epoch_thread("epoch-supervisor", move || {
             let mut children = OwnedEpochChildren {
@@ -2562,7 +2568,8 @@ impl EpochCoordinator {
                     return Err(EpochFault::PartialStart);
                 }
             };
-            let member_failure_signal = MemberFailureSignal::new();
+            let member_failure_signal =
+                MemberFailureSignal::with_cancel_token(crate::exec_ctx::EpochCancelToken::new());
             let docker_ingress = match crate::docker_ingress::DockerIngress::start_with_ctx(
                 &plan.run_root().join("gateway-docker.sock"),
                 plan.docker_socket(),
@@ -3127,6 +3134,7 @@ impl EpochCoordinator {
     }
 
     /// Settles predecessor writers once, after the successor completes readiness.
+    #[cfg(test)]
     pub(crate) fn release_renewed_writers(&mut self) -> Result<(), &'static str> {
         if let Some(proof) = &self.renewed_writer_proof {
             if self.monitor.member_failure_signal.is_failed() {
@@ -3136,6 +3144,25 @@ impl EpochCoordinator {
             self.renewed_writer_proof = None;
         }
         Ok(())
+    }
+
+    /// Takes the pending renewed writer proof and volume store so readiness commit can run
+    /// off the control driver without holding the coordinator lock across blocking I/O (H-P6).
+    pub(crate) fn take_renewed_writer_commit(
+        &mut self,
+    ) -> (
+        Option<WriterAbsenceProof<'static>>,
+        crate::persistent_volume::PersistentVolumeStore,
+    ) {
+        (
+            self.renewed_writer_proof.take(),
+            self.persistent_volumes.clone(),
+        )
+    }
+
+    /// Restores an unconsumed renewed writer proof if readiness commit did not complete.
+    pub(crate) fn restore_renewed_writer_proof(&mut self, proof: WriterAbsenceProof<'static>) {
+        self.renewed_writer_proof = Some(proof);
     }
 
     /// Returns the epoch-retained outer route projection for successor rebinding.

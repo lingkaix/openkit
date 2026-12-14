@@ -499,6 +499,81 @@ impl HostKernel {
         self.objects.get(id).map(|obj| obj.kind)
     }
 
+    /// Returns `(id, spec)` for every Sandbox currently waiting in `StopQueued` (H-P6).
+    pub(crate) fn queued_sandbox_stops(&self) -> Vec<(String, Value)> {
+        let mut out: Vec<(u64, String, Value)> = self
+            .objects
+            .values()
+            .filter_map(|obj| match &obj.phase {
+                ObjectPhaseState::Releasing {
+                    state: ReleasingState::StopQueued { order, .. },
+                    ..
+                } if obj.kind == HostObjectKind::Sandbox => {
+                    Some((*order, obj.id.clone(), obj.spec.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        out.sort_by_key(|(order, _, _)| *order);
+        out.into_iter().map(|(_, id, spec)| (id, spec)).collect()
+    }
+
+    /// Admits an already-settled Stop replay from `StopQueued` into `StopRunning` without
+    /// waiting for ordinary `exec:aggregate` capacity (H-P6). Per-Sandbox exclusion pools
+    /// (`obj:{id}` and `sandbox-io:{incarnation}`) are still verified before admission.
+    pub(crate) fn admit_settled_stop_replay(&mut self, id: &str, now_ms: u64) -> Vec<KernelAction> {
+        let mut actions = Vec::new();
+        let release_deadline_ms = match self.objects.get(id).map(|obj| &obj.phase) {
+            Some(ObjectPhaseState::Releasing {
+                state:
+                    ReleasingState::StopQueued {
+                        release_deadline_ms,
+                        ..
+                    },
+                ..
+            }) if now_ms < *release_deadline_ms => *release_deadline_ms,
+            _ => return actions,
+        };
+        let mut stop_pools = vec![format!("obj:{id}")];
+        if let Some(incarnation_id) = self
+            .objects
+            .get(id)
+            .and_then(|obj| obj.spec.get("incarnationId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            stop_pools.push(format!("sandbox-io:{incarnation_id}"));
+        }
+        if stop_pools
+            .iter()
+            .any(|pool| self.pool_used(pool) >= self.pool_capacity(pool))
+        {
+            return actions;
+        }
+        let exec_id = self.allocate_exec_id(id);
+        if let Some(obj) = self.objects.get_mut(id)
+            && let ObjectPhaseState::Releasing { state, .. } = &mut obj.phase
+        {
+            for pool in stop_pools {
+                *self.pool_usage.entry(pool.clone()).or_insert(0) += 1;
+                obj.transient_pools.push(pool);
+            }
+            *state = ReleasingState::StopRunning {
+                exec_id,
+                release_deadline_ms,
+            };
+            self.dirty = true;
+            actions.push(KernelAction::StopObject {
+                id: obj.id.clone(),
+                kind: obj.kind,
+                spec: obj.spec.clone(),
+                attempt: exec_id,
+                deadline_ms: release_deadline_ms,
+            });
+        }
+        actions
+    }
+
     /// Returns the earliest pending admission or release deadline across tracked objects (H-P1).
     pub(crate) fn next_deadline_ms(&self) -> Option<u64> {
         self.objects

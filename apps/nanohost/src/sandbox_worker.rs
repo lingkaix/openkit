@@ -1005,35 +1005,17 @@ async fn run_sandbox_start_inner(
         }
     };
 
-    // R5: A new Epoch adopts no live Sandbox; inspect ReceiptStore for prior-Epoch Create recovery.
+    // R5 / H-P6: A new Epoch adopts no live Sandbox; inspect ReceiptStore in-memory index
+    // for prior-Epoch Create recovery (zero disk I/O, zero blocking-pool task).
     if spec.origin_physical_epoch != deps.physical_epoch {
-        let receipts = deps.receipts.clone();
-        let req_id = spec.create_request_id.clone();
-        let lookup = grant
-            .ctx
-            .run_cancellable(handle.run_blocking("prior-epoch-create-lookup", move || {
-                receipts.lookup_receipt(&req_id)
-            }))
-            .await;
-        let (receipt_status, receipt_record) = match lookup {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(_)) => {
-                return AttemptWorkResult::simple(
-                    ExecutorOutcome::Failed {
-                        cause: "prior_epoch_receipt_lookup_failed".to_owned(),
-                        residue: FailureResidue::None,
-                        detail: None,
-                    },
-                    AttemptResidue::None,
-                );
-            }
-            Err(abort) => {
-                return AttemptWorkResult::simple(
-                    abort_outcome(false, true, abort, false),
-                    AttemptResidue::None,
-                );
-            }
-        };
+        if let Err(abort) = grant.ctx.check() {
+            return AttemptWorkResult::simple(
+                abort_outcome(false, true, abort, false),
+                AttemptResidue::None,
+            );
+        }
+        let (receipt_status, receipt_record) =
+            deps.receipts.lookup_receipt(&spec.create_request_id);
         return AttemptWorkResult::simple(
             ExecutorOutcome::Failed {
                 cause: "prior_epoch_receipt".to_owned(),
@@ -1180,20 +1162,14 @@ async fn run_sandbox_start_inner(
             }
             // Only read back settled `EffectFailed` when admission succeeded (a pre-admission
             // refusal such as retired Q or invalid spec stays `Failed` + `not_touched`, D6/B10).
-            if !cause.starts_with("receipt admission failed before dispatch:") {
-                let receipts_for_read = deps.receipts.clone();
-                let key_for_read = receipt_key.clone();
-                if let Ok(Ok(ReadbackEvidence::Settled(SettledReceiptEvidence::Create(
+            if !cause.starts_with("receipt admission failed before dispatch:")
+                && let Ok(ReadbackEvidence::Settled(SettledReceiptEvidence::Create(
                     CreateOutcome::EffectFailed {
                         storage_evidence,
                         outcome_digest,
                     },
-                )))) = handle
-                    .run_blocking("sandbox-create-readback-failure", move || {
-                        GuardedMutation::readback(&receipts_for_read, &key_for_read)
-                    })
-                    .await
-                {
+                ))) = GuardedMutation::readback(&deps.receipts, &receipt_key)
+            {
                     let settled_residue = match storage_evidence {
                         StorageEvidence::Unusable => FailureResidue::Unknown,
                         StorageEvidence::NotTouched
@@ -1216,9 +1192,8 @@ async fn run_sandbox_start_inner(
                         },
                         returns: AttemptReturns::default(),
                         residue: attempt_residue_from_failure(settled_residue),
-                        proof: Some(AttemptProof::StorageEvidence(storage_evidence)),
-                    };
-                }
+                    proof: Some(AttemptProof::StorageEvidence(storage_evidence)),
+                };
             }
             let detail = json!({
                 "failureCode": "effect_failed",
@@ -2679,45 +2654,16 @@ async fn run_sandbox_stop_inner(
         incarnation_id: spec.incarnation_id.clone(),
     };
 
-    // AS-13 / O3 / W8 / T22: Check settled Stop receipt replay FIRST — even if Epoch is
-    // invalidated (`abort_on_epoch = false`), an already-established durable ExactStop proof
-    // must still report Absent. If the readback job is queued behind a saturated blocking pool
-    // and T22 cancels before it starts, `run_blocking_cancellable` aborts immediately (Class E).
-    let receipts_for_read = deps.receipts.clone();
-    let stop_key_for_read = stop_key.clone();
-    let initial_readback = match handle
-        .run_blocking_cancellable(
-            &grant.ctx,
-            "sandbox-stop-readback",
-            false,
-            move || GuardedMutation::readback(&receipts_for_read, &stop_key_for_read),
-        )
-        .await
-    {
-        Ok(res) => Ok(res),
-        Err(crate::attempt_runtime::BlockingError::Aborted(abort)) => {
-            return AttemptWorkResult {
-                outcome: abort_outcome(false, true, abort, true),
-                returns: AttemptReturns {
-                    sandbox_id: loans.sandbox_id.take(),
-                    carrier: loans.carrier.take(),
-                    bridge: loans.bridge.take(),
-                    late_native_id: None,
-                    cleanup_facts: None,
-                },
-                residue: AttemptResidue::Unknown,
-                proof: None,
-            };
-        }
-        Err(crate::attempt_runtime::BlockingError::Failed(err)) => Err(err),
-    };
-    let initial_state = match initial_readback {
-        Ok(Ok(ReadbackEvidence::Settled(SettledReceiptEvidence::StopDeleted {
+    // AS-13 / O3 / W8 / T22 / H-P6: Read settled Stop receipt directly from the store's
+    // in-memory index FIRST — even if Epoch is invalidated or the attempt pool is saturated,
+    // an already-established durable ExactStop proof answers immediately with zero pool task.
+    let initial_state = match GuardedMutation::readback(&deps.receipts, &stop_key) {
+        Ok(ReadbackEvidence::Settled(SettledReceiptEvidence::StopDeleted {
             storage_ref,
             scope_digest,
             attachment_generation,
             outcome_digest,
-        }))) if !outcome_digest.is_empty() => {
+        })) if !outcome_digest.is_empty() => {
             match exact_stop_proof_from_settled(
                 &spec,
                 &deps.physical_epoch,
@@ -2761,8 +2707,8 @@ async fn run_sandbox_stop_inner(
                 }
             }
         }
-        Ok(Ok(state)) => state,
-        Ok(Err(_)) | Err(_) => {
+        Ok(state) => state,
+        Err(_) => {
             return AttemptWorkResult {
                 outcome: ExecutorOutcome::Unknown {
                     what: "sandbox_release_failed".to_owned(),
@@ -3044,22 +2990,14 @@ async fn issue_sandbox_stop(
     ctx: &ExecCtx,
 ) -> IssueResult<HostObjectAbsenceProof> {
     if grant.sandbox_facts.is_none() {
-        let receipts_c = deps.receipts.clone();
-        let create_id = spec.create_request_id.clone();
-        let epoch = spec.origin_physical_epoch.clone();
-        let lease_id = spec.lease_id.clone();
-        let sbx_id = spec.sandbox_id.clone();
-        let sref = spec.storage.storage_ref.clone();
-        let sgen = spec.storage.attachment_generation;
-        let settled_evidence = handle
-            .run_blocking("sandbox-stop-check-unmaterialized", move || {
-                receipts_c.settled_unmaterialized_create_evidence(
-                    &create_id, &epoch, &lease_id, &sbx_id, &sref, sgen,
-                )
-            })
-            .await
-            .ok()
-            .flatten();
+        let settled_evidence = deps.receipts.settled_unmaterialized_create_evidence(
+            &spec.create_request_id,
+            &spec.origin_physical_epoch,
+            &spec.lease_id,
+            &spec.sandbox_id,
+            &spec.storage.storage_ref,
+            spec.storage.attachment_generation,
+        );
         match settled_evidence {
             Some(StorageEvidence::NotTouched | StorageEvidence::PriorAvailable) => {
                 return build_exact_stop_issue_result(
