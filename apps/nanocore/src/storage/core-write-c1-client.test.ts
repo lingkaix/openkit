@@ -194,7 +194,7 @@ describe('Core Write Re-Cut Lane C1 (Main client, reconciler, and test seams)', 
     // Cannot reattach before observing real worker exit.
     expect(() => reconciler.markHostReattached(0, 'host-0:inc-1')).toThrow(/real worker exit/);
 
-    // Readback while worker is alive MUST return still-unknown('worker-alive').
+    // With no receipt and no ended attempt, isolation alone proves nothing.
     expect(
       await reconciler.readbackByOriginalKey({
         databaseKey: 'core:/tmp/core.sqlite',
@@ -204,7 +204,7 @@ describe('Core Write Re-Cut Lane C1 (Main client, reconciler, and test seams)', 
     ).toEqual({
       kind: 'still-unknown',
       originalKey,
-      reason: 'worker-alive',
+      reason: 'attempt-running',
     });
 
     // Mark reattach failed -> returns still-unknown('reattach-failed') and keeps host isolated.

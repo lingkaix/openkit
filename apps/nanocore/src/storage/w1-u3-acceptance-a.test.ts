@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { allocateEntityId } from '@openkit/protocol';
 import type { HostSandboxObjectSpec } from '@openkit/worker-protocol';
+import Database from 'better-sqlite3';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import {
   bindSchedulerExecutionAttemptSession,
@@ -32,6 +33,7 @@ import {
   watchDecision,
   within,
 } from './core-write-witness-journal.fixture.js';
+import { transport } from './core-write-witness-transport.fixture.js';
 import { openCoreDb } from './db.js';
 import { createTargetPublicationBarrier } from './nanohost-transport-owner.js';
 import { nativeProductScope } from './workspace-file-records.js';
@@ -979,3 +981,51 @@ it('receipt/readback matrix uses the original attempt, receipt and connection te
     await ending;
   }
 }, 20000);
+
+it('RA11 Core journal containment resolves its workspace off Main', async () => {
+  const { f, client, h } = await setup();
+  const sql = vi.spyOn(Database.prototype, 'prepare');
+  try {
+    h.core.sqlite.prepare('SELECT 1');
+    expect(sql).toHaveBeenCalledWith('SELECT 1');
+    sql.mockClear();
+    await observe(
+      client.coreJournal(f.database, {
+        kind: 'containment-check',
+        policy: { schemaVersion: 1, statements: [] },
+        ref: {
+          execution: { owner: { kind: 'server' }, executionId: 'absent-original' },
+          stepId: 'quarantine',
+        },
+      })
+    );
+    const reads = sql.mock.calls
+      .map(([query]) => String(query))
+      .filter((q) => /control_execution_steps/i.test(q));
+    expect(reads).toEqual([]);
+  } finally {
+    sql.mockRestore();
+  }
+});
+
+it('RA20 physical readiness never prepares a RuntimeTarget query on Main', async () => {
+  const t = await transport();
+  t.authority.bindPublicationBarrier!(
+    t.storage.v2?.publicationBarrier ?? t.storage.publicationBarrier!
+  );
+  const peer = await t.connectPeer();
+  expect(await peer.admit()).toMatchObject({ ok: true, connectionGeneration: 1 });
+  const sql = vi.spyOn(Database.prototype, 'prepare');
+  try {
+    t.core.sqlite.prepare('SELECT 1');
+    expect(sql).toHaveBeenCalledWith('SELECT 1');
+    sql.mockClear();
+    await peer.ready(1);
+    const reads = sql.mock.calls.filter(([query]) =>
+      /SELECT[\s\S]*nanohost_runtime_targets/i.test(String(query))
+    );
+    expect(reads).toHaveLength(0);
+  } finally {
+    sql.mockRestore();
+  }
+});

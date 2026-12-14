@@ -26,7 +26,7 @@ const types = 'storage/core-write-types.ts';
 
 const rules = {
   a: 'Exact owner exports',
-  b: 'SQLite drivers only in workers and unreachable from Main',
+  b: 'W1 imports no driver or opener and Main has no authority SQL',
   c: 'Private Core worker protocol and post only at the entry',
   d: 'Authority table SQL only at its owner',
   e: 'Exactly one production call for each decision',
@@ -136,6 +136,27 @@ const writeOwners = new Map([
   ['nanohost_transport_tokens', ['auth/nanohost-transport-native.ts']],
   ['nanohost_runtime_targets', ['runtime/nanohost-runtime-target-records.ts']],
 ]);
+// SUP-W1-RULEB-SCOPE-1214 (17:57Z). Direct driver/opener edges for W1.
+// The broader read and backup graph is owned by validate-main-sync-apis.
+const sqlModules = new Set([...sqlOwners.values(), ...writeOwners.values()].flat());
+const w1Owners = new Set([
+  ...ownerExports.keys(),
+  ...sqlModules,
+  'runtime/nanohost-object-exchange.ts',
+  'runtime/nanohost-session-dispatch.ts',
+  'storage/nanohost-transport-owner.ts',
+  'runtime/worker-storage-bindings.ts',
+]);
+const legacyOpeners = new Set([
+  'storage/db.ts',
+  'storage/app-db.ts',
+  'storage/control-store-product-records.ts',
+  'storage/data-root-backup.ts',
+  'storage/layout-report.ts',
+  'storage/workspace-backup.ts',
+  'storage/workspace-recovery-journal.ts',
+]);
+const authority = new Set([...sqlOwners.keys(), 'control_execution_steps']);
 const driver = /^(?:better-sqlite3(?:\/.*)?|node:sqlite|sqlite3)$/;
 const production = (path) =>
   !/(?:^|\/)(?:test-support|__tests__|__fixtures__|node_modules)(?:\/|$)|\.(?:test|spec|test-support|fixture|d)\.[cm]?[jt]sx?$/.test(
@@ -237,7 +258,27 @@ function sqlText(node) {
     return (sqlText(node.left) ?? ' ? ') + (sqlText(node.right) ?? ' ? ');
   }
 }
-function checkSql(path, node, report) {
+function checkSql(path, node, report, read) {
+  // Drizzle can build the SELECT without a literal SQL statement.
+  if (
+    ts.isCallExpression(node) &&
+    ts.isPropertyAccessExpression(node.expression) &&
+    /^(?:from|(?:left|inner|right|full|cross)Join)$/.test(node.expression.name.text)
+  ) {
+    const arg = node.arguments[0];
+    const name =
+      arg &&
+      (ts.isIdentifier(arg)
+        ? arg.text
+        : ts.isPropertyAccessExpression(arg)
+          ? arg.name.text
+          : undefined);
+    if (name) {
+      const table = name.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
+      if (authority.has(table) || table.startsWith('host_desired_')) read(node, table);
+    }
+  }
+
   const parent = node.parent;
   if (
     parent &&
@@ -260,6 +301,11 @@ function checkSql(path, node, report) {
   )
     return;
   const words = new Set(text.toLowerCase().match(/[a-z_]\w*/g));
+  if (words.has('select') || words.has('join')) {
+    for (const table of words) {
+      if (authority.has(table) || table.startsWith('host_desired_')) read(node, table);
+    }
+  }
   for (const [table, allowed] of sqlOwners) {
     if (words.has(table) && !allowed.includes(path)) report('d', node, table);
   }
@@ -358,6 +404,8 @@ function check(input, mainModules = []) {
   const findings = [];
   const edges = new Map();
   const imports = [];
+  const openerEdges = [];
+  const reads = [];
   const wireAccess = [];
   const reexports = [];
   const add = (rule, path, line, detail) => findings.push({ rule, path, line, detail });
@@ -416,6 +464,7 @@ function check(input, mainModules = []) {
         const [spec, live] = ref;
         const target = modulePath(path, spec, files);
         if (live && files.has(target)) deps.push(target);
+        if (live && legacyOpeners.has(target)) openerEdges.push([path, line(source, node), target]);
         if (live && driver.test(spec)) imports.push({ path, line: line(source, node), spec });
         if (privateModules.has(target) && path !== entry)
           wireAccess.push([path, line(source, node), `imports ${target}`]);
@@ -445,7 +494,7 @@ function check(input, mainModules = []) {
         if (member === 'postMessage')
           wireAccess.push([path, line(source, node), 'accesses postMessage outside the entry']);
       }
-      checkSql(path, node, report);
+      checkSql(path, node, report, (at, table) => reads.push([path, line(source, at), table]));
     });
   }
   const fromMain = reachable(edges, [main, ...mainModules]);
@@ -454,14 +503,28 @@ function check(input, mainModules = []) {
   for (const [path, position, detail] of wireAccess) {
     if (!workerOnly(path)) add('c', path, position, detail);
   }
+  for (const [path, position, target] of openerEdges) {
+    if (w1Owners.has(path)) add('b', path, position, `b1 imports opener ${target}`);
+  }
   for (const { path, line, spec } of imports) {
-    if (!workerOnly(path))
-      add(
-        'b',
-        path,
-        line,
-        spec + (fromMain.has(path) ? ' reachable from Main' : ' outside worker modules')
-      );
+    if (w1Owners.has(path)) add('b', path, line, `b1 imports driver ${spec}`);
+  }
+  // One finding per SQL module, even when many Main modules import it.
+  const mixed = new Set(sqlModules);
+  for (const [path] of reads) if (fromWorker.has(path)) mixed.add(path);
+  for (const path of mixed) {
+    if (!fromMain.has(path)) continue;
+    const callers = [...fromMain].filter((parent) => edges.get(parent)?.includes(path));
+    add(
+      'b',
+      path,
+      1,
+      `b2 ${fromWorker.has(path) ? 'mixed' : 'Main'} SQL owner, imported by ${callers.join(', ') || 'server entry'}`
+    );
+  }
+  for (const [path, position, table] of reads) {
+    if (fromMain.has(path) && !fromWorker.has(path))
+      add('b', path, position, `b3 Main reads ${table}`);
   }
   decisionCalls(files, edges, reexports, add);
   return findings;
@@ -499,17 +562,21 @@ function examples() {
     ],
     [
       worker,
-      "import { lookupDecidingReceiptInTx as decide } from './core-write-receipts.js'; decide(); import './nanohost-desired-objects-native.js';",
+      "import { lookupDecidingReceiptInTx as decide } from './core-write-receipts.js'; decide(); import './nanohost-desired-objects-native.js'; import '../runtime/mixed.js';",
     ],
     [
       receipt,
-      "import Database from 'better-sqlite3'; export function lookupDecidingReceiptInTx() { db.prepare('SELECT 1 FROM idempotency_requests'); }",
+      "export function lookupDecidingReceiptInTx() { db.prepare('SELECT 1 FROM idempotency_requests'); }",
     ],
     [decide, 'export function decideDesiredObjectTransition() {}'],
     [
       desired,
       "import * as transitions from './desired-object-decide.js'; export function applyNanoHostDesiredObjectsMutation(){ transitions.decideDesiredObjectTransition(); db.exec('DELETE FROM host_desired_objects'); }",
     ],
+    ['runtime/worker-storage-bindings.ts', ''],
+    ['runtime/mixed.ts', "db.prepare('SELECT * FROM control_execution_steps')"],
+    ['storage/db.ts', "import Database from 'better-sqlite3';"],
+    ['storage/bridge.ts', "export {openCoreReadDb as open} from './db.js';"],
     ['runtime/misc.test.ts', "import Database from 'better-sqlite3';"],
   ]);
   const samples = [
@@ -549,13 +616,13 @@ function examples() {
     ['a', client, 'export * from "./raw.js";', 'function post() {}'],
     [
       'b',
-      main,
+      client,
       'import Database from "better-sqlite3";',
       'import type Database from "better-sqlite3";',
     ],
     [
       'b',
-      main,
+      'runtime/worker-storage-bindings.ts',
       'export { default as Database } from "better-sqlite3";',
       'export { default as fs } from "node:fs";',
     ],
@@ -565,10 +632,25 @@ function examples() {
       'export * from "./storage/core-write-receipts.js";',
       'export type * from "./storage/core-write-receipts.js";',
     ],
-    ['b', main, 'const db = await import("node:sqlite");', 'const db = await import("node:fs");'],
     [
       'b',
       main,
+      "coreDb.sqlite.prepare('SELECT * FROM control_execution_steps');",
+      "coreDb.sqlite.prepare('SELECT * FROM ordinary');",
+    ],
+    [
+      'b',
+      main,
+      'orm.select().from(schema.controlExecutionSteps);',
+      'orm.select().from(schema.ordinary);',
+    ],
+    ['b', client, "import {open} from './db.js';", "import type {open} from './db.js';"],
+    ['b', main, "import './runtime/mixed.js';", "import type {X} from './runtime/mixed.js';"],
+    ['b', main, "import './storage/core-write-receipts.js';", "import './storage/bridge.js';"],
+    ['b', client, 'const db = await import("node:sqlite");', 'const db = await import("node:fs");'],
+    [
+      'b',
+      entry,
       'const load=require; load("better-sqlite3");',
       'const load=require; load("node:fs");',
     ],
@@ -595,7 +677,7 @@ function examples() {
     ['d', main, "db.exec('DELETE FROM host_desired_objects');", "db.exec('DELETE FROM ordinary');"],
     [
       'd',
-      main,
+      worker,
       'db.prepare("select * FROM \\"lifecycle_original_commits\\"")',
       '// SELECT * FROM lifecycle_original_commits',
     ],
