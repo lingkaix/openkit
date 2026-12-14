@@ -22,7 +22,9 @@ async fn collect_object(
     let event = tokio::time::timeout(
         std::time::Duration::from_secs(8),
         crate::create_receipt_witness_tests::completion(runtime),
-    ).await.expect("collection stalled");
+    )
+    .await
+    .expect("collection stalled");
     let WorkerObservation::ExecutorFinished {
         id: actual,
         attempt: 1,
@@ -49,7 +51,8 @@ async fn h1_r3_real_object_dispatch_collector_and_sender() {
         &coordinator,
     );
     crate::create_receipt_witness_tests::resident(
-        &mut runtime, coordinator.fixture_native_id(EpochCoordinator::COLLECTION_FIXTURE_ID),
+        &mut runtime,
+        coordinator.fixture_native_id(EpochCoordinator::COLLECTION_FIXTURE_ID),
     );
     std::fs::write(worktree.join("a"), b"base").unwrap();
     let sandbox = EpochCoordinator::COLLECTION_FIXTURE_ID;
@@ -82,8 +85,7 @@ async fn h1_r3_real_object_dispatch_collector_and_sender() {
     std::fs::write(worktree.join("a"), vec![0x41; 200 * 1024]).unwrap();
     let (sender, driver, server) =
         collect_transport(CollectResultScript::CloseAfterOneChunk, 1024, 256 * 1024).await;
-    let lost =
-        collect_object(&mut runtime, &"cd".repeat(32), spec.clone(), Some(&sender)).await;
+    let lost = collect_object(&mut runtime, &"cd".repeat(32), spec.clone(), Some(&sender)).await;
     assert!(matches!(
         lost,
         ExecutorOutcome::Failed { .. } | ExecutorOutcome::Unknown { .. }

@@ -11,7 +11,10 @@ fn secret_registry_drop_zeroes_secrets_and_releases_arc_without_leak() {
         (view, observer)
     };
     assert!(observer.is_wiped());
-    assert_eq!(view.with_unsealed_bytes(|_| ()), Err(SecretBufError::Zeroed));
+    assert_eq!(
+        view.with_unsealed_bytes(|_| ()),
+        Err(SecretBufError::Zeroed)
+    );
     drop(view);
     assert_eq!(Arc::strong_count(&observer.slot), 1);
 }
@@ -29,5 +32,8 @@ fn secret_registry_revokes_registered_view_synchronously() {
     assert!(view.with_unsealed_bytes(|_| ()).is_err());
     drop(unit);
     assert!(observer.is_wiped());
-    assert_eq!(view.with_unsealed_bytes(|_| ()), Err(SecretBufError::Zeroed));
+    assert_eq!(
+        view.with_unsealed_bytes(|_| ()),
+        Err(SecretBufError::Zeroed)
+    );
 }

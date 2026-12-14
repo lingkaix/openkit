@@ -2,12 +2,12 @@ use super::*;
 
 #[tokio::test]
 async fn write_credential_slot_secret_seals_at_delivery_and_cleans_staged_dirs_off_loop() {
-    use crate::exec_core::{AttemptRuntime, AttemptWorkResult, LaneConfig, SpawnOutcome};
+    use crate::exec_core::ExecutorOutcome;
     use crate::exec_core::{
         AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget,
     };
     use crate::exec_core::{AttemptGrant, AttemptId, AttemptKey, AttemptOp, AttemptResidue};
-    use crate::exec_core::ExecutorOutcome;
+    use crate::exec_core::{AttemptRuntime, AttemptWorkResult, LaneConfig, SpawnOutcome};
     use crate::object_contract::HostObjectKind;
 
     let fixture = Fixture::new();
@@ -51,8 +51,14 @@ async fn write_credential_slot_secret_seals_at_delivery_and_cleans_staged_dirs_o
         )
         .is_err()
     );
-    assert!(!invalid_view.is_sealed(), "invalid secret must not be sealed");
-    assert!(invalid_obs.is_wiped(), "dropped invalid secret must be zeroed");
+    assert!(
+        !invalid_view.is_sealed(),
+        "invalid secret must not be sealed"
+    );
+    assert!(
+        invalid_obs.is_wiped(),
+        "dropped invalid secret must be zeroed"
+    );
 
     // 3. Valid SecretBuf seals at delivery and schedules StagedTempDirs off-loop via AttemptRuntime.
     let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
@@ -83,31 +89,39 @@ async fn write_credential_slot_secret_seals_at_delivery_and_cleans_staged_dirs_o
     let secret = SecretBuf::from_string(SECRET_A.to_owned());
     let observer = secret.wipe_observer();
     let view = secret.revocable_view();
-    let outcome = runtime.spawn(grant, Default::default(), move |_grant, _loans, handle| async move {
-        let tickets = write_credential_slot_secret(
-            &paths,
-            CredentialSlot::A,
-            SlotSecretWriteMaterial {
-                token_id: "tok_offloop".to_owned(),
-                issuance_generation: 4,
-                identity_id: IDENTITY.to_owned(),
-                deployment_id: DEPLOYMENT.to_owned(),
-                secret,
-            },
-            Some(&handle),
-        )
-        .expect("write_credential_slot_secret off-loop");
-        assert_eq!(tickets.len(), 2, "both staged dirs scheduled as cleanup stages");
-        for ticket in tickets {
-            drop(ticket);
-        }
-        AttemptWorkResult::simple(
-            ExecutorOutcome::Succeeded {
-                result: serde_json::json!({}),
-            },
-            AttemptResidue::None,
-        )
-    });
+    let outcome = runtime.spawn(
+        grant,
+        Default::default(),
+        move |_grant, _loans, handle| async move {
+            let tickets = write_credential_slot_secret(
+                &paths,
+                CredentialSlot::A,
+                SlotSecretWriteMaterial {
+                    token_id: "tok_offloop".to_owned(),
+                    issuance_generation: 4,
+                    identity_id: IDENTITY.to_owned(),
+                    deployment_id: DEPLOYMENT.to_owned(),
+                    secret,
+                },
+                Some(&handle),
+            )
+            .expect("write_credential_slot_secret off-loop");
+            assert_eq!(
+                tickets.len(),
+                2,
+                "both staged dirs scheduled as cleanup stages"
+            );
+            for ticket in tickets {
+                drop(ticket);
+            }
+            AttemptWorkResult::simple(
+                ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({}),
+                },
+                AttemptResidue::None,
+            )
+        },
+    );
     assert!(matches!(outcome, SpawnOutcome::Registered { .. }));
 
     let notice = done_rx

@@ -18,22 +18,21 @@ fn failed_stock_export_does_not_change_local_storage_result() {
         std::env::temp_dir().join(format!("nanohost-telemetry-export-{}", std::process::id()));
     let mut owner = runtime.block_on(async {
         let (coordinator, _) =
-            crate::epoch_coordinator::EpochCoordinator::admitted_collection_fixture(&root)
-                .await;
+            crate::epoch_coordinator::EpochCoordinator::admitted_collection_fixture(&root).await;
         let mut session = crate::create_receipt_witness_tests::open_session(
             &root,
             &root.join("receipts"),
             &coordinator,
         );
         crate::create_receipt_witness_tests::resident(
-            &mut session, coordinator.fixture_native_id(crate::epoch_coordinator::EpochCoordinator::COLLECTION_FIXTURE_ID),
+            &mut session,
+            coordinator.fixture_native_id(
+                crate::epoch_coordinator::EpochCoordinator::COLLECTION_FIXTURE_ID,
+            ),
         );
         session
     });
-    async fn inspect(
-        owner: &mut crate::SessionControlLoop,
-        id: String,
-    ) -> serde_json::Value {
+    async fn inspect(owner: &mut crate::SessionControlLoop, id: String) -> serde_json::Value {
         use crate::exec_core::ExecutorOutcome;
         use crate::release_recut_tests::{Dispatch, Observation as WorkerObservation};
         crate::create_receipt_witness_tests::start(

@@ -4,13 +4,13 @@ use crate::SessionControlLoop;
 use crate::create_receipt_witness_tests as fixture;
 use crate::epoch_coordinator::EpochCoordinator;
 use crate::exec_core::Clock;
-use crate::exec_core::{GuardedReceiptSettlement, ReceiptKey};
 use crate::exec_core::ControlEvent;
+use crate::exec_core::{GuardedReceiptSettlement, ReceiptKey};
+use crate::exec_core::{ReceiptStore, SharedReceiptStore, StorageEvidence};
 use crate::object_contract::{
     HostDesiredObject,
     HostObjectWant::{Absent, Forget, Run},
 };
-use crate::exec_core::{ReceiptStore, SharedReceiptStore, StorageEvidence};
 use crate::release_recut_tests::{sandbox, transfer};
 use crate::session_test_peer::FixtureRoot;
 use bytes::Bytes;
@@ -210,7 +210,9 @@ async fn prior_create_failure_does_not_issue_a_fence() {
 async fn unrelated_forget_cannot_retire_a_live_create_receipt() {
     let dir = root("forget");
     let (_host, mut s) = session(&dir.0);
-    s.shared_receipts.seed_admitted_for_test(&original()).unwrap();
+    s.shared_receipts
+        .seed_admitted_for_test(&original())
+        .unwrap();
     s.shared_receipts
         .seed_settled_for_test(
             &original(),
@@ -245,7 +247,7 @@ pub(super) fn run_in_child() -> bool {
     }
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .env(MARKER, name)
-        .args(["--exact", name, "--test-threads=1"])
+        .args(["--exact", name, "--test-threads=1", "--show-output"])
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
@@ -262,8 +264,16 @@ pub(super) fn run_in_child() -> bool {
     }
     let status = child.wait().unwrap();
     let output = reader.join().unwrap();
+    for line in output.lines().filter(|line| line.starts_with("U3 case=")) {
+        eprintln!("{line}");
+    }
     assert!(status.success() && output.contains("1 passed"), "{output}");
     true
+}
+
+pub(super) fn record_hits(case: u8, point: &str, hits: usize) {
+    assert!(hits > 0, "case {case} did not reach {point}");
+    eprintln!("U3 case={case} point={point} hits={hits}");
 }
 
 use crate::exec_core::test_points as points;
@@ -279,65 +289,101 @@ async fn stale_generation_receives_no_standing_bindings() {
     newer.spec["attachmentGeneration"] = json!(2);
     let id = newer.id.clone();
     send(&mut s, 2, vec![sandbox(ID, Run), newer]).await;
-    assert_eq!(points::observe_admitted_bindings_for_object(&s.control, &id), Some(0));
+    let admitted = points::observe_admitted_bindings_for_object(&s.control, &id);
+    record_hits(
+        12,
+        "admitted_bindings_for_object",
+        usize::from(admitted.is_some()),
+    );
+    assert_eq!(admitted, Some(0));
 }
 
 #[tokio::test]
 async fn standing_monitor_owned_until_proved_stop() {
-    if run_in_child() { return; }
+    if run_in_child() {
+        return;
+    }
     let dir = root("monitor-stop");
     let (_host, mut s) = session(&dir.0);
     seed_stop(&s.shared_receipts, ID);
     let bridge = crate::sandbox_bridge::OpenSandboxBridge::new(
-        tokio::spawn(std::future::pending()), String::new(), ID.into(), true);
+        tokio::spawn(std::future::pending()),
+        String::new(),
+        ID.into(),
+        true,
+    );
     let task = tokio::spawn(std::future::pending());
     let probe = task.abort_handle();
-    let monitor = crate::openshell_client::WorkerBootstrapMonitor::from_test_task(
-        task, bridge.task_handle());
+    let monitor =
+        crate::openshell_client::WorkerBootstrapMonitor::from_test_task(task, bridge.task_handle());
     seed_resident(&mut s, Some(monitor), false, None);
     assert!(points::observe_standing_monitor_alive(&s.control, ID));
-    let (_guard,pause) = points::arm_standing_monitor_custody();
+    let (_guard, pause) = points::arm_standing_monitor_custody();
     let check = std::thread::spawn(move || {
         let arrived = pause.wait_arrived_blocking(LIMIT);
         let live = !probe.is_finished();
         pause.release();
-        (arrived, live, probe)
+        (arrived, live, probe, pause.arrived_count())
     });
     send(&mut s, 2, vec![sandbox(ID, Absent)]).await;
-    let (arrived,live,probe) = check.join().unwrap();
+    let (arrived, live, probe, hits) = check.join().unwrap();
+    record_hits(2, "standing_monitor_custody", hits);
     assert!(arrived && live, "monitor ended before Stop confirmation");
     assert_eq!(status(&mut s, ID)["phase"], "absent");
     assert_eq!(points::observe_standing_monitor_count(&s.control), 0);
-    timeout(LIMIT,async {while !probe.is_finished(){tokio::task::yield_now().await;}}).await.expect("monitor ended");
+    timeout(LIMIT, async {
+        while !probe.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("monitor ended");
 }
 
-pub(super) async fn metadata_session(dir: &Path) -> (EpochCoordinator, SessionControlLoop, tokio::sync::mpsc::UnboundedReceiver<String>, crate::docker_ingress::DockerIngress) {
+pub(super) async fn metadata_session(
+    dir: &Path,
+) -> (
+    EpochCoordinator,
+    SessionControlLoop,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+    crate::docker_ingress::DockerIngress,
+) {
     let (mut host, _) = EpochCoordinator::collection_fixture(dir);
     host.fixture_invalidation_reports(dir);
     host.fixture_empty_stop_daemon(dir);
     let peer = crate::host_u3_cases_b_tests::gateway(&mut host, false).await;
     let mut s = fixture::open_session(dir, &dir.join("receipts"), &host);
     fixture::resident(&mut s, "native-id".into());
-    let gate = crate::docker_ingress::DockerIngress::start(&dir.join("admitted"), &dir.join("d.sock")).unwrap();
+    let gate =
+        crate::docker_ingress::DockerIngress::start(&dir.join("admitted"), &dir.join("d.sock"))
+            .unwrap();
     gate.finish_startup().unwrap();
-    gate.admit(&crate::openshell_address::sandbox_name(ID).unwrap()).unwrap();
+    gate.admit(&crate::openshell_address::sandbox_name(ID).unwrap())
+        .unwrap();
     s.sandbox_deps.docker_ingress = Some(gate.handle());
-    (host,s,peer,gate)
+    (host, s, peer, gate)
 }
 
-#[tokio::test(flavor="multi_thread", worker_threads=2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metadata_cannot_start_after_deadline() {
-    if run_in_child() { return; }
+    if run_in_child() {
+        return;
+    }
     let dir = root("metadata");
     let (_host, mut s, _peer, _gate) = metadata_session(&dir.0).await;
     points::reset_worker_metadata_started();
-    let (_guard,pause) = points::arm_worker_metadata_dispatch();
-    send(&mut s,2,vec![sandbox(ID,Absent)]).await;
-    timeout(LIMIT,pause.wait_arrived()).await.expect("queued metadata");
+    let (_guard, pause) = points::arm_worker_metadata_dispatch();
+    send(&mut s, 2, vec![sandbox(ID, Absent)]).await;
+    timeout(LIMIT, pause.wait_arrived())
+        .await
+        .expect("queued metadata");
+    record_hits(13, "worker_metadata_dispatch", pause.arrived_count());
     // The resource observation has a one-second budget.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     pause.release();
-    let exit = timeout(LIMIT,fixture::next_exit(&mut s)).await.expect("Stop joined");
+    let exit = timeout(LIMIT, fixture::next_exit(&mut s))
+        .await
+        .expect("Stop joined");
     assert_eq!(exit.key().object_id, ID);
-    assert_eq!(points::observe_worker_metadata_started(),0);
+    assert_eq!(points::observe_worker_metadata_started(), 0);
 }
