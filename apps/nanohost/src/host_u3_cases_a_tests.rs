@@ -512,3 +512,53 @@ async fn prior_withdrawal(expire: bool) {
     assert!(path.is_file());
     assert_eq!(s.shared_receipts.lookup_receipt(&req).0, "settled");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r1_h03_pending_stop_does_not_admit_concurrent_recovery() {
+    if run_in_child() {
+        return;
+    }
+    use crate::exec_core::{ControlAction, GuardedMutation, IssueResult};
+    let dir = root("h03-recovery");
+    let (_host, mut s, _peer, _gate) = metadata_session(&dir.0, None).await;
+    let object = sandbox(ID, Absent);
+    let q = object.spec["deleteRequestId"].as_str().unwrap().to_string();
+    let key = ReceiptStore::stop_key(q.clone(), ID.into(), ID.into());
+    let (_guard, pause) = points::arm_worker_metadata_dispatch();
+    let event = frame(&mut s, 2, vec![object]).await;
+    let actions = s.control.step(event, s.clock.now());
+    let ctx = actions
+        .iter()
+        .find_map(|a| match a {
+            ControlAction::SpawnAttempt { grant, .. } => Some(grant.ctx.clone()),
+            _ => None,
+        })
+        .unwrap();
+    s.apply_control_actions(actions, None, None).unwrap();
+    timeout(LIMIT, pause.wait_arrived()).await.unwrap();
+    let state = s.shared_receipts.lookup_receipt(&q).0;
+    assert!(ctx.check().is_ok());
+    let mut called = false;
+    let result = timeout(
+        LIMIT,
+        GuardedMutation::recover_pending_async(&ctx, &s.shared_receipts, key, |_| async {
+            called = true;
+            IssueResult::<()>::Uncertain {
+                what: "check".into(),
+                inspection: "check".into(),
+            }
+        }),
+    )
+    .await;
+    pause.release();
+    join(&mut s).await;
+    assert_eq!(state, "admitted");
+    assert!(
+        result.is_ok(),
+        "recovery did not decide while the owner was active"
+    );
+    assert!(
+        !called,
+        "recovery started before original Stop ended"
+    );
+}
