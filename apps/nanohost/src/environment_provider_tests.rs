@@ -7,16 +7,18 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{MetadataExt, chown};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use openshell_sdk::{SandboxPhase, SandboxRef, SandboxSpec};
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::time::{Instant, sleep, timeout};
 
-use super::*;
-use crate::epoch_coordinator::DockerImageBackend;
-use crate::openshell_client::NanoHostOpenShellClient;
-use crate::openshell_policy::render_sandbox_policy;
-use crate::persistent_volume::{PERSISTENT_VOLUME_ROOT, StorageMount};
+use crate::epoch_runtime::*;
+use crate::epoch_runtime::DockerImageBackend;
+use crate::epoch_runtime::NanoHostOpenShellClient;
+use crate::contract::render_sandbox_policy;
+use crate::contract::PERSISTENT_VOLUME_ROOT;
+use crate::epoch_runtime::StorageMount;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Seen {
@@ -571,7 +573,7 @@ async fn stock_environment_provider_fresh_epoch() {
 /// separately proves that the provider preserves these names and full labels.
 #[test]
 fn v1_address_round_trip_preserves_original_identity() {
-    use crate::openshell_address::{
+    use crate::contract::{
         AddressError, BoundAddress, EPOCH_LABEL, INCARNATION_LABEL, IncarnationRow, ProviderScope,
     };
 
@@ -649,7 +651,7 @@ fn v1_address_round_trip_preserves_original_identity() {
 #[tokio::test]
 #[ignore = "requires the guarded dev-only stock Gateway lab"]
 async fn stock_environment_provider_v1_address() {
-    use crate::openshell_address::{AddressError, BoundAddress, IncarnationRow, ProviderScope};
+    use crate::contract::{AddressError, BoundAddress, IncarnationRow, ProviderScope};
 
     let lab = stock_lab_path();
     let fixture = StockFixture::connect(&lab).await;

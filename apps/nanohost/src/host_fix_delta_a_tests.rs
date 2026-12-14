@@ -3,19 +3,19 @@
 use crate::SessionControlLoop;
 use crate::exec_core::{AttemptWorkResult, SpawnOutcome};
 use crate::create_receipt_witness_tests::{admit, collection_facts, desired, open_session, resident};
-use crate::epoch_coordinator::EpochCoordinator;
+use crate::epoch_runtime::EpochCoordinator;
 use crate::exec_core::Clock;
 use crate::exec_core::{
     AttemptGrant, AttemptOp, AttemptResidue, AttemptReturns, ControlAction, ControlEvent,
     PublicationDecision, PublicationProposal,
 };
 use crate::exec_core::ExecutorOutcome;
-use crate::object_contract::{
+use crate::contract::{
     HostDesiredObject, HostDesiredSet, HostObjectAbsenceProof, HostObjectWant::{Absent, Forget, Run},
     HostSessionRef, OBJECT_SCHEMA_VERSION, canonical_json_string,
 };
 use crate::release_recut_tests::{sandbox, transfer};
-use crate::sandbox_bridge::OpenSandboxBridge;
+use crate::epoch_runtime::OpenSandboxBridge;
 use crate::session_test_peer::FixtureRoot;
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
@@ -121,9 +121,9 @@ async fn bootstrap_cannot_cross_targets() {
     resident(&mut s, "native-a".into());
     let (other, _) = admit(&mut s, sandbox(OTHER, Run));
     let route = bridge(OTHER);
-    let monitor = crate::openshell_client::WorkerBootstrapMonitor::from_test_task(
+    let monitor = crate::epoch_runtime::WorkerBootstrapMonitor::from_test_task(
         tokio::spawn(std::future::pending()), route.task_handle());
-    let decision = s.control.attach_standing_bootstrap(&other.key, ID, monitor, s.clock.now());
+    let decision = s.control.attach_standing_bootstrap(&other.key, ID, s.sandbox_deps.vault.store_bootstrap(monitor), s.clock.now());
     // A Stop is the only operation that can retrieve A's monitor.
     let _release = stop(&mut s);
     let wrong_owner = crate::exec_core::test_points::observe_standing_monitor_alive(&s.control,ID);
@@ -137,13 +137,14 @@ async fn joined_return_cannot_install_another_targets_bridge() {
     let (_root, _host, mut s) = setup("return");
     resident(&mut s, "native-a".into());
     let (other, loans) = admit(&mut s, sandbox(OTHER, Run));
-    let spawn = s.attempt_runtime.spawn(other, loans, |_, _, _| async {
+    let vault_for_other = s.sandbox_deps.vault.clone();
+    let spawn = s.attempt_runtime.spawn(other, loans, move |_, _, _| async move {
         AttemptWorkResult {
             outcome: ExecutorOutcome::Unknown {
                 what: "unproved".into(), inspection: "required".into(), detail: None,
             },
             returns: AttemptReturns {
-                sandbox_id: Some(ID.into()), bridge: Some(bridge(OTHER)), ..Default::default()
+                sandbox_id: Some(ID.into()), bridge: Some(vault_for_other.store_bridge(bridge(OTHER))), ..Default::default()
             },
             residue: AttemptResidue::Unknown, proof: None,
         }
@@ -286,7 +287,7 @@ for _ in range(100):
     let (grant, loans) = admit(&mut s, transfer("metadata", ID));
     let dir = root.0.clone();
     let spawn = s.attempt_runtime.spawn(grant, loans, move |grant, _, handle| async move {
-        let _ = crate::resource_summary::observe_from_sources_with_handle(Some(&handle), &grant.ctx,
+        let _ = crate::observe::observe_from_sources_with_handle(Some(&handle), &grant.ctx,
             &dir.join("fixture.sock"), "native-a", "fixture", &binary, &dir, &dir).await;
         AttemptWorkResult::simple(ExecutorOutcome::Succeeded { result: json!({}) }, AttemptResidue::None)
     });
@@ -365,7 +366,7 @@ async fn t12_before_join_cannot_disable_t16() {
     let route = bridge(ID);
     let response = tokio::spawn(std::future::pending());
     let lost = response.abort_handle();
-    let monitor = crate::openshell_client::WorkerBootstrapMonitor::from_test_task(
+    let monitor = crate::epoch_runtime::WorkerBootstrapMonitor::from_test_task(
         response, route.task_handle());
     assert_eq!(s.control.publish(key.clone(), PublicationProposal::NewSandboxFacts {
         sandbox_id: ID.into(), facts: collection_facts("native-a".into()), carrier: None,
@@ -376,9 +377,9 @@ async fn t12_before_join_cannot_disable_t16() {
             kind: crate::exec_core::StandingServiceKind::Bridge,
             incarnation_id: ID.into(), service_id: "fixture".into(),
         },
-        bridge: Some(route),
+        bridge: Some(s.sandbox_deps.vault.store_bridge(route)),
     }, s.clock.now()), PublicationDecision::Accepted);
-    assert_eq!(s.control.attach_standing_bootstrap(&key, ID, monitor, s.clock.now()),
+    assert_eq!(s.control.attach_standing_bootstrap(&key, ID, s.sandbox_deps.vault.store_bootstrap(monitor), s.clock.now()),
         PublicationDecision::Accepted);
     s.control.step(ControlEvent::AttemptRunning {
         key, facts: facts.clone(), sandbox_facts: None, carrier: None,
@@ -409,9 +410,9 @@ async fn lost_stop_reply_keeps_monitor_owned_or_aborted() {
     let route = bridge(ID);
     let response = tokio::spawn(std::future::pending());
     let probe = response.abort_handle();
-    let monitor = crate::openshell_client::WorkerBootstrapMonitor::from_test_task(
+    let monitor = crate::epoch_runtime::WorkerBootstrapMonitor::from_test_task(
         response, route.task_handle());
-    assert_eq!(s.control.attach_standing_bootstrap(&grant.key, ID, monitor, s.clock.now()),
+    assert_eq!(s.control.attach_standing_bootstrap(&grant.key, ID, s.sandbox_deps.vault.store_bootstrap(monitor), s.clock.now()),
         PublicationDecision::Accepted);
     crate::create_receipt_witness_tests::join_fixture_create(&mut s, grant.key,
         json!({"state":"created"}), Some(collection_facts("native-a".into())));
@@ -435,7 +436,7 @@ async fn accepted_late_proof_reaches_join() {
     let proof = HostObjectAbsenceProof::ExactStop {
         incarnation_id: ID.into(), sandbox_id: ID.into(),
         origin_physical_epoch: EPOCH.into(), observing_physical_epoch: EPOCH.into(),
-        writer_observation: crate::sandbox_worker::stopped_writer_projection(
+        writer_observation: crate::workers::stopped_writer_projection(
             "storage-one", &format!("sha256:{}", "b".repeat(64)), 1),
         resource_summary: None,
     };

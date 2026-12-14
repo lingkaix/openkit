@@ -1,13 +1,13 @@
 //! NanoHost object contract. Use the real receipt writer, scheduler and
 //! Docker HTTP ingress. The daemon is a local Unix socket under the fixture.
 use crate::create_receipt_witness_tests as fixture;
-use crate::docker_ingress::DockerIngress;
+use crate::epoch_runtime::DockerIngress;
 use crate::exec_core::Clock;
 use crate::exec_core::ControlAction;
 use crate::exec_core::SharedReceiptStore;
 use crate::exec_core::{GuardedReceiptSettlement, ReceiptKey};
 use crate::host_u3_cases_a_tests::{ID, LIMIT, OTHER, frame, open, root, session, status};
-use crate::object_contract::{
+use crate::contract::{
     HostDesiredObject, HostObjectKind,
     HostObjectWant::{Absent, Run},
 };
@@ -166,7 +166,7 @@ async fn refusal_keeps_uncertain_siblings_reservation() {
     );
 }
 
-use crate::{SessionControlLoop, epoch_coordinator::EpochCoordinator};
+use crate::{SessionControlLoop, epoch_runtime::EpochCoordinator};
 use bytes::Bytes;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -194,8 +194,8 @@ fn ready_response() -> Bytes {
         EpochCoordinator::COLLECTION_FIXTURE_NAME.as_bytes(),
     ));
     for (key, value) in [
-        (crate::openshell_address::INCARNATION_LABEL, ID),
-        (crate::openshell_address::EPOCH_LABEL, EPOCH),
+        (crate::contract::INCARNATION_LABEL, ID),
+        (crate::contract::EPOCH_LABEL, EPOCH),
     ] {
         let entry = [field(0x0a, key.as_bytes()), field(0x12, value.as_bytes())].concat();
         metadata.extend(field(0x22, &entry));
@@ -224,7 +224,7 @@ fn intent() -> Value {
 }
 
 fn config_response(attached: bool) -> Bytes {
-    let base = crate::openshell_provider_delivery::prepare_static_binding(&intent())
+    let base = crate::contract::prepare_static_binding(&intent())
         .unwrap()
         .base_policy;
     assert!(base.network_policies.is_empty());
@@ -247,7 +247,7 @@ fn config_response(attached: bool) -> Bytes {
     if attached {
         // The fixture declares one HTTPS endpoint and one binary in intent().
         let binding =
-            crate::openshell_provider_delivery::prepare_static_binding(&intent()).unwrap();
+            crate::contract::prepare_static_binding(&intent()).unwrap();
         let name = format!("_provider_{}", binding.provider_name.replace('-', "_"));
         let ep = &binding.profile.endpoints[0];
         assert_eq!(ep.port, 443);
@@ -282,7 +282,7 @@ fn config_response(attached: bool) -> Bytes {
 
 // The create and inventory responses carry only the fixture identity and type.
 fn provider_response() -> Bytes {
-    let binding = crate::openshell_provider_delivery::prepare_static_binding(&intent()).unwrap();
+    let binding = crate::contract::prepare_static_binding(&intent()).unwrap();
     let metadata = field(0x12, binding.provider_name.as_bytes());
     let provider = [
         field(0x0a, &metadata),
@@ -356,7 +356,7 @@ async fn gateway_mode(
                 }
                 "GetSandbox" => ready_response(),
                 "Health" => {
-                    let version = crate::openshell_release::version().unwrap();
+                    let version = crate::contract::version().unwrap();
                     grpc_frame([vec![8, 1, 18, version.len() as u8], version.into_bytes()].concat())
                 }
                 "GetSandboxConfig" => config_response(attached),
@@ -403,7 +403,7 @@ async fn gateway_mode(
 const DATA: &[u8] = b"test";
 
 pub(super) fn import(
-    want: crate::object_contract::HostObjectWant,
+    want: crate::contract::HostObjectWant,
     provider: bool,
 ) -> HostDesiredObject {
     let mut spec = json!({
@@ -680,14 +680,14 @@ async fn withdrawal_during_body() {
 
 pub(super) fn seed_resident(
     s: &mut SessionControlLoop,
-    monitor: Option<crate::openshell_client::WorkerBootstrapMonitor>,
+    monitor: Option<crate::epoch_runtime::WorkerBootstrapMonitor>,
     binding: bool,
     carrier: Option<&Path>,
 ) {
     fixture::resident(s, "native-id".into());
     let binding = binding.then(|| {
         (
-            crate::openshell_provider_delivery::StaticProviderBinding {
+            crate::contract::StaticProviderBinding {
                 metadata: json!({}),
                 profile: Default::default(),
                 provider_name: "fixture".into(),
@@ -708,9 +708,14 @@ pub(super) fn seed_resident(
         ID,
         EPOCH,
         fixture::collection_facts("native-id".into()).storage,
-        monitor,
+        monitor.map(|m| s.sandbox_deps.vault.store_bootstrap(m)),
         binding,
-        carrier,
+        carrier.map(|root| {
+            let (h, vid) = s.sandbox_deps.vault.store_carrier(
+                crate::epoch_runtime::CredentialCarrier::empty_for_test(root, ID),
+            );
+            (h, Some(vid))
+        }),
     );
 }
 
@@ -733,7 +738,7 @@ async fn empty_carrier_refusal_leaves_no_residue() {
         matches!(
             exit.outcome(),
             crate::exec_core::ExecutorOutcome::Failed {
-                residue: crate::object_contract::FailureResidue::None,
+                residue: crate::contract::FailureResidue::None,
                 ..
             }
         ),
@@ -760,7 +765,7 @@ async fn queued_stop_closes_epoch_before_notification() {
     send(&mut s, 3, vec![sandbox(ID, Absent), import(Run, false)]).await;
     assert_eq!(status(&mut s, ID)["phase"], "releasing");
     let due = s.clock.now()
-        + Duration::from_millis(crate::object_contract::DEADLINE_SANDBOX_RELEASE_MS + 1);
+        + Duration::from_millis(crate::contract::DEADLINE_SANDBOX_RELEASE_MS + 1);
     let actions = s.control.step(crate::exec_core::ControlEvent::Tick, due);
     assert!(
         actions
@@ -902,7 +907,7 @@ pub(super) async fn queued_publication(end_epoch: bool) {
     if end_epoch {
         send(&mut s, 3, vec![sandbox(ID, Absent), import(Run, true)]).await;
         let due = s.clock.now()
-            + Duration::from_millis(crate::object_contract::DEADLINE_SANDBOX_RELEASE_MS + 1);
+            + Duration::from_millis(crate::contract::DEADLINE_SANDBOX_RELEASE_MS + 1);
         let actions = s.control.step(crate::exec_core::ControlEvent::Tick, due);
         assert!(
             actions

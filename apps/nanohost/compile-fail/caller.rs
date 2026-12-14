@@ -4,9 +4,9 @@ use crate::exec_core::{AttemptRuntime, JoinTicket};
 use crate::exec_core::ExecCtx;
 use crate::exec_core::{AttemptKey, ControlEvent, SandboxFacts};
 use crate::exec_core::ExecutorOutcome;
-use crate::object_contract::{HostDesiredObject, HostObjectAbsenceProof};
+use crate::contract::{HostDesiredObject, HostObjectAbsenceProof};
 use crate::exec_core::SharedReceiptStore;
-use crate::sandbox_worker::OwnerControlBridge;
+use crate::workers::OwnerControlBridge;
 use crate::exec_core::RevocableView;
 
 fn replay(runtime: &AttemptRuntime, key: AttemptKey, result: ExecutorOutcome) {
@@ -60,7 +60,7 @@ fn copy(view: &RevocableView) {
     let _bytes = view.with_unsealed_bytes(|b| Vec::from(b)); //~ B09-bytes E0599 with_unsealed_bytes
 }
 
-async fn io(driver: &mut crate::SessionControlLoop, signal: &crate::epoch_coordinator::MemberFailureSignal) {
+async fn io(driver: &mut crate::SessionControlLoop, signal: &crate::epoch_runtime::MemberFailureSignal) {
     let _ = (&driver, signal);
     let _ = std::future::ready(()).await;
     let _ = driver.drive_while(signal, None, None, std::future::ready(())).await; //~ B12 E0599 drive_while

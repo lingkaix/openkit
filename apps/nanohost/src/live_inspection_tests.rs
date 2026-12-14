@@ -20,10 +20,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::credential_slots::{CredentialSelectionContext, CredentialSlot};
-use crate::live_inspection::test_support::{Fixture, inspect_at};
-use crate::live_inspection::{Failure, InspectionServer, InspectionState};
-use crate::nanocore_session::{
+use crate::exec_core::{CredentialSelectionContext, CredentialSlot};
+use crate::observe::test_support::{Fixture, inspect_at};
+use crate::observe::{Failure, InspectionServer, InspectionState};
+use crate::session::{
     CredentialPresentationOutcome, OuterSessionFailure, run_outer_session,
 };
 
@@ -91,7 +91,7 @@ fn native_session(
                     "/api/nanohost/transport/session/admit" => {
                         assert_eq!(bytes, b"{}");
                         let admission = json!({"connectionGeneration":generation,"identityId":"host-fixture","deploymentId":"deployment-fixture","role":"authoritative","mayCarryWork":true});
-                        let mut response = respond.send_response(http::Response::builder().status(200).header(crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER, crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim()).body(()).unwrap(), false).unwrap();
+                        let mut response = respond.send_response(http::Response::builder().status(200).header(crate::contract::NANOHOST_TRANSPORT_REVISION_HEADER, crate::contract::NANOHOST_TRANSPORT_REVISION.trim()).body(()).unwrap(), false).unwrap();
                         response.send_data(bytes::Bytes::from(admission.to_string()), true).unwrap();
                     }
                     "/api/nanohost/transport/session/readiness" => {

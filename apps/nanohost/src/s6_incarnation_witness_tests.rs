@@ -20,11 +20,12 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
-use crate::epoch_coordinator::{EpochCoordinator, WriterAbsenceProof};
-use crate::openshell_address::{BoundAddress, IncarnationRow, ProviderScope};
-use crate::openshell_client::tests::on_create_fixture_stack;
-use crate::persistent_volume::tests::{stored_association, stored_layout, test_store};
-use crate::persistent_volume::{StorageAttachmentRequest, StorageTargetBinding};
+use crate::exec_core::WriterAbsenceProof;
+use crate::epoch_runtime::{EpochCoordinator };
+use crate::contract::{BoundAddress, IncarnationRow, ProviderScope};
+use crate::epoch_runtime::tests::on_create_fixture_stack;
+use crate::durable_store::tests::{stored_association, stored_layout, test_store};
+use crate::contract::{StorageAttachmentRequest, StorageTargetBinding};
 
 #[cfg(target_os = "linux")]
 #[path = "s6_physical_lab_tests.rs"]
@@ -934,12 +935,12 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
                 // Seed one real verified OCI archive into the Host's ImageStore so real Core's
                 // `image.acquire` succeeds locally through `EpochCoordinator::acquire_image` and
                 // Core proceeds directly to `sandbox.create` over authenticated TLS HTTP/2.
-                let archive_bytes = crate::image_acquisition::test_oci_archive(b"s6-w1-worker");
+                let archive_bytes = crate::durable_store::test_oci_archive(b"s6-w1-worker");
                 let image_digest =
-                    crate::image_acquisition::oci_manifest_digest(&archive_bytes).unwrap();
+                    crate::durable_store::oci_manifest_digest(&archive_bytes).unwrap();
                 let archive_path = root.0.join("w1-image.tar");
                 fs::write(&archive_path, &archive_bytes).unwrap();
-                let image_store = crate::image_store::ImageStore::open(
+                let image_store = crate::durable_store::ImageStore::open(
                     root.0.join("images"),
                     root.0.join("epoch"),
                     &[],
@@ -1009,14 +1010,14 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
                 let host_epoch = coordinator.physical_epoch().to_owned();
 
                 let origin = format!("https://localhost:{}", startup["port"].as_u64().unwrap());
-                let transport = crate::nanocore_session::prepare_verified_session_transport(
+                let transport = crate::session::prepare_verified_session_transport(
                     &origin,
-                    &crate::nanocore_session::TlsTrustMaterial::ConfiguredRef {
+                    &crate::session::TlsTrustMaterial::ConfiguredRef {
                         reference: core_dir.join("ca.pem").to_str().unwrap().to_owned(),
                     },
                 )
                 .unwrap();
-                let slot_paths = crate::credential_slots::SlotPairPaths {
+                let slot_paths = crate::exec_core::SlotPairPaths {
                     slot_a_secret: core_dir.join("w1-token-a"),
                     slot_a_companion: core_dir.join("w1-token-a-meta"),
                     slot_b_secret: core_dir.join("w1-token-b"),
@@ -1429,7 +1430,7 @@ async fn slow_pull_overlap() {
         physical_order_coordinator(&root, None, "pull-overlap").await;
     let (entered, mut manifest) = tokio::sync::oneshot::channel();
     let (digest, _registry_lock, _registry) =
-        crate::image_acquisition::session_registry(delay, entered).await;
+        crate::workers::session_registry(delay, entered).await;
     let image_probe = root.0.join("image-probe");
     fs::write(
         &image_probe,

@@ -15,12 +15,12 @@ use crate::exec_core::{
     SandboxStorageTuple, StandingServiceKind, StandingServiceRecord,
 };
 use crate::exec_core::ExecutorOutcome;
-use crate::object_contract::{
+use crate::contract::{
     FailureResidue, HostDesiredObject, HostDesiredSet, HostObjectAbsenceProof, HostObjectKind,
     HostObjectStatus as Status, HostObjectWant, HostSessionRef, canonical_json_string,
     parse_sandbox_spec, parse_transfer_spec,
 };
-use crate::openshell_provider_delivery::StaticProviderBinding;
+use crate::contract::StaticProviderBinding;
 use crate::exec_core::{CreateOutcome, StorageEvidence};
 use crate::exec_core::{SecretBuf, StagedTempDir};
 use crate::witness_harness::{
@@ -300,7 +300,7 @@ impl Driver {
                 scope_digest: DIGEST.into(),
                 layout_digest: DIGEST.into(),
             },
-            credential_view: None, bridge_open: true, static_provider_names: vec![], cleanup_facts: None,
+            credential_view_custody: None, bridge_open: true, static_provider_names: vec![], cleanup_facts: None,
             standing_services: vec![StandingServiceRecord {
                 kind: StandingServiceKind::Bridge,
                 incarnation_id: id.clone(),

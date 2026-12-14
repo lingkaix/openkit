@@ -4,13 +4,13 @@
 use crate::create_receipt_witness_tests::{
     admit, next_exit, open_session, resident, sandbox_object, withdraw,
 };
-use crate::epoch_coordinator::EpochCoordinator;
+use crate::epoch_runtime::EpochCoordinator;
 use crate::exec_core::Clock;
 use crate::exec_core::ControlAction;
 use crate::exec_core::ExecutorOutcome;
 use crate::release_recut_tests::Dispatch;
-use crate::object_contract::{FailureResidue, HostDesiredObject, HostObjectKind, HostObjectWant};
-use crate::persistent_volume::{PersistentVolumeStore, tests::stored_layout};
+use crate::contract::{FailureResidue, HostDesiredObject, HostObjectKind, HostObjectWant};
+use crate::durable_store::{PersistentVolumeStore, tests::stored_layout};
 use crate::session_test_peer::FixtureRoot;
 use crate::SessionControlLoop;
 use bytes::Bytes;
@@ -124,8 +124,8 @@ async fn image_exit_waits_for_the_load_process_group() {
     use tokio::io::AsyncReadExt;
     let dir = root("group");
     let (mut host, _) = EpochCoordinator::collection_fixture(&dir.0);
-    let archive = crate::image_acquisition::test_oci_archive(b"join-load");
-    let digest = crate::image_acquisition::oci_manifest_digest(&archive).unwrap();
+    let archive = crate::durable_store::test_oci_archive(b"join-load");
+    let digest = crate::durable_store::oci_manifest_digest(&archive).unwrap();
     let tar = dir.0.join("image.tar");
     fs::write(&tar, archive).unwrap();
     host.worker_env().image_store.admit_local_archive(&digest, fs::File::open(tar).unwrap(), 1).unwrap();
@@ -182,8 +182,8 @@ fn ready_response() -> Bytes {
         EpochCoordinator::COLLECTION_FIXTURE_NAME.as_bytes(),
     ));
     for (key, value) in [
-        (crate::openshell_address::INCARNATION_LABEL, ID),
-        (crate::openshell_address::EPOCH_LABEL, EPOCH),
+        (crate::contract::INCARNATION_LABEL, ID),
+        (crate::contract::EPOCH_LABEL, EPOCH),
     ] {
         let entry = [field(0x0a, key.as_bytes()), field(0x12, value.as_bytes())].concat();
         metadata.extend(field(0x22, &entry));
@@ -222,7 +222,7 @@ async fn import_case(case: ImportCase) -> (Vec<String>, ExecutorOutcome, usize, 
             let frame = match method {
                 "GetSandbox" => ready_response(),
                 "Health" => {
-                    let version = crate::openshell_release::version().unwrap();
+                    let version = crate::contract::version().unwrap();
                     grpc_frame([vec![8, 1, 18, version.len() as u8], version.into_bytes()].concat())
                 }
                 "GetSandboxConfig" if case == ImportCase::Refused => grpc_frame(Vec::new()),
@@ -348,13 +348,13 @@ async fn provider_policy_refusal_keeps_no_material() {
 #[tokio::test]
 async fn stop_receives_native_id_when_withdrawal_wins_publication() {
     use crate::exec_core::PublicationProposal;
-    use crate::sandbox_worker::OwnerControlMsg;
+    use crate::workers::OwnerControlMsg;
     let (dir, mut session, object) = create_case("late", true);
-    let name = crate::openshell_address::sandbox_name(ID).unwrap();
-    crate::persistent_volume::tests::stored_association(
+    let name = crate::contract::sandbox_name(ID).unwrap();
+    crate::durable_store::tests::stored_association(
         &session.sandbox_deps.persistent_volumes, "volume-new", &name, 1,
     );
-    let (client, gateway) = crate::openshell_client::tests::create_gateway_fixture_for(
+    let (client, gateway) = crate::epoch_runtime::tests::create_gateway_fixture_for(
         "ready-collection", &name, Some((ID, EPOCH)),
     ).await;
     session.sandbox_deps.client.fixture_client(client);
@@ -422,7 +422,7 @@ fn settled_stop_readback_does_not_queue_behind_attempt_work() {
 
 // Encode GetSandboxConfigResponse for this fixture's empty network policy.
 fn config_response() -> Bytes {
-    let base = crate::openshell_provider_delivery::prepare_static_binding(&intent()).unwrap().base_policy;
+    let base = crate::contract::prepare_static_binding(&intent()).unwrap().base_policy;
     assert!(base.network_policies.is_empty());
     let fs = base.filesystem.unwrap();
     let mut paths = Vec::new();
@@ -455,7 +455,7 @@ async fn docker_refusal_before_forwarding_leaves_no_pending_mutation() {
     daemon.set_nonblocking(true).unwrap();
     let clock = Arc::new(SystemClock::new());
     let epoch = EpochCancelToken::new();
-    let ingress = crate::docker_ingress::DockerIngress::start_with_ctx(
+    let ingress = crate::epoch_runtime::DockerIngress::start_with_ctx(
         &gate, &path, clock.clone(), epoch.clone(), None,
     ).unwrap();
     ingress.finish_startup().unwrap();

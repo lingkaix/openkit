@@ -14,7 +14,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConnection, Connection, ServerConfig, ServerConnection};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::{AsyncRustlsClientStream, TlsTrustMaterial, build_verified_tls_client_config};
+use crate::session::{AsyncRustlsClientStream, TlsTrustMaterial, build_verified_tls_client_config};
 
 const FOLLOWUP_REQUEST: &[u8] = b"fixture second request\n";
 const FOLLOWUP_RESPONSE: &[u8] = b"fixture second response\n";

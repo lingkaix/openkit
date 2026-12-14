@@ -1,6 +1,6 @@
 //! H1 qualification through the real session owner, H2 listener and production dispatcher.
 
-use crate::epoch_coordinator::EpochCoordinator;
+use crate::epoch_runtime::EpochCoordinator;
 use crate::session_test_peer::{AppPeer, FixtureRoot, session_inputs};
 use std::cell::Cell;
 use std::future::poll_fn;
@@ -103,13 +103,13 @@ async fn owner_counts_missed_ticks() {
 /// The normal pull checks the same path. The 75 s case also enforces the loop budget.
 #[test]
 fn image_pull_keeps_the_session_responsive() {
-    crate::openshell_client::tests::on_create_fixture_stack(|| {
+    crate::epoch_runtime::tests::on_create_fixture_stack(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .unwrap()
-            .block_on(POLL_SENDS.scope(Cell::new(None), exercise_pull()));
+            .block_on(crate::exec_core::test_points::scope_poll_sends(exercise_pull()));
     });
 }
 
@@ -128,7 +128,7 @@ async fn exercise_pull() {
     std::fs::create_dir_all(&host_root).unwrap();
     let (entered, manifest) = tokio::sync::oneshot::channel();
     let (digest, _registry_lock, _registry) =
-        crate::image_acquisition::session_registry(delay, entered).await;
+        crate::workers::session_registry(delay, entered).await;
     let (mut coordinator, _) = EpochCoordinator::admitted_collection_fixture(&host_root).await;
     let reads = coordinator.fixture_sibling_stop(&host_root);
     coordinator.fixture_invalidation_reports(&host_root);
@@ -141,7 +141,7 @@ async fn exercise_pull() {
     std::fs::set_permissions(&image_probe, std::fs::Permissions::from_mode(0o700)).unwrap();
     coordinator.fixture_image_probe(image_probe);
     coordinator.fixture_storage_layout =
-        Some(crate::persistent_volume::tests::prepared_layout(&digest));
+        Some(crate::durable_store::tests::prepared_layout(&digest));
 
     let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../nanocore");
     let mut peer = AppPeer::start(&core, &root.0, "nanohost-slow-pull-peer.ts", Some(&digest));
@@ -185,8 +185,7 @@ async fn exercise_pull() {
             report = &mut outcome => (report, None, Instant::now()),
         }
     };
-    let (last, max) = POLL_SENDS
-        .with(Cell::get)
+    let (last, max) = crate::exec_core::test_points::read_poll_sends()
         .expect("no outbound command poll");
     let send_gap = max.max(end - last);
     let (_pipe, stop_started) = sibling.await.unwrap();

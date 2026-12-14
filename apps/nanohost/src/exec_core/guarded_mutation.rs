@@ -17,81 +17,13 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use super::capabilities::RetainedCleanupFacts;
 use super::exec_ctx::{ExecAbortReason, ExecCtx};
-use super::host_control::RetainedCleanupFacts;
 use super::receipt_store::{
-    CreateOutcome, RecoveryPermit, SettlementPermit, SharedReceiptStore, StorageEvidence,
+    CreateOutcome, GuardedReceiptAdmission, GuardedReceiptSettlement, ReadbackEvidence, ReceiptKey,
+    RecoveryPermit, SettledReceiptEvidence, SettlementPermit, SharedReceiptStore, StorageEvidence,
 };
-use crate::object_contract::FailureResidue;
-
-/// Host-side receipt keys — strictly scoped to `Create` and `Stop` (Delta 1 D6).
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum ReceiptKey {
-    Create {
-        request_id: String,
-        attempt_id: String,
-        sandbox_id: String,
-        storage_ref: String,
-        attachment_generation: u64,
-    },
-    Stop {
-        delete_request_id: String,
-        sandbox_id: String,
-        incarnation_id: String,
-    },
-}
-
-/// Settled evidence carried in a replayed receipt or returned by `readback(Key) -> Evidence`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum SettledReceiptEvidence {
-    Create(CreateOutcome),
-    StopDeleted {
-        storage_ref: String,
-        scope_digest: String,
-        attachment_generation: u64,
-        outcome_digest: String,
-    },
-}
-
-/// Result of writing `Admitted` to the Host receipt store on the dedicated writer thread (U9).
-///
-/// Non-`Clone`: `First` carries the unique, non-`Clone` `SettlementPermit` bound to the
-/// original `ReceiptKey`.
-#[derive(Debug)]
-pub(crate) enum GuardedReceiptAdmission {
-    /// First admission recorded and synced; caller holds the unique `SettlementPermit`.
-    First(SettlementPermit),
-    /// Receipt already exists and is still pending/in-flight — NEVER treated as proved deletion.
-    PendingInFlight,
-    /// Receipt already settled with exact durable evidence.
-    Replay(SettledReceiptEvidence),
-}
-
-/// Durable readback state returned by `GuardedMutation::readback(Key) -> Evidence` (Delta 1).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum ReadbackEvidence {
-    Absent,
-    PendingAdmitted,
-    Settled(SettledReceiptEvidence),
-}
-
-/// Settlement payload passed to `ReceiptStoreAccess::write_settled`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum GuardedReceiptSettlement {
-    CreateCreated {
-        outcome_digest: String,
-    },
-    CreatePreDispatchFailed {
-        storage_evidence: StorageEvidence,
-        outcome_digest: String,
-    },
-    StopDeleted {
-        storage_ref: String,
-        scope_digest: String,
-        attachment_generation: u64,
-        outcome_digest: String,
-    },
-}
+use crate::contract::FailureResidue;
 
 /// Sealed internal interface between `GuardedMutation` and `SharedReceiptStore` (U1 / U9).
 ///
@@ -807,3 +739,53 @@ impl GuardedMutation {
     }
 }
 
+
+impl ReceiptStoreAccess for SharedReceiptStore {
+    fn write_admitted_async<'a>(
+        &'a self,
+        ctx: &'a ExecCtx,
+        key: &'a ReceiptKey,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Result<GuardedReceiptAdmission, ExecAbortReason>, String>>
+                + Send
+                + 'a,
+        >,
+    > {
+        SharedReceiptStore::write_admitted_async(self, ctx, key)
+    }
+
+    fn write_settled_async<'a>(
+        &'a self,
+        permit: SettlementPermit,
+        settlement: GuardedReceiptSettlement,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        SharedReceiptStore::write_settled_async(self, permit, settlement)
+    }
+
+    fn acquire_recovery_permit_async<'a>(
+        &'a self,
+        ctx: &'a ExecCtx,
+        key: &'a ReceiptKey,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Result<RecoveryPermit, ExecAbortReason>, String>>
+                + Send
+                + 'a,
+        >,
+    > {
+        SharedReceiptStore::acquire_recovery_permit_async(self, ctx, key)
+    }
+
+    fn write_settled_recovered_async<'a>(
+        &'a self,
+        permit: RecoveryPermit,
+        settlement: GuardedReceiptSettlement,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        SharedReceiptStore::write_settled_recovered_async(self, permit, settlement)
+    }
+
+    fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String> {
+        SharedReceiptStore::readback(self, key)
+    }
+}

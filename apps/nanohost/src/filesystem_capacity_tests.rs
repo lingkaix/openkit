@@ -1,6 +1,6 @@
 //! Regression cases for filesystem inode reporting.
 
-use super::inode_reserve_available;
+use crate::contract::inode_reserve_available;
 
 /// Supplies explicit filesystem facts without depending on the test host's inode accounting.
 fn inode_facts(files: u64, free: u64, available: u64) -> libc::statvfs {

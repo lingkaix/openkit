@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::{format_h2_driver_close, format_tls_processing_failure};
+use crate::session::{format_h2_driver_close, format_tls_processing_failure};
 
 const PRIVATE_IO_TEXT: &str = "PRIVATE_FIXTURE_IO\nokt_not_a_real_fixture_credential";
 const PRIVATE_DEBUG_BYTES: &[u8] = b"PRIVATE_FIXTURE_DEBUG\nokt_not_a_real_fixture_credential";

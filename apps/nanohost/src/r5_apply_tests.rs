@@ -8,7 +8,7 @@ use crate::exec_core::{
     PublicationProposal, StandingServiceKind, StandingServiceRecord,
 };
 use crate::exec_core::ExecutorOutcome;
-use crate::object_contract::HostObjectWant::{Absent, Run};
+use crate::contract::HostObjectWant::{Absent, Run};
 use crate::release_recut_tests::{sandbox, transfer};
 use crate::session_test_peer::FixtureRoot;
 use crate::exec_core::SecretBuf;
@@ -51,7 +51,7 @@ fn ready(owner: &mut SessionControlLoop, key: AttemptKey) {
 fn evidence() -> PublicationProposal {
     PublicationProposal::NewProviderMaterial {
         sandbox_id: ID.into(),
-        binding: crate::openshell_provider_delivery::StaticProviderBinding {
+        binding: crate::contract::StaticProviderBinding {
             metadata: json!({}), profile: Default::default(), provider_name: "test".into(),
             deployment: "d".into(), workspace: "ws".into(), grant: "g".into(),
             base_policy: Default::default(), expires_at_ms: None, comparison_values: vec![],

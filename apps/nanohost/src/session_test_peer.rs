@@ -1,10 +1,10 @@
 //! Native Core peer and isolated session inputs for real NanoHost loop tests.
 
-use crate::credential_slots::{
+use crate::exec_core::{
     CredentialSelectionContext, CredentialSlot, SlotPairPaths, SlotWriteMaterial,
     write_credential_slot,
 };
-use crate::nanocore_session::{TlsTrustMaterial, prepare_verified_session_transport};
+use crate::session::{TlsTrustMaterial, prepare_verified_session_transport};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

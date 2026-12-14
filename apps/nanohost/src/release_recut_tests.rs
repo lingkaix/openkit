@@ -5,10 +5,10 @@
 #[path = "effect_gate_witness_tests.rs"]
 mod effect_gate_witness_tests;
 
-use crate::credential_slots::CredentialSelectionContext;
-use crate::epoch_coordinator::EpochCoordinator;
+use crate::exec_core::CredentialSelectionContext;
+use crate::epoch_runtime::EpochCoordinator;
 use crate::exec_core::ExecutorOutcome;
-use crate::object_contract::{
+use crate::contract::{
     FailureResidue, HostDesiredObject, HostDesiredSet, HostObjectAbsenceProof, HostObjectKind,
     HostObjectWant::{self, Absent, Forget, Run},
     HostSessionRef, OBJECT_SCHEMA_VERSION, canonical_json_string,
@@ -184,7 +184,7 @@ pub(crate) fn sandbox(id: &str, want: HostObjectWant) -> HostDesiredObject {
             "policyIntent": {},
             "storage": {
                 "attachmentGeneration": 1,
-                "layoutDigest": crate::persistent_volume::tests::stored_layout().layout_digest(),
+                "layoutDigest": crate::durable_store::tests::stored_layout().layout_digest(),
                 "scopeDigest": format!("sha256:{}", "b".repeat(64)),
                 "storageRef": if first { "storage-one" } else { "storage-two" },
                 "targets": [{"target": "/workspace", "volumeRef": if first { "storage-one-volume" } else { "storage-two-volume" }}]
@@ -391,6 +391,15 @@ fn expire(session: &mut SessionControlLoop, grant: &DispatchedAttempt, cancel: D
 
 // One schedule point per side. Neither side supplies the verdict: the peer
 // must actually receive successor readiness and the matching ExactStop.
+impl crate::exec_core::ReconnectGateHook for ReconnectGate {
+    fn missing_stop(&self) {
+        ReconnectGate::missing_stop_receipt(self);
+    }
+    fn successor(&self) {
+        ReconnectGate::successor(self);
+    }
+}
+
 pub(crate) struct ReconnectGate {
     close: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     released: tokio::sync::Notify,
@@ -632,8 +641,8 @@ async fn review_r3_a7_withdrawal_drops_partial_private_import_before_byte_two() 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn review_r3_a8_cancel_after_image_load_is_not_a_proved_clean_failure() {
-    use crate::image_acquisition::{oci_manifest_digest, test_oci_archive};
-    use crate::image_store::StoreLineage;
+    use crate::durable_store::{oci_manifest_digest, test_oci_archive};
+    use crate::durable_store::StoreLineage;
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::AsyncWriteExt;
 

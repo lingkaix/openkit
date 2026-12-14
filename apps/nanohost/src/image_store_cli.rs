@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::image_store::{
+use crate::durable_store::{
     ImageStore, StoreEntryStatus, StoreError, StoreLineage, open_archive_nofollow,
 };
 
@@ -80,10 +80,10 @@ pub fn dispatch(args: &[String]) -> Result<ImageStoreCliOutcome, ImageStoreCliEr
             let admitted = store
                 .admit_local_archive(digest, archive_file, acquired_at)
                 .map_err(|error| match error {
-                    crate::image_store::LocalArchiveError::Store(error) => {
+                    crate::durable_store::LocalArchiveError::Store(error) => {
                         ImageStoreCliError::Store(error)
                     }
-                    crate::image_store::LocalArchiveError::Acquisition(error) => {
+                    crate::durable_store::LocalArchiveError::Acquisition(error) => {
                         cli_acquisition_error(error)
                     }
                 })?;
@@ -144,8 +144,8 @@ fn canonical_digest(value: &str) -> bool {
 }
 
 /// Maps index selection failures to printable reasons and other failures to store classes.
-fn cli_acquisition_error(error: crate::image_acquisition::AcquisitionError) -> ImageStoreCliError {
-    use crate::image_acquisition::AcquisitionError;
+fn cli_acquisition_error(error: crate::durable_store::AcquisitionError) -> ImageStoreCliError {
+    use crate::durable_store::AcquisitionError;
     match error {
         AcquisitionError::UnsupportedManifest
         | AcquisitionError::NoHostPlatform

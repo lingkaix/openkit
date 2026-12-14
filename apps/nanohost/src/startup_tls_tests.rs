@@ -1,11 +1,11 @@
 //! Initial TLS failure evidence through the production session loop.
 
-use crate::credential_slots::{
+use crate::exec_core::{
     CredentialSelectionContext, CredentialSlot, SlotPairPaths, SlotWriteMaterial,
     write_credential_slot,
 };
-use crate::epoch_coordinator::EpochCoordinator;
-use crate::nanocore_session::{
+use crate::epoch_runtime::EpochCoordinator;
+use crate::session::{
     OuterSessionDisposition, TlsTrustMaterial, prepare_verified_session_transport,
 };
 use std::time::Duration;
@@ -16,7 +16,7 @@ use tokio::net::{TcpListener, TcpStream};
 #[tokio::test]
 async fn initial_tls_rejection_exports_epoch_creation_failure() {
     let (mut peer, mut lines, input) =
-        crate::nanocore_session::native_tls_tests::native_tls_peer(true).await;
+        crate::nanocore_tls_tests::native_tls_peer(true).await;
     let (inputs, coordinator) =
         startup_fixture(&peer, &input, input["port"].as_u64().unwrap() as u16);
     let root = peer.root.join("startup");
@@ -62,7 +62,7 @@ async fn initial_tls_rejection_exports_epoch_creation_failure() {
 #[tokio::test]
 async fn initial_tls_io_close_retries_until_authenticated_readiness() {
     let (peer, mut lines, input) =
-        crate::nanocore_session::native_tls_tests::native_tls_peer(false).await;
+        crate::nanocore_tls_tests::native_tls_peer(false).await;
     let private_port = input["port"].as_u64().unwrap() as u16;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (inputs, coordinator) =
@@ -100,7 +100,7 @@ async fn initial_tls_io_close_retries_until_authenticated_readiness() {
 
 /// Builds the same initial Epoch and credentials for both verified TLS outcomes.
 fn startup_fixture(
-    peer: &crate::nanocore_session::native_tls_tests::NativeTlsPeer,
+    peer: &crate::nanocore_tls_tests::NativeTlsPeer,
     input: &serde_json::Value,
     port: u16,
 ) -> (crate::NanoHostSessionInputs, EpochCoordinator) {

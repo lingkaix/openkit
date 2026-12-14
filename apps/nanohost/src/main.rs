@@ -4,54 +4,36 @@
 //! mark responsibility boundaries inside one binary; they are not separate
 //! crates or public interfaces.
 
-mod credential_carrier;
-mod credential_slots;
-mod docker_ingress;
-mod environment_provider;
-mod epoch_coordinator;
-#[cfg(not(test))]
-mod epoch_evidence;
+mod contract;
 mod exec_core;
-mod file_transfer;
-mod filesystem_capacity;
-mod image_acquisition;
-mod image_store;
+mod observe;
+mod durable_store;
+mod epoch_runtime;
+mod session;
+mod workers;
 mod image_store_cli;
-mod live_inspection;
-mod nanocore_session;
-mod object_contract;
-#[allow(dead_code)] // Inventory and stop adapters await their qualified producer.
-mod openshell_address;
-mod openshell_client;
-mod openshell_policy;
-mod sandbox_stop;
-// Static provider activation is live. Stock delegated refresh is not projected.
-#[allow(dead_code)]
-mod openshell_provider;
-mod openshell_provider_delivery;
-#[allow(dead_code)]
-mod openshell_provider_evidence;
-#[allow(dead_code)]
-mod openshell_provider_policy;
-#[allow(dead_code)]
-mod openshell_provider_refresh;
 
 #[cfg(test)]
-use openshell_policy::render_sandbox_policy;
-mod openshell_release;
-mod persistent_volume;
-mod resource_summary;
-mod runtime_identity;
-mod sandbox_bridge;
-mod sandbox_worker;
-mod start_barrier;
-mod telemetry;
+use contract::render_sandbox_policy;
 #[cfg(test)]
 #[allow(dead_code)] // Witness harness for W1..W8 (test-only).
 mod witness_harness;
 #[cfg(test)]
 mod recut_witness_tests;
-mod workspace_collect;
+#[cfg(test)]
+mod filesystem_capacity_tests;
+#[cfg(test)]
+mod environment_provider_tests;
+#[cfg(test)]
+mod transfer_export_tests;
+#[cfg(test)]
+mod nanocore_tls_tests;
+#[cfg(test)]
+mod nanocore_connection_tests;
+#[cfg(test)]
+mod nanocore_tls_io_tests;
+#[cfg(test)]
+mod nanocore_fixture_contract_tests;
 
 use std::collections::BTreeMap;
 use std::fs::read_to_string;
@@ -60,33 +42,33 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use credential_slots::{CredentialSelectionContext, SlotPairPaths};
+use exec_core::{CredentialSelectionContext, SlotPairPaths};
 #[cfg(test)]
-use epoch_coordinator::RuntimeEffectKind;
-use epoch_coordinator::{
+use contract::RuntimeEffectKind;
+use epoch_runtime::{
     DockerImageBackend, EpochCoordinator, EpochFault, EpochPlan, MemberFailureSignal,
     RuntimeBackend, STARTUP_READINESS_HARD_LIMIT, configured_backend, resolve_epoch_nameservers,
 };
-use epoch_evidence::{REBUILD_HARD_LIMIT, measure_fence_to_ready};
+use epoch_runtime::{REBUILD_HARD_LIMIT, measure_fence_to_ready};
 use exec_core::{
     AttemptExitNotice, AttemptOp, AttemptResidue, AttemptReturns, AttemptRuntime,
     AttemptWorkResult, Clock, ControlAction, ControlEvent, ExecutorOutcome, HostControl,
     LaneConfig, ReceiptIndexSnapshot, ReceiptStore, SharedReceiptStore, SpawnOutcome, SystemClock,
 };
-use image_store::ImageStore;
+use durable_store::ImageStore;
 #[cfg(test)]
-use nanocore_session::PolledEffectCommand;
-use nanocore_session::{
+use session::PolledEffectCommand;
+use session::{
     OuterSessionDisposition, OuterSessionFailure, OuterSessionOperation, OuterSessionStage,
     TlsTrustMaterial, VerifiedSessionTransport,
 };
-use object_contract::HostObjectKind;
+use contract::HostObjectKind;
 #[cfg(test)]
-use sandbox_worker::{
+use workers::{
     parse_sandbox_environment, parse_storage_attachment, storage_targets_allowed,
 };
-use openshell_client::NanoHostOpenShellClient;
-use persistent_volume::PersistentVolumeStore;
+use epoch_runtime::NanoHostOpenShellClient;
+use durable_store::PersistentVolumeStore;
 use tokio::sync::{Mutex, mpsc};
 
 /// The original attachment could not be selected. No resident received the body.
@@ -99,7 +81,7 @@ fn is_definite_import_failure(command: &PolledEffectCommand, error: &str) -> boo
     command.kind == RuntimeEffectKind::ImportReference
         && (command.admission_failure.is_some()
             || error == REFERENCE_IMPORT_BINDING_REFUSED
-            || error == epoch_coordinator::REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE)
+            || error == epoch_runtime::REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE)
 }
 
 /// Parsed and verified NanoHost outer-session deployment inputs.
@@ -192,10 +174,10 @@ fn parse_nanohost_session_inputs(
         }
         Some(_) => return Err("nanohost configured CA reference invalid"),
     };
-    let transport = nanocore_session::prepare_verified_session_transport(&rendezvous_url, &trust)
+    let transport = session::prepare_verified_session_transport(&rendezvous_url, &trust)
         .map_err(|_| "nanohost rendezvous or trust input invalid")?;
     Ok(NanoHostSessionInputs {
-        rebuild_marker: PathBuf::from(epoch_evidence::REBUILD_FENCE_STARTED_PATH),
+        rebuild_marker: PathBuf::from(epoch_runtime::REBUILD_FENCE_STARTED_PATH),
         rendezvous_url,
         selection_context: CredentialSelectionContext {
             identity_id,
@@ -294,7 +276,7 @@ impl std::fmt::Display for NanoHostRunFailure {
 fn sandbox_lifecycle_result(
     kind: RuntimeEffectKind,
     sandbox_id: &str,
-    output: epoch_coordinator::LifecycleEffectOutput,
+    output: epoch_runtime::LifecycleEffectOutput,
 ) -> serde_json::Value {
     let mut result = serde_json::json!({"sandboxId": sandbox_id, "state": output.state});
     if kind == RuntimeEffectKind::DeleteSandbox
@@ -319,9 +301,9 @@ fn prepare_epoch_rebuild(
     marker: &Path,
     now: SystemTime,
 ) -> Result<(Option<SystemTime>, tokio::time::Instant), &'static str> {
-    sandbox_stop::require_prior_mounts_absent(state_root)?;
-    sandbox_stop::require_prior_mounts_absent(run_root)?;
-    let recovery = epoch_evidence::observe_recovery_at(state_root, run_root, marker)
+    epoch_runtime::require_prior_mounts_absent(state_root)?;
+    epoch_runtime::require_prior_mounts_absent(run_root)?;
+    let recovery = epoch_runtime::observe_recovery_at(state_root, run_root, marker)
         .map_err(|_| "nanohost recovery observation failed")?;
     let elapsed = recovery
         .fence_started
@@ -332,7 +314,7 @@ fn prepare_epoch_rebuild(
     let mut fence_started = recovery.fence_started;
     if expired || recovery.absent_prior_epochs.is_some() {
         if fence_started.is_none() {
-            epoch_evidence::record_fence_started_at(marker, now)
+            epoch_runtime::record_fence_started_at(marker, now)
                 .map_err(|_| "nanohost recovery measurement unavailable")?;
             fence_started = Some(now);
         }
@@ -363,8 +345,8 @@ fn prepare_epoch_rebuild(
         recovery
             .custody_prior_epoch_roots(state_root, run_root)
             .map_err(|_| "nanohost prior-epoch custody failed")?;
-        epoch_evidence::clear_fence_started_at(marker)
-            .and_then(|()| epoch_evidence::record_fence_started_at(marker, now))
+        epoch_runtime::clear_fence_started_at(marker)
+            .and_then(|()| epoch_runtime::record_fence_started_at(marker, now))
             .map_err(|_| "nanohost recovery measurement unavailable")?;
         fence_started = Some(now);
     } else {
@@ -389,7 +371,7 @@ fn prepare_epoch_rebuild(
 async fn run() -> Result<(), NanoHostRunFailure> {
     let environment = std::env::vars().collect::<BTreeMap<_, _>>();
     let session_inputs = parse_nanohost_session_inputs(&environment)?;
-    start_barrier::require_previous_failure_group_gone(
+    epoch_runtime::require_previous_failure_group_gone(
         Path::new("/sys/fs/cgroup"),
         Path::new("/proc/self/cgroup"),
         std::process::id(),
@@ -419,7 +401,7 @@ async fn run() -> Result<(), NanoHostRunFailure> {
     let receipt_store = ReceiptStore::open_fixed(
         &session_inputs.selection_context,
         &session_inputs.rebuild_marker,
-        &epoch_coordinator::physical_epoch_for_plan(&plan),
+        &epoch_runtime::physical_epoch_for_plan(&plan),
     )
     .map_err(|_| "nanohost receipt store unavailable")?;
     let mut image_backend = Some(DockerImageBackend::new(plan.docker_socket().to_path_buf()));
@@ -553,7 +535,7 @@ async fn submit_stop_before_fault(
 #[cfg(test)]
 async fn submit_live_stop(
     submit: impl Future<Output = Result<(), OuterSessionFailure>>,
-    signal: &epoch_coordinator::MemberFailureSignal,
+    signal: &epoch_runtime::MemberFailureSignal,
     epoch_fault: impl Future<Output = EpochFault>,
 ) -> Result<(), OuterSessionFailure> {
     let submit_if_admitted = async {
@@ -659,25 +641,25 @@ struct SessionControlLoop {
     control: HostControl,
     attempt_runtime: AttemptRuntime,
     attempt_done_rx: mpsc::UnboundedReceiver<AttemptExitNotice>,
-    owner_rx: mpsc::UnboundedReceiver<sandbox_worker::OwnerControlMsg>,
-    owner_bridge: sandbox_worker::OwnerControlBridge,
-    sandbox_deps: sandbox_worker::SandboxWorkerDeps,
-    worker_env: epoch_coordinator::WorkerEnv,
+    owner_rx: mpsc::UnboundedReceiver<workers::OwnerControlMsg>,
+    owner_bridge: workers::OwnerControlBridge,
+    sandbox_deps: workers::SandboxWorkerDeps,
+    worker_env: epoch_runtime::WorkerEnv,
     shared_receipts: SharedReceiptStore,
     driver_index_rx: mpsc::UnboundedReceiver<Arc<ReceiptIndexSnapshot>>,
     review_tick: tokio::time::Interval,
     #[cfg(test)]
-    test_transfer_client: Option<Arc<dyn file_transfer::SandboxTransferClient>>,
+    test_transfer_client: Option<Arc<dyn workers::SandboxTransferClient>>,
 }
 
 impl SessionControlLoop {
     #[allow(clippy::too_many_arguments)]
     fn new(
         configured_slots: usize,
-        owner_bridge: sandbox_worker::OwnerControlBridge,
-        owner_rx: mpsc::UnboundedReceiver<sandbox_worker::OwnerControlMsg>,
-        sandbox_deps: sandbox_worker::SandboxWorkerDeps,
-        worker_env: epoch_coordinator::WorkerEnv,
+        owner_bridge: workers::OwnerControlBridge,
+        owner_rx: mpsc::UnboundedReceiver<workers::OwnerControlMsg>,
+        sandbox_deps: workers::SandboxWorkerDeps,
+        worker_env: epoch_runtime::WorkerEnv,
         shared_receipts: SharedReceiptStore,
         clock: Arc<SystemClock>,
     ) -> Self {
@@ -716,7 +698,7 @@ impl SessionControlLoop {
     #[allow(dead_code)]
     fn set_test_transfer_client(
         &mut self,
-        client: Arc<dyn file_transfer::SandboxTransferClient>,
+        client: Arc<dyn workers::SandboxTransferClient>,
     ) {
         self.test_transfer_client = Some(client);
     }
@@ -741,7 +723,7 @@ impl SessionControlLoop {
                 ControlAction::SpawnAttempt { grant, loans } => {
                     let kind = grant.kind;
                     let op = grant.op;
-                    let operation_tag = object_contract::spec_operation_tag(kind, &grant.spec);
+                    let operation_tag = contract::spec_operation_tag(kind, &grant.spec);
                     let startup_context = self.worker_env.startup_context.clone();
                     let outcome = match kind {
                         HostObjectKind::Sandbox => {
@@ -752,11 +734,11 @@ impl SessionControlLoop {
                                 move |g, l, h| async move {
                                     match op {
                                         AttemptOp::StartObject => {
-                                            sandbox_worker::run_sandbox_start_attempt(deps, g, l, h)
+                                            workers::run_sandbox_start_attempt(deps, g, l, h)
                                                 .await
                                         }
                                         AttemptOp::StopObject => {
-                                            sandbox_worker::run_sandbox_stop_attempt(deps, g, l, h)
+                                            workers::run_sandbox_stop_attempt(deps, g, l, h)
                                                 .await
                                         }
                                     }
@@ -764,17 +746,17 @@ impl SessionControlLoop {
                             )
                         }
                         HostObjectKind::Image => {
-                            let fetcher: Option<Arc<dyn image_acquisition::BuildInputFetcher>> =
+                            let fetcher: Option<Arc<dyn workers::BuildInputFetcher>> =
                                 authority.zip(sender).map(|(auth, tx)| {
-                                    Arc::new(image_acquisition::H2BuildInputFetcher {
+                                    Arc::new(workers::H2BuildInputFetcher {
                                         authority: auth.to_owned(),
                                         sender: tx.clone(),
-                                    }) as Arc<dyn image_acquisition::BuildInputFetcher>
+                                    }) as Arc<dyn workers::BuildInputFetcher>
                                 });
-                            let deps = image_acquisition::ImageWorkerDeps {
+                            let deps = workers::ImageWorkerDeps {
                                 image_store: self.worker_env.image_store.clone(),
                                 image_backend: Arc::clone(&self.worker_env.image_backend)
-                                    as Arc<dyn image_acquisition::ImageBackendOps>,
+                                    as Arc<dyn durable_store::ImageBackendOps>,
                                 persistent_volumes: self.worker_env.persistent_volumes.clone(),
                                 epoch_root: self.worker_env.epoch_root.clone(),
                                 run_root: self.worker_env.run_root.clone(),
@@ -784,12 +766,12 @@ impl SessionControlLoop {
                                 grant,
                                 loans,
                                 move |g, l, h| async move {
-                                    let mut obs = sandbox_worker::start_effect_observation(
+                                    let mut obs = workers::start_effect_observation(
                                         operation_tag,
                                         &startup_context,
                                     );
-                                    let res = image_acquisition::run_image_attempt(deps, g, l, h).await;
-                                    sandbox_worker::finish_effect_observation(&mut obs, &res.outcome);
+                                    let res = workers::run_image_attempt(deps, g, l, h).await;
+                                    workers::finish_effect_observation(&mut obs, &res.outcome);
                                     res
                                 },
                             )
@@ -804,7 +786,7 @@ impl SessionControlLoop {
                                     .entry(name.clone())
                                     .or_insert_with(|| inc_id.clone());
                             }
-                            let deps = persistent_volume::StorageWorkerDeps {
+                            let deps = durable_store::StorageWorkerDeps {
                                 store: self.worker_env.persistent_volumes.clone(),
                                 incarnation_by_sandbox_name,
                             };
@@ -812,12 +794,12 @@ impl SessionControlLoop {
                                 grant,
                                 loans,
                                 move |g, l, h| async move {
-                                    let mut obs = sandbox_worker::start_effect_observation(
+                                    let mut obs = workers::start_effect_observation(
                                         operation_tag,
                                         &startup_context,
                                     );
-                                    let res = persistent_volume::run_storage_attempt(deps, g, l, h).await;
-                                    sandbox_worker::finish_effect_observation(&mut obs, &res.outcome);
+                                    let res = durable_store::run_storage_attempt(deps, g, l, h).await;
+                                    workers::finish_effect_observation(&mut obs, &res.outcome);
                                     res
                                 },
                             )
@@ -831,49 +813,50 @@ impl SessionControlLoop {
                                 .to_owned();
                             #[cfg(test)]
                             let sandbox_client = self.test_transfer_client.clone().unwrap_or_else(|| {
-                                Arc::new(file_transfer::OpenShellTransferClient {
+                                Arc::new(workers::OpenShellTransferClient {
                                     client: self.worker_env.client.clone(),
                                     physical_epoch: self.worker_env.physical_epoch.clone(),
                                     docker_socket: self.worker_env.docker_socket.clone(),
-                                }) as Arc<dyn file_transfer::SandboxTransferClient>
+                                }) as Arc<dyn workers::SandboxTransferClient>
                             });
                             #[cfg(not(test))]
                             let sandbox_client =
-                                Arc::new(file_transfer::OpenShellTransferClient {
+                                Arc::new(workers::OpenShellTransferClient {
                                     client: self.worker_env.client.clone(),
                                     physical_epoch: self.worker_env.physical_epoch.clone(),
                                     docker_socket: self.worker_env.docker_socket.clone(),
-                                }) as Arc<dyn file_transfer::SandboxTransferClient>;
+                                }) as Arc<dyn workers::SandboxTransferClient>;
                             match transfer_op.as_str() {
                                 "import" => {
                                     let fetcher = authority.zip(sender).map(|(auth, tx)| {
-                                        Arc::new(file_transfer::H2TransferImportFetcher {
+                                        Arc::new(workers::H2TransferImportFetcher {
                                             authority: auth.to_owned(),
                                             sender: tx.clone(),
-                                        }) as Arc<dyn file_transfer::TransferImportFetcher>
+                                        }) as Arc<dyn workers::TransferImportFetcher>
                                     });
-                                    let deps = file_transfer::TransferImportWorkerDeps {
+                                    let deps = workers::TransferImportWorkerDeps {
                                         sandbox_client,
                                         fetcher,
                                         provider_publisher: Some(
                                             Arc::new(self.owner_bridge.clone())
-                                                as Arc<dyn file_transfer::ProviderPublisher>,
+                                                as Arc<dyn workers::ProviderPublisher>,
                                         ),
                                         file_staging_root: self.worker_env.file_staging_root.clone(),
+                                        vault: self.sandbox_deps.vault.clone(),
                                     };
                                     self.attempt_runtime.spawn(
                                         grant,
                                         loans,
                                         move |g, l, h| async move {
-                                            let mut obs = sandbox_worker::start_effect_observation(
+                                            let mut obs = workers::start_effect_observation(
                                                 operation_tag,
                                                 &startup_context,
                                             );
-                                            let res = file_transfer::run_transfer_import_attempt(
+                                            let res = workers::run_transfer_import_attempt(
                                                 deps, g, l, h,
                                             )
                                             .await;
-                                            sandbox_worker::finish_effect_observation(
+                                            workers::finish_effect_observation(
                                                 &mut obs,
                                                 &res.outcome,
                                             );
@@ -883,12 +866,12 @@ impl SessionControlLoop {
                                 }
                                 "export" => {
                                     let uploader = authority.zip(sender).map(|(auth, tx)| {
-                                        Arc::new(file_transfer::H2TransferExportUploader {
+                                        Arc::new(workers::H2TransferExportUploader {
                                             authority: auth.to_owned(),
                                             sender: tx.clone(),
-                                        }) as Arc<dyn file_transfer::TransferExportUploader>
+                                        }) as Arc<dyn workers::TransferExportUploader>
                                     });
-                                    let deps = file_transfer::TransferExportWorkerDeps {
+                                    let deps = workers::TransferExportWorkerDeps {
                                         sandbox_client,
                                         uploader,
                                         file_staging_root: self.worker_env.file_staging_root.clone(),
@@ -897,15 +880,15 @@ impl SessionControlLoop {
                                         grant,
                                         loans,
                                         move |g, l, h| async move {
-                                            let mut obs = sandbox_worker::start_effect_observation(
+                                            let mut obs = workers::start_effect_observation(
                                                 operation_tag,
                                                 &startup_context,
                                             );
-                                            let res = file_transfer::run_transfer_export_attempt(
+                                            let res = workers::run_transfer_export_attempt(
                                                 deps, g, l, h,
                                             )
                                             .await;
-                                            sandbox_worker::finish_effect_observation(
+                                            workers::finish_effect_observation(
                                                 &mut obs,
                                                 &res.outcome,
                                             );
@@ -915,20 +898,20 @@ impl SessionControlLoop {
                                 }
                                 "collect" => {
                                     let checks_fetcher = authority.zip(sender).map(|(auth, tx)| {
-                                        Arc::new(workspace_collect::H2CollectChecksFetcher {
+                                        Arc::new(workers::H2CollectChecksFetcher {
                                             authority: auth.to_owned(),
                                             sender: tx.clone(),
-                                        }) as Arc<dyn workspace_collect::CollectChecksFetcher>
+                                        }) as Arc<dyn workers::CollectChecksFetcher>
                                     });
                                     let candidate_uploader =
                                         authority.zip(sender).map(|(auth, tx)| {
-                                            Arc::new(workspace_collect::H2CollectCandidateUploader {
+                                            Arc::new(workers::H2CollectCandidateUploader {
                                                 authority: auth.to_owned(),
                                                 sender: tx.clone(),
                                             })
-                                                as Arc<dyn workspace_collect::CollectCandidateUploader>
+                                                as Arc<dyn workers::CollectCandidateUploader>
                                         });
-                                    let deps = workspace_collect::TransferCollectWorkerDeps {
+                                    let deps = workers::TransferCollectWorkerDeps {
                                         sandbox_client,
                                         persistent_volumes: self
                                             .worker_env
@@ -945,16 +928,16 @@ impl SessionControlLoop {
                                         grant,
                                         loans,
                                         move |g, l, h| async move {
-                                            let mut obs = sandbox_worker::start_effect_observation(
+                                            let mut obs = workers::start_effect_observation(
                                                 operation_tag,
                                                 &startup_context,
                                             );
                                             let res =
-                                                workspace_collect::run_transfer_collect_attempt(
+                                                workers::run_transfer_collect_attempt(
                                                     deps, g, l, h,
                                                 )
                                                 .await;
-                                            sandbox_worker::finish_effect_observation(
+                                            workers::finish_effect_observation(
                                                 &mut obs,
                                                 &res.outcome,
                                             );
@@ -969,7 +952,7 @@ impl SessionControlLoop {
                                         AttemptWorkResult {
                                             outcome: ExecutorOutcome::Failed {
                                                 cause: "transfer operation invalid".to_owned(),
-                                                residue: object_contract::FailureResidue::None,
+                                                residue: contract::FailureResidue::None,
                                                 detail: Some(serde_json::json!({
                                                     "failureCode": "effect_failed"
                                                 })),
@@ -1029,6 +1012,10 @@ impl SessionControlLoop {
                         origin_physical_epoch,
                     );
                 }
+                ControlAction::RetireStandingCustody { custody_ids } => {
+                    let vault = self.sandbox_deps.vault.clone();
+                    let _ = exec_core::spawn_epoch_blocking("retire.standing.custody", move || vault.retire_custody_ids(&custody_ids));
+                }
                 ControlAction::EpochInvalidated { reason: _ } => {
                     return Err(OuterSessionFailure::terminal(
                         OuterSessionStage::Execute,
@@ -1044,13 +1031,13 @@ impl SessionControlLoop {
 
     fn handle_owner_msg(
         &mut self,
-        msg: sandbox_worker::OwnerControlMsg,
+        msg: workers::OwnerControlMsg,
         authority: Option<&str>,
         sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
     ) -> Result<bool, OuterSessionFailure> {
         self.drain_receipt_index_updates();
         let actions =
-            sandbox_worker::handle_owner_control_msg(&mut self.control, msg, self.clock.now());
+            workers::handle_owner_control_msg(&mut self.control, msg, self.clock.now());
         self.apply_control_actions(actions, authority, sender)
     }
 
@@ -1074,6 +1061,7 @@ impl SessionControlLoop {
     ) -> Result<bool, OuterSessionFailure> {
         self.drain_receipt_index_updates();
         let mut should_exchange = false;
+        self.sandbox_deps.vault.sync_health_flags();
         let standing_losses = self.control.poll_standing_health_losses();
         for (object_id, incarnation_id) in standing_losses {
             if let Some(key) = self.control.running_attempt_key(&object_id) {
@@ -1180,7 +1168,7 @@ async fn run_object_exchange(
     coordinator: &Arc<Mutex<EpochCoordinator>>,
     member_failure: &MemberFailureSignal,
     authority: &str,
-    established: &mut nanocore_session::EstablishedOuterSession,
+    established: &mut session::EstablishedOuterSession,
 ) -> Result<bool, OuterSessionFailure> {
     let generation = established.generation;
     let now_ms = session_loop.clock.now_ms();
@@ -1192,7 +1180,7 @@ async fn run_object_exchange(
     let mut exchange_sender = established.sender.clone();
     let exchange_or_close = async {
         let exchange_fut =
-            nanocore_session::exchange_objects(authority, &mut exchange_sender, &inventory);
+            session::exchange_objects(authority, &mut exchange_sender, &inventory);
         tokio::pin!(exchange_fut);
         tokio::select! {
             biased;
@@ -1288,9 +1276,14 @@ async fn run_sessions(
             .into());
         }
     };
-    let (owner_bridge, owner_rx) = sandbox_worker::OwnerControlBridge::channel();
-    let sandbox_deps =
-        coordinator.sandbox_worker_deps(shared_receipts.clone(), owner_bridge.clone());
+    let (owner_bridge, owner_rx) = workers::OwnerControlBridge::channel();
+    let vault = epoch_runtime::StandingResourceVault::new();
+    let sandbox_deps = workers::build_sandbox_worker_deps(
+        &coordinator,
+        shared_receipts.clone(),
+        owner_bridge.clone(),
+        vault,
+    );
     let coordinator = Arc::new(Mutex::new(coordinator));
     let clock = Arc::new(SystemClock::new());
     let mut session_loop = SessionControlLoop::new(
@@ -1320,14 +1313,14 @@ async fn run_sessions(
         let slot_paths = session_inputs.slot_paths.clone();
         let sel_ctx = selection_context.clone();
         let cred_rx = exec_core::spawn_epoch_blocking("select-credential", move || {
-            nanocore_session::select_and_present_credential(&slot_paths, &sel_ctx)
+            session::select_and_present_credential(&slot_paths, &sel_ctx)
         });
         let presentation = match session_loop
             .drive_while(&member_failure, None, None, cred_rx)
             .await
         {
             Ok((Ok(pres), _)) => pres,
-            Ok((Err(_), _)) => nanocore_session::CredentialPresentationOutcome::NonReady,
+            Ok((Err(_), _)) => session::CredentialPresentationOutcome::NonReady,
             Err(DriveInterrupt::MemberFailed) => {
                 let fault = coordinator.lock().await.wait().await;
                 let _ = session_loop.control.close_epoch("nanohost epoch member failed");
@@ -1355,7 +1348,7 @@ async fn run_sessions(
                 coordinator.lock().await.invalidate_startup();
                 return Err(terminal_connect("outer-session startup hard bound exceeded").into());
             }
-            let connect_fut = nanocore_session::connect_verified_session_transport(
+            let connect_fut = session::connect_verified_session_transport(
                 &session_inputs.rendezvous_url,
                 &session_inputs.transport,
                 startup_deadline,
@@ -1449,7 +1442,7 @@ async fn run_sessions(
             }
         };
         let readiness_fence = fence_started;
-        let session_result: Result<u64, OuterSessionFailure> = nanocore_session::scope_member_failure(
+        let session_result: Result<u64, OuterSessionFailure> = session::scope_member_failure(
             member_failure.clone(),
             Box::pin(async {
                 #[cfg(test)]
@@ -1463,7 +1456,7 @@ async fn run_sessions(
                 let readiness_input = coordinator
                     .lock()
                     .await
-                    .prepare_readiness_check_with_control(&session_loop.control);
+                    .prepare_readiness_check_with_control(&session_loop.control, &session_loop.sandbox_deps.vault);
                 let readiness_result: Result<(), &'static str> = match readiness_input {
                     Err(reason) => Err(reason),
                     Ok(None) => Ok(()),
@@ -1537,7 +1530,7 @@ async fn run_sessions(
 
                 // H-P6: HTTP/2 handshake, admission, and readiness HTTP run as an independent I/O
                 // future while the resident driver continuously services exits, ticks, and owner events.
-                let establish_fut = nanocore_session::establish_outer_session(
+                let establish_fut = session::establish_outer_session(
                     io,
                     &session_inputs.rendezvous_url,
                     &selection_context,
@@ -1648,7 +1641,7 @@ async fn run_sessions(
                         return Err((readiness_member_failure(), renewed_proof));
                     }
                     let removed = if let Some(started) = fence_snapshot {
-                        match epoch_evidence::clear_fence_started_at(&rebuild_marker) {
+                        match epoch_runtime::clear_fence_started_at(&rebuild_marker) {
                             Ok(()) => Some(started),
                             Err(_) => {
                                 let err = if signal_for_commit.observed_failed() {
@@ -1697,7 +1690,7 @@ async fn run_sessions(
                         }
                         Err(()) => {
                             if let Some(started) = removed {
-                                let _ = epoch_evidence::record_fence_started_at(
+                                let _ = epoch_runtime::record_fence_started_at(
                                     &rebuild_marker,
                                     started,
                                 );
@@ -1930,7 +1923,7 @@ async fn run_sessions(
 /// Maps one closed local image administration failure to bounded stderr text.
 fn image_store_cli_error_message(error: image_store_cli::ImageStoreCliError) -> &'static str {
     match error {
-        image_store_cli::ImageStoreCliError::Store(image_store::StoreError::Busy) => {
+        image_store_cli::ImageStoreCliError::Store(durable_store::StoreError::Busy) => {
             "nanohost image store busy"
         }
         image_store_cli::ImageStoreCliError::Reason(reason) => reason,
@@ -1947,7 +1940,7 @@ fn main() {
         return;
     }
     if args.get(1).map(String::as_str) == Some("inspect") && args.len() == 2 {
-        match live_inspection::cli() {
+        match observe::cli() {
             Ok(()) => {}
             Err(_) => {
                 eprintln!("nanohost inspection request invalid or incomplete");
@@ -1971,18 +1964,18 @@ fn main() {
         eprintln!("nanohost arguments invalid");
         std::process::exit(1);
     }
-    if let Err(message) = workspace_collect::verify_host_git() {
+    if let Err(message) = workers::verify_host_git() {
         eprintln!("{message}");
         std::process::exit(1);
     }
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("nanohost TLS provider installation failed");
-    let telemetry = telemetry::initialize();
+    let telemetry = observe::initialize();
     let runtime =
         tokio::runtime::Runtime::new().expect("nanohost Tokio runtime construction failed");
     let result = runtime.block_on(run());
-    telemetry::shutdown(telemetry);
+    observe::shutdown(telemetry);
     if let Err(message) = result {
         eprintln!("{message}");
         std::process::exit(message.process_exit_status());
@@ -2086,8 +2079,8 @@ mod tests {
         parse_nanohost_session_inputs, parse_sandbox_environment, parse_storage_attachment,
         render_sandbox_policy, storage_targets_allowed,
     };
-    use crate::epoch_coordinator::{RuntimeBackend, configured_backend};
-    use crate::nanocore_session::{OuterSessionFailure, OuterSessionOperation, OuterSessionStage};
+    use crate::epoch_runtime::{RuntimeBackend, configured_backend};
+    use crate::session::{OuterSessionFailure, OuterSessionOperation, OuterSessionStage};
 
     #[tokio::test]
     async fn stop_result_submission_finishes_when_the_epoch_fault_is_ready_first() {
@@ -2099,7 +2092,7 @@ mod tests {
                 submitted = true;
                 Ok(())
             },
-            std::future::ready(crate::epoch_coordinator::EpochFault::DeleteOutcomeUncertain),
+            std::future::ready(crate::epoch_runtime::EpochFault::DeleteOutcomeUncertain),
         )
         .await
         .expect_err("the fault remains terminal after the reply is submitted");
@@ -2113,7 +2106,8 @@ mod tests {
 
     #[tokio::test]
     async fn stop_checkpoint_stages_scoped_reply_before_handling_member_fault() {
-        use crate::epoch_coordinator::{EpochFault, RuntimeEffectKind};
+        use crate::contract::RuntimeEffectKind;
+        use crate::epoch_runtime::EpochFault;
         use std::cell::Cell;
 
         let epoch = "hepoch_019af584-8888-7abc-8abc-aabbccddeeff";
@@ -2205,9 +2199,8 @@ mod tests {
     /// Only proved cleanup or pre-helper refusal can settle an import as effect-local failure.
     #[test]
     fn import_failure_settlement_requires_definite_local_proof() {
-        use crate::epoch_coordinator::{
-            REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE, RuntimeEffectKind,
-        };
+        use crate::contract::RuntimeEffectKind;
+        use crate::epoch_runtime::REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE;
         let mut command = super::PolledEffectCommand {
             kind: RuntimeEffectKind::ImportReference,
             request_id: "ab".repeat(32),
@@ -2277,10 +2270,10 @@ mod tests {
         root: &std::path::Path,
         url: &str,
     ) -> super::NanoHostSessionInputs {
-        use crate::credential_slots::{
+        use crate::exec_core::{
             CredentialSlot, SlotPairPaths, SlotWriteMaterial, write_credential_slot,
         };
-        use crate::nanocore_session::{TlsTrustMaterial, prepare_verified_session_transport};
+        use crate::session::{TlsTrustMaterial, prepare_verified_session_transport};
 
         let mut environment = valid_nanohost_environment();
         environment.insert(
@@ -2409,15 +2402,15 @@ mod tests {
 
     #[test]
     fn create_failure_keeps_session_only_after_proved_cleanup() {
-        crate::openshell_client::tests::on_create_fixture_stack(|| {
+        crate::epoch_runtime::tests::on_create_fixture_stack(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()
                 .unwrap()
                 .block_on(async {
-                    use crate::epoch_coordinator::{EpochCoordinator, EpochFault};
-                    use crate::openshell_client::tests::create_gateway_fixture_for;
+                    use crate::epoch_runtime::{EpochCoordinator, EpochFault};
+                    use crate::epoch_runtime::tests::create_gateway_fixture_for;
 
                     const INCARNATION: &str = "sbxi_00000000-0000-7000-8000-000000000001";
                     const SANDBOX: &str = INCARNATION;
@@ -2460,7 +2453,7 @@ mod tests {
                         let (mut coordinator, worktree) =
                             EpochCoordinator::collection_fixture_for(&root, LOCATOR);
                         let docker_reads = coordinator.fixture_empty_stop_daemon(&root);
-                        let layout = crate::persistent_volume::tests::stored_layout();
+                        let layout = crate::durable_store::tests::stored_layout();
                         let storage = coordinator.inspect_storage("storage-one", 1);
                         coordinator.fixture_storage_layout = Some(layout.clone());
                         coordinator.fixture_gateway(client);
@@ -2495,7 +2488,7 @@ mod tests {
                             }
                             assert!(!root.join("fence-started").exists());
                             // This is the real retained store after detach, not the create return value.
-                            let store = crate::persistent_volume::tests::test_store(&root.join("volumes"));
+                            let store = crate::durable_store::tests::test_store(&root.join("volumes"));
                             let inspection = store.inspect("storage-one", 1);
                             assert_eq!(inspection["state"], "available");
                             assert_eq!(inspection["attachment"], serde_json::Value::Null);
@@ -2521,7 +2514,7 @@ mod tests {
                         };
                         assert_eq!(
                             failure.disposition(),
-                            crate::nanocore_session::OuterSessionDisposition::Terminal
+                            crate::session::OuterSessionDisposition::Terminal
                         );
                         assert!(
                             root.join("fence-started").exists(),
@@ -2535,7 +2528,7 @@ mod tests {
                             case,
                             "error-phase" | "delete-unproved" | "absence-error" | "delete-not-found-unproved"
                         ) {
-                            let store = crate::persistent_volume::tests::test_store(&root.join("volumes"));
+                            let store = crate::durable_store::tests::test_store(&root.join("volumes"));
                             assert_eq!(store.inspect("storage-one", 1)["state"], "attached");
                         }
                         let calls = gateway.calls.lock().unwrap();
@@ -2567,7 +2560,7 @@ mod tests {
     #[tokio::test]
     async fn seed_refusal_keeps_the_session_only_after_proved_cleanup() {
         for (clean, storage_error) in [
-            (true, crate::persistent_volume::IMAGE_SEED_REJECTED),
+            (true, crate::durable_store::IMAGE_SEED_REJECTED),
             (true, "private Docker seed copy failed"),
             (true, "private Docker seed extraction failed"),
             (false, "persistent storage seed cleanup uncertain"),
@@ -2578,7 +2571,7 @@ mod tests {
             ));
             std::fs::create_dir_all(&root).unwrap();
             let (mut coordinator, _) =
-                crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root);
+                crate::epoch_runtime::EpochCoordinator::collection_fixture(&root);
             coordinator.fixture_storage_failure = Some(storage_error);
             coordinator.fixture_invalidation_reports(&root);
             let members = coordinator.fixture_invalidation_requester();
@@ -2602,7 +2595,7 @@ mod tests {
                 assert_eq!(observed["phase"], "failed");
                 assert!(!root.join("fence-started").exists());
                 members
-                    .send(Some(crate::epoch_coordinator::EpochFault::MemberExited(
+                    .send(Some(crate::epoch_runtime::EpochFault::MemberExited(
                         None,
                     )))
                     .unwrap();
@@ -2614,7 +2607,7 @@ mod tests {
                 };
                 assert_eq!(
                     failure.disposition(),
-                    crate::nanocore_session::OuterSessionDisposition::Terminal
+                    crate::session::OuterSessionDisposition::Terminal
                 );
                 assert_eq!(failure.reason(), "nanohost epoch member failed");
                 assert!(root.join("fence-started").exists());
@@ -2629,7 +2622,7 @@ mod tests {
                 };
                 assert_eq!(
                     failure.disposition(),
-                    crate::nanocore_session::OuterSessionDisposition::Terminal
+                    crate::session::OuterSessionDisposition::Terminal
                 );
                 assert_eq!(failure.reason(), "nanohost epoch member failed");
                 assert!(root.join("fence-started").exists());
@@ -2670,8 +2663,8 @@ mod tests {
     /// Exercises the actual TCP timeout arm and production invalidation export without host effects.
     #[tokio::test]
     async fn tcp_startup_deadline_exports_epoch_creation_failure() {
-        use crate::credential_slots::SlotPairPaths;
-        use crate::nanocore_session::{TlsTrustMaterial, prepare_verified_session_transport};
+        use crate::exec_core::SlotPairPaths;
+        use crate::session::{TlsTrustMaterial, prepare_verified_session_transport};
         use tokio::net::{TcpSocket, TcpStream};
 
         struct FixtureRoot(std::path::PathBuf);
@@ -2714,7 +2707,7 @@ mod tests {
             },
         };
         let (mut coordinator, _) =
-            crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
+            crate::epoch_runtime::EpochCoordinator::collection_fixture(&root.0);
         coordinator.fixture_invalidation_reports(&root.0);
         tokio::time::pause();
         let started = tokio::time::Instant::now();
@@ -2742,11 +2735,11 @@ mod tests {
     /// Drives production admission, reconnect, readiness, and member supervision over loopback.
     #[tokio::test]
     async fn post_admission_core_outage_over_300s_preserves_nanohost_epoch() {
-        use crate::credential_slots::{
+        use crate::exec_core::{
             CredentialSlot, SlotPairPaths, SlotWriteMaterial, write_credential_slot,
         };
-        use crate::epoch_coordinator::{EpochCoordinator, EpochFault};
-        use crate::nanocore_session::{
+        use crate::epoch_runtime::{EpochCoordinator, EpochFault};
+        use crate::session::{
             OuterSessionDisposition, TlsTrustMaterial, prepare_verified_session_transport,
         };
         use tokio::net::{TcpListener, TcpStream};
@@ -2845,8 +2838,8 @@ mod tests {
                             http::Response::builder()
                                 .status(200)
                                 .header(
-                                    crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
-                                    crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
+                                    crate::contract::NANOHOST_TRANSPORT_REVISION_HEADER,
+                                    crate::contract::NANOHOST_TRANSPORT_REVISION.trim(),
                                 )
                                 .body(())
                                 .unwrap(),
@@ -2864,7 +2857,7 @@ mod tests {
                         let receipt_store = body["receiptStoreId"].as_str().unwrap();
                         let physical_epoch = body["physicalEpoch"].as_str().unwrap();
                         let host_sequence = body["hostSequence"].as_u64().unwrap();
-                        assert!(crate::exec_core::hex_id(receipt_store));
+                        assert!(crate::contract::hex_id(receipt_store));
                         assert!(host_sequence > 0);
                         assert_eq!(
                             body,
@@ -3023,7 +3016,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
         let (mut coordinator, _) =
-            crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
+            crate::epoch_runtime::EpochCoordinator::collection_fixture(&root.0);
         coordinator.fixture_invalidation_reports(&root.0);
         let marker = root.0.join("fence-started");
 
@@ -3056,8 +3049,8 @@ mod tests {
                             http::Response::builder()
                                 .status(200)
                                 .header(
-                                    crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
-                                    crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
+                                    crate::contract::NANOHOST_TRANSPORT_REVISION_HEADER,
+                                    crate::contract::NANOHOST_TRANSPORT_REVISION.trim(),
                                 )
                                 .body(())
                                 .unwrap(),
@@ -3115,7 +3108,7 @@ mod tests {
         };
         assert_eq!(
             failure.disposition(),
-            crate::nanocore_session::OuterSessionDisposition::Terminal
+            crate::session::OuterSessionDisposition::Terminal
         );
         assert_eq!(failure.reason(), "object exchange rejected");
         assert_eq!(failure.status(), Some(400));
@@ -3186,7 +3179,7 @@ mod tests {
         .await;
         let inputs = loopback_session_inputs(&root.0, &peer.url);
         let (mut coordinator, _) =
-            crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
+            crate::epoch_runtime::EpochCoordinator::collection_fixture(&root.0);
         coordinator.fixture_invalidation_reports(&root.0);
         let projection = coordinator.outer_route_projection();
 
@@ -3208,7 +3201,7 @@ mod tests {
                 tokio::spawn(async move {
                     let _ = projection
                         .forward(
-                            crate::sandbox_bridge::RouteFamily::WorkerControl,
+                            crate::contract::RouteFamily::WorkerControl,
                             request,
                             respond,
                             "binding",
@@ -3304,7 +3297,7 @@ mod tests {
         use crate::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
         let root = b3_root("successor-inventory");
         let (mut coordinator, _) =
-            crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
+            crate::epoch_runtime::EpochCoordinator::collection_fixture(&root.0);
         coordinator.fixture_invalidation_reports(&root.0);
         let mut peer = CorePeer::start(|s, _| {
             if status(s, B3_REQUEST_ID).is_some_and(|entry| entry["phase"] == "failed") {
@@ -3376,7 +3369,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
         let (coordinator, _) =
-            crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
+            crate::epoch_runtime::EpochCoordinator::collection_fixture(&root.0);
         let host = super::run_sessions_fixture(
             inputs,
             coordinator,
@@ -3476,7 +3469,7 @@ mod tests {
 
     #[tokio::test]
     async fn member_loss_during_admission_stops_before_readiness() {
-        use crate::epoch_coordinator::{EpochCoordinator, EpochFault};
+        use crate::epoch_runtime::{EpochCoordinator, EpochFault};
         use tokio::net::TcpListener;
 
         struct FixtureRoot(std::path::PathBuf);
@@ -3546,7 +3539,7 @@ mod tests {
 
     #[tokio::test]
     async fn initial_admission_refusal_exports_epoch_creation_failure() {
-        use crate::epoch_coordinator::EpochCoordinator;
+        use crate::epoch_runtime::EpochCoordinator;
         use tokio::net::TcpListener;
 
         struct FixtureRoot(std::path::PathBuf);
@@ -3681,7 +3674,7 @@ mod tests {
             .split_once("async fn run()")
             .expect("end of epoch rebuild preparation")
             .0;
-        assert!(rebuild.contains("epoch_evidence::observe_recovery_at("));
+        assert!(rebuild.contains("epoch_runtime::observe_recovery_at("));
         let run = production
             .split_once("fn run()")
             .expect("NanoHost run path")
@@ -3697,7 +3690,7 @@ mod tests {
             .map(|offset| binding_start + offset + 1)
             .expect("complete session input binding");
         let barrier = run
-            .find("start_barrier::require_previous_failure_group_gone(")
+            .find("epoch_runtime::require_previous_failure_group_gone(")
             .expect("failure-group start barrier");
         let recovery = run
             .find("prepare_epoch_rebuild(")
@@ -3751,7 +3744,7 @@ mod tests {
         assert!(session_call.contains("coordinator.lock().await.wait().await"));
         assert!(session_call.contains("run_object_exchange("));
         assert!(session_call.contains("route_projection.bind("));
-        let file_transfer = include_str!("file_transfer.rs");
+        let file_transfer = include_str!("workers/file_transfer.rs");
         let export = file_transfer
             .split_once("pub(crate) async fn run_transfer_export_attempt(")
             .unwrap()
@@ -3764,7 +3757,7 @@ mod tests {
             assert!(export.contains(required), "export bypassed {required}");
         }
         assert!(!production.contains("process_group_absent"));
-        let epoch_source = include_str!("epoch_coordinator.rs");
+        let epoch_source = include_str!("epoch_runtime/epoch_coordinator.rs");
         let export_owner = epoch_source
             .split_once("pub fn export_file(")
             .expect("terminal file export owner")
@@ -3776,7 +3769,7 @@ mod tests {
             !export_owner.contains("monitor_exit"),
             "per-Turn export must not consume the Harness-lifetime monitor exit"
         );
-        let sandbox_worker = include_str!("sandbox_worker.rs");
+        let sandbox_worker = include_str!("workers/sandbox_worker.rs");
         let bridge_owner = sandbox_worker
             .split_once("async fn run_sandbox_start_inner(")
             .unwrap()
@@ -3792,7 +3785,7 @@ mod tests {
         assert!(!after_session_call.contains("coordinator.wait()"));
         assert!(file_transfer.contains("fetch_transfer_import_bytes_with_ctx("));
         assert!(file_transfer.contains("upload_transfer_export_bytes_with_ctx("));
-        let session = include_str!("nanocore_session.rs");
+        let session = include_str!("session/nanocore_session.rs");
         let upload = session
             .split_once("async fn upload_transfer_export_bytes(")
             .unwrap()
@@ -3880,8 +3873,8 @@ mod tests {
 
     #[tokio::test]
     async fn wp5_f6_returns_the_bounded_session_error_after_coordinator_teardown() {
-        use crate::epoch_coordinator::EpochCoordinator;
-        use crate::nanocore_session::OuterSessionDisposition;
+        use crate::epoch_runtime::EpochCoordinator;
+        use crate::session::OuterSessionDisposition;
         use std::io::{BufRead, BufReader, Read, Write};
         use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
         use tokio::net::{TcpListener, TcpStream};
@@ -4033,8 +4026,8 @@ mod tests {
                             http::Response::builder()
                                 .status(200)
                                 .header(
-                                    crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
-                                    crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
+                                    crate::contract::NANOHOST_TRANSPORT_REVISION_HEADER,
+                                    crate::contract::NANOHOST_TRANSPORT_REVISION.trim(),
                                 )
                                 .body(())
                                 .unwrap(),
@@ -4267,7 +4260,7 @@ mod tests {
 
     #[test]
     fn wp5_r8_orders_verified_image_input_before_build_and_retains_only_results() {
-        let image_acq = include_str!("image_acquisition.rs");
+        let image_acq = include_str!("workers/image_acquisition.rs");
         let build = image_acq
             .split_once("pub(crate) async fn run_image_build_attempt(")
             .unwrap()
@@ -4332,7 +4325,7 @@ mod tests {
 
     #[test]
     fn member_failure_cause_line_names_the_observed_exit_without_changing_classification() {
-        use crate::epoch_coordinator::{MemberFailure, MemberFailureSubject, MemberObservation};
+        use crate::contract::{MemberFailure, MemberFailureSubject, MemberObservation};
         let failure = OuterSessionFailure::terminal(
             OuterSessionStage::Poll,
             OuterSessionOperation::CreateSandbox,
@@ -4394,7 +4387,7 @@ mod tests {
             .expect("bounded rendezvous connect loop")
             .1
             .split_once(
-                "let session_result: Result<u64, OuterSessionFailure> = nanocore_session::scope_member_failure(",
+                "let session_result: Result<u64, OuterSessionFailure> = session::scope_member_failure(",
             )
             .expect("end of rendezvous connect handling")
             .0;
@@ -4421,7 +4414,7 @@ mod tests {
         assert!(connect.contains("reason"));
         assert!(connect.contains(".into()"));
         assert!(!connect.contains(".await?;"));
-        let sandbox_worker = include_str!("sandbox_worker.rs");
+        let sandbox_worker = include_str!("workers/sandbox_worker.rs");
         for owner in [
             "run_sandbox_start_attempt(",
             "run_sandbox_stop_attempt(",
@@ -4429,7 +4422,7 @@ mod tests {
         ] {
             assert!(sandbox_worker.contains(owner), "missing special path {owner}");
         }
-        let file_transfer = include_str!("file_transfer.rs");
+        let file_transfer = include_str!("workers/file_transfer.rs");
         for owner in [
             "fetch_transfer_import_bytes_with_ctx(",
             "upload_transfer_export_bytes_with_ctx(",
@@ -4457,7 +4450,7 @@ mod tests {
         let (shutdown, main) = main
             .split_once("if let Err(message) = result")
             .expect("one runtime failure exit path");
-        assert!(shutdown.contains("telemetry::shutdown(telemetry);"));
+        assert!(shutdown.contains("observe::shutdown(telemetry);"));
         assert_eq!(main.matches("eprintln!(").count(), 1);
         assert_eq!(main.matches("std::process::exit(").count(), 1);
         assert!(main.contains("std::process::exit(message.process_exit_status())"));
@@ -4480,7 +4473,8 @@ mod tests {
 
     #[test]
     fn resource_summary_carriage_is_delete_only_and_missing_means_absent() {
-        use crate::epoch_coordinator::{LifecycleEffectOutput, RuntimeEffectKind};
+        use crate::contract::RuntimeEffectKind;
+        use crate::epoch_runtime::LifecycleEffectOutput;
         for kind in [
             RuntimeEffectKind::CreateSandbox,
             RuntimeEffectKind::DeleteSandbox,
@@ -4522,11 +4516,11 @@ mod tests {
             .split("\n#[cfg(test)]\nasync fn run_sessions_fixture(")
             .next()
             .expect("main production section");
-        let client_source = include_str!("openshell_client.rs")
+        let client_source = include_str!("epoch_runtime/openshell_client.rs")
             .split("\n#[cfg(test)]\nimpl NanoHostOpenShellClient {")
             .next()
             .expect("client production section");
-        let coordinator_source = include_str!("epoch_coordinator.rs")
+        let coordinator_source = include_str!("epoch_runtime/epoch_coordinator.rs")
             .split("\n#[cfg(test)]\nmod tests")
             .next()
             .expect("coordinator production section");
@@ -4576,7 +4570,7 @@ mod tests {
             .split("\n#[cfg(test)]\nasync fn run_sessions_fixture(")
             .next()
             .expect("main production section");
-        let coordinator_source = include_str!("epoch_coordinator.rs")
+        let coordinator_source = include_str!("epoch_runtime/epoch_coordinator.rs")
             .split("\n#[cfg(test)]\nmod tests")
             .next()
             .expect("coordinator production section");
@@ -4705,7 +4699,7 @@ mod tests {
         let signal = coordinator.member_failure_signal();
         let marker = root.join("fence-started");
         let started = std::time::SystemTime::now();
-        crate::epoch_evidence::record_fence_started_at(&marker, started).expect("recovery marker");
+        crate::epoch_runtime::record_fence_started_at(&marker, started).expect("recovery marker");
         let mut fence_started = Some(started);
         let mut initial_startup_deadline =
             Some(tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT);
@@ -4724,8 +4718,8 @@ mod tests {
             &mut coordinator,
             &mut fence_started,
             &mut initial_startup_deadline,
-            || crate::epoch_evidence::clear_fence_started_at(&marker),
-            |started| crate::epoch_evidence::record_fence_started_at(&marker, started),
+            || crate::epoch_runtime::clear_fence_started_at(&marker),
+            |started| crate::epoch_runtime::record_fence_started_at(&marker, started),
         );
 
         assert_eq!(
@@ -4760,7 +4754,7 @@ mod tests {
         let signal = coordinator.member_failure_signal();
         let marker = root.join("fence-started");
         let started = std::time::SystemTime::now();
-        crate::epoch_evidence::record_fence_started_at(&marker, started).expect("recovery marker");
+        crate::epoch_runtime::record_fence_started_at(&marker, started).expect("recovery marker");
         let mut fence_started = Some(started);
         let mut initial_startup_deadline =
             Some(tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT);
@@ -4783,9 +4777,9 @@ mod tests {
             || {
                 entered_tx.send(()).expect("observe marker removal");
                 release_rx.recv().expect("marker removal released");
-                crate::epoch_evidence::clear_fence_started_at(&marker)
+                crate::epoch_runtime::clear_fence_started_at(&marker)
             },
-            |started| crate::epoch_evidence::record_fence_started_at(&marker, started),
+            |started| crate::epoch_runtime::record_fence_started_at(&marker, started),
         );
         observer.join().expect("observer");
         assert_eq!(
@@ -4806,7 +4800,7 @@ mod tests {
 
     #[test]
     fn local_image_cli_reports_busy_without_exposing_other_store_failures() {
-        use crate::image_store::StoreError;
+        use crate::durable_store::StoreError;
         use crate::image_store_cli::ImageStoreCliError;
 
         assert_eq!(
@@ -4826,8 +4820,6 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod epoch_evidence;
 
 #[cfg(test)]
 mod image_import_tests;

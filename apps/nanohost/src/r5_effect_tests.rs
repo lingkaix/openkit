@@ -142,7 +142,7 @@ async fn queued_purge(fence: bool) {
     let failure = host.member_failure_signal();
     let mut volumes = host.persistent_volumes_handle();
     volumes
-        .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+        .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(
             Some(name),
         ))
         .unwrap();
@@ -160,7 +160,7 @@ async fn queued_purge(fence: bool) {
     assert!(runtime.attempt_done_rx.try_recv().is_err());
     if fence {
         requester
-            .send(Some(crate::epoch_coordinator::EpochFault::MemberExited(
+            .send(Some(crate::epoch_runtime::EpochFault::MemberExited(
                 None,
             )))
             .unwrap();
@@ -285,7 +285,7 @@ async fn input_reply(
 
 #[tokio::test]
 async fn r5_build_local_failure_has_no_residue() {
-    use crate::image_acquisition::{EMPTY_BUILD_CONTEXT_DIGEST, EMPTY_BUILD_CONTEXT_REF};
+    use crate::workers::{EMPTY_BUILD_CONTEXT_DIGEST, EMPTY_BUILD_CONTEXT_REF};
     let root = root("r5-build");
     let (host, _) = EpochCoordinator::collection_fixture_for(
         &root.0,
@@ -353,7 +353,7 @@ async fn collect_reference(withdraw: bool) -> bool {
     let (host, tree) = EpochCoordinator::admitted_collection_fixture(&root.0).await;
     fs::create_dir_all(host.collection_scan_root()).unwrap();
     fs::write(tree.join("sample.txt"), b"sample").unwrap();
-    let git = crate::workspace_collect::store_directory(
+    let git = crate::workers::store_directory(
         host.collection_scan_root(),
         "storage-one",
         "storage-one-volume",

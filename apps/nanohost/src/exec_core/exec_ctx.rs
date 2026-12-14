@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
-use super::host_control::AttemptId;
+use super::capabilities::AttemptId;
 
 /// Monotonic clock source bound into `HostControl`, `ExecCtx`, and the witness harness.
 pub(crate) trait Clock: Send + Sync {
@@ -1202,6 +1202,18 @@ impl Drop for RegisteredChild {
             let _ = self.kill_and_reap();
         }
     }
+}
+
+/// Spawns a named OS thread for an Epoch-scoped service (e.g., receipt writer, monitor).
+pub(crate) fn spawn_epoch_thread<F, T>(
+    name: &str,
+    f: F,
+) -> std::io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    std::thread::Builder::new().name(name.to_owned()).spawn(f)
 }
 
 #[cfg(test)]
