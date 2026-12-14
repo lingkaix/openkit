@@ -193,6 +193,76 @@ function check(file, source) {
     const start = before.indexOf('{', fn.index);
     return start >= 0 && closing(text, start) >= index;
   }
+  // SC2 follows the two dispatch points. A fact message shares step() with
+  // AttemptExited, so checking the enclosing function alone is insufficient.
+  const dispatch = [];
+  const kernel = file === 'host_kernel.rs';
+  const control = file === 'host_control.rs';
+  const inArm = (i, event) =>
+    dispatch.some(([kind, start, end]) => kind === event && start < i && i < end);
+  const eventEnum = kernel && /\benum\s+KernelEvent\s*\{/.exec(text);
+  const enumEnd = eventEnum && closing(text, eventEnum.index + eventEnum[0].length - 1);
+  function checkExitPath(i, name, path, before, after, call) {
+    const event =
+      /^(?:AttemptRunning|AttemptExited|SpawnFailed|ExecutorRunning|ExecutorFinished)$/.test(name);
+    if (event && /^\s*\{/.test(after) && !/\bstruct\s*$/.test(before)) {
+      const close = closing(text, text.indexOf('{', i));
+      const following = text.slice(close + 1);
+      const arm = /^\s*=>\s*/.exec(following);
+      if (arm && !/\|\s*$/.test(before)) {
+        const start = close + 1 + arm[0].length;
+        let end = start;
+        // A match arm is a block or one expression, possibly a multi-line call.
+        for (; end < text.length && !',}'.includes(text[end]); end++) {
+          if ('({['.includes(text[end])) {
+            end = closing(text, end);
+            if (text[start] === '{') break;
+          }
+        }
+        dispatch.push([name, start - 1, end]);
+      }
+      if (
+        (eventEnum && i > eventEnum.index && i < enumEnd) ||
+        /^\s*(?:=>|\||if\b|=)/.test(following)
+      )
+        return;
+      if (name === 'AttemptExited' && control && inArm(i, 'AttemptRunning'))
+        flag('SC2', i, 'running facts cannot supply an exit');
+      if (!name.startsWith('Executor')) return;
+      // Failed admission or spawn has no physical worker to join.
+      const neverStarted =
+        name === 'ExecutorFinished' &&
+        control &&
+        (inArm(i, 'SpawnFailed') || inside(i, ['translate_kernel_actions'])) &&
+        /\boutcome\s*:\s*ExecutorOutcome\s*::\s*Failed\b/.test(text.slice(i, close));
+      if (!neverStarted && !(control && inArm(i, 'AttemptExited')))
+        flag('SC2', i, 'executor transition outside joined exit');
+    }
+    if (call && control && name === 'exited' && inArm(i, 'AttemptRunning'))
+      flag('SC2', i, 'running facts cannot supply an exit');
+    if (call && /^(?:handle_executor_running|handle_executor_finished)$/.test(name)) {
+      const dispatchEvent =
+        name === 'handle_executor_running' ? 'ExecutorRunning' : 'ExecutorFinished';
+      if (!kernel || !inArm(i, dispatchEvent))
+        flag('SC2', i, 'executor handler outside exit dispatch');
+    }
+    const release = call && name === 'release_transient_pools';
+    const running =
+      /(?:^|::)ObjectPhaseState::Running$/.test(path) && /\.phase\s*=\s*$/.test(before);
+    if (!release && !running) return;
+    const handlers = ['handle_executor_running'];
+    if (release) handlers.push('handle_executor_finished');
+    if (
+      !(
+        kernel &&
+        (inside(i, handlers) ||
+          inArm(i, 'ExecutorRunning') ||
+          (release && inArm(i, 'ExecutorFinished')))
+      ) &&
+      !(control && inArm(i, 'AttemptExited'))
+    )
+      flag('SC2', i, 'T08 or transient claim release outside exit dispatch');
+  }
   let reviewTick = false;
   const paths = /\b[a-zA-Z_]\w*(?:\s*::\s*[a-zA-Z_]\w*)*/g;
   for (const m of text.matchAll(paths)) {
@@ -220,18 +290,7 @@ function check(file, source) {
       flag('SC1', i, 'I/O, lock or task operation in pure control');
     }
     if (!runtime && spawner) flag('SC2', i, 'task or thread outside attempt_runtime');
-    if (
-      name === 'MarkRunning' ||
-      name === 'AttemptRunning' ||
-      (name === 'ExecutorRunning' &&
-        !(file === 'host_control.rs' && inside(i, ['exited'])) &&
-        !(
-          file === 'host_kernel.rs' &&
-          (raw === 'ExecutorRunning' || /^\s*\{[^{}]*\}\s*=>/.test(after))
-        ))
-    ) {
-      flag('SC2', i, 'running transition outside joined exit');
-    }
+    checkExitPath(i, name, path, before, after, call);
     if (call && !context && /^(?:timeout|timeout_at|sleep|sleep_until|interval)$/.test(name)) {
       if (
         !reviewTick &&
@@ -319,10 +378,38 @@ const samples = [
   ],
   [
     'SC2',
-    'worker.rs',
-    'fn finish() { send(OwnerControlMsg::MarkRunning {}); }',
     'host_control.rs',
-    'fn exited() { send(KernelEvent::ExecutorRunning {}); }',
+    'fn step() { match e { ControlEvent::AttemptExited {..} => {}, ControlEvent::AttemptRunning {..} => { send(KernelEvent::ExecutorRunning {}); } } }',
+    'host_control.rs',
+    'fn step() { match e { ControlEvent::AttemptRunning {..} => { attach(); }, ControlEvent::AttemptExited {..} => { send(KernelEvent::ExecutorRunning {}); } } }',
+  ],
+  [
+    'SC2',
+    'host_kernel.rs',
+    'fn forget_object() { self.release_transient_pools\n(id); }',
+    'host_kernel.rs',
+    'fn handle_executor_finished() { self.release_transient_pools(id); }',
+  ],
+  [
+    'SC2',
+    'host_kernel.rs',
+    'fn decide() { match e { KernelEvent::Progress {..} => { self.handle_executor_running(id); } } }',
+    'host_kernel.rs',
+    'fn decide() { match e { KernelEvent::ExecutorRunning {..} => { self.handle_executor_running(id); } } } fn handle_executor_running() { self.release_transient_pools(id); }',
+  ],
+  [
+    'SC2',
+    'host_kernel.rs',
+    'fn attach() { obj.phase = ObjectPhaseState::Running { facts }; }',
+    'worker.rs',
+    'fn mark_running() { send(OwnerControlMsg::MarkRunning {}); send(ControlEvent::AttemptRunning {}); }',
+  ],
+  [
+    'SC2',
+    'host_control.rs',
+    'fn step() { match e { ControlEvent::AttemptRunning {..} => self.exited(key), } }',
+    'host_control.rs',
+    'use KernelEvent::ExecutorRunning as T; fn step() { match e { ControlEvent::AttemptExited {..} => self.kernel.decide(T { id, attempt, facts }, now), } }',
   ],
   [
     'SC3',

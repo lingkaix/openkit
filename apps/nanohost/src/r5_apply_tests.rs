@@ -4,7 +4,7 @@ use crate::SessionControlLoop;
 use crate::create_receipt_witness_tests::{admit, collection_facts, desired, open_session};
 use crate::exec_ctx::Clock;
 use crate::host_control::{
-    AttemptGrant, AttemptKey, AttemptResidue, AttemptReturns, ControlAction, ControlEvent,
+    AttemptGrant, AttemptKey, AttemptResidue, AttemptReturns, ControlAction,
     PublicationProposal, StandingServiceKind, StandingServiceRecord,
 };
 use crate::host_kernel::ExecutorOutcome;
@@ -42,10 +42,9 @@ fn prepare(label: &str) -> (FixtureRoot, SessionControlLoop, AttemptGrant) {
 }
 
 fn ready(owner: &mut SessionControlLoop, key: AttemptKey) {
-    owner.control.step(ControlEvent::AttemptRunning {
-        key, facts: json!({"state":"created"}), carrier: None,
-        sandbox_facts: Some(collection_facts("native-id".into())),
-    }, owner.clock.now());
+    crate::create_receipt_witness_tests::join_fixture_create(
+        owner, key, json!({"state":"created"}), Some(collection_facts("native-id".into())),
+    );
     assert!(owner.control.has_live_sandbox_named(NAME));
 }
 

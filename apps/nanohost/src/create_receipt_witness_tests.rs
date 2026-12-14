@@ -1900,11 +1900,28 @@ pub(crate) fn collection_facts(native_id: String) -> SandboxFacts {
 // Publish only the fixture's already admitted writer, never a production Create result.
 pub(crate) fn resident(session: &mut SessionControlLoop, native_id: String) {
     let (grant, _) = admit(session, crate::release_recut_tests::sandbox(INCARNATION, HostObjectWant::Run));
-    session.control.step(ControlEvent::AttemptRunning {
-        key: grant.key, facts: json!({"state":"created"}),
-        sandbox_facts: Some(collection_facts(native_id)), carrier: None,
-    }, session.clock.now());
+    join_fixture_create(session, grant.key, json!({"state":"created"}), Some(collection_facts(native_id)));
     assert!(session.control.has_live_sandbox_named(LOCATOR));
+}
+
+// These fixtures stand in for the worker. Deliver its facts and joined exit separately.
+pub(crate) fn join_fixture_create(
+    session: &mut SessionControlLoop, key: crate::host_control::AttemptKey,
+    facts: Value, sandbox_facts: Option<SandboxFacts>,
+) {
+    let exec = session.control.kernel_exec_id_for(&key).unwrap();
+    let attached = session.control.step(ControlEvent::AttemptRunning {
+        key: key.clone(), facts, sandbox_facts, carrier: None,
+    }, session.clock.now());
+    assert!(attached.is_empty(), "facts must not schedule work");
+    assert_eq!(session.control.kernel_exec_id_for(&key), Some(exec));
+    assert_eq!(session.control.running_attempt_key(&key.object_id), None);
+    session.control.exited(
+        key.clone(), ExecutorOutcome::Succeeded { result: Value::Null },
+        AttemptReturns::default(), AttemptResidue::None, None, session.clock.now(),
+    );
+    assert_eq!(session.control.kernel_exec_id_for(&key), None);
+    assert_eq!(session.control.running_attempt_key(&key.object_id).as_ref(), Some(&key));
 }
 
 pub(crate) fn start(
