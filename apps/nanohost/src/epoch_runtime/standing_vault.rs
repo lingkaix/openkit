@@ -269,4 +269,4 @@ impl StandingResourceVault {
 }
 
 #[cfg(test)]
-pub(super) mod fixtures;
+mod fixtures;

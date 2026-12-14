@@ -2,7 +2,56 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
+
+/// Guard holding the live session `StandingResourceVault` mutex on an off-loop OS thread until
+/// dropped or `max_hold` elapses (U8 long-held vault lock witness fixture).
+#[allow(dead_code)]
+pub struct VaultHoldGuard {
+    held: Arc<AtomicBool>,
+    released: Arc<AtomicBool>,
+    release_tx: Option<mpsc::SyncSender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[allow(dead_code)]
+impl VaultHoldGuard {
+    /// Returns true once the off-loop thread has acquired the live session vault mutex.
+    pub fn held(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
+    }
+
+    /// Returns true once the off-loop thread has released the live session vault mutex.
+    pub fn released(&self) -> bool {
+        self.released.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for VaultHoldGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.try_send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Acquires and holds the live session `StandingResourceVault` mutex on a dedicated off-loop
+/// thread until the returned `VaultHoldGuard` is dropped or `max_hold` elapses.
+#[allow(dead_code)]
+pub fn hold_session_vault(max_hold: Duration) -> VaultHoldGuard {
+    let (held, released, release_tx, thread) =
+        super::standing_vault::StandingResourceVault::spawn_live_vault_hold(max_hold);
+    VaultHoldGuard {
+        held,
+        released,
+        release_tx: Some(release_tx),
+        thread: Some(thread),
+    }
+}
 
 use openshell_sdk::{OpenShellClient, SandboxRef};
 use prost_types::Struct;
