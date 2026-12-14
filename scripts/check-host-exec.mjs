@@ -709,6 +709,8 @@ function checkSessionLoop(sources, fixtures) {
       /\b(?:spawn(?:_blocking|_epoch_blocking|_epoch_standing_task)?|dispatch_release_blocking)\s*\(/g
     )) {
       const from = m.index + m[0].length;
+      // An enclosing dispatch may already have hidden this nested callback.
+      if (body[from - 1] !== '(') continue;
       const end = closing(body, from - 1);
       const callback = /(?:async\s+(?:move\s*)?(?=\{)|(?:move\s+)?\|[^|;{}]*\|\s*)/.exec(
         body.slice(from, end)
@@ -1015,6 +1017,10 @@ loopPair(
 loopPair(
   'impl SessionControlLoop { fn tick(&self) { self.review(); } fn review(&self) { out.write_all(bytes); } }',
   'impl SessionControlLoop { fn tick(&self) { let mut out = String::new(); write!(out, "status"); } }'
+);
+loopPair(
+  'async fn run_sessions() { logger.lock(); spawn_epoch_blocking("a", move || {}); }',
+  'async fn run_sessions() { spawn_epoch_standing_task("a", async move { spawn_epoch_blocking("b", move || logger.lock()); }); }'
 );
 
 const sampleTotal = red;
