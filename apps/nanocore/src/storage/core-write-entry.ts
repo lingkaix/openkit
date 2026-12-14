@@ -313,6 +313,7 @@ interface PendingEntry<TRecovery = unknown> {
   detachConnection?: (() => void) | undefined;
   deadlineTimer?: ReturnType<typeof setTimeout> | undefined;
   callerSettledEarly?: boolean | undefined;
+  expiredAfterDeciding?: boolean | undefined;
   onInternalFinalAck?: ((ack: CommandFinalAck) => void) | undefined;
   resolve(reply: SuccessReply): void;
   reject(
@@ -1065,7 +1066,7 @@ export function createCoreWriteEntry<
     }
   };
 
-  const reader: BoundedSnapshotReader = Object.freeze({
+  const reader: BoundedSnapshotReader = {
     readSnapshot: <QueryName extends CoreWriteReadQueryName>(
       rawRequest: BoundedSnapshotReadRequest<QueryName>,
       signal?: AbortSignal
@@ -1085,7 +1086,7 @@ export function createCoreWriteEntry<
         return Promise.reject(error);
       }
     },
-  });
+  };
 
   const copyPublicInput = <T>(_databaseKey: string, value: T): T => {
     try {
@@ -2544,11 +2545,24 @@ export function createCoreWriteEntry<
               ) {
                 return;
               }
-              const stillWaitingOnHost = [...pending.values()].some(
-                (other) => other.host === targetHost && other.callerSettledEarly
-              );
-              if (stillWaitingOnHost) {
+              let headEntry: PendingEntry<TRecovery> | undefined;
+              let anyEarlySettled = false;
+              let anyUnknownAfterDeciding = false;
+              for (const other of pending.values()) {
+                if (other.host !== targetHost || !other.posted) continue;
+                if (!headEntry || other.request.id < headEntry.request.id) {
+                  headEntry = other;
+                }
+                if (other.callerSettledEarly) {
+                  anyEarlySettled = true;
+                  if (other.expiredAfterDeciding) anyUnknownAfterDeciding = true;
+                }
+              }
+              if (anyUnknownAfterDeciding || headEntry?.callerSettledEarly) {
                 fail(targetHost);
+              } else if (anyEarlySettled) {
+                // Head-of-line entry is still live; keep supervising until queued expired entries drain.
+                armHostSupervision();
               }
             }, 1000);
             targetHost.supervisionTimer.unref?.();
@@ -2605,6 +2619,7 @@ export function createCoreWriteEntry<
             return;
           }
           if (reason === 'expired') {
+            entry.expiredAfterDeciding = true;
             reconciler.isolateHost(entry.host.index, 'deadline-expired-after-deciding');
           }
           const unknownErr = new ControlStoreWorkerError('unavailable', 'unknown');

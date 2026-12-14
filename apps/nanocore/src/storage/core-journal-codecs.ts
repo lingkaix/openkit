@@ -661,7 +661,9 @@ export const ControlCoreJournalRefusalSchema = z
 export function isNanoHostResultCoreJournalKind(kind: string): boolean {
   return (
     kind === 'idle-delete-result' ||
+    kind === 'idle-delete-scope' ||
     kind === 'retirement-inspection-intent' ||
-    kind === 'retirement-inspection-result'
+    kind === 'retirement-inspection-result' ||
+    kind === 'retirement-inspection-scope'
   );
 }

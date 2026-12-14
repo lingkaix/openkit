@@ -6912,7 +6912,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             key: incarnationId,
           };
           const decidingDigest =
-            readClassifiedWriteInputDigest(error) ??
+            readClassifiedWriteInputDigest(error) ||
             coreWritePort?.reconciler.lastSubmittedInputDigest?.(coreDatabaseKey, originalKey);
           if (coreWritePort && decidingDigest) {
             try {
