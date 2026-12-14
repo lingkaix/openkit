@@ -25,7 +25,7 @@ impl PersistentVolumeStore {
         let map = FIXTURE_PREPARED_LAYOUTS.get_or_init(|| Mutex::new(BTreeMap::new()));
         map.lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((self.root.clone(), layout.image_digest.clone()), layout);
+            .insert((self.root.clone(), layout.digest.clone()), layout);
     }
 
     pub(super) fn fixture_prepared_layout(&self, digest: &str) -> Option<ImageStorageLayout> {

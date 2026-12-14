@@ -3328,23 +3328,23 @@ mod tests {
     fn r2_r4_r6_lost_inventory_ack_and_core_restart_keep_one_build_attempt() {
         let mut kernel = connected_kernel(0);
         let build = build_object();
-        let original = desired_event(1, vec![build.clone()]);
-        assert_eq!(starts(&kernel.decide(original.clone(), 0)), ["build"]);
+        let original = || desired_event(1, vec![build.clone()]);
+        assert_eq!(starts(&kernel.decide(original(), 0)), ["build"]);
         let before = kernel.snapshot_inventory(1).unwrap();
         assert!(
             matches!(before.objects.as_slice(), [HostObjectStatus::Attempting {id,attempt:1,..}] if id=="build")
         );
         kernel.note_exchange_sent(1);
         kernel.decide(KernelEvent::ExchangeFailed, 2);
-        assert!(starts(&kernel.decide(original, 3)).is_empty());
+        assert!(starts(&kernel.decide(original(), 3)).is_empty());
         assert_eq!(
             kernel.snapshot_inventory(3).unwrap().objects,
             before.objects
         );
         kernel.decide(KernelEvent::SessionDisconnected, 4);
         kernel.decide(successor_connected(TEST_EPOCH), 5);
-        let recovered = successor_snapshot(TEST_EPOCH, 2, vec![build]);
-        assert!(starts(&kernel.decide(recovered.clone(), 6)).is_empty());
+        let recovered = || successor_snapshot(TEST_EPOCH, 2, vec![build.clone()]);
+        assert!(starts(&kernel.decide(recovered(), 6)).is_empty());
         assert_eq!(
             kernel.snapshot_inventory(6).unwrap().objects,
             before.objects
@@ -3361,7 +3361,7 @@ mod tests {
             },
             7,
         );
-        assert!(starts(&kernel.decide(recovered, 8)).is_empty());
+        assert!(starts(&kernel.decide(recovered(), 8)).is_empty());
         assert!(
             matches!(kernel.snapshot_inventory(8).unwrap().objects.as_slice(),
             [HostObjectStatus::Unknown { id,attempt:1,.. }] if id=="build")
@@ -3371,8 +3371,8 @@ mod tests {
     #[test]
     fn r2_r7_late_review_and_sync_continue_past_h1_during_a_pull() {
         let mut kernel = connected_kernel(0);
-        let desired = desired_event(1, vec![image_acquire_obj("slow", HostObjectWant::Run)]);
-        assert_eq!(starts(&kernel.decide(desired.clone(), 0)), ["slow"]);
+        let desired = || desired_event(1, vec![image_acquire_obj("slow", HostObjectWant::Run)]);
+        assert_eq!(starts(&kernel.decide(desired(), 0)), ["slow"]);
         // Logical time only: 13 full accepted Syncs while the executor stays busy.
         for n in 1..=13 {
             let now = n * 5000;
@@ -3387,7 +3387,7 @@ mod tests {
                 matches!(inventory.objects.as_slice(),[HostObjectStatus::Attempting { id, attempt:1,.. }] if id=="slow")
             );
             kernel.note_exchange_sent(now);
-            assert!(starts(&kernel.decide(desired.clone(), now)).is_empty());
+            assert!(starts(&kernel.decide(desired(), now)).is_empty());
         }
         // SUP-HOST-X2-1213: one late review does not end unrelated work.
         assert_eq!(
