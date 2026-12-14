@@ -4,21 +4,13 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { analyzeStructure, SIGNALS } from './check-structure.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const baselineRelativePath = 'docs/core/convergence-baseline.json';
+const retiredDuplicateCheckers = new Set(['object-model', 'module-deps']);
 
 const checkers = [
-  {
-    id: 'object-model',
-    script: 'scripts/check-object-model.mjs',
-    countKeys: ['factsWithMultipleWriters', 'holdsWithoutExit'],
-  },
-  {
-    id: 'module-deps',
-    script: 'scripts/check-module-deps.mjs',
-    countKeys: ['privateImports', 'wrongDirection', 'cycleEdges', 'rustDirection'],
-  },
   {
     id: 'truth-index',
     script: 'scripts/check-truth-index.mjs',
@@ -97,7 +89,18 @@ function main() {
   console.log(
     `convergence ratchet: ${equalCount} counts equal baseline across ${checked} checkers`
   );
+  const signals = structureSignalCounts(args.root);
+  console.log(
+    `convergence trend: D4 cognitiveComplexity=${signals.D4} D5 cohesionComponents=${signals.D5} D6 listThenSearch=${signals.D6} D7 passThrough=${signals.D7} (non-blocking)`
+  );
   return 0;
+}
+
+function structureSignalCounts(root) {
+  const { findings } = analyzeStructure(root);
+  return Object.fromEntries(
+    SIGNALS.map((detector) => [detector, Object.keys(findings[detector]).length])
+  );
 }
 
 function parseArgs(argv) {
@@ -183,7 +186,10 @@ function validateBaseline(value, mode = 'candidate') {
     }
   }
   for (const id of Object.keys(value.checkers)) {
-    if (!expectedIds.has(id)) errors.push(`baseline.checkers.${id} is not a known checker`);
+    const retiredPredecessorCopy = mode === 'predecessor' && retiredDuplicateCheckers.has(id);
+    if (!expectedIds.has(id) && !retiredPredecessorCopy) {
+      errors.push(`baseline.checkers.${id} is not a known checker`);
+    }
   }
 
   for (const checker of checkers) {
