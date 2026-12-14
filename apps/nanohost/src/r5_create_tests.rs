@@ -173,8 +173,8 @@ fn r5_reconnect_census_does_not_wait_for_queued_receipt_io() {
     });
 }
 
-// AS-13 replays a settled proof from memory. An admitted Stop without
-// proof must join on T22 even while the backend preflight reply is held.
+// AS-13 replays a settled proof from memory. A Stop without proof
+// must join on T22 while its admission still waits for the writer.
 #[test]
 fn r5_t22_interrupts_unproved_receipt_wait() {
     r5::stop_worker(async {
@@ -184,10 +184,9 @@ fn r5_t22_interrupts_unproved_receipt_wait() {
         resident(&mut session, native);
         let (mut kernel, _, stop) = release(false);
         let exec = stop_attempt(std::slice::from_ref(&stop), DEADLINE);
+        let held = r5::WriterPause::held(&session).await;
         let grant = start_stop(&mut session, stop);
         let key = grant.spec["deleteRequestId"].as_str().unwrap();
-        let pending = hold_owner_reply(&mut session).await;
-        assert_eq!(session.shared_receipts.lookup_receipt(key).0, "admitted");
         assert!(
             timeout(Duration::from_millis(100), completion(&mut session))
                 .await
@@ -195,14 +194,14 @@ fn r5_t22_interrupts_unproved_receipt_wait() {
         );
         expire(&mut session, &grant, t22(&mut kernel));
         let early = timeout(Duration::from_millis(500), completion(&mut session)).await;
-        let _ = session.handle_owner_msg(pending, None, None);
+        held.resume(&session).await;
         let timely = early.is_ok();
         let event = match early {
             Ok(event) => event,
             Err(_) => joined(&mut session).await,
         };
         unproved(&mut kernel, event, exec, DEADLINE + 600);
-        assert_eq!(session.shared_receipts.lookup_receipt(key).0, "admitted");
+        assert_eq!(session.shared_receipts.lookup_receipt(key).0, "absent");
         assert!(
             timeout(Duration::from_millis(50), peer.accept())
                 .await
@@ -210,7 +209,7 @@ fn r5_t22_interrupts_unproved_receipt_wait() {
         );
         assert!(
             timely,
-            "unproved Stop waited for the backend preflight reply after T22"
+            "unproved Stop waited for the receipt writer after T22"
         );
     });
 }

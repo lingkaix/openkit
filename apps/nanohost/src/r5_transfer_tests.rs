@@ -138,16 +138,18 @@ fn r5_stop_cannot_close_a_bridge_after_t22() {
         assert!(session.control.sandbox_facts(ORIGINAL).unwrap().bridge_open);
         assert!(session.control.poll_standing_health_losses().is_empty());
 
-        // The memory read and bridge handoff have no await between them.
-        // On this current-thread runtime, keep the registered Stop queued until
-        // T22 by retaining this poll. The receipt writer runs after bridge close.
+        // Stop has the live bridge, but cannot issue its close until admitted.
+        let held = r5::WriterPause::held(&session).await;
         let (mut kernel, _, stop) = release(false);
         let grant = start_stop(&mut session, stop);
-        assert_eq!(session.attempt_runtime.active_attempt_count(), 1);
+        let key = grant.spec["deleteRequestId"].as_str().unwrap();
+        assert!(timeout(Duration::from_millis(100), completion(&mut session)).await.is_err());
         assert!(requests.try_recv().is_err());
         expire(&mut session, &grant, t22(&mut kernel));
         let exit = timeout(Duration::from_secs(3), crate::create_receipt_witness_tests::next_exit(&mut session))
-            .await.unwrap();
+            .await.expect("T22 did not return the bridge while the writer was busy");
+        held.resume(&session).await;
+        assert_eq!(session.shared_receipts.lookup_receipt(key).0, "absent");
         let extra = requests.try_recv().ok();
         peer.abort();
         assert_eq!(exit.key, grant.key);

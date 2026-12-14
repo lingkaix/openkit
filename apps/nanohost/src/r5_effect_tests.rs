@@ -69,6 +69,61 @@ impl Pause {
     }
 }
 
+// Pause the dedicated FIFO writer as it replies to a real readiness write.
+// The reply wakes its waiter on the writer thread, after the index lock is
+// released. Reads stay available and the next admission cannot start.
+pub(super) struct WriterPause(std::sync::mpsc::Sender<()>);
+
+impl WriterPause {
+    pub(super) async fn held(session: &SessionControlLoop) -> Self {
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::task::{Context, Wake, Waker};
+
+        struct Gate {
+            entered: tokio::sync::Notify,
+            resume: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Wake for Gate {
+            fn wake(self: Arc<Self>) {
+                self.entered.notify_one();
+                // Dropping the sender also releases the writer on test failure.
+                let _ = self.resume.lock().unwrap().recv_timeout(Duration::from_secs(12));
+            }
+        }
+
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let (release, wait) = mpsc::channel();
+                let gate = Arc::new(Gate {
+                    entered: tokio::sync::Notify::new(),
+                    resume: Mutex::new(wait),
+                });
+                let waker = Waker::from(gate.clone());
+                let mut write = Box::pin(session.shared_receipts.record_readiness_async(1));
+                if let std::task::Poll::Ready(result) =
+                    write.as_mut().poll(&mut Context::from_waker(&waker))
+                {
+                    // The write finished before the waker was registered.
+                    result.unwrap();
+                    drop(release);
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                gate.entered.notified().await;
+                write.await.unwrap();
+                return Self(release);
+            }
+        }).await.expect("receipt writer did not reach the reply")
+    }
+
+    pub(super) async fn resume(self, session: &SessionControlLoop) {
+        self.0.send(()).expect("writer resumed before T22");
+        // Drain every command queued during the pause before checking for a late write.
+        timeout(Duration::from_secs(3), session.shared_receipts.record_readiness_async(1))
+            .await.unwrap().unwrap();
+    }
+}
+
 fn storage(operation: &str, volume: &str) -> HostDesiredObject {
     HostDesiredObject {
         id: format!("{operation}-{volume}"),
