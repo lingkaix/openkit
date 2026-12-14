@@ -474,6 +474,7 @@ pub(crate) struct CorePeer {
     seen: Arc<Mutex<Vec<Seen>>>,
     pub(crate) version: tokio::sync::watch::Receiver<usize>,
     accept: tokio::task::JoinHandle<()>,
+    first_connection: Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
 }
 
 impl CorePeer {
@@ -495,11 +496,13 @@ impl CorePeer {
         let changed = Arc::new(changed);
         let script: Arc<Mutex<Script>> = Arc::new(Mutex::new(Box::new(script)));
         let log = seen.clone();
+        let first_connection = Arc::new(std::sync::OnceLock::new());
+        let first = first_connection.clone();
         let accept = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             let mut index = 0;
             while let Ok((socket, _)) = listener.accept().await {
-                connections.spawn(serve_connection(
+                let task = connections.spawn(serve_connection(
                     socket,
                     index,
                     previous_generation + index + 1,
@@ -507,6 +510,9 @@ impl CorePeer {
                     changed.clone(),
                     script.clone(),
                 ));
+                if index == 0 {
+                    first.set(task).unwrap();
+                }
                 index += 1;
             }
         });
@@ -515,6 +521,7 @@ impl CorePeer {
             seen,
             version,
             accept,
+            first_connection,
         }
     }
 
@@ -629,6 +636,172 @@ async fn serve_connection(
 }
 
 type HostFuture = Pin<Box<dyn Future<Output = Result<(), crate::NanoHostRunFailure>>>>;
+
+/// Hold the first connection's work after its first exchange. The next
+/// connection must keep both an in-flight route and a fresh route.
+#[tokio::test]
+async fn r2_delayed_route_bind_preserves_successor() {
+    use crate::boundary_tests::host_u3_cases_a_tests::{LIMIT, root};
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    const ROUTE: &str = "/worker-control/heartbeat";
+    let dir = root("late-route");
+    let receipts = receipt_root(&dir.0);
+    let (coordinator, _gateway, _) = reconnect_fixture(&receipts, &dir.0).await;
+    let epoch = coordinator.physical_epoch().to_owned();
+    let projection = coordinator.outer_route_projection();
+    let (ack, first) = oneshot::channel();
+    let (respond, active) = oneshot::channel();
+    let mut first = Some(first);
+    let mut active = Some(active);
+    let mut peer = CorePeer::start(move |seen, _| {
+        if seen.path == ROUTE {
+            return match active.take() {
+                Some(gate) => Reply::Held(gate, json!({})),
+                None => Reply::Status(204),
+            };
+        }
+        let answer = exchange(seen, 1, &[]);
+        match (first.take(), answer) {
+            (Some(gate), Reply::Json(body)) => Reply::Held(gate, body),
+            (_, answer) => answer,
+        }
+    })
+    .await;
+    let mut host = witness_host(&receipts, &dir.0, &peer.url, coordinator);
+    let initial = host
+        .wait(&mut peer, LIMIT, |log| {
+            log.iter().any(|e| e.connection == 0 && e.path == EXCHANGE)
+        })
+        .await;
+    assert!(matches!(initial, Waited::Met), "missing first exchange");
+
+    // Pause the worker that receives the next spawn. The live connection
+    // and the Host future continue to run on the original runtime.
+    let (ready, worker) = oneshot::channel();
+    let (resume, start) = oneshot::channel();
+    let delayed = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        ready.send(runtime.handle().clone()).unwrap();
+        if start.blocking_recv().is_ok() {
+            runtime.block_on(async {
+                timeout(LIMIT, async {
+                    while runtime.metrics().num_alive_tasks() != 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("first connection work did not end");
+            });
+        }
+    });
+    let worker = worker.await.unwrap();
+    ack.send(()).unwrap();
+    timeout(
+        LIMIT,
+        std::future::poll_fn(|cx| {
+            let _entered = worker.enter();
+            assert!(host.future.as_mut().unwrap().as_mut().poll(cx).is_pending());
+            if worker.metrics().num_alive_tasks() > 0 {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("no work after first exchange");
+    peer.first_connection.get().unwrap().abort();
+    // The first exchange precedes the bind. The second proves that the
+    // successor is already serving before the delayed work resumes.
+    let successor = host
+        .wait(&mut peer, LIMIT, |log| {
+            log.iter()
+                .filter(|e| e.connection == 1 && e.path == EXCHANGE)
+                .count() >= 2
+        })
+        .await;
+    assert!(matches!(successor, Waited::Met), "successor did not start serving");
+    let log = peer.seen();
+    for connection in 0..=1 {
+        let exchange = log
+            .iter()
+            .find(|e| e.connection == connection && e.path == EXCHANGE)
+            .unwrap();
+        assert_eq!(exchange.body["session"]["physicalEpoch"], epoch);
+        assert_eq!(
+            exchange.body["session"]["connectionGeneration"],
+            connection + 1
+        );
+    }
+
+    let (client, server) = tokio::io::duplex(65536);
+    let bridge = tokio::spawn(async move {
+        let mut h2 = h2::server::handshake(server).await.unwrap();
+        while let Some(Ok((request, reply))) = h2.accept().await {
+            let projection = projection.clone();
+            tokio::spawn(async move {
+                projection
+                    .forward(
+                        crate::contract::RouteFamily::WorkerControl,
+                        request,
+                        reply,
+                        "integration",
+                        "sandbox",
+                    )
+                    .await
+            });
+        }
+    });
+    let (mut client, connection) = h2::client::handshake(client).await.unwrap();
+    let connection = tokio::spawn(connection);
+    let request = || {
+        http::Request::post(format!("http://nested{ROUTE}"))
+            .body(())
+            .unwrap()
+    };
+    let (pending, _) = client.send_request(request(), true).unwrap();
+    let in_flight = host
+        .wait(&mut peer, LIMIT, |log| {
+            log.iter().any(|e| e.connection == 1 && e.path == ROUTE)
+        })
+        .await;
+    assert!(
+        matches!(in_flight, Waited::Met),
+        "first route did not reach the successor"
+    );
+    resume.send(()).unwrap();
+    delayed.await.unwrap();
+    let _ = respond.send(());
+    let (pending, fresh) = timeout(LIMIT, async {
+        let mut client = client.ready().await.unwrap();
+        let (fresh, _) = client.send_request(request(), true).unwrap();
+        tokio::join!(pending, fresh)
+    })
+    .await
+    .expect("heartbeat responses");
+    let routes: Vec<_> = peer
+        .seen()
+        .into_iter()
+        .filter(|e| e.path == ROUTE)
+        .map(|e| e.connection)
+        .collect();
+    connection.abort();
+    bridge.abort();
+    assert_eq!(
+        (
+            pending.map(|r| r.status().as_u16()).ok(),
+            fresh.map(|r| r.status().as_u16()).ok(),
+            routes,
+        ),
+        (Some(200), Some(204), vec![1, 1]),
+        "delayed first bind fenced or replaced the successor"
+    );
+}
 
 /// One running witness Host; `ended` holds its terminal outcome once observed.
 struct Host {
