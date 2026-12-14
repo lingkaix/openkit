@@ -1110,12 +1110,15 @@ pub async fn run_transfer_import_attempt(
                                                 })),
                                                 settlement: None,
                                             },
-                                            PublicationDecision::Revoked(_) => IssueResult::Proved {
-                                                value: ImportWorkOutcome::PostContactUnproved(
-                                                    "reference.import Provider publication revoked",
-                                                ),
-                                                settlement: None,
-                                            },
+                                            PublicationDecision::Revoked(_) => {
+                                                view_for_issue.scrub_now();
+                                                IssueResult::Proved {
+                                                    value: ImportWorkOutcome::PostContactUnproved(
+                                                        "reference.import Provider publication revoked",
+                                                    ),
+                                                    settlement: None,
+                                                }
+                                            }
                                         }
                                     }
                                     Err(

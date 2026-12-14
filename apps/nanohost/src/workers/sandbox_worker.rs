@@ -94,7 +94,7 @@ pub fn handle_owner_control_msg(
         } => {
             let decision = control.publish(key, proposal, now);
             let _ = reply.send(decision);
-            Vec::new()
+            control.drain_off_loop_cleanup()
         }
         ControlPublicationMsg::AttachStandingBootstrap {
             key,

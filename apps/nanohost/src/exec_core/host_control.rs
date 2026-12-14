@@ -110,6 +110,7 @@ mod target_table {
         provider_material: BTreeMap<String, Vec<ProviderMaterialEntry>>,
         attempt_targets: BTreeMap<AttemptId, AttemptTargetBinding>,
         pending_retired_custody: Vec<StandingCustodyId>,
+        pending_scrub_buffers: Vec<SecretBuf>,
     }
 
     impl TargetTable {
@@ -119,11 +120,22 @@ mod target_table {
                 provider_material: BTreeMap::new(),
                 attempt_targets: BTreeMap::new(),
                 pending_retired_custody: Vec::new(),
+                pending_scrub_buffers: Vec::new(),
             }
         }
 
         pub(super) fn take_pending_retired_custody(&mut self) -> Vec<StandingCustodyId> {
             std::mem::take(&mut self.pending_retired_custody)
+        }
+
+        /// Marks `material` revoked lock-free and queues it for off-loop physical scrub (U7 / H12).
+        pub(super) fn defer_scrub_material(&mut self, material: SecretBuf) {
+            material.disarm_for_off_loop_scrub();
+            self.pending_scrub_buffers.push(material);
+        }
+
+        pub(super) fn take_pending_scrub_buffers(&mut self) -> Vec<SecretBuf> {
+            std::mem::take(&mut self.pending_scrub_buffers)
         }
 
         /// THE ONE TARGET RESOLVER (R1): finds a Sandbox target record exclusively through the
@@ -482,7 +494,7 @@ mod target_table {
         ) -> PublicationDecision {
             let target_id = {
                 let Some((binding, owned)) = self.resolve_attempt_target(key) else {
-                    material.zero_now();
+                    self.defer_scrub_material(material);
                     return PublicationDecision::Revoked(PublicationRefusal::AttemptMismatch);
                 };
                 let ok = binding.is_transfer_import
@@ -494,7 +506,7 @@ mod target_table {
                     && binding.expected_attachment_generation
                         == Some(owned.facts.storage.attachment_generation);
                 if !ok || !material.promote_to_standing() {
-                    material.zero_now();
+                    self.defer_scrub_material(material);
                     return PublicationDecision::Revoked(PublicationRefusal::AttemptMismatch);
                 }
                 binding.target_sandbox_id.clone()
@@ -727,7 +739,7 @@ mod target_table {
             }
             if let Some(entries) = self.provider_material.remove(&sandbox_key) {
                 for entry in entries {
-                    entry.secret.zero_now();
+                    self.defer_scrub_material(entry.secret);
                 }
             }
         }
@@ -755,18 +767,18 @@ mod target_table {
             }
             if let Some(entries) = self.provider_material.remove(&sandbox_key) {
                 for entry in entries {
-                    entry.secret.zero_now();
+                    self.defer_scrub_material(entry.secret);
                 }
             }
         }
 
         pub(super) fn wipe_all_provider_material(&mut self) {
-            for entries in self.provider_material.values() {
+            let drained = std::mem::take(&mut self.provider_material);
+            for entries in drained.into_values() {
                 for entry in entries {
-                    entry.secret.zero_now();
+                    self.defer_scrub_material(entry.secret);
                 }
             }
-            self.provider_material.clear();
         }
 
         pub(super) fn poll_standing_health_losses(&self) -> Vec<(String, String)> {
@@ -977,6 +989,11 @@ pub enum ControlAction {
     RetireStandingCustody {
         custody_ids: Vec<StandingCustodyId>,
     },
+    /// Revoked provider secret buffers to scrub physically off-loop without locking/wiping on the
+    /// control thread (U7 / U8 / H12).
+    ScrubProviderMaterial {
+        buffers: Vec<SecretBuf>,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1084,12 +1101,32 @@ impl HostControl {
                 reason: first_reason.clone(),
             };
             self.targets.wipe_all_provider_material();
-            vec![ControlAction::EpochInvalidated {
+            let mut actions = self.drain_off_loop_cleanup();
+            actions.push(ControlAction::EpochInvalidated {
                 reason: first_reason,
-            }]
+            });
+            actions
         } else {
             Vec::new()
         }
+    }
+
+    /// Drains queued off-loop custody retirements and physical provider-material scrubs (U7 / U8 / H12).
+    pub fn drain_off_loop_cleanup(&mut self) -> Vec<ControlAction> {
+        let mut out = Vec::new();
+        let retired_custody = self.targets.take_pending_retired_custody();
+        if !retired_custody.is_empty() {
+            out.push(ControlAction::RetireStandingCustody {
+                custody_ids: retired_custody,
+            });
+        }
+        let scrub_buffers = self.targets.take_pending_scrub_buffers();
+        if !scrub_buffers.is_empty() {
+            out.push(ControlAction::ScrubProviderMaterial {
+                buffers: scrub_buffers,
+            });
+        }
+        out
     }
 
     fn revoke_object_material_flag(&mut self, object_id: &str) {
@@ -1187,7 +1224,7 @@ impl HostControl {
                 material,
             } => {
                 if let Err(refusal) = self.check_publication_gate(&key, now) {
-                    material.zero_now();
+                    self.targets.defer_scrub_material(material);
                     return PublicationDecision::Revoked(refusal);
                 }
                 self.targets
@@ -1831,12 +1868,7 @@ impl HostControl {
         if !dispatched_this_pass.is_empty() {
             super::test_points::record_first_pass_dispatches(&dispatched_this_pass);
         }
-        let retired_custody = self.targets.take_pending_retired_custody();
-        if !retired_custody.is_empty() {
-            out.push(ControlAction::RetireStandingCustody {
-                custody_ids: retired_custody,
-            });
-        }
+        out.extend(self.drain_off_loop_cleanup());
     }
 
     fn matching_kernel_exec_id(&self, key: &AttemptKey) -> Option<u64> {

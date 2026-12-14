@@ -994,6 +994,22 @@ impl SessionControlLoop {
                         move || vault.retire_custody_ids(&custody_ids),
                     ));
                 }
+                ControlAction::ScrubProviderMaterial { buffers } => {
+                    drop(crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
+                        "scrub.provider.material",
+                        async move {
+                            let _ = crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
+                                "scrub.provider.material.wipe",
+                                move || {
+                                    for buf in buffers {
+                                        buf.scrub_now();
+                                    }
+                                },
+                            )
+                            .await;
+                        },
+                    ));
+                }
                 ControlAction::EpochInvalidated { reason: _ } => {
                     return Err(OuterSessionFailure::terminal(
                         OuterSessionStage::Execute,

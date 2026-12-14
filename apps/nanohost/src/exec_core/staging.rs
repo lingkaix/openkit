@@ -290,10 +290,11 @@ impl SecretSlot {
     }
 
     /// Atomically promotes this slot from attempt-scoped custody into standing custody.
-    /// Returns `false` if withdrawal, attempt cancel, or Epoch close already revoked it (U7).
+    /// Returns `false` if withdrawal, attempt cancel, or Epoch close already revoked it (U7 / H12).
+    /// Lock-free: never takes the backing mutex or scrubs bytes inline on the control loop.
     fn promote_to_standing(&self) -> bool {
         if self.is_revoked() {
-            self.zero_now();
+            self.state.store(SLOT_ZEROED, Ordering::SeqCst);
             return false;
         }
         let promoted = self
@@ -542,6 +543,13 @@ impl SecretBuf {
     /// Synchronously zeroes the underlying bytes without waiting for any worker pool.
     pub fn zero_now(&self) {
         self.slot.zero_now();
+    }
+
+    /// Marks this buffer revoked lock-free and disarms inline `Drop` zeroing so the control loop
+    /// can hand ownership off to an off-loop cleanup task without locking or wiping bytes inline (U7 / H12).
+    pub(super) fn disarm_for_off_loop_scrub(&self) {
+        self.slot.state.store(SLOT_ZEROED, Ordering::SeqCst);
+        self.disarmed.store(true, Ordering::SeqCst);
     }
 
     /// Promotes this buffer from attempt-scoped custody to accepted standing custody (R9 / B6).
@@ -827,6 +835,11 @@ impl RevocableView {
     /// Synchronously zeroes the underlying secret buffer if still in transient attempt custody.
     pub fn zero_now(&self) {
         self.slot.zero_transient_now();
+    }
+
+    /// Physically scrubs RAM bytes on the calling worker task (U7 / H12).
+    pub fn scrub_now(&self) {
+        self.slot.scrub_blocking();
     }
 
     /// Returns true if the secret has been zeroed.
