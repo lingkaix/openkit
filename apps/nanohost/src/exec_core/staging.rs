@@ -312,7 +312,7 @@ impl SecretSlot {
                 .as_ref()
                 .is_some_and(MaterialRevocationScope::is_revoked_standing)
         {
-            self.zero_now();
+            self.state.store(SLOT_ZEROED, Ordering::SeqCst);
             return false;
         }
         promoted
@@ -454,12 +454,12 @@ impl SecretSlot {
 impl Drop for SecretSlot {
     fn drop(&mut self) {
         self.state.store(SLOT_ZEROED, Ordering::SeqCst);
-        if let Ok(bytes) = self.bytes.get_mut() {
-            scrub_vec(bytes);
-            self.mark_slot_scrubbed_if_unsealed();
-        } else {
-            self.scrub_blocking();
-        }
+        let bytes = self
+            .bytes
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        scrub_vec(bytes);
+        self.mark_slot_scrubbed_if_unsealed();
     }
 }
 
@@ -545,17 +545,14 @@ impl SecretBuf {
         self.slot.zero_now();
     }
 
-    /// Marks this buffer revoked lock-free and disarms inline `Drop` zeroing so the control loop
-    /// can hand ownership off to an off-loop cleanup task without locking or wiping bytes inline (U7 / H12).
-    pub(super) fn disarm_for_off_loop_scrub(&self) {
-        self.slot.state.store(SLOT_ZEROED, Ordering::SeqCst);
+    /// Disarms inline `Drop` zeroing and transfers custody of this secret slot into a loop-safe
+    /// `DeferredSecret` token whose revocation is lock-free and whose physical byte wipe runs off
+    /// the control loop via `DeferredSecret::scrub_now` (U7 / U8 / H12 / R2-5).
+    pub(super) fn into_deferred(self) -> DeferredSecret {
         self.disarmed.store(true, Ordering::SeqCst);
-    }
-
-    /// Promotes this buffer from attempt-scoped custody to accepted standing custody (R9 / B6).
-    /// Returns `false` if withdrawal or invalidation already zeroed the backing slot.
-    pub(super) fn promote_to_standing(&self) -> bool {
-        self.slot.promote_to_standing()
+        DeferredSecret {
+            slot: self.slot.clone(),
+        }
     }
 
     /// Returns whether the buffer has been zeroed.
@@ -655,6 +652,57 @@ impl fmt::Debug for SecretBuf {
             .field("len", &self.len())
             .field("zeroed", &self.is_zeroed())
             .field("sealed", &self.is_sealed())
+            .finish()
+    }
+}
+
+/// Loop-owned standing or revoked provider-material token with zero locking or inline-scrubbing
+/// `Drop` (U7 / U8 / H12 / R2-5).
+///
+/// Revocation flips `SLOT_ZEROED` lock-free on the control thread; physical RAM scrubbing runs
+/// exclusively off the control loop via `scrub_now`.
+pub struct DeferredSecret {
+    slot: WorkerSlotRef,
+}
+
+impl DeferredSecret {
+    /// Marks this slot revoked lock-free so reads fail immediately without locking (U7 / U8).
+    pub(super) fn mark_revoked(&self) {
+        self.slot.state.store(SLOT_ZEROED, Ordering::SeqCst);
+    }
+
+    /// Promotes this slot from attempt-scoped custody to accepted standing custody lock-free.
+    pub(super) fn promote_to_standing(&self) -> bool {
+        self.slot.promote_to_standing()
+    }
+
+    /// Returns a worker-facing `RevocableView` sharing the same zeroable slot.
+    pub(super) fn revocable_view(&self) -> RevocableView {
+        RevocableView {
+            slot: self.slot.clone(),
+        }
+    }
+
+    /// Physically scrubs bytes on the owning off-loop cleanup worker.
+    pub fn scrub_now(self) {
+        self.slot.scrub_blocking();
+    }
+}
+
+impl Drop for DeferredSecret {
+    /// Lock-free zeroing backstop: immediately denies reads via `SLOT_ZEROED` so no unrouted
+    /// drop can leave readable secret bytes; last-owner `SecretSlot::drop` scrubs lock-free
+    /// through `get_mut()` without taking any lock (U7 / U8 / R2-5).
+    fn drop(&mut self) {
+        self.slot.state.store(SLOT_ZEROED, Ordering::SeqCst);
+    }
+}
+
+impl fmt::Debug for DeferredSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeferredSecret")
+            .field("zeroed", &self.slot.is_zeroed())
+            .field("sealed", &self.slot.is_sealed())
             .finish()
     }
 }

@@ -1010,7 +1010,39 @@ impl SessionControlLoop {
                         },
                     ));
                 }
+                ControlAction::CompleteReleaseCleanup {
+                    object_id,
+                    token,
+                    custody_ids,
+                    buffers,
+                } => {
+                    let vault = self.sandbox_deps.vault.clone();
+                    let owner = self.sandbox_deps.owner.clone();
+                    drop(crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
+                        "release.cleanup",
+                        async move {
+                            let outcome = match crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
+                                "release.cleanup.wipe",
+                                move || {
+                                    if !custody_ids.is_empty() {
+                                        vault.retire_custody_ids(&custody_ids);
+                                    }
+                                    for buf in buffers {
+                                        buf.scrub_now();
+                                    }
+                                },
+                            )
+                            .await
+                            {
+                                Ok(()) => Ok(()),
+                                Err(err) => Err(format!("release cleanup task failed: {err}")),
+                            };
+                            owner.notify_release_cleanup_completed(object_id, token, outcome);
+                        },
+                    ));
+                }
                 ControlAction::EpochInvalidated { reason: _ } => {
+                    self.dispatch_cleanup_actions(queue.into_iter().collect());
                     return Err(OuterSessionFailure::terminal(
                         OuterSessionStage::Execute,
                         OuterSessionOperation::None,
@@ -1021,6 +1053,94 @@ impl SessionControlLoop {
             }
         }
         Ok(should_exchange)
+    }
+
+    /// Dispatches all off-loop custody retirements, provider-material scrubs, and receipt acks
+    /// from `actions` so no secret-bearing action is ever dropped on the control loop (U7 / U8 / R2-5).
+    fn dispatch_cleanup_actions(&self, actions: Vec<ControlAction>) {
+        for action in actions {
+            match action {
+                ControlAction::RetireSandboxReceipts {
+                    object_id: _,
+                    origin_physical_epoch,
+                    create_key,
+                    stop_key,
+                } => {
+                    self.shared_receipts
+                        .enqueue_ack_verified(create_key, origin_physical_epoch.clone());
+                    self.shared_receipts
+                        .enqueue_ack_verified(stop_key, origin_physical_epoch);
+                }
+                ControlAction::RetireStandingCustody { custody_ids } => {
+                    let vault = self.sandbox_deps.vault.clone();
+                    drop(crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
+                        "retire.standing.custody",
+                        move || vault.retire_custody_ids(&custody_ids),
+                    ));
+                }
+                ControlAction::ScrubProviderMaterial { buffers } => {
+                    drop(crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
+                        "scrub.provider.material",
+                        async move {
+                            let _ = crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
+                                "scrub.provider.material.wipe",
+                                move || {
+                                    for buf in buffers {
+                                        buf.scrub_now();
+                                    }
+                                },
+                            )
+                            .await;
+                        },
+                    ));
+                }
+                ControlAction::CompleteReleaseCleanup {
+                    object_id,
+                    token,
+                    custody_ids,
+                    buffers,
+                } => {
+                    let vault = self.sandbox_deps.vault.clone();
+                    let owner = self.sandbox_deps.owner.clone();
+                    drop(crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
+                        "release.cleanup",
+                        async move {
+                            let outcome = match crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
+                                "release.cleanup.wipe",
+                                move || {
+                                    if !custody_ids.is_empty() {
+                                        vault.retire_custody_ids(&custody_ids);
+                                    }
+                                    for buf in buffers {
+                                        buf.scrub_now();
+                                    }
+                                },
+                            )
+                            .await
+                            {
+                                Ok(()) => Ok(()),
+                                Err(err) => Err(format!("release cleanup task failed: {err}")),
+                            };
+                            owner.notify_release_cleanup_completed(object_id, token, outcome);
+                        },
+                    ));
+                }
+                ControlAction::SendExchange
+                | ControlAction::SpawnAttempt { .. }
+                | ControlAction::EscalateExpiredQueuedStop { .. }
+                | ControlAction::EpochInvalidated { .. } => {}
+            }
+        }
+    }
+
+    fn close_epoch_off_loop(&mut self, reason: &str) {
+        let actions = self.control.close_epoch(reason);
+        self.dispatch_cleanup_actions(actions);
+    }
+
+    fn step_and_dispatch_cleanup(&mut self, event: ControlEvent) {
+        let actions = self.control.step(event, self.clock.now());
+        self.dispatch_cleanup_actions(actions);
     }
 
     fn handle_owner_msg(
@@ -1254,7 +1374,7 @@ async fn run_object_exchange(
         Ok(pair) => pair,
         Err(DriveInterrupt::MemberFailed) => {
             let fault = coordinator.wait().await;
-            let _ = session_loop.control.close_epoch("nanohost epoch member failed");
+            session_loop.close_epoch_off_loop("nanohost epoch member failed");
             return Err(attach_member_failure(
                 OuterSessionFailure::terminal(
                     OuterSessionStage::Poll,
@@ -1291,13 +1411,10 @@ async fn run_object_exchange(
             Ok(should_exchange)
         }
         Err(failure) => {
-            let _ = session_loop.control.step(
-                ControlEvent::ExchangeCompleted {
-                    generation: result_gen,
-                    event: Box::new(ControlEvent::ExchangeFailed),
-                },
-                session_loop.clock.now(),
-            );
+            session_loop.step_and_dispatch_cleanup(ControlEvent::ExchangeCompleted {
+                generation: result_gen,
+                event: Box::new(ControlEvent::ExchangeFailed),
+            });
             Err(failure.with_reconnect_after(Some(generation)))
         }
     }
@@ -1407,7 +1524,7 @@ async fn run_sessions(
             Ok((pres, _)) => pres,
             Err(DriveInterrupt::MemberFailed) => {
                 let fault = coordinator.wait().await;
-                let _ = session_loop.control.close_epoch("nanohost epoch member failed");
+                session_loop.close_epoch_off_loop("nanohost epoch member failed");
                 return Err(attach_member_failure(
                     terminal_connect("nanohost epoch member failed"),
                     fault,
@@ -1457,7 +1574,7 @@ async fn run_sessions(
                 Ok(pair) => pair,
                 Err(DriveInterrupt::MemberFailed) => {
                     let fault = coordinator.wait().await;
-                    let _ = session_loop.control.close_epoch("nanohost epoch member failed");
+                    session_loop.close_epoch_off_loop("nanohost epoch member failed");
                     return Err(attach_member_failure(
                         terminal_connect("nanohost epoch member failed"),
                         fault,
@@ -1518,7 +1635,7 @@ async fn run_sessions(
                         Ok(_) => {}
                         Err(DriveInterrupt::MemberFailed) => {
                             let fault = coordinator.wait().await;
-                            let _ = session_loop.control.close_epoch("nanohost epoch member failed");
+                            session_loop.close_epoch_off_loop("nanohost epoch member failed");
                             return Err(attach_member_failure(
                                 terminal_connect("nanohost epoch member failed"),
                                 fault,
@@ -1582,7 +1699,7 @@ async fn run_sessions(
                             Ok((res, _)) => res,
                             Err(DriveInterrupt::MemberFailed) => {
                                 let fault = coordinator.wait().await;
-                                let _ = session_loop.control.close_epoch("nanohost epoch member failed");
+                                session_loop.close_epoch_off_loop("nanohost epoch member failed");
                                 return Err(attach_member_failure(readiness_member_failure(), fault));
                             }
                             Err(DriveInterrupt::ConnectionClosed(failure))
@@ -1600,13 +1717,12 @@ async fn run_sessions(
                             Err((reason, untracked)) => {
                                 // D11 T25: surface untracked labeled physical containers via HostControl.
                                 for (name, native_id) in untracked {
-                                    let _ = session_loop.control.step(
+                                    session_loop.step_and_dispatch_cleanup(
                                         ControlEvent::CensusUntracked {
                                             object_id: name,
                                             kind: HostObjectKind::Sandbox,
                                             detail: serde_json::json!({ "nativeId": native_id }),
                                         },
-                                        session_loop.clock.now(),
                                     );
                                 }
                                 Err(reason)
@@ -1615,9 +1731,8 @@ async fn run_sessions(
                     }
                 };
                 if let Err(reason) = readiness_result {
-                    let _ = session_loop.control.step(
+                    session_loop.step_and_dispatch_cleanup(
                         ControlEvent::ReadinessUpdated { ready: false },
-                        session_loop.clock.now(),
                     );
                     // Do not advertise placement for an unreadable or unassigned footprint.
                     // On a live Epoch the existing reconnect wait preserves its original claims.
@@ -1639,9 +1754,8 @@ async fn run_sessions(
                         )
                     });
                 }
-                let _ = session_loop.control.step(
+                session_loop.step_and_dispatch_cleanup(
                     ControlEvent::ReadinessUpdated { ready: true },
-                    session_loop.clock.now(),
                 );
 
                 // U8: HTTP/2 handshake, admission, and readiness HTTP run on an independent spawned
@@ -1714,7 +1828,7 @@ async fn run_sessions(
                     Ok((res, _)) => res?,
                     Err(DriveInterrupt::MemberFailed) => {
                         let fault = coordinator.wait().await;
-                        let _ = session_loop.control.close_epoch("nanohost epoch member failed");
+                        session_loop.close_epoch_off_loop("nanohost epoch member failed");
                         return Err(attach_member_failure(
                             readiness_member_failure().with_reconnect_after(reconnect_after),
                             fault,
@@ -1759,7 +1873,7 @@ async fn run_sessions(
                     }
                     Err(DriveInterrupt::MemberFailed) => {
                         let fault = coordinator.wait().await;
-                        let _ = session_loop.control.close_epoch("nanohost epoch member failed");
+                        session_loop.close_epoch_off_loop("nanohost epoch member failed");
                         return Err(attach_member_failure(
                             readiness_member_failure().with_reconnect_after(Some(generation)),
                             fault,
@@ -1882,7 +1996,7 @@ async fn run_sessions(
                     }
                     Err(DriveInterrupt::MemberFailed) => {
                         let fault = coordinator.wait().await;
-                        let _ = session_loop.control.close_epoch("nanohost epoch member failed");
+                        session_loop.close_epoch_off_loop("nanohost epoch member failed");
                         return Err(attach_member_failure(
                             readiness_member_failure().with_reconnect_after(Some(generation)),
                             fault,
@@ -1971,7 +2085,7 @@ async fn run_sessions(
                         biased;
                         () = member_failure.cancelled() => {
                             let fault = coordinator.wait().await;
-                            let _ = session_loop.control.close_epoch("nanohost epoch member failed");
+                            session_loop.close_epoch_off_loop("nanohost epoch member failed");
                             return Err(attach_member_failure(
                                 OuterSessionFailure::terminal(
                                     OuterSessionStage::Poll,
@@ -2026,17 +2140,13 @@ async fn run_sessions(
         match session_result {
             Ok(generation) => {
                 // Delegates to KernelEvent::SessionDisconnected inside HostControl::step.
-                let _ = session_loop
-                    .control
-                    .step(ControlEvent::SessionDisconnected, session_loop.clock.now());
+                session_loop.step_and_dispatch_cleanup(ControlEvent::SessionDisconnected);
                 reconnect_after = Some(generation);
             }
             Err(failure) => match failure.disposition() {
                 OuterSessionDisposition::Reconnect => {
                     // Delegates to KernelEvent::SessionDisconnected inside HostControl::step.
-                    let _ = session_loop
-                        .control
-                        .step(ControlEvent::SessionDisconnected, session_loop.clock.now());
+                    session_loop.step_and_dispatch_cleanup(ControlEvent::SessionDisconnected);
                     let _ = drain_object_events(&mut session_loop, None, None);
                     failure.emit_reconnect_diagnostic_off_loop();
                     reconnect_after = failure.reconnect_after();
@@ -2062,7 +2172,7 @@ async fn run_sessions(
                     {
                         Ok(_) => {}
                         Err(DriveInterrupt::MemberFailed) => {
-                            let _ = session_loop.control.close_epoch("nanohost epoch member failed");
+                            session_loop.close_epoch_off_loop("nanohost epoch member failed");
                             return Err(OuterSessionFailure::terminal(
                                 OuterSessionStage::Connect,
                                 OuterSessionOperation::None,
@@ -2084,7 +2194,7 @@ async fn run_sessions(
                     }
                 }
                 OuterSessionDisposition::Terminal => {
-                    let _ = session_loop.control.close_epoch("outer_session_terminal");
+                    session_loop.close_epoch_off_loop("outer_session_terminal");
                     if initial_startup_deadline.is_some() {
                         coordinator.invalidate_startup();
                     } else {

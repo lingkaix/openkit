@@ -77,6 +77,12 @@ pub enum ControlPublicationMsg {
         progress: Option<Value>,
         facts: Option<Value>,
     },
+    /// R2-5: off-loop release cleanup completion or failure for `(object_id, token)`.
+    ReleaseCleanupCompleted {
+        object_id: String,
+        token: u64,
+        outcome: Result<(), String>,
+    },
 }
 
 /// Pure, synchronous owner-loop handler for `ControlPublicationMsg` (zero async, zero I/O, zero locks).
@@ -104,7 +110,7 @@ pub fn handle_owner_control_msg(
         } => {
             let decision = control.attach_standing_bootstrap(&key, &sandbox_id, monitor, now);
             let _ = reply.send(decision);
-            Vec::new()
+            control.drain_off_loop_cleanup()
         }
         ControlPublicationMsg::AttemptProgress {
             key,
@@ -117,6 +123,18 @@ pub fn handle_owner_control_msg(
                 step,
                 progress,
                 facts,
+            },
+            now,
+        ),
+        ControlPublicationMsg::ReleaseCleanupCompleted {
+            object_id,
+            token,
+            outcome,
+        } => control.step(
+            ControlEvent::ReleaseCleanupCompleted {
+                object_id,
+                token,
+                outcome,
             },
             now,
         ),
@@ -244,6 +262,22 @@ impl OwnerControlBridge {
             progress,
             facts,
         });
+    }
+
+    /// R2-5: delivers the off-loop release cleanup completion/failure event to the owner loop.
+    pub fn notify_release_cleanup_completed(
+        &self,
+        object_id: String,
+        token: u64,
+        outcome: Result<(), String>,
+    ) {
+        let _ = self
+            .tx
+            .send(ControlPublicationMsg::ReleaseCleanupCompleted {
+                object_id,
+                token,
+                outcome,
+            });
     }
 }
 
