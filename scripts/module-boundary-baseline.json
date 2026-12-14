@@ -5916,7 +5916,6 @@
       "apps/nanocore/src/storage/db.ts|openExistingCoreDbWithIntegrityCheck": 1,
       "apps/nanocore/src/storage/db.ts|openServerOwnerReadConnection": 1,
       "apps/nanocore/src/storage/db.ts|openWorkspaceReadDb": 1,
-      "apps/nanocore/src/storage/db.ts|readWorkspaceLifecycleAtRoot": 1,
       "apps/nanocore/src/storage/db.ts|withStoppedServerOwnerReadConnection": 1,
       "apps/nanocore/src/storage/fs-layout.ts|readDataRootLayoutMarker": 1,
       "apps/nanocore/src/storage/fs-layout.ts|workspaceFileDbPath": 1,
@@ -6252,7 +6251,6 @@
       "apps/nanocore/src/storage/db.ts|listWorkspaceDirectories": 1,
       "apps/nanocore/src/storage/db.ts|openBootVerifiedWorkspaceDb": 1,
       "apps/nanocore/src/storage/db.ts|openUserDb": 1,
-      "apps/nanocore/src/storage/db.ts|readWorkspaceLifecycleAtRoot": 1,
       "apps/nanocore/src/storage/fs-layout.ts|ensureLayout": 1,
       "apps/nanocore/src/storage/fs-layout.ts|userDbPath": 1,
       "apps/nanocore/src/storage/migrate.ts|applyScopedMigrations": 1
@@ -9009,7 +9007,6 @@
       "apps/nanocore/src/storage/execution-attempt-codecs.ts": 1,
       "apps/nanocore/src/storage/harness-lifecycle-codecs.ts": 1,
       "apps/nanocore/src/storage/nanohost-epoch-invalidation-codecs.ts": 1,
-      "apps/nanocore/src/storage/nanohost-epoch-invalidation.ts": 1,
       "apps/nanocore/src/storage/nanohost-epoch-kernel-codecs.ts": 1,
       "apps/nanocore/src/storage/nanohost-port.ts": 1,
       "apps/nanocore/src/storage/nanohost-recovery-native.ts": 1,

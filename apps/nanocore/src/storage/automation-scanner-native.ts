@@ -15,7 +15,7 @@ import {
 } from './automation-scanner-codecs.js';
 import { presentControlFacts } from './control-store-input.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
-import { readWorkspaceLifecycleAtRoot } from './control-store-worker-client.js';
+import { readWorkspaceLifecycleAtRoot } from './db.js';
 import { isActiveWorkspaceGeneration } from './fs-layout.js';
 import type { WorkspaceDb } from './lifecycle-commit-p03.js';
 import {

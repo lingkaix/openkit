@@ -13,10 +13,8 @@ import {
   type CoreSchedulerQueueEntry,
   findSchedulerAdmissionForStart,
 } from '../scheduler-records.js';
-import {
-  getControlStoreWorkerClient,
-  readWorkspaceLifecycleAtRoot,
-} from '../storage/control-store-worker-client.js';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { readWorkspaceLifecycleAtRoot } from '../storage/db.js';
 import { matchesOccurrence, type RecurringOccurrence } from '../storage/recurring-records.js';
 
 import { readOccupiedWorker } from './nanohost-attempt-records.js';

@@ -59,7 +59,6 @@ import {
   hasActiveWorkspaceMainReadHandle,
   openControlStoreProductReadHandle,
 } from './control-store-product-records.js';
-import { pruneSettledDecidingReceiptsInTx } from './core-write-receipts.js';
 import type { ControlSqlStatement } from './core-write-types.js';
 import {
   bindCoreSqlite,
@@ -1351,11 +1350,6 @@ export function pruneControlAdmissionReceipts(
         `DELETE FROM idempotency_requests WHERE schema_version=1 AND command_name!='core-write.receipt' AND expires_at IS NOT NULL AND expires_at<=? AND json_extract(scope_json,'$.userId')=? AND json_extract(scope_json,'$.coreId') IS NULL AND json_extract(scope_json,'$.workspaceId') IS NULL AND json_extract(scope_json,'$.appId') IS NULL`
       )
       .run(referenceTime, owner.userId);
-    pruneSettledDecidingReceiptsInTx(sqlite, {
-      ownerKind: 'user-idempotency-requests',
-      nowIso: referenceTime,
-      maxDeleteRows: 10_000,
-    });
     return;
   }
   const scope =
@@ -1367,12 +1361,6 @@ export function pruneControlAdmissionReceipts(
       `DELETE FROM idempotency_requests WHERE schema_version=1 AND command_name!='core-write.receipt' AND expires_at IS NOT NULL AND expires_at<=? AND ${scope} AND json_extract(scope_json,'$.userId') IS NULL AND json_extract(scope_json,'$.appId') IS NULL`
     )
     .run(referenceTime, ...(owner.kind === 'workspace' ? [owner.workspaceId] : []));
-  pruneSettledDecidingReceiptsInTx(sqlite, {
-    ownerKind:
-      owner.kind === 'server' ? 'core-idempotency-requests' : 'workspace-idempotency-requests',
-    nowIso: referenceTime,
-    maxDeleteRows: 10_000,
-  });
 }
 
 /** Inserts the deciding native admission receipt after its product tuple has been verified. */

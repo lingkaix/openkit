@@ -558,8 +558,6 @@ import {
 } from './workspace-file-records.js';
 import { WorkspaceOwnerMembershipRemovedError } from './workspace-owner-records.js';
 
-export { readWorkspaceLifecycleAtRoot } from './db.js';
-
 import {
   type ControlRecoverySourceReactivationInput,
   ControlRecoverySourceReactivationInputSchema,

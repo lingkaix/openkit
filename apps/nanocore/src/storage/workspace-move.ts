@@ -1,11 +1,11 @@
 import { resolve } from 'node:path';
 import { isEntityId } from '@openkit/protocol';
-import { readWorkspaceLifecycleAtRoot } from './control-store-worker-client.js';
 import {
   assertSelectedWorkspaceWritable,
   bindWorkspaceSqlite,
   type CoreDb,
   openWorkspaceReadDb,
+  readWorkspaceLifecycleAtRoot,
 } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
 import { abandonCapture, inspectCapture } from './workspace-capture-protection.js';
