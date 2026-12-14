@@ -320,8 +320,10 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
   const activeRequests = new Map<string, AbortController>();
   const toolCallTails = new Map<string, Promise<void>>();
   const builtinInflight = new WeakMap<FsStore, Map<string, InflightIdempotentCommand>>();
-  const afterAcknowledgement = <Value>(read: () => Value, signal?: AbortSignal) =>
-    input.workerControlGateway.afterWorkerControlAcknowledgement(read, signal);
+  const runDirectRead = <Value>(read: () => Value, signal?: AbortSignal): Value => {
+    signal?.throwIfAborted();
+    return read();
+  };
   const requireCurrentTurn = (environmentPackage: AgentEnvironmentPackage) => {
     requireMcpCapabilityTurnAdmission(input.store, environmentPackage);
     requireCurrentMcpWorkspaceAuthority(input.coreDb!, environmentPackage);
@@ -347,7 +349,7 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
   };
   const beforeProtocolRead = async <Value>(read: () => Value, signal: AbortSignal) => {
     try {
-      return await afterAcknowledgement(read, signal);
+      return runDirectRead(read, signal);
     } catch (error) {
       if (!isMcpAcknowledgementUnavailable(error)) throw error;
       const refusal = new ProtocolError(
@@ -380,7 +382,7 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
         throw new WorkerControlGatewayError('mcp-call-failed', 'MCP server listing failed.', 400);
       }
       const requestSignal = context.req.raw.signal;
-      const environmentPackage = await afterAcknowledgement(
+      const environmentPackage = await runDirectRead(
         () =>
           input.workerControlGateway.authenticatePackageToken(
             context.req.header('authorization') ?? null,
@@ -494,7 +496,7 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
           });
           const result = { servers };
           await finishCapabilityCall({ callId: call.id, status: 'succeeded', workspaceDb });
-          await afterAcknowledgement(() => {
+          await runDirectRead(() => {
             requireCurrentTurn(environmentPackage);
             if (!workerMcpExposureAvailable(input))
               throw new WorkerControlGatewayError(
@@ -529,7 +531,7 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
       }
       const requestSignal = context.req.raw.signal;
       const authorization = context.req.header('authorization') ?? null;
-      const environmentPackage = await afterAcknowledgement(
+      const environmentPackage = await runDirectRead(
         () =>
           input.workerControlGateway.authenticatePackageToken(authorization, {
             tokenFamily: 'capability',
@@ -557,7 +559,7 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
               ?.abort(new DOMException('MCP caller cancelled request.', 'AbortError'));
           return new Response(null, { status: 202 });
         }
-        await afterAcknowledgement(() => requireCurrentTurn(environmentPackage), requestSignal);
+        await runDirectRead(() => requireCurrentTurn(environmentPackage), requestSignal);
         if (environmentPackage.capabilities.mode !== 'enabled') throw unavailableServer();
         const mcp = new Server(
           { name: 'openkit-discovery', version: '1.0.0' },
@@ -930,7 +932,6 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
                           ? { captureArtifact: input.captureArtifact }
                           : {}),
                         signal: toolCancellation.signal,
-                        afterWorkerControlAcknowledgement: afterAcknowledgement,
                         requireAdmission: () => {
                           requireMcpCapabilityTurnAdmission(input.store, environmentPackage);
                           requireWorkerCapabilityAdmission(workspaceDb!, environmentPackage);
@@ -1015,11 +1016,8 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
                       protocolRequestId: ctx.mcpReq.id,
                       readRuntimePolicy: () =>
                         input.runtimeConfig().openKitConfig.policy?.mediation,
-                      recheckEntry: () =>
-                        afterAcknowledgement(
-                          requireCurrentBuiltinToolPolicy,
-                          toolCancellation.signal
-                        ),
+                      recheckEntry: async () =>
+                        runDirectRead(requireCurrentBuiltinToolPolicy, toolCancellation.signal),
                     },
                     request.params.name,
                     (request.params.arguments ?? {}) as Record<string, unknown>
@@ -1167,7 +1165,7 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
               workspaceDb: workspaceDb,
             });
             try {
-              await afterAcknowledgement(
+              await runDirectRead(
                 () => requireCurrentTurn(environmentPackage),
                 cancellation.signal
               );
@@ -1198,7 +1196,7 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
                   status: 'succeeded',
                   workspaceDb: workspaceDb,
                 });
-                await afterAcknowledgement(
+                await runDirectRead(
                   () => requireCurrentTurn(environmentPackage),
                   cancellation.signal
                 );
@@ -1254,7 +1252,7 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
                 status: 'succeeded',
                 workspaceDb: workspaceDb,
               });
-              await afterAcknowledgement(
+              await runDirectRead(
                 () => requireCurrentTurn(environmentPackage),
                 cancellation.signal
               );
@@ -2143,23 +2141,18 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
       // Untyped gateway failures after dispatch cannot prove that the Tool was not contacted.
       upstreamEffect = 'unknown';
       const result = await input.input.workerMcpGateway.callTool({
-        recheckAdmission: () =>
-          input.input.workerControlGateway.afterWorkerControlAcknowledgement(() => {
-            if (
-              input.signal.aborted ||
-              policyInput?.stillCurrent() !== true ||
-              !hasCurrentMcpWorkspaceAuthority(
-                input.input.coreDb!,
-                input.environmentPackage,
-                true
-              ) ||
-              !hasMcpCapabilityTurnAdmission(input.input.store, input.environmentPackage)
-            )
-              throw new WorkerControlGatewayError('mcp-denied', 'MCP tool call was denied.', 403);
-            requireWorkerObservationAdmission(input.workspaceDb, input.environmentPackage);
-            if (observed.credentials || input.resolved.scope === 'server')
-              assertCurrentMcpVaultBindings(input, observed.injections);
-          }, input.signal),
+        recheckAdmission: async () => {
+          if (
+            input.signal.aborted ||
+            policyInput?.stillCurrent() !== true ||
+            !hasCurrentMcpWorkspaceAuthority(input.input.coreDb!, input.environmentPackage, true) ||
+            !hasMcpCapabilityTurnAdmission(input.input.store, input.environmentPackage)
+          )
+            throw new WorkerControlGatewayError('mcp-denied', 'MCP tool call was denied.', 403);
+          requireWorkerObservationAdmission(input.workspaceDb, input.environmentPackage);
+          if (observed.credentials || input.resolved.scope === 'server')
+            assertCurrentMcpVaultBindings(input, observed.injections);
+        },
         arguments: input.arguments,
         ...(dispatchCredentials ? { credentials: dispatchCredentials } : {}),
         credentialGrantIds: observed.injections.map((injection) => injection.grant.grantId),
@@ -2220,10 +2213,8 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
             { code: 'mcp-denied' }
           );
       };
-      await input.input.workerControlGateway.afterWorkerControlAcknowledgement(
-        assertResultCurrent,
-        input.signal
-      );
+      input.signal.throwIfAborted();
+      assertResultCurrent();
       if (policyInput) {
         // A failed completed observation must not rewrite the settled upstream call.
         try {
@@ -2237,10 +2228,8 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
         }
       }
       if (publicationFailure) throw publicationFailure.error;
-      await input.input.workerControlGateway.afterWorkerControlAcknowledgement(
-        assertResultCurrent,
-        input.signal
-      );
+      input.signal.throwIfAborted();
+      assertResultCurrent();
       return result;
     } catch (error) {
       // Acknowledged terminal outcomes stay decided when later observation or reply checks fail.
@@ -3369,17 +3358,16 @@ async function observeWorkerMcpTools(input: {
   )
     throw new WorkerControlGatewayError('mcp-denied', 'MCP tool call was denied.', 403);
   const gatewayInput = {
-    recheckAdmission: () =>
-      input.input.workerControlGateway.afterWorkerControlAcknowledgement(() => {
-        if (
-          input.signal.aborted ||
-          input.current?.() === false ||
-          !hasCurrentMcpWorkspaceAuthority(input.input.coreDb!, input.environmentPackage, true) ||
-          !hasMcpCapabilityTurnAdmission(input.input.store, input.environmentPackage)
-        )
-          throw new WorkerControlGatewayError('mcp-denied', 'MCP tool call was denied.', 403);
-        assertCurrentMcpVaultBindings(input, resolvedCredentials.injections, input.operation);
-      }, input.signal),
+    recheckAdmission: async () => {
+      if (
+        input.signal.aborted ||
+        input.current?.() === false ||
+        !hasCurrentMcpWorkspaceAuthority(input.input.coreDb!, input.environmentPackage, true) ||
+        !hasMcpCapabilityTurnAdmission(input.input.store, input.environmentPackage)
+      )
+        throw new WorkerControlGatewayError('mcp-denied', 'MCP tool call was denied.', 403);
+      assertCurrentMcpVaultBindings(input, resolvedCredentials.injections, input.operation);
+    },
     ...(resolvedCredentials.credentials ? { credentials: resolvedCredentials.credentials } : {}),
     credentialGrantIds: resolvedCredentials.injections.map((injection) => injection.grant.grantId),
     server: input.resolved,

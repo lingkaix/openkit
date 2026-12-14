@@ -2017,10 +2017,8 @@ export function registerWorkerInferenceRoutes({
       const authorization = c.req.header('authorization') ?? null;
       const authenticate = () =>
         workerControlGateway.authenticatePackageToken(authorization, { tokenFamily: 'inference' });
-      const environmentPackage = await workerControlGateway.afterWorkerControlAcknowledgement(
-        authenticate,
-        c.req.raw.signal
-      );
+      c.req.raw.signal.throwIfAborted();
+      const environmentPackage = authenticate();
 
       assertExposureAvailable();
       rejectWorkerInferenceAuthorityHeaders(c.req.raw.headers);
@@ -2067,33 +2065,33 @@ export function registerWorkerInferenceRoutes({
       const runtimeOriginRef = runtimeHint
         ? createWorkerRuntimeOriginRef(environmentPackage.snapshotId, runtimeHint.nativeThreadId)
         : null;
-      const assertAuthority = (signal = c.req.raw.signal) =>
-        workerControlGateway.afterWorkerControlAcknowledgement(() => {
-          authenticate();
-          if (
-            !coreDb ||
-            !currentWorkerLineageWorkspaceAuthority(
-              coreDb,
-              {
-                workspaceId: environmentPackage.scope.workspaceId,
-                threadId: environmentPackage.scope.threadId,
-                turnId: environmentPackage.scope.turnId,
-                launchId: environmentPackage.scope.launchId,
-                packageSnapshotId: environmentPackage.snapshotId,
-                triggerActor: environmentPackage.scope.triggerActor,
-              },
-              'llm.gateway.use',
-              true
-            )
-          ) {
-            throw new WorkerInferenceRouteError(
-              'worker_inference_unavailable',
-              'Worker inference durable attribution is unavailable.',
-              503
-            );
-          }
-          assertExposureAvailable();
-        }, signal);
+      const assertAuthority = async (signal = c.req.raw.signal) => {
+        signal.throwIfAborted();
+        authenticate();
+        if (
+          !coreDb ||
+          !currentWorkerLineageWorkspaceAuthority(
+            coreDb,
+            {
+              workspaceId: environmentPackage.scope.workspaceId,
+              threadId: environmentPackage.scope.threadId,
+              turnId: environmentPackage.scope.turnId,
+              launchId: environmentPackage.scope.launchId,
+              packageSnapshotId: environmentPackage.snapshotId,
+              triggerActor: environmentPackage.scope.triggerActor,
+            },
+            'llm.gateway.use',
+            true
+          )
+        ) {
+          throw new WorkerInferenceRouteError(
+            'worker_inference_unavailable',
+            'Worker inference durable attribution is unavailable.',
+            503
+          );
+        }
+        assertExposureAvailable();
+      };
       await assertAuthority();
       let admittedRoute: LogicalModelSupply | null = null;
       try {

@@ -322,6 +322,7 @@ import {
   readContainmentEvidenceHandoff,
   readCoreImageAcquisitionRef,
 } from './storage/core-journal-native.js';
+import { deadlineFromTimeoutMs } from './storage/core-write-time.js';
 import {
   type CoreDb,
   openAdmittedWorkspaceReadDb,
@@ -1992,6 +1993,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
                     writeIdleHarnessDrain: nanoHostStorage.value.owner.writeIdleHarnessDrain,
                     releaseStorage: nanoHostStorage.value.owner.releaseIdleSandboxStorage,
                   },
+                  // CORE-WRITE-DELETE-AT-MERGE
                   readWorkerCompletion: nanoHostStorage.value.owner.readWorkerCompletion,
                   releaseTerminalScopes: nanoHostStorage.value.owner.releaseTerminalScopes,
                   writeStorageAttachment: nanoHostStorage.value.owner.writeStorageAttachment,
@@ -2877,26 +2879,15 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     nanoHostStorage.state === 'ready'
       ? nanoHostStorage.value.owner.readRuntimeTarget
       : () => nanoHostStorage;
-  const afterNanoHostTransportAcknowledgement:
-    | NanoHostOwnerBinding['afterNanoHostTransportAcknowledgement']
-    | undefined =
-    nanoHostStorage.state === 'ready'
-      ? async (read, signal) => {
-          try {
-            return await nanoHostStorage.value.owner.afterNanoHostTransportAcknowledgement(
-              read,
-              signal
-            );
-          } catch (error) {
-            if (error instanceof ControlStoreWorkerError)
-              throw new OperationError(
-                'nanohost_transport_storage_unavailable',
-                'NanoHost transport token storage is unavailable.',
-                503
-              );
-            throw error;
-          }
-        }
+  const readNanoHostTargetAsync =
+    nanoHostStorage.state === 'ready' && nanoHostStorage.value.v2
+      ? (targetId: string, signal?: AbortSignal) =>
+          nanoHostStorage.value.v2!.readNanoHostSnapshot(
+            'nanohost.runtime-target',
+            { targetId },
+            deadlineFromTimeoutMs(10_000),
+            signal
+          )
       : undefined;
   const enrollmentWriter =
     nanoHostStorage.state === 'ready' ? nanoHostStorage.value.enrollTransport : undefined;
@@ -3821,7 +3812,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     dataRoot,
     nanoHostSessionAuthority: nanohostTransportSessionAuthority,
     readNanoHostTarget,
-    ...(afterNanoHostTransportAcknowledgement ? { afterNanoHostTransportAcknowledgement } : {}),
+    ...(readNanoHostTargetAsync ? { readNanoHostTargetAsync } : {}),
     ...(nanoHostEnrollment ? { nanoHostEnrollment } : {}),
     ...(nanoHostAdministratorTransport ? { nanoHostAdministratorTransport } : {}),
     nanoHostCleanupOwner,
@@ -3890,7 +3881,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     dataRoot,
     nanoHostSessionAuthority: nanohostTransportSessionAuthority,
     readNanoHostTarget,
-    ...(afterNanoHostTransportAcknowledgement ? { afterNanoHostTransportAcknowledgement } : {}),
+    ...(readNanoHostTargetAsync ? { readNanoHostTargetAsync } : {}),
     ...(nanoHostEnrollment ? { nanoHostEnrollment } : {}),
     ...(nanoHostAdministratorTransport ? { nanoHostAdministratorTransport } : {}),
     nanoHostCleanupOwner,

@@ -126,7 +126,9 @@ export interface BootNanoHostRecovery extends AdmittedNanoHostAttemptRecovery {
 /** A live or maintenance preparation joins this same original admitted cleanup entry. */
 export async function cleanupNanoHostPreparation(
   coreDb: CoreDb,
-  owner: Pick<NanoHostOwnerBinding, 'read' | 'readWorkerCompletion' | 'commitCleanupOnly'> & {
+  owner: Pick<NanoHostOwnerBinding, 'read' | 'commitCleanupOnly'> & {
+    /** // CORE-WRITE-DELETE-AT-MERGE */
+    readonly readWorkerCompletion?: NanoHostOwnerBinding['readWorkerCompletion'];
     readonly writeStorageTransition: WriteNanoHostStorageTransition;
   },
   attempt: SchedulerExecutionAttemptRecord,
@@ -156,7 +158,7 @@ export async function cleanupNanoHostPreparation(
           )?.snapshot;
         if (!isDeepStrictEqual(actual, attempt) || !pkg)
           throw new NanoHostRecoveryRefusal('unused-preparation-unproved');
-        const evidence = owner.readWorkerCompletion((sqlite) =>
+        const evidence = owner.read((sqlite) =>
           readRestartUnusedNanoHostPreparation(coreDb, sqlite, workspace, pkg, actual)
         );
         if (evidence.state !== 'ready')
@@ -191,7 +193,7 @@ export async function cleanupNanoHostPreparation(
     throw new NanoHostRecoveryRefusal('unused-preparation-unproved');
   }
   const observe = () => {
-    const read = owner.readWorkerCompletion((sqlite) => {
+    const read = owner.read((sqlite) => {
       const actual = requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
       const original = readNanoHostCleanupOnly(sqlite, actual);
       const target =
@@ -268,7 +270,7 @@ export async function cleanupNanoHostPreparation(
     );
   const initial = observe();
   const readNative = <Value>(read: (sqlite: CoreDb['sqlite']) => Value): Value => {
-    const result = owner.readWorkerCompletion(read);
+    const result = owner.read(read);
     if (result.state !== 'ready') throw new ControlProductPreconditionError();
     return result.value;
   };
@@ -344,7 +346,7 @@ export async function cleanupNanoHostPreparation(
         initial.session.packageSnapshotId
       )?.snapshot;
       if (!pkg) throw new ControlProductPreconditionError();
-      const preparation = owner.readWorkerCompletion((sqlite) =>
+      const preparation = owner.read((sqlite) =>
         readNanoHostPreparationOccurrence(
           workspace,
           sqlite,

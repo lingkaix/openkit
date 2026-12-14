@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { canonicalJsonText, isEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
@@ -1040,6 +1041,44 @@ export function createNanoHostObjectExchange(
         'Public desired-object advanceDesiredWant cannot set want to forget.'
       );
     }
+    let normalizedPatch: Record<string, unknown> | null | undefined = settlementMetaPatch;
+    if (settlementMetaPatch && typeof settlementMetaPatch === 'object') {
+      const existing = readDesiredObject(targetId, objectId);
+      const existingMeta = existing?.settlementMeta ?? null;
+      const immutableKeys = [
+        'originalExecutionRef',
+        'operation',
+        'authoredArtifactId',
+        'authoredArtifactVersion',
+        'authoredContentDigest',
+        'inputDigest',
+        'stagedExport',
+        'stagedCollect',
+        'attemptId',
+        'createRequestId',
+        'incarnationId',
+        'deleteRequestId',
+        'sandboxBindingRef',
+      ] as const;
+      const cleaned: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(settlementMetaPatch)) {
+        if (value === undefined) continue;
+        if (
+          existingMeta &&
+          (immutableKeys as readonly string[]).includes(key) &&
+          existingMeta[key] !== undefined &&
+          !isDeepStrictEqual(existingMeta[key], value)
+        ) {
+          throw new NanoHostObjectExchangeError(
+            409,
+            'nanohost_object_spec_conflict',
+            `Desired object immutable settlement metadata (${key}) cannot be overwritten.`
+          );
+        }
+        cleaned[key] = value;
+      }
+      normalizedPatch = Object.keys(cleaned).length > 0 ? cleaned : undefined;
+    }
     const coreDb = requireCoreDb();
     try {
       const result = await mutateHostDesiredObjects(coreDb, {
@@ -1047,7 +1086,7 @@ export function createNanoHostObjectExchange(
         targetId,
         objectId,
         want,
-        ...(settlementMetaPatch !== undefined ? { settlementMetaPatch } : {}),
+        ...(normalizedPatch !== undefined ? { settlementMetaPatch: normalizedPatch } : {}),
         observedAt: now(),
       });
       return result.revision;
@@ -1297,6 +1336,7 @@ export function createNanoHostObjectExchange(
     // S4/S5 pre-decision validation: `exact_stop` binds strictly to `sandbox`, and any injected
     // stop-receipt verifier runs BEFORE commit and its refusal prevents discharge without failing the exchange (S7).
     const acceptedInventoryObjects: HostObjectStatus[] = [];
+    let inventoryModified = false;
     for (const status of inventory.objects) {
       if (
         status.phase === 'absent' &&
@@ -1344,6 +1384,7 @@ export function createNanoHostObjectExchange(
           });
           if (!accepted) {
             // S4/S7: Refused receipt leaves obligation open (`want: absent`, never forgets) and does not fail the exchange or block H1 renewal.
+            inventoryModified = true;
             const nowMs = Date.now();
             acceptedInventoryObjects.push({
               id: status.id,
@@ -1361,10 +1402,9 @@ export function createNanoHostObjectExchange(
       acceptedInventoryObjects.push(status);
     }
 
-    const effectiveInventory: HostObjectInventory =
-      acceptedInventoryObjects.length === inventory.objects.length
-        ? inventory
-        : { ...inventory, objects: acceptedInventoryObjects };
+    const effectiveInventory: HostObjectInventory = inventoryModified
+      ? { ...inventory, objects: acceptedInventoryObjects }
+      : inventory;
 
     const syncResult = await (async () => {
       const reply = await mutateHostDesiredObjects(

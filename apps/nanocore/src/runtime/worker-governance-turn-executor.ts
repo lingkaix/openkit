@@ -2977,7 +2977,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           secondary.push(error);
         }
         try {
-          await this.backend.cleanupSession(this.backend.planSession(effectPackage), {
+          await this.backend.cleanupSession(await this.backend.planSession(effectPackage), {
             failedCloseout: true,
             wholeSandbox: true,
           });
@@ -3894,7 +3894,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           })
         : [];
       backendLifecycle = {
-        identity: this.backend.planSession(environmentPackage),
+        identity: await this.backend.planSession(environmentPackage),
         physicalCleanedAt: null,
         session: null,
         workspaceHandoffState: 'pending',
@@ -4797,7 +4797,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     assertRestoredSession(
       environmentPackage,
       session,
-      this.backend.planSession(environmentPackage)
+      await this.backend.planSession(environmentPackage)
     );
     const turn = store.getTurnById(environmentPackage.scope.turnId);
     const { accepted, readback } = requireNanoHostObservation(
@@ -4843,7 +4843,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     try {
       const backendCapabilities = await this.backend.describeCapabilities();
       const lifecycle: WorkerTurnBackendLifecycle = {
-        identity: this.backend.planSession(environmentPackage),
+        identity: await this.backend.planSession(environmentPackage),
         physicalCleanedAt: session.physicalCleanedAt,
         session,
         workspaceHandoffState: session.workspaceHandoffState,
@@ -4991,7 +4991,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         task.parent.kind === 'standalone' &&
         task.stopObligations
       ) {
-        await this.backend.cleanupSession(this.backend.planSession(environmentPackage), {
+        await this.backend.cleanupSession(await this.backend.planSession(environmentPackage), {
           failedCloseout: false,
           wholeSandbox: true,
         });
@@ -5120,7 +5120,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           workerKind: environmentPackage.agent.runtimeKind,
           stage: 'cleanup.release',
         },
-        () => this.backend.cleanupSession(this.backend.planSession(environmentPackage))
+        async () => this.backend.cleanupSession(await this.backend.planSession(environmentPackage))
       );
     }
     throw new Error('Attempt release remains incomplete.');

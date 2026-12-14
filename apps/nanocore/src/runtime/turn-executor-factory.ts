@@ -516,6 +516,7 @@ export interface CreateConfiguredTurnExecutorOptions {
         readonly admitSubmission?: AdmitNanoHostSubmission;
         readonly commitCloseout?: WorkerGovernanceTurnExecutorOptions['commitNanoHostCloseout'];
         readonly releaseTerminalScopes?: WorkerGovernanceTurnExecutorOptions['releaseTerminalScopes'];
+        /** // CORE-WRITE-DELETE-AT-MERGE */
         readonly readWorkerCompletion?: NonNullable<
           Parameters<typeof waitForWorkerControlFinalStatus>[2]
         >;
@@ -697,6 +698,8 @@ function createNanoHostWorkerLifecycleRuntime(
   const readNanoHostEnvironment: NanoHostEnvironmentRead | undefined = nanoHostOwner
     ? (read) => (nanoHostOwner.state === 'ready' ? nanoHostOwner.value.read(read) : nanoHostOwner)
     : undefined;
+  // CORE-WRITE-DELETE-AT-MERGE: waitForWorkerControlFinalStatus expects `{ state: 'pending' }`
+  // until C1's off-Main read pool removes `nanoHostWritePending` from `owner.read`.
   const readWorkerCompletion =
     nanoHostOwner?.state === 'ready'
       ? (nanoHostRecovery?.readWorkerCompletion ?? readNanoHostEnvironment)
@@ -777,15 +780,12 @@ function createNanoHostWorkerLifecycleRuntime(
     ...(nanoHostRecovery?.isRestartHeld ? { isRestartHeld: nanoHostRecovery.isRestartHeld } : {}),
   });
   const cleanupPreparation: WorkerGovernanceTurnExecutorOptions['cleanupPreparation'] =
-    nanoHostOwner?.state === 'ready' &&
-    nanoHostOwner.value.readWorkerCompletion &&
-    nanoHostOwner.value.commitCleanupOnly
+    nanoHostOwner?.state === 'ready' && nanoHostOwner.value.commitCleanupOnly
       ? async (attempt, authorize, now, finish, readyBinding, unenqueued) =>
           cleanupNanoHostPreparation(
             coreDb,
             {
               read: nanoHostOwner.value.read,
-              readWorkerCompletion: nanoHostOwner.value.readWorkerCompletion!,
               commitCleanupOnly: nanoHostOwner.value.commitCleanupOnly!,
               writeStorageTransition: nanoHostOwner.value.workerStorageBinding,
             },

@@ -129,39 +129,37 @@ export function createCredentialHelperHandler(input: {
         );
       const authorization = request.headers.get('authorization');
       // Refuse unknown or retired tokens before collecting any private request body.
-      await gateway.afterWorkerControlAcknowledgement(
-        () => gateway.authenticatePackageToken(authorization, { tokenFamily: 'worker-control' }),
-        request.signal
-      );
+      request.signal.throwIfAborted();
+      gateway.authenticatePackageToken(authorization, { tokenFamily: 'worker-control' });
       input.recheckAdmission?.();
       const command = await readHelperRequest(request);
-      const currentPackage = () =>
-        gateway.afterWorkerControlAcknowledgement(() => {
-          request.signal.throwIfAborted();
-          const { environmentPackage: authenticated, attemptId } =
-            gateway.authenticatePackageRequest({
-              authorization,
-              tokenFamily: 'worker-control',
-              lineage: command.lineage,
-            });
-          input.recheckAdmission?.();
-          if (!authenticated.scope.workspaceId) return unavailable();
-          operations.store!.getWorkspace(authenticated.scope.workspaceId);
-          const db = workspaceDb(authenticated.scope.workspaceId);
-          try {
-            const canonical = AgentEnvironmentPackageSchema.parse(
-              requireAgentEnvironmentPackageSnapshot(
-                db,
-                authenticated.scope.workspaceId,
-                authenticated.snapshotId
-              ).snapshot
-            );
-            if (!isDeepStrictEqual(canonical, authenticated)) return unavailable();
-            return { canonical, attemptId };
-          } finally {
-            db.sqlite.close();
+      const currentPackage = async () => {
+        request.signal.throwIfAborted();
+        const { environmentPackage: authenticated, attemptId } = gateway.authenticatePackageRequest(
+          {
+            authorization,
+            tokenFamily: 'worker-control',
+            lineage: command.lineage,
           }
-        }, request.signal);
+        );
+        input.recheckAdmission?.();
+        if (!authenticated.scope.workspaceId) return unavailable();
+        operations.store!.getWorkspace(authenticated.scope.workspaceId);
+        const db = workspaceDb(authenticated.scope.workspaceId);
+        try {
+          const canonical = AgentEnvironmentPackageSchema.parse(
+            requireAgentEnvironmentPackageSnapshot(
+              db,
+              authenticated.scope.workspaceId,
+              authenticated.snapshotId
+            ).snapshot
+          );
+          if (!isDeepStrictEqual(canonical, authenticated)) return unavailable();
+          return { canonical, attemptId };
+        } finally {
+          db.sqlite.close();
+        }
+      };
       const { canonical: original, attemptId } = await currentPackage();
       const declarations = original.credentials.declarations.filter(
         (value) => value.id === command.declarationId
