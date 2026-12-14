@@ -14,8 +14,8 @@ import type { HarnessLoginReplacement } from '../operation-contract.js';
 import { TurnStartValidationError } from '../operation-error.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import {
+  borrowAdmittedWorkspaceReadDb,
   type CoreDb,
-  openAdmittedWorkspaceReadDb,
   readWorkspaceLifecycle,
   type WorkspaceDb,
 } from '../storage/db.js';
@@ -47,7 +47,10 @@ import {
   readSchedulerRetirementSelectionContext,
   requireSchedulerExecutionAttempt,
 } from './execution-attempt-records.js';
-import { selectThreadNativeResumeSource } from './native-resume-selection.js';
+import {
+  selectThreadSessionPlan,
+  type ThreadNativeResumeSource,
+} from './native-resume-selection.js';
 import type { PrepareLaunchForTurnInput } from './types.js';
 import { getWorkerBackendSession } from './worker-backend-session-records.js';
 import {
@@ -155,12 +158,8 @@ export function assertPreparedHarnessLoginThread(
 }
 
 function readLogin(coreDb: CoreDb, input: PrepareLaunchForTurnInput): HarnessLoginThreadRead {
-  const db = openAdmittedWorkspaceReadDb(coreDb.dataRoot, workspaceIdForOwner(input.turn.owner));
-  try {
-    return readHarnessLoginThread(db, input.turn.threadId);
-  } finally {
-    db.sqlite.close();
-  }
+  const db = borrowAdmittedWorkspaceReadDb(coreDb.dataRoot, workspaceIdForOwner(input.turn.owner));
+  return readHarnessLoginThread(db, input.turn.threadId);
 }
 
 /** A fixed refusal never exposes private inventory or silently retries another candidate. */
@@ -527,7 +526,7 @@ function readLoginSuccessor(db: WorkspaceDb, pkg: AgentEnvironmentPackage) {
 /** Canonical read set only; native publication repeats physical release and current authority. */
 export interface HarnessLoginReplacementRead {
   readonly threadRevision: number;
-  readonly session: NonNullable<ReturnType<typeof selectThreadNativeResumeSource>>;
+  readonly session: ThreadNativeResumeSource;
   readonly successor: ReturnType<typeof readLoginSuccessor>;
   readonly packages: readonly ReturnType<typeof requireAgentEnvironmentPackageSnapshot>[];
   readonly predecessor: {
@@ -552,9 +551,8 @@ export function readHarnessLoginPredecessor(
   native?: Parameters<typeof getWorkerBackendSession>[0]
 ): HarnessLoginReplacementRead {
   const threadRevision = readHarnessLoginThread(db, pkg.scope.threadId).revision;
-  const source = selectThreadNativeResumeSource(
+  const sessionPlan = selectThreadSessionPlan(
     pkg.scope.threadId,
-    pkg.scope.launchId,
     {
       agentId: pkg.agent.agentId,
       runtimeKind: pkg.agent.runtimeKind,
@@ -563,12 +561,14 @@ export function readHarnessLoginPredecessor(
     db
   );
   if (
-    !source ||
-    source.id !== nativeResume.locator ||
-    source.nativeHandleDigest !== nativeResume.digest ||
-    !source.environmentPackageSnapshotId
+    sessionPlan.mode !== 'resume' ||
+    sessionPlan.resumeSource.id === pkg.scope.launchId ||
+    sessionPlan.resumeSource.id !== nativeResume.locator ||
+    sessionPlan.resumeSource.nativeHandleDigest !== nativeResume.digest ||
+    !sessionPlan.resumeSource.environmentPackageSnapshotId
   )
     throw unavailable();
+  const source = sessionPlan.resumeSource;
   const oldRecord = requireAgentEnvironmentPackageSnapshot(
     db,
     db.workspaceId,

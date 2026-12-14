@@ -281,3 +281,26 @@ export function nanoHostExactDeleteDigest(
     observingPhysicalEpoch: binding.originPhysicalEpoch,
   });
 }
+
+/**
+ * Computes the canonical fixed-effect result digest, normalizing exact Sandbox Delete receipts
+ * to their closed 6-field proof tuple so additive writerObservation/requestId fields do not break
+ * exact-delete digest correlation (DA-2, S12/S13).
+ */
+export function nanoHostFixedEffectResultDigest(
+  operation: string,
+  value: Readonly<Record<string, unknown>>
+): string {
+  const { resourceSummary: _diagnostic, stagingPath: _temporary, ...rest } = value;
+  if (operation === 'sandbox.delete' && value.state === 'deleted' && value.proofKind === 'exact') {
+    return commandInputHash({
+      state: value.state,
+      proofKind: value.proofKind,
+      incarnationId: value.incarnationId,
+      sandboxId: value.sandboxId,
+      originPhysicalEpoch: value.originPhysicalEpoch,
+      observingPhysicalEpoch: value.observingPhysicalEpoch,
+    });
+  }
+  return commandInputHash(rest);
+}

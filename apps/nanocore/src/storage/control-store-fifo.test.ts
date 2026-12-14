@@ -580,6 +580,14 @@ describe('native FIFO dependency and poisoned-drain crossings', () => {
     );
     const revision = lane.reader.get('turn', lane.turn.id)!.revision;
     const responses: string[] = [];
+    const terminalCommit = f.client.terminal.bind(f.client);
+    const terminalSpy = vi.spyOn(f.client, 'terminal').mockImplementation((...args) => {
+      const result = terminalCommit(...args);
+      void result.then(() => {
+        responses.push('terminal');
+      });
+      return result;
+    });
     f.arm(item.input);
     // The real terminal owner supplies the complete Item, terminal event and deciding metadata.
     const terminal = observe(
@@ -591,7 +599,7 @@ describe('native FIFO dependency and poisoned-drain crossings', () => {
         },
         { items: [item.item] }
       ),
-      () => responses.push('terminal')
+      () => {}
     );
     await f.wait(3);
     const publication = observe(
@@ -606,9 +614,13 @@ describe('native FIFO dependency and poisoned-drain crossings', () => {
     expect(await f.send(sibling, [independent.input])).toEqual({ ok: true });
     expect(responses).toEqual([]);
     release(4);
-    expect(await terminal).toMatchObject({ ok: true });
-    expect(await publication).toMatchObject({ ok: true });
-    expect(responses).toEqual(['terminal', 'publication']);
+    try {
+      expect(await terminal).toMatchObject({ ok: true });
+      expect(await publication).toMatchObject({ ok: true });
+      expect(responses).toEqual(['terminal', 'publication']);
+    } finally {
+      terminalSpy.mockRestore();
+    }
     expect(lane.reader.get('turn', lane.turn.id)).toMatchObject({
       revision: revision + 1,
       record: { status: 'completed' },

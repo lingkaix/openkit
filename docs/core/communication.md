@@ -96,7 +96,7 @@ Thread selection brings the user or channel into a durable work container. It do
 
 ## Common Channel Contract
 
-Discord is the first external team channel under the [2026-10-15 ruling](legacy:docs/decisions/20261015-discord_first_and_desktop_deferred.md). Channel accounts bind to current Core actors; channel membership alone grants no Workspace access or authority. Inbound deduplication and exact command/request identity preserve the existing Core replay boundary. Outbound delivery is a projection of Core outcomes, never a second workflow or proof that a recipient read or accepted a result.
+Discord is the first external team channel. Channel accounts bind to current Core actors; channel membership alone grants no Workspace access or authority. Inbound deduplication and exact command/request identity preserve the existing Core replay boundary. Outbound delivery is a projection of Core outcomes, never a second workflow or proof that a recipient read or accepted a result.
 
 The [communication owner](storage.md#server-storage-owners) is authoritative for bindings, challenges, disclosures, attention, and delivery attempts. A pairing transaction consumes the challenge, enforces active account and user uniqueness per channel, advances the binding revision, and appends an immutable local Audit fact. Unbind revokes the binding and outstanding challenges with its local fact. Serialize pairing with event-time role observation. Serialize unbind with the final claim that permits a channel effect.
 
@@ -110,7 +110,7 @@ The closed Pending Request requester set includes `automation`. A later Core-loc
 
 ## Notification Boundary
 
-An attention event identifies a current Core request and its responsible recipient, or a durable security notice and its recipient. A security notice remains eligible while outstanding, independently of its request state. Only that recipient's recorded answer acknowledges it; another actor's answer or withdrawal MUST NOT end it. It carries no new approval, answer, grant or execution authority. Request answer authority remains unchanged, and the request owner remains authoritative for request outcomes ([Security](security.md), [Security Program Rulings](legacy:docs/decisions/20261109-security_program_rulings.md)).
+An attention event identifies a current Core request and its responsible recipient, or a durable security notice and its recipient. A security notice remains eligible while outstanding, independently of its request state. Only that recipient's recorded answer acknowledges it; another actor's answer or withdrawal MUST NOT end it. It carries no new approval, answer, grant or execution authority. Request answer authority remains unchanged, and the request owner remains authoritative for request outcomes ([Security](security.md)).
 
 A delivery attempt records an external transport observation. A definite rejection before sending differs from an unknown send result. An unknown result MUST NOT imply a Core outcome or permit an automatic duplicate send. Restart preserves uncertainty when an attempt lacks a definite result. An explicit retry after a proved no-send failure requires current account binding, actor authority, source access, and destination audience checks.
 
@@ -174,7 +174,7 @@ Contradictory human intent is not a communication arbitration problem. The authe
 
 ## Active-Turn Input Projection
 
-Communication does not define a generic active-turn input route or safe-point policy. A transport may carry input to an active Turn only through an active-work delivery contract defined by an accepted owning specification. A response to a pending approval or user-input request is not active-Turn input: it addresses the request, and its outcome reaches the requesting agent on a later Turn, as defined in `docs/core/protocol.md`.
+Communication does not define a generic active-turn input route or safe-point policy. A transport may carry input to an active Turn only through an active-work delivery contract defined by an accepted owning specification. A response to a pending approval or user-input request is not active-Turn input: it addresses the request, and a blocking Gate outcome re-enters its bound Turn through the lifecycle transition defined in `docs/core/protocol.md`.
 
 The transport MUST preserve the contract's target identifiers, request correlation, result, and typed failure. Clients, channel adapters, and transport bridges MUST NOT infer queueing, application, follow-up creation, or safe points.
 
@@ -276,7 +276,7 @@ A user-input request follows the same flow with `user-input-request`, an answer 
 
 Approval decisions must be auditable.
 
-Communication projections MUST deliver each request Item through the item stream of the Turn that raised it, and each decision or answer Item through the item stream of its publication Turn: the first Turn that freezes it for delivery, or the Core-local Turn that closes it out. A client MUST NOT infer from a request that its raising Turn is paused.
+Communication projections MUST deliver each request Item through the item stream of the Turn that raised it, and each decision or answer Item through the item stream of its publication Turn: the first Turn that freezes it for delivery, or the Core-local Turn that closes it out. A client MUST NOT infer a distinct public pause status from a request; a waiting Turn projects publicly as `running`.
 
 ## Artifact Communication Flow
 
@@ -449,7 +449,7 @@ Audit is a cross-cutting communication requirement, not a separate transport.
 
 - Communication transports MUST preserve stable command semantics, event ordering, IDs, lifecycle states, error shape, and redaction requirements.
 - Raw heterogeneous streaming payloads MUST NOT replace the core event envelope for live product events.
-- Client and channel adapters MUST NOT infer active-turn delivery outcomes beyond the accepted active-work delivery result returned by Core, and MUST NOT infer a paused Turn from a pending request.
+- Client and channel adapters MUST NOT infer active-turn delivery outcomes beyond the accepted active-work delivery result returned by Core, and MUST NOT infer a distinct public pause status from a pending request.
 - Workers MUST NOT communicate with each other directly; a control edge between workers exists only as a parent-child edge through Core.
 - A worker's upward access to Core operations and NanoCore-managed integrated external systems MUST use NanoCore-served MCP through the gateway, and its visible tool surface MUST change only at a Turn boundary. Inference and worker-control traffic keep their own interfaces and owners.
 - Workspace bytes and artifact bytes SHOULD NOT travel through the control stream except for intentionally small inline previews.

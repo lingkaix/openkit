@@ -41,7 +41,6 @@ import type { ExecutionStepControl } from './execution-step-journal.js';
 import { commandInputHash } from './idempotent-command.js';
 import {
   createNanoHostSessionDispatch,
-  NanoHostEffectNotEnqueuedError,
   type SettleNanoHostPreparedImage,
 } from './nanohost-session-dispatch.js';
 import { createWorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
@@ -340,14 +339,49 @@ async function preparationFixture() {
     ),
     { coreDb: db, ...target, nativeStorage: storage.value }
   );
+  const epoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
+  let hostSequence = 1;
+  let seq = 0;
+  let appliedRevision = 0;
+  const sync = async (objects: ReadonlyArray<Record<string, unknown>> = []) => {
+    seq += 1;
+    const desired = (await dispatch.objectExchange.exchange(
+      physical,
+      new TextEncoder().encode(
+        JSON.stringify({
+          schemaVersion: 1,
+          session: {
+            physicalEpoch: epoch,
+            connectionGeneration: 1,
+            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+          },
+          seq,
+          appliedRevision,
+          health: { status: 'healthy', ownerReviewLagMs: 0 },
+          objects,
+        })
+      )
+    )) as {
+      revision: number;
+      objects: ReadonlyArray<{
+        id: string;
+        kind: string;
+        want: string;
+        spec?: Record<string, unknown>;
+      }>;
+    };
+    appliedRevision = desired.revision;
+    return desired;
+  };
   return {
     root,
     physical,
     settlePreparedImage,
+    sync,
     target: {
       ...target,
       connectionGeneration: 1,
-      physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+      physicalEpoch: epoch,
     },
     get db() {
       return db;
@@ -369,16 +403,11 @@ async function preparationFixture() {
       db = openCoreDb(root);
       storage = await openAdmittedTestNanoHost(db);
       dispatch = composeDispatch();
+      hostSequence += 1;
       await dispatch.readiness!(
         physical,
         Buffer.from(
-          JSON.stringify(
-            testNanoHostReadiness(
-              'hepoch_019af584-0000-7abc-8123-456789abcdef',
-              2,
-              TEST_CREATE_RECEIPT_STORE_ID
-            )
-          )
+          JSON.stringify(testNanoHostReadiness(epoch, hostSequence, TEST_CREATE_RECEIPT_STORE_ID))
         ),
         { coreDb: db, ...target, nativeStorage: storage.value }
       );
@@ -387,7 +416,7 @@ async function preparationFixture() {
 }
 
 describe('ordinary preparation adapter controls before journal wiring', () => {
-  it('restart mid-pull keeps the original image receiver through an empty successor poll', async () => {
+  it('restart mid-pull keeps the original image object and settles after reopen', async () => {
     const f = await preparationFixture();
     const actor: ExecutionStepControl['actor'] = { kind: 'user', id: ensureLocalUser(f.db) };
     const store = await createTestServerWorkStore(f.db);
@@ -406,39 +435,70 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
       candidate,
       image,
     });
-    void first.catch(() => undefined);
+    let firstError: unknown;
+    void first.catch((error: unknown) => {
+      firstError = error;
+    });
     const sent = await vi.waitFor(
       async () => {
-        const command = await f.dispatch.poll(f.physical, 'image.acquire');
-        if (!command || typeof command.requestId !== 'string')
-          throw new Error('Acquisition not delivered.');
-        return command.requestId;
+        if (firstError) throw firstError;
+        const rows = inspectNativeImage(f.db, ({ sqlite }) =>
+          sqlite
+            .prepare("SELECT object_id FROM nanohost_desired_objects WHERE kind = 'image'")
+            .all()
+        );
+        if (rows.length === 0) throw new Error('Acquisition not admitted.');
+        const desired = await f.sync();
+        const acquire = desired.objects.find(
+          (entry) =>
+            entry.kind === 'image' && entry.want === 'run' && entry.spec?.operation === 'acquire'
+        );
+        if (!acquire) throw new Error('Acquisition not delivered.');
+        return acquire.id;
       },
       { timeout: 5000 }
     );
     await f.reopen();
+    const redelivered = await f.sync([
+      {
+        id: sent,
+        kind: 'image',
+        phase: 'attempting',
+        attempt: 1,
+        step: 'pulling',
+        startedAtMs: 1,
+        deadlineMs: 60_000,
+      },
+    ]);
+    expect(redelivered.objects).toContainEqual(
+      expect.objectContaining({ id: sent, kind: 'image', want: 'run' })
+    );
     const recovered = f.effects.recoverImageEffect({
       operation: 'image.acquire',
       candidate,
       image,
     });
     void recovered.catch(() => undefined);
-    await vi.waitFor(
-      () =>
-        expect(
-          f.db.sqlite.prepare('SELECT state FROM control_execution_steps').get()
-        ).toMatchObject({ state: 'unknown' }),
-      { timeout: 5000 }
+    // Let recoverImageEffect complete its initial admitted reads before the next Sync mutates NanoHost.
+    await nextTurn();
+    const forgotten = await f.sync([
+      {
+        id: sent,
+        kind: 'image',
+        phase: 'succeeded',
+        attempt: 1,
+        result: { digest: imageDigest },
+      },
+    ]);
+    expect(forgotten.objects).toContainEqual(
+      expect.objectContaining({ id: sent, kind: 'image', want: 'forget' })
     );
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(await f.dispatch.poll(f.physical, 'image.acquire')).toBeNull();
-    await f.dispatch.result(f.physical, 'image.acquire', { requestId: sent, digest: imageDigest });
     await expect(recovered).resolves.toMatchObject({ digest: imageDigest });
     expect(readSettlement(f.db, sent)).toMatchObject({
       operation: 'image.acquire',
       outcome: { kind: 'success', imageDigest },
     });
-    expect(await f.dispatch.poll(f.physical, 'image.acquire')).toBeNull();
+    expect((await f.sync()).objects).toEqual([]);
   }, 20000);
 
   it('commits intent before native image.acquire delivery and preserves receipt controls', async () => {
@@ -477,33 +537,38 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
       image: { kind: 'reference' as const, pullPolicy: 'never' as const, ref: imageDigest },
     };
     await expect(f.effects.prepareImage({ ...input, authorize: () => false })).rejects.toThrow();
-    await expect(f.dispatch.poll(f.physical, 'image.acquire')).resolves.toBeNull();
+    expect((await f.sync()).objects).toEqual([]);
     expect(imageRows(f.db)).toEqual([]);
-    // Core Storage: the native FULL acknowledgement precedes first effect delivery.
+    // Core Storage (R4): the native journal FULL acknowledgement precedes desired-object delivery.
     f.db.sqlite.pragma('query_only = ON');
     const intentAck = await heldCommit(2, () => f.effects.prepareImage(input));
     const prepared = intentAck.result;
     expect(f.db.sqlite.prepare('SELECT state FROM control_execution_steps').all()).toEqual([
       { state: 'intent' },
     ]);
-    await expect(f.dispatch.poll(f.physical, 'image.acquire')).resolves.toBeNull();
+    expect(
+      inspectNativeImage(f.db, ({ sqlite }) =>
+        sqlite.prepare('SELECT object_id FROM nanohost_desired_objects').all()
+      )
+    ).toEqual([]);
     expect(intentAck.completed()).toBe(false);
     releaseCommit();
     const acquire = await vi.waitFor(
       async () => {
-        const command = await f.dispatch.poll(f.physical, 'image.acquire');
-        expect(command).not.toBeNull();
-        return command;
+        const desired = await f.sync();
+        const entry = desired.objects.find(
+          (item) =>
+            item.kind === 'image' && item.want === 'run' && item.spec?.operation === 'acquire'
+        );
+        expect(entry).toBeDefined();
+        return entry!;
       },
       { timeout: 5000 }
     );
-    expect(acquire).toMatchObject({ imageReference: imageDigest });
-    if (!acquire || typeof acquire.requestId !== 'string')
-      throw new Error('Native acquisition was not delivered.');
+    expect(acquire.spec).toMatchObject({ operation: 'acquire', imageReference: imageDigest });
     expect(f.db.sqlite.inTransaction).toBe(false);
-    expect(readSettlement(f.db, acquire.requestId)).toBeNull();
+    expect(readSettlement(f.db, acquire.id)).toBeNull();
     // Read committed native rows at delivery, before the controlled Host returns any result.
-    // A soft assertion preserves the independent authorization, receipt and cold-reopen controls below.
     const intents = f.db.sqlite
       .prepare(
         `SELECT s.schema_version AS schemaVersion, s.state, r.definition_version AS definitionVersion,
@@ -513,7 +578,7 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
          WHERE json_extract(s.invocation_json, '$.carriage.operation') = 'image.acquire'
            AND json_extract(s.invocation_json, '$.carriage.requestId') = ?`
       )
-      .all(acquire.requestId) as Array<{
+      .all(acquire.id) as Array<{
       schemaVersion: number;
       state: string;
       definitionVersion: string;
@@ -539,57 +604,90 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
           rootWorkId: publicationTurn.id,
         },
       ]);
-    const result = { requestId: acquire.requestId, digest: imageDigest };
+    const acquireStatus = {
+      id: acquire.id,
+      kind: 'image',
+      phase: 'succeeded',
+      attempt: 1,
+      result: { digest: imageDigest },
+    };
     f.db.sqlite.pragma('query_only = ON');
     const heldReceipt = f.holdNextNativeReceipt();
-    const coreReceipt = await heldCommit(2, () =>
-      f.dispatch.result(f.physical, 'image.acquire', result)
-    );
-    expect(readSettlement(f.db, acquire.requestId)).toBeNull();
-    await expect(f.dispatch.poll(f.physical, 'image.inspect')).resolves.toBeNull();
+    const coreReceipt = await heldCommit(2, () => f.sync([acquireStatus]));
+    expect(readSettlement(f.db, acquire.id)).toBeNull();
     releaseCommit();
     const receiptAck = await heldReceipt;
-    expect(readSettlement(f.db, acquire.requestId)).toMatchObject({
-      requestId: acquire.requestId,
+    expect(readSettlement(f.db, acquire.id)).toMatchObject({
+      requestId: acquire.id,
       outcome: { kind: 'success', imageDigest },
     });
     expect(f.db.sqlite.prepare('SELECT state FROM control_execution_steps').all()).toEqual([
       { state: 'completed' },
     ]);
-    // The receipt is now physically committed, but the admitted target is unavailable to
-    // dependent inspection until the exact Native acknowledgement is observed.
-    await expect(f.dispatch.poll(f.physical, 'image.inspect')).rejects.toMatchObject({
-      status: 503,
-      message: 'NanoHost RuntimeTarget storage is unavailable.',
-    });
     expect(receiptAck.completed()).toBe(false);
     expect(coreReceipt.completed()).toBe(false);
+    const desiredWhileHeld = inspectNativeImage(f.db, ({ sqlite }) =>
+      (
+        sqlite
+          .prepare(
+            "SELECT object_id AS id, kind, want, spec_json AS specJson FROM nanohost_desired_objects WHERE kind = 'image' ORDER BY object_id"
+          )
+          .all() as { id: string; kind: string; want: string; specJson: string }[]
+      ).map(({ id, kind, want, specJson }) => ({
+        id,
+        kind,
+        want,
+        operation: (JSON.parse(specJson) as { operation?: string }).operation,
+      }))
+    );
+    expect(
+      desiredWhileHeld,
+      'Held acquire receipt ACK must retain only the acquire object and publish no dependent inspect before ACK.'
+    ).toEqual([{ id: acquire.id, kind: 'image', want: 'run', operation: 'acquire' }]);
     releaseCommit();
-    await coreReceipt.result;
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    const inspect = await f.dispatch.poll(f.physical, 'image.inspect');
-    expect(inspect).toMatchObject({ imageDigest });
-    if (!inspect || typeof inspect.requestId !== 'string')
-      throw new Error('Native inspection was not delivered.');
-    expect(f.db.sqlite.inTransaction).toBe(false);
-    await f.dispatch.result(f.physical, 'image.inspect', {
-      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-      requestId: inspect.requestId,
-      digest: imageDigest,
-      platform: { architecture: 'amd64', os: 'linux' },
-      storageLayout: {
-        family: 'openkit-worker',
-        version: '1',
-        uid: 1000,
-        gid: 1000,
-        workingDirectory: '/tmp/openkit-bootstrap',
-        targets: [{ target: '/workspace' }],
+    const afterAcquire = await coreReceipt.result;
+    expect(afterAcquire.objects).toContainEqual(
+      expect.objectContaining({ id: acquire.id, kind: 'image', want: 'forget' })
+    );
+    const inspect = await vi.waitFor(
+      async () => {
+        const desired = await f.sync();
+        const entry = desired.objects.find(
+          (item) =>
+            item.kind === 'image' && item.want === 'run' && item.spec?.operation === 'inspect'
+        );
+        expect(entry).toBeDefined();
+        return entry!;
       },
-    });
+      { timeout: 5000 }
+    );
+    expect(inspect.spec).toMatchObject({ operation: 'inspect', imageDigest });
+    expect(f.db.sqlite.inTransaction).toBe(false);
+    await f.sync([
+      {
+        id: inspect.id,
+        kind: 'image',
+        phase: 'succeeded',
+        attempt: 1,
+        result: {
+          releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+          digest: imageDigest,
+          platform: { architecture: 'amd64', os: 'linux' },
+          storageLayout: {
+            family: 'openkit-worker',
+            version: '1',
+            uid: 1000,
+            gid: 1000,
+            workingDirectory: '/tmp/openkit-bootstrap',
+            targets: [{ target: '/workspace' }],
+          },
+        },
+      },
+    ]);
     await expect(prepared).resolves.toMatchObject({ imageDigest });
-    const original = readSettlement(f.db, acquire.requestId);
+    const original = readSettlement(f.db, acquire.id);
     expect(original).toStrictEqual({
-      requestId: acquire.requestId,
+      requestId: acquire.id,
       operation: 'image.acquire',
       authoredArtifactId: identity.authoredArtifactId,
       authoredArtifactVersion: 1,
@@ -603,22 +701,30 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
     };
     const originalRows = imageRows(f.db);
     expect(originalRows).toHaveLength(1);
-    await f.dispatch.result(f.physical, 'image.acquire', result);
+    await f.sync([acquireStatus]);
     await expect(
-      f.dispatch.result(f.physical, 'image.acquire', {
-        ...result,
-        digest: `sha256:${'e'.repeat(64)}`,
+      f.settlePreparedImage({ settlement: original!, target: f.target })
+    ).resolves.toBeUndefined();
+    await expect(
+      f.settlePreparedImage({
+        settlement: {
+          ...original!,
+          outcome: { kind: 'success', imageDigest: `sha256:${'e'.repeat(64)}` },
+        },
+        target: f.target,
       })
-    ).rejects.toMatchObject({ status: 409 });
+    ).rejects.toMatchObject({
+      status: 409,
+      message: 'Worker image settlement conflicts with its immutable result.',
+    });
     expect(imageRows(f.db)).toStrictEqual(originalRows);
     expect({
       roots: f.db.sqlite.prepare('SELECT * FROM control_executions').all(),
       steps: f.db.sqlite.prepare('SELECT * FROM control_execution_steps').all(),
     }).toStrictEqual(originalJournalRows);
     await f.reopen();
-    expect(readSettlement(f.db, acquire.requestId)).toStrictEqual(original);
-    await f.dispatch.result(f.physical, 'image.acquire', result);
-    await expect(f.dispatch.poll(f.physical, 'image.acquire')).resolves.toBeNull();
+    expect(readSettlement(f.db, acquire.id)).toStrictEqual(original);
+    expect((await f.sync()).objects).toEqual([]);
     expect(imageRows(f.db)).toStrictEqual(originalRows);
     expect({
       roots: f.db.sqlite.prepare('SELECT * FROM control_executions').all(),
@@ -655,15 +761,23 @@ it('rolls back the entire image receipt and journal tuple after a real later jou
     },
     image: { kind: 'reference', pullPolicy: 'never', ref: imageDigest },
   });
-  void prepared.catch(() => undefined);
-  const observed: { value: Awaited<ReturnType<typeof f.dispatch.poll>> } = { value: null };
-  await vi.waitFor(async () => {
-    observed.value = await f.dispatch.poll(f.physical, 'image.acquire');
-    expect(observed.value).not.toBeNull();
+  let preparedError: unknown;
+  void prepared.catch((error: unknown) => {
+    preparedError = error;
   });
-  const acquire = observed.value;
-  if (!acquire || typeof acquire.requestId !== 'string')
-    throw new Error('Missing real image acquisition.');
+  const acquire = await vi.waitFor(async () => {
+    if (preparedError) throw preparedError;
+    const rows = inspectNativeImage(f.db, ({ sqlite }) =>
+      sqlite.prepare("SELECT object_id FROM nanohost_desired_objects WHERE kind = 'image'").all()
+    );
+    expect(rows.length).toBeGreaterThan(0);
+    const desired = await f.sync();
+    const entry = desired.objects.find(
+      (item) => item.kind === 'image' && item.want === 'run' && item.spec?.operation === 'acquire'
+    );
+    expect(entry).toBeDefined();
+    return entry!;
+  });
   const before = {
     roots: f.db.sqlite.prepare('SELECT * FROM control_executions').all(),
     steps: f.db.sqlite.prepare('SELECT * FROM control_execution_steps').all(),
@@ -676,19 +790,27 @@ it('rolls back the entire image receipt and journal tuple after a real later jou
     BEGIN SELECT RAISE(ABORT, 'injected image journal settlement failure'); END`);
   f.db.sqlite.pragma('query_only = ON');
   await expect(
-    f.dispatch.result(f.physical, 'image.acquire', {
-      requestId: acquire.requestId,
-      digest: imageDigest,
-    })
-  ).rejects.toMatchObject({ status: 503 });
-  await expect(prepared).rejects.toMatchObject({ code: 'recovery_required' });
-  expect(readSettlement(f.db, acquire.requestId)).toBeNull();
+    f.sync([
+      {
+        id: acquire.id,
+        kind: 'image',
+        phase: 'succeeded',
+        attempt: 1,
+        result: { digest: imageDigest },
+      },
+    ])
+  ).rejects.toMatchObject({
+    code: 'recovery_required',
+    status: 503,
+    message: 'Worker image settlement persistence is deferred.',
+  });
+  expect(readSettlement(f.db, acquire.id)).toBeNull();
   expect({
     roots: f.db.sqlite.prepare('SELECT * FROM control_executions').all(),
     steps: f.db.sqlite.prepare('SELECT * FROM control_execution_steps').all(),
   }).toStrictEqual(before);
   await f.reopen();
-  expect(readSettlement(f.db, acquire.requestId)).toBeNull();
+  expect(readSettlement(f.db, acquire.id)).toBeNull();
   expect({
     roots: f.db.sqlite.prepare('SELECT * FROM control_executions').all(),
     steps: f.db.sqlite.prepare('SELECT * FROM control_execution_steps').all(),
@@ -757,40 +879,62 @@ it('abandons a cold accepted image natively and preserves unknown bytes through 
     inputDigest: commandInputHash({ kind: 'reference', pullPolicy: 'never', ref: imageDigest }),
   };
   const request = {
-    kind: 'image.acquire' as const,
-    requestId: settlement.requestId,
-    input: { imageReference: imageDigest },
-    imageSettlement: { ...identity, inputDigest: lateSettlement.inputDigest },
+    objectId: settlement.requestId,
+    operation: 'image.acquire' as const,
+    spec: { operation: 'acquire' as const, imageReference: imageDigest },
+    settlementMeta: {
+      operation: 'image.acquire' as const,
+      ...identity,
+      inputDigest: lateSettlement.inputDigest,
+    },
     imageExecution: { actor, workId: turn.id, authorize: () => true },
     signal: abort.signal,
   };
-  const delivered = f.dispatch.effect(request);
-  void delivered.catch(() => undefined);
-  const acquire = await vi.waitFor(
+  const delivered = f.dispatch.objectExchange.runImageObject(request);
+  let deliveredError: unknown;
+  void delivered.catch((error: unknown) => {
+    deliveredError = error;
+  });
+  await vi.waitFor(
     async () => {
-      const command = await f.dispatch.poll(f.physical, 'image.acquire');
-      expect(command).toMatchObject({ requestId: request.requestId });
-      return command;
+      if (deliveredError) throw deliveredError;
+      const rows = inspectNativeImage(f.db, ({ sqlite }) =>
+        sqlite.prepare("SELECT object_id FROM nanohost_desired_objects WHERE kind = 'image'").all()
+      );
+      expect(rows.length).toBeGreaterThan(0);
+      const desired = await f.sync();
+      expect(desired.objects).toContainEqual(
+        expect.objectContaining({ id: request.objectId, kind: 'image', want: 'run' })
+      );
     },
     { timeout: 5000 }
   );
-  expect(acquire).not.toBeNull();
   abort.abort();
   await expect(delivered).rejects.toThrow();
   await f.reopen();
+  const ref = readCoreImageAcquisitionRef(f.db, request.objectId);
+  if (!ref || ref.execution.owner.kind !== 'server')
+    throw new Error('Late receipt requires its original Core acquisition.');
   f.db.sqlite.pragma('query_only = ON');
-  // Repeating the public request is result-only: it ends the old intent and refuses contact.
+  // Abandon the cold step natively so repeating admission is refused as result-only reconciliation.
   const unknownAck = await heldCommit(2, () =>
-    f.dispatch.effect({ ...request, signal: undefined })
+    publishCoreJournal(f.db, {
+      kind: 'image-abandon',
+      ref: {
+        execution: { owner: { kind: 'server' }, executionId: ref.execution.executionId },
+        stepId: ref.stepId,
+      },
+      accepted: true,
+    })
   );
   expect(f.db.sqlite.prepare('SELECT state FROM control_execution_steps').all()).toEqual([
     { state: 'unknown' },
   ]);
-  await expect(f.dispatch.poll(f.physical, 'image.acquire')).resolves.toBeNull();
   releaseCommit();
-  await expect(unknownAck.result).rejects.toThrow(
-    'Image intent already exists; only result reconciliation is permitted.'
-  );
+  await unknownAck.result;
+  await expect(
+    f.dispatch.objectExchange.runImageObject({ ...request, signal: undefined })
+  ).rejects.toThrow('Image intent already exists; only result reconciliation is permitted.');
   const roots = () => f.db.sqlite.prepare('SELECT * FROM control_executions').all();
   const steps = () =>
     f.db.sqlite.prepare('SELECT * FROM control_execution_steps ORDER BY ordinal').all();
@@ -809,9 +953,6 @@ it('abandons a cold accepted image natively and preserves unknown bytes through 
     WHEN json_extract(NEW.control_json, '$.kind') = 'consume-receipt'
     BEGIN SELECT RAISE(ABORT, 'injected late image consumption failure'); END`);
   f.db.sqlite.pragma('query_only = ON');
-  const ref = readCoreImageAcquisitionRef(f.db, request.requestId);
-  if (!ref || ref.execution.owner.kind !== 'server')
-    throw new Error('Late receipt requires its original Core acquisition.');
   await expect(
     publishCoreJournal(f.db, {
       kind: 'image-result',
@@ -855,133 +996,4 @@ it('abandons a cold accepted image natively and preserves unknown bytes through 
   expect(readSettlement(f.db, settlement.requestId)).toStrictEqual(lateSettlement);
   expect(roots()).toStrictEqual(lateRoots);
   expect(steps()).toStrictEqual(lateSteps);
-  await expect(f.dispatch.poll(f.physical, 'image.acquire')).resolves.toBeNull();
-});
-
-it('fences undelivered image cancellation before its native FULL reply and reopens exact cancelled bytes', async () => {
-  const f = await preparationFixture();
-  const actor: ExecutionStepControl['actor'] = { kind: 'user', id: ensureLocalUser(f.db) };
-  const store = await createTestServerWorkStore(f.db);
-  const thread = await createTestServerThread(store, f.db, 'Undelivered image', 'conversation');
-  const turn = await store.createServerTurn(thread.id, 'Prepare the authored image.', actor);
-  const abort = new AbortController();
-  onTestFinished(() => {
-    releaseCommit();
-    abort.abort();
-  });
-  f.db.sqlite.pragma('query_only = ON');
-  const pending = f.dispatch.effect({
-    kind: 'image.acquire',
-    requestId: '7'.repeat(64),
-    input: { imageReference: imageDigest },
-    imageSettlement: identity,
-    imageExecution: { actor, workId: turn.id, authorize: () => true },
-    signal: abort.signal,
-  });
-  void pending.catch(() => undefined);
-  await vi.waitFor(
-    () =>
-      expect(f.db.sqlite.prepare('SELECT state FROM control_execution_steps').all()).toEqual([
-        { state: 'intent' },
-      ]),
-    { timeout: 5000 }
-  );
-  const cancelledAck = await heldCommit(1, () => {
-    abort.abort();
-    return pending;
-  });
-  // The deciding transaction is still uncommitted; no command may escape during that wait.
-  expect(f.db.sqlite.prepare('SELECT state FROM control_execution_steps').all()).toEqual([
-    { state: 'intent' },
-  ]);
-  await expect(f.dispatch.poll(f.physical, 'image.acquire')).resolves.toBeNull();
-  expect(readSettlement(f.db, '7'.repeat(64))).toBeNull();
-  expect(cancelledAck.completed()).toBe(false);
-  releaseCommit();
-  await expect(cancelledAck.result).rejects.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
-  await expect(cancelledAck.result).rejects.toMatchObject({
-    operation: 'image.acquire',
-    requestId: '7'.repeat(64),
-  });
-  expect(f.db.sqlite.prepare('SELECT state FROM control_execution_steps').all()).toEqual([
-    { state: 'cancelled' },
-  ]);
-  expect(
-    f.db.sqlite.prepare('SELECT phase, exclusion_refs_json FROM control_executions').all()
-  ).toEqual([{ phase: 'closed', exclusion_refs_json: '[]' }]);
-  const retained = {
-    roots: f.db.sqlite.prepare('SELECT * FROM control_executions').all(),
-    steps: f.db.sqlite.prepare('SELECT * FROM control_execution_steps').all(),
-  };
-  await f.reopen();
-  expect({
-    roots: f.db.sqlite.prepare('SELECT * FROM control_executions').all(),
-    steps: f.db.sqlite.prepare('SELECT * FROM control_execution_steps').all(),
-  }).toStrictEqual(retained);
-  await expect(f.dispatch.poll(f.physical, 'image.acquire')).resolves.toBeNull();
-});
-
-it('retains one result-only image waiter when two recoveries join native abandonment', async () => {
-  const f = await preparationFixture();
-  const actor: ExecutionStepControl['actor'] = { kind: 'user', id: ensureLocalUser(f.db) };
-  const store = await createTestServerWorkStore(f.db);
-  const thread = await createTestServerThread(
-    store,
-    f.db,
-    'Concurrent image recovery',
-    'conversation'
-  );
-  const turn = await store.createServerTurn(thread.id, 'Prepare the authored image.', actor);
-  const abort = new AbortController();
-  onTestFinished(() => {
-    releaseCommit();
-    abort.abort();
-  });
-  const requestId = '8'.repeat(64);
-  const original = f.dispatch.effect({
-    kind: 'image.acquire',
-    requestId,
-    input: { imageReference: imageDigest },
-    imageSettlement: identity,
-    imageExecution: { actor, workId: turn.id, authorize: () => true },
-    signal: abort.signal,
-  });
-  void original.catch(() => undefined);
-  await vi.waitFor(
-    async () =>
-      expect(await f.dispatch.poll(f.physical, 'image.acquire')).toMatchObject({ requestId }),
-    { timeout: 5000 }
-  );
-  abort.abort();
-  await expect(original).rejects.toThrow();
-  await f.reopen();
-  f.db.sqlite.pragma('query_only = ON');
-  const expectations = [{ kind: 'image.acquire' as const, requestId, imageSettlement: identity }];
-  const first = await heldCommit(2, () => f.dispatch.expectResultOnly!(expectations));
-  try {
-    await expect(
-      Promise.resolve().then(() => f.dispatch.expectResultOnly!(expectations))
-    ).rejects.toThrow('NanoHost result-only expectation conflicts with current effect state.');
-  } finally {
-    releaseCommit();
-  }
-  expect(first.completed()).toBe(false);
-  const unknown = f.db.sqlite
-    .prepare('SELECT * FROM control_execution_steps ORDER BY ordinal')
-    .all();
-  expect(unknown).toHaveLength(1);
-  expect(unknown[0]).toMatchObject({ state: 'unknown' });
-  // The result can reach Core before the covering commit acknowledgement opens this waiter.
-  await vi.waitFor(async () => {
-    await f.dispatch.result(f.physical, 'image.acquire', { requestId, digest: imageDigest });
-  });
-  // The public waiter strips transport correlation; the retained receipt below keeps the exact key.
-  await expect(first.result).resolves.toEqual({
-    kind: 'image.acquire',
-    result: { digest: imageDigest },
-  });
-  expect(readSettlement(f.db, requestId)).toMatchObject({ requestId });
-  expect(
-    f.db.sqlite.prepare('SELECT * FROM control_execution_steps ORDER BY ordinal').all()[0]
-  ).toStrictEqual(unknown[0]);
 });

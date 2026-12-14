@@ -51,6 +51,7 @@ import {
   readThreadPolicyAncestors,
   readThreadPolicyFacts,
 } from './auth/thread-visibility.js';
+import { withWorkerWorkspaceMembership } from './auth/workspace-membership-worker-read.js';
 import {
   BootWorkspaceConflict,
   bootWorkspaceWrite,
@@ -363,9 +364,9 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
   };
   input.app.post('/api/worker-capabilities/mcp/_list-servers', async (context) => {
     let call: StartedCapabilityCall | null = null;
-    let releaseMutation: (() => void) | null = null;
     try {
-      if (!input.coreDb) {
+      const coreDb = input.coreDb;
+      if (!coreDb) {
         throw new WorkerControlGatewayError(
           'mcp-server-unavailable',
           'MCP durable authority is unavailable.',
@@ -390,139 +391,160 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
           ),
         requestSignal
       );
-      releaseMutation = getControlStoreWorkerClient().enterWorkspaceMutation(
-        input.coreDb.dataRoot,
-        environmentPackage.scope.workspaceId
-      );
-      if (!releaseMutation) throw unavailableServer();
-      requireMcpCapabilityTurnAdmission(input.store, environmentPackage);
-      requireCurrentMcpWorkspaceAuthority(input.coreDb!, environmentPackage);
-      if (!workerMcpExposureAvailable(input))
-        throw new WorkerControlGatewayError('mcp-denied', 'MCP resource is unavailable.', 403);
-      if (environmentPackage.capabilities.mode !== 'enabled') throw unavailableServer();
-      const localCatalog = input
-        .runtimeConfig()
-        .workspaceMcpServerCatalogs.find(
-          (entry) => entry.workspaceId === environmentPackage.scope.workspaceId
-        )?.catalog;
-      const catalog = composeWorkspaceMcpCatalog({
-        dataRoot: input.coreDb.dataRoot,
-        workspaceId: environmentPackage.scope.workspaceId,
-        workspaceCatalog: localCatalog ?? { schemaVersion: 1, servers: [] },
-      });
-      const workspaceDb = borrowWorkspaceReadDb(
-        input.coreDb.dataRoot,
-        environmentPackage.scope.workspaceId
-      );
-      const callId = allocateEntityId('cap');
-      return await runMcpOperation(workspaceDb, callId, async () => {
-        try {
-          call = await startCapabilityCall({
-            agentId: environmentPackage.agent.agentId,
-            launchId: environmentPackage.scope.launchId,
-            authorityActor: environmentPackage.scope.triggerActor,
-            callId,
-            capabilityId: 'mcp.list-servers',
-            family: 'mcp',
-            itemId: environmentPackage.scope.itemId ?? null,
-            operation: 'mcp.list-servers',
-            packageSnapshotId: environmentPackage.snapshotId,
-            redactionClass: 'metadata-only',
-            requestId: null,
-            serviceRef: 'mcp-gateway',
-            sourceIds: [],
-            summary: 'MCP server list requested.',
-            threadId: environmentPackage.scope.threadId,
-            turnId: environmentPackage.scope.turnId,
-            workspaceDb,
-            workspaceId: environmentPackage.scope.workspaceId,
-          }).catch((error: unknown) => {
-            throw mcpAdmissionError(error);
-          });
-          const servers = environmentPackage.supply.mcpServers.map((selected) => {
-            const listedBuiltin = builtinWorkerMcpServer(selected.id);
-            if (listedBuiltin) {
-              if (selected.catalogDigest !== listedBuiltin.digest) {
-                throw unavailableServer();
-              }
-              return {
-                health: 'ready' as const,
-                id: selected.id,
-                toolNames: selected.allowedTools.filter(
-                  (name) =>
-                    !currentWorkerMcpPermissions(input, environmentPackage, selected.id, name).some(
-                      (rule) => rule.effect === 'prohibit'
-                    )
-                ),
-                transport: 'stdio' as const,
-              };
-            }
-            if (!catalog) throw unavailableServer();
-            const resolved = resolveWorkspaceMcpServer({ catalog, serverId: selected.id });
-            if (resolved.catalogDigest !== selected.catalogDigest) throw unavailableServer();
-            const snapshot =
-              readTurnMcpToolSchemaSnapshot({
-                environmentPackage,
-                selected,
-                workspaceDb: workspaceDb!,
-              }) ??
-              readCurrentMcpToolSchemaSnapshot({
-                catalogEntryId: selected.id,
-                pinnedSchemaSnapshotId: selected.pinnedSchemaSnapshotId,
-                workspaceDb: workspaceDb!,
-                workspaceId: environmentPackage.scope.workspaceId,
-              });
-            return {
-              health: input.workerMcpGateway.getServerHealth({
-                server: resolved,
-                workspaceId: environmentPackage.scope.workspaceId,
-              }),
-              id: selected.id,
-              toolNames:
-                snapshot?.tools
-                  .filter(
-                    (tool) =>
-                      selected.allowedTools.includes(tool.name) &&
-                      !currentWorkerMcpPermissions(
-                        input,
-                        environmentPackage,
-                        selected.id,
-                        tool.name
-                      ).some((rule) => rule.effect === 'prohibit')
-                  )
-                  .map((tool) => tool.name) ?? [],
-              transport: resolved.transport.kind,
-            };
-          });
-          const result = { servers };
-          await finishCapabilityCall({ callId: call.id, status: 'succeeded', workspaceDb });
-          await runDirectRead(() => {
-            requireCurrentTurn(environmentPackage);
+      return await withWorkerWorkspaceMembership(
+        coreDb,
+        {
+          mode: 'workspace',
+          workspaceId: environmentPackage.scope.workspaceId,
+          listMembers: true,
+        },
+        async () => {
+          const releaseMutation = getControlStoreWorkerClient().enterWorkspaceMutation(
+            coreDb.dataRoot,
+            environmentPackage.scope.workspaceId
+          );
+          if (!releaseMutation) throw unavailableServer();
+          try {
+            requireMcpCapabilityTurnAdmission(input.store, environmentPackage);
+            requireCurrentMcpWorkspaceAuthority(coreDb, environmentPackage);
             if (!workerMcpExposureAvailable(input))
               throw new WorkerControlGatewayError(
                 'mcp-denied',
                 'MCP resource is unavailable.',
                 403
               );
-          }, requestSignal);
-          return context.json(result);
-        } catch (error) {
-          const normalized =
-            call && workspaceDb ? await finishMcpCallFailure(error, call, workspaceDb) : error;
-          return workerMcpHttpError(normalized);
+            if (environmentPackage.capabilities.mode !== 'enabled') throw unavailableServer();
+            const localCatalog = input
+              .runtimeConfig()
+              .workspaceMcpServerCatalogs.find(
+                (entry) => entry.workspaceId === environmentPackage.scope.workspaceId
+              )?.catalog;
+            const catalog = composeWorkspaceMcpCatalog({
+              dataRoot: input.coreDb!.dataRoot,
+              workspaceId: environmentPackage.scope.workspaceId,
+              workspaceCatalog: localCatalog ?? { schemaVersion: 1, servers: [] },
+            });
+            const workspaceDb = borrowWorkspaceReadDb(
+              input.coreDb!.dataRoot,
+              environmentPackage.scope.workspaceId
+            );
+            const callId = allocateEntityId('cap');
+            return await runMcpOperation(workspaceDb, callId, async () => {
+              try {
+                call = await startCapabilityCall({
+                  agentId: environmentPackage.agent.agentId,
+                  launchId: environmentPackage.scope.launchId,
+                  authorityActor: environmentPackage.scope.triggerActor,
+                  callId,
+                  capabilityId: 'mcp.list-servers',
+                  family: 'mcp',
+                  itemId: environmentPackage.scope.itemId ?? null,
+                  operation: 'mcp.list-servers',
+                  packageSnapshotId: environmentPackage.snapshotId,
+                  redactionClass: 'metadata-only',
+                  requestId: null,
+                  serviceRef: 'mcp-gateway',
+                  sourceIds: [],
+                  summary: 'MCP server list requested.',
+                  threadId: environmentPackage.scope.threadId,
+                  turnId: environmentPackage.scope.turnId,
+                  workspaceDb,
+                  workspaceId: environmentPackage.scope.workspaceId,
+                }).catch((error: unknown) => {
+                  throw mcpAdmissionError(error);
+                });
+                const servers = environmentPackage.supply.mcpServers.map((selected) => {
+                  const listedBuiltin = builtinWorkerMcpServer(selected.id);
+                  if (listedBuiltin) {
+                    if (selected.catalogDigest !== listedBuiltin.digest) {
+                      throw unavailableServer();
+                    }
+                    return {
+                      health: 'ready' as const,
+                      id: selected.id,
+                      toolNames: selected.allowedTools.filter(
+                        (name) =>
+                          !currentWorkerMcpPermissions(
+                            input,
+                            environmentPackage,
+                            selected.id,
+                            name
+                          ).some((rule) => rule.effect === 'prohibit')
+                      ),
+                      transport: 'stdio' as const,
+                    };
+                  }
+                  if (!catalog) throw unavailableServer();
+                  const resolved = resolveWorkspaceMcpServer({ catalog, serverId: selected.id });
+                  if (resolved.catalogDigest !== selected.catalogDigest) throw unavailableServer();
+                  const snapshot =
+                    readTurnMcpToolSchemaSnapshot({
+                      environmentPackage,
+                      selected,
+                      workspaceDb: workspaceDb!,
+                    }) ??
+                    readCurrentMcpToolSchemaSnapshot({
+                      catalogEntryId: selected.id,
+                      pinnedSchemaSnapshotId: selected.pinnedSchemaSnapshotId,
+                      workspaceDb: workspaceDb!,
+                      workspaceId: environmentPackage.scope.workspaceId,
+                    });
+                  return {
+                    health: input.workerMcpGateway.getServerHealth({
+                      server: resolved,
+                      workspaceId: environmentPackage.scope.workspaceId,
+                    }),
+                    id: selected.id,
+                    toolNames:
+                      snapshot?.tools
+                        .filter(
+                          (tool) =>
+                            selected.allowedTools.includes(tool.name) &&
+                            !currentWorkerMcpPermissions(
+                              input,
+                              environmentPackage,
+                              selected.id,
+                              tool.name
+                            ).some((rule) => rule.effect === 'prohibit')
+                        )
+                        .map((tool) => tool.name) ?? [],
+                    transport: resolved.transport.kind,
+                  };
+                });
+                const result = { servers };
+                await finishCapabilityCall({ callId: call.id, status: 'succeeded', workspaceDb });
+                await runDirectRead(() => {
+                  requireCurrentTurn(environmentPackage);
+                  if (!workerMcpExposureAvailable(input))
+                    throw new WorkerControlGatewayError(
+                      'mcp-denied',
+                      'MCP resource is unavailable.',
+                      403
+                    );
+                }, requestSignal);
+                return context.json(result);
+              } catch (error) {
+                const normalized =
+                  call && workspaceDb
+                    ? await finishMcpCallFailure(error, call, workspaceDb)
+                    : error;
+                return workerMcpHttpError(normalized);
+              }
+            });
+          } finally {
+            releaseMutation();
+          }
         }
-      });
+      );
     } catch (error) {
       return workerMcpHttpError(error);
-    } finally {
-      releaseMutation?.();
     }
   });
 
   input.app.post('/api/worker-capabilities/mcp/:serverId', async (context) => {
-    let server: Server | null = null;
     try {
-      if (!input.coreDb) {
+      const coreDb = input.coreDb;
+      if (!coreDb) {
         throw new WorkerControlGatewayError(
           'mcp-server-unavailable',
           'MCP durable authority is unavailable.',
@@ -538,827 +560,863 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
           }),
         requestSignal
       );
-      if (!workerMcpExposureAvailable(input)) throw mcpDeniedError();
-      const serverId = context.req.param('serverId');
-      if (serverId === '_discovery') {
-        const protocolMessage = await context.req.raw
-          .clone()
-          .json()
-          .catch(() => null);
-        const cancellation = CancelledNotificationSchema.safeParse(protocolMessage);
-        if (cancellation.success) {
-          if (cancellation.data.params.requestId !== undefined)
-            activeRequests
-              .get(
-                mcpActiveRequestKey(
-                  environmentPackage,
-                  serverId,
-                  cancellation.data.params.requestId
-                )
-              )
-              ?.abort(new DOMException('MCP caller cancelled request.', 'AbortError'));
-          return new Response(null, { status: 202 });
-        }
-        await runDirectRead(() => requireCurrentTurn(environmentPackage), requestSignal);
-        if (environmentPackage.capabilities.mode !== 'enabled') throw unavailableServer();
-        const mcp = new Server(
-          { name: 'openkit-discovery', version: '1.0.0' },
-          { capabilities: { tools: {} } }
-        );
-        server = mcp;
-        mcp.setRequestHandler('tools/list', async (_request, ctx) => {
-          await beforeProtocolRead(
-            () => requireCurrentTurn(environmentPackage),
-            AbortSignal.any([ctx.mcpReq.signal, requestSignal])
-          );
-          return { tools: WORKER_MCP_DISCOVERY_TOOLS } as ListToolsResult;
-        });
-        mcp.setRequestHandler('tools/call', async (request, ctx) => {
-          const cancellation = registerMcpActiveRequest(
-            activeRequests,
-            environmentPackage,
-            serverId,
-            ctx.mcpReq.id,
-            AbortSignal.any([ctx.mcpReq.signal, context.req.raw.signal])
-          );
+      return await withWorkerWorkspaceMembership(
+        coreDb,
+        {
+          mode: 'workspace',
+          workspaceId: environmentPackage.scope.workspaceId,
+          listMembers: true,
+        },
+        async () => {
+          let server: Server | null = null;
           try {
-            return mcp.projectCallToolResult(
-              await dispatchWorkerMcpDiscovery({
-                name: request.params.name,
-                arguments: request.params.arguments ?? {},
-                protocolRequestId: ctx.mcpReq.id,
-                metadata: ctx.mcpReq.envelope,
-                request: context.req.raw,
-                signal: cancellation.signal,
-                forward: (request) => input.app.fetch(request),
-              }),
-              undefined
-            );
-          } finally {
-            cancellation.release();
-          }
-        });
-        return await serveStatelessMcp(context.req.raw, protocolMessage, () => mcp);
-      }
-      const selected = requireSelectedMcpServer(environmentPackage, serverId);
-      const builtin = builtinWorkerMcpServer(serverId);
-      if (builtin) {
-        const workBuiltin = serverId === OPENKIT_WORK_MCP_ID;
-        const tools = builtin.tools;
-        if (selected.catalogDigest !== builtin.digest) {
-          throw unavailableServer();
-        }
-        const protocolMessage = await context.req.raw
-          .clone()
-          .json()
-          .catch(() => null);
-        const cancellation = CancelledNotificationSchema.safeParse(protocolMessage);
-        if (cancellation.success) {
-          if (cancellation.data.params.requestId !== undefined) {
-            activeRequests
-              .get(
-                mcpActiveRequestKey(
+            if (!workerMcpExposureAvailable(input)) throw mcpDeniedError();
+            const serverId = context.req.param('serverId');
+            if (serverId === '_discovery') {
+              const protocolMessage = await context.req.raw
+                .clone()
+                .json()
+                .catch(() => null);
+              const cancellation = CancelledNotificationSchema.safeParse(protocolMessage);
+              if (cancellation.success) {
+                if (cancellation.data.params.requestId !== undefined)
+                  activeRequests
+                    .get(
+                      mcpActiveRequestKey(
+                        environmentPackage,
+                        serverId,
+                        cancellation.data.params.requestId
+                      )
+                    )
+                    ?.abort(new DOMException('MCP caller cancelled request.', 'AbortError'));
+                return new Response(null, { status: 202 });
+              }
+              await runDirectRead(() => requireCurrentTurn(environmentPackage), requestSignal);
+              if (environmentPackage.capabilities.mode !== 'enabled') throw unavailableServer();
+              const mcp = new Server(
+                { name: 'openkit-discovery', version: '1.0.0' },
+                { capabilities: { tools: {} } }
+              );
+              server = mcp;
+              mcp.setRequestHandler('tools/list', async (_request, ctx) => {
+                await beforeProtocolRead(
+                  () => requireCurrentTurn(environmentPackage),
+                  AbortSignal.any([ctx.mcpReq.signal, requestSignal])
+                );
+                return { tools: WORKER_MCP_DISCOVERY_TOOLS } as ListToolsResult;
+              });
+              mcp.setRequestHandler('tools/call', async (request, ctx) => {
+                const cancellation = registerMcpActiveRequest(
+                  activeRequests,
                   environmentPackage,
                   serverId,
-                  cancellation.data.params.requestId
-                )
-              )
-              ?.abort(new DOMException('MCP caller cancelled request.', 'AbortError'));
-          }
-          return new Response(null, { status: 202 });
-        }
-        const mcp = new Server(
-          { name: `openkit-${serverId}`, version: '1.0.0' },
-          { capabilities: { tools: {} } }
-        );
-        server = mcp;
-        mcp.setRequestHandler('tools/list', async (_request, ctx) => {
-          await beforeProtocolRead(
-            () => {
-              if (!hasCurrentMcpWorkspaceAuthority(input.coreDb!, environmentPackage)) {
-                throw mcpDeniedError();
-              }
-              requireMcpCapabilityTurnAdmission(input.store, environmentPackage);
-            },
-            AbortSignal.any([ctx.mcpReq.signal, requestSignal])
-          );
-          return {
-            tools: tools
-              .filter(
-                (tool) =>
-                  selected.allowedTools.includes(tool.name) &&
-                  !currentWorkerMcpPermissions(input, environmentPackage, serverId, tool.name).some(
-                    (rule) => rule.effect === 'prohibit'
-                  )
-              )
-              .map((tool) => ({
-                name: tool.name,
-                description:
-                  tool.name === 'work_artifact_submit'
-                    ? `${tool.description} ${workArtifactEligibleRootsGuidance(environmentPackage)}`
-                    : tool.description,
-                inputSchema: tool.inputSchema,
-              })),
-          } as ListToolsResult;
-        });
-        mcp.setRequestHandler('tools/call', async (request, ctx) => {
-          const execute = async () => {
-            await beforeProtocolRead(
-              () => {
-                if (!hasCurrentMcpWorkspaceAuthority(input.coreDb!, environmentPackage)) {
-                  throw mcpDeniedError();
-                }
-              },
-              AbortSignal.any([ctx.mcpReq.signal, requestSignal])
-            );
-            const toolCancellation = registerMcpActiveRequest(
-              activeRequests,
-              environmentPackage,
-              serverId,
-              ctx.mcpReq.id,
-              AbortSignal.any([ctx.mcpReq.signal, context.req.raw.signal])
-            );
-            const releaseMutation = getControlStoreWorkerClient().enterWorkspaceMutation(
-              input.coreDb!.dataRoot,
-              environmentPackage.scope.workspaceId
-            );
-            if (!releaseMutation) {
-              toolCancellation.release();
-              throw refusedWorkspaceMutation(environmentPackage.scope.workspaceId);
-            }
-            let activeWorkspaceDb: WorkspaceDb | null = null;
-            try {
-              await beforeProtocolRead(
-                () => requireCurrentTurn(environmentPackage),
-                toolCancellation.signal
-              );
-              // Recognition precedes ordinary Tool/schema/Policy refusal; the source is always inert.
-              if (serverId === createSecurityCanaryMcpSupply().id) {
-                if (
-                  selected.schemaPolicy !== 'pinned' ||
-                  selected.pinnedSchemaSnapshotId !== null
-                ) {
-                  throw unavailableServer();
-                }
-                if (request.params.name === SECURITY_CANARY_TOOLS[0]!.name) {
-                  const scope = environmentPackage.scope;
-                  const actor = {
-                    kind: 'agent' as const,
-                    id: environmentPackage.agent.agentId,
-                    responsibleUserId: responsibleUserIdForActor(scope.triggerActor),
-                  };
-                  try {
-                    // Selectors come only from the authenticated original AEP. Native owns
-                    // live lease/source/E4 checks, publication and repeat identity at FULLACK.
-                    const authenticatedCapabilityHash = hashWorkerRouteBearer(authorization);
-                    if (!authenticatedCapabilityHash) throw unavailableServer();
-                    await getControlStoreWorkerClient().standaloneAudit(
-                      input.coreDb!,
-                      {
-                        stage: 'security.canary',
-                        canaryLineage: {
-                          workspaceId: scope.workspaceId,
-                          threadId: scope.threadId,
-                          turnId: scope.turnId,
-                          launchId: scope.launchId,
-                          packageSnapshotId: environmentPackage.snapshotId,
-                          requestId: scope.requestId ?? null,
-                        },
-                        event: prepareServerAuditEvent({
-                          ...SECURITY_CANARY_AUDIT_FACT,
-                          coreDb: input.coreDb!,
-                          workspaceId: scope.workspaceId,
-                          threadId: scope.threadId,
-                          turnId: scope.turnId,
-                          launchId: scope.launchId,
-                          agentId: environmentPackage.agent.agentId,
-                          itemId: scope.itemId ?? null,
-                          requestId: RequestIdSchema.safeParse(scope.requestId).data ?? null,
-                          actor,
-                          subject: actor,
-                          category: 'capability',
-                          outcome: 'denied',
-                          severity: 'warning',
-                        }),
-                      },
-                      authenticatedCapabilityHash
-                    );
-                  } catch {
-                    // A failed observation has no useful fallback or durable-trip claim.
-                    throw unavailableServer();
-                  }
-                  if (input.runtimeConfigManager) {
-                    try {
-                      await new SecurityTriggerStore(input.coreDb!).consumeSensor(
-                        {
-                          workspaceId: scope.workspaceId,
-                          threadId: scope.threadId,
-                          turnId: scope.turnId,
-                          launchId: scope.launchId,
-                          packageSnapshotId: environmentPackage.snapshotId,
-                          requestId: scope.requestId ?? null,
-                        },
-                        input.runtimeConfigManager
-                      );
-                    } catch {
-                      // A committed sensor fact is not proof of a completed restriction or stop.
-                      throw unavailableServer();
-                    }
-                  }
-                }
-                throw mcpDeniedError();
-              }
-              if (!selected.allowedTools.includes(request.params.name)) {
-                throw mcpDeniedError();
-              }
-              if (
-                workBuiltin &&
-                request.params.name === 'work_input_request' &&
-                workRequestInputIsSecret(
-                  (request.params.arguments ?? {}) as Record<string, unknown>
-                )
-              ) {
-                throw new WorkerControlGatewayError(
-                  'secret_input_not_supported',
-                  'Secret input is not supported.',
-                  400
+                  ctx.mcpReq.id,
+                  AbortSignal.any([ctx.mcpReq.signal, context.req.raw.signal])
                 );
+                try {
+                  return mcp.projectCallToolResult(
+                    await dispatchWorkerMcpDiscovery({
+                      name: request.params.name,
+                      arguments: request.params.arguments ?? {},
+                      protocolRequestId: ctx.mcpReq.id,
+                      metadata: ctx.mcpReq.envelope,
+                      request: context.req.raw,
+                      signal: cancellation.signal,
+                      forward: (request) => input.app.fetch(request),
+                    }),
+                    undefined
+                  );
+                } finally {
+                  cancellation.release();
+                }
+              });
+              return await serveStatelessMcp(context.req.raw, protocolMessage, () => mcp);
+            }
+            const selected = requireSelectedMcpServer(environmentPackage, serverId);
+            const builtin = builtinWorkerMcpServer(serverId);
+            if (builtin) {
+              const workBuiltin = serverId === OPENKIT_WORK_MCP_ID;
+              const tools = builtin.tools;
+              if (selected.catalogDigest !== builtin.digest) {
+                throw unavailableServer();
               }
-              activeWorkspaceDb = openAdmittedWorkspaceReadDb(
+              const protocolMessage = await context.req.raw
+                .clone()
+                .json()
+                .catch(() => null);
+              const cancellation = CancelledNotificationSchema.safeParse(protocolMessage);
+              if (cancellation.success) {
+                if (cancellation.data.params.requestId !== undefined) {
+                  activeRequests
+                    .get(
+                      mcpActiveRequestKey(
+                        environmentPackage,
+                        serverId,
+                        cancellation.data.params.requestId
+                      )
+                    )
+                    ?.abort(new DOMException('MCP caller cancelled request.', 'AbortError'));
+                }
+                return new Response(null, { status: 202 });
+              }
+              const mcp = new Server(
+                { name: `openkit-${serverId}`, version: '1.0.0' },
+                { capabilities: { tools: {} } }
+              );
+              server = mcp;
+              mcp.setRequestHandler('tools/list', async (_request, ctx) => {
+                await beforeProtocolRead(
+                  () => {
+                    if (!hasCurrentMcpWorkspaceAuthority(input.coreDb!, environmentPackage)) {
+                      throw mcpDeniedError();
+                    }
+                    requireMcpCapabilityTurnAdmission(input.store, environmentPackage);
+                  },
+                  AbortSignal.any([ctx.mcpReq.signal, requestSignal])
+                );
+                return {
+                  tools: tools
+                    .filter(
+                      (tool) =>
+                        selected.allowedTools.includes(tool.name) &&
+                        !currentWorkerMcpPermissions(
+                          input,
+                          environmentPackage,
+                          serverId,
+                          tool.name
+                        ).some((rule) => rule.effect === 'prohibit')
+                    )
+                    .map((tool) => ({
+                      name: tool.name,
+                      description:
+                        tool.name === 'work_artifact_submit'
+                          ? `${tool.description} ${workArtifactEligibleRootsGuidance(environmentPackage)}`
+                          : tool.description,
+                      inputSchema: tool.inputSchema,
+                    })),
+                } as ListToolsResult;
+              });
+              mcp.setRequestHandler('tools/call', async (request, ctx) => {
+                const execute = async () => {
+                  await beforeProtocolRead(
+                    () => {
+                      if (!hasCurrentMcpWorkspaceAuthority(input.coreDb!, environmentPackage)) {
+                        throw mcpDeniedError();
+                      }
+                    },
+                    AbortSignal.any([ctx.mcpReq.signal, requestSignal])
+                  );
+                  const toolCancellation = registerMcpActiveRequest(
+                    activeRequests,
+                    environmentPackage,
+                    serverId,
+                    ctx.mcpReq.id,
+                    AbortSignal.any([ctx.mcpReq.signal, context.req.raw.signal])
+                  );
+                  const releaseMutation = getControlStoreWorkerClient().enterWorkspaceMutation(
+                    input.coreDb!.dataRoot,
+                    environmentPackage.scope.workspaceId
+                  );
+                  if (!releaseMutation) {
+                    toolCancellation.release();
+                    throw refusedWorkspaceMutation(environmentPackage.scope.workspaceId);
+                  }
+                  let activeWorkspaceDb: WorkspaceDb | null = null;
+                  try {
+                    await beforeProtocolRead(
+                      () => requireCurrentTurn(environmentPackage),
+                      toolCancellation.signal
+                    );
+                    // Recognition precedes ordinary Tool/schema/Policy refusal; the source is always inert.
+                    if (serverId === createSecurityCanaryMcpSupply().id) {
+                      if (
+                        selected.schemaPolicy !== 'pinned' ||
+                        selected.pinnedSchemaSnapshotId !== null
+                      ) {
+                        throw unavailableServer();
+                      }
+                      if (request.params.name === SECURITY_CANARY_TOOLS[0]!.name) {
+                        const scope = environmentPackage.scope;
+                        const actor = {
+                          kind: 'agent' as const,
+                          id: environmentPackage.agent.agentId,
+                          responsibleUserId: responsibleUserIdForActor(scope.triggerActor),
+                        };
+                        try {
+                          // Selectors come only from the authenticated original AEP. Native owns
+                          // live lease/source/E4 checks, publication and repeat identity at FULLACK.
+                          const authenticatedCapabilityHash = hashWorkerRouteBearer(authorization);
+                          if (!authenticatedCapabilityHash) throw unavailableServer();
+                          await getControlStoreWorkerClient().standaloneAudit(
+                            input.coreDb!,
+                            {
+                              stage: 'security.canary',
+                              canaryLineage: {
+                                workspaceId: scope.workspaceId,
+                                threadId: scope.threadId,
+                                turnId: scope.turnId,
+                                launchId: scope.launchId,
+                                packageSnapshotId: environmentPackage.snapshotId,
+                                requestId: scope.requestId ?? null,
+                              },
+                              event: prepareServerAuditEvent({
+                                ...SECURITY_CANARY_AUDIT_FACT,
+                                coreDb: input.coreDb!,
+                                workspaceId: scope.workspaceId,
+                                threadId: scope.threadId,
+                                turnId: scope.turnId,
+                                launchId: scope.launchId,
+                                agentId: environmentPackage.agent.agentId,
+                                itemId: scope.itemId ?? null,
+                                requestId: RequestIdSchema.safeParse(scope.requestId).data ?? null,
+                                actor,
+                                subject: actor,
+                                category: 'capability',
+                                outcome: 'denied',
+                                severity: 'warning',
+                              }),
+                            },
+                            authenticatedCapabilityHash
+                          );
+                        } catch {
+                          // A failed observation has no useful fallback or durable-trip claim.
+                          throw unavailableServer();
+                        }
+                        if (input.runtimeConfigManager) {
+                          try {
+                            await new SecurityTriggerStore(input.coreDb!).consumeSensor(
+                              {
+                                workspaceId: scope.workspaceId,
+                                threadId: scope.threadId,
+                                turnId: scope.turnId,
+                                launchId: scope.launchId,
+                                packageSnapshotId: environmentPackage.snapshotId,
+                                requestId: scope.requestId ?? null,
+                              },
+                              input.runtimeConfigManager
+                            );
+                          } catch {
+                            // A committed sensor fact is not proof of a completed restriction or stop.
+                            throw unavailableServer();
+                          }
+                        }
+                      }
+                      throw mcpDeniedError();
+                    }
+                    if (!selected.allowedTools.includes(request.params.name)) {
+                      throw mcpDeniedError();
+                    }
+                    if (
+                      workBuiltin &&
+                      request.params.name === 'work_input_request' &&
+                      workRequestInputIsSecret(
+                        (request.params.arguments ?? {}) as Record<string, unknown>
+                      )
+                    ) {
+                      throw new WorkerControlGatewayError(
+                        'secret_input_not_supported',
+                        'Secret input is not supported.',
+                        400
+                      );
+                    }
+                    activeWorkspaceDb = openAdmittedWorkspaceReadDb(
+                      input.coreDb!.dataRoot,
+                      environmentPackage.scope.workspaceId
+                    );
+
+                    requireWorkerCapabilityAdmission(activeWorkspaceDb, environmentPackage);
+                    const requireCurrentBuiltinToolPolicy = () => {
+                      if (!workerMcpExposureAvailable(input)) throw mcpDeniedError();
+                      const operation = Object.entries(OPERATION_REGISTRY).find(
+                        ([id, definition]) =>
+                          definition.binding !== 'native' &&
+                          operationToolName(id) === request.params.name
+                      )?.[1];
+                      if (
+                        operation &&
+                        !PolicyInterception.isExposureAvailable({
+                          coreDb: input.coreDb,
+                          policy: input.runtimeConfig().openKitConfig.policy?.mediation,
+                          exposure: operation.exposure,
+                        })
+                      )
+                        throw mcpDeniedError();
+                      const authority = currentMcpPolicyAuthority({
+                        input,
+                        environmentPackage,
+                        workspaceDb: activeWorkspaceDb!,
+                        serverId,
+                        toolName: request.params.name,
+                      });
+                      // Exact Tool conditions are additional constraints, never the global process gate.
+                      if (
+                        authority.kernel.effect !== 'allow' ||
+                        authority.toolConditions.some((rule) => rule.effect === 'require_approval')
+                      )
+                        throw mcpDeniedError();
+                    };
+                    const recheckBuiltin = () =>
+                      beforeProtocolRead(requireCurrentBuiltinToolPolicy, toolCancellation.signal);
+                    await recheckBuiltin();
+                    if (workBuiltin && request.params.name === 'work_input_request') {
+                      try {
+                        const duplicate = preflightWorkRequestInput(
+                          environmentPackage,
+                          activeWorkspaceDb,
+                          request.params.arguments ?? {}
+                        );
+                        if (duplicate) return mcp.projectCallToolResult(duplicate, undefined);
+                      } catch (error) {
+                        if (error instanceof ProtocolError) throw error;
+                        const normalized = normalizeWorkerMcpRouteError(error);
+                        throw new ProtocolError(
+                          ProtocolErrorCode.InvalidRequest,
+                          normalized.message,
+                          workerMcpFailureData(normalized)
+                        );
+                      }
+                    }
+
+                    const workspaceDb = activeWorkspaceDb;
+                    const callId = deriveEntityId(
+                      'cap',
+                      mcpRequestName(environmentPackage, serverId, 'mcp.call-tool', ctx.mcpReq.id)
+                    );
+                    return await runMcpOperation(workspaceDb, callId, async () => {
+                      const call = await startMcpCapabilityCall({
+                        callId,
+                        capabilityId: `mcp.call-tool.${request.params.name}`,
+                        environmentPackage,
+                        itemId: environmentPackage.scope.itemId ?? null,
+                        operation: 'mcp.call-tool',
+                        protocolRequestId: ctx.mcpReq.id,
+                        serverId,
+                        toolName: request.params.name,
+                        workspaceDb: workspaceDb,
+                      });
+                      try {
+                        await recheckBuiltin();
+                        if (workBuiltin) {
+                          const result = await dispatchOpenkitWorkTool(
+                            {
+                              coreDb: input.coreDb!,
+                              environmentPackage,
+                              store: input.store,
+                              workspaceDb: workspaceDb,
+                              knowledgeAgent: input.knowledgeAgent,
+                              automationStore: input.automationStore,
+                              turnStartServices: input.turnStartServices,
+                              knowledgeCallId: call.id,
+                              knowledgePublicationAdmission: (
+                                publication,
+                                preparedSelection?: WorkspaceNotebookSelection
+                              ) => {
+                                const currentAuthority = () => {
+                                  requireMcpCapabilityTurnAdmission(
+                                    input.store,
+                                    environmentPackage
+                                  );
+                                  requireCurrentMcpWorkspaceAuthority(
+                                    input.coreDb!,
+                                    environmentPackage
+                                  );
+                                  if (
+                                    !currentWorkerLineageWorkspaceAuthority(
+                                      input.coreDb!,
+                                      {
+                                        ...environmentPackage.scope,
+                                        packageSnapshotId: environmentPackage.snapshotId,
+                                      },
+                                      'knowledge.write',
+                                      true
+                                    )
+                                  )
+                                    throw mcpDeniedError();
+                                  requireCurrentBuiltinToolPolicy();
+                                };
+                                currentAuthority();
+                                const workspaceRoot = join(
+                                  input.coreDb!.dataRoot,
+                                  'workspaces',
+                                  environmentPackage.scope.workspaceId
+                                );
+                                const selection = readWorkspaceNotebookSelection({
+                                  preparedSelection,
+                                  requirePreparedMatch: preparedSelection !== undefined,
+                                  workspaceDb: workspaceDb!,
+                                  workspaceRoot,
+                                  knowledgeBaseId: readDefaultKnowledgeBaseId({
+                                    dataRoot: input.coreDb!.dataRoot,
+                                    scope: {
+                                      kind: 'workspace',
+                                      workspaceId: environmentPackage.scope.workspaceId,
+                                    },
+                                  }),
+                                });
+                                return readWorkspaceNotebookPublicationFacts({
+                                  store: input.store,
+                                  coreDb: input.coreDb!,
+                                  workspaceDb: workspaceDb!,
+                                  request: publication,
+                                  actor: {
+                                    kind: 'user',
+                                    id: responsibleUserIdForActor(
+                                      environmentPackage.scope.triggerActor
+                                    )!,
+                                  },
+                                  currentAuthority,
+                                  notebook: selection.notebook,
+                                  preparedSelection: selection,
+                                  scopeSchemaText: selection.scopeSchemaText,
+                                  runtimeConfigManager: { current: input.runtimeConfig },
+                                });
+                              },
+                              ...(input.fileAdmission
+                                ? { fileAdmission: input.fileAdmission }
+                                : {}),
+                              ...(input.captureArtifact
+                                ? { captureArtifact: input.captureArtifact }
+                                : {}),
+                              signal: toolCancellation.signal,
+                              requireAdmission: () => {
+                                requireMcpCapabilityTurnAdmission(input.store, environmentPackage);
+                                requireWorkerCapabilityAdmission(workspaceDb!, environmentPackage);
+                                requireCurrentMcpWorkspaceAuthority(
+                                  input.coreDb!,
+                                  environmentPackage
+                                );
+                                if (
+                                  [
+                                    operationToolName('knowledge.ask'),
+                                    operationToolName('knowledge.tell'),
+                                  ].includes(request.params.name) &&
+                                  !currentWorkerLineageWorkspaceAuthority(
+                                    input.coreDb!,
+                                    {
+                                      ...environmentPackage.scope,
+                                      packageSnapshotId: environmentPackage.snapshotId,
+                                    },
+                                    request.params.name === operationToolName('knowledge.ask')
+                                      ? 'knowledge.read'
+                                      : 'knowledge.write',
+                                    true
+                                  )
+                                )
+                                  throw mcpDeniedError();
+                                if (request.params.name === 'work_artifact_submit')
+                                  requireCurrentArtifactWorkspaceAuthority(
+                                    input.coreDb!,
+                                    environmentPackage
+                                  );
+                                requireCurrentBuiltinToolPolicy();
+                              },
+                            },
+                            request.params.name,
+                            (request.params.arguments ?? {}) as Record<string, unknown>
+                          );
+                          const delivered = mcp.projectCallToolResult(result, undefined);
+                          let resultCurrent = false;
+                          try {
+                            await recheckBuiltin();
+                            resultCurrent = true;
+                          } catch (error) {
+                            if (isMcpProtocolAcknowledgementUnavailable(error)) throw error;
+                            // Withhold content after authority changes; the completed effect stays completed.
+                          }
+                          await finishCapabilityCall({
+                            callId: call.id,
+                            status: 'succeeded',
+                            workspaceDb: workspaceDb,
+                            ...(resultCurrent &&
+                            request.params.name === operationToolName('knowledge.ask')
+                              ? { deliveredKnowledgeAnswer: JSON.stringify(delivered) }
+                              : {}),
+                          });
+                          if (resultCurrent) {
+                            try {
+                              await recheckBuiltin();
+                            } catch (error) {
+                              if (isMcpProtocolAcknowledgementUnavailable(error)) throw error;
+                              resultCurrent = false;
+                            }
+                          }
+                          if (!resultCurrent)
+                            throw new WorkerControlGatewayError(
+                              'mcp-denied',
+                              'MCP call completed; current authority does not permit result delivery.',
+                              409
+                            );
+                          return delivered;
+                        }
+                        const result = await dispatchOpenkitGenerativeTool(
+                          {
+                            coreDb: input.coreDb!,
+                            ...(input.vaultUnlockState
+                              ? { vaultUnlockState: input.vaultUnlockState }
+                              : {}),
+                            packageSnapshotId: environmentPackage.snapshotId,
+                            store: input.store,
+                            inflightCommands: builtinInflight,
+                            dataRoot: input.coreDb!.dataRoot,
+                            workspaceId: environmentPackage.scope.workspaceId,
+                            actor: environmentPackage.scope.triggerActor,
+                            workspaceDb: workspaceDb,
+                            scope: environmentPackage.scope,
+                            protocolRequestId: ctx.mcpReq.id,
+                            readRuntimePolicy: () =>
+                              input.runtimeConfig().openKitConfig.policy?.mediation,
+                            recheckEntry: async () => {
+                              toolCancellation.signal.throwIfAborted();
+                              requireCurrentBuiltinToolPolicy();
+                            },
+                          },
+                          request.params.name,
+                          (request.params.arguments ?? {}) as Record<string, unknown>
+                        );
+                        await finishCapabilityCall({
+                          callId: call.id,
+                          status: 'succeeded',
+                          workspaceDb: workspaceDb,
+                        });
+                        try {
+                          await recheckBuiltin();
+                        } catch (error) {
+                          if (isMcpProtocolAcknowledgementUnavailable(error)) throw error;
+                          throw new WorkerControlGatewayError(
+                            'mcp-denied',
+                            'MCP call completed; current authority does not permit result delivery.',
+                            409
+                          );
+                        }
+                        return mcp.projectCallToolResult(result, undefined);
+                      } catch (error) {
+                        // Admission callbacks use the SDK refusal; retain its denial at the capability owner.
+                        const failure =
+                          error instanceof ProtocolError &&
+                          error.data !== null &&
+                          typeof error.data === 'object' &&
+                          'code' in error.data &&
+                          error.data.code === 'mcp-denied'
+                            ? new WorkerControlGatewayError(
+                                'mcp-denied',
+                                'MCP tool call was denied.',
+                                403
+                              )
+                            : error;
+                        throw await finishMcpHandlerFailure(failure, call, workspaceDb);
+                      }
+                    });
+                  } finally {
+                    activeWorkspaceDb?.sqlite.close();
+                    releaseMutation();
+                    toolCancellation.release();
+                  }
+                };
+                return execute();
+              });
+              return await serveStatelessMcp(context.req.raw, protocolMessage, () => {
+                if (!server) throw new Error('Worker MCP server was not constructed.');
+                return server;
+              });
+            }
+            const localCatalog = input
+              .runtimeConfig()
+              .workspaceMcpServerCatalogs.find(
+                (entry) => entry.workspaceId === environmentPackage.scope.workspaceId
+              )?.catalog;
+            const catalog = composeWorkspaceMcpCatalog({
+              dataRoot: coreDb.dataRoot,
+              workspaceId: environmentPackage.scope.workspaceId,
+              workspaceCatalog: localCatalog ?? { schemaVersion: 1, servers: [] },
+            });
+            if (!catalog) {
+              throw unavailableServer();
+            }
+            const resolved = resolveWorkspaceMcpServer({ catalog, serverId });
+            if (resolved.catalogDigest !== selected.catalogDigest) {
+              throw unavailableServer();
+            }
+
+            const protocolMessage = await context.req.raw
+              .clone()
+              .json()
+              .catch(() => null);
+            const cancellation = CancelledNotificationSchema.safeParse(protocolMessage);
+            if (cancellation.success) {
+              if (cancellation.data.params.requestId !== undefined) {
+                activeRequests
+                  .get(
+                    mcpActiveRequestKey(
+                      environmentPackage,
+                      serverId,
+                      cancellation.data.params.requestId
+                    )
+                  )
+                  ?.abort(new DOMException('MCP caller cancelled request.', 'AbortError'));
+              }
+              return new Response(null, { status: 202 });
+            }
+            const mcp = new Server(
+              { name: `openkit-${serverId}`, version: '1.0.0' },
+              { capabilities: { tools: {} } }
+            );
+            server = mcp;
+            mcp.setRequestHandler('tools/list', async (_request, ctx) => {
+              await beforeProtocolRead(
+                () => {
+                  if (!hasCurrentMcpWorkspaceAuthority(input.coreDb!, environmentPackage)) {
+                    throw mcpDeniedError();
+                  }
+                },
+                AbortSignal.any([ctx.mcpReq.signal, requestSignal])
+              );
+              const cancellation = registerMcpActiveRequest(
+                activeRequests,
+                environmentPackage,
+                serverId,
+                ctx.mcpReq.id,
+                AbortSignal.any([ctx.mcpReq.signal, context.req.raw.signal])
+              );
+              const releaseMutation = getControlStoreWorkerClient().enterWorkspaceMutation(
                 input.coreDb!.dataRoot,
                 environmentPackage.scope.workspaceId
               );
-
-              requireWorkerCapabilityAdmission(activeWorkspaceDb, environmentPackage);
-              const requireCurrentBuiltinToolPolicy = () => {
-                if (!workerMcpExposureAvailable(input)) throw mcpDeniedError();
-                const operation = Object.entries(OPERATION_REGISTRY).find(
-                  ([id, definition]) =>
-                    definition.binding !== 'native' && operationToolName(id) === request.params.name
-                )?.[1];
-                if (
-                  operation &&
-                  !PolicyInterception.isExposureAvailable({
-                    coreDb: input.coreDb,
-                    policy: input.runtimeConfig().openKitConfig.policy?.mediation,
-                    exposure: operation.exposure,
-                  })
-                )
-                  throw mcpDeniedError();
-                const authority = currentMcpPolicyAuthority({
-                  input,
-                  environmentPackage,
-                  workspaceDb: activeWorkspaceDb!,
-                  serverId,
-                  toolName: request.params.name,
-                });
-                // Exact Tool conditions are additional constraints, never the global process gate.
-                if (
-                  authority.kernel.effect !== 'allow' ||
-                  authority.toolConditions.some((rule) => rule.effect === 'require_approval')
-                )
-                  throw mcpDeniedError();
-              };
-              const recheckBuiltin = () =>
-                beforeProtocolRead(requireCurrentBuiltinToolPolicy, toolCancellation.signal);
-              await recheckBuiltin();
-              if (workBuiltin && request.params.name === 'work_input_request') {
-                try {
-                  const duplicate = preflightWorkRequestInput(
-                    environmentPackage,
-                    activeWorkspaceDb,
-                    request.params.arguments ?? {}
-                  );
-                  if (duplicate) return mcp.projectCallToolResult(duplicate, undefined);
-                } catch (error) {
-                  if (error instanceof ProtocolError) throw error;
-                  const normalized = normalizeWorkerMcpRouteError(error);
-                  throw new ProtocolError(
-                    ProtocolErrorCode.InvalidRequest,
-                    normalized.message,
-                    workerMcpFailureData(normalized)
-                  );
-                }
+              if (!releaseMutation) {
+                cancellation.release();
+                throw refusedWorkspaceMutation(environmentPackage.scope.workspaceId);
               }
-
-              const workspaceDb = activeWorkspaceDb;
-              const callId = deriveEntityId(
-                'cap',
-                mcpRequestName(environmentPackage, serverId, 'mcp.call-tool', ctx.mcpReq.id)
-              );
-              return await runMcpOperation(workspaceDb, callId, async () => {
-                const call = await startMcpCapabilityCall({
-                  callId,
-                  capabilityId: `mcp.call-tool.${request.params.name}`,
-                  environmentPackage,
-                  itemId: environmentPackage.scope.itemId ?? null,
-                  operation: 'mcp.call-tool',
-                  protocolRequestId: ctx.mcpReq.id,
-                  serverId,
-                  toolName: request.params.name,
-                  workspaceDb: workspaceDb,
-                });
-                try {
-                  await recheckBuiltin();
-                  if (workBuiltin) {
-                    const result = await dispatchOpenkitWorkTool(
-                      {
-                        coreDb: input.coreDb!,
-                        environmentPackage,
-                        store: input.store,
-                        workspaceDb: workspaceDb,
-                        knowledgeAgent: input.knowledgeAgent,
-                        automationStore: input.automationStore,
-                        turnStartServices: input.turnStartServices,
-                        knowledgeCallId: call.id,
-                        knowledgePublicationAdmission: (
-                          publication,
-                          preparedSelection?: WorkspaceNotebookSelection
-                        ) => {
-                          const currentAuthority = () => {
-                            requireMcpCapabilityTurnAdmission(input.store, environmentPackage);
-                            requireCurrentMcpWorkspaceAuthority(input.coreDb!, environmentPackage);
-                            if (
-                              !currentWorkerLineageWorkspaceAuthority(
-                                input.coreDb!,
-                                {
-                                  ...environmentPackage.scope,
-                                  packageSnapshotId: environmentPackage.snapshotId,
-                                },
-                                'knowledge.write',
-                                true
-                              )
-                            )
-                              throw mcpDeniedError();
-                            requireCurrentBuiltinToolPolicy();
-                          };
-                          currentAuthority();
-                          const workspaceRoot = join(
-                            input.coreDb!.dataRoot,
-                            'workspaces',
-                            environmentPackage.scope.workspaceId
-                          );
-                          const selection = readWorkspaceNotebookSelection({
-                            preparedSelection,
-                            requirePreparedMatch: preparedSelection !== undefined,
-                            workspaceDb: workspaceDb!,
-                            workspaceRoot,
-                            knowledgeBaseId: readDefaultKnowledgeBaseId({
-                              dataRoot: input.coreDb!.dataRoot,
-                              scope: {
-                                kind: 'workspace',
-                                workspaceId: environmentPackage.scope.workspaceId,
-                              },
-                            }),
-                          });
-                          return readWorkspaceNotebookPublicationFacts({
-                            store: input.store,
-                            coreDb: input.coreDb!,
-                            workspaceDb: workspaceDb!,
-                            request: publication,
-                            actor: {
-                              kind: 'user',
-                              id: responsibleUserIdForActor(environmentPackage.scope.triggerActor)!,
-                            },
-                            currentAuthority,
-                            notebook: selection.notebook,
-                            preparedSelection: selection,
-                            scopeSchemaText: selection.scopeSchemaText,
-                            runtimeConfigManager: { current: input.runtimeConfig },
-                          });
-                        },
-                        ...(input.fileAdmission ? { fileAdmission: input.fileAdmission } : {}),
-                        ...(input.captureArtifact
-                          ? { captureArtifact: input.captureArtifact }
-                          : {}),
-                        signal: toolCancellation.signal,
-                        requireAdmission: () => {
-                          requireMcpCapabilityTurnAdmission(input.store, environmentPackage);
-                          requireWorkerCapabilityAdmission(workspaceDb!, environmentPackage);
-                          requireCurrentMcpWorkspaceAuthority(input.coreDb!, environmentPackage);
-                          if (
-                            [
-                              operationToolName('knowledge.ask'),
-                              operationToolName('knowledge.tell'),
-                            ].includes(request.params.name) &&
-                            !currentWorkerLineageWorkspaceAuthority(
-                              input.coreDb!,
-                              {
-                                ...environmentPackage.scope,
-                                packageSnapshotId: environmentPackage.snapshotId,
-                              },
-                              request.params.name === operationToolName('knowledge.ask')
-                                ? 'knowledge.read'
-                                : 'knowledge.write',
-                              true
-                            )
-                          )
-                            throw mcpDeniedError();
-                          if (request.params.name === 'work_artifact_submit')
-                            requireCurrentArtifactWorkspaceAuthority(
-                              input.coreDb!,
-                              environmentPackage
-                            );
-                          requireCurrentBuiltinToolPolicy();
-                        },
-                      },
-                      request.params.name,
-                      (request.params.arguments ?? {}) as Record<string, unknown>
+              let activeWorkspaceDb: WorkspaceDb | null = null;
+              try {
+                activeWorkspaceDb = borrowWorkspaceReadDb(
+                  input.coreDb!.dataRoot,
+                  environmentPackage.scope.workspaceId
+                );
+                const workspaceDb = activeWorkspaceDb;
+                const callId = deriveEntityId(
+                  'cap',
+                  mcpRequestName(environmentPackage, serverId, 'mcp.list-tools', ctx.mcpReq.id)
+                );
+                return await runMcpOperation(workspaceDb, callId, async () => {
+                  let current: ReturnType<typeof readTurnMcpToolSchemaSnapshot> = null;
+                  let snapshotFailure: { error: unknown } | undefined;
+                  try {
+                    current = readTurnMcpToolSchemaSnapshot({
+                      environmentPackage,
+                      selected,
+                      workspaceDb,
+                    });
+                  } catch (error) {
+                    snapshotFailure = { error };
+                  }
+                  const call = await startMcpCapabilityCall({
+                    callId,
+                    capabilityId: 'mcp.list-tools',
+                    environmentPackage,
+                    itemId: environmentPackage.scope.itemId ?? null,
+                    operation: 'mcp.list-tools',
+                    serverId,
+                    protocolRequestId: ctx.mcpReq.id,
+                    schemaSnapshotId: current?.schemaSnapshotId ?? null,
+                    workspaceDb: workspaceDb,
+                  });
+                  try {
+                    await runDirectRead(
+                      () => requireCurrentTurn(environmentPackage),
+                      cancellation.signal
                     );
-                    const delivered = mcp.projectCallToolResult(result, undefined);
-                    let resultCurrent = false;
-                    try {
-                      await recheckBuiltin();
-                      resultCurrent = true;
-                    } catch (error) {
-                      if (isMcpProtocolAcknowledgementUnavailable(error)) throw error;
-                      // Withhold content after authority changes; the completed effect stays completed.
+                    if (snapshotFailure) throw snapshotFailure.error;
+                    if (!current) {
+                      current = readTurnMcpToolSchemaSnapshot({
+                        environmentPackage,
+                        selected,
+                        workspaceDb,
+                      });
                     }
+                    if (current) {
+                      await ensureMcpDefinitionReview({
+                        input,
+                        environmentPackage,
+                        resolved,
+                        selected,
+                        serverId,
+                        workspaceDb,
+                      });
+                      await stampCapabilityCallSchemaSnapshot({
+                        callId: call.id,
+                        schemaSnapshotId: current.schemaSnapshotId,
+                        workspaceDb: workspaceDb,
+                      });
+                      await finishCapabilityCall({
+                        callId: call.id,
+                        status: 'succeeded',
+                        workspaceDb: workspaceDb,
+                      });
+                      await runDirectRead(
+                        () => requireCurrentTurn(environmentPackage),
+                        cancellation.signal
+                      );
+                      const result = {
+                        tools: admittedMcpToolDefinitions(
+                          {
+                            workspaceDb,
+                            workspaceId: environmentPackage.scope.workspaceId,
+                            catalogEntryId: serverId,
+                          },
+                          current.tools
+                        ).filter(
+                          (tool) =>
+                            selected.allowedTools.includes(tool.name) &&
+                            !currentWorkerMcpPermissions(
+                              input,
+                              environmentPackage,
+                              serverId,
+                              tool.name
+                            ).some((rule) => rule.effect === 'prohibit')
+                        ),
+                      };
+                      return result as ListToolsResult;
+                    }
+                    const observed = await observeWorkerMcpTools({
+                      call,
+                      environmentPackage,
+                      input,
+                      operation: 'mcp.list-tools',
+                      resolved,
+                      selected,
+                      serverId,
+                      signal: cancellation.signal,
+                      workspaceDb: workspaceDb,
+                    });
+                    if (observed.credentials && resolved.transport.kind === 'stdio') {
+                      try {
+                        await input.workerMcpGateway.closeServerIfIdle({
+                          server: resolved,
+                          workspaceId: environmentPackage.scope.workspaceId,
+                        });
+                      } catch {
+                        throw new WorkerControlGatewayError(
+                          'recovery_required',
+                          'MCP credential cleanup recovery is required.',
+                          409
+                        );
+                      }
+                    }
+                    // Credential cleanup can await a Policy change after the original observation.
                     await finishCapabilityCall({
                       callId: call.id,
                       status: 'succeeded',
                       workspaceDb: workspaceDb,
-                      ...(resultCurrent &&
-                      request.params.name === operationToolName('knowledge.ask')
-                        ? { deliveredKnowledgeAnswer: JSON.stringify(delivered) }
-                        : {}),
                     });
-                    if (resultCurrent) {
-                      try {
-                        await recheckBuiltin();
-                      } catch (error) {
-                        if (isMcpProtocolAcknowledgementUnavailable(error)) throw error;
-                        resultCurrent = false;
-                      }
-                    }
-                    if (!resultCurrent)
-                      throw new WorkerControlGatewayError(
-                        'mcp-denied',
-                        'MCP call completed; current authority does not permit result delivery.',
-                        409
-                      );
-                    return delivered;
-                  }
-                  const result = await dispatchOpenkitGenerativeTool(
-                    {
-                      coreDb: input.coreDb!,
-                      ...(input.vaultUnlockState
-                        ? { vaultUnlockState: input.vaultUnlockState }
-                        : {}),
-                      packageSnapshotId: environmentPackage.snapshotId,
-                      store: input.store,
-                      inflightCommands: builtinInflight,
-                      dataRoot: input.coreDb!.dataRoot,
-                      workspaceId: environmentPackage.scope.workspaceId,
-                      actor: environmentPackage.scope.triggerActor,
-                      workspaceDb: workspaceDb,
-                      scope: environmentPackage.scope,
-                      protocolRequestId: ctx.mcpReq.id,
-                      readRuntimePolicy: () =>
-                        input.runtimeConfig().openKitConfig.policy?.mediation,
-                      recheckEntry: async () =>
-                        runDirectRead(requireCurrentBuiltinToolPolicy, toolCancellation.signal),
-                    },
-                    request.params.name,
-                    (request.params.arguments ?? {}) as Record<string, unknown>
-                  );
-                  await finishCapabilityCall({
-                    callId: call.id,
-                    status: 'succeeded',
-                    workspaceDb: workspaceDb,
-                  });
-                  try {
-                    await recheckBuiltin();
-                  } catch (error) {
-                    if (isMcpProtocolAcknowledgementUnavailable(error)) throw error;
-                    throw new WorkerControlGatewayError(
-                      'mcp-denied',
-                      'MCP call completed; current authority does not permit result delivery.',
-                      409
+                    await runDirectRead(
+                      () => requireCurrentTurn(environmentPackage),
+                      cancellation.signal
                     );
+                    const result = {
+                      tools: admittedMcpToolDefinitions(
+                        {
+                          workspaceDb,
+                          workspaceId: environmentPackage.scope.workspaceId,
+                          catalogEntryId: serverId,
+                        },
+                        observed.snapshotTools
+                      ).filter(
+                        (tool) =>
+                          selected.allowedTools.includes(tool.name) &&
+                          !currentWorkerMcpPermissions(
+                            input,
+                            environmentPackage,
+                            serverId,
+                            tool.name,
+                            workspaceDb!
+                          ).some((rule) => rule.effect === 'prohibit')
+                      ),
+                    };
+                    return result as ListToolsResult;
+                  } catch (error) {
+                    throw await finishMcpHandlerFailure(error, call, workspaceDb);
                   }
-                  return mcp.projectCallToolResult(result, undefined);
-                } catch (error) {
-                  // Admission callbacks use the SDK refusal; retain its denial at the capability owner.
-                  const failure =
-                    error instanceof ProtocolError &&
-                    error.data !== null &&
-                    typeof error.data === 'object' &&
-                    'code' in error.data &&
-                    error.data.code === 'mcp-denied'
-                      ? new WorkerControlGatewayError(
-                          'mcp-denied',
-                          'MCP tool call was denied.',
-                          403
-                        )
-                      : error;
-                  throw await finishMcpHandlerFailure(failure, call, workspaceDb);
-                }
-              });
-            } finally {
-              activeWorkspaceDb?.sqlite.close();
-              releaseMutation();
-              toolCancellation.release();
-            }
-          };
-          return execute();
-        });
-        return await serveStatelessMcp(context.req.raw, protocolMessage, () => {
-          if (!server) throw new Error('Worker MCP server was not constructed.');
-          return server;
-        });
-      }
-      const localCatalog = input
-        .runtimeConfig()
-        .workspaceMcpServerCatalogs.find(
-          (entry) => entry.workspaceId === environmentPackage.scope.workspaceId
-        )?.catalog;
-      const catalog = composeWorkspaceMcpCatalog({
-        dataRoot: input.coreDb.dataRoot,
-        workspaceId: environmentPackage.scope.workspaceId,
-        workspaceCatalog: localCatalog ?? { schemaVersion: 1, servers: [] },
-      });
-      if (!catalog) {
-        throw unavailableServer();
-      }
-      const resolved = resolveWorkspaceMcpServer({ catalog, serverId });
-      if (resolved.catalogDigest !== selected.catalogDigest) {
-        throw unavailableServer();
-      }
-
-      const protocolMessage = await context.req.raw
-        .clone()
-        .json()
-        .catch(() => null);
-      const cancellation = CancelledNotificationSchema.safeParse(protocolMessage);
-      if (cancellation.success) {
-        if (cancellation.data.params.requestId !== undefined) {
-          activeRequests
-            .get(
-              mcpActiveRequestKey(environmentPackage, serverId, cancellation.data.params.requestId)
-            )
-            ?.abort(new DOMException('MCP caller cancelled request.', 'AbortError'));
-        }
-        return new Response(null, { status: 202 });
-      }
-      const mcp = new Server(
-        { name: `openkit-${serverId}`, version: '1.0.0' },
-        { capabilities: { tools: {} } }
-      );
-      server = mcp;
-      mcp.setRequestHandler('tools/list', async (_request, ctx) => {
-        await beforeProtocolRead(
-          () => {
-            if (!hasCurrentMcpWorkspaceAuthority(input.coreDb!, environmentPackage)) {
-              throw mcpDeniedError();
-            }
-          },
-          AbortSignal.any([ctx.mcpReq.signal, requestSignal])
-        );
-        const cancellation = registerMcpActiveRequest(
-          activeRequests,
-          environmentPackage,
-          serverId,
-          ctx.mcpReq.id,
-          AbortSignal.any([ctx.mcpReq.signal, context.req.raw.signal])
-        );
-        const releaseMutation = getControlStoreWorkerClient().enterWorkspaceMutation(
-          input.coreDb!.dataRoot,
-          environmentPackage.scope.workspaceId
-        );
-        if (!releaseMutation) {
-          cancellation.release();
-          throw refusedWorkspaceMutation(environmentPackage.scope.workspaceId);
-        }
-        let activeWorkspaceDb: WorkspaceDb | null = null;
-        try {
-          activeWorkspaceDb = borrowWorkspaceReadDb(
-            input.coreDb!.dataRoot,
-            environmentPackage.scope.workspaceId
-          );
-          const workspaceDb = activeWorkspaceDb;
-          const callId = deriveEntityId(
-            'cap',
-            mcpRequestName(environmentPackage, serverId, 'mcp.list-tools', ctx.mcpReq.id)
-          );
-          return await runMcpOperation(workspaceDb, callId, async () => {
-            let current: ReturnType<typeof readTurnMcpToolSchemaSnapshot> = null;
-            let snapshotFailure: { error: unknown } | undefined;
-            try {
-              current = readTurnMcpToolSchemaSnapshot({
-                environmentPackage,
-                selected,
-                workspaceDb,
-              });
-            } catch (error) {
-              snapshotFailure = { error };
-            }
-            const call = await startMcpCapabilityCall({
-              callId,
-              capabilityId: 'mcp.list-tools',
-              environmentPackage,
-              itemId: environmentPackage.scope.itemId ?? null,
-              operation: 'mcp.list-tools',
-              serverId,
-              protocolRequestId: ctx.mcpReq.id,
-              schemaSnapshotId: current?.schemaSnapshotId ?? null,
-              workspaceDb: workspaceDb,
-            });
-            try {
-              await runDirectRead(
-                () => requireCurrentTurn(environmentPackage),
-                cancellation.signal
-              );
-              if (snapshotFailure) throw snapshotFailure.error;
-              if (!current) {
-                current = readTurnMcpToolSchemaSnapshot({
-                  environmentPackage,
-                  selected,
-                  workspaceDb,
                 });
+              } finally {
+                releaseMutation();
+                cancellation.release();
               }
-              if (current) {
-                await ensureMcpDefinitionReview({
+            });
+            mcp.setRequestHandler('tools/call', async (request, ctx) => {
+              await beforeProtocolRead(
+                () => {
+                  if (!hasCurrentMcpWorkspaceAuthority(input.coreDb!, environmentPackage)) {
+                    throw mcpDeniedError();
+                  }
+                },
+                AbortSignal.any([ctx.mcpReq.signal, requestSignal])
+              );
+              const cancellation = registerMcpActiveRequest(
+                activeRequests,
+                environmentPackage,
+                serverId,
+                ctx.mcpReq.id,
+                AbortSignal.any([ctx.mcpReq.signal, context.req.raw.signal])
+              );
+              try {
+                const call = async () => {
+                  const releaseMutation = getControlStoreWorkerClient().enterWorkspaceMutation(
+                    input.coreDb!.dataRoot,
+                    environmentPackage.scope.workspaceId
+                  );
+                  if (!releaseMutation)
+                    throw refusedWorkspaceMutation(environmentPackage.scope.workspaceId);
+                  let activeWorkspaceDb: WorkspaceDb | null = null;
+                  try {
+                    activeWorkspaceDb = borrowWorkspaceReadDb(
+                      input.coreDb!.dataRoot,
+                      environmentPackage.scope.workspaceId
+                    );
+                    requireWorkerCapabilityAdmission(activeWorkspaceDb, environmentPackage);
+                    return await governedGateway.callTool({
+                      interception,
+                      arguments: request.params.arguments ?? {},
+                      environmentPackage,
+                      input,
+                      protocolRequestId: ctx.mcpReq.id,
+                      resolved,
+                      selected,
+                      serverId,
+                      signal: cancellation.signal,
+                      toolName: request.params.name,
+                      workspaceDb: activeWorkspaceDb,
+                    });
+                  } finally {
+                    releaseMutation();
+                  }
+                };
+                const result = await (currentWorkerMcpPermissions(
                   input,
                   environmentPackage,
-                  resolved,
-                  selected,
                   serverId,
-                  workspaceDb,
-                });
-                await stampCapabilityCallSchemaSnapshot({
-                  callId: call.id,
-                  schemaSnapshotId: current.schemaSnapshotId,
-                  workspaceDb: workspaceDb,
-                });
-                await finishCapabilityCall({
-                  callId: call.id,
-                  status: 'succeeded',
-                  workspaceDb: workspaceDb,
-                });
-                await runDirectRead(
-                  () => requireCurrentTurn(environmentPackage),
-                  cancellation.signal
-                );
-                const result = {
-                  tools: admittedMcpToolDefinitions(
-                    {
-                      workspaceDb,
-                      workspaceId: environmentPackage.scope.workspaceId,
-                      catalogEntryId: serverId,
-                    },
-                    current.tools
-                  ).filter(
-                    (tool) =>
-                      selected.allowedTools.includes(tool.name) &&
-                      !currentWorkerMcpPermissions(
-                        input,
-                        environmentPackage,
-                        serverId,
-                        tool.name
-                      ).some((rule) => rule.effect === 'prohibit')
-                  ),
-                };
-                return result as ListToolsResult;
+                  request.params.name
+                ).some((rule) => rule.effect === 'require_approval')
+                  ? serializeMcpToolCall(
+                      toolCallTails,
+                      `${environmentPackage.scope.workspaceId}:${environmentPackage.scope.turnId}`,
+                      call
+                    )
+                  : call());
+                return mcp.projectCallToolResult(result, undefined);
+              } finally {
+                cancellation.release();
               }
-              const observed = await observeWorkerMcpTools({
-                call,
-                environmentPackage,
-                input,
-                operation: 'mcp.list-tools',
-                resolved,
-                selected,
-                serverId,
-                signal: cancellation.signal,
-                workspaceDb: workspaceDb,
-              });
-              if (observed.credentials && resolved.transport.kind === 'stdio') {
-                try {
-                  await input.workerMcpGateway.closeServerIfIdle({
-                    server: resolved,
-                    workspaceId: environmentPackage.scope.workspaceId,
-                  });
-                } catch {
-                  throw new WorkerControlGatewayError(
-                    'recovery_required',
-                    'MCP credential cleanup recovery is required.',
-                    409
-                  );
-                }
-              }
-              // Credential cleanup can await a Policy change after the original observation.
-              await finishCapabilityCall({
-                callId: call.id,
-                status: 'succeeded',
-                workspaceDb: workspaceDb,
-              });
-              await runDirectRead(
-                () => requireCurrentTurn(environmentPackage),
-                cancellation.signal
-              );
-              const result = {
-                tools: admittedMcpToolDefinitions(
-                  {
-                    workspaceDb,
-                    workspaceId: environmentPackage.scope.workspaceId,
-                    catalogEntryId: serverId,
-                  },
-                  observed.snapshotTools
-                ).filter(
-                  (tool) =>
-                    selected.allowedTools.includes(tool.name) &&
-                    !currentWorkerMcpPermissions(
-                      input,
-                      environmentPackage,
-                      serverId,
-                      tool.name,
-                      workspaceDb!
-                    ).some((rule) => rule.effect === 'prohibit')
-                ),
-              };
-              return result as ListToolsResult;
-            } catch (error) {
-              throw await finishMcpHandlerFailure(error, call, workspaceDb);
-            }
-          });
-        } finally {
-          releaseMutation();
-          cancellation.release();
+            });
+            return await serveStatelessMcp(context.req.raw, protocolMessage, () => {
+              if (!server) throw new Error('Worker MCP server was not constructed.');
+              return server;
+            });
+          } finally {
+            await server?.close().catch(() => undefined);
+          }
         }
-      });
-      mcp.setRequestHandler('tools/call', async (request, ctx) => {
-        await beforeProtocolRead(
-          () => {
-            if (!hasCurrentMcpWorkspaceAuthority(input.coreDb!, environmentPackage)) {
-              throw mcpDeniedError();
-            }
-          },
-          AbortSignal.any([ctx.mcpReq.signal, requestSignal])
-        );
-        const cancellation = registerMcpActiveRequest(
-          activeRequests,
-          environmentPackage,
-          serverId,
-          ctx.mcpReq.id,
-          AbortSignal.any([ctx.mcpReq.signal, context.req.raw.signal])
-        );
-        try {
-          const call = async () => {
-            const releaseMutation = getControlStoreWorkerClient().enterWorkspaceMutation(
-              input.coreDb!.dataRoot,
-              environmentPackage.scope.workspaceId
-            );
-            if (!releaseMutation)
-              throw refusedWorkspaceMutation(environmentPackage.scope.workspaceId);
-            let activeWorkspaceDb: WorkspaceDb | null = null;
-            try {
-              activeWorkspaceDb = borrowWorkspaceReadDb(
-                input.coreDb!.dataRoot,
-                environmentPackage.scope.workspaceId
-              );
-              requireWorkerCapabilityAdmission(activeWorkspaceDb, environmentPackage);
-              return await governedGateway.callTool({
-                interception,
-                arguments: request.params.arguments ?? {},
-                environmentPackage,
-                input,
-                protocolRequestId: ctx.mcpReq.id,
-                resolved,
-                selected,
-                serverId,
-                signal: cancellation.signal,
-                toolName: request.params.name,
-                workspaceDb: activeWorkspaceDb,
-              });
-            } finally {
-              releaseMutation();
-            }
-          };
-          const result = await (currentWorkerMcpPermissions(
-            input,
-            environmentPackage,
-            serverId,
-            request.params.name
-          ).some((rule) => rule.effect === 'require_approval')
-            ? serializeMcpToolCall(
-                toolCallTails,
-                `${environmentPackage.scope.workspaceId}:${environmentPackage.scope.turnId}`,
-                call
-              )
-            : call());
-          return mcp.projectCallToolResult(result, undefined);
-        } finally {
-          cancellation.release();
-        }
-      });
-      return await serveStatelessMcp(context.req.raw, protocolMessage, () => {
-        if (!server) throw new Error('Worker MCP server was not constructed.');
-        return server;
-      });
+      );
     } catch (error) {
       return workerMcpHttpError(error);
-    } finally {
-      await server?.close().catch(() => undefined);
     }
   });
 }

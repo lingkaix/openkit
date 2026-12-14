@@ -39,6 +39,7 @@ import type { NanoHostWorkspaceCleanupProof } from '../storage/nanohost-recovery
 import {
   type bindIdleParticipantInTransaction,
   closeSandboxParticipantInTransaction,
+  hasParticipantLaunchOriginalCommit,
   type JoinSandboxParticipantInput,
   type settleParticipantRun,
   withdrawOrContradictP3InspectionInTransaction,
@@ -1327,6 +1328,11 @@ export function openNanoHostHarnessHandle(
   if (!Number.isSafeInteger(input.effectiveSetupGeneration) || input.effectiveSetupGeneration < 1) {
     throw new Error('Effective setup generation is invalid.');
   }
+  if (hasParticipantLaunchOriginalCommit(owner.sqlite, input.launchId)) {
+    throw new Error(
+      'Participant run reservation conflicts with an existing or closed launch identity.'
+    );
+  }
 
   try {
     const harness = requireHarness(owner, input.harnessInstanceId);
@@ -1552,10 +1558,32 @@ export function queueNanoHostHarnessOperation(
   try {
     const harness = requireHarness(owner, input.harnessInstanceId);
     const run = input.runAdmission;
+    const matchesRunAdmissionResume = (
+      original: SandboxTurnAdmission,
+      commandBody: Record<string, unknown>
+    ): boolean => {
+      const resume = commandBody.resume as
+        | { readonly locator?: string; readonly digest?: string }
+        | null
+        | undefined;
+      if (original.kind === 'join') {
+        if (resume == null) {
+          return original.requestedSession === null;
+        }
+        return (
+          typeof resume.digest === 'string' &&
+          typeof resume.locator === 'string' &&
+          resume.locator.length > 0 &&
+          resume.locator !== commandBody.launchId &&
+          original.requestedSession === `sha256:${resume.digest}` &&
+          original.sourceReportRunId !== null
+        );
+      }
+      return original.requestedSession !== null && original.sourceReportRunId !== null;
+    };
     if (run?.phase === 'reserve') {
       const { original } = run;
       const { command } = input.prepared;
-      const resume = command.body.resume as { readonly digest?: string } | null | undefined;
       if (
         !owner.sqlite.inTransaction ||
         original.operationId !== command.operationId ||
@@ -1565,9 +1593,7 @@ export function queueNanoHostHarnessOperation(
         original.harnessKind !== harness.adapter_id ||
         original.bindingId !== command.body.harnessHandleId ||
         input.operation !== (original.kind === 'join' ? 'session.open' : 'session.inspect') ||
-        (original.kind === 'join' &&
-          original.requestedSession !== null &&
-          (!resume?.digest || original.requestedSession !== `sha256:${resume.digest}`)) ||
+        !matchesRunAdmissionResume(original, command.body) ||
         !input.participantClaim ||
         input.participantClaim.attemptId !== original.attemptId ||
         commandInputHash({ body: command.body, participantClaim: input.participantClaim }) !==
@@ -1575,6 +1601,15 @@ export function queueNanoHostHarnessOperation(
       )
         throw new Error('Participant run reservation has a different claim specification.');
       if (readOriginalSandboxTurnAdmission(owner.sqlite, original)) return command.sequence;
+      if (
+        original.kind === 'join' &&
+        typeof command.body.launchId === 'string' &&
+        hasParticipantLaunchOriginalCommit(owner.sqlite, command.body.launchId)
+      ) {
+        throw new Error(
+          'Participant run reservation conflicts with an existing or closed launch identity.'
+        );
+      }
     }
     if (
       isNanoHostHarnessIngressClosed(coreDb, owner, input.harnessInstanceId, {
@@ -1646,7 +1681,11 @@ export function queueNanoHostHarnessOperation(
           throw new Error('Participant reservation does not own its unique live harness.');
         return command.sequence;
       }
-      if (!readSandboxTurnAdmission(owner.sqlite, original) || input.participantClaim)
+      if (
+        !readSandboxTurnAdmission(owner.sqlite, original) ||
+        input.participantClaim ||
+        !matchesRunAdmissionResume(original, command.body)
+      )
         throw new Error('Harness launch has no retained participant run reservation.');
     } else if (input.participantClaim) {
       if (input.operation !== 'session.open' || !owner.sqlite.inTransaction)
@@ -2399,7 +2438,18 @@ export function expireNanoHostHarnessQueuedOperation(
     if (harness.operation_state !== 'queued' && !dispatchedPreBind) {
       throw new Error('NanoHost Harness enqueue expiry does not match a queued operation.');
     }
+    const fencedPriorEpoch =
+      !expected &&
+      !!drizzle(owner.sqlite).get(
+        sql`SELECT 1 FROM sandbox_runtime_records s
+            JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id
+            WHERE s.sandbox_runtime_id = ${harness.sandbox_runtime_id}
+              AND t.ready = 1 AND t.fresh_empty = 1 AND t.predecessor_fenced = 1
+              AND t.physical_epoch IS NOT NULL AND t.physical_epoch <> s.origin_physical_epoch
+            LIMIT 1`
+      );
     if (
+      !fencedPriorEpoch &&
       isRc2SandboxIngressSealed(owner, harness.sandbox_runtime_id) &&
       !(
         harness.operation === 'session.close' &&

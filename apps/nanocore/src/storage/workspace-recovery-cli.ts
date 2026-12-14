@@ -17,12 +17,14 @@ import { inspectWorkspaceRecovery } from './workspace-move.js';
 import type { WorkspaceMoveMemberMapping } from './workspace-move-mapping.js';
 import { type MoveTarget, type MoveW1Receipt, movePublicKeyPin } from './workspace-move-receipt.js';
 import { WorkspaceRecoveryError } from './workspace-recovery-error.js';
-import { recoveryReport, withRecoveryRoot } from './workspace-recovery-journal.js';
+import { recoveryReport, refuseRecovery, withRecoveryRoot } from './workspace-recovery-journal.js';
 import {
   abandonWorkspaceRecoveryAtCore,
   finishWorkspaceRecoveryAtCore,
+  moveInRequestHash,
   moveInWorkspaceBackup,
   readSignedMoveW1Receipt,
+  readVerifiedRestoreReceipt,
   restoreArchivedWorkspace,
 } from './workspace-restore.js';
 
@@ -370,28 +372,48 @@ export async function runWorkspaceRecoveryCli(
   }
   if (args.command === 'restore') {
     const expectedRelease = installedRelease(deps.releaseIdentityPath ?? RELEASE_IDENTITY_PATH);
-    const manifest = readWorkspaceBackupManifest(args.bundleRoot);
-    const result = await withRecoveryRoot(args.dataRoot, (coreDb) =>
-      restoreArchivedWorkspace(
-        {
-          coreDb,
-          dataRoot: args.dataRoot,
-          sourceBundle: args.bundleRoot,
-          currentAuthority: () => undefined,
-          verification: {
-            ...WORKSPACE_BACKUP_POLICY,
-            stagingParent: join(args.dataRoot, 'server/backups'),
-            expectedRelease,
-            admission: configuredFileStorageAdmission(args.dataRoot).forPath(args.dataRoot),
-          },
-        },
-        {
-          workspaceId: args.workspaceId,
-          backupId: manifest.backupId,
-          requestId: args.requestId,
-          acknowledgeLostSafety: args.acknowledgeLostSafety,
+    const result = await withRecoveryRoot(
+      args.dataRoot,
+      async (coreDb, _admission, readTask, root) => {
+        let manifest: ReturnType<typeof readWorkspaceBackupManifest>;
+        try {
+          manifest = readWorkspaceBackupManifest(args.bundleRoot);
+        } catch (error) {
+          // WM 389: replay an already committed restore after post-commit manifest damage only
+          // under current authority and after verifying restore identity and the stored input hash.
+          root.assertCurrent();
+          const committed = readVerifiedRestoreReceipt(
+            { coreDb, workspaceId: args.workspaceId },
+            {
+              requestId: args.requestId,
+              acknowledgeLostSafety: args.acknowledgeLostSafety,
+            }
+          );
+          if (!committed) throw error;
+          return committed;
         }
-      )
+        return restoreArchivedWorkspace(
+          {
+            coreDb,
+            dataRoot: args.dataRoot,
+            sourceBundle: args.bundleRoot,
+            currentAuthority: root.assertCurrent,
+            readStoppedTaskEvidence: readTask,
+            verification: {
+              ...WORKSPACE_BACKUP_POLICY,
+              stagingParent: join(args.dataRoot, 'server/backups'),
+              expectedRelease,
+              admission: configuredFileStorageAdmission(args.dataRoot).forPath(args.dataRoot),
+            },
+          },
+          {
+            workspaceId: args.workspaceId,
+            backupId: manifest.backupId,
+            requestId: args.requestId,
+            acknowledgeLostSafety: args.acknowledgeLostSafety,
+          }
+        );
+      }
     );
     write(`${JSON.stringify(result)}\n`);
     return result as WorkspaceRecoveryCliReport;
@@ -407,17 +429,26 @@ export async function runWorkspaceRecoveryCli(
       expectedRelease,
       admission: configuredFileStorageAdmission(args.dataRoot).forPath(args.dataRoot),
     });
-    const report = args.receiptSigningKey
-      ? {
-          ...result,
-          targetW1Receipt: await readSignedMoveW1Receipt(
-            args.dataRoot,
-            result.workspaceId,
-            args.requestId,
-            await readFile(args.receiptSigningKey)
-          ),
-        }
-      : result;
+    let report = result;
+    if (args.receiptSigningKey) {
+      if (!result.capture) refuseRecovery('request-conflict');
+      report = {
+        ...result,
+        targetW1Receipt: await readSignedMoveW1Receipt(
+          args.dataRoot,
+          result.workspaceId,
+          args.requestId,
+          await readFile(args.receiptSigningKey),
+          moveInRequestHash({
+            workspaceId: result.workspaceId,
+            backupId: result.capture.backupId,
+            manifestDigest: result.capture.manifestDigest,
+            targetOwnerId: args.targetOwnerId,
+            memberMappings: args.memberMappings,
+          })
+        ),
+      };
+    }
     write(`${JSON.stringify(report)}\n`);
     return report as WorkspaceRecoveryCliReport;
   }

@@ -231,11 +231,10 @@ describe('server auth flow', () => {
             .map((entry) => join(entry.parentPath, entry.name))
             .sort()
             .map((path) => [path, readFileSync(path)]);
-        const authority = () => [
-          coreDb.sqlite.prepare('SELECT * FROM workspace_registry ORDER BY workspace_id').all(),
-          readAllOwnerMembershipRows(coreDb),
-        ];
-        const beforeAuthority = authority();
+        const registryRows = () =>
+          coreDb.sqlite.prepare('SELECT * FROM workspace_registry ORDER BY workspace_id').all();
+        const authority = () => [registryRows(), readAllOwnerMembershipRows(coreDb)];
+        const beforeRegistry = registryRows();
         if (entry === 'new sign-in') {
           expect((await post('/api/auth/sign-out', {}, cookie)).status).toBe(200);
           await shutdownControlStoreWorkerClient();
@@ -247,6 +246,7 @@ describe('server auth flow', () => {
           refuseScope(dataRoot, { scope: 'workspace', id: homeId, check: 'database' });
         }
         expect(isScopeAdmitted(dataRoot, 'workspace', homeId)).toBe(false);
+        const beforeAuthority = authority();
         const beforeBytes = homeBytes();
         if (entry === 'new sign-in') {
           const signin = await post('/api/auth/sign-in/email', credentials);
@@ -270,6 +270,7 @@ describe('server auth flow', () => {
         );
         expect(refused.status).toBe(409);
         expect(await refused.json()).toMatchObject({ code: 'recovery_required' });
+        expect(registryRows()).toEqual(beforeRegistry);
         expect(authority()).toEqual(beforeAuthority);
         expect(homeBytes()).toEqual(beforeBytes);
       } finally {

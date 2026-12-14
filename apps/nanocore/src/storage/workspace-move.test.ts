@@ -41,7 +41,12 @@ import {
 } from './control-store-worker-client.js';
 import { inventoryRegularFiles, writeHotDataRootBackup } from './data-root-backup.js';
 import { type CoreDb, openCoreDb } from './db.js';
-import { coreDbPath, readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
+import {
+  coreDbPath,
+  readDataRootLayoutMarker,
+  workspaceDbPath,
+  workspaceGenerationPath,
+} from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import { WORKSPACE_BACKUP_DATABASE_FORMATS } from './workspace-backup.js';
 import {
@@ -53,7 +58,6 @@ import {
   type WorkspaceRecoveryCliReport,
 } from './workspace-recovery-cli.js';
 import { WorkspaceRecoveryError } from './workspace-recovery-error.js';
-import { readRecoveryExecution } from './workspace-recovery-journal.js';
 
 const workspaceId = DEMO_WORKSPACE_ID;
 const release = { releaseTag: 'v0.1.0-rc.11', sourceCommit: '1'.repeat(40) };
@@ -487,47 +491,49 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
     }
   });
 
-  it('holds an exact mapped MOVE candidate without publishing the legacy whole tree', async () => {
+  it('publishes an exact mapped MOVE candidate through W1 with remapped threads and replays on the original key', async () => {
     const f = await fixture();
     const output: string[] = [];
     const source = inventoryRegularFiles(f.bundleRoot);
-    const refuse = () => runCli(f.argv, (line) => output.push(line), f);
-    await expect(refuse()).rejects.toMatchObject({
-      code: 'recovery-required',
-      message: expect.stringContaining('openkit-restore workspace abandon'),
+    const report = await runCli(f.argv, (line) => output.push(line), f);
+    expect(report).toMatchObject({
+      command: 'move-in',
+      disposition: 'imported',
+      workspaceId,
+      nextAction: 'none',
+      capture: {
+        backupId: f.manifest.backupId,
+        manifestDigest: f.manifestDigest,
+        sourceDeploymentId: f.manifest.sourceDeploymentId,
+        knowledgeBaseIds: [f.knowledgeBaseId],
+      },
     });
-    expect(output).toEqual([]);
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual([]);
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_members')).toEqual([]);
-    expect(existsSync(join(f.dataRoot, 'workspaces', workspaceId))).toBe(false);
+    expect(output).toHaveLength(1);
+    expect(JSON.parse(output[0]!)).toEqual(report);
+    expect(
+      rows(coreDbPath(f.dataRoot), 'workspace_registry').map((row) => {
+        const r = row as Record<string, unknown>;
+        return [r.workspace_id, r.lifecycle_state, r.active_db_generation];
+      })
+    ).toEqual([[workspaceId, 'active', 1]]);
 
     const core = openCoreDb(f.dataRoot);
-    let candidate: string;
     try {
-      const owned = readRecoveryExecution(core, f.requestId);
-      expect(owned).toMatchObject({
-        state: 'prepared',
-        proof: {
-          input: {
-            targetOwnerId: f.targetOwner,
-            memberMappings: [{ sourceAccountId: f.sourceMember, targetAccountId: f.targetMember }],
-          },
-          capture: {
-            backupId: f.manifest.backupId,
-            manifestDigest: f.manifestDigest,
-            sourceDeploymentId: f.manifest.sourceDeploymentId,
-            knowledgeBaseIds: [f.knowledgeBaseId],
-          },
-        },
+      expect(getWorkspaceMember(core, workspaceId, f.targetOwner)).toMatchObject({
+        status: 'active',
+        isOwner: true,
       });
-      candidate = owned!.candidate_ref;
+      expect(getWorkspaceMember(core, workspaceId, f.targetMember)).toMatchObject({
+        status: 'active',
+        isOwner: false,
+      });
+      expect(getWorkspaceMember(core, workspaceId, f.sourceOwner)).toBeNull();
+      expect(getWorkspaceMember(core, workspaceId, f.sourceMember)).toBeNull();
     } finally {
       core.sqlite.close();
     }
-    // Inspect the exact sealed bytes without creating SQLite sidecars in the owned proof.
-    const observedPath = join(f.root, 'prepared-move-observation.sqlite');
-    writeFileSync(observedPath, readFileSync(join(candidate, 'db', 'workspace.sqlite')));
-    const db = new Database(observedPath, {
+
+    const db = new Database(workspaceDbPath(f.dataRoot, workspaceId), {
       readonly: true,
       fileMustExist: true,
     });
@@ -557,27 +563,12 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
     }
     expect(
       readDefaultKnowledgeBaseId({
-        dataRoot: dirname(dirname(candidate)),
+        dataRoot: f.dataRoot,
         scope: { kind: 'workspace', workspaceId },
       })
     ).toBe(f.knowledgeBaseId);
-    const select = [
-      '--data-root',
-      f.dataRoot,
-      '--workspace-id',
-      workspaceId,
-      '--request-id',
-      f.requestId,
-    ];
-    await refuses(f, 'recovery-required', ['finish', ...select]);
-    await expect(runCli(['abandon', ...select], () => {}, f)).resolves.toMatchObject({
-      disposition: 'abandoned',
-      selection: { kind: 'admission', requestId: f.requestId },
-    });
     expect(inventoryRegularFiles(f.bundleRoot)).toEqual(source);
-    expect(existsSync(join(f.dataRoot, 'workspaces', workspaceId))).toBe(false);
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual([]);
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_members')).toEqual([]);
+    await expect(runCli(f.argv, () => {}, f)).resolves.toEqual(report);
   }, 120_000);
 
   it.each([
@@ -649,43 +640,63 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
     120_000
   );
 
-  it('WM 434–435: an exact held MOVE retry leaves the candidate private after mapping revocation', async () => {
+  it('WM 434–435: mapping revocation before W1 refuses publication and commits W3 rollback', async () => {
     const f = await fixture();
-    await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
-      code: 'recovery-required',
-      message: expect.stringContaining('openkit-restore workspace abandon'),
+    const client = getControlStoreWorkerClient();
+    const write = client.write.bind(client);
+    let revoked = false;
+    const writes = vi.spyOn(client, 'write').mockImplementation(async (...args) => {
+      if (!revoked && args[1].some(({ parameters }) => parameters?.includes(f.requestId))) {
+        revoked = true;
+        const core = openCoreDb(f.dataRoot);
+        try {
+          core.sqlite.transaction(() => disableCanonicalUser(core, f.targetMember))();
+        } finally {
+          core.sqlite.close();
+        }
+      }
+      return write(...args);
     });
-    const core = openCoreDb(f.dataRoot);
-    const prepared = readRecoveryExecution(core, f.requestId);
-    expect(prepared).toMatchObject({ state: 'prepared' });
-    const candidate = inventoryRegularFiles(prepared!.candidate_ref);
-    core.sqlite.transaction(() => disableCanonicalUser(core, f.targetMember))();
     try {
-      writeFileSync(join(f.bundleRoot, 'seal.json'), 'AFTER-PREPARE-DAMAGE');
-      await refuses(f, 'mapping-refused');
-      expect(readRecoveryExecution(core, f.requestId)).toEqual(prepared);
-      expect(inventoryRegularFiles(prepared!.candidate_ref)).toEqual(candidate);
-      expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual([]);
-      expect(rows(coreDbPath(f.dataRoot), 'workspace_members')).toEqual([]);
-      expect(existsSync(join(f.dataRoot, 'workspaces', workspaceId))).toBe(false);
+      await refuses(f, 'recovery-required');
+      expect(revoked).toBe(true);
+      expect(
+        rows(coreDbPath(f.dataRoot), 'workspace_registry').map((row) => {
+          const r = row as Record<string, unknown>;
+          return [r.workspace_id, r.lifecycle_state, r.active_db_generation];
+        })
+      ).toEqual([[workspaceId, 'deleted', null]]);
+      expect(() => workspaceDbPath(f.dataRoot, workspaceId)).toThrow(
+        'Workspace has no published database.'
+      );
+      expect(
+        existsSync(
+          workspaceGenerationPath(join(f.dataRoot, 'workspaces', workspaceId), workspaceId, 1)
+        )
+      ).toBe(false);
+      expect(
+        existsSync(join(f.dataRoot, 'workspaces', workspaceId, 'config/workspace.jsonc'))
+      ).toBe(false);
+      await refuses(f, 'recovery-required');
     } finally {
-      core.sqlite.close();
+      writes.mockRestore();
     }
   }, 120_000);
 
-  it('WM 434–435: changed owner under a held MOVE request refuses request-conflict', async () => {
+  it('WM 434–435: changed owner under an existing MOVE request refuses request-conflict', async () => {
     const f = await fixture();
-    await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
-      code: 'recovery-required',
-      message: expect.stringContaining('openkit-restore workspace abandon'),
+    await expect(runCli(f.argv, () => {}, f)).resolves.toMatchObject({
+      command: 'move-in',
+      disposition: 'imported',
+      workspaceId,
     });
+    const beforeRegistry = rows(coreDbPath(f.dataRoot), 'workspace_registry');
     await refuses(
       f,
       'request-conflict',
       f.argv.map((value) => (value === f.targetOwner ? f.targetMember : value))
     );
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual([]);
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_members')).toEqual([]);
+    expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual(beforeRegistry);
   }, 120_000);
 
   /** Frozen W3: a failed import into an absent target commits terminal Deleted under the original key. */

@@ -60,6 +60,7 @@ import {
   fixtureSandboxIdentity as nanoHostBackendSessionId,
   fixtureSandboxIdentity as nanoHostSandboxId,
 } from '../test-support/sandbox-identity.js';
+import { prepareTestReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -370,6 +371,7 @@ describe('Core execution candidate discovery', () => {
         now: () => createdAt,
         operationId: 'pending-selection-submit',
       });
+      await store.updateTurn(entry.turnId, { status: 'running' });
       const originalTurn = await store.completeTurn(entry.turnId, {
         status: 'completed',
         completedAt: createdAt,
@@ -451,6 +453,12 @@ describe('Core execution candidate discovery', () => {
           JSON.stringify({
             physicalEpoch: originPhysicalEpoch,
             receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+            freshEmpty: true,
+            predecessorFenced: true,
+            ready: true,
+            hostSequence: 1,
+            liveSandboxes: [],
+            liveMounts: [],
           })
         ),
         { ...target, coreDb: db, nativeStorage }
@@ -487,7 +495,7 @@ describe('Core execution candidate discovery', () => {
             defaultsDigest: commandInputHash({}),
             values: {},
           });
-          createNanoHostHarnessRuntime(owner, {
+          const runtimeInput = {
             adapterId: 'codex',
             adapterVersion: 'fixture',
             harnessBindingRef: 'harness-binding:pending-selection',
@@ -501,6 +509,36 @@ describe('Core execution candidate discovery', () => {
             sandboxIntegrationBindingRef: 'integration-binding:pending-selection',
             sandboxRuntimeId: incarnationId,
             timestamp: createdAt,
+          };
+          prepareTestReadySandbox(writer, runtimeInput, {
+            workspaceId: entry.workspaceId,
+            threadId: entry.threadId,
+            responsibleUserId: FIXTURE_LOCAL_USER_ID,
+            launchId,
+          });
+          createNanoHostHarnessRuntime(owner, runtimeInput);
+          const storage = writer
+            .prepare(
+              'SELECT storage_ref AS storageRef, attachment_generation AS attachmentGeneration FROM worker_storage_bindings WHERE current_sandbox_binding_ref = ?'
+            )
+            .get(sandboxBindingRef) as { storageRef: string; attachmentGeneration: number };
+          const originalPlacement = JSON.stringify({
+            schemaVersion: 1,
+            dbGeneration: 1,
+            sandboxId,
+            incarnationId,
+            attachment: {
+              kind: 'attached',
+              volumeId: storage.storageRef,
+              volumeGeneration: storage.attachmentGeneration,
+              storageRef: storage.storageRef,
+              attachmentGeneration: storage.attachmentGeneration,
+            },
+            hostId: target.identityId,
+            hostStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+            deploymentId: target.deploymentId,
+            targetId: target.targetId,
+            originalEpoch: originPhysicalEpoch,
           });
           // The fixture begins with an original backend session emitted by materialization.
           // Its subsequent selection reads the actual admitted record through the owner codec.
@@ -508,12 +546,12 @@ describe('Core execution candidate discovery', () => {
             .prepare(`INSERT INTO worker_backend_sessions (
           attempt_id, workspace_id, thread_id, turn_id, launch_id, package_snapshot_id,
           backend_kind, deployment_id, backend_version, backend_session_id, runtime_target_id,
-          origin_physical_epoch, backend_lineage_json, sandbox_binding_ref, staging_directory_ref,
+          origin_physical_epoch, backend_lineage_json, original_placement_json, sandbox_binding_ref, staging_directory_ref,
           workspace_handoff_state, state, created_at, updated_at
         ) VALUES (
           @attemptId, @workspaceId, @threadId, @turnId, @launchId, @packageSnapshotId,
           @backendKind, @deploymentId, 'fixture', @backendSessionId, @runtimeTargetId,
-          @originPhysicalEpoch, @backendLineage, @sandboxBindingRef, @stagingDirectoryRef,
+          @originPhysicalEpoch, @backendLineage, @originalPlacement, @sandboxBindingRef, @stagingDirectoryRef,
           'complete', 'cleanup-pending', @createdAt, @createdAt
         )`)
             .run({
@@ -524,6 +562,7 @@ describe('Core execution candidate discovery', () => {
               turnId: entry.turnId,
               originPhysicalEpoch,
               backendLineage: JSON.stringify({ imageRef: imageDigest }),
+              originalPlacement,
               sandboxBindingRef,
               createdAt,
             });
@@ -539,8 +578,13 @@ describe('Core execution candidate discovery', () => {
       ).toMatchObject({ outcome: { kind: 'success', imageDigest } });
 
       const reader = createExecutionStepJournalReader(db, { kind: 'server' });
-      const post = (operation: 'bridge.close' | 'sandbox.delete', index: number) => {
-        const request = createNanoHostEffectRequest(identity, attemptId, operation, { sandboxId });
+      const buildIntent = (operation: 'bridge.close' | 'sandbox.delete', index: number) => {
+        const request = createNanoHostEffectRequest(
+          { ...identity, attemptId },
+          attemptId,
+          operation,
+          { sandboxId }
+        );
         const requestId = request.requestId!;
         const draft = discoveryIntent(index);
         const execution = {
@@ -569,56 +613,36 @@ describe('Core execution candidate discovery', () => {
             deadlineUnixNano: draft.span.startTimeUnixNano + 300_000_000_000n,
           },
         };
-        const pending = dispatch.effect({
-          ...request,
-          input:
-            operation === 'bridge.close'
-              ? { ...request.input, attachmentGeneration: 1 }
-              : request.input,
-          async beforeDelivery() {
-            controlStoreFor(db.sqlite).write(() => {
-              expect(requireSchedulerExecutionAttempt(db, attemptId)).toEqual(attempt);
-              expect(nanoHost.readBackendSession({ attemptId })).toMatchObject({
-                state: 'ready',
-                value: { ...identity, attemptId, originPhysicalEpoch },
-              });
-              expect(nanoHost.readResident(sandboxBindingRef)).toEqual({
-                state: 'ready',
-                value: {
-                  binding: sandboxBindingRef,
-                  origin: originPhysicalEpoch,
-                  target: identity.runtimeTargetId,
-                  drain: 'draining',
-                  refusalDrained: true,
-                },
-              });
-              writeExecutionJournalIntent(db, intent, executionJournalProcessWitness());
-            });
-          },
-          async consumeResult(result) {
-            expect(result).toEqual({ sandboxId, state: 'closed' });
-            controlStoreFor(db.sqlite).write(() =>
-              settleCoreIdleJournal(
-                db,
-                intent,
-                'completed',
-                commandInputHash(result),
-                executionJournalProcessWitness()
-              )
-            );
+        return { intent, requestId, ref: { execution, stepId: intent.stepId } };
+      };
+      const bridge = buildIntent('bridge.close', 1000);
+      controlStoreFor(db.sqlite).write(() => {
+        expect(requireSchedulerExecutionAttempt(db, attemptId)).toEqual(attempt);
+        expect(nanoHost.readBackendSession({ attemptId })).toMatchObject({
+          state: 'ready',
+          value: { ...identity, attemptId, originPhysicalEpoch },
+        });
+        expect(nanoHost.readResident(sandboxBindingRef)).toEqual({
+          state: 'ready',
+          value: {
+            binding: sandboxBindingRef,
+            origin: originPhysicalEpoch,
+            target: identity.runtimeTargetId,
+            drain: 'draining',
+            refusalDrained: true,
           },
         });
-        return { pending, requestId, ref: { execution, stepId: intent.stepId } };
-      };
-      const bridge = post('bridge.close', 1000);
-      const bridgeCommand = await dispatch.poll(physicalConnection, 'bridge.close');
-      expect(bridgeCommand).toMatchObject({ requestId: bridge.requestId, sandboxId });
-      await dispatch.result(physicalConnection, 'bridge.close', {
-        requestId: bridge.requestId,
-        sandboxId,
-        state: 'closed',
+        writeExecutionJournalIntent(db, bridge.intent, executionJournalProcessWitness());
       });
-      await expect(bridge.pending).resolves.toEqual({ sandboxId, state: 'closed' });
+      controlStoreFor(db.sqlite).write(() =>
+        settleCoreIdleJournal(
+          db,
+          bridge.intent,
+          'completed',
+          commandInputHash({ sandboxId, state: 'closed' }),
+          executionJournalProcessWitness()
+        )
+      );
       const root = await reader.readExecution(bridge.ref.execution);
       const completed = await reader.readInvocation(bridge.ref);
       expect(root.phase).toBe('closed');
@@ -634,20 +658,17 @@ describe('Core execution candidate discovery', () => {
         throw new Error('Missing admitted backend session.');
       expect(hasIdleCleanupExecution(db, anchor.value)).toBe(true);
 
-      // Disallow only the original delete intent before the dispatcher can deliver a second effect.
+      // Disallow only the original delete intent before any delete execution can be journaled.
       db.sqlite.exec(`CREATE TRIGGER reject_discovery_delete_intent
         BEFORE INSERT ON control_execution_steps
         WHEN json_extract(NEW.invocation_json, '$.carriage.operation') = 'sandbox.delete'
         BEGIN SELECT RAISE(ABORT, 'injected discovery pre-delete cut'); END`);
-      const deletion = post('sandbox.delete', 1001);
-      const rejected = expect(deletion.pending).rejects.toThrow(
-        'injected discovery pre-delete cut'
-      );
-      await expect(dispatch.poll(physicalConnection, 'sandbox.delete')).rejects.toThrow(
-        'injected discovery pre-delete cut'
-      );
-      await rejected;
-      expect(await dispatch.poll(physicalConnection, 'sandbox.delete')).toBeNull();
+      const deletion = buildIntent('sandbox.delete', 1001);
+      expect(() =>
+        controlStoreFor(db.sqlite).write(() =>
+          writeExecutionJournalIntent(db, deletion.intent, executionJournalProcessWitness())
+        )
+      ).toThrow('injected discovery pre-delete cut');
       db.sqlite.exec('DROP TRIGGER reject_discovery_delete_intent');
 
       // Journal primitives model retired storage history only, never accepted Native authority.
@@ -698,8 +719,6 @@ describe('Core execution candidate discovery', () => {
       expect(hasIdleCleanupExecution(db, anchor.value)).toBe(true);
       expect(store.getTurnById(entry.turnId)).toEqual(originalTurn);
       expect(requireSchedulerExecutionAttempt(db, attemptId)).toEqual(attempt);
-      expect(await dispatch.poll(physicalConnection, 'bridge.close')).toBeNull();
-      expect(await dispatch.poll(physicalConnection, 'sandbox.delete')).toBeNull();
     } finally {
       await reconciler.stop();
       if (physicalConnection) await sessionAuthority.closePhysicalConnection(physicalConnection);

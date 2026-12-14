@@ -14,7 +14,7 @@ import {
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createDefaultWorkerControlGateway } from './app.js';
+import { createDefaultWorkerControlGateway, prepareNanoHostOwner } from './app.js';
 import { listServerAuditEvents, listWorkspaceAuditEvents } from './audit-events.js';
 import {
   createOpenKitAccessTokenRecord,
@@ -49,10 +49,7 @@ import { shutdownControlStoreWorkerClient } from './storage/control-store-worker
 import { openCoreDb, openWorkspaceDb, serverStoragePath } from './storage/db.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { users } from './storage/schema/index.js';
-import {
-  openAdmittedTestNanoHost,
-  reopenAdmittedTestNanoHost,
-} from './test-support/admitted-nanohost.js';
+import { openAdmittedTestNanoHost } from './test-support/admitted-nanohost.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './test-support/agent-environment.js';
 import { createApp } from './test-support/app.js';
 import { testEntityId } from './test-support/entity-ids.js';
@@ -719,7 +716,12 @@ describe('Server-shared MCP through governed Worker routes', () => {
     await sharedSetup(f);
     const worker = await f.worker(f.workspaces[0]!.id);
     await shutdownControlStoreWorkerClient();
-    const storage = await reopenAdmittedTestNanoHost(f.coreDb);
+    const storage = await prepareNanoHostOwner(f.coreDb, {
+      enabled: () => true,
+      journalResults: false,
+    });
+    expect(storage.state).toBe('ready');
+    if (storage.state !== 'ready') throw new Error('NanoHost owner did not reopen.');
     const gateway = createDefaultWorkerControlGateway(f.coreDb, undefined, storage);
     const authenticate = () =>
       gateway.authenticatePackageToken(`Bearer ${worker.registration.workerCapabilityToken}`, {

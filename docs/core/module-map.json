@@ -215,7 +215,8 @@
         "apps/nanocore/src/storage/storage-owner.ts",
         "apps/nanocore/src/storage/task-terminal-wake.ts",
         "apps/nanocore/src/storage/turn-launch-records.ts",
-        "apps/nanocore/src/storage/workspace-agent-bootstrap-codec.ts"
+        "apps/nanocore/src/storage/workspace-agent-bootstrap-codec.ts",
+        "apps/nanocore/src/storage/join-r3-main-sync-baseline.json"
       ],
       "ports": [
         {
@@ -264,6 +265,7 @@
             "openWorkspaceGenerationSqliteForWorker",
             "readWorkspaceLifecycle",
             "serverStoragePath",
+            "tryBorrowWorkspaceGenerationSqliteOnMain",
             "WorkspaceDb"
           ]
         },
@@ -317,7 +319,9 @@
             "openWorkspaceGenerationSqliteForWorker",
             "CoreDb",
             "readWorkspaceLifecycle",
-            "bindWorkspaceSqlite"
+            "bindWorkspaceSqlite",
+            "borrowWorkspaceReadDb",
+            "borrowAdmittedWorkspaceReadDb"
           ]
         },
         {
@@ -715,7 +719,8 @@
             "readArtifactVersionCommit",
             "readArtifactVersionCommits",
             "openControlStoreProductReadHandle",
-            "assertControlProductWriter"
+            "assertControlProductWriter",
+            "getWorkspaceProductReadHandle"
           ]
         },
         {
@@ -747,9 +752,13 @@
           "id": "P46",
           "path": "apps/nanocore/src/storage/work-turn-admission-read.ts",
           "exports": [
+            "FrozenThreadContinuityBasisSchema",
+            "FrozenThreadContinuityBasis",
             "captureSandboxTurnRunningRead",
             "readQueuedSandboxTurn",
             "readThreadResumeProof",
+            "readThreadContinuitySnapshot",
+            "reconstructDurableHarnessSessionSelection",
             "readPublishedTurnRun"
           ]
         },
@@ -1178,6 +1187,11 @@
             "matchesNativeImageSettlementReceipt",
             "readCurrentHostReadyFactsFromNative"
           ]
+        },
+        {
+          "id": "P97",
+          "path": "apps/nanocore/src/runtime/native-resume-selection.ts",
+          "exports": ["selectThreadSessionPlan", "ThreadNativeResumeSource"]
         }
       ]
     },
@@ -1242,7 +1256,12 @@
         {
           "id": "P29",
           "path": "apps/nanocore/src/storage/workspace-file-records.ts",
-          "exports": ["recoverArtifactVersions", "nativeProductScope"]
+          "exports": [
+            "AgentEnvironmentSnapshotPreparationError",
+            "recoverArtifactVersions",
+            "readSnapshotRecordAsync",
+            "nativeProductScope"
+          ]
         },
         {
           "id": "P09",
@@ -1442,10 +1461,22 @@
           "id": "P60",
           "path": "apps/nanocore/src/runtime/aep-snapshot-ledger.ts",
           "exports": [
+            "AgentEnvironmentPackageSnapshotReadRecord",
+            "WorkspaceSnapshotRootRef",
             "findNamedAgentEnvironmentPackageSnapshotAtDataRoot",
+            "findNamedAgentEnvironmentPackageSnapshotAsync",
+            "findNamedAgentEnvironmentPackageSnapshotAtDataRootAsync",
+            "requireAgentEnvironmentPackageSnapshot",
+            "requireAgentEnvironmentPackageSnapshotAsync",
+            "recordAgentEnvironmentPackageSnapshot",
             "sessionCompatibilityKeyFromPackage",
             "listExportableAgentEnvironmentPackageSnapshots"
           ]
+        },
+        {
+          "id": "P79",
+          "path": "apps/nanocore/src/runtime/agent-environment.ts",
+          "exports": ["resolveAgentEnvironmentPackageMetadataAsync"]
         },
         {
           "id": "P13",
@@ -1748,7 +1779,7 @@
           "exports": ["EntryPort"]
         },
         {
-          "id": "P79",
+          "id": "P98",
           "path": "apps/nanocore/src/bootstrap/readiness.ts",
           "exports": ["assertScopeAdmitted"]
         }

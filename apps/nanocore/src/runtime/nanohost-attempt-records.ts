@@ -15,6 +15,7 @@ import { resolveAdmittedNanoHostWorkerBinding } from '../storage/nanohost-worker
 import {
   findNamedAgentEnvironmentPackageSnapshot,
   findNamedAgentEnvironmentPackageSnapshotAtDataRoot,
+  findNamedAgentEnvironmentPackageSnapshotAtDataRootAsync,
   sessionCompatibilityKeyFromPackage,
 } from './aep-snapshot-ledger.js';
 import {
@@ -156,6 +157,37 @@ export function readReleasedResident(
     scope.workspaceId,
     row.id,
     row.environmentPackageSnapshotId
+  )?.snapshot;
+  if (!pkg || pkg.scope.threadId !== scope.threadId || pkg.scope.turnId !== row.turnId)
+    throw new Error('Invalid resident Worker package.');
+  return { ...row, sessionCompatibilityKey: sessionCompatibilityKeyFromPackage(pkg) };
+}
+
+/** Off-loop async variant of {@link readReleasedResident} for control-loop callers. */
+export async function readReleasedResidentAsync(
+  core: CoreDb | null,
+  scope: { workspaceId: string; threadId: string },
+  launchId: string | undefined,
+  allowClosing = false
+) {
+  if (!launchId) return null;
+  if (!core) throw new Error('Missing resident Worker owner.');
+  const row = readAttemptEvidence(core, (sqlite) => readResidentWorker(sqlite, scope));
+  if (
+    !row ||
+    row.id !== launchId ||
+    (row.state !== 'claimed' && !(allowClosing && row.state === 'closing')) ||
+    row.occupiedTurnId ||
+    !row.releasedAt
+  )
+    throw new Error('Missing original participant release.');
+  const pkg = (
+    await findNamedAgentEnvironmentPackageSnapshotAtDataRootAsync(
+      core.dataRoot,
+      scope.workspaceId,
+      row.id,
+      row.environmentPackageSnapshotId
+    )
   )?.snapshot;
   if (!pkg || pkg.scope.threadId !== scope.threadId || pkg.scope.turnId !== row.turnId)
     throw new Error('Invalid resident Worker package.');

@@ -603,7 +603,10 @@ import {
   ControlWorkspaceDeletionInputSchema,
   type ControlWorkspaceDeletionResult,
 } from './workspace-deletion-codecs.js';
-import { nativeProductScope } from './workspace-file-records.js';
+import {
+  AgentEnvironmentSnapshotPreparationError,
+  nativeProductScope,
+} from './workspace-file-records.js';
 import { WorkspaceOwnerMembershipRemovedError } from './workspace-owner-records.js';
 
 export { readWorkspaceLifecycleAtRoot } from './db.js';
@@ -879,6 +882,8 @@ interface NanoHostServingGate {
   readonly journalResults?: boolean;
   verifyImagePublication?(input: NanoHostLocalWorkerImageInput): boolean;
   verifyWorkspaceHandoff?(session: ControlBackendSessionResult): boolean;
+  /** Runs the full AEP snapshot + handle handoff verification inside the worker thread (off Main). */
+  readonly verifyWorkspaceHandoffInWorker?: boolean;
   verifyStorageBinding?(input: NanoHostLocalWorkerStorageInput): boolean;
 }
 
@@ -1279,7 +1284,11 @@ interface Pending {
   readonly internalReattachOpen?: boolean | undefined;
   readonly resolve: (reply: Success) => void;
   readonly reject: (
-    error: ControlStoreWorkerError | PendingRequestCommandError | OperationError
+    error:
+      | ControlStoreWorkerError
+      | PendingRequestCommandError
+      | OperationError
+      | AgentEnvironmentSnapshotPreparationError
   ) => void;
 }
 
@@ -2163,7 +2172,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     creditedCloseout: boolean
   ): readonly NativeCapacityReservation[] {
     if (
-      ['shutdown-readers', 'shutdown', 'close', 'checkpoint', 'reclaim'].includes(command.operation)
+      ['shutdown-readers', 'shutdown', 'close', 'checkpoint', 'reclaim'].includes(
+        command.operation
+      ) ||
+      (command.operation === 'journal' &&
+        (command.input.kind === 'aep-snapshot-read-named' ||
+          command.input.kind === 'aep-snapshot-require-by-id'))
     )
       return [];
     const path = command.operation === 'open' ? command.path : opening?.path;
@@ -4809,7 +4823,17 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         }
         if (original.kind === 'handoff') {
           return onHost0WithCore(
-            async () => (await write({ kind: 'backend-session', input: original })).value
+            async (coreIdentity) =>
+              (
+                await write({
+                  kind: 'backend-session',
+                  input: original,
+                  coreIdentity,
+                  ...(gate.verifyWorkspaceHandoffInWorker
+                    ? { verifyWorkspaceHandoff: true as const }
+                    : {}),
+                })
+              ).value
           );
         }
         if (original.kind === 'transition') {
@@ -5244,6 +5268,18 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             await write({ kind: 'prepared-image-result', input });
           },
           backendSession: async (input) => {
+            if (input.kind === 'handoff' && gate.verifyWorkspaceHandoffInWorker)
+              return onHost0WithCore(
+                async (coreIdentity) =>
+                  (
+                    await write({
+                      kind: 'backend-session',
+                      input,
+                      coreIdentity,
+                      verifyWorkspaceHandoff: true,
+                    })
+                  ).value
+              );
             if (input.kind === 'transition' && input.toState === 'cleaned')
               return onHost0WithCore(
                 async (coreIdentity) =>
@@ -8161,7 +8197,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   async journal(
     database:
       | string
-      | { readonly dataRoot: string; readonly attempt?: SchedulerExecutionAttemptRecord },
+      | {
+          readonly dataRoot: string;
+          readonly workspacePath?: string;
+          readonly attempt?: SchedulerExecutionAttemptRecord;
+        },
     input: ControlExecutionJournalInput
   ): Promise<string> {
     database = freezeEntry(database);
@@ -8266,6 +8306,48 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         } finally {
           release();
         }
+      }
+      if (
+        input.kind === 'aep-snapshot-record' ||
+        input.kind === 'aep-snapshot-read-named' ||
+        input.kind === 'aep-snapshot-require-by-id'
+      ) {
+        const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+        const workspacePath = database.workspacePath;
+        if (!workspacePath) {
+          throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+        }
+        const workspaceDatabase = `workspace:${workspacePath}`;
+        const admitted = this.openings.get(workspaceDatabase);
+        if (admitted) {
+          if (
+            admitted.command.path !== workspacePath ||
+            admitted.command.dataRoot !== database.dataRoot ||
+            !isDeepStrictEqual(admitted.command.productOwner, owner)
+          ) {
+            throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+          }
+        } else {
+          await this.open({
+            database: workspaceDatabase,
+            path: workspacePath,
+            dataRoot: database.dataRoot,
+            create: false,
+            initialize: 'workspace',
+            productOwner: owner,
+            contentMount: {
+              root: join(database.dataRoot, 'workspaces', input.workspaceId, 'evidence', 'backend'),
+              mount: 'backend-evidence',
+              knowledgeBaseId: null,
+            },
+          });
+        }
+        const reply = await this.request({
+          operation: 'journal',
+          database: workspaceDatabase,
+          input,
+        });
+        return (reply as Extract<Success, { operation: 'journal' }>).resultJson;
       }
       if (
         (input.kind !== 'retain-original-create' &&
@@ -12803,7 +12885,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   private complete(
     id: number,
     reply?: Success,
-    error?: ControlStoreWorkerError | PendingRequestCommandError | OperationError,
+    error?:
+      | ControlStoreWorkerError
+      | PendingRequestCommandError
+      | OperationError
+      | AgentEnvironmentSnapshotPreparationError,
     releaseMaterialBytes = true
   ): void {
     this.c1.settlePostedAttempt(id, reply, error, releaseMaterialBytes);
@@ -13121,28 +13207,42 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       this.complete(
         value.id,
         undefined,
-        value.commit === 'not-committed' && value.domain?.code === 'core.protocol.invalid_delta'
-          ? new ItemDeltaProtocolError(undefined, entry.command.operation !== 'server-work-owner')
-          : (entry.command.operation === 'products' || entry.command.operation === 'transition') &&
-              value.commit === 'not-committed' &&
-              value.domain &&
-              value.domain.operation !== 'resolved-agent-setup' &&
-              ['request_executing', 'thread_busy', 'conflict'].includes(value.domain.code)
-            ? new PendingRequestCommandError(
-                value.domain.code,
-                value.domain.message,
-                value.domain.status,
-                {
-                  cause: new ControlStoreWorkerError(
-                    value.code,
-                    value.commit,
-                    value.domain,
-                    wireOutcome,
-                    ack
-                  ),
-                }
-              )
-            : new ControlStoreWorkerError(value.code, value.commit, value.domain, wireOutcome, ack)
+        entry.command.operation === 'journal' &&
+          entry.command.input.kind === 'aep-snapshot-record' &&
+          value.commit === 'not-committed' &&
+          value.code === 'snapshot-preparation-failed'
+          ? new AgentEnvironmentSnapshotPreparationError(
+              new ControlStoreWorkerError(value.code, value.commit, value.domain, wireOutcome, ack)
+            )
+          : value.commit === 'not-committed' && value.domain?.code === 'core.protocol.invalid_delta'
+            ? new ItemDeltaProtocolError(undefined, entry.command.operation !== 'server-work-owner')
+            : (entry.command.operation === 'products' ||
+                  entry.command.operation === 'transition') &&
+                value.commit === 'not-committed' &&
+                value.domain &&
+                value.domain.operation !== 'resolved-agent-setup' &&
+                ['request_executing', 'thread_busy', 'conflict'].includes(value.domain.code)
+              ? new PendingRequestCommandError(
+                  value.domain.code,
+                  value.domain.message,
+                  value.domain.status,
+                  {
+                    cause: new ControlStoreWorkerError(
+                      value.code,
+                      value.commit,
+                      value.domain,
+                      wireOutcome,
+                      ack
+                    ),
+                  }
+                )
+              : new ControlStoreWorkerError(
+                  value.code,
+                  value.commit,
+                  value.domain,
+                  wireOutcome,
+                  ack
+                )
       );
     else {
       entry.onFinalAck?.(ack);

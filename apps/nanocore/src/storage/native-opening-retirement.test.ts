@@ -619,7 +619,6 @@ it('retires the exact recovery-seal generation and joins duplicate seal without 
     schemaVersion: 1,
     id: f.workspace.id,
     kind: f.workspace.kind,
-    status: f.workspace.status,
     createdAt: f.workspace.createdAt,
     updatedAt: f.workspace.updatedAt,
   });

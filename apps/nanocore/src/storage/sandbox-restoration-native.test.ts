@@ -181,6 +181,20 @@ async function fixture(capture = false, drain = true, idle = false) {
         threadId,
         responsibleUserId: ownerUserId,
         purpose: 'work',
+        sandboxBindingRef,
+        sandboxAllocation: {
+          sandboxRuntimeId,
+          originPhysicalEpoch: physicalEpoch,
+          sandboxBindingRef,
+          sandboxIntegrationBindingRef: 'restore-integration',
+          sandboxCompatibilityKey: compatibility,
+          imageDigest: `sha256:${'f'.repeat(64)}`,
+          createRequestId: createHash('sha256')
+            .update(JSON.stringify([physicalEpoch, sandboxRuntimeId, sandboxBindingRef]))
+            .digest('hex'),
+          allocDeadlineAt: new Date(Date.parse(timestamp) + 300_000).toISOString(),
+          maxActiveTurns: 1,
+        },
         layout,
         now: timestamp,
         authorizeContributor,
@@ -218,25 +232,28 @@ async function fixture(capture = false, drain = true, idle = false) {
   // Harness creation requires the admitted Ready Sandbox record: stage the allocation and
   // its Ready settlement through the production owners before opening the Harness.
   mutateAdmittedTestNanoHost(db, (sqlite) => {
-    allocateSandboxInTransaction(sqlite, {
-      allocDeadlineAt: new Date(Date.parse(timestamp) + 300_000).toISOString(),
-      createRequestId: createHash('sha256')
-        .update(JSON.stringify([physicalEpoch, sandboxRuntimeId, sandboxBindingRef]))
-        .digest('hex'),
-      imageDigest: `sha256:${'f'.repeat(64)}`,
-      maxActiveTurns: 1,
-      originPhysicalEpoch: physicalEpoch,
-      runtimeTargetId: target.targetId,
-      sandboxBindingRef,
-      sandboxCompatibilityKey: compatibility,
-      sandboxIntegrationBindingRef: 'restore-integration',
-      sandboxRuntimeId,
-      timestamp,
-    });
+    if (!capture) {
+      allocateSandboxInTransaction(sqlite, {
+        allocDeadlineAt: new Date(Date.parse(timestamp) + 300_000).toISOString(),
+        createRequestId: createHash('sha256')
+          .update(JSON.stringify([physicalEpoch, sandboxRuntimeId, sandboxBindingRef]))
+          .digest('hex'),
+        imageDigest: `sha256:${'f'.repeat(64)}`,
+        maxActiveTurns: 1,
+        originPhysicalEpoch: physicalEpoch,
+        runtimeTargetId: target.targetId,
+        sandboxBindingRef,
+        sandboxCompatibilityKey: compatibility,
+        sandboxIntegrationBindingRef: 'restore-integration',
+        sandboxRuntimeId,
+        timestamp,
+      });
+    }
     settleAllocatedSandboxInTransaction(sqlite, {
       originPhysicalEpoch: physicalEpoch,
       outcome: 'ready',
       sandboxBindingRef,
+      ...(capture ? { attemptId } : {}),
       timestamp,
     });
   });

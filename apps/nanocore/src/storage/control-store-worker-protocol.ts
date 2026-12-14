@@ -869,6 +869,7 @@ export type NanoHostOwnerMutation =
       readonly kind: 'backend-session';
       readonly input: NanoHostLocalBackendSessionInput;
       readonly coreIdentity?: string;
+      readonly verifyWorkspaceHandoff?: true;
     }
   | {
       readonly kind: 'backend-session-materialize';
@@ -1748,6 +1749,7 @@ export const CONTROL_WORKER_FAILURE_CODES = [
   'owner-unsupported',
   'owner-recovery-required',
   'integrity',
+  'snapshot-preparation-failed',
 ] as const;
 
 /** Closed native failure code, with no SQL text or bound values. */
@@ -2574,6 +2576,14 @@ function withinWorkerByteLimits(request: ControlWorkerRequest): boolean {
         // Session authority has no per-record limit (#613), but counts against the full envelope.
         const { workerAuthority: _workerAuthority, ...record } = request.input.record;
         return bytes({ kind: request.input.kind, record }) <= max;
+      }
+      return bytes(request.input) <= max;
+    }
+    case 'journal': {
+      if (request.input.kind === 'aep-snapshot-record') {
+        // AEP build packages can exceed payloadBytes while remaining bounded by pendingBytes.
+        const { environmentPackage: _environmentPackage, ...metadata } = request.input;
+        return bytes(metadata) <= max;
       }
       return bytes(request.input) <= max;
     }

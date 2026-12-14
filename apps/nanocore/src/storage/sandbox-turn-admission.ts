@@ -131,7 +131,9 @@ export function readIdleParticipantForRun(sqlite: Database.Database, input: Sand
       AND p.harness_instance_id=${input.harnessInstanceId} AND p.harness_handle_id=${input.bindingId}
       AND p.state='claimed' AND b.cleanup_state='clean' AND p.turn_occupied=0
       AND b.harness_instance_id=p.harness_instance_id AND b.workspace_id=p.workspace_id AND b.thread_id=p.thread_id
-      AND (${input.requestedSession} IS NULL OR ${input.requestedSession} = 'sha256:' || b.native_handle_digest)`);
+      AND ${input.requestedSession} IS NOT NULL
+      AND b.native_handle_state='ready'
+      AND ${input.requestedSession} = 'sha256:' || b.native_handle_digest`);
 }
 
 export function recordSandboxTurnAdmission(

@@ -228,7 +228,8 @@ it.each(['disabled user', 'changed binding'] as const)(
       expect(selected).toBe(workspaceId);
       expect(read(f, workspaceId)).toMatchObject({ state: 'restoring', generation: null });
       member = getWorkspaceMember(f.coreDb, workspaceId, f.userId);
-      expect(member).toMatchObject({ isOwner: true, status: 'active' });
+      // Workspace-DB membership exists only once gen_1 is published at W1.
+      expect(member).toBeNull();
       expect(w1Receipt(f, workspaceId)).toBeUndefined();
       if (fault === 'disabled user') {
         faultDb.sqlite.transaction(() => disableCanonicalUser(faultDb, f.userId))();
@@ -350,19 +351,20 @@ it.each(['register', 'activate'] as const)(
       await nextTurn();
       expect(completed).toBe(false);
       expect(Atomics.load(gate!, 5)).toBe(2);
-      expect(getWorkspaceMember(f.coreDb, workspaceId, f.userId)).toMatchObject({
-        isOwner: true,
-        status: 'active',
-      });
       expect(
         f.store.getCommandRequest('workspace.create', requestId, { userId: f.userId })
       ).toBeNull();
       if (stage === 'register') {
+        expect(getWorkspaceMember(f.coreDb, workspaceId, f.userId)).toBeNull();
         expect(read(f, workspaceId)).toMatchObject({ state: 'restoring', generation: null });
         expect(w1Receipt(f, workspaceId)).toBeUndefined();
         expect(existsSync(join(f.root, 'workspaces', workspaceId))).toBe(false);
         assertNotServing(f, workspaceId);
       } else {
+        expect(getWorkspaceMember(f.coreDb, workspaceId, f.userId)).toMatchObject({
+          isOwner: true,
+          status: 'active',
+        });
         expect(read(f, workspaceId)).toMatchObject({ state: 'active', generation: 1 });
         expect(w1Receipt(f, workspaceId)).toMatchObject({ workspaceId, generation: 1 });
       }

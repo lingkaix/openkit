@@ -1376,20 +1376,68 @@ mod tests {
                 if outcome_digest == digest
         ));
 
-        // The store has classified the second caller. The production loop must honor that
-        // decision before the fallback that makes a second physical call. No Docker flow here.
-        let dispatch = include_str!("main.rs")
-            .split_once("let executed = match (&create_admission, &stop_admission)")
-            .expect("Stop dispatch match")
-            .1;
-        let before_mutation = dispatch
-            .split_once("execute_effect_command(coordinator, &mut command)")
-            .expect("physical Stop fallback")
-            .0;
-        assert!(
-            before_mutation.contains("StopAdmission::InFlight"),
-            "pending duplicate fell through to the physical Stop fallback"
+        // R6: the kernel owns physical dispatch now. An accepted newer
+        // snapshot may repeat absent while the same Stop is still pending.
+        use crate::host_kernel::{HostKernel, KernelAction, KernelEvent};
+        use crate::object_contract::{HostDesiredSet, canonical_json_string};
+        let mut input = Fixture::command();
+        input["imageDigest"] = json!(format!("sha256:{}", "d".repeat(64)));
+        input["policyIntent"] = json!({});
+        input["storage"] = json!({
+            "storageRef":"volume-a", "scopeDigest":scope, "attachmentGeneration":1,
+            "layoutDigest":format!("sha256:{}", "e".repeat(64)),
+            "targets":[{"target":"/workspace","volumeRef":"volume-a-root"}],
+        });
+        input["requestId"] = json!(create_request_id(&input).unwrap());
+        let mut object = crate::create_receipt_witness_tests::sandbox_object(input, EPOCH_1);
+        object["spec"]["deleteRequestId"] = json!(key);
+        let id = object["id"].as_str().unwrap().to_owned();
+        let desired = |revision: u64, object: &Value| {
+            let message = json!({
+                "schemaVersion":1, "revision":revision,
+                "session":{"physicalEpoch":EPOCH_1,"connectionGeneration":1},
+                "objects":[object],
+            });
+            KernelEvent::DesiredReceived {
+                canonical_bytes: canonical_json_string(&message),
+                desired: serde_json::from_value::<HostDesiredSet>(message).unwrap(),
+            }
+        };
+        let mut kernel = HostKernel::new(1, 0);
+        kernel.decide(
+            KernelEvent::SessionConnected {
+                physical_epoch: EPOCH_1.into(),
+                connection_generation: 1,
+                receipt_store_id: "b".repeat(64),
+            },
+            0,
         );
+        let start = kernel.decide(desired(1, &object), 1);
+        assert!(start.iter().any(|action| matches!(action,
+            KernelAction::StartObject { id: started, attempt: 1, .. } if started == &id)));
+        kernel.decide(
+            KernelEvent::ExecutorRunning {
+                id: id.clone(),
+                attempt: 1,
+                facts: json!({}),
+            },
+            2,
+        );
+        object["want"] = json!("absent");
+        for revision in [2, 3] {
+            let actions = kernel.decide(desired(revision, &object), revision + 1);
+            assert_eq!(kernel.applied_revision(), revision);
+            let stops = actions
+                .iter()
+                .filter(|action| {
+                    matches!(action,
+                        KernelAction::StopObject { id: stopped, spec, .. }
+                            if stopped == &id && spec["deleteRequestId"] == key
+                    )
+                })
+                .count();
+            assert_eq!(stops, usize::from(revision == 2), "duplicate physical Stop");
+        }
     }
 
     #[test]

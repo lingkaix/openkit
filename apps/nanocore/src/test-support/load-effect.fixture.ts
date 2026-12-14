@@ -28,6 +28,7 @@ import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { registerWorkerMcpRoutes } from '../worker-mcp-routes.js';
 import { createLoadMcpPeer } from './load-mcp-peer.js';
 import { diagnosticContext, diagnosticStage } from './load-observe.js';
@@ -173,7 +174,7 @@ export async function createMeasurementEffectFixture(input: {
           'Measured echo effects',
           { kind: 'user', id: input.userId },
           null,
-          { agentId: setup.manifest.id }
+          { agentId: setup.manifest.id, status: 'pending', executorKind: 'worker' }
         );
         const aep = await resolveAgentEnvironmentPackage({
           coreDb: input.coreDb,
@@ -188,8 +189,10 @@ export async function createMeasurementEffectFixture(input: {
           workspaceMcpServerCatalog: catalog,
           workspaceRoots: [],
         });
-        await input.store.updateTurn(turn.id, {
-          status: 'running',
+        const attemptId = protocol.allocateEntityId('attempt');
+        admitTestWorkerTurn(input.store, turn, aep.scope.launchId, {
+          attemptId,
+          environmentPackageSnapshotId: aep.snapshotId,
         });
         const queueEntryId = randomUUID();
         const inputRef = await stageSchedulerStartInput(

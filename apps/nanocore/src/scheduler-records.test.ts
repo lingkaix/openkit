@@ -964,7 +964,7 @@ describe('scheduler records', () => {
         identity: {
           launchId: testEntityId('launch', 'session_cleanup_grace'),
           backendKind: 'openshell',
-          backendSessionId: 'openkit-session_cleanup_grace',
+          backendSessionId: 'sbxi_019af584-0000-7000-8000-000000000967',
           deploymentId: 'deployment-test',
           packageSnapshotId: 'pkg_demo',
           runtimeTargetId: 'runtime-target-test',

@@ -38,6 +38,7 @@ it('P2/SC-36: holds an unproved Volume across reopen while disjoint V1 can proce
     purpose: 'work' as const,
     responsibleUserId: 'fixture-user',
     runtimeTargetId: 'fixture-target',
+    sandboxBindingRef: `sandbox-binding-${scope}`,
     storageRef: `storage-${scope}`,
     threadId: `thread-${scope}`,
     workspaceId: `workspace-${scope}`,
@@ -130,13 +131,30 @@ it('P2/SC-36: holds an unproved Volume across reopen while disjoint V1 can proce
     expect(disjoint.targets[0]?.volumeRef).not.toBe(retained.targets[0]?.volumeRef);
     expect(getWorkerStorageBinding({ sqlite }, held)).toEqual(retained);
 
+    // A9 / V2: Terminal Lost ('unknown') Volume can never return to 'idle'.
+    expect(() =>
+      releaseWorkerStorageAttachment(
+        { sqlite },
+        { ...attachment, cleanupProved: true, expectedRevision: retained.revision, now: held.now }
+      )
+    ).toThrow('Worker storage is not releasable.');
+    expect(getWorkerStorageBinding({ sqlite }, held)).toEqual(retained);
+
+    const disjointAttachment = {
+      attachmentGeneration: disjoint.attachmentGeneration,
+      expectedRevision: disjoint.revision,
+      storageRef: disjoint.storageRef,
+      sandboxBindingRef: independent.sandboxBindingRef,
+      targets: disjoint.targets,
+      now: independent.now,
+    };
     const idle = releaseWorkerStorageAttachment(
       { sqlite },
-      { ...attachment, cleanupProved: true, expectedRevision: retained.revision, now: held.now }
+      { ...disjointAttachment, cleanupProved: true }
     );
     expect(idle).toMatchObject({ reservationLaunchId: null, state: 'idle' });
     const successorFacts = {
-      ...held,
+      ...independent,
       launchId: 'session-successor',
       expectedRevision: idle.revision,
       threadId: 'thread-successor',
@@ -146,34 +164,35 @@ it('P2/SC-36: holds an unproved Volume across reopen while disjoint V1 can proce
         { sqlite },
         {
           ...successorFacts,
-          authorizeContributor: (contributor) => contributor.threadId === held.threadId,
+          authorizeContributor: (contributor) => contributor.threadId === independent.threadId,
         }
       )
     ).toThrow('Worker storage contributor is not currently authorized.');
-    expect(getWorkerStorageBinding({ sqlite }, held)).toEqual(idle);
+    expect(getWorkerStorageBinding({ sqlite }, independent)).toEqual(idle);
 
     const successor = reserveWorkerStorageAttachment(
       { sqlite },
       {
         ...successorFacts,
         authorizeContributor: (contributor) =>
-          contributor.threadId === held.threadId ||
+          contributor.threadId === independent.threadId ||
           contributor.threadId === successorFacts.threadId,
       }
     );
     expect(successor).toMatchObject({
-      attachmentGeneration: retained.attachmentGeneration + 1,
+      attachmentGeneration: disjoint.attachmentGeneration + 1,
       reservationLaunchId: successorFacts.launchId,
       state: 'attached',
-      targets: retained.targets,
+      targets: disjoint.targets,
     });
     expect(() =>
       releaseWorkerStorageAttachment(
         { sqlite },
-        { ...attachment, cleanupProved: true, expectedRevision: successor.revision, now: held.now }
+        { ...disjointAttachment, cleanupProved: true, expectedRevision: successor.revision }
       )
     ).toThrow('Worker storage revision changed.');
-    expect(getWorkerStorageBinding({ sqlite }, held)).toEqual(successor);
+    expect(getWorkerStorageBinding({ sqlite }, independent)).toEqual(successor);
+    expect(getWorkerStorageBinding({ sqlite }, held)).toEqual(retained);
     expect(sqlite.pragma('foreign_key_check')).toEqual([]);
   } finally {
     if (sqlite.open) sqlite.close();

@@ -431,7 +431,7 @@ async fn credential_carrier_capture_refuses_copied_plaintext_without_publishing_
     let request_id = "ac".repeat(32);
     let input = json!({
         "requestId":request_id, "storageRef":"storage-one", "scopeDigest":format!("sha256:{}", "b".repeat(64)),
-        "attachmentGeneration":1, "sandboxId":EpochCoordinator::COLLECTION_FIXTURE_NAME, "workSlot":"slotA", "collectionId":"synthetic",
+        "attachmentGeneration":1, "sandboxId":EpochCoordinator::COLLECTION_FIXTURE_ID, "workSlot":"slotA", "collectionId":"synthetic",
         "mode":"baseline", "acceptedBase":null, "previousHead":null,
         "checkValues":{"runtimeEnv":[String::from_utf8(material.clone()).unwrap()],
             "loopbackDigests":[format!("{:x}", Sha256::digest(synthetic())), format!("{:x}", Sha256::digest(synthetic()))]}
@@ -1030,8 +1030,7 @@ fn credential_carrier_qualified_installed_helper_accepts_exact_readonly_view_and
 /// Complete outer carriage is checked before any helper sees its declared frame.
 #[tokio::test]
 async fn credential_carrier_outer_import_refuses_excess_in_one_or_split_data_frames() {
-    use crate::epoch_coordinator::RuntimeEffectKind;
-    use crate::nanocore_session::{effect_kind_for_cursor, poll_effect_command};
+    use crate::nanocore_session::fetch_transfer_import_bytes;
     use bytes::Bytes;
     for case in [
         "exact",
@@ -1050,18 +1049,21 @@ async fn credential_carrier_outer_import_refuses_excess_in_one_or_split_data_fra
         let driver = tokio::spawn(connection);
         let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let peer_sent = Arc::clone(&sent);
+        let id = format!("{:x}", Sha256::digest(component()));
+        let response_id = id.clone();
         let server = tokio::spawn(async move {
             let mut connection = h2::server::handshake(server_io).await.unwrap();
             let (request, mut respond) = connection.accept().await.unwrap().unwrap();
-            assert!(request.uri().path().ends_with("/reference.import"));
+            assert_eq!(
+                request.uri().path(),
+                "/api/nanohost/transport/objects/bytes/import"
+            );
             let mut headers = http::Response::builder()
                 .status(200)
+                .header("x-openkit-object-id", response_id.as_str())
                 .header("content-type", "application/octet-stream")
                 .header("content-length", declared_length.to_string())
-                .header(
-                    "x-openkit-request-id",
-                    format!("{:x}", Sha256::digest(component())),
-                )
+                .header("x-openkit-request-id", response_id.as_str())
                 .header("x-openkit-slot", "runtime-credential")
                 .header("x-openkit-relative-path", component())
                 .header("x-openkit-entry-kind", "file")
@@ -1100,18 +1102,9 @@ async fn credential_carrier_outer_import_refuses_excess_in_one_or_split_data_fra
             peer_sent.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = connection.accept().await;
         });
-        let mut cursor = (0..32)
-            .find(|index| effect_kind_for_cursor(*index) == RuntimeEffectKind::ImportReference)
-            .unwrap();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            poll_effect_command(
-                "http://core:80",
-                &mut sender,
-                &mut cursor,
-                false,
-                &staging_root,
-            ),
+            fetch_transfer_import_bytes("http://core:80", &mut sender, &id, &staging_root),
         )
         .await;
         assert!(result.is_ok(), "outer carriage did not settle");
@@ -1122,12 +1115,13 @@ async fn credential_carrier_outer_import_refuses_excess_in_one_or_split_data_fra
         let result = result.unwrap();
         if case == "exact" {
             assert!(result.is_ok(), "exact outer frame was refused");
-            let command = result.unwrap().expect("exact outer command missing");
-            assert!(
-                command.admission_failure.is_none(),
-                "exact outer admission failed"
+            let (entry, metadata) = result.unwrap();
+            assert!(metadata.is_none());
+            assert_eq!(
+                entry.incarnation_id,
+                "sbxi_00000000-0000-7000-8000-000000000001"
             );
-            let entry = command.file_data.expect("verified outer file missing");
+            assert_eq!(entry.attachment_generation, 1);
             let crate::sandbox_bridge::ImportEntry::File { file, .. } = entry.entry else {
                 panic!("file import changed kind");
             };
@@ -1135,24 +1129,12 @@ async fn credential_carrier_outer_import_refuses_excess_in_one_or_split_data_fra
             file.reader().unwrap().read_to_end(&mut actual).unwrap();
             assert!(actual == material, "outer verification changed material");
         } else if case == "missing-attachment-selectors" {
-            let command = result
-                .expect("missing selectors must settle a correlated refusal")
-                .expect("missing selectors refusal lost its request");
             assert_eq!(
-                command.admission_failure,
-                Some("reference.import incarnation selector invalid")
+                result.err(),
+                Some("transfer.import incarnation selector invalid")
             );
-            assert!(
-                command.file_data.is_none(),
-                "unbound body reached helper supply"
-            );
-        } else if let Ok(command) = result {
-            let command = command.expect("correlated refusal missing");
-            assert!(command.admission_failure.is_some(), "excess body admitted");
-            assert!(
-                command.file_data.is_none(),
-                "excess body reached helper supply"
-            );
+        } else {
+            assert!(result.is_err(), "excess body reached helper supply");
         }
         // A transport-level H2 framing rejection also prevents any helper supply.
         assert!(

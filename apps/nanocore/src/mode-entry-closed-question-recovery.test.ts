@@ -5,6 +5,7 @@ import { StartTaskModeResponseSchema } from '@openkit/app-api-schemas';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { SimulatedTurnExecutor } from './lib/simulator.js';
 import { classifyDirectTaskCheckpointAfterSchedulerRecovery } from './mode-entry-routes.js';
+import * as aepSnapshotOwners from './runtime/aep-snapshot-ledger.js';
 import * as workMcpOwners from './runtime/openkit-work-mcp.js';
 import * as productTurnOwners from './runtime/product-turn-start.js';
 import { getWorkerCheckpoint } from './runtime/worker-checkpoints.js';
@@ -20,6 +21,7 @@ import {
 } from './test-support/native-environment.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { createTestCoreDb, createTestWorkspaceDb, disposeTestStore } from './test-support/store.js';
+import { admitTestWorkerTurn } from './test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const WORKSPACE_ID = 'ws_00000000-0000-7000-8000-000000000001';
@@ -35,7 +37,34 @@ describe('direct Task boot recovery after a closed worker question', () => {
     const store = await createDemoStore({ dataRoot });
     await recordTestNativeRuntimeTarget(coreDb);
     const fileAdmission = new FileStorageAdmission(dataRoot, () => 1_000_000_000n);
-    const executor = new SimulatedTurnExecutor({ coreDb, fileAdmission });
+    const executor = Object.assign(new SimulatedTurnExecutor({ coreDb, fileAdmission }), {
+      usesSandboxTurnAdmission: true,
+    });
+    const attemptByTurn = new Map<string, string>();
+    const startTurn = executor.startTurn.bind(executor);
+    const starts = vi.spyOn(executor, 'startTurn').mockImplementation((...args) => {
+      if (args[3]?.attemptId) attemptByTurn.set(args[1], args[3].attemptId);
+      return startTurn(...args);
+    });
+    const recordSnapshot = aepSnapshotOwners.recordAgentEnvironmentPackageSnapshot;
+    const snapshots = vi
+      .spyOn(aepSnapshotOwners, 'recordAgentEnvironmentPackageSnapshot')
+      .mockImplementation((db, input) => {
+        const snapshot = recordSnapshot(db, input);
+        const attemptId = attemptByTurn.get(input.environmentPackage.scope.turnId);
+        if (attemptId) {
+          admitTestWorkerTurn(
+            store,
+            store.getTurnById(input.environmentPackage.scope.turnId),
+            input.environmentPackage.scope.launchId,
+            {
+              attemptId,
+              environmentPackageSnapshotId: input.environmentPackage.snapshotId,
+            }
+          );
+        }
+        return snapshot;
+      });
     const workerSetup = createTestAgentSetup();
     const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, workerSetup.manifest);
     const app = createAppWithWorkspaceAuthority({
@@ -128,6 +157,8 @@ describe('direct Task boot recovery after a closed worker question', () => {
       ).resolves.toBe('complete');
       expect(getWorkerCheckpoint(workspaceDb, WORKSPACE_ID, THREAD_ID, turnId)).toBeNull();
     } finally {
+      starts.mockRestore();
+      snapshots.mockRestore();
       questions.mockRestore();
       cleanup.mockRestore();
       admissions.mockRestore();

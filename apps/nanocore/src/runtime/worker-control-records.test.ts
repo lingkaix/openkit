@@ -1513,9 +1513,8 @@ it('RET-2 shares the cap across concurrent stderr/stdout sources and packages; r
     Buffer.from('abcd'),
     Buffer.from('efgh'),
   ]);
-  await f.secondPackage();
   const excess = nativeMetadata(f, 'excess', Buffer.from('i'));
-  expect((await f.send(1, 'observation.recorded', excess)).accepted).toBe(false);
+  expect((await f.send(6, 'observation.recorded', excess)).accepted).toBe(false);
   const truncation = {
     ...excess,
     fact: {
@@ -1532,7 +1531,7 @@ it('RET-2 shares the cap across concurrent stderr/stdout sources and packages; r
     },
     content: { state: 'unavailable', reason: 'truncated' },
   };
-  expect((await f.send(2, 'observation.recorded', truncation)).accepted).toBe(true);
+  expect((await f.send(7, 'observation.recorded', truncation)).accepted).toBe(true);
   expect(f.rows().find((row) => row.payload.observationId === 'excess')!.payload).toEqual(
     truncation
   );
@@ -1542,16 +1541,30 @@ it('RET-2 shares the cap across concurrent stderr/stdout sources and packages; r
     Buffer.from('native transcript exceeds the log cap'),
     { kind: 'native-transcript' }
   );
-  expect((await f.send(3, 'observation.recorded', transcript)).accepted).toBe(true);
+  expect((await f.send(8, 'observation.recorded', transcript)).accepted).toBe(true);
   expect(
     (
       await f.send(
-        4,
+        9,
         'observation.content.chunk',
         nativeChunk('transcript', Buffer.from('native transcript exceeds the log cap'))
       )
     ).accepted
   ).toBe(true);
+  // T1 binds one immutable package snapshot per Turn (20261212-launch_evidence.md): a second package cannot recharge the cap or emit observations.
+  await f.secondPackage();
+  expect(
+    (await f.send(1, 'observation.recorded', nativeMetadata(f, 'second-excess', Buffer.from('i'))))
+      .accepted
+  ).toBe(false);
+  expect(
+    (
+      await f.send(2, 'observation.recorded', {
+        ...truncation,
+        observationId: 'second-truncation',
+      })
+    ).accepted
+  ).toBe(false);
   expect(nativeBodies(f)).toHaveLength(3);
   expect(
     f

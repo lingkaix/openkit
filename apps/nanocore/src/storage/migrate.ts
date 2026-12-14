@@ -47,6 +47,36 @@ type SetupDb = {
 };
 
 const NATIVE_LEDGER_TABLE = '__drizzle_migrations';
+const shippedLedgerCache = new Map<
+  string,
+  {
+    readonly folder: string;
+    readonly journal: ReturnType<typeof readJournal>;
+    readonly supported: ReadonlySet<number>;
+    readonly baselineWhen: number | undefined;
+    readonly baselineTag: string | undefined;
+    readonly baselineHash: string | undefined;
+  }
+>();
+
+function readShippedNativeLedgerMetadata(scope: NativeMigrationScope) {
+  const key = `${scope}\0${process.cwd()}`;
+  const cached = shippedLedgerCache.get(key);
+  if (cached) return cached;
+  const folder = findMigrationsFolder(scope);
+  const journal = readJournal(folder);
+  const baseline = journal.entries[0];
+  const entry = {
+    folder,
+    journal,
+    supported: new Set(journal.entries.map((item) => item.when)),
+    baselineWhen: baseline?.when,
+    baselineTag: baseline?.tag,
+    baselineHash: baseline ? readMigrationFiles({ migrationsFolder: folder })[0]?.hash : undefined,
+  };
+  shippedLedgerCache.set(key, entry);
+  return entry;
+}
 /**
  * Applies the native Core Drizzle journal.
  *
@@ -107,9 +137,12 @@ export function applyAppMigrations(
 export function assertSupportedNativeLedger(
   sqlite: SetupDb['sqlite'],
   scope: NativeMigrationScope,
-  migrationsFolder = findMigrationsFolder(scope)
+  migrationsFolder?: string
 ): void {
-  const journal = readJournal(migrationsFolder);
+  const shipped = migrationsFolder === undefined ? readShippedNativeLedgerMetadata(scope) : null;
+  const supported = shipped
+    ? shipped.supported
+    : new Set(readJournal(migrationsFolder!).entries.map((entry) => entry.when));
   if (hasSqliteTable(sqlite, 'schema_migrations')) {
     throw new BootConfigError(
       'migration_failed',
@@ -117,7 +150,6 @@ export function assertSupportedNativeLedger(
     );
   }
   if (!hasSqliteTable(sqlite, NATIVE_LEDGER_TABLE)) return;
-  const supported = new Set(journal.entries.map((entry) => entry.when));
   let retainedRows = 0;
   const rows = sqlite
     .prepare(`SELECT created_at FROM ${NATIVE_LEDGER_TABLE}`)
@@ -143,18 +175,28 @@ export function assertNativeBaseline(
   scope: NativeMigrationScope,
   migrationsFolder?: string
 ): void {
-  const folder = migrationsFolder ?? findMigrationsFolder(scope);
-  const baseline = readJournal(folder).entries[0];
-  if (!baseline || (migrationsFolder === undefined && baseline.tag !== '0000_baseline'))
+  const shipped = migrationsFolder === undefined ? readShippedNativeLedgerMetadata(scope) : null;
+  const baselineWhen = shipped
+    ? shipped.baselineWhen
+    : readJournal(migrationsFolder!).entries[0]?.when;
+  const baselineTag = shipped
+    ? shipped.baselineTag
+    : readJournal(migrationsFolder!).entries[0]?.tag;
+  if (
+    baselineWhen === undefined ||
+    (migrationsFolder === undefined && baselineTag !== '0000_baseline')
+  )
     throw new BootConfigError(
       'migration_failed',
       `Missing frozen ${scope} baseline at index zero.`
     );
-  const hash = readMigrationFiles({ migrationsFolder: folder })[0]?.hash;
+  const hash = shipped
+    ? shipped.baselineHash
+    : readMigrationFiles({ migrationsFolder: migrationsFolder! })[0]?.hash;
   const rows = hasSqliteTable(sqlite, NATIVE_LEDGER_TABLE)
     ? (sqlite
         .prepare(`SELECT hash FROM ${NATIVE_LEDGER_TABLE} WHERE created_at = ?`)
-        .all(baseline.when) as { hash: string }[])
+        .all(baselineWhen) as { hash: string }[])
     : [];
   if (rows.length !== 1 || rows[0]?.hash !== hash)
     throw new BootConfigError(

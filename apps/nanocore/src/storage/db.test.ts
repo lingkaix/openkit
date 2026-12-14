@@ -475,6 +475,8 @@ describe('scoped storage databases', () => {
         'idempotency_requests',
         'permission_decisions',
         'thread_read_receipts',
+        'vault_grants',
+        'vault_references',
       ]);
       expect(listMigrationIds(userDb.sqlite, 'user')).toEqual(['user_0000_baseline']);
     } finally {
@@ -713,10 +715,11 @@ describe('scoped storage databases', () => {
         applyScopedMigrations(workspaceDb);
         workspaceDb.sqlite.close();
         recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId });
+        recordWorkspaceOwnerMembership({ coreDb, workspaceId: siblingId, ownerUserId });
+        rmSync(workspaceDbPath(dataRoot, siblingId));
         const sibling = openWorkspaceDb(dataRoot, siblingId);
         initializeUnmigratedScopedDb(sibling);
         sibling.sqlite.close();
-        recordWorkspaceOwnerMembership({ coreDb, workspaceId: siblingId, ownerUserId });
         const registrations = coreDb.sqlite
           .prepare('SELECT * FROM workspace_registry ORDER BY workspace_id')
           .all();
@@ -725,6 +728,8 @@ describe('scoped storage databases', () => {
         const retained = Buffer.from('Keep the existing Workspace evidence.');
         writeFileSync(retainedPath, retained);
         const corruptBytes = Buffer.from('Not a SQLite database; preserve the damaged authority.');
+        rmSync(`${databasePath}-wal`, { force: true });
+        rmSync(`${databasePath}-shm`, { force: true });
         if (fault === 'missing') rmSync(databasePath);
         else writeFileSync(databasePath, corruptBytes);
 

@@ -15,9 +15,9 @@ function worker(overrides: Record<string, unknown> = {}) {
     threadTitle: 'Test ghp_FAKE_a72f',
     agentId: 'agent_codex_host',
     agentName: 'sk-Latn fixture Agent',
-    status: 'busy',
+    participantState: 'claimed',
+    turnOccupied: true,
     recordUpdatedAt: recordedAt,
-    stale: false,
     work: {
       kind: 'goal',
       turnId: 'tu_00000000-0000-721e-b9c7-66142de81c58',
@@ -55,7 +55,8 @@ describe('WorkspaceWorkersResponseSchema', () => {
         worker({
           threadId: 'th_00000000-0000-75a6-bc34-5d61e9d70ab1',
           threadTitle: 'Idle Task',
-          status: 'idle',
+          participantState: 'closing',
+          turnOccupied: false,
           work: { kind: 'none' },
           packageDetails: { kind: 'unavailable' },
           lastUsedModel: { kind: 'restricted' },
@@ -127,7 +128,11 @@ describe('WorkspaceWorkersResponseSchema', () => {
         taskId: 'task_worker',
       }).success
     ).toBe(false);
-    expect(WorkspaceWorkerSchema.safeParse(worker({ status: 'interrupted' })).success).toBe(false);
+    expect(
+      WorkspaceWorkerSchema.safeParse(worker({ participantState: 'interrupted' })).success
+    ).toBe(false);
+    expect(WorkspaceWorkerSchema.safeParse(worker({ status: 'busy' })).success).toBe(false);
+    expect(WorkspaceWorkerSchema.safeParse(worker({ stale: false })).success).toBe(false);
     expect(WorkspaceWorkersResponseSchema.safeParse({ items: [] }).success).toBe(false);
     expect(
       WorkspaceWorkerSchema.safeParse(

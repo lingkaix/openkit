@@ -5,7 +5,7 @@ import type { FsStore } from '../lib/store.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { type CoreSchedulerQueueEntry, schedulerAdmissionInputHash } from '../scheduler-records.js';
 import type { WorkInputRef } from '../storage/control-kernel-port.js';
-import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
+import { borrowAdmittedWorkspaceReadDb, type CoreDb, type WorkspaceDb } from '../storage/db.js';
 import {
   findWorkspaceQueueInputRef,
   readWorkspaceQueueInput,
@@ -39,12 +39,7 @@ function withSchedulerInputReader<Value>(
       throw new Error('Scheduler input requires its admitted Workspace reader.');
     return read(borrowed);
   }
-  const db = openAdmittedWorkspaceReadDb(dataRoot, workspaceId);
-  try {
-    return read(db);
-  } finally {
-    db.sqlite.close();
-  }
+  return read(borrowAdmittedWorkspaceReadDb(dataRoot, workspaceId));
 }
 
 const pendingDeliveryStatements = new WeakMap<

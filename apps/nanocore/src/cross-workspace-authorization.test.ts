@@ -64,6 +64,7 @@ const ROWS: readonly (readonly [string, RowKind] | readonly [string, RowKind, st
   ['provider-subscription.account-use-reset', 'no-scoped-identifier'],
   ['provider-subscription.account-delete', 'no-scoped-identifier'],
   ['provider-subscription.account-status', 'no-scoped-identifier'],
+  ['provider-subscription.login-import', 'no-scoped-identifier'],
   ['provider-subscription.login-start', 'no-scoped-identifier'],
   ['provider-subscription.login-cancel', 'no-scoped-identifier'],
   ['provider-subscription.account-logout', 'no-scoped-identifier'],
@@ -273,6 +274,7 @@ const ROWS: readonly (readonly [string, RowKind] | readonly [string, RowKind, st
   ['approval.respond', 'skipped', 'opaque child fixture is too heavy for slice 1'],
   ['question.answer', 'skipped', 'fixture too heavy for slice 1'],
   ['pending-request.withdraw', 'skipped', 'fixture too heavy for slice 1'],
+  ['agent.start', 'covered'],
   ['agent.health-refresh', 'covered'],
   ['agent.list', 'no-scoped-identifier'],
   ['agent.read', 'no-scoped-identifier'],
@@ -551,6 +553,13 @@ const COVERED_CASES = [
   covered('vault.injection-plan-list', denied, (f) => direct(f)),
   covered('vault.injection-receipt-list', denied, (f) => direct(f)),
   covered('vault.use-list', denied, (f) => direct(f)),
+  covered('agent.start', denied, (f) =>
+    direct(f, {
+      scopeKey: `chat:${f.threadB.id}`,
+      expectedRevision: 1,
+      requestId: requestId(),
+    })
+  ),
   covered('agent.health-refresh', denied, (f) => direct(f)),
   covered('goal.create', denied, (f) =>
     direct(f, { requestId: requestId(), intent: 'Boundary goal' })

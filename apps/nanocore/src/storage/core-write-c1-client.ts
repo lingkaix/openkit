@@ -1894,7 +1894,7 @@ export function bindCoreWriteC1ClientRuntime<
   const settlePostedAttempt = (
     id: number,
     reply?: Extract<ControlWorkerReply, { status: 'ok' }>,
-    error?: ControlStoreWorkerError | PendingRequestCommandError | OperationError,
+    error?: ControlStoreWorkerError | PendingRequestCommandError | OperationError | Error,
     releaseMaterialBytes = true
   ): void => {
     const entry = client.pending.get(id);

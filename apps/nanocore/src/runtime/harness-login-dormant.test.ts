@@ -19,6 +19,7 @@ import {
   createTestGatewayConfig,
 } from '../test-support/agent-environment.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import { transitionTestNativeRuntimeTargetFields } from '../test-support/native-environment.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
@@ -123,10 +124,13 @@ it('keeps the default App Login lifecycle uninstalled, unsupported and unavailab
     await dispatch.readiness(
       physicalConnection,
       Buffer.from(
-        JSON.stringify({
-          physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
-          receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-        })
+        JSON.stringify(
+          testNanoHostReadiness(
+            'hepoch_019af584-0000-7abc-8123-456789abcdef',
+            1,
+            TEST_CREATE_RECEIPT_STORE_ID
+          )
+        )
       ),
       { coreDb, ...target, nativeStorage: (await openAdmittedTestNanoHost(coreDb)).value }
     );

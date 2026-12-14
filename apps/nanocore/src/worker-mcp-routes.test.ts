@@ -1341,23 +1341,49 @@ describe('worker MCP routes', () => {
         entered = resolve;
       });
       let captureCount = 0;
-      const effectRequest = {
-        kind: 'file.export',
-        requestId: 'b'.repeat(64),
-        input: {
-          purpose: 'artifact-submission',
-          submissionRequestId: 'capture-wait',
-          turnId: turn.id,
-          launchId: pkg.scope.launchId,
-          packageSnapshotId: pkg.snapshotId,
-          leaseId: testEntityId('attempt', `lease_${turn.id}`),
-          backendSessionId: testEntityId('sbxi', 'capture_wait'),
-          sandboxId: testEntityId('sbxi', 'capture_wait'),
-          maxByteLength: 1024,
-          presence: 'optional',
-          relativePath: 'report.md',
-          slot: 'output',
-        },
+      const exportSpec = {
+        operation: 'export' as const,
+        incarnationId: testEntityId('sbxi', 'capture_wait'),
+        sandboxId: testEntityId('sbxi', 'capture_wait'),
+        purpose: 'artifact-submission' as const,
+        submissionRequestId: 'capture-wait',
+        turnId: turn.id,
+        launchId: pkg.scope.launchId,
+        packageSnapshotId: pkg.snapshotId,
+        leaseId: testEntityId('attempt', `lease_${turn.id}`),
+        backendSessionId: testEntityId('sbxi', 'capture_wait'),
+        maxByteLength: 1024,
+        presence: 'optional' as const,
+        relativePath: 'report.md',
+        slot: 'output',
+      };
+      const firstObjectId = 'b'.repeat(64);
+      const captureEpoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
+      let syncSeq = 0;
+      let appliedRevision = 0;
+      const syncExchange = async (
+        objects: ReadonlyArray<Record<string, unknown>> = []
+      ): Promise<{ revision: number; objects: ReadonlyArray<{ id: string; want: string }> }> => {
+        syncSeq += 1;
+        const desired = (await dispatch.objectExchange.exchange(
+          physical!,
+          new TextEncoder().encode(
+            JSON.stringify({
+              schemaVersion: 1,
+              session: {
+                physicalEpoch: captureEpoch,
+                connectionGeneration: 1,
+                receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+              },
+              seq: syncSeq,
+              appliedRevision,
+              health: { status: 'healthy', ownerReviewLagMs: 0 },
+              objects,
+            })
+          )
+        )) as { revision: number; objects: ReadonlyArray<{ id: string; want: string }> };
+        appliedRevision = desired.revision;
+        return desired;
       };
       const app = new Hono();
       registerWorkerMcpRoutes({
@@ -1379,7 +1405,13 @@ describe('worker MCP routes', () => {
         fileAdmission,
         captureArtifact: async (input) => {
           captureCount += 1;
-          const result = dispatch.effect({ ...effectRequest, signal: input.signal });
+          const result = dispatch.objectExchange.runTransferObject({
+            objectId: firstObjectId,
+            operation: 'file.export',
+            spec: exportSpec,
+            deliveryDeadlineUnixMs: Date.now() + 300_000,
+            signal: input.signal,
+          });
           entered();
           await result;
           throw new Error('An abandoned capture must never return bytes to publication.');
@@ -1449,8 +1481,11 @@ describe('worker MCP routes', () => {
             throw new Error('Capture was not entered.');
           }),
         ]);
-        expect(await dispatch.poll(physical, 'file.export')).toMatchObject({
-          requestId: effectRequest.requestId,
+        await vi.waitFor(async () => {
+          const desired = await syncExchange();
+          expect(desired.objects).toContainEqual(
+            expect.objectContaining({ id: firstObjectId, want: 'run' })
+          );
         });
         accepted = true;
         closing = getControlStoreWorkerClient()
@@ -1468,11 +1503,15 @@ describe('worker MCP routes', () => {
           await expect(call).rejects.toMatchObject({ data: { code: 'recovery_required' } });
         else await expect(call).rejects.toThrow(/abort/i);
         expect(captureCount).toBe(1);
-        await expect(
-          dispatch.effect({ ...effectRequest, requestId: 'c'.repeat(64) })
-        ).rejects.toMatchObject({ code: 'artifact_capture_busy' });
+        // Wait cancellation never withdraws want (R4): the unresolved transfer object stays open until Host settles it.
+        expect(dispatch.objectExchange.readTransferObjectStatus(firstObjectId)).toMatchObject({
+          objectId: firstObjectId,
+          want: 'run',
+          settledAt: null,
+        });
         const bytes = Buffer.from('# Late result');
-        await dispatch.fileExportResult!(
+        const sha256 = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+        await dispatch.objectExchange.receiveTransferExportBytes(
           physical,
           new Request('http://nanocore.test/file', {
             method: 'POST',
@@ -1480,23 +1519,47 @@ describe('worker MCP routes', () => {
             headers: {
               'content-type': 'application/octet-stream',
               'content-length': String(bytes.length),
-              'x-openkit-request-id': effectRequest.requestId,
+              'x-openkit-object-id': firstObjectId,
+              'x-openkit-request-id': firstObjectId,
               'x-openkit-relative-path': 'report.md',
               'x-openkit-slot': 'output',
               'x-openkit-byte-length': String(bytes.length),
-              'x-openkit-sha256': `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+              'x-openkit-sha256': sha256,
             },
           })
         );
+        await syncExchange([
+          {
+            id: firstObjectId,
+            kind: 'transfer',
+            phase: 'succeeded',
+            attempt: 1,
+            result: { state: 'exported', byteLength: bytes.length, sha256 },
+          },
+        ]);
+        await syncExchange();
         accepted = false;
-        const next = dispatch.effect({ ...effectRequest, requestId: 'c'.repeat(64) });
-        expect(await dispatch.poll(physical, 'file.export')).toMatchObject({
-          requestId: 'c'.repeat(64),
+        const nextObjectId = 'c'.repeat(64);
+        const next = dispatch.objectExchange.runTransferObject({
+          objectId: nextObjectId,
+          operation: 'file.export',
+          spec: exportSpec,
         });
-        await dispatch.result(physical, 'file.export', {
-          requestId: 'c'.repeat(64),
-          state: 'absent',
+        await vi.waitFor(async () => {
+          const desired = await syncExchange();
+          expect(desired.objects).toContainEqual(
+            expect.objectContaining({ id: nextObjectId, want: 'run' })
+          );
         });
+        await syncExchange([
+          {
+            id: nextObjectId,
+            kind: 'transfer',
+            phase: 'succeeded',
+            attempt: 1,
+            result: { state: 'absent' },
+          },
+        ]);
         await expect(next).resolves.toMatchObject({ state: 'absent' });
         expect(store.listArtifacts('ws_00000000-0000-7000-8000-000000000001')).toEqual([]);
         expect(
@@ -1533,10 +1596,15 @@ describe('worker MCP routes', () => {
       } finally {
         vi.useRealTimers();
         if (accepted && physical)
-          await dispatch.result(physical, 'file.export', {
-            requestId: effectRequest.requestId,
-            state: 'absent',
-          });
+          await syncExchange([
+            {
+              id: firstObjectId,
+              kind: 'transfer',
+              phase: 'succeeded',
+              attempt: 1,
+              result: { state: 'absent' },
+            },
+          ]).catch(() => undefined);
         await call?.catch(() => undefined);
         await closing;
         await client.close().catch(() => undefined);
@@ -4925,13 +4993,15 @@ describe('worker MCP routes', () => {
       });
       if (fault === 'revocation') {
         // This Worker makes MCP calls but publishes no Workspace items after revocation.
-        const dispatchEffect = native.sessionDispatch.effect.bind(native.sessionDispatch);
-        vi.spyOn(native.sessionDispatch, 'effect').mockImplementation(
-          async (requestOrConnection, carried) => {
-            const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
+        const runTransfer = native.sessionDispatch.objectExchange.runTransferObject.bind(
+          native.sessionDispatch.objectExchange
+        );
+        vi.spyOn(native.sessionDispatch.objectExchange, 'runTransferObject').mockImplementation(
+          async (request) => {
             if (
-              request.kind === 'file.export' &&
-              String(request.input.relativePath).endsWith('/items.jsonl')
+              request.operation === 'file.export' &&
+              request.spec.operation === 'export' &&
+              request.spec.relativePath.endsWith('/items.jsonl')
             ) {
               const stagingPath = join(mkdtempSync(join(dataRoot, 'peer-')), 'capture');
               fs.writeFileSync(stagingPath, '');
@@ -4941,7 +5011,7 @@ describe('worker MCP routes', () => {
                 sha256: `sha256:${createHash('sha256').digest('hex')}`,
               };
             }
-            return carried ? dispatchEffect(requestOrConnection, carried) : dispatchEffect(request);
+            return runTransfer(request);
           }
         );
       }

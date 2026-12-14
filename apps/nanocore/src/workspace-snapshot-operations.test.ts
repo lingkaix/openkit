@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
-import nodeFs, {
+import {
   chmodSync,
   cpSync,
   existsSync,
@@ -37,7 +37,7 @@ import type {
   ControlWorkerRequest,
   ControlWorkspaceRestorePublication,
 } from './storage/control-store-worker-protocol.js';
-import { openWorkspaceReadDb } from './storage/db.js';
+import { openWorkspaceReadDb, readWorkspaceLifecycleAtRoot } from './storage/db.js';
 import {
   coreDbPath,
   readDataRootLayoutMarker,
@@ -46,10 +46,7 @@ import {
 } from './storage/fs-layout.js';
 import * as captureProtection from './storage/workspace-capture-protection.js';
 import { nativeProductScope, readNativeProduct } from './storage/workspace-file-records.js';
-import {
-  readWorkspaceLifecycle,
-  readWorkspaceLifecycleReceipt,
-} from './storage/workspace-lifecycle.js';
+import { readWorkspaceLifecycleReceipt } from './storage/workspace-lifecycle.js';
 import { runWorkspaceRecoveryCli } from './storage/workspace-recovery-cli.js';
 import { readRecoveryExecution } from './storage/workspace-recovery-journal.js';
 import {
@@ -1199,7 +1196,7 @@ describe('C-a composed snapshot App API', () => {
     }
   }, 120_000);
 
-  it('convergence_d3_b1_workspace_restore: a MOVE capture on an active Workspace refuses before exclusion', async () => {
+  it('refuses a MOVE capture on an active Workspace before exclusion', async () => {
     const f = await fixture();
     try {
       const backupId = allocateEntityId('wsbak');
@@ -1209,10 +1206,9 @@ describe('C-a composed snapshot App API', () => {
         purpose: 'move',
       });
       const body = await captured.text();
-      expect(captured.status, body).toBe(501);
+      expect(captured.status, body).toBe(409);
       expect(ApiErrorSchema.parse(JSON.parse(body))).toMatchObject({
-        code: 'convergence_removed',
-        details: { mechanism: 'B-1' },
+        code: 'workspace-unavailable',
       });
       const generation = join(f.dataRoot, 'server/backups/workspaces', workspaceId, backupId);
       expect(existsSync(generation)).toBe(false);
@@ -1297,7 +1293,7 @@ describe('C-a composed snapshot App API', () => {
       roots.push(targetRoot);
       const targetCore = createTestCoreDb(targetRoot);
       const targetOwnerId = ensureLocalUser(targetCore);
-      targetCore.sqlite.close();
+      closeTestCoreDb(targetCore);
       expect(readDataRootLayoutMarker(targetRoot).deploymentId).not.toBe(
         readDataRootLayoutMarker(f.dataRoot).deploymentId
       );
@@ -1388,7 +1384,7 @@ describe('C-a composed snapshot App API', () => {
       // Zero effects: no revision and no moved-out marker, no Audit, the sealed execution
       // is not consumed, the lifecycle stays Archived, and the seal bytes are untouched.
       expect(readNativeProduct(scope, 'workspace', workspaceId)).toEqual(before);
-      expect(readWorkspaceLifecycle(restartedCore.sqlite, workspaceId)?.state).toBe('archived');
+      expect(readWorkspaceLifecycleAtRoot(f.dataRoot, workspaceId)?.state).toBe('archived');
       expect(
         readWorkspaceLifecycleReceipt(
           { coreDb: restartedCore, workspaceId },

@@ -83,10 +83,44 @@ function isWorkspaceOnlySharingCommand(command: ControlCoreSharing['command']): 
   );
 }
 
+/** Derives the Workspace-owned receipt scope for Workspace DB idempotency_requests rows. */
+function workspaceSharingReceiptScope(
+  workspaceId: string,
+  actorId: string,
+  input: WorkspaceOnlySharing | Extract<ControlCoreSharing, { command: 'workspace.access.recover' }>
+): Record<string, string> {
+  return {
+    workspaceId,
+    actorId,
+    ...('invitationId' in input ? { targetInvitationId: input.invitationId } : {}),
+    ...('memberUserId' in input ? { targetUserId: input.memberUserId } : {}),
+  };
+}
+
+/** Builds the Workspace-owned receipt payload stored inside the Workspace database. */
+function buildWorkspaceSharingReceipt(
+  workspaceId: string,
+  actorId: string,
+  input: WorkspaceOnlySharing | Extract<ControlCoreSharing, { command: 'workspace.access.recover' }>
+) {
+  const scope = workspaceSharingReceiptScope(workspaceId, actorId, input);
+  return {
+    key: commandRequestKey(input.command, input.receipt.requestId, scope),
+    command: input.receipt.command,
+    requestId: input.receipt.requestId,
+    scopeJson: JSON.stringify(scope),
+    inputHash: input.receipt.inputHash,
+    responseKind: input.receipt.responseKind,
+    createdAt: input.receipt.createdAt,
+    expiresAt: input.receipt.expiresAt,
+  };
+}
+
 function readPriorWorkspaceSharingReceipt(
   db: CoreDb,
   input: WorkspaceOnlySharing | Extract<ControlCoreSharing, { command: 'workspace.access.recover' }>
 ): {
+  readonly workspaceId: string;
   readonly command: string;
   readonly requestId: string;
   readonly scope: Record<string, string>;
@@ -101,15 +135,22 @@ function readPriorWorkspaceSharingReceipt(
   if (!targetWorkspaceId) return null;
   const lifecycle = readWorkspaceLifecycle(db.sqlite, targetWorkspaceId);
   if (!lifecycle || lifecycle.generation === null) return null;
+  const expectedWorkspaceScope = workspaceSharingReceiptScope(
+    targetWorkspaceId,
+    input.actor.userId,
+    input
+  );
+  const key = commandRequestKey(input.command, input.receipt.requestId, expectedWorkspaceScope);
   const row = readWorkspaceCommandReceiptInWorker(
     db.dataRoot,
     targetWorkspaceId,
     lifecycle.generation,
-    input.receipt.key,
+    key,
     input.receipt.createdAt
   );
   if (!row) return null;
   return {
+    workspaceId: targetWorkspaceId,
     command: row.command_name,
     requestId: row.request_id,
     scope: JSON.parse(row.scope_json) as Record<string, string>,
@@ -404,7 +445,10 @@ export function applyControlCoreSharing(
       invitations: [...snapshot.invitations],
     });
     if (input.mode === 'workspace' && input.targetWorkspaceId) {
-      const lifecycle = readWorkspaceLifecycle(db.sqlite, input.targetWorkspaceId);
+      const registry = getWorkspaceRegistryFact(db, input.targetWorkspaceId);
+      const lifecycle = registry
+        ? readWorkspaceLifecycle(db.sqlite, input.targetWorkspaceId)
+        : undefined;
       const snapshot =
         lifecycle &&
         (lifecycle.state === 'active' ||
@@ -586,10 +630,14 @@ export function applyControlCoreSharing(
     return denied();
   if (prior) {
     if (prior.inputHash !== receipt.inputHash) throw new IdempotencyKeyConflictError();
+    const expectedPriorScope =
+      isWorkspaceOnlySharingCommand(command) && 'workspaceId' in prior
+        ? workspaceSharingReceiptScope(prior.workspaceId, actorId, input as WorkspaceOnlySharing)
+        : expectedScope;
     if (
       prior.command !== command ||
       prior.requestId !== receipt.requestId ||
-      !isDeepStrictEqual(prior.scope, expectedScope) ||
+      !isDeepStrictEqual(prior.scope, expectedPriorScope) ||
       prior.response.kind !== expectedKind
     )
       return recovery();
@@ -622,16 +670,12 @@ export function applyControlCoreSharing(
       'membership.manage',
       true
     );
-  const workspaceReceipt = {
-    key: receipt.key,
-    command: receipt.command,
-    requestId: receipt.requestId,
-    scopeJson: JSON.stringify(expectedScope),
-    inputHash: receipt.inputHash,
-    responseKind: receipt.responseKind,
-    createdAt: receipt.createdAt,
-    expiresAt: receipt.expiresAt,
-  };
+  const workspaceReceiptFor = (
+    workspaceId: string,
+    workspaceInput:
+      | WorkspaceOnlySharing
+      | Extract<ControlCoreSharing, { command: 'workspace.access.recover' }>
+  ) => buildWorkspaceSharingReceipt(workspaceId, actorId, workspaceInput);
   let result: Exclude<
     ControlCoreSharingResult,
     { kind: 'user' | 'retirement' | 'membership-snapshots' | 'membership-reconciled' }
@@ -645,7 +689,7 @@ export function applyControlCoreSharing(
         authorization: authorization(input.workspaceId),
         workspaceId: input.workspaceId,
         inviteeEmail: input.request.inviteeEmail,
-        workspaceReceipt,
+        workspaceReceipt: workspaceReceiptFor(input.workspaceId, input),
       });
       if (created.kind !== 'created') return domainFailure(created);
       const invitation = created.invitation;
@@ -697,7 +741,7 @@ export function applyControlCoreSharing(
           workspaceId: current.workspaceId,
           inviteeUserId: current.inviteeUserId,
           expectedRevision: input.request.expectedRevision,
-          workspaceReceipt,
+          workspaceReceipt: workspaceReceiptFor(current.workspaceId, input),
         });
       } else if (command === 'workspace.invitation.decline')
         transitioned = declineWorkspaceInvitation({
@@ -706,7 +750,7 @@ export function applyControlCoreSharing(
           workspaceId: current.workspaceId,
           inviteeUserId: current.inviteeUserId,
           expectedRevision: input.request.expectedRevision,
-          workspaceReceipt,
+          workspaceReceipt: workspaceReceiptFor(current.workspaceId, input),
         });
       else
         transitioned = revokeWorkspaceInvitation({
@@ -716,7 +760,7 @@ export function applyControlCoreSharing(
           actorUserId: actorId,
           authorization: authorization(input.workspaceId),
           expectedRevision: input.request.expectedRevision,
-          workspaceReceipt,
+          workspaceReceipt: workspaceReceiptFor(input.workspaceId, input),
         });
       if (
         transitioned.kind !== 'accepted' &&
@@ -753,7 +797,7 @@ export function applyControlCoreSharing(
               workspaceId: input.workspaceId,
               memberUserId: input.memberUserId,
               expectedRevision: input.request.expectedRevision,
-              workspaceReceipt,
+              workspaceReceipt: workspaceReceiptFor(input.workspaceId, input),
             })
           : removeWorkspaceMember({
               coreDb: db,
@@ -762,7 +806,7 @@ export function applyControlCoreSharing(
               actorUserId: actorId,
               authorization: authorization(input.workspaceId),
               expectedRevision: input.request.expectedRevision,
-              workspaceReceipt,
+              workspaceReceipt: workspaceReceiptFor(input.workspaceId, input),
             });
       if (changed.kind !== 'removed') return domainFailure(changed);
       result = { kind: 'member', value: changed.member };
@@ -822,7 +866,10 @@ export function applyControlCoreSharing(
         if (
           stage.command !== command ||
           stage.requestId !== receipt.requestId ||
-          !isDeepStrictEqual(stage.scope, expectedScope) ||
+          !isDeepStrictEqual(
+            stage.scope,
+            workspaceSharingReceiptScope(input.workspaceId, actorId, input)
+          ) ||
           stage.response.kind !== 'workspace_recovery_admission' ||
           stage.response.id !== actorId ||
           member?.status !== 'active' ||
@@ -836,7 +883,7 @@ export function applyControlCoreSharing(
         administratorUserId: actorId,
         action: input.request.action,
         expectedRegistryRevision: input.request.expectedRegistryRevision,
-        workspaceReceipt,
+        workspaceReceipt: workspaceReceiptFor(input.workspaceId, input),
         membershipAdmitted: stage !== null,
       });
       if (changed.kind !== 'recovered' && changed.kind !== 'unchanged')

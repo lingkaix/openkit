@@ -720,11 +720,13 @@ it.each([
             turn: {
               id: launch.turnId,
               threadId: launch.threadId,
-              launchId: launch.launchId,
               status: 'interrupted',
             },
           },
         });
+        expect(store.getTurnLineage(store.getTurnById(launch.turnId))?.launchId).toBe(
+          launch.launchId
+        );
       }
       const admittedTurn = store.listThreadTurns(ws.id, linked.tasks[0]!.threadId)[0]!;
       expect(linked.tasks[0]!.admittedAt).toBe(admittedTurn.startedAt);

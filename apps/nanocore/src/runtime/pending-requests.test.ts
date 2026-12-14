@@ -2105,10 +2105,10 @@ describe('pending requests', () => {
           // Startup holds the Workspace whose own scan failed; its outcome waits for the next Boot.
           expect(deliveryLogs).toEqual([]);
           expect(readPendingRequest(db.sqlite, input.requestId)?.delivery).toBe('frozen');
-          // The held Workspace refuses product reads; its retained row shows the Turn still pending.
+          // The held Workspace refuses product reads; its retained row shows the Turn still Queued.
           expect(
             db.sqlite.prepare('SELECT status FROM control_turns WHERE id=?').get(outcomeTurnId)
-          ).toEqual({ status: 'pending' });
+          ).toEqual({ status: 'Queued' });
           expect(terminal.mock.calls.some((call) => call[2] === outcomeTurnId)).toBe(false);
           expect(
             isScopeAdmitted(dataRoot, 'workspace', 'ws_00000000-0000-7000-8000-000000000001')

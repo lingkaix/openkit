@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { type AuditEvent, compareCodeUnits, type WorkspaceRecordSchema } from '@openkit/protocol';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import {
-  listServerAuditEvents,
   listWorkspaceAuditEvents,
   recordServerAuditEvent,
   recordWorkspaceAuditEvent,
@@ -259,7 +258,10 @@ describe('audit.workspace-list pagination', () => {
       prompt: 'Inspect audit history.',
       intervalSeconds: 60,
     });
-    const recurring = listServerAuditEvents(fixture.coreDb).find(
+    const recurring = listWorkspaceAuditEvents(
+      fixture.workspaceDbs.get(fixture.workspace.id)!,
+      fixture.workspace.id
+    ).find(
       (event) => event.action === 'recurring.schedule.create' && event.resource === schedule.id
     );
     expect(recurring).toBeDefined();

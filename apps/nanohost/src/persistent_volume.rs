@@ -3892,9 +3892,10 @@ pub(crate) mod tests {
 
         let tomb = store.purging_path("storage-hp28");
         fs::rename(&association, &tomb).unwrap();
-        assert!(crate::nanocore_session::clear_lost_effect_result(
-            crate::epoch_coordinator::RuntimeEffectKind::PurgeStorage
-        ));
+        // A lost inventory cannot authorize completion. Reopen the actual
+        // store while the purge tomb is present and consult the owner again.
+        drop(store);
+        let mut store = test_store(&root);
         let fenced = store.inspect("storage-hp28", 6);
         assert_eq!(fenced["state"], "unknown");
         assert!(path_exists_nofollow(&tomb));

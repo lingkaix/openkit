@@ -2,10 +2,11 @@ import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
 import { and, eq } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { z } from 'zod';
 import { readGoalState } from '../runtime/goal-native.js';
 import { getWorkspaceProductReadHandle } from './control-store-product-records.js';
 import type { WorkspaceDb } from './lifecycle-commit-p03.js';
-import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
+import { readDurableOriginalCommitByKey, readSingleFileSnapshot } from './lifecycle-commit-p03.js';
 import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';
 import { controlThreads, controlTurns } from './schema/work-product.js';
 import { readOriginalTurnRun, readTurnSandboxRun } from './turn-launch-records.js';
@@ -28,42 +29,100 @@ function resumeProofSqlite(
   return source;
 }
 
-/** Reads the reference selection and revisions to reserve for the existing Queued Turn. */
-export function readQueuedSandboxTurn(
+/** SQLite-verifiable slice of the frozen Thread continuity basis passed by value to T1 (J3). */
+export const FrozenThreadContinuityBasisSchema = z.strictObject({
+  harnessKind: z.string().min(1).nullable(),
+  currentRun: z.string().min(1).nullable(),
+  reportingRunId: z.string().min(1).nullable(),
+  sourceLaunchId: z.string().min(1).nullable(),
+  packageSnapshotId: z.string().min(1).nullable(),
+  sessionRef: z.string().min(1).nullable(),
+  nativeHandleDigest: z.string().min(1).nullable(),
+  retainedStorage: z
+    .strictObject({
+      storageRef: z.string().min(1),
+      workSlotRef: z.string().min(1),
+      attachmentGeneration: z.number().int().positive(),
+    })
+    .nullable(),
+});
+
+export type FrozenThreadContinuityBasis = z.infer<typeof FrozenThreadContinuityBasisSchema>;
+
+/** Validates required mutable binding fields and refuses missing pointers when currentRun has a committed report. */
+export function assertThreadBindingConsistency(
   sqlite: Database.Database,
-  address: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string }
+  binding: ThreadBindingFact
+): void {
+  if (typeof binding.harnessKind !== 'string' || !binding.harnessKind) {
+    throw new Error('The Thread binding has an invalid harnessKind.');
+  }
+  if (binding.sessionRef === null) {
+    if (binding.priorRunReport != null) {
+      throw new Error('The Thread binding has a priorRunReport without a sessionRef.');
+    }
+    if (typeof binding.currentRun === 'string' && binding.currentRun.length > 0) {
+      const committed = readDurableOriginalCommitByKey(
+        sqlite,
+        `turn-session-report:${binding.currentRun}`
+      );
+      if (
+        committed?.ownerModule === 'History' &&
+        committed.objectName === 'Turn' &&
+        committed.committedState === 'SessionReported'
+      ) {
+        throw new Error(
+          'The Thread binding lost its sessionRef and priorRunReport for a committed session report.'
+        );
+      }
+    }
+  }
+}
+
+/** Reads the reference selection and revisions to reserve for the existing Queued Turn. */
+export function readQueuedSandboxTurn<T = undefined>(
+  sqlite: Database.Database,
+  address: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string },
+  observe?: () => T
 ) {
-  const db = drizzle(sqlite);
-  const turn = db
-    .select({ revision: controlTurns.revision })
-    .from(controlTurns)
-    .where(
-      and(
-        eq(controlTurns.id, address.turnId),
-        eq(controlTurns.threadId, address.threadId),
-        eq(controlTurns.status, 'Queued')
+  const read = () => {
+    const observed = observe?.();
+    const db = drizzle(sqlite);
+    const turn = db
+      .select({ revision: controlTurns.revision })
+      .from(controlTurns)
+      .where(
+        and(
+          eq(controlTurns.id, address.turnId),
+          eq(controlTurns.threadId, address.threadId),
+          eq(controlTurns.status, 'Queued')
+        )
       )
-    )
-    .get();
-  const thread = db
-    .select()
-    .from(controlThreads)
-    .where(
-      and(
-        eq(controlThreads.id, address.threadId),
-        eq(controlThreads.workspaceId, address.workspaceId)
+      .get();
+    const thread = db
+      .select()
+      .from(controlThreads)
+      .where(
+        and(
+          eq(controlThreads.id, address.threadId),
+          eq(controlThreads.workspaceId, address.workspaceId)
+        )
       )
-    )
-    .get();
-  if (!turn || !thread) return null;
-  const binding = parseRecordObject(thread.recordJson).threadBinding as
-    | ThreadBindingFact
-    | undefined;
-  return {
-    requestedSession: binding?.sessionRef ?? null,
-    expectedThreadRevision: thread.revision,
-    expectedTurnRevision: turn.revision,
+      .get();
+    if (!turn || !thread) return null;
+    const binding = parseRecordObject(thread.recordJson).threadBinding as
+      | ThreadBindingFact
+      | undefined;
+    if (binding) assertThreadBindingConsistency(sqlite, binding);
+    return {
+      requestedSession: binding?.sessionRef ?? null,
+      sourceReportRunId: binding?.priorRunReport?.runId ?? null,
+      expectedThreadRevision: thread.revision,
+      expectedTurnRevision: turn.revision,
+      ...(observe ? { observed: observed as T } : {}),
+    };
   };
+  return observe ? readSingleFileSnapshot(sqlite, read) : read();
 }
 
 /** Uses the Turn reader already admitted before dispatch. */
@@ -79,26 +138,15 @@ export function readPublishedTurnRun(
   return readTurnSandboxRun(handle.sqlite, address);
 }
 
-/** Read the immutable report even when a later T1 is still waiting for its first digest. */
-export function readThreadResumeProof(
+/** Reads one exact immutable session report by run ID without reading the mutable Thread binding. */
+export function readThreadResumeProofByRunId(
   source: Database.Database | WorkspaceDb,
   workspaceId: string,
-  threadId: string
+  threadId: string,
+  runId: string
 ) {
   const sqlite = resumeProofSqlite(source, workspaceId);
-  const thread = drizzle(sqlite)
-    .select({ recordJson: controlThreads.recordJson })
-    .from(controlThreads)
-    .where(and(eq(controlThreads.id, threadId), eq(controlThreads.workspaceId, workspaceId)))
-    .get();
-  if (!thread) throw new Error('Resume requires the admitted Thread.');
-  const binding = parseRecordObject(thread.recordJson).threadBinding as
-    | ThreadBindingFact
-    | undefined;
-  if (!binding || binding.sessionRef === null) return null;
-  const runId = binding.priorRunReport?.runId;
-  if (!binding.currentRun || !runId || !/^sha256:[0-9a-f]{64}$/.test(binding.sessionRef))
-    throw new Error('The Thread has no matching session report.');
+  if (!runId) throw new Error('The Thread has no matching session report.');
   const original = readDurableOriginalCommitByKey(sqlite, `turn-session-report:${runId}`);
   if (
     original?.ownerModule !== 'History' ||
@@ -119,9 +167,9 @@ export function readThreadResumeProof(
   if (
     report.turnId !== turnId ||
     report.runId !== runId ||
-    report.harnessKind !== binding.harnessKind ||
-    reservation.harnessKind !== binding.harnessKind ||
-    report.sessionRef !== binding.sessionRef ||
+    typeof report.sessionRef !== 'string' ||
+    !/^sha256:[0-9a-f]{64}$/.test(report.sessionRef) ||
+    report.harnessKind !== reservation.harnessKind ||
     report.participantId !== participantId ||
     report.dbGeneration !== reservation.dbGeneration ||
     report.incarnationId !== reservation.incarnationId ||
@@ -132,11 +180,185 @@ export function readThreadResumeProof(
   )
     throw new Error('The Thread session disagrees with the reporting launch.');
   return {
-    harnessKind: binding.harnessKind,
+    harnessKind: reservation.harnessKind,
     turnId,
     ...launch,
     runId,
-    nativeHandleDigest: binding.sessionRef.slice(7),
+    sessionRef: report.sessionRef,
+    nativeHandleDigest: report.sessionRef.slice(7),
+    participantId,
+    incarnationId: reservation.incarnationId,
+    harnessInstanceId: reservation.harnessInstanceId,
+    bindingId: reservation.bindingId,
+  };
+}
+
+/** Read the immutable report even when a later T1 is still waiting for its first digest. */
+export function readThreadResumeProof(
+  source: Database.Database | WorkspaceDb,
+  workspaceId: string,
+  threadId: string
+) {
+  const sqlite = resumeProofSqlite(source, workspaceId);
+  const thread = drizzle(sqlite)
+    .select({ recordJson: controlThreads.recordJson })
+    .from(controlThreads)
+    .where(and(eq(controlThreads.id, threadId), eq(controlThreads.workspaceId, workspaceId)))
+    .get();
+  if (!thread) throw new Error('Resume requires the admitted Thread.');
+  const binding = parseRecordObject(thread.recordJson).threadBinding as
+    | ThreadBindingFact
+    | undefined;
+  if (!binding) return null;
+  assertThreadBindingConsistency(sqlite, binding);
+  if (binding.sessionRef === null) {
+    return null;
+  }
+  const runId = binding.priorRunReport?.runId;
+  if (!binding.currentRun || !runId || !/^sha256:[0-9a-f]{64}$/.test(binding.sessionRef))
+    throw new Error('The Thread has no matching session report.');
+  const proof = readThreadResumeProofByRunId(sqlite, workspaceId, threadId, runId);
+  if (proof.harnessKind !== binding.harnessKind || proof.sessionRef !== binding.sessionRef) {
+    throw new Error('The Thread session disagrees with the reporting launch.');
+  }
+  return proof;
+}
+
+/** Reads the current Thread binding and verified resume proof in one SQLite snapshot. */
+export function readThreadContinuitySnapshot(
+  source: Database.Database | WorkspaceDb,
+  workspaceId: string,
+  threadId: string
+) {
+  const sqlite = resumeProofSqlite(source, workspaceId);
+  return readSingleFileSnapshot(sqlite, () => {
+    const thread = drizzle(sqlite)
+      .select({ revision: controlThreads.revision, recordJson: controlThreads.recordJson })
+      .from(controlThreads)
+      .where(and(eq(controlThreads.id, threadId), eq(controlThreads.workspaceId, workspaceId)))
+      .get();
+    if (!thread) throw new Error('Resume requires the admitted Thread.');
+    const binding = parseRecordObject(thread.recordJson).threadBinding as
+      | ThreadBindingFact
+      | undefined;
+    const proof = readThreadResumeProof(sqlite, workspaceId, threadId);
+    return {
+      threadRevision: thread.revision,
+      binding: binding ?? null,
+      proof,
+    };
+  });
+}
+
+/** Verifies the frozen Thread continuity basis by value inside the T1 transaction without re-selecting mode. */
+export function assertFrozenThreadContinuityBasisInTransaction(
+  sqlite: Database.Database,
+  workspaceId: string,
+  threadId: string,
+  expected: FrozenThreadContinuityBasis
+): void {
+  const { binding, proof } = readThreadContinuitySnapshot(sqlite, workspaceId, threadId);
+  const current: FrozenThreadContinuityBasis = {
+    harnessKind: proof?.harnessKind ?? binding?.harnessKind ?? null,
+    currentRun: binding?.currentRun ?? null,
+    reportingRunId: proof?.runId ?? null,
+    sourceLaunchId: proof?.launchId ?? null,
+    packageSnapshotId: proof?.packageSnapshotId ?? null,
+    sessionRef: proof?.sessionRef ?? null,
+    nativeHandleDigest: proof?.nativeHandleDigest ?? null,
+    retainedStorage: proof?.retainedStorage ?? null,
+  };
+  if (!isDeepStrictEqual(current, expected)) {
+    throw new Error('G1: frozen Thread continuity basis changed before T1 admission.');
+  }
+}
+
+/** Rebuilds the exact session.open/session.inspect selection strictly from durable facts, never mutable Thread pointers. */
+export function reconstructDurableHarnessSessionSelection(
+  source: Database.Database | WorkspaceDb,
+  reservation: SandboxTurnAdmission
+):
+  | {
+      readonly kind: 'join';
+      readonly operation: 'session.open';
+      readonly resume: null;
+      readonly source: null;
+    }
+  | {
+      readonly kind: 'join';
+      readonly operation: 'session.open';
+      readonly resume: { readonly locator: string; readonly digest: string };
+      readonly source: ReturnType<typeof readThreadResumeProofByRunId>;
+    }
+  | {
+      readonly kind: 'bind';
+      readonly operation: 'session.inspect';
+      readonly resume: null;
+      readonly source: ReturnType<typeof readThreadResumeProofByRunId>;
+    } {
+  const sqlite = resumeProofSqlite(source, reservation.workspaceId);
+  if (reservation.kind === 'bind') {
+    if (reservation.requestedSession === null || reservation.sourceReportRunId === null) {
+      throw new Error('Participant BIND reservation lacks durable source report evidence.');
+    }
+    const proof = readThreadResumeProofByRunId(
+      sqlite,
+      reservation.workspaceId,
+      reservation.threadId,
+      reservation.sourceReportRunId
+    );
+    if (
+      proof.sessionRef !== reservation.requestedSession ||
+      proof.harnessKind !== reservation.harnessKind ||
+      proof.incarnationId !== reservation.incarnationId ||
+      proof.harnessInstanceId !== reservation.harnessInstanceId ||
+      proof.bindingId !== reservation.bindingId
+    ) {
+      throw new Error('Participant BIND reservation disagrees with its durable source report.');
+    }
+    return {
+      kind: 'bind',
+      operation: 'session.inspect',
+      resume: null,
+      source: proof,
+    };
+  }
+  if (reservation.requestedSession === null) {
+    if (reservation.sourceReportRunId !== null) {
+      readThreadResumeProofByRunId(
+        sqlite,
+        reservation.workspaceId,
+        reservation.threadId,
+        reservation.sourceReportRunId
+      );
+    }
+    return {
+      kind: 'join',
+      operation: 'session.open',
+      resume: null,
+      source: null,
+    };
+  }
+  if (reservation.sourceReportRunId === null) {
+    throw new Error('Participant resume reservation lacks its durable source report run.');
+  }
+  const proof = readThreadResumeProofByRunId(
+    sqlite,
+    reservation.workspaceId,
+    reservation.threadId,
+    reservation.sourceReportRunId
+  );
+  if (
+    proof.sessionRef !== reservation.requestedSession ||
+    proof.harnessKind !== reservation.harnessKind
+  ) {
+    throw new Error('Participant resume reservation disagrees with its durable source report.');
+  }
+  return {
+    kind: 'join',
+    operation: 'session.open',
+    resume: { locator: proof.launchId, digest: proof.nativeHandleDigest },
+    source: proof,
   };
 }
 

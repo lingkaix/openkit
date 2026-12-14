@@ -118,7 +118,7 @@ function exportUsage(root: string) {
 /** Observes the genuine selected Main SQLite instances without throwing policy assertions into HTTP. */
 function observeExportDownloadReader(path: string) {
   const prepare = Database.prototype.prepare;
-  const close = Database.prototype.close;
+  const restoreClosers: Array<() => void> = [];
   const exec = Database.prototype.exec;
   const readers = new Map<Database.Database, { readonly: boolean; queryOnly: unknown }>();
   const businessReaders = new Set<Database.Database>();
@@ -138,7 +138,15 @@ function observeExportDownloadReader(path: string) {
   ) {
     if (!inside && this.name === path) {
       // The physical flag is intrinsic. Supported-ledger preflight precedes ready query policy.
-      if (!readers.has(this)) readers.set(this, { readonly: this.readonly, queryOnly: undefined });
+      if (!readers.has(this)) {
+        readers.set(this, { readonly: this.readonly, queryOnly: undefined });
+        // A cached reader may already have bound its own close before the download.
+        const close = this.close.bind(this);
+        const closing = vi
+          .spyOn(this, 'close')
+          .mockImplementation(() => observeClose.call(this, close));
+        restoreClosers.push(() => closing.mockRestore());
+      }
       if (
         /\bFROM\s+capability_calls\s+call\b/i.test(sql) &&
         /\bJOIN\s+usage_records\s+usage\b/i.test(sql)
@@ -154,10 +162,7 @@ function observeExportDownloadReader(path: string) {
     }
     return prepare.call(this, sql);
   });
-  const closing = vi.spyOn(Database.prototype, 'close').mockImplementation(function (
-    this: Database.Database
-  ) {
-    if (this.name !== path) return close.call(this);
+  function observeClose(this: Database.Database, close: () => Database.Database) {
     const row = {
       reader: this,
       readonly: this.readonly,
@@ -202,19 +207,27 @@ function observeExportDownloadReader(path: string) {
       inside = false;
     }
     try {
-      return close.call(this);
+      return close();
     } finally {
       row.closed = !this.open;
       closed.push(row);
     }
-  });
+  }
   return {
     readers,
     businessReaders,
     closed,
+    finishDownload() {
+      // Stop collecting readers, but observe their actual closes through client shutdown.
+      prepared.mockRestore();
+      for (const [reader, ready] of readers) {
+        if (reader.open && ready.queryOnly === undefined)
+          ready.queryOnly = reader.pragma('query_only', { simple: true });
+      }
+    },
     restore() {
       prepared.mockRestore();
-      closing.mockRestore();
+      for (const restore of restoreClosers) restore();
     },
   };
 }
@@ -922,7 +935,7 @@ describe('Workspace JSON transfer cutover', () => {
       expect(zstdDecompressSync(Buffer.from(await downloaded.arrayBuffer()))).toEqual(
         Buffer.concat(chunks)
       );
-      observed.restore();
+      observed.finishDownload();
       expect(exportUsage(f.root)).toEqual(usage);
       for (const [name, bytes] of originalFiles)
         expect(readFileSync(join(exportRoot, name))).toEqual(bytes);

@@ -4041,7 +4041,7 @@ export function createConversationService({
           );
         } else if (acceptedTarget.kind === 'running-worker') {
           const session = listResidentWorkers(coreDb!, workspaceId)
-            .filter((row) => row.occupied && row.state === 'claimed')
+            .filter((row) => !row.occupied && row.state === 'claimed')
             .find(
               (candidate) =>
                 candidate.threadId &&
@@ -5607,6 +5607,7 @@ export function createConversationService({
                         taskDb.sqlite.close();
                       }
                       admit(created);
+                      await publication;
                     },
                   });
                   return { workerSessionId: store.getTurnLineage(worker)?.launchId ?? null };

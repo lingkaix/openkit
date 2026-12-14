@@ -10,6 +10,7 @@ import { spawnSync } from 'node:child_process';
 import {
   copyFileSync,
   cpSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -42,6 +43,11 @@ function workspace(file, contents) {
   for (const name of ['lefthook.yml', 'package.json', 'biome.json'])
     copyFileSync(join(root, name), join(box, name));
   cpSync(join(root, 'scripts'), join(box, 'scripts'), { recursive: true });
+  mkdirSync(join(box, 'apps/nanocore/src/knowledge'), { recursive: true });
+  copyFileSync(
+    join(root, 'apps/nanocore/src/knowledge/credential-patterns.mjs'),
+    join(box, 'apps/nanocore/src/knowledge/credential-patterns.mjs')
+  );
   symlinkSync(join(root, 'node_modules'), join(box, 'node_modules'), 'dir');
   writeFileSync(join(box, file), contents);
   const git = (...args) => spawnSync('git', args, { cwd: box, encoding: 'utf8' });

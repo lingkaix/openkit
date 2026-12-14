@@ -2301,7 +2301,10 @@ export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
         .strict(),
     })
     .strict(),
-  z.strictObject({ kind: z.literal('supply-repair'), record: z.strictObject({}) }),
+  z.strictObject({
+    kind: z.literal('supply-repair'),
+    record: z.strictObject({ excludedWorkspaceIds: z.array(z.string()).optional() }),
+  }),
   z
     .object({
       kind: z.literal('grant-revoke'),
@@ -2531,7 +2534,7 @@ export interface ControlVaultMainInputMap {
   >;
   'reference-rebind': RebindWorkspaceVaultReferenceInput & PublicMutationAuthorityInput;
   'grant-create': CreateVaultGrantInput & ServerMcpAuthorityInput & PublicMutationAuthorityInput;
-  'supply-repair': Record<string, never>;
+  'supply-repair': { readonly excludedWorkspaceIds?: readonly string[] };
   'grant-revoke': RevokeVaultGrantInput & ServerMcpAuthorityInput & PublicMutationAuthorityInput;
   'grant-narrow': {
     readonly grantId: string;

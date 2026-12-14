@@ -86,19 +86,31 @@ export async function considerGoal(
   const actor: Actor = goalActor(goal);
   if (!mayAdmit(actor)) return null;
   // Ordinary admission owns its Pending Request freeze; do not hold a second SQL writer around it.
-  const turn = await store.createTurn(
-    goal.workspaceId,
-    goal.threadId,
-    'Consider current Goal records',
-    { kind: 'user', id: actor.userId },
-    undefined,
-    {
-      turnId: allocateEntityId('tu'),
-      executorKind: 'coordinator',
-      agentId: 'goal-coordinator',
-      agentAdmission: { threadId: goal.threadId, scopeKind: 'goal', scopeRef: goal.goalId },
-    }
-  );
+  let turn: Awaited<ReturnType<FsStore['createTurn']>>;
+  try {
+    turn = await store.createTurn(
+      goal.workspaceId,
+      goal.threadId,
+      'Consider current Goal records',
+      { kind: 'user', id: actor.userId },
+      undefined,
+      {
+        turnId: allocateEntityId('tu'),
+        executorKind: 'coordinator',
+        agentId: 'goal-coordinator',
+        agentAdmission: { threadId: goal.threadId, scopeKind: 'goal', scopeRef: goal.goalId },
+      }
+    );
+  } catch (error) {
+    if (
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      (error as { readonly code?: unknown }).code === 'thread_busy'
+    )
+      return null;
+    throw error;
+  }
   await recordGoalConsideredRevision(db, goal, turn.id);
   return turn;
 }
@@ -1047,15 +1059,17 @@ export function createGoalCoordinator(options: GoalCoordinatorOptions) {
   }
   return {
     wake: (workspaceId: string, goalId: string) =>
-      client.runOperation(async () => {
-        const db = options.openWorkspace(workspaceId);
-        try {
-          await deliverTaskRetirements(db);
-        } finally {
-          db.sqlite.close();
-        }
-        await wake(workspaceId, goalId);
-      }),
+      client
+        .runOperation(async () => {
+          const db = options.openWorkspace(workspaceId);
+          try {
+            await deliverTaskRetirements(db);
+          } finally {
+            db.sqlite.close();
+          }
+          await wake(workspaceId, goalId);
+        })
+        .catch(reportBackgroundFailure),
     terminal: (turn: ReturnType<FsStore['getTurnById']>) =>
       client.runOperation(() => terminal(turn)).catch(reportBackgroundFailure),
     boot: () => client.runOperation(boot).catch(reportBackgroundFailure),

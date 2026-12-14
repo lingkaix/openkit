@@ -502,7 +502,14 @@ describe('retired registry consumers and retained Core migration', () => {
           },
           f.admin.secret
         );
-        expect([403, 409]).toContain(recovery.status);
+        // B-1 (20261210-convergence_d3_b1_workspace_restore): workspace.deleted-recover is disabled (501).
+        expect(recovery.status).toBe(501);
+        const archived = await process.call(
+          'workspace.archive',
+          { workspaceId: f.workspaceId },
+          f.admin.secret
+        );
+        expect([403, 409]).toContain(archived.status);
       } else {
         expect(ordinary.status).toBe(200);
       }
@@ -621,7 +628,10 @@ describe('retired registry consumers and retained Core migration', () => {
         requestId: randomUUID(),
         deletionRequestId: f.request.requestId,
       });
-      expect([403, 409]).toContain(recovery.status);
+      // B-1 (20261210-convergence_d3_b1_workspace_restore): workspace.deleted-recover is disabled (501).
+      expect(recovery.status).toBe(501);
+      const archived = await retry('workspace.archive', { workspaceId: f.workspaceId });
+      expect([403, 409]).toContain(archived.status);
       expect(bytes(join(f.dataRoot, 'workspaces', f.workspaceId))).toEqual(tree);
       expect((await retry('workspace.member-list', { workspaceId: f.siblingId })).status).toBe(200);
     },
@@ -725,12 +735,8 @@ describe('retired registry consumers and retained Core migration', () => {
         generation: null,
         revision: 1,
       },
-      member: {
-        workspaceId: reserved,
-        userId: FIXTURE_LOCAL_USER_ID,
-        status: 'active',
-        isOwner: true,
-      },
+      // Workspace-DB membership is created only when gen_1 is staged and published at W1.
+      member: null,
     });
     assertUnpublished();
     expect(publication).not.toHaveBeenCalled();
@@ -790,7 +796,12 @@ describe('retired registry consumers and retained Core migration', () => {
     expect(userBinding(coreDb)).toBe(reserved);
     expect(readReservation(coreDb)).toEqual({
       lifecycle: expect.objectContaining({ state: 'active', generation: 1, revision: 2 }),
-      member: reservation.member,
+      member: expect.objectContaining({
+        workspaceId: reserved,
+        userId: FIXTURE_LOCAL_USER_ID,
+        status: 'active',
+        isOwner: true,
+      }),
     });
     expect(JSON.parse(w1(coreDb) as string)).toMatchObject({
       workspaceId: reserved,

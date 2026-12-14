@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isMainThread } from 'node:worker_threads';
 import { isEntityId } from '@openkit/protocol';
@@ -14,6 +14,7 @@ import {
   replaceExistingFileText,
 } from '@openkit/storage';
 import Database from 'better-sqlite3';
+import { eq } from 'drizzle-orm';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { type DataRootLock, retainDataRootLock } from '../bootstrap/lock.js';
@@ -23,6 +24,7 @@ import { BootConfigError } from '../config/mode.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import {
   bindWorkspaceProductReaderResetHook,
+  getWorkspaceProductReadHandle,
   openControlStoreProductReadHandle,
   ownMainScopeReadHandle,
 } from './control-store-product-records.js';
@@ -311,6 +313,17 @@ export function openAdmittedUserWritableSqliteForWorker(path: string): Database.
   return openOwnedSqlite(path, 'user', { fileMustExist: true });
 }
 
+/** Supplies SQLite's writable last close for an admitted cold User on the database Worker. */
+export function closeAdmittedUserSqliteForWorker(
+  dataRoot: string,
+  userId: string,
+  path: string
+): void {
+  if (isMainThread) throw new Error('Cold Vault User close requires the database Worker.');
+  assertScopeAdmitted(dataRoot, 'user', userId);
+  openOwnedSqlite(path, 'user', { fileMustExist: true }).close();
+}
+
 /**
  * Opens an admitted Workspace generation SQLite connection for Worker-only Identity operations.
  * Read-only handles stay query-only; writable handles apply FULL durability through Database ownership.
@@ -487,6 +500,15 @@ export function readWorkspaceLifecycle(sqlite: Database.Database, workspaceId: s
 }
 
 export type WorkspaceLifecycleRow = NonNullable<ReturnType<typeof readWorkspaceLifecycle>>;
+
+/** Reads the registry status (`active`, `deleting`, `deleted`, or `retired`) via Drizzle without raw SQL. */
+export function readWorkspaceRegistryStatus(core: CoreDb, workspaceId: string) {
+  return core.db
+    .select({ status: schema.workspaceRegistry.status })
+    .from(schema.workspaceRegistry)
+    .where(eq(schema.workspaceRegistry.workspaceId, workspaceId))
+    .get()?.status;
+}
 
 const workspaceLifecycleProjection = new Map<string, Map<string, WorkspaceLifecycleRow>>();
 const activeWorkspaceLifecycleTransitions = new Map<string, number>();
@@ -789,6 +811,34 @@ export function tryOpenImmutableArchivedWorkspaceDb(
 export function openAdmittedWorkspaceReadDb(dataRoot: string, workspaceId: string): WorkspaceDb {
   assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
   return openWorkspaceReadDb(dataRoot, workspaceId);
+}
+
+/** Borrows the retained Main Workspace product read handle for one synchronous read; never close it. */
+export function borrowWorkspaceReadDb(dataRoot: string, workspaceId: string): WorkspaceDb {
+  const reader = getWorkspaceProductReadHandle(workspaceDbPath(dataRoot, workspaceId), {
+    kind: 'workspace',
+    workspaceId,
+  });
+  return bindWorkspaceSqlite(reader.sqlite, dataRoot, workspaceId);
+}
+
+/** Borrows an exact Workspace generation's retained Main product reader, or null when unavailable. */
+export function tryBorrowWorkspaceGenerationSqliteOnMain(
+  path: string,
+  workspaceId: string
+): Database.Database | null {
+  if (!isMainThread) return null;
+  try {
+    return getWorkspaceProductReadHandle(path, { kind: 'workspace', workspaceId }).sqlite;
+  } catch {
+    return null;
+  }
+}
+
+/** Borrows the retained Main Workspace product read handle for one synchronous admitted read; never close it. */
+export function borrowAdmittedWorkspaceReadDb(dataRoot: string, workspaceId: string): WorkspaceDb {
+  assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
+  return borrowWorkspaceReadDb(dataRoot, workspaceId);
 }
 
 /** Opens an existing Workspace database after the current boot already verified its layout. */

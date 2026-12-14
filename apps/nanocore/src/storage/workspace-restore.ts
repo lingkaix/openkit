@@ -74,11 +74,13 @@ import type { WorkspaceRecoveryCliArgs } from './workspace-recovery-cli.js';
 import {
   WORKSPACE_RECOVERY_ERROR_CODES,
   WorkspaceRecoveryError,
+  type WorkspaceRecoveryErrorCode,
 } from './workspace-recovery-error.js';
 import {
   finishRecoveryExecution,
   listRecoveryExecutions,
   type OfflineRecoveryAuthority,
+  type ReadStoppedWorkspaceTaskEvidence,
   readRecoveryExecution,
   recoveryReport,
   refuseRecovery,
@@ -102,33 +104,211 @@ function restoreCommitUnknown(error: unknown): boolean {
   return error instanceof Error && 'commit' in error && error.commit === 'unknown';
 }
 
-function parseRestoreReceipt(receipt: string): WorkspaceSnapshotReport {
-  const result: unknown = JSON.parse(receipt);
-  const rollback = moveRollbackReceipt.safeParse(result);
-  if (rollback.success) refuseRecovery(rollback.data.refusal);
-  return WorkspaceSnapshotReportSchema.parse(result);
+type DecodedBackupRestoreReceipt =
+  | { readonly kind: 'report'; readonly report: WorkspaceSnapshotReport }
+  | { readonly kind: 'move-rollback'; readonly refusal: WorkspaceRecoveryErrorCode }
+  | { readonly kind: 'unknown' };
+
+/** Decodes a retained shared-key payload without replaying any foreign refusal. */
+function decodeBackupRestoreReceipt(receipt: string): DecodedBackupRestoreReceipt {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(receipt);
+  } catch {
+    return { kind: 'unknown' };
+  }
+  const rollback = moveRollbackReceipt.safeParse(parsed);
+  if (rollback.success) return { kind: 'move-rollback', refusal: rollback.data.refusal };
+  const report = WorkspaceSnapshotReportSchema.safeParse(parsed);
+  if (report.success) return { kind: 'report', report: report.data };
+  return { kind: 'unknown' };
 }
 
-/** Signs only the target's original committed MOVE W1 receipt. */
+function readWorkspaceRecoveryLifecycleReceipt(
+  owner: Pick<Parameters<typeof readWorkspaceLifecycleReceipt>[0], 'coreDb' | 'workspaceId'>,
+  command: 'workspace.backup-restore' | 'workspace.lifecycle-delete',
+  requestId: string,
+  inputHash?: string
+): string | undefined {
+  try {
+    return readWorkspaceLifecycleReceipt(owner, command, requestId, inputHash);
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      'code' in error &&
+      (error.code === 'request-conflict' || error.code === 'idempotency_key_conflict')
+    )
+      refuseRecovery('request-conflict');
+    throw error;
+  }
+}
+
+export function restoreRequestHash(input: {
+  readonly workspaceId: string;
+  readonly backupId: string;
+  readonly acknowledgeLostSafety: boolean;
+}): string {
+  return `sha256:${sha256CanonicalJson({
+    workspaceId: input.workspaceId,
+    backupId: input.backupId,
+    acknowledgeLostSafety: input.acknowledgeLostSafety,
+  })}`;
+}
+
+export function moveInRequestHash(input: {
+  readonly workspaceId: string;
+  readonly backupId: string;
+  readonly manifestDigest: string;
+  readonly targetOwnerId: string;
+  readonly memberMappings: readonly {
+    readonly sourceAccountId: string;
+    readonly targetAccountId: string;
+  }[];
+}): string {
+  return `sha256:${sha256CanonicalJson({
+    workspaceId: input.workspaceId,
+    backupId: input.backupId,
+    manifestDigest: input.manifestDigest,
+    targetOwnerId: input.targetOwnerId,
+    memberMappings: [...input.memberMappings].sort((left, right) =>
+      compareCodeUnits(left.sourceAccountId, right.sourceAccountId)
+    ),
+  })}`;
+}
+
+/** Reads a committed restore receipt only after verifying restore identity and the stored input hash. */
+export function readVerifiedRestoreReceipt(
+  owner: Pick<Parameters<typeof readWorkspaceLifecycleReceipt>[0], 'coreDb' | 'workspaceId'>,
+  input: {
+    readonly requestId: string;
+    readonly acknowledgeLostSafety: boolean;
+    readonly backupId?: string;
+  }
+): WorkspaceSnapshotReport | undefined {
+  const expectedHash =
+    input.backupId !== undefined
+      ? restoreRequestHash({
+          workspaceId: owner.workspaceId,
+          backupId: input.backupId,
+          acknowledgeLostSafety: input.acknowledgeLostSafety,
+        })
+      : undefined;
+  const raw = readWorkspaceRecoveryLifecycleReceipt(
+    owner,
+    'workspace.backup-restore',
+    input.requestId,
+    expectedHash
+  );
+  if (!raw) return undefined;
+  const decoded = decodeBackupRestoreReceipt(raw);
+  if (
+    decoded.kind !== 'report' ||
+    decoded.report.command !== 'restore' ||
+    decoded.report.disposition !== 'restored' ||
+    decoded.report.workspaceId !== owner.workspaceId ||
+    !decoded.report.capture?.backupId ||
+    decoded.report.capture.workspaceId !== owner.workspaceId ||
+    (input.backupId !== undefined && decoded.report.capture.backupId !== input.backupId)
+  )
+    refuseRecovery('request-conflict');
+  if (expectedHash === undefined) {
+    readWorkspaceRecoveryLifecycleReceipt(
+      owner,
+      'workspace.backup-restore',
+      input.requestId,
+      restoreRequestHash({
+        workspaceId: owner.workspaceId,
+        backupId: decoded.report.capture.backupId,
+        acknowledgeLostSafety: input.acknowledgeLostSafety,
+      })
+    );
+  }
+  return decoded.report;
+}
+
+/** Reads a committed MOVE-in receipt (or replays its exact W3 refusal) only after verifying the MOVE input hash. */
+function readVerifiedMoveInReceipt(
+  owner: Pick<Parameters<typeof readWorkspaceLifecycleReceipt>[0], 'coreDb' | 'workspaceId'>,
+  input: {
+    readonly requestId: string;
+    readonly inputHash: string;
+    readonly backupId: string;
+    readonly manifestDigest: string;
+  }
+): WorkspaceSnapshotReport | undefined {
+  const raw = readWorkspaceRecoveryLifecycleReceipt(
+    owner,
+    'workspace.backup-restore',
+    input.requestId,
+    input.inputHash
+  );
+  if (!raw) return undefined;
+  const decoded = decodeBackupRestoreReceipt(raw);
+  if (decoded.kind === 'move-rollback') refuseRecovery(decoded.refusal);
+  if (
+    decoded.kind !== 'report' ||
+    decoded.report.command !== 'move-in' ||
+    decoded.report.disposition !== 'imported' ||
+    decoded.report.workspaceId !== owner.workspaceId ||
+    decoded.report.capture?.workspaceId !== owner.workspaceId ||
+    decoded.report.capture?.backupId !== input.backupId ||
+    decoded.report.capture.manifestDigest !== input.manifestDigest
+  )
+    refuseRecovery('request-conflict');
+  return decoded.report;
+}
+
+/** Reads an admission-scoped receipt selected only by Workspace and request ID for finish/inspect. */
+function readVerifiedAdmissionReceipt(
+  owner: Pick<Parameters<typeof readWorkspaceLifecycleReceipt>[0], 'coreDb' | 'workspaceId'>,
+  requestId: string
+): WorkspaceSnapshotReport | undefined {
+  if (requestId === owner.workspaceId) refuseRecovery('request-conflict');
+  const raw = readWorkspaceRecoveryLifecycleReceipt(owner, 'workspace.backup-restore', requestId);
+  if (!raw) return undefined;
+  const decoded = decodeBackupRestoreReceipt(raw);
+  if (decoded.kind === 'move-rollback') refuseRecovery(decoded.refusal);
+  if (
+    decoded.kind !== 'report' ||
+    decoded.report.workspaceId !== owner.workspaceId ||
+    !decoded.report.capture ||
+    decoded.report.capture.workspaceId !== owner.workspaceId ||
+    !(
+      (decoded.report.command === 'restore' && decoded.report.disposition === 'restored') ||
+      (decoded.report.command === 'move-in' && decoded.report.disposition === 'imported')
+    )
+  )
+    refuseRecovery('request-conflict');
+  return decoded.report;
+}
+
+const sha256DigestPattern = /^sha256:[0-9a-f]{64}$/;
+
+/** Signs only the target's original committed MOVE W1 receipt matching the expected input hash. */
 export async function readSignedMoveW1Receipt(
   dataRoot: string,
   workspaceId: string,
   requestId: string,
-  signingKey: Buffer
+  signingKey: Buffer,
+  expectedInputHash: string
 ): Promise<MoveW1Receipt> {
+  if (!sha256DigestPattern.test(expectedInputHash)) refuseRecovery('request-conflict');
   return withRecoveryRoot(dataRoot, async (coreDb) => {
-    const retained = readWorkspaceLifecycleReceipt(
+    const retained = readWorkspaceRecoveryLifecycleReceipt(
       { coreDb, workspaceId },
       'workspace.backup-restore',
-      requestId
+      requestId,
+      expectedInputHash
     );
     if (!retained) refuseRecovery('recovery-required');
-    const original = parseRestoreReceipt(retained);
+    const decoded = decodeBackupRestoreReceipt(retained);
     if (
-      original.command !== 'move-in' ||
-      original.disposition !== 'imported' ||
-      !original.capture ||
-      original.workspaceId !== workspaceId
+      decoded.kind !== 'report' ||
+      decoded.report.command !== 'move-in' ||
+      decoded.report.disposition !== 'imported' ||
+      !decoded.report.capture ||
+      decoded.report.workspaceId !== workspaceId ||
+      decoded.report.capture.workspaceId !== workspaceId
     )
       refuseRecovery('request-conflict');
     return signMoveW1Receipt(
@@ -136,7 +316,7 @@ export async function readSignedMoveW1Receipt(
         deploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
         requestId,
         workspaceId,
-        manifestDigest: original.capture.manifestDigest,
+        manifestDigest: decoded.report.capture.manifestDigest,
         generation: 1,
       },
       signingKey
@@ -314,18 +494,6 @@ async function publishRestoreInventory(
   return result;
 }
 
-function restoreRequestHash(input: {
-  readonly workspaceId: string;
-  readonly backupId: string;
-  readonly acknowledgeLostSafety: boolean;
-}): string {
-  return `sha256:${sha256CanonicalJson({
-    workspaceId: input.workspaceId,
-    backupId: input.backupId,
-    acknowledgeLostSafety: input.acknowledgeLostSafety,
-  })}`;
-}
-
 /** Stages a verified backup into a new generation (W7 -> stage generation+1 -> W1; W2 on rollback). */
 export async function restoreArchivedWorkspace(
   owned: Pick<
@@ -335,6 +503,7 @@ export async function restoreArchivedWorkspace(
     readonly actor?: Actor;
     readonly store?: FsStore;
     readonly sourceBundle?: string;
+    readonly readStoppedTaskEvidence?: ReadStoppedWorkspaceTaskEvidence;
   },
   input: {
     readonly workspaceId: string;
@@ -349,7 +518,11 @@ export async function restoreArchivedWorkspace(
   owned.currentAuthority();
   const inputHash = restoreRequestHash(input);
   const readReceipt = () =>
-    readWorkspaceLifecycleReceipt(owner, 'workspace.backup-restore', input.requestId, inputHash);
+    readVerifiedRestoreReceipt(owner, {
+      requestId: input.requestId,
+      backupId,
+      acknowledgeLostSafety: input.acknowledgeLostSafety,
+    });
   const offline = owned.sourceBundle !== undefined;
   if (!readReceipt()) {
     const current = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
@@ -359,17 +532,15 @@ export async function restoreArchivedWorkspace(
   return runWorkspaceLifecycleExclusive(owner, async (freeze) => {
     owned.currentAuthority();
     const replay = readReceipt();
+    if (
+      replay &&
+      owned.sourceBundle &&
+      replay.capture?.manifestDigest !==
+        `sha256:${sha256Hex(await readFile(join(owned.sourceBundle, WORKSPACE_BACKUP_MANIFEST_FILE)))}`
+    )
+      refuseRecovery('request-conflict');
     await reapPublishedWorkspacePredecessor(owner, freeze);
-    if (replay) {
-      const result = parseRestoreReceipt(replay);
-      if (
-        owned.sourceBundle &&
-        result.capture?.manifestDigest !==
-          `sha256:${sha256Hex(await readFile(join(owned.sourceBundle, WORKSPACE_BACKUP_MANIFEST_FILE)))}`
-      )
-        refuseRecovery('request-conflict');
-      return result;
-    }
+    if (replay) return replay;
     const predecessor = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
     if (
       predecessor?.state !== 'archived' ||
@@ -524,8 +695,17 @@ export async function restoreArchivedWorkspace(
         await client.close(database);
       }
 
-      if (readWorkspaceDrainCensusAtRoot(coreDb, stage, workspaceId).length)
-        refuseRecovery('safety-unproved');
+      let drainCensus = readWorkspaceDrainCensusAtRoot(coreDb, stage, workspaceId);
+      if (drainCensus.length && owned.readStoppedTaskEvidence) {
+        try {
+          drainCensus = await owned.readStoppedTaskEvidence((readNativeEvidence) =>
+            readWorkspaceDrainCensusAtRoot(coreDb, stage, workspaceId, readNativeEvidence)
+          );
+        } catch {
+          refuseRecovery('safety-unproved');
+        }
+      }
+      if (drainCensus.length) refuseRecovery('safety-unproved');
 
       {
         const coreScope = nativeProductScope(dataRoot, { kind: 'server' });
@@ -575,7 +755,7 @@ export async function restoreArchivedWorkspace(
       const committed = readReceipt();
       if (committed) {
         owned.currentAuthority();
-        return parseRestoreReceipt(committed);
+        return committed;
       }
       if (restoreCommitUnknown(error)) throw error;
       const latest = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
@@ -613,34 +793,25 @@ export async function moveInWorkspaceBackup(input: {
   if (manifest.purpose !== 'move') refuseRecovery('invalid-bundle');
   const manifestDigest = `sha256:${sha256Hex(await readFile(join(input.bundleRoot, WORKSPACE_BACKUP_MANIFEST_FILE)))}`;
   const workspaceId = manifest.workspaceId;
-  const inputHash = `sha256:${sha256CanonicalJson({
+  const inputHash = moveInRequestHash({
     workspaceId,
     backupId: manifest.backupId,
     manifestDigest,
     targetOwnerId: input.targetOwnerId,
-    memberMappings: [...input.memberMappings].sort((left, right) =>
-      compareCodeUnits(left.sourceAccountId, right.sourceAccountId)
-    ),
-  })}`;
+    memberMappings: input.memberMappings,
+  });
 
   return withRecoveryRoot(input.dataRoot, async (coreDb, fileAdmission) => {
     const owner = { coreDb, workspaceId };
-    const readReceipt = () => {
-      try {
-        return readWorkspaceLifecycleReceipt(
-          owner,
-          'workspace.backup-restore',
-          input.requestId,
-          inputHash
-        );
-      } catch (error) {
-        if (error instanceof Error && 'code' in error && error.code === 'request-conflict')
-          refuseRecovery('request-conflict');
-        throw error;
-      }
-    };
+    const readReceipt = () =>
+      readVerifiedMoveInReceipt(owner, {
+        requestId: input.requestId,
+        inputHash,
+        backupId: manifest.backupId,
+        manifestDigest,
+      });
     const replay = readReceipt();
-    if (replay) return parseRestoreReceipt(replay);
+    if (replay) return replay;
 
     const existing = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
     if (existing) refuseRecovery('identity-collision');
@@ -768,6 +939,22 @@ export async function moveInWorkspaceBackup(input: {
           while (!(await client.recoveryHistory(database, workspaceId))) {
             if (performance.now() >= deadline) refuseRecovery('recovery-required');
           }
+          await client.write(database, [
+            {
+              mode: 'run',
+              sql: "UPDATE control_workspaces SET revision = revision + 1, record_json = json_set(record_json, '$.importedFrom', json(?)) WHERE id = ?",
+              parameters: [
+                JSON.stringify({
+                  sourceDeploymentId: manifest.sourceDeploymentId,
+                  sourceWorkspaceId: workspaceId,
+                  exportCreatedAt: manifest.capture.completedAt,
+                  manifestDigest,
+                }),
+                workspaceId,
+              ],
+              expectChanges: 1,
+            },
+          ]);
         } finally {
           await client.close(database);
         }
@@ -827,7 +1014,7 @@ export async function moveInWorkspaceBackup(input: {
         return published;
       } catch (error) {
         const committed = readReceipt();
-        if (committed) return parseRestoreReceipt(committed);
+        if (committed) return committed;
         if (restoreCommitUnknown(error)) throw error;
         const latest = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
         const retained = readWorkspaceRestoreInventory(owner);
@@ -924,9 +1111,9 @@ export async function finishWorkspaceRecoveryAtCore(
     const { requestId } = input.selection;
     return runWorkspaceLifecycleExclusive(owner, async (freeze) => {
       owned.currentAuthority();
-      const receipt = readWorkspaceLifecycleReceipt(owner, 'workspace.backup-restore', requestId);
+      const receipt = readVerifiedAdmissionReceipt(owner, requestId);
       let result: WorkspaceSnapshotReport;
-      if (receipt) result = parseRestoreReceipt(receipt);
+      if (receipt) result = receipt;
       else {
         const inventory = readWorkspaceRestoreInventory(owner);
         const restoring = readWorkspaceLifecycle(coreDb.sqlite, input.workspaceId);
@@ -991,12 +1178,34 @@ export async function finishWorkspaceRecoveryAtCore(
       )
         refuseRecovery('safety-unproved');
       const requestId = receipt.requestId;
-      const replay = readWorkspaceLifecycleReceipt(owner, 'workspace.lifecycle-delete', requestId);
+      const expectedRevision = retained.proof.result.currentRevision;
+      const expectedHash =
+        expectedRevision !== undefined
+          ? `sha256:${sha256CanonicalJson({ revision: expectedRevision })}`
+          : undefined;
+      const replay = readWorkspaceRecoveryLifecycleReceipt(
+        owner,
+        'workspace.lifecycle-delete',
+        requestId,
+        expectedHash
+      );
       if (replay) {
-        const move = JSON.parse(replay).move;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(replay);
+        } catch {
+          refuseRecovery('request-conflict');
+        }
+        const move =
+          typeof parsed === 'object' && parsed !== null && 'move' in parsed
+            ? (parsed as { move?: { backupId?: unknown; receipt?: unknown } }).move
+            : undefined;
         if (
           fact.state !== 'deleted' ||
-          move?.backupId !== backupId ||
+          (expectedRevision !== undefined && fact.revision !== expectedRevision + 1) ||
+          !move ||
+          move.backupId !== backupId ||
+          !move.receipt ||
           sha256CanonicalJson(move.receipt) !== sha256CanonicalJson(receipt)
         )
           refuseRecovery('request-conflict');
@@ -1089,7 +1298,7 @@ export async function abandonWorkspaceRecoveryAtCore(
         if (
           inventory.requestId !== input.selection.requestId ||
           inventory.predecessor !== fact.generation ||
-          readWorkspaceLifecycleReceipt(
+          readWorkspaceRecoveryLifecycleReceipt(
             owner,
             'workspace.backup-restore',
             inventory.requestId,
@@ -1186,14 +1395,13 @@ export function createWorkspaceRestoreOperationImplementations(
         const owned = workspaceSnapshotOperationPolicy(dependencies, context);
         const selected = { ...input, dataRoot: owned.dataRoot };
         if (input.selection.kind === 'admission') {
-          const receipt = readWorkspaceLifecycleReceipt(
+          const receipt = readVerifiedAdmissionReceipt(
             { coreDb: owned.coreDb, workspaceId: input.workspaceId },
-            'workspace.backup-restore',
             input.selection.requestId
           );
           if (receipt) {
             return WorkspaceSnapshotReportSchema.parse({
-              ...parseRestoreReceipt(receipt),
+              ...receipt,
               command: 'inspect',
               selection: input.selection,
             });

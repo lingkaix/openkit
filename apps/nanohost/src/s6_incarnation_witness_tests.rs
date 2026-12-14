@@ -6,7 +6,7 @@
 //! isolated `unshare --mount --propagation private --net --pid --fork --mount-proc` lab with
 //! `before` / `ready` / `teardown` host `mountinfo`, route, and resolver SHA-256 guards.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -52,7 +52,7 @@ fn older_epoch_delete_on_a_successor_fails_without_effect() {
 
 async fn older_epoch_delete_on_a_successor_body() {
     const ORIGIN: &str = "hepoch_019af583-ffff-7abc-8123-456789abcdef";
-    const PATH: &str = "/api/nanohost/transport/effects/sandbox.delete";
+
     let root = S6Root::new("older-epoch-delete-no-effect");
     let (mut coordinator, worktree) =
         EpochCoordinator::collection_fixture_for(&root.0, VECTOR_NH_NAME);
@@ -62,29 +62,44 @@ async fn older_epoch_delete_on_a_successor_body() {
     let bytes = b"keep the current writer's bytes\n";
     fs::write(&retained, bytes).unwrap();
     let create = create_command_for(&coordinator, VECTOR_SBXI, VECTOR_SBXI, 1, "storage-one", 1);
-    let mut command = delete_command_for(&create);
-    let request_id = command["requestId"].clone();
-    command["fixtureOriginEpoch"] = json!(ORIGIN);
+    let object = absent(standing(create, ORIGIN));
     let before = coordinator.inspect_storage("storage-one", 1);
     assert!(before["attachment"].is_object());
-    let (outcome, readiness, results, _) =
-        run_scripted_host_session(&root, coordinator, vec![(PATH, command)], 1).await;
+    let (outcome, readiness, results, _) = run_plan(
+        &root,
+        coordinator,
+        vec![step(vec![object], VECTOR_SBXI, "stopped")],
+        Duration::from_secs(5),
+    )
+    .await;
     assert!(
         outcome.is_ok(),
         "wrong-Epoch Delete must not fault the successor: {outcome:?}"
     );
     assert_ne!(readiness[0]["physicalEpoch"], ORIGIN);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["phase"], "absent");
+    let proof = &results[0]["proof"];
+    assert_eq!(proof["kind"], "epoch_replacement");
+    assert_eq!(proof["originPhysicalEpoch"], ORIGIN);
     assert_eq!(
-        results,
-        vec![(
-            format!("{PATH}/result"),
-            json!({"requestId": request_id, "failureCode": "effect_failed"}),
-        )]
+        proof["observingPhysicalEpoch"],
+        readiness[0]["physicalEpoch"]
     );
+    assert!(!proof["fenceRef"].as_str().unwrap().is_empty());
     // Free-space counters are shared with other processes; compare only owned facts.
     let after = test_store(&root.0.join("volumes")).inspect("storage-one", 1);
-    for field in ["state", "scopeDigest", "layoutDigest", "attachment", "targets"] {
-        assert_eq!(after[field], before[field], "wrong-Epoch Delete changed {field}");
+    for field in [
+        "state",
+        "scopeDigest",
+        "layoutDigest",
+        "attachment",
+        "targets",
+    ] {
+        assert_eq!(
+            after[field], before[field],
+            "wrong-Epoch Delete changed {field}"
+        );
     }
     assert_eq!(fs::read(retained).unwrap().as_slice(), bytes);
 }
@@ -236,19 +251,6 @@ pub(super) fn create_command_for(
     input
 }
 
-pub(super) fn delete_command_for(create_cmd: &Value) -> Value {
-    let mut input = json!({
-        "backendSessionId": create_cmd["backendSessionId"],
-        "incarnationId": create_cmd["incarnationId"],
-        "leaseId": create_cmd["leaseId"],
-        "packageSnapshotId": create_cmd["packageSnapshotId"],
-        "sandboxId": create_cmd["sandboxId"],
-    });
-    let req_id = effect_request_id("sandbox.delete", &input);
-    input["requestId"] = json!(req_id);
-    input
-}
-
 pub(super) fn open_bridge_command_for(
     incarnation_id: &str,
     attachment_generation: u64,
@@ -289,8 +291,8 @@ pub(super) fn close_bridge_command_for(create_cmd: &Value) -> Value {
 
 #[derive(Default)]
 pub(super) struct GatewayFaultConfig {
-    /// If set, `DeleteSandbox` returns this foreign native ID instead of the bound one.
-    pub(super) foreign_delete_native_id_for: HashMap<String, String>,
+    /// Return a foreign native ID while proving readiness for this original.
+    pub(super) foreign_ready: Option<String>,
     /// If true, `ForwardTcp` sends the first authenticated shim `/worker-control/harness/poll` over nested H2.
     pub(super) drive_initial_shim_poll: bool,
 }
@@ -304,7 +306,7 @@ pub(super) struct StockGatewayPeer {
     pub(super) calls: Arc<Mutex<Vec<GatewayCallRecord>>>,
     pub(super) revoked_tokens: Arc<Mutex<Vec<String>>>,
     pub(super) initial_shim_poll_status: Arc<Mutex<Option<u16>>>,
-    pub(super) faults: Arc<Mutex<GatewayFaultConfig>>,
+
     pub(super) exec_stream_alive: Arc<AtomicBool>,
     pub(super) forward_stream_closed: Arc<AtomicBool>,
 }
@@ -694,6 +696,12 @@ pub(super) async fn start_stock_gateway_peer(
                             "GetSandbox" => {
                                 let guard = state_req.lock().unwrap();
                                 if let Some((id, labels)) = guard.get(&name) {
+                                    let faults = faults_req.lock().unwrap();
+                                    let id = if faults.foreign_ready.as_ref() == Some(&name) {
+                                        "foreign-native-999"
+                                    } else {
+                                        id.as_str()
+                                    };
                                     (
                                         "0",
                                         encode_sandbox_response(id, &name, "default", labels, 2),
@@ -703,22 +711,7 @@ pub(super) async fn start_stock_gateway_peer(
                                 }
                             }
                             "DeleteSandbox" => {
-                                let foreign = faults_req
-                                    .lock()
-                                    .unwrap()
-                                    .foreign_delete_native_id_for
-                                    .get(&name)
-                                    .cloned();
-                                if let Some(foreign_id) = foreign {
-                                    let mut del = vec![0x10, 0x01];
-                                    del.extend_from_slice(&proto_len_field(
-                                        0x1a,
-                                        foreign_id.as_bytes(),
-                                    ));
-                                    ("0", del)
-                                } else if let Some((id, _)) =
-                                    state_req.lock().unwrap().remove(&name)
-                                {
+                                if let Some((id, _)) = state_req.lock().unwrap().remove(&name) {
                                     let mut del = vec![0x10, 0x01];
                                     del.extend_from_slice(&proto_len_field(0x1a, id.as_bytes()));
                                     ("0", del)
@@ -792,224 +785,109 @@ pub(super) async fn start_stock_gateway_peer(
             calls,
             revoked_tokens,
             initial_shim_poll_status,
-            faults,
             exec_stream_alive,
             forward_stream_closed,
         },
     )
 }
 
-/// Drives a scripted loopback H2 Core peer over `crate::run_sessions_fixture` until `expected_results`
-/// effect results are posted or the Host exits.
-pub(super) async fn run_scripted_host_session(
-    root: &S6Root,
-    coordinator: EpochCoordinator,
-    commands: Vec<(&'static str, Value)>,
-    expected_results: usize,
-) -> (Result<(), String>, Vec<Value>, Vec<(String, Value)>, bool) {
-    run_scripted_host_session_with_timeout(
-        root,
-        coordinator,
-        commands,
-        expected_results,
-        Duration::from_secs(5),
-    )
-    .await
+/// Each step is a complete desired snapshot. Observe the deciding status in
+/// the next inventory, never infer completion from having sent the response.
+struct Step {
+    objects: Vec<Value>,
+    id: &'static str,
+    expect: &'static str,
+    observed: Option<Box<dyn Fn() + Send>>,
 }
 
-/// Drives a scripted loopback H2 Core peer over `crate::run_sessions_fixture` with an explicit timeout.
-pub(super) async fn run_scripted_host_session_with_timeout(
-    root: &S6Root,
-    coordinator: EpochCoordinator,
-    commands: Vec<(&'static str, Value)>,
-    expected_results: usize,
-    timeout: Duration,
-) -> (Result<(), String>, Vec<Value>, Vec<(String, Value)>, bool) {
-    run_scripted_host_session_observing(
-        root,
-        coordinator,
-        commands,
-        expected_results,
-        timeout,
-        None,
-    )
-    .await
+fn step(objects: Vec<Value>, id: &'static str, expect: &'static str) -> Step {
+    Step {
+        objects,
+        id,
+        expect,
+        observed: None,
+    }
 }
 
-type ResultObserver = Arc<dyn Fn(&str, &Value, usize) + Send + Sync>;
+fn standing(create: Value, epoch: &str) -> Value {
+    let open = open_bridge_command_for(
+        create["incarnationId"].as_str().unwrap(),
+        create["storage"]["attachmentGeneration"].as_u64().unwrap(),
+        "integration-binding-w2-1",
+        "sandbox-binding-w2-1",
+    );
+    let close = close_bridge_command_for(&create);
+    let mut object = crate::create_receipt_witness_tests::sandbox_object(create, epoch);
+    let spec = &mut object["spec"];
+    spec["bridgeOpenRequestId"] = open["requestId"].clone();
+    spec["bridgeCloseRequestId"] = close["requestId"].clone();
+    spec["sandboxBindingRef"] = open["sandboxBindingRef"].clone();
+    spec["sandboxIntegrationBindingRef"] = open["sandboxIntegrationBindingRef"].clone();
+    object
+}
 
-/// Exposes the settled physical result to the S0 harness before replying to the Host.
-pub(super) async fn run_scripted_host_session_observing(
+fn absent(mut entry: Value) -> Value {
+    entry["want"] = json!("absent");
+    entry
+}
+
+async fn run_plan(
     root: &S6Root,
     coordinator: EpochCoordinator,
-    commands: Vec<(&'static str, Value)>,
-    expected_results: usize,
+    plan: Vec<Step>,
     timeout: Duration,
-    observe_result: Option<ResultObserver>,
-) -> (Result<(), String>, Vec<Value>, Vec<(String, Value)>, bool) {
-    let queue = Arc::new(Mutex::new(VecDeque::from(commands)));
-    let results = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
-    let readiness_seen = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let harness_poll_seen = Arc::new(AtomicBool::new(false));
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-    let done_tx = Arc::new(Mutex::new(Some(done_tx)));
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let q_peer = Arc::clone(&queue);
-    let r_peer = Arc::clone(&results);
-    let ready_peer_seen = Arc::clone(&readiness_seen);
-    let poll_peer_seen = Arc::clone(&harness_poll_seen);
-    let done_peer = Arc::clone(&done_tx);
-
-    let peer = tokio::spawn(async move {
-        let mut generation = 0_u64;
-        while let Ok((socket, _)) = listener.accept().await {
-            generation += 1;
-            let gen_now = generation;
-            let q_conn = Arc::clone(&q_peer);
-            let r_conn = Arc::clone(&r_peer);
-            let ready_conn = Arc::clone(&ready_peer_seen);
-            let poll_conn = Arc::clone(&poll_peer_seen);
-            let done_conn = Arc::clone(&done_peer);
-            let observer = observe_result.clone();
-            tokio::spawn(async move {
-                let mut h2_builder = h2::server::Builder::new();
-                h2_builder
-                    .initial_connection_window_size(1024 * 1024)
-                    .initial_window_size(1024 * 1024);
-                let Ok(mut conn) = h2_builder.handshake(socket).await else {
-                    return;
+) -> (Result<(), String>, Vec<Value>, Vec<Value>, bool) {
+    use crate::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
+    let expected = plan.len();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut peer = CorePeer::start({
+        let captured = captured.clone();
+        let mut sent = false;
+        move |seen, prior| {
+            if seen.path == "/worker-control/harness/poll" {
+                assert_eq!(seen.body["schemaVersion"], 2);
+                return Reply::Status(204);
+            }
+            let mut log = captured.lock().unwrap();
+            let index = log.len().min(expected - 1);
+            let revision = index as u64 + 1;
+            let current = &plan[index];
+            if sent
+                && log.len() < expected
+                && let Some(entry) = status(seen, current.id)
+            {
+                let accepted = seen.body["appliedRevision"] == revision;
+                let terminal = matches!(
+                    entry["phase"].as_str(),
+                    Some("failed" | "unknown" | "running" | "absent")
+                );
+                let matched = match current.expect {
+                    "rejected" => seen.body["appliedRevision"] == revision - 1 && terminal,
+                    "poll" => {
+                        accepted
+                            && terminal
+                            && prior
+                                .iter()
+                                .any(|p| p.path == "/worker-control/harness/poll")
+                    }
+                    "stopped" => accepted && terminal && entry["phase"] != "running",
+                    "standing" | "conflict" => accepted && terminal,
+                    other => panic!("unknown observation: {other}"),
                 };
-                while let Some(Ok((req, mut respond))) = conn.accept().await {
-                    let q_req = Arc::clone(&q_conn);
-                    let r_req = Arc::clone(&r_conn);
-                    let ready_req = Arc::clone(&ready_conn);
-                    let poll_req = Arc::clone(&poll_conn);
-                    let done_req = Arc::clone(&done_conn);
-                    let observer = observer.clone();
-                    tokio::spawn(async move {
-                        let path = req.uri().path().to_owned();
-                        let mut body = req.into_body();
-                        let mut bytes = Vec::new();
-                        while let Some(Ok(chunk)) = body.data().await {
-                            let _ = body.flow_control().release_capacity(chunk.len());
-                            bytes.extend_from_slice(&chunk);
-                        }
-                        if path == "/api/nanohost/transport/session/admit" {
-                            if let Ok(mut stream) = respond.send_response(
-                                http::Response::builder()
-                                    .status(200)
-                                    .header(
-                                        crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
-                                        crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
-                                    )
-                                    .body(())
-                                    .unwrap(),
-                                false,
-                            ) {
-                                let _ = stream.send_data(
-                                    bytes::Bytes::from(
-                                        serde_json::to_vec(&json!({
-                                            "connectionGeneration": gen_now,
-                                            "deploymentId": "deployment-main",
-                                            "identityId": "integration_nanohost_main",
-                                            "mayCarryWork": true,
-                                            "role": "authoritative"
-                                        }))
-                                        .unwrap(),
-                                    ),
-                                    true,
-                                );
-                            }
-                        } else if path == "/api/nanohost/transport/session/readiness" {
-                            ready_req
-                                .lock()
-                                .unwrap()
-                                .push(serde_json::from_slice(&bytes).unwrap());
-                            let _ = respond.send_response(
-                                http::Response::builder().status(204).body(()).unwrap(),
-                                true,
-                            );
-                        } else if path.ends_with("/harness/poll") {
-                            poll_req.store(true, Ordering::SeqCst);
-                            let _ = respond.send_response(
-                                http::Response::builder().status(204).body(()).unwrap(),
-                                true,
-                            );
-                        } else if path.ends_with("/result") {
-                            let payload: Value = serde_json::from_slice(&bytes).unwrap();
-                            let count = {
-                                let mut captured = r_req.lock().unwrap();
-                                captured.push((path.clone(), payload.clone()));
-                                captured.len()
-                            };
-                            if let Some(observer) = observer {
-                                observer(&path, &payload, count);
-                            }
-                            let _ = respond.send_response(
-                                http::Response::builder().status(204).body(()).unwrap(),
-                                true,
-                            );
-                            if count >= expected_results
-                                && let Some(tx) = done_req.lock().unwrap().take()
-                            {
-                                let _ = tx.send(());
-                            }
-                        } else {
-                            let next = {
-                                let mut guard = q_req.lock().unwrap();
-                                if guard.front().is_some_and(|(p, _)| *p == path) {
-                                    guard.pop_front().map(|(_, cmd)| cmd)
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some(mut cmd) = next {
-                                let mut resp = http::Response::builder().status(200);
-                                // Test-only header override; it is not part of the command body.
-                                let scripted_origin = cmd
-                                    .as_object_mut()
-                                    .and_then(|object| object.remove("fixtureOriginEpoch"))
-                                    .and_then(|value| value.as_str().map(str::to_owned));
-                                if matches!(
-                                    path.as_str(),
-                                    "/api/nanohost/transport/effects/sandbox.create"
-                                        | "/api/nanohost/transport/effects/sandbox.delete"
-                                ) && let Some(origin_epoch) = scripted_origin.or_else(|| {
-                                    ready_req
-                                        .lock()
-                                        .unwrap()
-                                        .last()
-                                        .and_then(|r| r.get("physicalEpoch"))
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned)
-                                }) {
-                                    resp = resp
-                                        .header("x-openkit-origin-physical-epoch", origin_epoch);
-                                }
-                                if let Ok(mut stream) =
-                                    respond.send_response(resp.body(()).unwrap(), false)
-                                {
-                                    let _ = stream.send_data(
-                                        bytes::Bytes::from(serde_json::to_vec(&cmd).unwrap()),
-                                        true,
-                                    );
-                                }
-                            } else {
-                                let _ = respond.send_response(
-                                    http::Response::builder().status(204).body(()).unwrap(),
-                                    true,
-                                );
-                            }
-                        }
-                    });
+                if matched {
+                    if let Some(observe) = &current.observed {
+                        observe();
+                    }
+                    log.push(entry.clone());
                 }
-            });
+            }
+            let next = log.len().min(expected - 1);
+            sent = true;
+            exchange(seen, next as u64 + 1, &plan[next].objects)
         }
-    });
-
-    let inputs = crate::tests::loopback_session_inputs(&root.0, &url);
+    })
+    .await;
+    let inputs = crate::tests::loopback_session_inputs(&root.0, &peer.url);
     let host = crate::run_sessions_fixture(
         inputs,
         coordinator,
@@ -1019,25 +897,23 @@ pub(super) async fn run_scripted_host_session_observing(
     tokio::pin!(host);
     let outcome = tokio::select! {
         res = &mut host => Err(format!("{}", res.unwrap_err())),
-        waited = tokio::time::timeout(timeout, done_rx) => {
-            if waited.is_err() {
-                Err(format!(
-                    "timed out waiting for {expected_results} results; got={} queue_rem={}",
-                    results.lock().unwrap().len(),
-                    queue.lock().unwrap().len()
-                ))
-            } else {
-                Ok(())
+        waited = tokio::time::timeout(timeout, async {
+            while captured.lock().unwrap().len() < expected {
+                peer.version.changed().await.unwrap();
             }
-        }
+        }) => waited.map_err(|_| format!("last inventory: {:?}", peer.seen().last().map(|s| &s.body["objects"]))),
     };
-    peer.abort();
-    (
-        outcome,
-        readiness_seen.lock().unwrap().clone(),
-        results.lock().unwrap().clone(),
-        harness_poll_seen.load(Ordering::SeqCst),
-    )
+    let seen = peer.seen();
+    let readiness = seen
+        .iter()
+        .filter(|s| s.path.ends_with("/session/readiness"))
+        .map(|s| s.body.clone())
+        .collect();
+    let poll = seen
+        .iter()
+        .any(|s| s.path == "/worker-control/harness/poll");
+    let captured = captured.lock().unwrap().clone();
+    (outcome, readiness, captured, poll)
 }
 
 /// W1a cross-language witness: real Core producer (`turn-executor-factory.ts`) -> authenticated
@@ -1116,6 +992,7 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
 
                 let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
                 coordinator.fixture_invalidation_reports(&root.0);
+                coordinator.fixture_empty_stop_daemon(&root.0);
                 coordinator.fixture_image_probe(docker_stub);
                 let mut w1_layout = stored_layout();
                 w1_layout.targets = vec![
@@ -1126,7 +1003,10 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
                 let w1_uid = w1_layout.uid;
                 let w1_gid = w1_layout.gid;
                 coordinator.fixture_storage_layout = Some(w1_layout);
-                let (sdk, gateway) = start_stock_gateway_peer(GatewayFaultConfig::default()).await;
+                let (sdk, gateway) = start_stock_gateway_peer(GatewayFaultConfig {
+                    drive_initial_shim_poll: true,
+                    ..Default::default()
+                }).await;
                 coordinator.fixture_gateway(sdk);
                 let host_epoch = coordinator.physical_epoch().to_owned();
 
@@ -1165,13 +1045,11 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
                 let volumes_root = root.0.join("volumes");
                 let observed: Value = loop {
                     let next_line = tokio::select! {
-                        _res = &mut host => {
-                            tokio::time::timeout(Duration::from_secs(15), lines.next_line())
-                                .await
-                                .expect("timed out waiting for Core sandbox.create observation after host decode")
-                                .unwrap()
-                                .expect("Core observation JSON line")
-                        }
+                        // W1 HOST-SYNC-BUSY: overlapping Native writes are not a terminal
+                        // refusal. Observe the actual Host disposition before the peer times out.
+                        res = &mut host => panic!(
+                            "W1: Host ended before Core observation: {}", res.unwrap_err()
+                        ),
                         line = tokio::time::timeout(Duration::from_secs(20), lines.next_line()) => {
                             line.expect("timed out waiting for Core sandbox.create observation")
                                 .unwrap()
@@ -1241,15 +1119,12 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
                     break msg;
                 };
                 drop(child);
+                assert_eq!(observed["event"], "create-observed");
                 let wire_create = &observed["wireCreatePayload"];
-                let wire_sbxi = wire_create
-                    .get("incarnationId")
-                    .or_else(|| wire_create.get("sandboxIncarnationId"))
-                    .or_else(|| wire_create.get("sbxi"))
-                    .and_then(Value::as_str);
+                let wire_sbxi = wire_create.get("incarnationId").and_then(Value::as_str);
                 assert!(
                     wire_sbxi.is_some_and(|v| v.starts_with("sbxi_") && v.len() == 41),
-                    "S6 W1: real Core sandbox.create must carry canonical sbxi_<uuidv7> before provider contact, got payload={wire_create}"
+                    "S6 W1: real Core sandbox.create must carry canonical sbxi_<uuidv7> before provider contact"
                 );
                 assert!(
                     host_epoch.starts_with("hepoch_"),
@@ -1282,9 +1157,64 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
     });
 }
 
-/// W1b witness: short-name collision refused before provider contact; provider native_id
-/// discrepancy, wrong generation, wrong scope, and delayed stop after replacement cause zero
-/// foreign mutation or release and preserve the original claims.
+/// R6/W1: Stop targets the Docker incarnation, not a provider Delete RPC.
+/// Exercise a foreign provider ID where the standing object proves it: GetSandbox.
+#[test]
+fn w1_provider_discrepancy_fences_the_epoch_without_foreign_mutation() {
+    on_create_fixture_stack(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let root = S6Root::new("w1-provider");
+                let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+                coordinator.fixture_invalidation_reports(&root.0);
+                coordinator.fixture_empty_stop_daemon(&root.0);
+                coordinator.fixture_image_probe("/usr/bin/true".into());
+                coordinator.fixture_storage_layout = Some(stored_layout());
+                let volumes = root.0.join("volumes");
+                test_store(&volumes)
+                    .release_writer(&WriterAbsenceProof::fixture(Some("sandbox-one")))
+                    .unwrap();
+                let (sdk, gateway) = start_stock_gateway_peer(GatewayFaultConfig {
+                    foreign_ready: Some(VECTOR_NH_NAME.into()),
+                    ..Default::default()
+                })
+                .await;
+                coordinator.fixture_gateway(sdk);
+                let create =
+                    create_command_for(&coordinator, VECTOR_SBXI, VECTOR_SBXI, 1, "storage-one", 2);
+                let a = standing(create, coordinator.physical_epoch());
+                let (outcome, _, observed, _) = run_plan(
+                    &root,
+                    coordinator,
+                    vec![step(vec![a], VECTOR_SBXI, "standing")],
+                    Duration::from_secs(5),
+                )
+                .await;
+                assert!(
+                    outcome
+                        .unwrap_err()
+                        .contains("nanohost_epoch_member_failed")
+                );
+                assert!(root.0.join("fence-started").exists());
+                assert!(observed.is_empty());
+                let calls = gateway.calls.lock().unwrap();
+                let methods: Vec<_> = calls.iter().map(|(m, _, _)| m.as_str()).collect();
+                assert_eq!(methods, ["CreateSandbox", "GetSandbox"]);
+                assert_eq!(
+                    test_store(&volumes).inspect("storage-one", 2)["state"],
+                    "attached"
+                );
+            });
+    });
+}
+
+/// W1b: a distinct incarnation claiming the original's name is refused
+/// without affecting the standing writer. Use a disjoint Volume so scheduling
+/// cannot hide a missing identity check.
 #[test]
 fn w1_input_conflicts_and_provider_discrepancies_refuse_with_zero_foreign_mutation() {
     on_create_fixture_stack(|| {
@@ -1297,6 +1227,7 @@ fn w1_input_conflicts_and_provider_discrepancies_refuse_with_zero_foreign_mutati
                 let root = S6Root::new("w1-conflicts");
                 let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
                 coordinator.fixture_invalidation_reports(&root.0);
+                coordinator.fixture_empty_stop_daemon(&root.0);
                 coordinator.fixture_image_probe("/usr/bin/true".into());
                 coordinator.fixture_storage_layout = Some(stored_layout());
                 test_store(&root.0.join("volumes"))
@@ -1307,8 +1238,8 @@ fn w1_input_conflicts_and_provider_discrepancies_refuse_with_zero_foreign_mutati
                 assert_eq!(v1_address_for(VECTOR_SBXI), VECTOR_NH_NAME);
                 assert_ne!(v1_address_for(SECOND_SBXI), VECTOR_NH_NAME);
 
-                let (sdk, gateway) = start_stock_gateway_peer(GatewayFaultConfig::default()).await;
-                let faults = Arc::clone(&gateway.faults);
+                let (sdk, gateway) = start_stock_gateway_peer(GatewayFaultConfig { drive_initial_shim_poll: true, ..Default::default() }).await;
+
                 coordinator.fixture_gateway(sdk);
 
                 // Step 1: Admit original incarnation A on VECTOR_NH_NAME at G = 2.
@@ -1327,31 +1258,20 @@ fn w1_input_conflicts_and_provider_discrepancies_refuse_with_zero_foreign_mutati
                     SECOND_SBXI,
                     VECTOR_SBXI,
                     99,
-                    "storage-one",
-                    3,
+                    "storage-conflict",
+                    1,
                 );
-                // Step 3: Arm a provider native_id discrepancy on DeleteSandbox for VECTOR_NH_NAME.
-                faults
-                    .lock()
-                    .unwrap()
-                    .foreign_delete_native_id_for
-                    .insert(VECTOR_NH_NAME.to_owned(), "foreign-native-999".to_owned());
-                let delete_a = delete_command_for(&create_a);
 
-                let (outcome, _readiness, results, _) = run_scripted_host_session(
-                    &root,
-                    coordinator,
-                    vec![
-                        ("/api/nanohost/transport/effects/sandbox.create", create_a),
-                        (
-                            "/api/nanohost/transport/effects/sandbox.create",
-                            colliding_create,
-                        ),
-                        ("/api/nanohost/transport/effects/sandbox.delete", delete_a),
-                    ],
-                    3,
-                )
-                .await;
+            let epoch = coordinator.physical_epoch();
+            let a = standing(create_a, epoch);
+            let collision = standing(colliding_create, epoch);
+            let (outcome, _, results, _) = run_plan(
+                &root, coordinator,
+                vec![
+                    step(vec![a.clone()], VECTOR_SBXI, "standing"),
+                    step(vec![a, collision], SECOND_SBXI, "conflict"),
+                ], Duration::from_secs(5)
+            ).await;
 
                 // Input short-name collision must get a typed conflict BEFORE provider CreateSandbox.
                 let create_rpcs: Vec<_> = gateway
@@ -1366,7 +1286,7 @@ fn w1_input_conflicts_and_provider_discrepancies_refuse_with_zero_foreign_mutati
                 // (base rejects canonical L2 incarnationId / fences on collision), and the single
                 // CreateSandbox must bind full `openkit.dev/sbxi` label!
                 assert!(
-                    results.len() >= 2 && results[1].1.get("failureCode").is_some(),
+                outcome.is_ok() && results.len() == 2 && results[0]["phase"] == "running" && results[1]["detail"]["failureCode"] == "effect_failed",
                     "S6 W1: colliding Create must return a typed conflict without fencing the Epoch, got outcome={outcome:?} results={results:?}"
                 );
                 assert_eq!(
@@ -1374,27 +1294,23 @@ fn w1_input_conflicts_and_provider_discrepancies_refuse_with_zero_foreign_mutati
                     1,
                     "S6 W1: short-name collision must refuse before provider contact"
                 );
-                // Verify the physical writer for storage-one is STILL attached to A (G=2) after
-                // the provider native_id discrepancy (zero foreign release).
+
                 let store = test_store(&root.0.join("volumes"));
                 let inspected = store.inspect("storage-one", 2);
                 assert_eq!(
                     inspected["state"], "attached",
-                    "S6 W1: provider discrepancy must leave the original writer attached"
+                "S6 W1: conflict must leave the original writer attached"
                 );
                 // And S6 requires typed canonical `openkit.dev/sbxi` label binding on the single CreateSandbox.
-                assert!(
-                    create_rpcs[0].2.contains_key("openkit.dev/sbxi"),
-                    "S6 W1: guarded provider CreateSandbox must bind full openkit.dev/sbxi label, got labels={:?}",
-                    create_rpcs[0].2
-                );
+            assert_eq!(create_rpcs[0].2.get("openkit.dev/sbxi").map(String::as_str), Some(VECTOR_SBXI));
+
+            assert!(results.iter().all(|entry| entry["phase"] != "absent"));
             });
     });
 }
 
-/// W2 deterministic Host witness: first Create with real attachment, Open, first authenticated
-/// shim poll, valid Close (one revoke, route joined, bootstrap monitor still live, writer held),
-/// plus wrong-generation Open and stale same-short-name Close rejected before SDK dispatch.
+/// R6/W2: authenticated initial Shim stream, stale lineage refusal,
+/// then a valid Stop joins the route, revokes once and releases the writer.
 #[test]
 fn w2_lifecycle_receiver_open_poll_close_and_lineage_guards() {
     on_create_fixture_stack(|| {
@@ -1407,6 +1323,7 @@ fn w2_lifecycle_receiver_open_poll_close_and_lineage_guards() {
                 let root = S6Root::new("w2-lifecycle");
                 let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
                 coordinator.fixture_invalidation_reports(&root.0);
+                coordinator.fixture_empty_stop_daemon(&root.0);
                 coordinator.fixture_image_probe("/usr/bin/true".into());
                 coordinator.fixture_storage_layout = Some(stored_layout());
                 test_store(&root.0.join("volumes"))
@@ -1428,42 +1345,35 @@ fn w2_lifecycle_receiver_open_poll_close_and_lineage_guards() {
                     "storage-one",
                     2,
                 );
-                let open_a = open_bridge_command_for(
-                    VECTOR_SBXI,
-                    2,
-                    "integration-binding-w2-1",
-                    "sandbox-binding-w2-1",
-                );
-                let close_a = close_bridge_command_for(&create_a);
-                // Stale same-short-name Close (distinct lineage and generation on VECTOR_NH_NAME).
-                let stale_close = close_bridge_command_for(&create_command_for(
-                    &coordinator,
-                    SECOND_SBXI,
-                    VECTOR_SBXI,
-                    88,
-                    "storage-one",
-                    1,
-                ));
-
-                // Drive Create -> Open (with first authenticated shim poll) -> valid Close -> stale Close.
-                let (outcome, _readiness, results, saw_harness_poll) = run_scripted_host_session(
-                    &root,
-                    coordinator,
-                    vec![
-                        ("/api/nanohost/transport/effects/sandbox.create", create_a),
-                        ("/api/nanohost/transport/effects/bridge.open", open_a),
-                        ("/api/nanohost/transport/effects/bridge.close", close_a),
-                        ("/api/nanohost/transport/effects/bridge.close", stale_close),
-                    ],
-                    4,
-                )
-                .await;
-                // S6 W2 deciding check: stale same-short-name Close (results[3]) must return a
-                // typed binding conflict WITHOUT fencing the Epoch or terminating the session!
-                assert!(
-                    outcome.is_ok() && results.len() == 4 && results[3].1.get("failureCode").is_some(),
-                    "S6 W2: stale same-short-name Close must return a typed binding conflict without fencing the Epoch, got outcome={outcome:?} results={results:?}"
-                );
+            let a = standing(create_a, coordinator.physical_epoch());
+            let mut stale = absent(a.clone());
+            stale["spec"]["incarnationId"] = json!(SECOND_SBXI);
+            stale["spec"]["storage"]["attachmentGeneration"] = json!(1);
+            let mut rejected = step(vec![stale], VECTOR_SBXI, "rejected");
+            rejected.observed = Some(Box::new({
+                let exec = gateway.exec_stream_alive.clone();
+                let closed = gateway.forward_stream_closed.clone();
+                let revoked = gateway.revoked_tokens.clone();
+                let volumes = root.0.join("volumes");
+                move || {
+                    assert!(exec.load(Ordering::SeqCst));
+                    assert!(!closed.load(Ordering::SeqCst));
+                    assert!(revoked.lock().unwrap().is_empty());
+                    assert_eq!(test_store(&volumes).inspect("storage-one", 2)["state"], "attached");
+                }
+            }));
+            let (outcome, _, results, saw_harness_poll) = run_plan(
+                &root, coordinator,
+                vec![
+                    step(vec![a.clone()], VECTOR_SBXI, "poll"),
+                    rejected,
+                    step(vec![absent(a)], VECTOR_SBXI, "stopped"),
+                ], Duration::from_secs(5)
+            ).await;
+            assert!(outcome.is_ok(), "W2 bridge session: {outcome:?} {results:?}");
+            assert_eq!(results[0]["phase"], "running");
+            assert_eq!(results[0], results[1], "stale lineage closed the live route");
+            assert_eq!(results[2]["proof"]["kind"], "exact_stop");
                 assert!(
                     saw_harness_poll,
                     "S6 W2: valid bridge.open must forward the first authenticated shim poll"
@@ -1477,23 +1387,169 @@ fn w2_lifecycle_receiver_open_poll_close_and_lineage_guards() {
                     gateway.forward_stream_closed.load(Ordering::SeqCst),
                     "S6 W2: valid bridge.close must join/close its ForwardTcp route"
                 );
-                assert!(
-                    gateway.exec_stream_alive.load(Ordering::SeqCst),
-                    "S6 W2: valid bridge.close must keep the worker bootstrap monitor live"
-                );
+            // Stop, unlike a former bridge-only Close, must also join the monitor.
+            assert!(!gateway.exec_stream_alive.load(Ordering::SeqCst));
                 assert_eq!(
                     gateway.revoked_tokens.lock().unwrap().len(),
                     1,
                     "S6 W2: exactly one RevokeSshSession must occur (stale Close must not dispatch SDK)"
                 );
-                // Physical writer must still be held after bridge.close.
-                let inspected = test_store(&root.0.join("volumes")).inspect("storage-one", 2);
-                assert_eq!(
-                    inspected["state"], "attached",
-                    "S6 W2: bridge.close must leave the physical writer held"
-                );
+            let inspected = test_store(&root.0.join("volumes")).inspect("storage-one", 2);
+            assert_eq!(inspected["state"], "available");
+            assert_eq!(inspected["attachment"], Value::Null);
             });
     });
+}
+
+/// R2/R7 scenario 4: a healthy Host continues reviewing and can both start
+/// and release an unrelated Sandbox during a real registry wait. The peer is
+/// an exchange observer; only the separate App test exercises Core's lease.
+#[cfg(target_os = "linux")]
+#[test]
+fn r7_h1_slow_pull_allows_independent_create_and_exact_stop() {
+    on_create_fixture_stack(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(slow_pull_overlap());
+    });
+}
+
+#[cfg(target_os = "linux")]
+async fn slow_pull_overlap() {
+    use crate::create_receipt_witness_tests::{CorePeer, Reply, exchange, status};
+    use tokio::time::Instant;
+    let delay = match std::env::var("OPENKIT_SLOW_PULL") {
+        Err(std::env::VarError::NotPresent) => Duration::ZERO,
+        Ok(value) if value == "1" => Duration::from_secs(75),
+        _ => panic!("set OPENKIT_SLOW_PULL=1 for H1 qualification"),
+    };
+    let root = S6Root::new("pull-overlap");
+    let (mut coordinator, mut gateway, _) =
+        physical_order_coordinator(&root, None, "pull-overlap").await;
+    let (entered, mut manifest) = tokio::sync::oneshot::channel();
+    let (digest, _registry_lock, _registry) =
+        crate::image_acquisition::session_registry(delay, entered).await;
+    let image_probe = root.0.join("image-probe");
+    fs::write(
+        &image_probe,
+        format!("#!/bin/sh\nprintf '%s\\n' '{digest}'\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&image_probe, fs::Permissions::from_mode(0o700)).unwrap();
+    coordinator.fixture_image_probe(image_probe);
+    let create = create_command_for(&coordinator, VECTOR_SBXI, VECTOR_SBXI, 1, "storage-one", 2);
+    let sandbox = standing(create, coordinator.physical_epoch());
+    let pull_id = "f1".repeat(32);
+    let pull = json!({
+        "kind":"image","id":pull_id,"want":"run",
+        "spec":{"operation":"acquire","imageReference":format!("ghcr.io/openkit/worker@{digest}")},
+    });
+    let elapsed = Arc::new(Mutex::new(Vec::new()));
+    let mut peer = CorePeer::start({
+        let elapsed = elapsed.clone();
+        let mut revision = 1;
+        move |seen, prior| {
+            if seen.path == "/worker-control/harness/poll" {
+                return Reply::Status(204);
+            }
+            elapsed.lock().unwrap().push(Instant::now());
+            if revision == 1 && manifest.try_recv().is_ok() {
+                revision = 2;
+            }
+            if revision == 2
+                && status(seen, VECTOR_SBXI).is_some_and(|s| s["phase"] == "running")
+                && prior
+                    .iter()
+                    .any(|s| s.path == "/worker-control/harness/poll")
+            {
+                revision = 3;
+            }
+            let mut objects = vec![pull.clone()];
+            if revision >= 2 {
+                objects.push(if revision == 2 {
+                    sandbox.clone()
+                } else {
+                    absent(sandbox.clone())
+                });
+            }
+            exchange(seen, revision, &objects)
+        }
+    })
+    .await;
+    let inputs = crate::tests::loopback_session_inputs(&root.0, &peer.url);
+    let start = Instant::now();
+    let host = crate::run_sessions_fixture(
+        inputs,
+        coordinator,
+        None,
+        start + crate::STARTUP_READINESS_HARD_LIMIT,
+    );
+    tokio::pin!(host);
+    let complete = tokio::time::timeout(delay + Duration::from_secs(20), async {
+        loop {
+            peer.version.changed().await.unwrap();
+            let log = peer.seen();
+            if log.iter().any(|seen| {
+                status(seen, &pull_id).is_some_and(|s| s["phase"] == "succeeded")
+                    && status(seen, VECTOR_SBXI).is_some_and(|s| s["proof"]["kind"] == "exact_stop")
+            }) {
+                return log;
+            }
+        }
+    });
+    let log = tokio::select! {
+        end = &mut host => panic!("Host ended during acquisition: {}", end.unwrap_err()),
+        outcome = complete => outcome.expect("pull and exact Stop must both settle"),
+    };
+    assert!(start.elapsed() >= delay);
+    assert!(log.iter().all(|seen| seen.connection == 0));
+    let inventories: Vec<_> = log
+        .iter()
+        .filter(|s| s.path.ends_with("/exchange"))
+        .collect();
+    for seen in &inventories {
+        assert_eq!(seen.body["health"]["status"], "healthy");
+        assert!(seen.body["health"]["ownerReviewLagMs"].as_u64().unwrap() <= 5000);
+        if let Some(image) = status(seen, &pull_id) {
+            assert_eq!(image["attempt"], 1);
+            if image["phase"] == "succeeded" {
+                assert_eq!(image["result"]["digest"], digest);
+            }
+        }
+    }
+    assert_eq!(
+        gateway
+            .calls()
+            .iter()
+            .filter(|(op, _, _)| op == "CreateSandbox")
+            .count(),
+        1
+    );
+    if !delay.is_zero() {
+        for phase in ["running", "absent"] {
+            assert!(
+                inventories.iter().any(|s| {
+                    status(s, VECTOR_SBXI).is_some_and(|v| v["phase"] == phase)
+                        && status(s, &pull_id).is_some_and(|v| v["phase"] == "attempting")
+                }),
+                "Sandbox did not reach {phase} during the registry wait"
+            );
+        }
+    }
+    let times = elapsed.lock().unwrap();
+    let max_gap = times
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .max()
+        .unwrap();
+    assert!(max_gap <= Duration::from_secs(10));
+    eprintln!(
+        "H1 overlap: delay={delay:?} inventories={} max_gap={max_gap:?}",
+        inventories.len()
+    );
 }
 
 enum PhysicalOrderGateway {
@@ -1528,12 +1584,17 @@ async fn physical_order_coordinator(
     }
     let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
     coordinator.fixture_invalidation_reports(&root.0);
+    coordinator.fixture_empty_stop_daemon(&root.0);
     coordinator.fixture_image_probe("/usr/bin/true".into());
     coordinator.fixture_storage_layout = Some(stored_layout());
     test_store(&root.0.join("volumes"))
         .release_writer(&WriterAbsenceProof::fixture(Some("sandbox-one")))
         .unwrap();
-    let (sdk, gateway) = start_stock_gateway_peer(GatewayFaultConfig::default()).await;
+    let (sdk, gateway) = start_stock_gateway_peer(GatewayFaultConfig {
+        drive_initial_shim_poll: true,
+        ..Default::default()
+    })
+    .await;
     coordinator.fixture_gateway(sdk);
     (
         coordinator,
@@ -1542,13 +1603,8 @@ async fn physical_order_coordinator(
     )
 }
 
-/// W3 Host witness: duplicate Create Q and mutated-input same-Q replay must produce at most one
-/// provider CreateSandbox with exact settlement or retained unknown (noting S3 Create receipt is
-/// not on base 824a8c5c6), and racing late Create/Open against stop must keep ingress closed.
+/// R6/W3: no late run with a changed storage generation can reopen a stopped original.
 #[test]
-#[should_panic(
-    expected = "S6 W3: late Create replay for a stopped original must invoke at most one provider CreateSandbox"
-)]
 fn w3_create_receipt_resident_reservation_and_closed_ingress_race() {
     s6_physical_lab_tests::run_stock_witness(
         "w3_create_receipt_resident_reservation_and_closed_ingress_race",
@@ -1571,9 +1627,7 @@ fn w3_create_receipt_resident_reservation_and_closed_ingress_race() {
                     "storage-one",
                     2,
                 );
-                let delete_a = delete_command_for(&create_a);
-                // Late Create replay for the SAME stopped original Q after stop (also proves S3
-                // keyed Create receipt is absent on base and closed ingress does not persist).
+                let epoch = coordinator.physical_epoch().to_owned();
                 let mut late_create_after_stop = create_command_for(
                     &coordinator,
                     VECTOR_SBXI,
@@ -1592,24 +1646,17 @@ fn w3_create_receipt_resident_reservation_and_closed_ingress_race() {
                 });
                 late_create_after_stop["requestId"] = json!(late_req_id);
 
-                let (outcome, _readiness, results, _) = run_scripted_host_session_with_timeout(
-                    &root,
-                    coordinator,
-                    vec![
-                        (
-                            "/api/nanohost/transport/effects/sandbox.create",
-                            create_a.clone(),
-                        ),
-                        ("/api/nanohost/transport/effects/sandbox.delete", delete_a),
-                        (
-                            "/api/nanohost/transport/effects/sandbox.create",
-                            late_create_after_stop,
-                        ),
-                    ],
-                    3,
-                    timeout,
-                )
-                .await;
+                let original = standing(create_a, &epoch);
+                let late = standing(late_create_after_stop, &epoch);
+                let (outcome, _, results, _) = run_plan(
+                    &root, coordinator, vec![
+                        step(vec![original.clone()], VECTOR_SBXI, "standing"),
+                        step(vec![absent(original)], VECTOR_SBXI, "stopped"),
+                        step(vec![late], VECTOR_SBXI, "rejected"),
+                    ], timeout,
+                ).await;
+                assert_eq!(results.get(1).map(|s| &s["proof"]["kind"]), Some(&json!("exact_stop")), "{outcome:?} {results:?}");
+                assert_eq!(results.get(1), results.get(2), "late run replaced Stop proof");
 
                 let create_rpcs: Vec<_> = gateway.calls().into_iter()
                     .filter(|(m, _, _)| m == "CreateSandbox")
@@ -1720,7 +1767,7 @@ fn w6_physical_store_and_receiver_generation_and_identity_fences() {
 /// W10 Host witness: stop A with exact absence without changing the Host Epoch, then admit B
 /// under its own fresh canonical incarnation claim on the same Epoch.
 #[test]
-#[should_panic(expected = "S6 W10: same-Epoch stop must report proofKind='exact'")]
+
 fn w10_serial_same_epoch_stop_preserves_epoch_and_admits_fresh_incarnation() {
     s6_physical_lab_tests::run_stock_witness(
         "w10_serial_same_epoch_stop_preserves_epoch_and_admits_fresh_incarnation",
@@ -1749,7 +1796,6 @@ fn w10_serial_same_epoch_stop_preserves_epoch_and_admits_fresh_incarnation() {
                     "storage-one",
                     2,
                 );
-                let delete_a = delete_command_for(&create_a);
                 let create_b = create_command_for(
                     &coordinator,
                     SECOND_SBXI,
@@ -1759,30 +1805,19 @@ fn w10_serial_same_epoch_stop_preserves_epoch_and_admits_fresh_incarnation() {
                     3,
                 );
 
-                let (outcome, readiness, captured, _) = run_scripted_host_session_with_timeout(
-                    &root,
-                    coordinator,
-                    vec![
-                        ("/api/nanohost/transport/effects/sandbox.create", create_a),
-                        ("/api/nanohost/transport/effects/sandbox.delete", delete_a),
-                        ("/api/nanohost/transport/effects/sandbox.create", create_b),
-                    ],
-                    3,
-                    timeout,
-                )
-                .await;
-                let stop_reply = captured.get(1).map(|(_, body)| body);
-                let proof_kind = stop_reply.and_then(|reply| {
-                    reply
-                        .get("proofKind")
-                        .or_else(|| reply.pointer("/proof/kind"))
-                        .and_then(Value::as_str)
-                });
-                assert_eq!(
-                    proof_kind,
-                    Some("exact"),
-                    "S6 W10: same-Epoch stop must report proofKind='exact', got outcome={outcome:?} reply={stop_reply:?}"
-                );
+                let original = standing(create_a, &epoch_before);
+                let stopped = absent(original.clone());
+                let next = standing(create_b, &epoch_before);
+                let (outcome, readiness, captured, _) = run_plan(
+                    &root, coordinator, vec![
+                        step(vec![original], VECTOR_SBXI, "standing"),
+                        step(vec![stopped.clone()], VECTOR_SBXI, "stopped"),
+                        step(vec![stopped, next], SECOND_SBXI, "standing"),
+                    ], timeout,
+                ).await;
+                let stop_reply = captured.get(1);
+                assert_eq!(stop_reply.map(|s| &s["proof"]["kind"]), Some(&json!("exact_stop")),
+                    "S6 W10: exact same-Epoch Stop required, got {outcome:?} {captured:?}");
                 assert!(
                     outcome.is_ok(),
                     "serial A -> stop -> B failed: {outcome:?} results={captured:?}"

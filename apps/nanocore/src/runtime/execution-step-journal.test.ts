@@ -183,6 +183,7 @@ import { createNanoHostEffectRequest } from './nanohost-effect-identity.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import {
   markWorkerBackendWorkspaceHandoffComplete,
+  readNanoHostCreatorForSession,
   recordWorkerBackendSessionMaterializing,
   transitionWorkerBackendSessionState,
 } from './worker-backend-session-records.js';
@@ -1645,13 +1646,34 @@ describe('persisted execution journal contracts', () => {
       const { grant } = lease;
       // The original lease precedes this connection in the original physical Epoch.
       // Native verifies the exact Stop independently of the Core release fixture.
-      mutateAdmittedTestNanoHost(f.db, (sqlite) =>
+      mutateAdmittedTestNanoHost(f.db, (sqlite) => {
         sqlite
           .prepare(`UPDATE nanohost_runtime_targets
           SET connection_generation=connection_generation+1
           WHERE target_id=?`)
-          .run(`test-target-${turnId}`)
-      );
+          .run(`test-target-${turnId}`);
+        const targetRow = getNanoHostRuntimeTarget({ sqlite }, `test-target-${turnId}`)!;
+        const incarnationId = testEntityId('sbxi', attempt.attemptId);
+        sqlite
+          .prepare(
+            'UPDATE worker_backend_sessions SET original_placement_json = ? WHERE attempt_id = ?'
+          )
+          .run(
+            JSON.stringify({
+              schemaVersion: 1,
+              dbGeneration: 1,
+              sandboxId: incarnationId,
+              incarnationId,
+              attachment: { kind: 'compute-only' },
+              hostId: targetRow.identityId,
+              hostStoreId: targetRow.receiptStoreId,
+              deploymentId: targetRow.deploymentId,
+              targetId: targetRow.targetId,
+              originalEpoch: targetRow.physicalEpoch,
+            }),
+            attempt.attemptId
+          );
+      });
       const target = readAdmittedTestNanoHost(f.db, (sqlite) =>
         getNanoHostRuntimeTarget({ sqlite }, `test-target-${turnId}`)
       )!;
@@ -1661,10 +1683,19 @@ describe('persisted execution journal contracts', () => {
           { kind: 'transition', toState: 'physical-cleaned', target },
           { kind: 'finish-cleanup' },
         ] as const) {
-          const { session, proof } = readAdmittedTestNanoHost(f.db, (sqlite) =>
-            readNanoHostRecoveryLease(sqlite, lease)
+          const { session, proof, creator } = readAdmittedTestNanoHost(f.db, (sqlite) => {
+            const recovered = readNanoHostRecoveryLease(sqlite, lease);
+            return {
+              ...recovered,
+              creator: readNanoHostCreatorForSession({ sqlite }, recovered.session),
+            };
+          });
+          const occurrence = prepareNanoHostCleanupOccurrence(
+            session,
+            creator,
+            target,
+            'sandbox.delete'
           );
-          const occurrence = prepareNanoHostCleanupOccurrence(session, target, 'sandbox.delete');
           const ack = await native.owner.classifyRecovery({
             ...stage,
             ...(stage.kind !== 'transition'
@@ -2716,8 +2747,25 @@ describe('persisted execution journal contracts', () => {
       mutateAdmittedTestNanoHost(f.db, fn);
     nativeSetup((sqlite) => {
       sqlite
-        .prepare('UPDATE worker_backend_sessions SET backend_session_id = ? WHERE attempt_id = ?')
-        .run(identity.backendSessionId, attemptId);
+        .prepare(
+          'UPDATE worker_backend_sessions SET backend_session_id = ?, original_placement_json = ? WHERE attempt_id = ?'
+        )
+        .run(
+          identity.backendSessionId,
+          JSON.stringify({
+            schemaVersion: 1,
+            dbGeneration: 1,
+            sandboxId,
+            incarnationId,
+            attachment: { kind: 'compute-only' },
+            hostId: target.identityId,
+            hostStoreId: target.receiptStoreId,
+            deploymentId: target.deploymentId,
+            targetId: target.targetId,
+            originalEpoch: originPhysicalEpoch,
+          }),
+          attemptId
+        );
       sqlite
         .prepare(`INSERT INTO sandbox_runtime_records (
         sandbox_runtime_id, runtime_target_id, origin_physical_epoch, sandbox_binding_ref,
@@ -2801,11 +2849,15 @@ describe('persisted execution journal contracts', () => {
     });
     const effect = (operation: 'bridge.close' | 'sandbox.delete') => {
       const effectInput = { attemptId, sandboxId };
-      const requestId = createNanoHostEffectRequest(
-        { ...identity, attemptId },
-        attemptId,
-        operation,
-        effectInput
+      const requestId = (
+        operation === 'sandbox.delete'
+          ? createNanoHostEffectRequest(
+              { ...identity, attemptId } as Parameters<typeof createNanoHostEffectRequest>[0],
+              attemptId,
+              operation,
+              effectInput
+            )
+          : createNanoHostEffectRequest(identity, attemptId, operation, effectInput)
       ).requestId!;
       const draft = f.intent(operation === 'bridge.close' ? 72 : 74);
       const fingerprint = commandInputHash({

@@ -47,7 +47,11 @@ export function holdsGrant(db: CoreDb, holder: string, grantId: string, origin: 
 
 /** Each branch starts at remaining work, not at all historical plans. A holder
  * may still need a fence after its plan and receipt have both been revoked. */
-export function repairVaultSupply(db: CoreDb, cascade: (core: CoreDb, grantId: string) => void) {
+export function repairVaultSupply(
+  db: CoreDb,
+  cascade: (core: CoreDb, grantId: string) => void,
+  excludedWorkspaceIds?: readonly string[]
+) {
   const open = db.sqlite
     .prepare(`
     SELECT grant_id AS grantId,grant_scope AS scope,grant_owner_id AS id,grant_generation AS generation
@@ -57,37 +61,44 @@ export function repairVaultSupply(db: CoreDb, cascade: (core: CoreDb, grantId: s
     UNION SELECT p.grant_id,p.grant_scope,p.grant_owner_id,p.grant_generation ${liveTokens}`)
     .all() as Derived[];
   const unavailableWorkspaceIds: string[] = [];
-  for (const row of vaultRows(db, { kind: 'repair-writers', unavailableWorkspaceIds })) {
-    const writer = decodeVaultCredentialWriterJson(row.writer as string);
-    if (writer.mode !== 'gateway' || writer.state === 'fenced') continue;
-    const origin = receiptOrigin(db, writer.holder);
-    if (origin) open.push(origin);
-  }
-  const repaired = new Set<string>();
-  for (const row of open) {
-    if (repaired.has(row.grantId)) continue;
-    let revoked = false;
-    try {
-      const grant = getVaultGrant(db, row.grantId);
-      if (!grant || grant.issuance !== 'target') continue;
-      const current = vaultOrigin(db, grant);
-      if (
-        current.scope !== row.scope ||
-        current.id !== row.id ||
-        current.generation !== row.generation
-      )
-        continue;
-      const reference = getVaultReference(db, grant.vaultReferenceId);
-      revoked = grant.status === 'revoked' || reference?.status === 'revoked';
-    } catch {
-      // An unavailable or replaced owner is neither a proof of permission nor of removal.
-      continue;
-    }
-    if (revoked) {
-      cascade(db, row.grantId);
-      repaired.add(row.grantId);
-    }
-  }
+  vaultRows(db, {
+    kind: 'repair-writers',
+    unavailableWorkspaceIds,
+    ...(excludedWorkspaceIds?.length ? { excludedWorkspaceIds } : {}),
+    withinExclusions: (writerRows) => {
+      for (const row of writerRows) {
+        const writer = decodeVaultCredentialWriterJson(row.writer as string);
+        if (writer.mode !== 'gateway' || writer.state === 'fenced') continue;
+        const origin = receiptOrigin(db, writer.holder);
+        if (origin) open.push(origin);
+      }
+      const repaired = new Set<string>();
+      for (const row of open) {
+        if (repaired.has(row.grantId)) continue;
+        let revoked = false;
+        try {
+          const grant = getVaultGrant(db, row.grantId);
+          if (!grant || grant.issuance !== 'target') continue;
+          const current = vaultOrigin(db, grant);
+          if (
+            current.scope !== row.scope ||
+            current.id !== row.id ||
+            current.generation !== row.generation
+          )
+            continue;
+          const reference = getVaultReference(db, grant.vaultReferenceId);
+          revoked = grant.status === 'revoked' || reference?.status === 'revoked';
+        } catch {
+          // An unavailable or replaced owner is neither a proof of permission nor of removal.
+          continue;
+        }
+        if (revoked) {
+          cascade(db, row.grantId);
+          repaired.add(row.grantId);
+        }
+      }
+    },
+  });
   return unavailableWorkspaceIds;
 }
 

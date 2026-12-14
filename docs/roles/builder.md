@@ -11,6 +11,8 @@ Tier: standard. Fast tier only under BU-2.
 
 Inputs: the build or repair input regime (AGENTS.md P-7c, P-7d).
 
+Exemplars: [exemplars.md](exemplars.md) lists one reviewed repository example per common work type (AGENTS.md W-12).
+
 Leading words: Deep Module and Information Hiding; Ubiquitous Language; Strategic Programming; Ablation; Fail Fast; Composition over Inheritance.
 
 Root rules that this role applies most: Q-2, Q-3, Q-5, V-3, V-5, V-7, DA-4, P-2, P-18, W-13, W-14.

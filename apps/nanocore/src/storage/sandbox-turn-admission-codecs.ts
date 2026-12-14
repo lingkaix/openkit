@@ -12,6 +12,7 @@ export const SandboxTurnAdmissionSchema = z.strictObject({
   bindingId: identity,
   harnessKind: identity,
   requestedSession: identity.nullable(),
+  sourceReportRunId: identity.nullable(),
   expectedThreadRevision: z.number().int().positive(),
   expectedTurnRevision: z.number().int().positive(),
   operationId: z.string().regex(/^[0-9a-f]{64}$/),

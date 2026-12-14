@@ -136,6 +136,7 @@ import {
 import {
   getWorkerBackendSession,
   getWorkerBackendSessionByPackage,
+  listWorkerBackendSessions,
   markWorkerBackendWorkspaceHandoffComplete,
   readNanoHostCreatorForSession,
   readNanoHostOriginalPlacement,
@@ -161,6 +162,7 @@ import {
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
   releaseWorkerStorageAttachment,
+  WorkerStorageBindingError,
 } from '../runtime/worker-storage-binding-records.js';
 import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
 import {
@@ -2311,6 +2313,7 @@ function provesSelectedVolumeRelease(
 
   const owner = { kind: 'workspace' as const, workspaceId: attempt.workspaceId };
   const turn = readProduct(workspace.sqlite, owner, 'turn', grant.turnId)?.record;
+  if (!turn || turn.threadId !== attempt.threadId) return false;
   const run = readTurnSandboxRun(workspace.sqlite, attempt);
   const pkg = findNamedAgentEnvironmentPackageSnapshot(
     workspace,
@@ -2356,11 +2359,26 @@ function provesSelectedVolumeRelease(
       (cover.disposition === 'idle' || cover.disposition === 'detached-unknown')
     );
   }
-  const storage = getWorkerStorageBinding({ sqlite: native }, { storageRef });
+  let storage: ReturnType<typeof getWorkerStorageBinding>;
+  try {
+    storage = getWorkerStorageBinding({ sqlite: native }, { storageRef });
+  } catch (error) {
+    if (error instanceof WorkerStorageBindingError) return false;
+    throw error;
+  }
   const responsibleUserId =
     admission.triggerActor.kind === 'user'
       ? admission.triggerActor.id
       : admission.triggerActor.responsibleUserId;
+  let sandboxBinding: ReturnType<typeof getWorkerStorageBindingForSandbox> | undefined;
+  if (storage && storage.state === 'idle' && storage.currentSandboxBindingRef === null) {
+    try {
+      sandboxBinding = getWorkerStorageBindingForSandbox({ sqlite: native }, session);
+    } catch (error) {
+      if (error instanceof WorkerStorageBindingError) return false;
+      throw error;
+    }
+  }
   return (
     !!storage &&
     storage.workspaceId === attempt.workspaceId &&
@@ -2380,9 +2398,7 @@ function provesSelectedVolumeRelease(
     ) &&
     (storage.state === 'attached'
       ? provesCurrentVolumeAttachment(native, lease, session, storage.currentSandboxBindingRef)
-      : storage.state === 'idle' &&
-        storage.currentSandboxBindingRef === null &&
-        !getWorkerStorageBindingForSandbox({ sqlite: native }, session))
+      : storage.state === 'idle' && storage.currentSandboxBindingRef === null && !sandboxBinding)
   );
 }
 
@@ -4615,11 +4631,12 @@ function requireUndeliveredRefusalSuccessor(
     order.physicalEpoch !== prior.originPhysicalEpoch ||
     predecessor.bindingRef !== prior.sandboxBindingRef ||
     predecessor.inputRef !== prior.packageSnapshotId ||
-    predecessor.launchId !== attempt.launchId ||
+    !predecessor.launchId ||
+    predecessor.launchId === attempt.launchId ||
     prior.workspaceId !== attempt.workspaceId ||
     prior.threadId !== attempt.threadId ||
     prior.turnId !== attempt.turnId ||
-    prior.launchId !== attempt.launchId ||
+    prior.launchId !== predecessor.launchId ||
     !session ||
     session.backendKind !== 'openshell' ||
     session.workspaceId !== attempt.workspaceId ||
@@ -4706,7 +4723,8 @@ function requireUndeliveredRefusalSuccessor(
       SELECT 1 FROM worker_control_sequence_fingerprints WHERE package_snapshot_id=?`)
       .get(attempt.inputRef, attempt.inputRef) ||
     drizzle(native).get(sql`SELECT 1 FROM harness_residency
-      WHERE occupied_attempt_id=${attemptId} OR occupied_turn_id=${attempt.turnId} OR launch_id=${attempt.launchId}`) ||
+      WHERE occupied_attempt_id=${attemptId} OR occupied_turn_id=${attempt.turnId}
+        OR launch_id=${attempt.launchId} OR launch_id=${predecessor.launchId}`) ||
     native
       .prepare(
         "SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND lifecycle_state NOT IN ('allocating', 'stopped')"
@@ -4740,7 +4758,7 @@ function requireUndeliveredRefusalSuccessor(
     snapshot.agent.agentId !== admission.requestedAgentId ||
     !isDeepStrictEqual(snapshot.scope.triggerActor, admission.triggerActor) ||
     run?.reservation.attemptId !== predecessor.attemptId ||
-    run.launch.launchId !== attempt.launchId ||
+    run.launch.launchId !== predecessor.launchId ||
     run.launch.packageSnapshotId !== prior.packageSnapshotId ||
     !retained ||
     reservedGeneration === null ||
@@ -6522,10 +6540,18 @@ function readRetirementInspectionStop(
   releaseAttemptId: string | undefined
 ) {
   if (!releaseAttemptId) {
-    const attempt = requireSchedulerExecutionAttempt(core, creator.attemptId);
-    if (attempt.phase !== 'closed' || attempt.bindingRef !== creator.sandboxBindingRef) return null;
-    const retained = readConsumedIdleDelete(core, creator, creator);
-    return retained && { stop: retained.result, observer: retained.observer };
+    for (const candidate of listWorkerBackendSessions(owner)) {
+      if (
+        candidate.sandboxBindingRef !== creator.sandboxBindingRef ||
+        readNanoHostCreatorForSession(owner, candidate)?.attemptId !== creator.attemptId
+      )
+        continue;
+      const attempt = requireSchedulerExecutionAttempt(core, candidate.attemptId);
+      if (attempt.phase !== 'closed' || attempt.bindingRef !== creator.sandboxBindingRef) continue;
+      const retained = readConsumedIdleDelete(core, candidate, creator);
+      if (retained) return { stop: retained.result, observer: retained.observer };
+    }
+    return null;
   }
 
   const member = getWorkerBackendSession(owner, releaseAttemptId);

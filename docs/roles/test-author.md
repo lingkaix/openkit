@@ -11,6 +11,8 @@ Tier: standard.
 
 Inputs: the build input regime (AGENTS.md P-7c), plus the owner of each side of a named seam and the test-layer taxonomy. Read more only when an owner or a conflict needs it.
 
+Exemplars: [exemplars.md](exemplars.md) lists one reviewed repository example per common work type (AGENTS.md W-12).
+
 Leading words: Test Oracle; Seam and gray-box testing; Test Data Builder; Characterization Test; Invariant and property-based testing; Mutation Testing; Fault Injection; Specification by Example.
 
 Root rules that this role applies most: V-3, V-5, V-7, V-8, Q-3, P-2, P-18, W-13, W-14.

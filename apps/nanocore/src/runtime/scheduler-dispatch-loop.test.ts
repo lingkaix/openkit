@@ -71,7 +71,6 @@ import { DeterministicAgentPreparationError } from './agent-preparation-error.js
 import * as attemptRecords from './execution-attempt-records.js';
 import * as attemptCommands from './execution-attempts.js';
 import { commandInputHash, type IdempotentCommandReceipt } from './idempotent-command.js';
-import type { NanoHostSessionEffectRequest } from './nanohost-session-dispatch.js';
 import { TurnStartValidationError } from './orchestrator';
 import { startProductTurn as executeProductTurn } from './product-turn-start.js';
 import { publishOccurrence } from './recurring-schedule-service.js';
@@ -1673,21 +1672,20 @@ describe('scheduler dispatch loop', () => {
     const releaseImage = Promise.withResolvers<void>();
     const entered = Promise.withResolvers<string>();
     let held = false;
-    const effect = native.sessionDispatch.effect.bind(native.sessionDispatch);
+    const runImageObject = native.sessionDispatch.objectExchange.runImageObject.bind(
+      native.sessionDispatch.objectExchange
+    );
     const image = vi
-      .spyOn(native.sessionDispatch, 'effect')
-      .mockImplementation(
-        async (requestOrConnection: object, carried?: NanoHostSessionEffectRequest) => {
-          const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
-          if (!held && request.kind === 'image.acquire') {
-            held = true;
-            if (!request.requestId) throw new Error('Image acquisition has no original intent.');
-            entered.resolve(request.requestId);
-            await releaseImage.promise;
-          }
-          return carried ? effect(requestOrConnection, carried) : effect(request);
+      .spyOn(native.sessionDispatch.objectExchange, 'runImageObject')
+      .mockImplementation(async (request) => {
+        if (!held && request.operation === 'image.acquire') {
+          held = true;
+          if (!request.objectId) throw new Error('Image acquisition has no original intent.');
+          entered.resolve(request.objectId);
+          await releaseImage.promise;
         }
-      );
+        return runImageObject(request);
+      });
     const prepare = vi.spyOn(native.executor, 'prepareLaunchForTurn');
     const admit = (entry: typeof firstEntry, label: string) => {
       const launchId = testEntityId('launch', `image_fifo_${label}`);

@@ -63,8 +63,8 @@ describe('NanoHost extension baseline', () => {
         expect(tables).toEqual(
           [...nanoHostStoreDescriptor.requiredTables, 'lifecycle_original_commits'].sort()
         );
-        // Member claims, physical Epoch history, and retirement covers have different owners.
-        expect(tables).toHaveLength(18);
+        // Member claims, physical Epoch history, retirement covers, and object-exchange tables have different owners.
+        expect(tables).toHaveLength(21);
         const historyColumns = reader.pragma('table_info(nanohost_physical_epochs)') as Array<{
           name: string;
           pk: number;
@@ -91,6 +91,8 @@ describe('NanoHost extension baseline', () => {
         expect(references).toEqual([
           'harness_handles → harness_instance_records CASCADE',
           'harness_instance_records → sandbox_runtime_records CASCADE',
+          'nanohost_desired_objects → nanohost_runtime_targets CASCADE',
+          'nanohost_desired_revisions → nanohost_runtime_targets CASCADE',
           'nanohost_physical_epochs → nanohost_runtime_targets CASCADE',
           'sandbox_runtime_records → nanohost_runtime_targets RESTRICT',
           'worker_storage_bindings → nanohost_runtime_targets RESTRICT',

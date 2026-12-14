@@ -1019,7 +1019,7 @@ describe('workspace review application', () => {
             storageRef: testEntityId('wst', 'accepted-native-volume'),
             scopeDigest: `sha256:${'1'.repeat(64)}`,
             attachmentGeneration: 1,
-            sandboxId: `sandbox_test_${changeSet.materializationRecordId}`,
+            sandboxId: testEntityId('sbxi', changeSet.materializationRecordId),
             workSlot: 'work',
             collectionId: 'baseline',
             launchId: testEntityId('launch', 'accepted-native-session'),

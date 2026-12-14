@@ -381,6 +381,8 @@ export interface WorkerGovernanceMaterializationContext {
    * A Turn that reuses an open binding ignores it.
    */
   nativeResume?: WorkerGovernanceNativeResume | null;
+  /** Single Thread session plan carried by value from preparation to materialization and JOIN/BIND. */
+  sessionPlan?: import('./native-resume-selection.js').ExecutableThreadSessionPlan;
   /** Frozen original Login choice, confined to this live Turn's existing session. */
   harnessLoginSelection?: import('./harness-login-selection.js').PreparedHarnessLoginSelection;
   /** Host-side workspace roots available to NanoCore but not uploaded in raw form to workers. */
@@ -1289,7 +1291,8 @@ export interface WorkerGovernanceBackend extends ExecutionBackend {
     workspaceDb: WorkspaceDb,
     deliverRuntimeFiles?: () => Promise<void>,
     admitSandboxTurn?: (
-      reservation: import('../storage/sandbox-turn-admission-codecs.js').SandboxTurnAdmission
+      reservation: import('../storage/sandbox-turn-admission-codecs.js').SandboxTurnAdmission,
+      expectedContinuityBasis?: import('../storage/work-turn-admission-read.js').FrozenThreadContinuityBasis
     ) => Promise<SandboxTurnWorkspaceAdmission>
   ): Promise<void>;
 

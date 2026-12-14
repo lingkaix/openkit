@@ -295,16 +295,60 @@ export function createRealBackedModeledNanoHostExchange(
     if (pin) epochPinned = true;
   };
 
-  const currentReadiness = (): NanoHostExchangeReadiness => ({
-    targetId: activeTargetId,
-    identityId: activeIdentityId,
-    deploymentId,
-    connectionGeneration,
-    connectionId: physicalConnection.connectionId,
-    physicalEpoch: activePhysicalEpoch,
-    receiptStoreId: sessionReceiptStoreId,
-    ...(storage ? { nativeStorage: storage } : {}),
-  });
+  const currentReadiness = (): NanoHostExchangeReadiness => {
+    const liveTarget =
+      shared && storage
+        ? (() => {
+            const read = storage.owner.readRuntimeTarget?.(activeTargetId);
+            return read?.state === 'ready' ? read.value : undefined;
+          })()
+        : undefined;
+    return {
+      targetId: activeTargetId,
+      identityId: activeIdentityId,
+      deploymentId,
+      connectionGeneration: liveTarget?.connectionGeneration ?? connectionGeneration,
+      connectionId: physicalConnection.connectionId,
+      physicalEpoch: liveTarget?.physicalEpoch ?? activePhysicalEpoch,
+      receiptStoreId: liveTarget?.receiptStoreId ?? sessionReceiptStoreId,
+      ...(storage ? { nativeStorage: storage } : {}),
+    };
+  };
+
+  const syncSharedBarrierConnection = () => {
+    if (!shared || !storage) return;
+    const read = storage.owner.readRuntimeTarget?.(activeTargetId);
+    const liveTarget = read?.state === 'ready' ? read.value : undefined;
+    if (!liveTarget?.ready || !liveTarget.physicalEpoch) return;
+    const barrier = storage.v2?.publicationBarrier ?? storage.publicationBarrier;
+    const binding = {
+      targetId: activeTargetId,
+      identityId: activeIdentityId,
+      deploymentId,
+      connectionGeneration: liveTarget.connectionGeneration,
+      connectionId: physicalConnection.connectionId,
+      physicalEpoch: liveTarget.physicalEpoch,
+      receiptStoreId: liveTarget.receiptStoreId ?? sessionReceiptStoreId,
+    };
+    if (
+      liveTarget.connectionGeneration !== connectionGeneration ||
+      (barrier && !barrier.isOriginalConnectionCurrent(binding))
+    ) {
+      connectionGeneration = liveTarget.connectionGeneration;
+      activePhysicalEpoch = liveTarget.physicalEpoch;
+      physicalConnection.connectionId = randomUUID();
+      if (
+        barrier &&
+        'registerActiveConnection' in barrier &&
+        typeof barrier.registerActiveConnection === 'function'
+      ) {
+        barrier.registerActiveConnection({
+          ...binding,
+          connectionId: physicalConnection.connectionId,
+        });
+      }
+    }
+  };
 
   const ensureStorage = async (
     targetId?: string,
@@ -324,6 +368,13 @@ export function createRealBackedModeledNanoHostExchange(
       })();
     }
     const readyStorage = await storageInit;
+    if (shared) {
+      syncSharedBarrierConnection();
+    }
+    if (!shared && targetId && allocatedTargets.size === 0) {
+      activeTargetId = targetId;
+      activeIdentityId = targetId;
+    }
     const resolvedTarget = targetId ?? activeTargetId;
     if (!allocatedTargets.has(resolvedTarget)) {
       const allocated = await transitionAdmittedNanoHostRuntimeTarget(readyStorage, {

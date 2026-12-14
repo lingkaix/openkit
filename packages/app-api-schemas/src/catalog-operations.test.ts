@@ -77,10 +77,14 @@ describe('Agent, Worker and resource catalog definitions', () => {
       ...WORKER_OPERATION_DEFINITIONS,
       ...CATALOG_OPERATION_DEFINITIONS,
     };
-    expect(Object.keys(definitions)).toHaveLength(27);
+    expect(Object.keys(definitions)).toHaveLength(28);
     const digest = `sha256:${'a'.repeat(64)}`;
     const tree = [{ kind: 'file', path: 'SKILL.md', contentBase64: 'cHJvb2Y=' }];
     const validModelInputs = {
+      'agent.start': {
+        scopeKey: 'chat:th_00000000-0000-7000-8000-000000000001',
+        expectedRevision: 1,
+      },
       'agent.health-refresh': {},
       'agent.list': {},
       'agent.read': { agentId: 'agent_proof' },
@@ -169,6 +173,8 @@ describe('Agent, Worker and resource catalog definitions', () => {
       expect(model.shape).not.toHaveProperty('workspaceId');
       expect(model.shape).not.toHaveProperty('requestId');
     }
+    expect(AGENT_OPERATION_DEFINITIONS['agent.start'].mutating).toBe(true);
+    expect(AGENT_OPERATION_DEFINITIONS['agent.start'].policyOperation).toBe('turn.run');
     expect(AGENT_OPERATION_DEFINITIONS['agent.health-refresh'].mutating).toBe(true);
     expect(WORKER_OPERATION_DEFINITIONS['worker.list'].mutating).toBe(false);
     expect(CATALOG_OPERATION_DEFINITIONS['catalog.skill-candidate-submit'].policyOperation).toBe(

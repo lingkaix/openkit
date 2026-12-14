@@ -692,7 +692,11 @@ export const taskTerminalReplayCloseoutOwnership: (input: {
       })
     );
     const retained = checkpoint();
-    expect(retained).toMatchObject({ stage: 'completed', stopReason: 'completed' });
+    expect(retained).toMatchObject(
+      entry === 'assistant'
+        ? { stage: 'running_worker', stopReason: null }
+        : { stage: 'completed', stopReason: 'completed' }
+    );
     const terminalTurn = structuredClone(store.getTurnById(workerTurnId));
     expect(terminalTurn).toMatchObject({
       triggerActor: { kind: 'user', id: scope.actorId },

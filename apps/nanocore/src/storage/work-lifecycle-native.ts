@@ -15,8 +15,12 @@ import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';
 import { controlThreads, controlTurns } from './schema/work-product.js';
 import { LaunchEvidenceSchema, readOriginalTurnRun } from './turn-launch-records.js';
 import {
+  assertFrozenThreadContinuityBasisInTransaction,
   assertSandboxTurnRunning,
+  assertThreadBindingConsistency,
+  type FrozenThreadContinuityBasis,
   readThreadResumeProof,
+  readThreadResumeProofByRunId,
   wasSandboxTurnNeverAdmitted,
 } from './work-turn-admission-read.js';
 import {
@@ -70,6 +74,7 @@ export function admitTurnWithThreadBindingInTransaction(
     readonly timestamp: string;
     readonly sandboxAdmission?: SandboxTurnAdmission;
     readonly sandboxParticipantId?: string;
+    readonly expectedContinuityBasis?: FrozenThreadContinuityBasis;
   }
 ): { readonly threadRevision: number; readonly turnRevision: number } {
   const originalKey = `turn-admit:${input.turnId}:${input.expectedTurnRevision}`;
@@ -171,15 +176,103 @@ export function admitTurnWithThreadBindingInTransaction(
         if (readGoalState(db, reservation.workspaceId, parentGoalId) !== 'Active')
           throw new Error('Turn T1 requires its original Goal to be Active.');
       }
-      if (
-        reservation &&
-        ((binding?.sessionRef ?? null) !== reservation.requestedSession ||
-          input.sessionRef !== reservation.requestedSession ||
-          input.harnessKind !== reservation.harnessKind)
-      )
-        throw new Error('G1: requested session changed after participant reservation.');
-      // G1: revalidate selected harness_kind / session_ref against current thread_binding & delayed prior-run reports.
       if (binding) {
+        assertThreadBindingConsistency(db, binding);
+      }
+      if (input.expectedContinuityBasis) {
+        const continuityWorkspaceId =
+          reservation?.workspaceId ??
+          drizzle(db)
+            .select({ workspaceId: controlThreads.workspaceId })
+            .from(controlThreads)
+            .where(eq(controlThreads.id, thread.id))
+            .get()?.workspaceId;
+        if (!continuityWorkspaceId) {
+          throw new Error('G1: missing Thread workspace identity for continuity basis check.');
+        }
+        assertFrozenThreadContinuityBasisInTransaction(
+          db,
+          continuityWorkspaceId,
+          thread.id,
+          input.expectedContinuityBasis
+        );
+      }
+      if (reservation) {
+        if (
+          input.sessionRef !== reservation.requestedSession ||
+          input.harnessKind !== reservation.harnessKind
+        ) {
+          throw new Error('G1: requested session changed after participant reservation.');
+        }
+        const currentReportRunId = binding?.priorRunReport?.runId ?? null;
+        if (currentReportRunId !== reservation.sourceReportRunId) {
+          throw new Error(
+            'G1: requested session source report changed after participant reservation.'
+          );
+        }
+        if (reservation.requestedSession === null) {
+          if (reservation.kind !== 'join') {
+            throw new Error('G1: participant BIND requires a proved requested session.');
+          }
+          if (binding && binding.sessionRef !== null) {
+            if (reservation.sourceReportRunId === null) {
+              throw new Error('G1: requested session changed after participant reservation.');
+            }
+            const priorProof = readThreadResumeProof(db, reservation.workspaceId, thread.id);
+            if (!priorProof || priorProof.runId !== reservation.sourceReportRunId) {
+              throw new Error('G1: requested session changed after participant reservation.');
+            }
+            const priorTurnRow = drizzle(db)
+              .select({ recordJson: controlTurns.recordJson })
+              .from(controlTurns)
+              .where(
+                and(eq(controlTurns.id, priorProof.turnId), eq(controlTurns.threadId, thread.id))
+              )
+              .get();
+            const priorAgentId = priorTurnRow
+              ? parseRecordObject(priorTurnRow.recordJson).agentId
+              : null;
+            const currentAgentId = parseRecordObject(turn.recordJson).agentId;
+            if (priorProof.harnessKind === input.harnessKind && priorAgentId === currentAgentId) {
+              throw new Error('G1: requested session changed after participant reservation.');
+            }
+          }
+        } else {
+          if (
+            !binding ||
+            typeof binding.currentRun !== 'string' ||
+            binding.currentRun.length === 0 ||
+            binding.harnessKind !== input.harnessKind ||
+            binding.sessionRef !== reservation.requestedSession ||
+            reservation.sourceReportRunId === null
+          ) {
+            throw new Error('G1: requested session changed after participant reservation.');
+          }
+          const proof = readThreadResumeProofByRunId(
+            db,
+            reservation.workspaceId,
+            thread.id,
+            reservation.sourceReportRunId
+          );
+          if (
+            proof.harnessKind !== binding.harnessKind ||
+            proof.sessionRef !== binding.sessionRef
+          ) {
+            throw new Error('G1: requested session changed after participant reservation.');
+          }
+          if (
+            reservation.kind === 'bind' &&
+            (proof.participantId !== input.sandboxParticipantId ||
+              proof.incarnationId !== reservation.incarnationId ||
+              proof.harnessInstanceId !== reservation.harnessInstanceId ||
+              proof.bindingId !== reservation.bindingId ||
+              proof.launchId !== input.launch?.launchId)
+          ) {
+            throw new Error('G1: participant BIND does not match the proved Thread session.');
+          }
+        }
+      } else if (binding) {
+        // G1: revalidate selected harness_kind / session_ref against current thread_binding & delayed prior-run reports.
         if (binding.harnessKind !== input.harnessKind) {
           throw new Error('G1: current thread binding conflicts with selected harnessKind.');
         }
@@ -242,10 +335,16 @@ export function admitTurnWithThreadBindingInTransaction(
       // A resumed context inherits the exact reporting Turn, even if its process was retired.
       if (
         input.sandboxAdmission &&
-        (input.sessionRef || input.sandboxAdmission.kind === 'bind') &&
+        input.sessionRef !== null &&
+        input.sandboxAdmission.sourceReportRunId !== null &&
         turnRecord.externallyInfluenced === false
       ) {
-        const report = readThreadResumeProof(db, input.sandboxAdmission.workspaceId, thread.id);
+        const report = readThreadResumeProofByRunId(
+          db,
+          input.sandboxAdmission.workspaceId,
+          thread.id,
+          input.sandboxAdmission.sourceReportRunId
+        );
         const source =
           report &&
           drizzle(db).get<{
@@ -280,12 +379,19 @@ export function admitTurnWithThreadBindingInTransaction(
         ? thread.revision
         : thread.revision + 1;
       if (!input.skipThreadRevisionBump) {
-        const nextBinding: ThreadBindingFact = {
-          harnessKind: input.harnessKind,
-          sessionRef: input.sessionRef ?? binding?.sessionRef ?? null,
-          currentRun: runOccurrenceId,
-          ...(binding?.priorRunReport ? { priorRunReport: binding.priorRunReport } : {}),
-        };
+        const nextBinding: ThreadBindingFact =
+          input.sessionRef === null && (input.sandboxAdmission || !binding?.sessionRef)
+            ? {
+                harnessKind: input.harnessKind,
+                sessionRef: null,
+                currentRun: runOccurrenceId,
+              }
+            : {
+                harnessKind: input.harnessKind,
+                sessionRef: input.sessionRef ?? binding?.sessionRef ?? null,
+                currentRun: runOccurrenceId,
+                ...(binding?.priorRunReport ? { priorRunReport: binding.priorRunReport } : {}),
+              };
         threadRecord.threadBinding = nextBinding;
         const threadUpdated = db
           .prepare(

@@ -321,32 +321,56 @@ mod tests {
             .unwrap();
         let root =
             std::env::temp_dir().join(format!("nanohost-telemetry-export-{}", std::process::id()));
-        let (mut coordinator, _) = runtime.block_on(async {
-            crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root)
+        let mut owner = runtime.block_on(async {
+            let (coordinator, _) =
+                crate::epoch_coordinator::EpochCoordinator::admitted_collection_fixture(&root)
+                    .await;
+            crate::create_receipt_witness_tests::executors(
+                &root,
+                &root.join("receipts"),
+                coordinator,
+            )
         });
-        let mut command = crate::nanocore_session::PolledEffectCommand {
-            kind: crate::epoch_coordinator::RuntimeEffectKind::InspectStorage,
-            request_id: "a".repeat(64),
-            origin_physical_epoch: None,
-            input: serde_json::json!({"storageRef": "storage-one", "attachmentGeneration": 1}),
-            file_data: None,
-            admission_failure: None,
-            trace_context: Context::new(),
-        };
-        let mut before =
-            match crate::execute_effect_command(&mut coordinator, &mut command).unwrap() {
-                crate::ExecutedEffectResult::Json(value) => value,
-                _ => panic!("inspection returns JSON"),
+        async fn inspect(
+            owner: &mut crate::object_executors::ObjectExecutorRuntime,
+            id: String,
+        ) -> serde_json::Value {
+            use crate::host_kernel::{ExecutorOutcome, KernelAction, KernelEvent};
+            owner.dispatch_action(
+                KernelAction::StartObject {
+                    id: id.clone(),
+                    kind: crate::object_contract::HostObjectKind::Storage,
+                    spec: serde_json::json!({
+                        "operation":"inspect", "storageRef":"storage-one", "attachmentGeneration":1,
+                    }),
+                    attempt: 1,
+                    deadline_ms: 60_000,
+                },
+                None,
+                None,
+            );
+            let event = owner.recv().await.unwrap();
+            let KernelEvent::ExecutorFinished {
+                id: observed,
+                attempt: 1,
+                outcome: ExecutorOutcome::Succeeded { result },
+            } = event
+            else {
+                panic!("storage inspection did not succeed: {event:?}")
             };
+            assert_eq!(observed, id);
+            result
+        }
+        // Queue the real startup observation independently of whether the
+        // storage executor itself emits an execution span.
+        let mut startup = Observation::start("nanohost.epoch.start", &Context::new(), vec![], None);
+        startup.finish(true);
+        let mut before = runtime.block_on(inspect(&mut owner, "a".repeat(64)));
         assert!(
             provider.force_flush().is_err(),
             "the actual stock exporter must observe the unavailable collector"
         );
-        let mut after = match crate::execute_effect_command(&mut coordinator, &mut command).unwrap()
-        {
-            crate::ExecutedEffectResult::Json(value) => value,
-            _ => panic!("inspection returns JSON"),
-        };
+        let mut after = runtime.block_on(inspect(&mut owner, "b".repeat(64)));
         assert_eq!(before["state"], "attached");
         // Live host capacity changes independently of exporter and association state.
         before.as_object_mut().unwrap().remove("capacity");
@@ -354,7 +378,7 @@ mod tests {
         assert_eq!(before, after);
         global::set_tracer_provider(opentelemetry::trace::noop::NoopTracerProvider::new());
         let _ = provider.shutdown_with_timeout(std::time::Duration::from_millis(20));
-        drop(coordinator);
+        drop(owner);
         std::fs::remove_dir_all(root).unwrap();
     }
 

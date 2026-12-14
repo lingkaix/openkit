@@ -32,11 +32,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
-use super::{
-    S6Root, SECOND_SBXI, VECTOR_NH_NAME, VECTOR_SBXI, create_command_for, delete_command_for,
-    run_scripted_host_session_observing, run_scripted_host_session_with_timeout, v1_address_for,
-};
+use super::{S6Root, SECOND_SBXI, VECTOR_NH_NAME, VECTOR_SBXI, create_command_for, v1_address_for};
 use crate::epoch_coordinator::EpochCoordinator;
+use crate::host_kernel::{ExecutorOutcome, KernelAction, KernelEvent};
 use crate::openshell_client::{
     LifecycleEffectKind, LifecycleEffectRequest, NanoHostOpenShellClient,
 };
@@ -1230,7 +1228,7 @@ fn s6_lab_policy() -> SandboxPolicy {
     }
 }
 
-/// Uses the shipping Create reservation and actual provider path before a wire Stop.
+/// Uses the shipping Create reservation and actual provider path before an executor Stop.
 fn create_stock_subject(coordinator: &mut EpochCoordinator, command: &Value) {
     let (_, locator) = crate::openshell_address::command_address(command).unwrap();
     let name = locator.as_str();
@@ -1416,11 +1414,73 @@ fn handle_proxy_conn(
     Ok(())
 }
 
+// These isolated fixtures already own a physical Create when the Stop
+// arrives. A fresh kernel would truthfully report no local start; drive
+// the production Stop executor against the actual owner and its receipts.
+struct LabStop {
+    runtime: crate::object_executors::ObjectExecutorRuntime,
+    object: Value,
+    _root: S6Root,
+}
+
+impl LabStop {
+    fn new(label: &str, coordinator: EpochCoordinator, create: Value) -> Self {
+        let root = S6Root::new(label);
+        let object = super::absent(super::standing(create, coordinator.physical_epoch()));
+        let runtime = crate::create_receipt_witness_tests::executors(
+            &root.0,
+            &root.0.join("receipts"),
+            coordinator,
+        );
+        Self {
+            runtime,
+            object,
+            _root: root,
+        }
+    }
+
+    async fn stop(&mut self, seconds: u64) -> ExecutorOutcome {
+        self.runtime.dispatch_action(
+            KernelAction::StopObject {
+                id: self.object["id"].as_str().unwrap().to_owned(),
+                kind: crate::object_contract::HostObjectKind::Sandbox,
+                spec: self.object["spec"].clone(),
+                attempt: 1,
+                deadline_ms: 120_000,
+            },
+            None,
+            None,
+        );
+        let event = tokio::time::timeout(Duration::from_secs(seconds), self.runtime.recv())
+            .await
+            .expect("physical Stop deadline")
+            .unwrap();
+        let KernelEvent::ExecutorFinished {
+            id,
+            attempt: 1,
+            outcome,
+        } = event
+        else {
+            panic!("unexpected physical event {event:?}");
+        };
+        assert_eq!(id, self.object["id"]);
+        outcome
+    }
+}
+
+fn exact(outcome: &ExecutorOutcome) -> bool {
+    matches!(outcome, ExecutorOutcome::Absent {
+        proof: crate::object_contract::HostObjectAbsenceProof::ExactStop {
+            incarnation_id, origin_physical_epoch, observing_physical_epoch, ..
+        }
+    } if incarnation_id == VECTOR_SBXI && origin_physical_epoch == observing_physical_epoch)
+}
+
 /// W2 physical isolation witness: stopping subject A through the shipping Host must let a
 /// physically isolated sibling B continue real container I/O without whole-daemon emptiness failure.
 #[test]
 #[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]
-#[should_panic(expected = "S6 W2: shipping Host stop of A must succeed with live sibling B")]
+
 fn w2_lab_physically_isolated_sibling_io_continues() {
     run_in_s0_lab(
         "w2_lab_physically_isolated_sibling_io_continues",
@@ -1466,27 +1526,9 @@ fn w2_lab_physically_isolated_sibling_io_continues() {
                 let create_cmd =
                     create_command_for(&coordinator, VECTOR_SBXI, VECTOR_SBXI, 1, "storage-one", 2);
                 create_stock_subject(&mut coordinator, &create_cmd);
-                let delete_cmd = delete_command_for(&create_cmd);
-                let session_root = S6Root::new("w2-lab-delete");
-                let (outcome, _readiness, results, _) = run_scripted_host_session_with_timeout(
-                    &session_root,
-                    coordinator,
-                    vec![("/api/nanohost/transport/effects/sandbox.delete", delete_cmd)],
-                    1,
-                    Duration::from_secs(60),
-                )
-                .await;
-                let live_a_after = lab.docker_cids_for(name_a);
-                let stop_exact = outcome.is_ok()
-                    && results.len() == 1
-                    && results[0].1.get("state").and_then(Value::as_str) == Some("deleted")
-                    && results[0]
-                        .1
-                        .get("proofKind")
-                        .or_else(|| results[0].1.pointer("/proof/kind"))
-                        .and_then(Value::as_str)
-                        == Some("exact")
-                    && live_a_after.is_empty();
+            let outcome = LabStop::new("w2-lab-stop", coordinator, create_cmd).stop(60).await;
+            let live_a_after = lab.docker_cids_for(name_a);
+            let stop_exact = exact(&outcome) && live_a_after.is_empty();
                 // Verify sibling B can still execute real I/O inside its container.
                 let mut out = Vec::new();
                 let exec_b = client_b
@@ -1516,14 +1558,12 @@ fn w2_lab_physically_isolated_sibling_io_continues() {
                 // WITHOUT failing/fencing due to sibling B!
                 assert!(
                     stop_exact,
-                    "S6 W2: shipping Host stop of A must succeed with live sibling B instead of failing daemon-wide prove_empty_containers, got outcome={outcome:?} results={results:?} live_a_after={live_a_after:?}"
+                    "S6 W2: shipping Host stop of A must succeed with live sibling B instead of failing daemon-wide prove_empty_containers, got outcome={outcome:?} live_a_after={live_a_after:?}"
                 );
             });
         },
     );
 }
-
-const W4_EPOCH_FAULT_CARRIAGE: &str = "nanohost outer session failure: disposition=terminal stage=result operation=sandbox.delete status=none\nnanohost outer session cause: kind=nanohost_epoch_member_failed message=\"nanohost epoch member failed\"";
 
 #[derive(Clone, Copy)]
 enum W4Release {
@@ -1531,7 +1571,7 @@ enum W4Release {
     PastAllowance,
 }
 
-/// Runs the shared W4 held-Create seam through the shipping admission, wire Stop, stock Gateway
+/// Runs the shared W4 held-Create seam through the shipping admission, executor Stop, stock Gateway
 /// restart, and private Docker census.
 ///
 /// Card B line 37: M8 retries or re-observes under the original allowance; at its bound, the
@@ -1587,8 +1627,7 @@ fn run_w4_delayed_create_case(lab: &mut S0LabEnv, release: W4Release) {
         let predecessor_members = matches!(release, W4Release::PastAllowance)
             .then(|| lab.attach_w4_epoch_members(&mut coordinator));
 
-        let delete_cmd = delete_command_for(&create);
-        let session_root = S6Root::new("w4-lab-delete");
+            let mut owner = LabStop::new("w4-lab-stop", coordinator, create);
         let result_observed = Arc::new(tokio::sync::Notify::new());
         let observations_finished = Arc::new(tokio::sync::Notify::new());
         let stop_finished = Arc::new(tokio::sync::Notify::new());
@@ -1599,22 +1638,11 @@ fn run_w4_delayed_create_case(lab: &mut S0LabEnv, release: W4Release) {
         // Keep the same Epoch owner alive until the delayed mutation and stock restart
         // are observed on the closed Gateway socket.
         let stop = async move {
-            let session = run_scripted_host_session_observing(
-                &session_root,
-                coordinator,
-                vec![("/api/nanohost/transport/effects/sandbox.delete", delete_cmd)],
-                1,
-                Duration::from_secs(150),
-                Some(Arc::new(move |_, _, _| {
+                let session = owner.stop(150).await;
+                if exact(&session) {
                     posted.notify_one();
-                    tokio::task::block_in_place(|| {
-                        let _ = tokio::runtime::Handle::current().block_on(
-                            tokio::time::timeout(Duration::from_secs(45), finish.notified()),
-                        );
-                    });
-                })),
-            )
-            .await;
+                    tokio::time::timeout(Duration::from_secs(45), finish.notified()).await.unwrap();
+                }
             let elapsed = stop_started.elapsed();
             stop_done.notify_one();
             (session, elapsed)
@@ -1641,7 +1669,7 @@ fn run_w4_delayed_create_case(lab: &mut S0LabEnv, release: W4Release) {
                         _ = result_observed.notified() => {}
                         _ = stop_finished.notified() => {}
                         _ = tokio::time::sleep(Duration::from_secs(95)) => {
-                            eprintln!("S0 W4-pre: no wire Stop result or Host exit after pre-allowance Create release");
+                            eprintln!("S0 W4-pre: no Stop proof or owner exit after pre-allowance Create release");
                         }
                     }
                     false
@@ -1650,11 +1678,11 @@ fn run_w4_delayed_create_case(lab: &mut S0LabEnv, release: W4Release) {
                     let finished = tokio::select! {
                         _ = stop_finished.notified() => true,
                         _ = result_observed.notified() => {
-                            eprintln!("S0 W4-bound: wire Stop result arrived before the held Create release");
+                            eprintln!("S0 W4-bound: Stop proof arrived before the held Create release");
                             false
                         }
                         _ = tokio::time::sleep(Duration::from_secs(125)) => {
-                            eprintln!("S0 W4-bound: Host did not end result carriage at the Stop allowance");
+                            eprintln!("S0 W4-bound: Host did not end the pending Stop at the Stop allowance");
                             false
                         }
                     };
@@ -1691,7 +1719,7 @@ fn run_w4_delayed_create_case(lab: &mut S0LabEnv, release: W4Release) {
             (sdk2, leaked_cids)
         };
         let ((sdk2, leaked_cids), (session, stop_elapsed)) = tokio::join!(biased; observe, stop);
-        let (outcome, _readiness, results, _) = session;
+            let outcome = session;
         // Clean up any leaked container via SDK before asserting so lab teardown stays spotless.
         if !leaked_cids.is_empty() && let Some(sdk2) = sdk2 {
             let _ = sdk2
@@ -1701,26 +1729,7 @@ fn run_w4_delayed_create_case(lab: &mut S0LabEnv, release: W4Release) {
 
         match release {
             W4Release::BeforeAllowance => {
-                assert!(
-                    outcome.is_ok(),
-                    "S6 W4-pre: shipping Host must complete the wire Stop after the pre-allowance Create release (outcome={outcome:?}, results={results:?})"
-                );
-                assert_eq!(
-                    results.len(),
-                    1,
-                    "S6 W4-pre: exactly one Stop result is required (results={results:?})"
-                );
-                let body = &results[0].1;
-                assert_eq!(
-                    body.get("state").and_then(Value::as_str),
-                    Some("deleted"),
-                    "S6 W4-pre: Stop must report deleted state (results={results:?})"
-                );
-                assert_eq!(
-                    body.get("proofKind").and_then(Value::as_str),
-                    Some("exact"),
-                    "S6 W4-pre: Stop must report Stopped(exact) (results={results:?})"
-                );
+                    assert!(exact(&outcome), "W4-pre: expected exact Stop, got {outcome:?}");
                 assert!(
                     leaked_cids.is_empty(),
                     "S6 W4-pre: exact Stop must leave zero leaked or revived containers after Gateway restart (leaked_cids={leaked_cids:?})"
@@ -1731,15 +1740,9 @@ fn run_w4_delayed_create_case(lab: &mut S0LabEnv, release: W4Release) {
                     stop_elapsed >= Duration::from_secs(90),
                     "S6 W4-bound: the typed Epoch fault must not precede the 90-second Stop allowance (elapsed={stop_elapsed:?}, outcome={outcome:?})"
                 );
-                assert_eq!(
-                    outcome.as_ref().err().map(String::as_str),
-                    Some(W4_EPOCH_FAULT_CARRIAGE),
-                    "S6 W4-bound: past the original allowance the Host must end Stop result carriage with the typed Epoch fault (outcome={outcome:?}, results={results:?})"
-                );
-                assert!(
-                    results.is_empty(),
-                    "S6 W4-bound: the typed Epoch fault must publish zero Stop results (results={results:?})"
-                );
+                    assert!(matches!(&outcome, ExecutorOutcome::Unknown { what, inspection, .. }
+                        if what == "sandbox_stop_epoch_fault" && inspection == "epoch_replacement_required"),
+                        "W4-bound: expected a typed Epoch fault, never absence: {outcome:?}");
                 assert!(
                     leaked_cids.is_empty(),
                     "S6 W4-bound: closed ingress must leave zero leaked or revived containers after Gateway restart (leaked_cids={leaked_cids:?})"
@@ -1750,7 +1753,7 @@ fn run_w4_delayed_create_case(lab: &mut S0LabEnv, release: W4Release) {
 }
 
 /// W4-bound physical witness: hold the admitted Create past the original Stop allowance. The Host
-/// must end result carriage with the typed Epoch fault, publish zero Stop results, and leave zero
+/// must expose the typed Epoch fault, publish zero Stop proofs, and leave zero
 /// leaked or revived containers after the stock Gateway restart.
 #[test]
 #[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]
@@ -1834,16 +1837,7 @@ fn w5_lab_q4_controls_ordered_cgroup_source_withdrawal_and_successor_volume() {
                             .is_some_and(|opts| opts.split(',').any(|o| o == "ro"))
                 });
                 // Drive the stop through the shipping NanoHost `sandbox.delete` outer-session route.
-                let delete_cmd = delete_command_for(&create_cmd);
-                let session_root = S6Root::new("w5-lab-delete");
-                let _ = run_scripted_host_session_with_timeout(
-                    &session_root,
-                    coordinator,
-                    vec![("/api/nanohost/transport/effects/sandbox.delete", delete_cmd)],
-                    1,
-                    Duration::from_secs(60),
-                )
-                .await;
+            let _ = LabStop::new("w5-lab-stop", coordinator, create_cmd).stop(60).await;
                 if !lab.docker_cids_for(VECTOR_NH_NAME).is_empty() {
                     let _ = sdk
                         .delete_sandbox(VECTOR_NH_NAME, openshell_sdk::DeleteOptions::default())
@@ -1862,9 +1856,7 @@ fn w5_lab_q4_controls_ordered_cgroup_source_withdrawal_and_successor_volume() {
 /// detaching the writer, and after release + G+1 reuse, replaying G's stop spares G+1 bytes.
 #[test]
 #[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]
-#[should_panic(
-    expected = "S6 W6: shipping Host detached physical writer while projection mount was EBUSY instead of holding StopPending"
-)]
+
 fn w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1() {
     run_in_s0_lab(
         "w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1",
@@ -1880,18 +1872,11 @@ fn w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1() {
                     lab.start_stock_coordinator("coord-w6", 17676).await;
                 let vol_root = PathBuf::from(crate::persistent_volume::PERSISTENT_VOLUME_ROOT);
                 let mut store = test_store(&vol_root);
-                let (_assoc, vol_dir) =
-                    stored_association(&store, "storage-w6", VECTOR_NH_NAME, 1);
+                let (_assoc, vol_dir) = stored_association(&store, "storage-w6", VECTOR_NH_NAME, 1);
                 fs::write(vol_dir.join("sentinel.txt"), b"w6-physical-sentinel").unwrap();
 
-                let create_cmd = create_command_for(
-                    &coordinator,
-                    VECTOR_SBXI,
-                    VECTOR_SBXI,
-                    1,
-                    "storage-w6",
-                    1,
-                );
+                let create_cmd =
+                    create_command_for(&coordinator, VECTOR_SBXI, VECTOR_SBXI, 1, "storage-w6", 1);
                 create_stock_subject(&mut coordinator, &create_cmd);
                 let proj = sources.join(VECTOR_NH_NAME).join("0");
                 let busy_holder = File::open(&proj).expect("hold busy fd on original projection");
@@ -1900,42 +1885,28 @@ fn w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1() {
                     !busy_umount.success(),
                     "control: mount must be EBUSY while fd is held"
                 );
-                let mount = Arc::new(Mutex::new(Some(busy_holder)));
-                let captured = Arc::new(Mutex::new(None));
-                let observe_root = vol_root.clone();
-                let observation = Arc::clone(&captured);
-                let delete_cmd = delete_command_for(&create_cmd);
-                let session_root = S6Root::new("w6-lab-delete");
-                let (outcome, _readiness, results, _) = run_scripted_host_session_observing(
-                    &session_root,
-                    coordinator,
-                    vec![
-                        ("/api/nanohost/transport/effects/sandbox.delete", delete_cmd.clone()),
-                        ("/api/nanohost/transport/effects/sandbox.delete", delete_cmd),
-                    ],
-                    2,
-                    Duration::from_secs(120),
-                    Some(Arc::new(move |_, _, count| {
-                        if count == 1 {
-                            *observation.lock().unwrap() =
-                                Some(test_store(&observe_root).inspect("storage-w6", 1));
-                            drop(mount.lock().unwrap().take());
-                        }
-                    })),
-                )
-                .await;
-                let inspected_during_busy = captured.lock().unwrap().take().unwrap_or(Value::Null);
-
-                // S6 W6 deciding check: while a projection mount for G=1 is EBUSY, shipping Host
-                // stop must return StopPending and MUST NOT detach the physical writer!
-                let held_stop_pending = outcome.is_ok()
-                    && results.first().is_some_and(|(_, body)| {
-                        body.get("state").and_then(Value::as_str) == Some("stop-pending")
-                    })
-                    && inspected_during_busy["state"] == "attached";
+                // R6 no longer puts StopPending on the wire. Observe the owner
+                // directly at the point the off-loop executor would keep waiting.
+                let epoch = coordinator.physical_epoch().to_string();
+                let (coordinator, pending) = tokio::task::spawn_blocking(move || {
+                    let pending = coordinator.stop_incarnation(VECTOR_SBXI, &epoch, VECTOR_NH_NAME);
+                    (coordinator, pending)
+                })
+                .await
+                .unwrap();
+                let inspected = test_store(&vol_root).inspect("storage-w6", 1);
                 assert!(
-                    held_stop_pending,
-                    "S6 W6: shipping Host detached physical writer while projection mount was EBUSY instead of holding StopPending (outcome={outcome:?}, results={results:?}, inspected={inspected_during_busy})"
+                    matches!(&pending, Ok(proof) if proof.state == "stop-pending"),
+                    "S6 W6: busy projection must keep Stop pending"
+                );
+                assert_eq!(inspected["state"], "attached");
+                drop(busy_holder);
+                let stopped = LabStop::new("w6-lab-stop", coordinator, create_cmd)
+                    .stop(120)
+                    .await;
+                assert!(
+                    exact(&stopped),
+                    "W6: expected exact Stop after unmount: {stopped:?}"
                 );
 
                 // Once unmounted, verify G+1 successor reuse preserves sentinel bytes.
@@ -1971,9 +1942,7 @@ fn w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1() {
 /// outside kernel/daemon/store facts.
 #[test]
 #[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]
-#[should_panic(
-    expected = "S6 W7: fresh same-Epoch stop worker with zero prior memory must reconstruct outside facts"
-)]
+
 fn w7_lab_same_epoch_stop_worker_crash_cuts_and_double_replay() {
     run_in_s0_lab(
         "w7_lab_same_epoch_stop_worker_crash_cuts_and_double_replay",
@@ -2009,33 +1978,11 @@ fn w7_lab_same_epoch_stop_worker_crash_cuts_and_double_replay() {
                 worker2.fixture_gateway(sdk.clone());
                 worker1.fixture_move_s0_epoch_to(&mut worker2);
                 drop(worker1);
-                let delete_cmd = delete_command_for(&create_cmd);
-                let session_root = S6Root::new("w7-lab-replay");
-                let (outcome, _readiness, results, _) = run_scripted_host_session_with_timeout(
-                    &session_root,
-                    worker2,
-                    vec![
-                        (
-                            "/api/nanohost/transport/effects/sandbox.delete",
-                            delete_cmd.clone(),
-                        ),
-                        ("/api/nanohost/transport/effects/sandbox.delete", delete_cmd),
-                    ],
-                    2,
-                    Duration::from_secs(60),
-                )
-                .await;
-                let live_after = lab.docker_cids_for(VECTOR_NH_NAME);
-                let both_exact = outcome.is_ok()
-                    && results.len() == 2
-                    && results.iter().all(|(_, body)| {
-                        body.get("state").and_then(Value::as_str) == Some("deleted")
-                            && body
-                                .get("proofKind")
-                                .or_else(|| body.pointer("/proof/kind"))
-                                .and_then(Value::as_str)
-                                == Some("exact")
-                    });
+            let mut owner = LabStop::new("w7-lab-replay", worker2, create_cmd);
+            let outcome = owner.stop(60).await;
+            let replay = owner.stop(60).await;
+            let live_after = lab.docker_cids_for(VECTOR_NH_NAME);
+            let both_exact = exact(&outcome) && exact(&replay);
                 // Clean up container via SDK if shipping Host left it live so lab teardown stays spotless.
                 if !live_after.is_empty() {
                     let _ = sdk
@@ -2044,7 +1991,7 @@ fn w7_lab_same_epoch_stop_worker_crash_cuts_and_double_replay() {
                 }
                 assert!(
                     both_exact && live_after.is_empty(),
-                    "S6 W7: fresh same-Epoch stop worker with zero prior memory must reconstruct outside facts and return Stopped(exact) across double replay with zero live containers, got outcome={outcome:?} results={results:?} live_after={live_after:?}"
+                    "S6 W7: fresh same-Epoch stop worker with zero prior memory must reconstruct outside facts and return Stopped(exact) across double replay with zero live containers, got outcome={outcome:?} replay={replay:?} live_after={live_after:?}"
                 );
             });
         },

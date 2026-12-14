@@ -1023,9 +1023,10 @@ export async function assertCapturedOutcome(
         store.listThreadTurns('ws_00000000-0000-7000-8000-000000000001', firstTask.turn.threadId)
       ).toHaveLength(count);
       providerFault!.mockRestore();
+      // Standalone Task closeout retired firstTask's Sandbox; continue the shared Worker Thread via task.start.
       const user = app.request(
         ...operationRequest(
-          'conversation.submit',
+          'task.start',
           {
             workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
             threadId: firstTask.turn.threadId,
@@ -1036,8 +1037,7 @@ export async function assertCapturedOutcome(
             body: JSON.stringify({
               input: 'Continue after refused admission.',
               requestId: '0190f4c8-0000-7000-8000-000000000599',
-              artifactRefs: [],
-              targetRef: `running-worker:${encodeURIComponent(firstTask.turn.threadId)}:${encodeURIComponent(agentSetup.manifest.id)}`,
+              agentId: agentSetup.manifest.id,
             }),
           }
         )

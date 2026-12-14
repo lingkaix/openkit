@@ -301,11 +301,13 @@ describe('B5 attributed Boot recovery', () => {
       // Stopped retained state: each Worker outcome Turn ended before its delivery was recorded.
       if (action === 'unknown')
         await withSeedStore(root, async (store) => {
-          for (const entry of seeded)
+          for (const entry of seeded) {
+            await store.updateTurn(entry.deliveryTurnId, { status: 'running' });
             await store.updateTurn(entry.deliveryTurnId, {
               status: 'completed',
               completedAt: COMPLETED_AT,
             });
+          }
         });
       // Stopped retained-row fault: A's second row names the other real Turn of its own Thread.
       const target = seeded[1]!;
@@ -556,7 +558,7 @@ describe('B5 attributed Boot recovery', () => {
 
   it.each([
     { read: 'Workspace', method: 'getWorkspace', within: 'startProductTurn' },
-    { read: 'Thread', method: 'listThreadTurns', within: 'requireAvailableThread' },
+    { read: 'Thread', method: 'readThreadNavigationFacts', within: 'requireAvailableThread' },
     { read: 'final recheck', method: 'getWorkspace', within: 'admitCoreScheduler' },
   ] as const)(
     "holds only the Workspace whose configured Worker outcome fails its owner's $read read before the Core post at startup, with no submission",

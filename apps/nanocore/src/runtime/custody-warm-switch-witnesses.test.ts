@@ -14,7 +14,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WorkspaceMcpServerCatalog } from '@openkit/config-schema';
-import { deriveEntityId } from '@openkit/protocol';
+import { deriveEntityId, type HostDesiredSet } from '@openkit/protocol';
 import { describe, expect, it, vi } from 'vitest';
 import { currentSchedulerAdmissionWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import {
@@ -61,6 +61,9 @@ import {
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import {
+  buildStockInventory,
+  completeStockInventoryObjects,
+  nextStockExchangeSeq,
   postStockNanoHost,
   stockCreateReceipt,
   stockReleasedWriterInspection,
@@ -110,6 +113,7 @@ import {
   NANO_HOST_HARNESS_RESULT_BUDGET_MS,
   readNanoHostThreadHandleLaunch,
 } from './nanohost-harness-records.js';
+import type { HostStorageRunRequest } from './nanohost-object-exchange.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target.js';
 import type { NanoHostSessionEffectRequest } from './nanohost-session-dispatch.js';
 import { getWorkerBackendSession } from './worker-backend-session-records.js';
@@ -669,7 +673,9 @@ async function observeNextEpoch(
   f: Awaited<ReturnType<typeof createWarmSwitchFixture>>,
   creatorAttemptId: string,
   inspect: (
-    ...args: Parameters<typeof stockReleasedWriterInspection>
+    request: Parameters<typeof stockReleasedWriterInspection>[0],
+    binding: Parameters<typeof stockReleasedWriterInspection>[1],
+    storageRequest: HostStorageRunRequest
   ) => unknown = stockReleasedWriterInspection
 ) {
   const { attachment, binding } = readAdmittedTestNanoHost(f.coreDb, (sqlite) => {
@@ -711,15 +717,23 @@ async function observeNextEpoch(
     predecessorFenced: true,
   });
   const inspections: NanoHostSessionEffectRequest['input'][] = [];
-  const dispatch = f.native.sessionDispatch.effect.bind(f.native.sessionDispatch);
+  const runStorageObject = f.native.sessionDispatch.objectExchange.runStorageObject.bind(
+    f.native.sessionDispatch.objectExchange
+  );
   const observed = vi
-    .spyOn(f.native.sessionDispatch, 'effect')
-    .mockImplementation(async (first: object, carried?: NanoHostSessionEffectRequest) => {
-      const request = carried ?? (first as NanoHostSessionEffectRequest);
-      if (request.kind !== 'storage.inspect')
-        return carried ? dispatch(first, carried) : dispatch(request);
-      inspections.push(request.input);
-      return inspect(request, binding);
+    .spyOn(f.native.sessionDispatch.objectExchange, 'runStorageObject')
+    .mockImplementation(async (request) => {
+      if (request.operation !== 'storage.inspect') return runStorageObject(request);
+      const input = {
+        storageRef: request.spec.storageRef,
+        attachmentGeneration: request.spec.attachmentGeneration,
+      };
+      inspections.push(input);
+      return inspect(
+        { kind: 'storage.inspect', requestId: request.objectId, input },
+        binding,
+        request
+      );
     });
   return {
     observer: { ...successor, physicalEpoch },
@@ -814,9 +828,15 @@ describe('Astra custody original retirement regressions', () => {
       expect(before.runtime).toBeDefined();
       const observation = await observeNextEpoch(f, a.attempt.attemptId, (request, binding) => {
         // An inspection reply supplies evidence; it does not commit any of the Native changes.
-        expect(read()).toEqual(before);
+        expect(read()).toEqual(beforeInspection);
         return stockReleasedWriterInspection(request, binding);
       });
+      const beforeInspection = read();
+      expect(beforeInspection).toMatchObject({
+        member: { state: 'closing' },
+        storage: { state: 'attached' },
+      });
+      expect(beforeInspection.runtime).toBeDefined();
       try {
         await f.admit('c', B, true);
         expect(observation.inspections).toEqual([observation.originalWriter]);
@@ -853,6 +873,12 @@ describe('Astra custody original retirement regressions', () => {
       });
       expect(before.runtime).toBeDefined();
       const observation = await observeNextEpoch(f, a.attempt.attemptId);
+      const beforeRetirement = read();
+      expect(beforeRetirement).toMatchObject({
+        member: { state: 'closing' },
+        storage: { state: 'attached' },
+      });
+      expect(beforeRetirement.runtime).toBeDefined();
       try {
         const incoming = await f.prepareAdmission('next', B, true);
         const createsBefore = f.effects('sandbox.create').length;
@@ -862,7 +888,7 @@ describe('Astra custody original retirement regressions', () => {
           expect(observation.inspections).toEqual([observation.originalWriter]);
           expect(f.effects('sandbox.create')).toHaveLength(createsBefore);
           expect(read(), 'a final-write refusal must leave no partial Native retirement').toEqual(
-            before
+            beforeRetirement
           );
         });
         // A Native write refusal terminates that Turn's preparation. Retry the original
@@ -910,39 +936,22 @@ describe('Astra custody original retirement regressions', () => {
         const removedTarget = original.targets.find(({ target }) => target === '/sandbox')!;
         expect(removedTarget).toMatchObject({ active: true, initialized: true });
         const changedImage = `sha256:${'b'.repeat(64)}`;
-        const effect = f.native.sessionDispatch.effect.bind(f.native.sessionDispatch);
+        const runImageObject = f.native.sessionDispatch.objectExchange.runImageObject.bind(
+          f.native.sessionDispatch.objectExchange
+        );
+        const startSandboxObject = f.native.sessionDispatch.objectExchange.startSandboxObject.bind(
+          f.native.sessionDispatch.objectExchange
+        );
         const image = vi
-          .spyOn(f.native.sessionDispatch, 'effect')
-          .mockImplementation(async (first: object, carried?: NanoHostSessionEffectRequest) => {
-            const request = carried ?? (first as NanoHostSessionEffectRequest);
-            const result = await (carried ? effect(first, carried) : effect(request));
-            if (request.input.imageDigest !== changedImage) return result;
-            if (request.kind === 'sandbox.create') {
-              // Create mounts only the active targets, but the Host receipt covers all stored volumes.
-              const storage = request.input.storage as {
-                storageRef: string;
-                targets: Array<{ target: string; volumeRef: string }>;
-              };
-              expect(storage.storageRef).toBe(storageRef);
-              expect(storage.targets.some(({ target }) => target === removedTarget.target)).toBe(
-                false
-              );
-              const { receiptPhysicalEpoch } = result as { receiptPhysicalEpoch: string };
-              return stockCreateReceipt(
-                {
-                  ...request.input,
-                  storage: {
-                    ...storage,
-                    targets: [
-                      ...storage.targets,
-                      { target: removedTarget.target, volumeRef: removedTarget.volumeRef },
-                    ],
-                  },
-                },
-                receiptPhysicalEpoch
-              ).consumer;
-            }
-            if (request.kind !== 'image.inspect') return result;
+          .spyOn(f.native.sessionDispatch.objectExchange, 'runImageObject')
+          .mockImplementation(async (request) => {
+            const result = await runImageObject(request);
+            if (
+              request.operation !== 'image.inspect' ||
+              request.spec.operation !== 'inspect' ||
+              request.spec.imageDigest !== changedImage
+            )
+              return result;
             const facts = result as { storageLayout: { targets: Array<{ target: string }> } };
             return {
               ...facts,
@@ -955,12 +964,41 @@ describe('Astra custody original retirement regressions', () => {
               },
             };
           });
+        const sandboxCreate = vi
+          .spyOn(f.native.sessionDispatch.objectExchange, 'startSandboxObject')
+          .mockImplementation(async (request) => {
+            if (request.spec.imageDigest !== changedImage) return startSandboxObject(request);
+            // Create mounts only the active targets, but the Host receipt covers all stored volumes.
+            const storage = request.spec.storage;
+            expect(storage.storageRef).toBe(storageRef);
+            expect(storage.targets.some(({ target }) => target === removedTarget.target)).toBe(
+              false
+            );
+            const result = await startSandboxObject({ ...request, consumeResult: undefined });
+            const { receiptPhysicalEpoch } = result as { receiptPhysicalEpoch: string };
+            const modified = stockCreateReceipt(
+              {
+                ...request.spec,
+                storage: {
+                  ...storage,
+                  targets: [
+                    ...storage.targets,
+                    { target: removedTarget.target, volumeRef: removedTarget.volumeRef },
+                  ],
+                },
+              },
+              receiptPhysicalEpoch
+            ).consumer;
+            await request.consumeResult?.(modified);
+            return modified;
+          });
         const changed = await (async () => {
           try {
             const changed = await f.admit('changed', { ...A, imageRef: changedImage });
             await changed.complete();
             return changed;
           } finally {
+            sandboxCreate.mockRestore();
             image.mockRestore();
           }
         })();
@@ -1030,188 +1068,245 @@ describe('Astra custody original retirement regressions', () => {
         const original = await f.admit('a', A);
         await original.complete();
         const incarnation = f.incarnationOf(original.attempt.attemptId);
-        type Inspection = Parameters<typeof stockReleasedWriterInspection>;
+        type Inspection = [
+          Parameters<typeof stockReleasedWriterInspection>[0],
+          Parameters<typeof stockReleasedWriterInspection>[1],
+          HostStorageRunRequest,
+        ];
         let sendInspection: (...args: Inspection) => Promise<unknown>;
         const observation = await observeNextEpoch(f, original.attempt.attemptId, (...args) =>
           sendInspection(...args)
         );
         try {
-          await withStockNanoHostStopPeer(
-            f.coreDb,
-            observation.observer,
-            async (dispatch, host) => {
-              const queued = Promise.withResolvers<Inspection>();
-              const abort = new AbortController();
-              sendInspection = (request, binding) => {
-                // Preserve the actual first-write owner proof. Cancellation only drains a red run.
-                const waiting = dispatch.effect({
-                  ...request,
-                  signal: request.signal
-                    ? AbortSignal.any([request.signal, abort.signal])
-                    : abort.signal,
-                });
-                queued.resolve([request, binding]);
-                return waiting;
-              };
-              const continuity = vi.spyOn(
-                f.native.executor.executionBackend!,
-                'prepareHarnessContinuity'
-              );
-              const creates = f.effects('sandbox.create').length;
-              const requester =
-                authority === 'revoked launch'
-                  ? testEntityId('usr', 'astra-writer-carriage-member')
-                  : undefined;
-              if (requester) recordTestWorkspaceMember(f.coreDb, DEMO_WORKSPACE_ID, requester);
-              const incoming = await f.prepareAdmission(
-                'next',
-                requester ? A : B,
-                true,
-                undefined,
-                requester
-              );
-              const admission = incoming.run();
-              void admission.catch(() => undefined);
-              try {
-                const [request, binding] = await Promise.race([
-                  queued.promise,
-                  admission.then(() => {
-                    throw new Error('Turn started without the writer read.');
-                  }),
+          const peerTarget = await transitionTestNativeRuntimeTarget(f.coreDb, {
+            kind: 'allocate',
+            targetId: observation.observer.targetId,
+            identityId: observation.observer.identityId,
+            deploymentId: observation.observer.deploymentId,
+            observedAt: new Date().toISOString(),
+          });
+          const peerObserver = {
+            ...peerTarget,
+            physicalEpoch: observation.observer.physicalEpoch,
+          };
+          await withStockNanoHostStopPeer(f.coreDb, peerObserver, async (dispatch, host) => {
+            const queued = Promise.withResolvers<Inspection>();
+            const releaseAdmission = Promise.withResolvers<void>();
+            const abort = new AbortController();
+            sendInspection = async (request, binding, storageRequest) => {
+              // Hold immediately before the object-exchange first write so the test can mutate
+              // authority, then invoke the real objectExchange.runStorageObject admission check.
+              queued.resolve([request, binding, storageRequest]);
+              await releaseAdmission.promise;
+              return dispatch.objectExchange.runStorageObject({
+                ...storageRequest,
+                signal: storageRequest.signal
+                  ? AbortSignal.any([storageRequest.signal, abort.signal])
+                  : abort.signal,
+              });
+            };
+            const continuity = vi.spyOn(
+              f.native.executor.executionBackend!,
+              'prepareHarnessContinuity'
+            );
+            const creates = f.effects('sandbox.create').length;
+            const requester =
+              authority === 'revoked launch'
+                ? testEntityId('usr', 'astra-writer-carriage-member')
+                : undefined;
+            if (requester) recordTestWorkspaceMember(f.coreDb, DEMO_WORKSPACE_ID, requester);
+            const incoming = await f.prepareAdmission(
+              'next',
+              requester ? A : B,
+              true,
+              undefined,
+              requester
+            );
+            const admission = incoming.run();
+            void admission.catch(() => undefined);
+            try {
+              const [request, binding] = await Promise.race([
+                queued.promise,
+                admission.then(() => {
+                  throw new Error('Turn started without the writer read.');
+                }),
+              ]);
+              if (requester) {
+                const attempts = listSchedulerExecutionAttemptsForTurn(f.coreDb, incoming.entry);
+                expect(attempts).toMatchObject([
+                  { phase: 'open', disposition: 'not_accepted', operationId: null },
                 ]);
-                if (requester) {
-                  const attempts = listSchedulerExecutionAttemptsForTurn(f.coreDb, incoming.entry);
-                  expect(attempts).toMatchObject([
-                    { phase: 'open', disposition: 'not_accepted', operationId: null },
-                  ]);
-                  const attemptId = attempts[0]!.attemptId;
-                  const saved = requireSchedulerExecutionAttemptAdmissionContext(
+                const attemptId = attempts[0]!.attemptId;
+                const saved = requireSchedulerExecutionAttemptAdmissionContext(f.coreDb, attemptId);
+                expect(saved.workerStorageChoice).toBeNull();
+                const launchAuthority = () =>
+                  currentSchedulerAdmissionWorkspaceAuthority(
                     f.coreDb,
-                    attemptId
+                    saved,
+                    'runtime.launch',
+                    true
                   );
-                  expect(saved.workerStorageChoice).toBeNull();
-                  const launchAuthority = () =>
-                    currentSchedulerAdmissionWorkspaceAuthority(
-                      f.coreDb,
-                      saved,
-                      'runtime.launch',
-                      true
-                    );
-                  expect(launchAuthority()).toBe('member');
-                  const member = getWorkspaceMember(f.coreDb, saved.workspaceId, requester)!;
-                  const sharing = createWorkspaceSharingOperationImplementations({
-                    coreDb: f.coreDb,
-                    store: f.store,
-                    inflightCommands: new WeakMap(),
-                  });
-                  const result = await sharing['workspace.leave'](
-                    {
-                      workspaceId: saved.workspaceId,
-                      expectedRevision: member.revision,
-                      requestId: randomUUID(),
-                    },
-                    {
-                      kind: 'public',
-                      actor: { kind: 'local', userId: requester },
-                      actorRef: { kind: 'user', id: requester },
-                      scope: { kind: 'workspace', workspaceId: saved.workspaceId },
-                    }
-                  );
-                  expect(result.member.status).toBe('removed');
-                  expect(launchAuthority()).toBeNull();
-                  expect(requireSchedulerExecutionAttempt(f.coreDb, attemptId).phase).toBe('open');
-                  expect(readSandboxRuntimeDrainState(f.coreDb, incarnation)).toBeDefined();
-                } else if (authority === 'closed admission') {
-                  // The admission had authority at enqueue, but cannot carry the read after closure.
-                  const attempts = listSchedulerExecutionAttemptsForTurn(f.coreDb, incoming.entry);
-                  expect(attempts).toMatchObject([
-                    { phase: 'open', disposition: 'not_accepted', operationId: null },
-                  ]);
-                  const closed = await closeSchedulerExecutionAttemptWithoutEffects(f.coreDb, {
-                    attemptId: attempts[0]!.attemptId,
-                    noOutstandingEffects: true,
-                    cause: 'fixture-closed-before-writer-delivery',
-                  });
-                  expect(closed.phase).toBe('closed');
-                  expect(readSandboxRuntimeDrainState(f.coreDb, incarnation)).toBeDefined();
-                } else if (authority === 'stale writer') {
-                  // Invalidate the observed revision through the owner after enqueue, without
-                  // closing the authenticated Host connection or changing the physical Epoch.
-                  const owner = currentAdmittedTestNanoHostOwner(f.coreDb);
-                  if (!owner) throw new Error('Fixture has no Native storage owner.');
-                  const changed = await markWorkerStorageAttachmentUnknown(
-                    f.coreDb,
-                    {
-                      storageRef: binding.storageRef,
-                      attachmentGeneration: binding.attachmentGeneration,
-                      expectedRevision: binding.revision,
-                    },
-                    owner.workerStorageBinding
-                  );
-                  expect(changed.state).toBe('unknown');
-                }
-                const route = '/api/nanohost/transport/effects/storage.inspect';
-                const poll = await postStockNanoHost(host, route, {});
-                if (authority === 'current') {
-                  const missingProof = 'NanoHost effect first-write owner proof is unavailable.';
-                  expect(
-                    poll.status,
-                    poll.body.includes(missingProof)
-                      ? missingProof
-                      : 'the current writer command must be delivered on the Host poll'
-                  ).toBe(200);
-                  expect(JSON.parse(poll.body)).toEqual({
-                    ...observation.originalWriter,
-                    requestId: request.requestId,
-                  });
-                  expect(await postStockNanoHost(host, route, {})).toEqual({
-                    status: 204,
-                    body: '',
-                  });
-                  expect(
-                    await postStockNanoHost(
-                      host,
-                      `${route}/result`,
-                      stockReleasedWriterInspection(request, binding)
-                    )
-                  ).toEqual({ status: 204, body: '' });
-                  const next = await admission;
-                  expect(f.incarnationOf(next.attempt.attemptId)).not.toBe(incarnation);
-                  await next.complete();
-                  expect(f.store.getTurnById(incoming.entry.turnId).status).toBe('completed');
-                } else {
-                  expect(poll.status, `${authority} must not write a writer command`).not.toBe(200);
-                  expect(
-                    await postStockNanoHost(host, route, {}),
-                    'the refused command cannot be delivered on a later poll'
-                  ).toEqual({ status: 204, body: '' });
-                  await expect(admission).rejects.toThrow();
-                  const results = await Promise.allSettled(
-                    continuity.mock.results.map(({ value }) => value)
-                  );
-                  expect(results).toContainEqual({
-                    status: 'rejected',
-                    reason: expect.any(WorkerGovernanceCapacityUnavailableError),
-                  });
-                  if (!requester) {
-                    expect(f.store.getTurnById(incoming.entry.turnId).status).toBe(
-                      authority === 'closed admission' ? 'failed' : 'pending'
-                    );
+                expect(launchAuthority()).toBe('member');
+                const member = getWorkspaceMember(f.coreDb, saved.workspaceId, requester)!;
+                const sharing = createWorkspaceSharingOperationImplementations({
+                  coreDb: f.coreDb,
+                  store: f.store,
+                  inflightCommands: new WeakMap(),
+                });
+                const result = await sharing['workspace.leave'](
+                  {
+                    workspaceId: saved.workspaceId,
+                    expectedRevision: member.revision,
+                    requestId: randomUUID(),
+                  },
+                  {
+                    kind: 'public',
+                    actor: { kind: 'local', userId: requester },
+                    actorRef: { kind: 'user', id: requester },
+                    scope: { kind: 'workspace', workspaceId: saved.workspaceId },
                   }
-                  expect(f.effects('sandbox.create')).toHaveLength(creates);
-                  expect(readSandboxRuntimeDrainState(f.coreDb, incarnation)).toBeDefined();
-                }
-                expect(observation.inspections).toEqual([observation.originalWriter]);
-                expect(
-                  f.effects('sandbox.delete').map(({ input }) => input.incarnationId)
-                ).not.toContain(incarnation);
-              } finally {
-                abort.abort();
-                await admission.catch(() => undefined);
-                continuity.mockRestore();
+                );
+                expect(result.member.status).toBe('removed');
+                expect(launchAuthority()).toBeNull();
+                expect(requireSchedulerExecutionAttempt(f.coreDb, attemptId).phase).toBe('open');
+                expect(readSandboxRuntimeDrainState(f.coreDb, incarnation)).toBeDefined();
+              } else if (authority === 'closed admission') {
+                // The admission had authority at enqueue, but cannot carry the read after closure.
+                const attempts = listSchedulerExecutionAttemptsForTurn(f.coreDb, incoming.entry);
+                expect(attempts).toMatchObject([
+                  { phase: 'open', disposition: 'not_accepted', operationId: null },
+                ]);
+                const closed = await closeSchedulerExecutionAttemptWithoutEffects(f.coreDb, {
+                  attemptId: attempts[0]!.attemptId,
+                  noOutstandingEffects: true,
+                  cause: 'fixture-closed-before-writer-delivery',
+                });
+                expect(closed.phase).toBe('closed');
+                expect(readSandboxRuntimeDrainState(f.coreDb, incarnation)).toBeDefined();
+              } else if (authority === 'stale writer') {
+                // Invalidate the observed revision through the owner after enqueue, without
+                // closing the authenticated Host connection or changing the physical Epoch.
+                const owner = currentAdmittedTestNanoHostOwner(f.coreDb);
+                if (!owner) throw new Error('Fixture has no Native storage owner.');
+                const changed = await markWorkerStorageAttachmentUnknown(
+                  f.coreDb,
+                  {
+                    storageRef: binding.storageRef,
+                    attachmentGeneration: binding.attachmentGeneration,
+                    expectedRevision: binding.revision,
+                  },
+                  owner.workerStorageBinding
+                );
+                expect(changed.state).toBe('unknown');
               }
+              releaseAdmission.resolve();
+              const exchangePath = '/api/nanohost/transport/objects/exchange';
+              let seq =
+                nextStockExchangeSeq(f.coreDb, {
+                  targetId: peerObserver.targetId,
+                  physicalEpoch: peerObserver.physicalEpoch,
+                  connectionGeneration: peerObserver.connectionGeneration,
+                }) - 1;
+              const syncHost = async (
+                appliedRevision: number,
+                objects: Parameters<typeof buildStockInventory>[0]['objects']
+              ) => {
+                seq += 1;
+                return postStockNanoHost(
+                  host,
+                  exchangePath,
+                  buildStockInventory({
+                    physicalEpoch: peerObserver.physicalEpoch,
+                    connectionGeneration: peerObserver.connectionGeneration,
+                    seq,
+                    appliedRevision,
+                    objects,
+                  })
+                );
+              };
+              if (authority === 'current') {
+                let desired: HostDesiredSet | undefined;
+                await vi.waitFor(async () => {
+                  const reply = await syncHost(0, []);
+                  expect(reply.status, reply.body).toBe(200);
+                  const parsed = JSON.parse(reply.body) as HostDesiredSet;
+                  expect(
+                    parsed.objects.find(
+                      (entry) => entry.id === request.requestId && entry.kind === 'storage'
+                    )
+                  ).toMatchObject({
+                    id: request.requestId,
+                    kind: 'storage',
+                    want: 'run',
+                    spec: {
+                      operation: 'inspect',
+                      ...observation.originalWriter,
+                    },
+                  });
+                  desired = parsed;
+                });
+                const reported = await syncHost(
+                  desired!.revision,
+                  completeStockInventoryObjects(desired!, [
+                    {
+                      id: request.requestId!,
+                      kind: 'storage',
+                      phase: 'succeeded',
+                      attempt: 1,
+                      result: stockReleasedWriterInspection(request, binding),
+                    },
+                  ])
+                );
+                expect(reported.status, reported.body).toBe(200);
+                const next = await admission;
+                expect(f.incarnationOf(next.attempt.attemptId)).not.toBe(incarnation);
+                await next.complete();
+                expect(f.store.getTurnById(incoming.entry.turnId).status).toBe('completed');
+              } else {
+                await expect(admission).rejects.toThrow();
+                const sync1 = await syncHost(0, []);
+                expect(sync1.status, sync1.body).toBe(200);
+                const desired1 = JSON.parse(sync1.body) as HostDesiredSet;
+                expect(
+                  desired1.objects.find((entry) => entry.id === request.requestId),
+                  `${authority} must not admit a writer command`
+                ).toBeUndefined();
+                const sync2 = await syncHost(
+                  desired1.revision,
+                  completeStockInventoryObjects(desired1, [])
+                );
+                expect(sync2.status, sync2.body).toBe(200);
+                const desired2 = JSON.parse(sync2.body) as HostDesiredSet;
+                expect(
+                  desired2.objects.find((entry) => entry.id === request.requestId),
+                  'the refused command cannot appear on a later exchange'
+                ).toBeUndefined();
+                const results = await Promise.allSettled(
+                  continuity.mock.results.map(({ value }) => value)
+                );
+                expect(results).toContainEqual({
+                  status: 'rejected',
+                  reason: expect.any(WorkerGovernanceCapacityUnavailableError),
+                });
+                if (!requester) {
+                  expect(f.store.getTurnById(incoming.entry.turnId).status).toBe(
+                    authority === 'closed admission' ? 'failed' : 'pending'
+                  );
+                }
+                expect(f.effects('sandbox.create')).toHaveLength(creates);
+                expect(readSandboxRuntimeDrainState(f.coreDb, incarnation)).toBeDefined();
+              }
+              expect(observation.inspections).toEqual([observation.originalWriter]);
+              expect(
+                f.effects('sandbox.delete').map(({ input }) => input.incarnationId)
+              ).not.toContain(incarnation);
+            } finally {
+              releaseAdmission.resolve();
+              abort.abort();
+              await admission.catch(() => undefined);
+              continuity.mockRestore();
             }
-          );
+          });
         } finally {
           observation.restore();
         }
@@ -1312,16 +1407,19 @@ describe('custody warm participant switch witnesses', () => {
         const a = await fixture.admit('a', A);
         const incarnation = fixture.incarnationOf(a.attempt.attemptId);
         await a.complete();
-        const effect = fixture.native.sessionDispatch.effect.bind(fixture.native.sessionDispatch);
+        const runTransferObject =
+          fixture.native.sessionDispatch.objectExchange.runTransferObject.bind(
+            fixture.native.sessionDispatch.objectExchange
+          );
         captureObservation = vi
-          .spyOn(fixture.native.sessionDispatch, 'effect')
-          .mockImplementation(async (first: object, carried?: NanoHostSessionEffectRequest) => {
-            const request = carried ?? (first as NanoHostSessionEffectRequest);
+          .spyOn(fixture.native.sessionDispatch.objectExchange, 'runTransferObject')
+          .mockImplementation(async (request) => {
             if (
               !grantRevoked &&
-              request.kind === 'workspace.collect' &&
-              request.input.mode === 'capture' &&
-              request.input.leaseId === a.attempt.attemptId
+              request.operation === 'workspace.collect' &&
+              request.spec.operation === 'collect' &&
+              request.spec.mode === 'capture' &&
+              request.spec.incarnationId === incarnation
             ) {
               const workspace = openAdmittedWorkspaceReadDb(
                 fixture.coreDb.dataRoot,
@@ -1342,7 +1440,7 @@ describe('custody warm participant switch witnesses', () => {
               await revokeVaultGrant(fixture.coreDb, { grantId: fixture.helperGrantId });
               grantRevoked = true;
             }
-            return carried ? effect(first, carried) : effect(request);
+            return runTransferObject(request);
           });
 
         const successor = await fixture.admit('b', B, scope === 'cross-Thread').then(
@@ -1792,10 +1890,10 @@ describe('custody warm participant switch witnesses', () => {
         sandbox_incarnation: incarnation,
         state: 'disposed',
       });
-      // C's egress change deletes B's Sandbox. B's completed participant row stays claimed on it.
+      // C's egress change stops B's Sandbox via atomic S12 + J2, disposing B's participant row.
       expect(fixture.participant(b.launchId)).toMatchObject({
         sandbox_incarnation: bIncarnation,
-        state: 'claimed',
+        state: 'disposed',
       });
     } finally {
       await fixture.dispose();

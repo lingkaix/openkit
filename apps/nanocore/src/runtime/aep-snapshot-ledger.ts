@@ -6,12 +6,14 @@ export type {
   AgentEnvironmentPackageSnapshotRecord,
 } from '../storage/workspace-file-records.js';
 export {
+  AgentEnvironmentSnapshotPreparationError,
   AgentEnvironmentSnapshotReadError,
   listExportableAgentEnvironmentPackageSnapshots,
   snapshotDigest,
 } from '../storage/workspace-file-records.js';
 
 import { existsSync, lstatSync, readdirSync } from 'node:fs';
+import { lstat as lstatAsync, readdir as readdirAsync } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
   type AgentEnvironmentPackage,
@@ -25,11 +27,13 @@ import { workspaceDbPath } from '../storage/fs-layout.js';
 import {
   type AgentEnvironmentPackageSnapshotReadRecord,
   type AgentEnvironmentPackageSnapshotRecord,
+  AgentEnvironmentSnapshotPreparationError,
   assertPathSegment,
   assertWorkspaceOwner,
   launchesRoot,
   launchesRootAtDatabasePath,
   readSnapshotRecord,
+  readSnapshotRecordAsync,
   snapshotDigest,
   validateSnapshotRecord,
 } from '../storage/workspace-file-records.js';
@@ -48,14 +52,6 @@ export function sessionCompatibilityKeyFromPackage(
       sessionWorkspace: SessionWorkspaceMaterializationPlan;
     }
   ).sessionWorkspace.compatibilityKey.digest;
-}
-
-/** Local write-intent failure whose decoder cause stays private at publication. */
-export class AgentEnvironmentSnapshotPreparationError extends Error {
-  /** @param cause Private construction or validation failure. */
-  constructor(cause: unknown) {
-    super('The agent environment snapshot could not be prepared.', { cause });
-  }
 }
 
 /** Input for recording an AEP snapshot. */
@@ -253,6 +249,142 @@ function findNamedSnapshotAtPath(
   if (!lstatSync(path, { throwIfNoEntry: false })) return null;
 
   return readSnapshotRecord(workspaceDb, path, launchId, snapshotId);
+}
+
+function isEnoent(error: unknown): boolean {
+  return (
+    error !== null &&
+    typeof error === 'object' &&
+    'code' in error &&
+    (error as { code?: unknown }).code === 'ENOENT'
+  );
+}
+
+async function lstatOrNullAsync(path: string) {
+  try {
+    return await lstatAsync(path);
+  } catch (error) {
+    if (isEnoent(error)) return null;
+    throw error;
+  }
+}
+
+async function findNamedSnapshotAtPathAsync(
+  workspaceDb: Pick<WorkspaceDb, 'workspaceId'>,
+  root: string,
+  path: string,
+  launchId: string,
+  snapshotId: string
+): Promise<AgentEnvironmentPackageSnapshotReadRecord | null> {
+  for (const directory of [dirname(root), root, join(root, launchId), dirname(path)]) {
+    const entry = await lstatOrNullAsync(directory);
+    if (!entry) return null;
+    if (!entry.isDirectory()) {
+      throw new Error(
+        `Agent environment package snapshot parent is not a canonical directory: ${snapshotId}`
+      );
+    }
+  }
+  if (!(await lstatOrNullAsync(path))) return null;
+  return await readSnapshotRecordAsync(workspaceDb, path, launchId, snapshotId);
+}
+
+/** Closed-handle snapshot locator so async callers never hold SQLite open across an await. */
+export type WorkspaceSnapshotRootRef =
+  | WorkspaceDb
+  | { readonly workspaceId: string; readonly databasePath: string };
+
+function resolveAsyncSnapshotOwner(
+  owner: WorkspaceSnapshotRootRef,
+  workspaceId: string
+): { readonly ownerRef: Pick<WorkspaceDb, 'workspaceId'>; readonly root: string } {
+  if ('databasePath' in owner) {
+    if (owner.workspaceId !== workspaceId) {
+      throw new Error(`Workspace snapshot owner mismatch: ${workspaceId}`);
+    }
+    return {
+      ownerRef: { workspaceId: owner.workspaceId },
+      root: launchesRootAtDatabasePath(owner.databasePath),
+    };
+  }
+  assertWorkspaceOwner(owner, workspaceId);
+  return { ownerRef: owner, root: launchesRoot(owner) };
+}
+
+/** Off-loop async variant of {@link findNamedAgentEnvironmentPackageSnapshot}. */
+export async function findNamedAgentEnvironmentPackageSnapshotAsync(
+  workspaceDb: WorkspaceSnapshotRootRef,
+  workspaceId: string,
+  launchId: string,
+  snapshotId: string
+): Promise<AgentEnvironmentPackageSnapshotReadRecord | null> {
+  const { ownerRef, root } = resolveAsyncSnapshotOwner(workspaceDb, workspaceId);
+  assertPathSegment(launchId, 'launch ID');
+  assertPathSegment(snapshotId, 'snapshot id');
+  const path = join(root, launchId, 'aep-snapshots', `${snapshotId}.json`);
+  return await findNamedSnapshotAtPathAsync(ownerRef, root, path, launchId, snapshotId);
+}
+
+/** Off-loop async variant of {@link findNamedAgentEnvironmentPackageSnapshotAtDataRoot}. */
+export async function findNamedAgentEnvironmentPackageSnapshotAtDataRootAsync(
+  dataRoot: string,
+  workspaceId: string,
+  launchId: string,
+  snapshotId: string
+): Promise<AgentEnvironmentPackageSnapshotReadRecord | null> {
+  assertPathSegment(workspaceId, 'Workspace id');
+  assertPathSegment(launchId, 'launch ID');
+  assertPathSegment(snapshotId, 'snapshot id');
+  const root = launchesRootAtDatabasePath(workspaceDbPath(dataRoot, workspaceId));
+  const path = join(root, launchId, 'aep-snapshots', `${snapshotId}.json`);
+  return await findNamedSnapshotAtPathAsync({ workspaceId }, root, path, launchId, snapshotId);
+}
+
+/** Off-loop async variant of {@link requireAgentEnvironmentPackageSnapshot}. */
+export async function requireAgentEnvironmentPackageSnapshotAsync(
+  workspaceDb: WorkspaceSnapshotRootRef,
+  workspaceId: string,
+  snapshotId: string
+): Promise<AgentEnvironmentPackageSnapshotReadRecord> {
+  const { ownerRef, root } = resolveAsyncSnapshotOwner(workspaceDb, workspaceId);
+  assertPathSegment(snapshotId, 'snapshot id');
+  let owner: { path: string; launchId: string } | undefined;
+  const rootEntry = await lstatOrNullAsync(root);
+  if (rootEntry) {
+    if (!rootEntry.isDirectory()) {
+      throw new Error('Agent environment package session root must be a directory.');
+    }
+    for (const sessionEntry of await readdirAsync(root, { withFileTypes: true })) {
+      if (sessionEntry.isSymbolicLink()) {
+        throw new Error(`Agent environment package session path is symbolic: ${sessionEntry.name}`);
+      }
+      if (!sessionEntry.isDirectory()) continue;
+      const snapshotsRoot = join(root, sessionEntry.name, 'aep-snapshots');
+      const snapshotsEntry = await lstatOrNullAsync(snapshotsRoot);
+      if (!snapshotsEntry) continue;
+      if (!snapshotsEntry.isDirectory()) {
+        throw new Error(
+          `Agent environment package snapshot root must be a directory: ${sessionEntry.name}`
+        );
+      }
+      const filename = `${snapshotId}.json`;
+      if (!(await readdirAsync(snapshotsRoot)).includes(filename)) continue;
+      const path = join(snapshotsRoot, filename);
+      const entry = await lstatOrNullAsync(path);
+      if (!entry) continue;
+      if (entry.isSymbolicLink()) {
+        throw new Error(`Agent environment package snapshot path is symbolic: ${snapshotId}.json`);
+      }
+      if (!entry.isFile()) continue;
+      assertPathSegment(sessionEntry.name, 'launch ID');
+      if (owner) throw new Error(`Duplicate agent environment package snapshot: ${snapshotId}`);
+      owner = { path, launchId: sessionEntry.name };
+    }
+  }
+  if (!owner) {
+    throw new Error(`Agent environment package snapshot not found: ${snapshotId}`);
+  }
+  return await readSnapshotRecordAsync(ownerRef, owner.path, owner.launchId, snapshotId);
 }
 
 /** Captures a retained Session's exact named snapshot selection, including definite directory absence. */

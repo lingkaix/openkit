@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "kind": "openkit-release-promotion/v1",
-  "owner": "legacy:docs/specs/20260829-release_management.md",
+  "owner": "docs/cookbooks/release.md",
   "stablePromotion": {
     "workflowPath": ".github/workflows/ci.yml",
     "productionAuthorizationFormat": "<stable-tag>@<source-commit-sha>",

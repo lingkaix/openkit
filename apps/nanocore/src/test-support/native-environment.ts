@@ -100,6 +100,7 @@ export function withTestPreparedNativeEnvironment<
     typeof import('../runtime/agent-environment.js'),
     | 'resolveSessionCompatibilityKey'
     | 'resolveAgentEnvironmentPackageMetadata'
+    | 'resolveAgentEnvironmentPackageMetadataAsync'
     | 'resolveAgentEnvironmentPackage'
   >,
 >(actual: T) {
@@ -163,6 +164,9 @@ export function withTestPreparedNativeEnvironment<
     resolveAgentEnvironmentPackageMetadata: (
       input: Parameters<T['resolveAgentEnvironmentPackageMetadata']>[0]
     ) => actual.resolveAgentEnvironmentPackageMetadata(prepared(input)),
+    resolveAgentEnvironmentPackageMetadataAsync: (
+      input: Parameters<T['resolveAgentEnvironmentPackageMetadataAsync']>[0]
+    ) => actual.resolveAgentEnvironmentPackageMetadataAsync(prepared(input)),
     resolveAgentEnvironmentPackage: (
       input: Omit<ResolveAgentEnvironmentPackageInput, 'captureCoverage'> &
         Partial<Pick<ResolveAgentEnvironmentPackageInput, 'captureCoverage'>>

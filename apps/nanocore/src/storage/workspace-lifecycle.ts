@@ -707,11 +707,12 @@ function planArchiveChildCommands(owner: LifecycleOwner, actor: Actor) {
 export function readWorkspaceDrainCensusAtRoot(
   coreDb: CoreDb,
   dataRoot: string,
-  workspaceId: string
+  workspaceId: string,
+  readNativeEvidence?: ReadCheckpointNativeEvidence
 ): string[] {
   const db = openWorkspaceReadDb(dataRoot, workspaceId);
   try {
-    return readWorkspaceDrainCensus(db, coreDb);
+    return readWorkspaceDrainCensus(db, coreDb, readNativeEvidence);
   } finally {
     db.sqlite.close();
   }
@@ -1355,12 +1356,35 @@ export async function deleteWorkspaceGeneration(
             requestId,
             `sha256:${sha256CanonicalJson({ revision: expectedRevision })}`
           );
-          // The Deleted gate stays closed while the exact receipt authorizes physical reaping.
-          if (replay && fact.state === 'deleted' && fact.revision === expectedRevision + 1)
+          if (replay) {
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(replay);
+            } catch {
+              throw new OperationError(
+                'idempotency_key_conflict',
+                'Workspace request changed.',
+                409
+              );
+            }
+            const decoded = deletionResult.safeParse(parsed);
+            if (
+              !decoded.success ||
+              decoded.data.move ||
+              fact.state !== 'deleted' ||
+              fact.revision !== expectedRevision + 1
+            )
+              throw new OperationError(
+                'idempotency_key_conflict',
+                'Workspace request changed.',
+                409
+              );
+            // The Deleted gate stays closed while the exact receipt authorizes physical reaping.
             return {
-              ...deletionResult.parse(JSON.parse(replay)),
+              ...decoded.data,
               cleaned: await reapDeletedWorkspace(owner),
             };
+          }
           if (fact.state === 'deleted')
             throw workspaceLifecycleConflict(
               'Retry the exact original workspace.delete request or inspect its retained backup and deletion closure.'

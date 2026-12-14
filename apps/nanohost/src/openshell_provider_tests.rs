@@ -345,8 +345,10 @@ fn provider_unknown_or_absent_required_facilities_refuse_the_profile() {
 #[test]
 fn provider_admission_keeps_raw_refusal_and_uses_private_reference_carriage() {
     // Source wiring only; factory behavior and private-codec tests prove their own boundaries.
-    let main = include_str!("main.rs");
-    assert!(main.contains("providers: Vec::new(),"));
+    let executor = include_str!("object_executors.rs");
+    assert!(executor.contains("providers: Vec::new(),"));
+    assert!(executor.contains("nanocore_session::fetch_transfer_import_bytes("));
+    assert!(executor.contains("if let Some(metadata) = provider_binding"));
     let core = include_str!("../../nanocore/src/runtime/turn-executor-factory.ts");
     let materialize = core.split_once("  public async materialize(").unwrap().1;
     let gate = materialize

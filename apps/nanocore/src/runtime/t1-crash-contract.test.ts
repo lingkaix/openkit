@@ -199,7 +199,7 @@ it.each(['reserved', 'J2 reply lost', 'carried'] as const)(
           cover: { committedState: 'Disposed' },
           neverSent: { committedState: 'NeverSent' },
         });
-        expect(readT1CrashWorkspaceCut(root, saved)).toEqual({ status: 'pending', receipt: null });
+        expect(readT1CrashWorkspaceCut(root, saved)).toEqual({ status: 'Queued', receipt: null });
         expect(readT1CrashAttempt(root, saved.attemptId)).toMatchObject({
           phase: 'closing',
           terminalCause: 'restart-interrupted',

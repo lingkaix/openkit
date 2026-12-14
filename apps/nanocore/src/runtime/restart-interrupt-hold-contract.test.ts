@@ -179,6 +179,7 @@ async function seedHeldRoot() {
         purpose: 'work',
         responsibleUserId: userId,
         runtimeTargetId: target.targetId,
+        sandboxBindingRef: bindingRef,
         threadId: heldThread.id,
         workspaceId,
         storageRef: created.storageRef,

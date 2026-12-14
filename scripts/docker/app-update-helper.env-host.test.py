@@ -66,9 +66,9 @@ class CandidateEnvironmentHostTests(unittest.TestCase):
                 inspection["Image"] = actual["Image"]
                 inspection["Config"]["Env"] = actual["Config"]["Env"]
                 instance = helper.AppUpdateHelper(helper.load_config(str(path)), helper.CommandEffects(), lambda: 0)
-                argv = instance._replacement_argv(inspection, candidate, "a" * 40)
-                # Creation uses exactly the helper's replacement options without starting any process.
-                candidate_id = docker("create", *argv[3:]).strip()
+                # Creation uses exactly the helper's replacement options and unchanged helper environment without starting any process.
+                with instance._replacement_execution(inspection, candidate, "a" * 40, create_only=True) as argv:
+                    candidate_id = docker(*argv[1:]).strip()
                 created.append(candidate_id)
                 environment = json.loads(docker("inspect", candidate_id))[0]["Config"]["Env"]
                 self.assertIn("RELEASE_DEFAULT=candidate", environment)

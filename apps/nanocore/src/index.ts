@@ -45,6 +45,7 @@ import {
   createBootId,
   createShutdownReadinessSnapshot,
   refuseScope,
+  scopeAdmissionFailures,
   withScopeAdmissionReadiness,
 } from './bootstrap/readiness.js';
 import { closeWithDeadline, forceShutdownAtDeadline } from './bootstrap/shutdown.js';
@@ -412,7 +413,12 @@ const bootResult = await runBootPhases({
           // File validation cannot query projections that still need their scoped migrations.
           FsStore.validateFileAuthority(dataRoot, serverWorkReader);
         });
-        for (const workspaceId of await writer.vault(coreDb, 'supply-repair', {})) {
+        const excludedWorkspaceIds = scopeAdmissionFailures(dataRoot)
+          .filter((failure) => failure.scope === 'workspace')
+          .map((failure) => failure.id);
+        for (const workspaceId of await writer.vault(coreDb, 'supply-repair', {
+          ...(excludedWorkspaceIds.length ? { excludedWorkspaceIds } : {}),
+        })) {
           refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'database' });
         }
         await resumeDeletedWorkspaceReaping(coreDb);

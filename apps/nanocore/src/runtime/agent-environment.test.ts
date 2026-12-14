@@ -2643,6 +2643,14 @@ describe('agent environment package resolver', () => {
         ownerUserId: USER_TRIGGER_ACTOR.id,
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       });
+      if (referenceScope.ownerScope === 'workspace') {
+        const foreignWorkspaceDb = openWorkspaceDb(dataRoot, referenceScope.workspaceId);
+        try {
+          applyScopedMigrations(foreignWorkspaceDb);
+        } finally {
+          foreignWorkspaceDb.sqlite.close();
+        }
+      }
       vaultUnlockState.unlock({ masterKey: Buffer.alloc(32, 23) });
       vaultUnlockState.backend().store({
         material: `secret_${name}`,
@@ -3112,7 +3120,7 @@ describe('public network AEP admission', () => {
       previewAgentEnvironmentPackage: (
         id: string,
         input: PrepareLaunchForTurnInput
-      ) => ReturnType<typeof resolveAgentEnvironmentPackageMetadata>;
+      ) => Promise<ReturnType<typeof resolveAgentEnvironmentPackageMetadata>>;
     };
     const input: PrepareLaunchForTurnInput = {
       agentSetup,
@@ -3135,9 +3143,8 @@ describe('public network AEP admission', () => {
         workerLifecycleRuntime: runtime,
         turnExecutor: runtime.turnExecutor,
       });
-      expect(
-        preview.previewAgentEnvironmentPackage(input.freshLaunchId, input).policy.network?.rules
-      ).toContainEqual({ ...network[0], action: 'allow' });
+      const admitted = await preview.previewAgentEnvironmentPackage(input.freshLaunchId, input);
+      expect(admitted.policy.network?.rules).toContainEqual({ ...network[0], action: 'allow' });
       mkdirSync(join(dataRoot, 'config', 'agents'), { recursive: true });
       mkdirSync(join(dataRoot, 'config', 'providers'), { recursive: true });
       writeFileSync(
@@ -3155,9 +3162,9 @@ describe('public network AEP admission', () => {
       const version = manager.current().version;
       expect((await manager.reload({ dryRun: false, mode: 'safe' })).status).toBe('applied');
       expect(manager.current().version).toBeGreaterThan(version);
-      expect(() => preview.previewAgentEnvironmentPackage(input.freshLaunchId, input)).toThrow(
-        /removed or changed/i
-      );
+      await expect(
+        preview.previewAgentEnvironmentPackage(input.freshLaunchId, input)
+      ).rejects.toThrow(/removed or changed/i);
     } finally {
       await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();

@@ -59,11 +59,17 @@ function continueUnfinishedBaseline(
   if (isDeepStrictEqual(original, identity)) return;
   const next = {
     ...original,
+    launchId: identity.launchId,
     packageSnapshotId: identity.packageSnapshotId,
     sandboxId: identity.sandboxId,
     attachmentGeneration: original.attachmentGeneration + 1,
   };
-  if (!isDeepStrictEqual(next, identity) || original.collectionId !== 'baseline') return;
+  if (
+    identity.launchId === original.launchId ||
+    !isDeepStrictEqual(next, identity) ||
+    original.collectionId !== 'baseline'
+  )
+    return;
   const anchor = getWorkerBackendSessionByPackage({ sqlite: native }, identity.packageSnapshotId);
   if (!anchor) return;
   const attempt = requireSchedulerExecutionAttempt(core, anchor.attemptId);

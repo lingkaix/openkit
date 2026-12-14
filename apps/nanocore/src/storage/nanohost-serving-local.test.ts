@@ -10,10 +10,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { expect, it } from 'vitest';
 import { listNanoHostTransportTokenRecords } from '../auth/nanohost-transport-token-store.js';
-import {
-  createNanoHostHarnessRuntime,
-  openNanoHostHarnessHandle,
-} from '../runtime/nanohost-harness.js';
+import { openNanoHostHarnessHandle } from '../runtime/nanohost-harness.js';
 import { readNanoHostMeasuredHarnessIdentity } from '../runtime/nanohost-harness-records.js';
 import {
   allocateNanoHostRuntimeTargetConnectionGeneration,
@@ -23,6 +20,11 @@ import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import { readWorkerImageSettlement } from '../runtime/worker-image-settlements-records.js';
+import {
+  createTestHarnessOnReadySandbox,
+  prepareTestReadySandbox,
+  setTestNanoHostSandboxSlots,
+} from '../test-support/sandbox-volume-fixture.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import {
   getControlStoreWorkerClient,
@@ -125,6 +127,22 @@ it('commits local Harness and image tuples without admitting mixed Core operatio
         predecessorFenced: true,
         ready: true,
       });
+      setTestNanoHostSandboxSlots(sqlite, targetId, 3);
+      const setup = inputs[0] as Extract<(typeof inputs)[number], { kind: 'runtime.create' }>;
+      sqlite
+        .transaction(() => {
+          for (const suffix of ['', '-later', '-accepting']) {
+            prepareTestReadySandbox(sqlite, {
+              ...setup,
+              harnessBindingRef: setup.harnessBindingRef + suffix,
+              harnessInstanceId: setup.harnessInstanceId + suffix,
+              sandboxBindingRef: setup.sandboxBindingRef + suffix,
+              sandboxIntegrationBindingRef: setup.sandboxIntegrationBindingRef + suffix,
+              sandboxRuntimeId: setup.sandboxRuntimeId + suffix,
+            });
+          }
+        })
+        .immediate();
     } finally {
       sqlite.close();
     }
@@ -362,7 +380,7 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
     const readOriginal = readThreadBinding({ state: 'ready', value: owner });
     const harnessInstanceId = 'joined-harness';
     const imageDigest = `sha256:${'a'.repeat(64)}`;
-    await createNanoHostHarnessRuntime(owner, {
+    await createTestHarnessOnReadySandbox(coreDb, owner, {
       adapterId: 'codex',
       adapterVersion: 'fixture',
       harnessBindingRef: 'joined-harness-binding',

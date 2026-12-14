@@ -5,6 +5,7 @@ import { getRequestListener } from '@hono/node-server';
 import { Hono } from 'hono';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { AuthVariables } from '../auth/middleware.js';
+import type { NanoHostObjectExchange } from './nanohost-object-exchange.js';
 import {
   type NanoHostSessionDispatch,
   registerNanoHostSessionEffectRoutes,
@@ -16,41 +17,52 @@ afterEach(async () => {
   for (const close of cleanups.splice(0).reverse()) await close();
 });
 
-/** Tests raw carriage below the separately tested authoritative dispatcher, using a real HTTP/2 connection and fixed route. */
+/** Tests raw object-byte import carriage below the separately tested object exchange, using a real HTTP/2 connection and fixed route. */
 async function carriage(source: NanoHostFileImportSource, byteLength: number, sha256: string) {
-  const command = {
-    entryKind: 'file',
+  const objectId = 'a'.repeat(64);
+  const spec = {
+    operation: 'import' as const,
+    entryKind: 'file' as const,
     executable: false,
-    source,
     byteLength,
     sha256,
     relativePath: 'session/context/original',
-    requestId: 'a'.repeat(64),
     sandboxId: 'sbxi_00000000-0000-7000-8000-000000000001',
     incarnationId: 'sbxi_00000000-0000-7000-8000-000000000001',
     attachmentGeneration: 1,
     slot: 'context',
   };
-  const poll = vi.fn(async (...args: Parameters<NanoHostSessionDispatch['poll']>) => {
-    const send = args[4];
-    if (
-      send &&
-      !(await send(
-        command,
+  const fetchTransferImportBytes = vi.fn<NanoHostObjectExchange['fetchTransferImportBytes']>(
+    async (_physicalConnection, request, _recheckAdmission, send) => {
+      const body = (await request.json()) as { objectId?: string };
+      expect(body.objectId).toBe(objectId);
+      const sent = await send(
+        {
+          objectId,
+          spec,
+          payload: {
+            entryKind: 'file',
+            executable: false,
+            byteLength,
+            sha256,
+            source,
+          },
+        },
         async (write) => {
           write();
           return true;
         },
-        undefined
-      ))
-    )
-      return null;
-    return command;
-  });
+        request.signal
+      );
+      if (!sent) throw new Error('Transfer import byte stream did not complete.');
+    }
+  );
   const app = new Hono<{ Variables: AuthVariables }>();
   registerNanoHostSessionEffectRoutes({
     app,
-    dispatch: { poll } as unknown as NanoHostSessionDispatch,
+    dispatch: {
+      objectExchange: { fetchTransferImportBytes },
+    } as unknown as NanoHostSessionDispatch,
   });
   const listener = getRequestListener(app.fetch);
   const server = createServer((request, response) => {
@@ -69,18 +81,18 @@ async function carriage(source: NanoHostFileImportSource, byteLength: number, sh
   const open = async () => {
     const request = client.request({
       ':method': 'POST',
-      ':path': '/api/nanohost/transport/effects/reference.import',
+      ':path': '/api/nanohost/transport/objects/bytes/import',
       'content-type': 'application/json',
     });
     // Stream failures are expected observations in the fail-closed cases.
     request.on('error', () => {});
     const headers = once(request, 'response');
-    request.end('{}');
+    request.end(JSON.stringify({ objectId }));
     const [responseHeaders] = await headers;
     if (responseHeaders[':status'] !== 200) throw new Error('Source refused before carriage.');
     return { request, headers: responseHeaders };
   };
-  return { open, poll };
+  return { open, fetchTransferImportBytes };
 }
 
 it('streams a large original through the fixed route without eager buffering and with its exact digest', async () => {
@@ -114,6 +126,7 @@ it('streams a large original through the fixed route without eager buffering and
   expect(produced).toBe(0);
   const { request, headers } = await port.open();
   expect(headers[':status']).toBe(200);
+  expect(headers['x-openkit-object-id']).toBe('a'.repeat(64));
   expect(headers['x-openkit-entry-kind']).toBe('file');
   expect(headers['x-openkit-executable']).toBe('false');
   expect(headers['x-openkit-byte-length']).toBe(String(total));
@@ -134,7 +147,7 @@ it('streams a large original through the fixed route without eager buffering and
   expect(received).toBe(total);
   expect(`sha256:${actual.digest('hex')}`).toBe(expected);
   expect(closed).toBe(true);
-  expect(port.poll).toHaveBeenCalledOnce();
+  expect(port.fetchTransferImportBytes).toHaveBeenCalledOnce();
 });
 
 it.each(['short', 'long', 'digest', 'chunk', 'read'] as const)(

@@ -96,7 +96,11 @@ import {
 import { ItemDeltaProtocolError } from '../lib/item-delta-validation.js';
 import { AttentionError } from '../notifications/attention-error.js';
 import { OperationError, projectControlCapabilityFailure } from '../operation-error.js';
-import { findNamedAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
+import {
+  findNamedAgentEnvironmentPackageSnapshot,
+  recordAgentEnvironmentPackageSnapshot,
+  requireAgentEnvironmentPackageSnapshot,
+} from '../runtime/aep-snapshot-ledger.js';
 import {
   readSandboxReleaseRefusalOrder,
   recordCoreIdleHarnessConsumptionInDb,
@@ -617,7 +621,10 @@ import {
 } from './workspace-capture-codecs.js';
 import { applyWorkspaceCaptureInDb, prepareWorkspaceCapture } from './workspace-capture-native.js';
 import { applyControlWorkspaceDeletion } from './workspace-deletion-native.js';
-import { syncCanonicalTree } from './workspace-file-records.js';
+import {
+  AgentEnvironmentSnapshotPreparationError,
+  syncCanonicalTree,
+} from './workspace-file-records.js';
 import { requireCompleteBackendWorkspaceHandleHandoff } from './workspace-handoff-read.js';
 import { WorkspaceOwnerMembershipRemovedError } from './workspace-owner-records.js';
 import {
@@ -1659,6 +1666,8 @@ function failureCode(error: unknown, ids: readonly number[] = []): ControlWorker
         return `owner-${error.reason}`;
     }
   }
+  if (error instanceof AgentEnvironmentSnapshotPreparationError)
+    return 'snapshot-preparation-failed';
   if (
     error instanceof PreconditionError ||
     error instanceof ControlProductPreconditionError ||
@@ -1761,14 +1770,16 @@ function requireOriginalWorkspaceTurnOwner(
   const core = openCoreReadDb(db.dataRoot);
   try {
     const attempt = requireSchedulerExecutionAttempt(core, control.attemptId);
-    if (
-      attempt.workspaceId !== db.workspaceId ||
-      attempt.turnId !== execution.workId ||
-      attempt.launchId !== launchId ||
-      !isDeepStrictEqual(control.authorityRefs, [execution.workId, launchId, attempt.attemptId])
-    )
-      throw new Error('Workspace intent does not name the original Worker launch.');
-    if (existing.length === 0) return;
+    if (existing.length === 0) {
+      if (
+        attempt.workspaceId !== db.workspaceId ||
+        attempt.turnId !== execution.workId ||
+        attempt.launchId !== launchId ||
+        !isDeepStrictEqual(control.authorityRefs, [execution.workId, launchId, attempt.attemptId])
+      )
+        throw new Error('Workspace intent does not name the original Worker launch.');
+      return;
+    }
     const prior = readReleasedSandboxRefusalPredecessor(core, attempt, attempt.attemptId);
     const steps = db.sqlite
       .prepare(`SELECT step_id AS id FROM control_execution_steps
@@ -1780,14 +1791,26 @@ function requireOriginalWorkspaceTurnOwner(
     );
     if (
       !prior ||
+      !prior.launchId ||
+      !prior.fenceRef ||
+      prior.workspaceId !== db.workspaceId ||
+      prior.threadId !== attempt.threadId ||
+      prior.turnId !== execution.workId ||
+      prior.launchId !== launchId ||
       attempt.phase !== 'open' ||
       attempt.turnId !== execution.workId ||
       attempt.workspaceId !== db.workspaceId ||
-      attempt.launchId !== launchId ||
-      prior.launchId !== launchId ||
+      !attempt.launchId ||
+      attempt.launchId === prior.launchId ||
+      !isDeepStrictEqual(control.authorityRefs, [
+        execution.workId,
+        attempt.launchId,
+        attempt.attemptId,
+      ]) ||
       !attempt.inputRef ||
       !control.inputRefs.includes(attempt.inputRef) ||
       carriage.bindingRef !== attempt.bindingRef ||
+      attempt.bindingRef === prior.bindingRef ||
       proofs.length !== 2 ||
       !proofs.some(
         (proof) => proof.control.kind === 'terminal-publication' && proof.state === 'cancelled'
@@ -2487,12 +2510,14 @@ function applyNanoHostOwnerMutation(
         const input = mutation.input;
         if (input.kind === 'sandbox.retire-unused-turn') {
           const attempt = requireSchedulerExecutionAttempt(coreDb, input.attemptId);
-          if (
-            attempt.backendId !== 'nanohost' ||
-            attempt.phase !== 'closing' ||
-            attempt.terminalCause !== 'restart-interrupted' ||
-            attempt.deadline !== null
-          )
+          const retirableAttempt =
+            (attempt.phase === 'closing' &&
+              (attempt.terminalCause === 'restart-interrupted' ||
+                attempt.terminalCause === 'execution-failed')) ||
+            (attempt.phase === 'closed' &&
+              attempt.operationId === null &&
+              attempt.terminalCause === 'turn-start-failed');
+          if (attempt.backendId !== 'nanohost' || !retirableAttempt || attempt.deadline !== null)
             throw new ControlProductPreconditionError();
           const file = readActiveWorkspaceFile(coreDb, attempt.workspaceId);
           if (mutation.workspaceIdentity !== file.workspaceIdentity)
@@ -2673,9 +2698,45 @@ function applyNanoHostOwnerMutation(
     }
     case 'backend-session': {
       const input = mutation.input;
-      if (input.kind === 'transition' && input.toState === 'cleaned') {
+      if (
+        (input.kind === 'transition' && input.toState === 'cleaned') ||
+        (input.kind === 'handoff' && mutation.verifyWorkspaceHandoff === true)
+      ) {
         return withNanoHostCore(owner, mutation.coreIdentity, (core) => {
-          refuseOrdinaryLinkedBackendFinish(core, input.attemptId);
+          if (input.kind === 'transition') {
+            refuseOrdinaryLinkedBackendFinish(core, input.attemptId);
+          } else {
+            const session = getWorkerBackendSession({ sqlite }, input.attemptId);
+            if (!session) throw new ServerOwnerAdmissionError('recovery-required');
+            let workspace: ReturnType<typeof openAdmittedWorkspaceReadDb> | undefined;
+            try {
+              workspace = openAdmittedWorkspaceReadDb(core.dataRoot, session.workspaceId);
+              const record = findNamedAgentEnvironmentPackageSnapshot(
+                workspace,
+                session.workspaceId,
+                session.launchId,
+                session.packageSnapshotId
+              );
+              const pkg = record?.snapshot;
+              if (
+                !pkg ||
+                pkg.scope.turnId !== session.turnId ||
+                pkg.scope.threadId !== session.threadId
+              ) {
+                throw new ServerOwnerAdmissionError('recovery-required');
+              }
+              requireCompleteBackendWorkspaceHandleHandoff(workspace, pkg, {
+                backendKind: session.backendKind,
+                backendVersion: session.backendVersion,
+                workerSessionId: session.backendSessionId,
+              });
+            } catch (error) {
+              if (error instanceof ServerOwnerAdmissionError) throw error;
+              throw new ServerOwnerAdmissionError('recovery-required');
+            } finally {
+              workspace?.sqlite.close();
+            }
+          }
           return { kind: mutation.kind, value: applyControlBackendSession({ sqlite }, input) };
         });
       }
@@ -3119,6 +3180,18 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
     pending(input.pending);
   };
   const journal = (input: Extract<WriteCommand, { operation: 'journal' }>['input']) => {
+    if (
+      input.kind === 'aep-snapshot-record' ||
+      input.kind === 'aep-snapshot-read-named' ||
+      input.kind === 'aep-snapshot-require-by-id'
+    ) {
+      lanes.add(
+        input.kind === 'aep-snapshot-record'
+          ? `aep-snapshot:${input.environmentPackage.snapshotId}`
+          : `aep-snapshot:${input.snapshotId}`
+      );
+      return;
+    }
     if (input.kind === 'admit-sandbox-turn' || input.kind === 'record-sandbox-turn-session') {
       lanes.add(input.reservation.turnId);
       return;
@@ -4177,6 +4250,9 @@ const transactionHandlers: {
                       participantClaimRef: proof.originalKey,
                       sandboxAdmission: reservation,
                       sandboxParticipantId: proof.participantId,
+                      ...(input.expectedContinuityBasis
+                        ? { expectedContinuityBasis: input.expectedContinuityBasis }
+                        : {}),
                       liveAuthority: true,
                       timestamp: new Date().toISOString(),
                     })
@@ -4184,23 +4260,53 @@ const transactionHandlers: {
                 }
               );
             })()
-          : input.kind === 'retain-original-stop' || input.kind === 'retain-original-create'
-            ? (() => {
-                if (!request.nanoHostPeers) throw new ControlProductPreconditionError();
-                return withWorkspaceNanoHostProof(
-                  workspace,
-                  request.nanoHostPeers,
-                  ({ core, native }) =>
-                    retainOriginalNanoHostStopInWorkspace(
-                      workspace,
-                      core,
-                      native,
-                      requireOriginalWorkspaceTurnOwner,
-                      input
+          : input.kind === 'aep-snapshot-record' ||
+              input.kind === 'aep-snapshot-read-named' ||
+              input.kind === 'aep-snapshot-require-by-id'
+            ? workspace.workspaceId !== input.workspaceId
+              ? (() => {
+                  throw new ControlProductPreconditionError();
+                })()
+              : input.kind === 'aep-snapshot-record'
+                ? JSON.stringify(
+                    recordAgentEnvironmentPackageSnapshot(workspace, {
+                      createdAt: input.createdAt,
+                      environmentPackage: input.environmentPackage,
+                    })
+                  )
+                : input.kind === 'aep-snapshot-read-named'
+                  ? JSON.stringify(
+                      findNamedAgentEnvironmentPackageSnapshot(
+                        workspace,
+                        input.workspaceId,
+                        input.launchId,
+                        input.snapshotId
+                      )
                     )
-                );
-              })()
-            : applyControlExecutionJournal(workspace, input, requireOriginalWorkspaceTurnOwner);
+                  : JSON.stringify(
+                      requireAgentEnvironmentPackageSnapshot(
+                        workspace,
+                        input.workspaceId,
+                        input.snapshotId
+                      )
+                    )
+            : input.kind === 'retain-original-stop' || input.kind === 'retain-original-create'
+              ? (() => {
+                  if (!request.nanoHostPeers) throw new ControlProductPreconditionError();
+                  return withWorkspaceNanoHostProof(
+                    workspace,
+                    request.nanoHostPeers,
+                    ({ core, native }) =>
+                      retainOriginalNanoHostStopInWorkspace(
+                        workspace,
+                        core,
+                        native,
+                        requireOriginalWorkspaceTurnOwner,
+                        input
+                      )
+                  );
+                })()
+              : applyControlExecutionJournal(workspace, input, requireOriginalWorkspaceTurnOwner);
     return {
       version: CONTROL_WORKER_VERSION,
       id: request.id,

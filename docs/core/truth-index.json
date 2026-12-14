@@ -274,7 +274,7 @@
     {
       "id": "BU-1",
       "kind": "rule",
-      "source": "docs/roles/builder.md:20",
+      "source": "docs/roles/builder.md:22",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P5, D-P8"
@@ -282,7 +282,7 @@
     {
       "id": "BU-2",
       "kind": "rule",
-      "source": "docs/roles/builder.md:21",
+      "source": "docs/roles/builder.md:23",
       "projection": true,
       "enforcedBy": "to-build:brief-lint (field `paths`)",
       "traces": "D-P2, D-P3, D-P14"
@@ -290,7 +290,7 @@
     {
       "id": "BU-3",
       "kind": "rule",
-      "source": "docs/roles/builder.md:22",
+      "source": "docs/roles/builder.md:24",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P8"
@@ -298,7 +298,7 @@
     {
       "id": "BU-4",
       "kind": "rule",
-      "source": "docs/roles/builder.md:23",
+      "source": "docs/roles/builder.md:25",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P13, D-P14"
@@ -306,7 +306,7 @@
     {
       "id": "BU-5",
       "kind": "rule",
-      "source": "docs/roles/builder.md:24",
+      "source": "docs/roles/builder.md:26",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P13, D-P16"
@@ -314,7 +314,7 @@
     {
       "id": "BU-6",
       "kind": "rule",
-      "source": "docs/roles/builder.md:25",
+      "source": "docs/roles/builder.md:27",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P13, D-P5"
@@ -322,7 +322,7 @@
     {
       "id": "BU-7",
       "kind": "rule",
-      "source": "docs/roles/builder.md:26",
+      "source": "docs/roles/builder.md:28",
       "projection": true,
       "enforcedBy": "check:scripts/gate-summary.mjs (run evidence, partial)",
       "traces": "D-P13"
@@ -330,7 +330,7 @@
     {
       "id": "BU-8",
       "kind": "rule",
-      "source": "docs/roles/builder.md:27",
+      "source": "docs/roles/builder.md:29",
       "projection": true,
       "enforcedBy": "judgment (FLAG: keep only if ablation shows value)",
       "traces": "D-P8, WCW"
@@ -2183,7 +2183,7 @@
     {
       "id": "RL-1",
       "kind": "rule",
-      "source": "docs/roles/README.md:22",
+      "source": "docs/roles/README.md:24",
       "projection": true,
       "enforcedBy": "to-build:brief-lint (field `role`)",
       "traces": "D-P2"
@@ -2191,7 +2191,7 @@
     {
       "id": "RL-2",
       "kind": "rule",
-      "source": "docs/roles/README.md:23",
+      "source": "docs/roles/README.md:25",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P6"
@@ -2199,7 +2199,7 @@
     {
       "id": "RL-3",
       "kind": "rule",
-      "source": "docs/roles/README.md:24",
+      "source": "docs/roles/README.md:26",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P6, PREM"
@@ -2207,7 +2207,7 @@
     {
       "id": "RL-4",
       "kind": "rule",
-      "source": "docs/roles/README.md:30",
+      "source": "docs/roles/README.md:32",
       "projection": true,
       "enforcedBy": "to-build:decision-link",
       "traces": "D-P6, D-P9"
@@ -2481,7 +2481,7 @@
     {
       "id": "TA-1",
       "kind": "rule",
-      "source": "docs/roles/test-author.md:20",
+      "source": "docs/roles/test-author.md:22",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P1, D-P13"
@@ -2489,7 +2489,7 @@
     {
       "id": "TA-10",
       "kind": "rule",
-      "source": "docs/roles/test-author.md:29",
+      "source": "docs/roles/test-author.md:31",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P13"
@@ -2497,7 +2497,7 @@
     {
       "id": "TA-11",
       "kind": "rule",
-      "source": "docs/roles/test-author.md:30",
+      "source": "docs/roles/test-author.md:32",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P8, D-P13"
@@ -2505,7 +2505,7 @@
     {
       "id": "TA-12",
       "kind": "rule",
-      "source": "docs/roles/test-author.md:31",
+      "source": "docs/roles/test-author.md:33",
       "projection": true,
       "enforcedBy": "check:scripts/validate-test-governance.mjs",
       "traces": "D-P11, D-P13"
@@ -2513,7 +2513,7 @@
     {
       "id": "TA-13",
       "kind": "rule",
-      "source": "docs/roles/test-author.md:32",
+      "source": "docs/roles/test-author.md:34",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P13, D-P2"
@@ -2521,7 +2521,7 @@
     {
       "id": "TA-14",
       "kind": "rule",
-      "source": "docs/roles/test-author.md:33",
+      "source": "docs/roles/test-author.md:35",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P13, D-P14"
@@ -2529,7 +2529,7 @@
     {
       "id": "TA-2",
       "kind": "rule",
-      "source": "docs/roles/test-author.md:21",
+      "source": "docs/roles/test-author.md:23",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P13"
@@ -2537,7 +2537,7 @@
     {
       "id": "TA-3",
       "kind": "rule",
-      "source": "docs/roles/test-author.md:22",
+      "source": "docs/roles/test-author.md:24",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P13, D-P5"
@@ -2545,7 +2545,7 @@
     {
       "id": "TA-4",
       "kind": "rule",
-      "source": "docs/roles/test-author.md:23",
+      "source": "docs/roles/test-author.md:25",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P8, D-P13"
@@ -2553,7 +2553,7 @@
     {
       "id": "TA-5",
       "kind": "rule",
-      "source": "docs/roles/test-author.md:24",
+      "source": "docs/roles/test-author.md:26",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P8, D-P13"
@@ -2561,7 +2561,7 @@
     {
       "id": "TA-6",
       "kind": "rule",
-      "source": "docs/roles/test-author.md:25",
+      "source": "docs/roles/test-author.md:27",
       "projection": true,
       "enforcedBy": "to-build:test-state-lint (optional)",
       "traces": "D-P6, D-P13"
@@ -2569,7 +2569,7 @@
     {
       "id": "TA-7",
       "kind": "rule",
-      "source": "docs/roles/test-author.md:26",
+      "source": "docs/roles/test-author.md:28",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P13, D-P14"
@@ -2577,7 +2577,7 @@
     {
       "id": "TA-8",
       "kind": "rule",
-      "source": "docs/roles/test-author.md:27",
+      "source": "docs/roles/test-author.md:29",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P13"
@@ -2585,7 +2585,7 @@
     {
       "id": "TA-9",
       "kind": "rule",
-      "source": "docs/roles/test-author.md:28",
+      "source": "docs/roles/test-author.md:30",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P13"
@@ -2850,91 +2850,91 @@
       "kind": "rule-trace",
       "from": "BU-1",
       "to": "D-P5",
-      "source": "docs/roles/builder.md:20"
+      "source": "docs/roles/builder.md:22"
     },
     {
       "kind": "rule-trace",
       "from": "BU-1",
       "to": "D-P8",
-      "source": "docs/roles/builder.md:20"
+      "source": "docs/roles/builder.md:22"
     },
     {
       "kind": "rule-trace",
       "from": "BU-2",
       "to": "D-P14",
-      "source": "docs/roles/builder.md:21"
+      "source": "docs/roles/builder.md:23"
     },
     {
       "kind": "rule-trace",
       "from": "BU-2",
       "to": "D-P2",
-      "source": "docs/roles/builder.md:21"
+      "source": "docs/roles/builder.md:23"
     },
     {
       "kind": "rule-trace",
       "from": "BU-2",
       "to": "D-P3",
-      "source": "docs/roles/builder.md:21"
+      "source": "docs/roles/builder.md:23"
     },
     {
       "kind": "rule-trace",
       "from": "BU-3",
       "to": "D-P8",
-      "source": "docs/roles/builder.md:22"
+      "source": "docs/roles/builder.md:24"
     },
     {
       "kind": "rule-trace",
       "from": "BU-4",
       "to": "D-P13",
-      "source": "docs/roles/builder.md:23"
+      "source": "docs/roles/builder.md:25"
     },
     {
       "kind": "rule-trace",
       "from": "BU-4",
       "to": "D-P14",
-      "source": "docs/roles/builder.md:23"
-    },
-    {
-      "kind": "rule-trace",
-      "from": "BU-5",
-      "to": "D-P13",
-      "source": "docs/roles/builder.md:24"
-    },
-    {
-      "kind": "rule-trace",
-      "from": "BU-5",
-      "to": "D-P16",
-      "source": "docs/roles/builder.md:24"
-    },
-    {
-      "kind": "rule-trace",
-      "from": "BU-6",
-      "to": "D-P13",
       "source": "docs/roles/builder.md:25"
     },
     {
       "kind": "rule-trace",
-      "from": "BU-6",
-      "to": "D-P5",
-      "source": "docs/roles/builder.md:25"
-    },
-    {
-      "kind": "rule-trace",
-      "from": "BU-7",
+      "from": "BU-5",
       "to": "D-P13",
       "source": "docs/roles/builder.md:26"
     },
     {
       "kind": "rule-trace",
+      "from": "BU-5",
+      "to": "D-P16",
+      "source": "docs/roles/builder.md:26"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "BU-6",
+      "to": "D-P13",
+      "source": "docs/roles/builder.md:27"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "BU-6",
+      "to": "D-P5",
+      "source": "docs/roles/builder.md:27"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "BU-7",
+      "to": "D-P13",
+      "source": "docs/roles/builder.md:28"
+    },
+    {
+      "kind": "rule-trace",
       "from": "BU-8",
       "to": "D-P8",
-      "source": "docs/roles/builder.md:27"
+      "source": "docs/roles/builder.md:29"
     },
     {
       "kind": "rule-trace",
       "from": "BU-8",
       "to": "WCW",
-      "source": "docs/roles/builder.md:27"
+      "source": "docs/roles/builder.md:29"
     },
     {
       "kind": "rule-trace",
@@ -3750,37 +3750,37 @@
       "kind": "rule-trace",
       "from": "RL-1",
       "to": "D-P2",
-      "source": "docs/roles/README.md:22"
+      "source": "docs/roles/README.md:24"
     },
     {
       "kind": "rule-trace",
       "from": "RL-2",
       "to": "D-P6",
-      "source": "docs/roles/README.md:23"
+      "source": "docs/roles/README.md:25"
     },
     {
       "kind": "rule-trace",
       "from": "RL-3",
       "to": "D-P6",
-      "source": "docs/roles/README.md:24"
+      "source": "docs/roles/README.md:26"
     },
     {
       "kind": "rule-trace",
       "from": "RL-3",
       "to": "PREM",
-      "source": "docs/roles/README.md:24"
+      "source": "docs/roles/README.md:26"
     },
     {
       "kind": "rule-trace",
       "from": "RL-4",
       "to": "D-P6",
-      "source": "docs/roles/README.md:30"
+      "source": "docs/roles/README.md:32"
     },
     {
       "kind": "rule-trace",
       "from": "RL-4",
       "to": "D-P9",
-      "source": "docs/roles/README.md:30"
+      "source": "docs/roles/README.md:32"
     },
     {
       "kind": "rule-trace",
@@ -4044,145 +4044,145 @@
       "kind": "rule-trace",
       "from": "TA-1",
       "to": "D-P1",
-      "source": "docs/roles/test-author.md:20"
+      "source": "docs/roles/test-author.md:22"
     },
     {
       "kind": "rule-trace",
       "from": "TA-1",
       "to": "D-P13",
-      "source": "docs/roles/test-author.md:20"
+      "source": "docs/roles/test-author.md:22"
     },
     {
       "kind": "rule-trace",
       "from": "TA-10",
       "to": "D-P13",
-      "source": "docs/roles/test-author.md:29"
+      "source": "docs/roles/test-author.md:31"
     },
     {
       "kind": "rule-trace",
       "from": "TA-11",
       "to": "D-P13",
-      "source": "docs/roles/test-author.md:30"
+      "source": "docs/roles/test-author.md:32"
     },
     {
       "kind": "rule-trace",
       "from": "TA-11",
       "to": "D-P8",
-      "source": "docs/roles/test-author.md:30"
+      "source": "docs/roles/test-author.md:32"
     },
     {
       "kind": "rule-trace",
       "from": "TA-12",
       "to": "D-P11",
-      "source": "docs/roles/test-author.md:31"
+      "source": "docs/roles/test-author.md:33"
     },
     {
       "kind": "rule-trace",
       "from": "TA-12",
       "to": "D-P13",
-      "source": "docs/roles/test-author.md:31"
+      "source": "docs/roles/test-author.md:33"
     },
     {
       "kind": "rule-trace",
       "from": "TA-13",
       "to": "D-P13",
-      "source": "docs/roles/test-author.md:32"
+      "source": "docs/roles/test-author.md:34"
     },
     {
       "kind": "rule-trace",
       "from": "TA-13",
       "to": "D-P2",
-      "source": "docs/roles/test-author.md:32"
+      "source": "docs/roles/test-author.md:34"
     },
     {
       "kind": "rule-trace",
       "from": "TA-14",
       "to": "D-P13",
-      "source": "docs/roles/test-author.md:33"
+      "source": "docs/roles/test-author.md:35"
     },
     {
       "kind": "rule-trace",
       "from": "TA-14",
       "to": "D-P14",
-      "source": "docs/roles/test-author.md:33"
+      "source": "docs/roles/test-author.md:35"
     },
     {
       "kind": "rule-trace",
       "from": "TA-2",
       "to": "D-P13",
-      "source": "docs/roles/test-author.md:21"
+      "source": "docs/roles/test-author.md:23"
     },
     {
       "kind": "rule-trace",
       "from": "TA-3",
       "to": "D-P13",
-      "source": "docs/roles/test-author.md:22"
+      "source": "docs/roles/test-author.md:24"
     },
     {
       "kind": "rule-trace",
       "from": "TA-3",
       "to": "D-P5",
-      "source": "docs/roles/test-author.md:22"
+      "source": "docs/roles/test-author.md:24"
     },
     {
       "kind": "rule-trace",
       "from": "TA-4",
       "to": "D-P13",
-      "source": "docs/roles/test-author.md:23"
+      "source": "docs/roles/test-author.md:25"
     },
     {
       "kind": "rule-trace",
       "from": "TA-4",
       "to": "D-P8",
-      "source": "docs/roles/test-author.md:23"
+      "source": "docs/roles/test-author.md:25"
     },
     {
       "kind": "rule-trace",
       "from": "TA-5",
       "to": "D-P13",
-      "source": "docs/roles/test-author.md:24"
+      "source": "docs/roles/test-author.md:26"
     },
     {
       "kind": "rule-trace",
       "from": "TA-5",
       "to": "D-P8",
-      "source": "docs/roles/test-author.md:24"
-    },
-    {
-      "kind": "rule-trace",
-      "from": "TA-6",
-      "to": "D-P13",
-      "source": "docs/roles/test-author.md:25"
-    },
-    {
-      "kind": "rule-trace",
-      "from": "TA-6",
-      "to": "D-P6",
-      "source": "docs/roles/test-author.md:25"
-    },
-    {
-      "kind": "rule-trace",
-      "from": "TA-7",
-      "to": "D-P13",
       "source": "docs/roles/test-author.md:26"
     },
     {
       "kind": "rule-trace",
-      "from": "TA-7",
-      "to": "D-P14",
-      "source": "docs/roles/test-author.md:26"
-    },
-    {
-      "kind": "rule-trace",
-      "from": "TA-8",
+      "from": "TA-6",
       "to": "D-P13",
       "source": "docs/roles/test-author.md:27"
     },
     {
       "kind": "rule-trace",
-      "from": "TA-9",
+      "from": "TA-6",
+      "to": "D-P6",
+      "source": "docs/roles/test-author.md:27"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "TA-7",
       "to": "D-P13",
       "source": "docs/roles/test-author.md:28"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "TA-7",
+      "to": "D-P14",
+      "source": "docs/roles/test-author.md:28"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "TA-8",
+      "to": "D-P13",
+      "source": "docs/roles/test-author.md:29"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "TA-9",
+      "to": "D-P13",
+      "source": "docs/roles/test-author.md:30"
     },
     {
       "kind": "rule-trace",

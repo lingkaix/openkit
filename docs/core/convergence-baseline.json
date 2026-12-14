@@ -5,16 +5,16 @@
     "object-model": {
       "checkerCommit": "94ca98d1f7bfc8070fe0e1221c6de18bc91590ba",
       "counts": {
-        "factsWithMultipleWriters": 29,
+        "factsWithMultipleWriters": 22,
         "holdsWithoutExit": 4
       }
     },
     "module-deps": {
       "checkerCommit": "46db9bf5488e3b312334a4d93e467a37c7dabbd8",
       "counts": {
-        "privateImports": 6986,
-        "wrongDirection": 2219,
-        "cycleEdges": 227,
+        "privateImports": 6585,
+        "wrongDirection": 2176,
+        "cycleEdges": 214,
         "rustDirection": 10
       }
     },

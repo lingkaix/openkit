@@ -39,7 +39,7 @@ export function readIdleRetirementObservation(
     storage: getWorkerStorageBinding({ sqlite }, { storageRef }),
     runtime: sqlite
       .prepare(
-        'SELECT sandbox_binding_ref FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?'
+        "SELECT sandbox_binding_ref FROM sandbox_runtime_records WHERE sandbox_runtime_id = ? AND lifecycle_state <> 'stopped'"
       )
       .get(incarnationId),
   }));
@@ -54,8 +54,8 @@ export async function withTestSandboxRemovalRefusal(
   const id = incarnationId.replaceAll("'", "''");
   mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
     sqlite.exec(`
-    CREATE TRIGGER refuse_original_retirement_delete BEFORE DELETE ON sandbox_runtime_records
-    WHEN OLD.sandbox_runtime_id = '${id}'
+    CREATE TRIGGER refuse_original_retirement_delete BEFORE UPDATE OF lifecycle_state ON sandbox_runtime_records
+    WHEN NEW.sandbox_runtime_id = '${id}' AND NEW.lifecycle_state = 'stopped'
     BEGIN SELECT RAISE(ABORT, 'R0-P12 injected final retirement refusal'); END;
   `)
   );
@@ -126,7 +126,7 @@ export function readSandboxRuntimeDrainState(
     (sqlite) =>
       sqlite
         .prepare(
-          'SELECT drain_state AS drainState FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?'
+          "SELECT drain_state AS drainState FROM sandbox_runtime_records WHERE sandbox_runtime_id = ? AND lifecycle_state <> 'stopped'"
         )
         .get(incarnationId) as { drainState: string } | undefined
   );

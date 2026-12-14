@@ -4,7 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { recordAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
-import { selectThreadNativeResumeSource } from '../runtime/native-resume-selection.js';
+import {
+  requireExecutableThreadSessionPlan,
+  selectThreadSessionPlan,
+} from '../runtime/native-resume-selection.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -28,8 +31,12 @@ it('recovers the reported launch, package and attachment after a new run superse
   const agentId = 'agent_opencode_server';
   const agentSetup = createTestAgentSetup({ agentId, adapter: 'opencode' });
   const selected = { agentId, runtimeKind: agentSetup.manifest.runtime.kind, adapter: 'opencode' };
-  const resume = () =>
-    selectThreadNativeResumeSource(threadId, testEntityId('launch', 'successor'), selected, db);
+  const resume = () => {
+    const plan = requireExecutableThreadSessionPlan(
+      selectThreadSessionPlan(threadId, selected, db)
+    );
+    return plan.mode === 'resume' ? plan.resumeSource : null;
+  };
   const digest = 'a'.repeat(64);
   const launch = async (key: string, createdAt: string) => {
     const id = testEntityId('launch', key);

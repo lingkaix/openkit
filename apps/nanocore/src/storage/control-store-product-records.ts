@@ -509,7 +509,10 @@ export function listProducts(
   const rows = sqlite
     .prepare(`SELECT * FROM ${tables[kind]} WHERE id>? ORDER BY id LIMIT ?`)
     .all(afterId, limit) as MetadataRow[];
-  return rows.map((row) => decodeRow(kind, row, owner));
+  return rows.map((row) => {
+    const { revision, record } = decodeRow(kind, row, owner);
+    return { revision, record };
+  });
 }
 
 /** Turn metadata ordered by its immutable first native admission, independent of start time. */
@@ -542,7 +545,8 @@ export function listThreadTurnProducts(
   return rows.map((row) => {
     if (!Number.isSafeInteger(row.admission_order) || row.admission_order <= 0)
       throw new ControlProductPreconditionError();
-    return { ...decodeRow('turn', row, owner), admissionOrder: row.admission_order };
+    const { revision, record } = decodeRow('turn', row, owner);
+    return { revision, record, admissionOrder: row.admission_order };
   });
 }
 

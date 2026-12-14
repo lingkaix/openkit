@@ -303,7 +303,7 @@ describe('NanoHost restart-required reload fencing', () => {
         expect(readAdmittedTarget(coreDb, host.identityId)).toMatchObject({
           ready: false,
           freshEmpty: false,
-          physicalEpoch: null,
+          physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
         });
         if (mode === 'strict' || mode === 'read-failed') {
           await authority.closePhysicalConnection(sessions[0]!);

@@ -52,6 +52,7 @@ import { configuredFileStorageAdmission } from '../storage/configured-file-admis
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import {
+  currentAdmittedTestNanoHostStorage,
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
   readAdmittedTestNanoHostSettled,
@@ -194,8 +195,17 @@ export async function createNativeTaskAdmissionFixture(
     },
   }
 ) {
-  const runtimeTarget = await recordTestNativeRuntimeTarget(coreDb);
   const wireCreate = options.stockCreateTransport;
+  const existingStorage = wireCreate ? currentAdmittedTestNanoHostStorage(coreDb) : undefined;
+  const existingTarget = existingStorage?.owner.readRuntimeTarget('target_local');
+  const existingReadyStorage =
+    existingTarget?.state === 'ready' && existingTarget.value?.physicalEpoch
+      ? existingStorage
+      : undefined;
+  const runtimeTarget =
+    existingReadyStorage && existingTarget?.state === 'ready' && existingTarget.value?.physicalEpoch
+      ? existingTarget.value
+      : await recordTestNativeRuntimeTarget(coreDb);
   if (wireCreate && !runtimeTarget.physicalEpoch)
     throw new Error('Stock Create peer requires an admitted physical Epoch.');
   const stockCreatePeer =
@@ -212,7 +222,9 @@ export async function createNativeTaskAdmissionFixture(
     getControlStoreWorkerClient().getFileStorageAdmission(coreDb.dataRoot) ??
     configuredFileStorageAdmission(coreDb.dataRoot);
   const startup = observeNativeTaskStartup(store);
-  const admitted = await reopenAdmittedTestNanoHost(coreDb);
+  const admitted = existingReadyStorage
+    ? ({ state: 'ready', value: existingReadyStorage } as const)
+    : await reopenAdmittedTestNanoHost(coreDb);
   const { owner } = admitted.value;
   const harnessWriter = owner.harnessTurnLifecycle;
   const workerControlGateway =
@@ -573,9 +585,12 @@ export async function createNativeTaskAdmissionFixture(
       'Shared NanoHost lifecycle requires the admitted target epoch and receipt store.'
     );
   }
+  const useSharedDesiredLifecycle =
+    options.shareDesiredLifecycle ??
+    (!wireCreate && Boolean(runtimeTarget.physicalEpoch && runtimeTarget.receiptStoreId));
   const peerObjectExchange = createModeledNanoHostObjectExchange({
     effect: (request) => peerEffect(request),
-    ...(options.shareDesiredLifecycle && runtimeTarget.physicalEpoch && runtimeTarget.receiptStoreId
+    ...(useSharedDesiredLifecycle && runtimeTarget.physicalEpoch && runtimeTarget.receiptStoreId
       ? {
           sharedLifecycle: {
             coreDb,
@@ -611,12 +626,29 @@ export async function createNativeTaskAdmissionFixture(
               ? AbortSignal.any([request.signal, controller.signal])
               : controller.signal;
             const calls = stockCreatePeer.providerCreateCalls();
+            const authorized = Promise.withResolvers<void>();
+            const origAuthorize = request.authorize;
             const draining = wireCreate.dispatch.objectExchange.startSandboxObject({
               ...request,
+              authorize: async () => {
+                try {
+                  await origAuthorize?.();
+                } finally {
+                  authorized.resolve();
+                }
+              },
               signal,
             });
             void draining.catch(() => undefined);
             try {
+              // Wait until authorize() and upsertDesiredObject commit so stockCreatePeer.create() does not race with readNanoHost.
+              await Promise.race([authorized.promise, draining]);
+              await vi.waitFor(async () => {
+                const row = coreDb.sqlite
+                  .prepare('SELECT want FROM host_desired_objects WHERE object_id = ?')
+                  .get(request.spec.incarnationId);
+                if (!row) throw new Error('Desired sandbox object not persisted yet.');
+              });
               let reply = await stockCreatePeer.create();
               if (stockCreatePeer.providerCreateCalls() === calls) {
                 await vi.waitFor(async () => {
@@ -646,12 +678,13 @@ export async function createNativeTaskAdmissionFixture(
     objectExchange: peerObjectExchange,
     route: options.actualWorker?.route ?? unsupported,
   };
-  const sessionDispatch: NanoHostSessionDispatch = wireCreate
+  const baseSessionDispatch: NanoHostSessionDispatch = wireCreate
     ? {
         ...wireCreate.dispatch,
         objectExchange: peerDispatch.objectExchange,
       }
     : peerDispatch;
+  const sessionDispatch = withStockIdleDeleteReception(coreDb, baseSessionDispatch);
   const runtime = createConfiguredWorkerLifecycleRuntime({
     releaseIdentity: options.releaseIdentity ?? TEST_WORKER_RELEASE_IDENTITY,
     coreDb,
@@ -669,7 +702,7 @@ export async function createNativeTaskAdmissionFixture(
           dataRoot: coreDb.dataRoot,
           workspaceConfigs: loadRuntimeConfig(coreDb.dataRoot).workspaceConfigs,
         })),
-    nanoHostSessionDispatch: withStockIdleDeleteReception(coreDb, sessionDispatch),
+    nanoHostSessionDispatch: sessionDispatch,
     nanoHostRecovery: {
       owner: { state: 'ready', value: owner },
       admitSubmission: owner.firstSubmission,

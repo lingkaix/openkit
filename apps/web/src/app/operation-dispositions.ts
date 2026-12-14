@@ -24,6 +24,7 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
   { key: 'agent.health-refresh', disposition: { kind: 'live', surface: 'agents' } },
   { key: 'agent.list', disposition: { kind: 'roadmap', issue: 962 } },
   { key: 'agent.read', disposition: { kind: 'live', surface: 'agents' } },
+  { key: 'agent.start', disposition: { kind: 'roadmap', issue: 954 } },
   { key: 'app.search', disposition: { kind: 'live', surface: 'search' } },
   { key: 'approval.respond', disposition: { kind: 'live', surface: 'needs-you' } },
   { key: 'artifact.download', disposition: { kind: 'live', surface: 'artifacts' } },

@@ -971,6 +971,7 @@ describe('Worker storage bindings', () => {
       })!;
       const input = {
         ...selection(binding),
+        ...testVolumeAllocation(HOST_EPOCH, NOW, 'sandbox_exhausted'),
         launchId: 'session_1',
         runtimeTargetId: 'target_1',
       };
@@ -1071,6 +1072,7 @@ describe('Worker storage bindings', () => {
       const reserved = seedReservedStorage(bindingDb(coreDb), {
         ...selection(binding),
         launchId: 'session_1',
+        sandboxBindingRef: 'sandbox_1',
         runtimeTargetId: 'target_1',
       });
       expect(
@@ -1098,6 +1100,7 @@ describe('Worker storage bindings', () => {
       const reserved = seedReservedStorage(bindingDb(coreDb), {
         ...selection(binding),
         launchId: 'session_1',
+        sandboxBindingRef: 'sandbox_1',
         runtimeTargetId: 'target_1',
       });
       const attached = seedAttachedStorage(bindingDb(coreDb), {
@@ -1204,12 +1207,14 @@ describe('Worker storage bindings', () => {
       coreDb.sqlite.exec('PRAGMA query_only = ON');
       const first = await attachment.reserve({
         ...selection(binding),
+        ...testVolumeAllocation(attachment.owner.target.physicalEpoch, NOW, 'sandbox_1'),
         launchId: 'session_1',
         runtimeTargetId: 'target_1',
       });
       await expect(
         attachment.reserve({
           ...selection(binding),
+          ...testVolumeAllocation(attachment.owner.target.physicalEpoch, NOW, 'sandbox_competing'),
           launchId: 'session_competing',
           runtimeTargetId: 'target_1',
         })
@@ -1235,6 +1240,23 @@ describe('Worker storage bindings', () => {
         storageRef: binding.storageRef,
         targets: first.targets.map((target) => ({ ...target, initialized: true })),
       });
+      // V1-V3 / docs/core/storage.md: an attached writer blocks even an authorized, reference-free purge.
+      expect(attached.state).toBe('attached');
+      await expect(
+        markWorkerStoragePurgePending(
+          coreDb,
+          {
+            authorizePurge: () => true,
+            expectedRevision: attached.revision,
+            hasSurvivingReferences: () => false,
+            storageRef: attached.storageRef,
+          },
+          requireTestNanoHostOwner(coreDb).reserveStoragePurge
+        )
+      ).rejects.toMatchObject({ code: 'purge_blocked' });
+      expect(
+        getWorkerStorageBinding(bindingDb(coreDb), { storageRef: attached.storageRef })
+      ).toEqual(attached);
       await expect(
         attachment.release({
           attachmentGeneration: attached.attachmentGeneration,
@@ -1256,6 +1278,7 @@ describe('Worker storage bindings', () => {
       });
       const successor = await attachment.reserve({
         ...selection(idle),
+        ...testVolumeAllocation(attachment.owner.target.physicalEpoch, NOW, 'sandbox_2'),
         launchId: 'session_2',
         runtimeTargetId: 'target_1',
         threadId: 'thread_2',
@@ -1266,6 +1289,7 @@ describe('Worker storage bindings', () => {
       await expect(
         attachment.reserve({
           ...selection(successor),
+          ...testVolumeAllocation(attachment.owner.target.physicalEpoch, NOW, 'sandbox_3_busy'),
           launchId: 'session_3',
           reuseWorkSlotRef: first.currentWorkSlotRef!,
           runtimeTargetId: 'target_1',
@@ -1288,6 +1312,7 @@ describe('Worker storage bindings', () => {
       });
       const transferred = await attachment.reserve({
         ...selection(successorIdle),
+        ...testVolumeAllocation(attachment.owner.target.physicalEpoch, NOW, 'sandbox_3'),
         launchId: 'session_3',
         reuseWorkSlotRef: first.currentWorkSlotRef!,
         runtimeTargetId: 'target_1',
@@ -1447,6 +1472,21 @@ describe('Worker storage bindings', () => {
           owner.reserveStoragePurge
         )
       ).rejects.toThrow('purge is not authorized');
+      await expect(
+        markWorkerStoragePurgePending(
+          coreDb,
+          {
+            authorizePurge: () => true,
+            expectedRevision: purgeable.revision + 1,
+            hasSurvivingReferences: () => false,
+            storageRef: purgeable.storageRef,
+          },
+          owner.reserveStoragePurge
+        )
+      ).rejects.toThrow('revision changed');
+      expect(
+        getWorkerStorageBinding(bindingDb(coreDb), { storageRef: purgeable.storageRef })
+      ).toEqual(purgeable);
       const pending = await markWorkerStoragePurgePending(
         coreDb,
         {
@@ -1467,6 +1507,22 @@ describe('Worker storage bindings', () => {
         owner.workerStorageBinding
       );
       expect(settled.state).toBe('unknown');
+      expect(settled.purgedAt).toBeNull();
+      expect(
+        getWorkerStorageBinding(bindingDb(coreDb), { storageRef: purgeable.storageRef })
+      ).toEqual(settled);
+      await expect(
+        markWorkerStoragePurgePending(
+          coreDb,
+          {
+            authorizePurge: () => true,
+            expectedRevision: settled.revision,
+            hasSurvivingReferences: () => false,
+            storageRef: settled.storageRef,
+          },
+          owner.reserveStoragePurge
+        )
+      ).rejects.toMatchObject({ code: 'purge_blocked' });
       expect(
         getWorkerStorageBinding(bindingDb(coreDb), { storageRef: purgeable.storageRef })
       ).toEqual(settled);

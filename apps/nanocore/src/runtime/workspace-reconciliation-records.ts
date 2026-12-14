@@ -29,7 +29,7 @@ import { readProduct } from '../storage/control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import { readOriginalTurnRun } from '../storage/turn-launch-records.js';
-import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
+import { findNamedAgentEnvironmentPackageSnapshotAsync } from './aep-snapshot-ledger.js';
 import {
   getWorkerBackendSession,
   type WorkerBackendSessionRecord,
@@ -249,11 +249,20 @@ export async function hasPendingWorkspaceCapture(
     )
       throw new Error('Workspace capture original backend owner is unavailable or changed.');
     if (!original) {
-      environmentPackage ??= requireAgentEnvironmentPackageSnapshot(
-        db,
-        anchor.workspaceId,
-        anchor.packageSnapshotId
-      ).snapshot;
+      if (!environmentPackage) {
+        const snapshot = await findNamedAgentEnvironmentPackageSnapshotAsync(
+          db,
+          anchor.workspaceId,
+          owner.launchId,
+          anchor.packageSnapshotId
+        );
+        if (!snapshot) {
+          throw new Error(
+            `Agent environment package snapshot not found: ${anchor.packageSnapshotId}`
+          );
+        }
+        environmentPackage = snapshot.snapshot;
+      }
       original = originalCaptureIdentity(db, owner, environmentPackage);
     }
     const { historicalGeneration, ...lineage } = original;
