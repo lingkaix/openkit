@@ -1429,7 +1429,7 @@ impl LabStop {
     fn new(label: &str, coordinator: EpochCoordinator, create: Value) -> Self {
         let root = S6Root::new(label);
         let object = super::absent(super::standing(create, coordinator.physical_epoch()));
-        let runtime = crate::create_receipt_witness_tests::open_session(
+        let runtime = crate::boundary_tests::create_receipt_witness_tests::open_session(
             &root.0,
             &root.0.join("receipts"),
             &coordinator,
@@ -1443,7 +1443,7 @@ impl LabStop {
     }
 
     async fn stop(&mut self, seconds: u64) -> ExecutorOutcome {
-        let mut session = crate::create_receipt_witness_tests::session_with_store(
+        let mut session = crate::boundary_tests::create_receipt_witness_tests::session_with_store(
             &self.host, self.receipts.clone(),
         );
         // The stock Create may still be pending. Publish its exact physical identity for
@@ -1454,7 +1454,7 @@ impl LabStop {
         };
         use crate::contract::{HostDesiredObject, HostObjectKind, HostObjectWant};
         let spec = crate::contract::parse_sandbox_spec(&self.object["spec"]).unwrap();
-        let (create, _) = crate::create_receipt_witness_tests::admit(&mut session, HostDesiredObject {
+        let (create, _) = crate::boundary_tests::create_receipt_witness_tests::admit(&mut session, HostDesiredObject {
             id: self.object["id"].as_str().unwrap().into(), kind: HostObjectKind::Sandbox,
             want: HostObjectWant::Run, spec: self.object["spec"].clone(),
         });
@@ -1481,7 +1481,7 @@ impl LabStop {
             }, AttemptReturns::default(), AttemptResidue::Present, None)), session.clock.now());
         tokio::time::timeout(
             Duration::from_secs(seconds),
-            crate::create_receipt_witness_tests::historical_stop(&mut session, &self.object),
+            crate::boundary_tests::create_receipt_witness_tests::historical_stop(&mut session, &self.object),
         ).await.expect("physical Stop deadline")
     }
 }

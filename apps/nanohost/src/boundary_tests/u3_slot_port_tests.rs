@@ -1,4 +1,10 @@
-use super::*;
+use super::test_support::slot::{DEPLOYMENT, Fixture, IDENTITY, SECRET_A};
+use crate::exec_core::{
+    CredentialSlot, SecretBuf, SelectedSecretCredential, SlotSecretWriteMaterial,
+    select_usable_credential_secret, write_credential_slot_secret,
+};
+use std::fs;
+use std::sync::Arc;
 
 #[tokio::test]
 async fn write_credential_slot_secret_seals_at_delivery_and_cleans_staged_dirs_off_loop() {

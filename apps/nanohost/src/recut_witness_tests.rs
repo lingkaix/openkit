@@ -23,7 +23,7 @@ use crate::contract::{
 use crate::contract::StaticProviderBinding;
 use crate::exec_core::{CreateOutcome, StorageEvidence};
 use crate::exec_core::{SecretBuf, StagedTempDir};
-use crate::witness_harness::{
+use crate::boundary_tests::witness_harness::{
     BarrierPoint, Harness, ReceiptTraceEntry, WitnessBackend,
     WitnessReceiptIo,
 };
@@ -160,17 +160,17 @@ impl WitnessBackend for Stall {
 }
 
 use crate::exec_core::{SharedReceiptStore, test_points as points};
-use crate::host_u3_cases_a_tests::run_in_child;
+use crate::boundary_tests::host_u3_cases_a_tests::run_in_child;
 
 struct Receipts {
     store: SharedReceiptStore,
-    _dir: crate::session_test_peer::FixtureRoot,
+    _dir: crate::boundary_tests::session_test_peer::FixtureRoot,
 }
 
 impl Default for Receipts {
     fn default() -> Self {
-        let dir = crate::host_u3_cases_a_tests::root("owner-receipts");
-        let disk = crate::host_u3_cases_a_tests::open(&dir.0, "hepoch_019af584-0000-7abc-8123-456789abcdef");
+        let dir = crate::boundary_tests::host_u3_cases_a_tests::root("owner-receipts");
+        let disk = crate::boundary_tests::host_u3_cases_a_tests::open(&dir.0, "hepoch_019af584-0000-7abc-8123-456789abcdef");
         Self { store: SharedReceiptStore::try_new(disk).unwrap(), _dir: dir }
     }
 }

@@ -2,7 +2,7 @@
 //! Install as a sibling of host_acceptance_a_tests in the nanohost binary test crate.
 use crate::SessionControlLoop;
 use crate::exec_core::{AttemptWorkResult, SpawnOutcome};
-use crate::create_receipt_witness_tests::{admit, collection_facts, desired, open_session, resident};
+use crate::boundary_tests::create_receipt_witness_tests::{admit, collection_facts, desired, open_session, resident};
 use crate::epoch_runtime::EpochCoordinator;
 use crate::exec_core::Clock;
 use crate::exec_core::{
@@ -14,9 +14,9 @@ use crate::contract::{
     HostDesiredObject, HostDesiredSet, HostObjectWant::{Absent, Forget, Run},
     HostSessionRef, OBJECT_SCHEMA_VERSION, canonical_json_string,
 };
-use crate::release_recut_tests::{sandbox, transfer};
+use crate::boundary_tests::release_recut_tests::{sandbox, transfer};
 use crate::epoch_runtime::OpenSandboxBridge;
-use crate::session_test_peer::FixtureRoot;
+use crate::boundary_tests::session_test_peer::FixtureRoot;
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
@@ -169,7 +169,7 @@ async fn forget_cannot_retire_by_another_objects_sandbox_id() {
     let mut live = sandbox(ID, Run);
     live.id = "owner-a".into();
     let (grant, _) = admit(&mut s, live.clone());
-    crate::create_receipt_witness_tests::join_fixture_create(&mut s, grant.key,
+    crate::boundary_tests::create_receipt_witness_tests::join_fixture_create(&mut s, grant.key,
         json!({"state":"created"}), Some(collection_facts("native-a".into())));
     assert!(s.control.sandbox_facts(ID).is_some());
     let mut unrelated = sandbox(OTHER, Forget);
@@ -455,7 +455,7 @@ async fn lost_stop_reply_keeps_monitor_owned_or_aborted() {
         response, route.task_handle());
     assert_eq!(s.control.attach_standing_bootstrap(&grant.key, ID, s.sandbox_deps.vault.store_bootstrap(monitor), s.clock.now()),
         PublicationDecision::Accepted);
-    crate::create_receipt_witness_tests::join_fixture_create(&mut s, grant.key,
+    crate::boundary_tests::create_receipt_witness_tests::join_fixture_create(&mut s, grant.key,
         json!({"state":"created"}), Some(collection_facts("native-a".into())));
     let _release = stop(&mut s);
     tokio::time::advance(Duration::from_secs(121)).await;

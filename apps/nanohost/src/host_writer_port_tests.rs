@@ -6,9 +6,9 @@ use crate::exec_core::{
     SettledReceiptEvidence, SharedReceiptStore, StorageEvidence, ValidateDecision, outcome_digest,
     test_points as points,
 };
-use crate::host_u3_cases_a_tests::{ID, LIMIT, open, root, run_in_child};
+use crate::boundary_tests::host_u3_cases_a_tests::{ID, LIMIT, open, root, run_in_child};
 use crate::contract::FailureResidue;
-use crate::session_test_peer::FixtureRoot;
+use crate::boundary_tests::session_test_peer::FixtureRoot;
 use std::sync::Arc;
 use tokio::time::timeout;
 

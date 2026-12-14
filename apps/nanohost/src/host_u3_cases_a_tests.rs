@@ -1,7 +1,7 @@
 //! NanoHost object contract T03, T17, T20, T24. The peer supplies whole
 //! desired snapshots. Only the production H2 client decodes their contents.
 use crate::SessionControlLoop;
-use crate::create_receipt_witness_tests as fixture;
+use crate::boundary_tests::create_receipt_witness_tests as fixture;
 use crate::epoch_runtime::EpochCoordinator;
 use crate::exec_core::Clock;
 use crate::exec_core::ControlEvent;
@@ -11,8 +11,8 @@ use crate::contract::{
     HostDesiredObject,
     HostObjectWant::{Absent, Forget, Run},
 };
-use crate::release_recut_tests::{sandbox, transfer};
-use crate::session_test_peer::FixtureRoot;
+use crate::boundary_tests::release_recut_tests::{sandbox, transfer};
+use crate::boundary_tests::session_test_peer::FixtureRoot;
 use bytes::Bytes;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -277,7 +277,7 @@ pub(super) fn record_hits(case: u8, point: &str, hits: usize) {
 }
 
 use crate::exec_core::test_points as points;
-use crate::host_u3_cases_b_tests::{import, seed_resident, seed_stop};
+use crate::boundary_tests::host_u3_cases_b_tests::{import, seed_resident, seed_stop};
 
 #[tokio::test]
 async fn stale_generation_receives_no_standing_bindings() {
@@ -389,7 +389,7 @@ pub(super) async fn metadata_session(
     let (mut host, _) = EpochCoordinator::collection_fixture(dir);
     host.fixture_invalidation_reports(dir);
     host.fixture_empty_stop_daemon(dir);
-    let peer = crate::host_u3_cases_b_tests::gateway(&mut host, false).await;
+    let peer = crate::boundary_tests::host_u3_cases_b_tests::gateway(&mut host, false).await;
     let mut s = fixture::open_session(dir, &dir.join("receipts"), &host);
     if let Some(monitor) = monitor {
         let monitor = s.sandbox_deps.vault.store_bootstrap(monitor);

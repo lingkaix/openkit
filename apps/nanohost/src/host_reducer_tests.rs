@@ -1,16 +1,55 @@
 //! Pure reducer unit tests. I/O scenarios remain in release_recut_tests.
 use super::{ExactStopProof, ExecutorOutcome, HostKernel, KernelAction, KernelEvent};
-use crate::epoch_runtime::EpochCoordinator;
 use crate::contract::{
     FailureResidue, HostDesiredObject, HostDesiredSet, HostObjectAbsenceProof, HostObjectKind,
     HostObjectWant::{self, Absent, Forget, Run},
     HostSessionRef, OBJECT_SCHEMA_VERSION, canonical_json_string,
 };
-use crate::release_recut_tests::{sandbox, transfer};
 use serde_json::{Value, json};
 const EPOCH: &str = "hepoch_019af584-0000-7abc-8123-456789abcdef";
-const ORIGINAL: &str = EpochCoordinator::COLLECTION_FIXTURE_ID;
+const ORIGINAL: &str = "sbxi_00000000-0000-7000-8000-000000000001";
 const OTHER: &str = "sbxi_00000000-0000-7000-8000-000000000002";
+
+// Reducer inputs use a fixed layout digest and require no volume store.
+fn sandbox(id: &str, want: HostObjectWant) -> HostDesiredObject {
+    let first = id == ORIGINAL;
+    HostDesiredObject {
+        id: id.into(),
+        kind: HostObjectKind::Sandbox,
+        want,
+        spec: json!({
+            "incarnationId": id, "sandboxId": id, "backendSessionId": id,
+            "attemptId": id, "leaseId": "collection-fixture", "packageSnapshotId": "pkg",
+            "originPhysicalEpoch": EPOCH,
+            "createRequestId": if first { "ab".repeat(32) } else { "cd".repeat(32) },
+            "deleteRequestId": if first { "12".repeat(32) } else { "34".repeat(32) },
+            "imageDigest": format!("sha256:{}", "a".repeat(64)),
+            "sandboxBindingRef": format!("binding-{id}"), "sandboxIntegrationBindingRef": id,
+            "policyIntent": {},
+            "storage": {
+                "attachmentGeneration": 1,
+                "layoutDigest": format!("sha256:{}", "c".repeat(64)),
+                "scopeDigest": format!("sha256:{}", "b".repeat(64)),
+                "storageRef": if first { "storage-one" } else { "storage-two" },
+                "targets": [{"target": "/workspace", "volumeRef": if first { "storage-one-volume" } else { "storage-two-volume" }}]
+            }
+        }),
+    }
+}
+
+fn transfer(id: &str, sandbox_id: &str) -> HostDesiredObject {
+    HostDesiredObject {
+        id: id.into(),
+        kind: HostObjectKind::Transfer,
+        want: Run,
+        spec: json!({
+            "operation":"export", "incarnationId":sandbox_id, "sandboxId":sandbox_id,
+            "slot":"session", "relativePath":"events.jsonl", "presence":"required",
+            "purpose":"terminal", "maxByteLength":65536
+        }),
+    }
+}
+
 
 fn connected() -> HostKernel {
     let mut kernel = HostKernel::new(1, 0);

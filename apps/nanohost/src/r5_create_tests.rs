@@ -21,7 +21,7 @@ impl R5Create {
             "{:x}",
             Sha256::digest(canonical_json_string(&identity))
         ));
-        let spec = crate::create_receipt_witness_tests::sandbox_object(input, EPOCH)["spec"].take();
+        let spec = crate::boundary_tests::create_receipt_witness_tests::sandbox_object(input, EPOCH)["spec"].take();
         let object = HostDesiredObject {
             id: OTHER.into(),
             kind: HostObjectKind::Sandbox,

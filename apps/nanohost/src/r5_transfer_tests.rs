@@ -94,7 +94,7 @@ fn r5_stop_cannot_close_a_bridge_after_t22() {
         ));
         let mut session = runtime(&root, &host);
         let (create, _) = admit(&mut session, sandbox(ORIGINAL, Run));
-        let facts = crate::create_receipt_witness_tests::collection_facts("native-id".into());
+        let facts = crate::boundary_tests::create_receipt_witness_tests::collection_facts("native-id".into());
         let env = session.worker_env.clone();
         let proof_ctx = create.ctx.clone();
         let proof_facts = facts.clone();
@@ -132,7 +132,7 @@ fn r5_stop_cannot_close_a_bridge_after_t22() {
             },
         }, session.clock.now());
         session.control.attach_standing_bootstrap(&create.key, ORIGINAL, session.sandbox_deps.vault.store_bootstrap(bootstrap), session.clock.now());
-        crate::create_receipt_witness_tests::join_fixture_create(
+        crate::boundary_tests::create_receipt_witness_tests::join_fixture_create(
             &mut session, create.key, json!({"bridgeOpen":true}), None,
         );
         assert!(session.control.sandbox_facts(ORIGINAL).unwrap().bridge_open);
@@ -146,7 +146,7 @@ fn r5_stop_cannot_close_a_bridge_after_t22() {
         assert!(timeout(Duration::from_millis(100), completion(&mut session)).await.is_err());
         assert!(requests.try_recv().is_err());
         expire(&mut session, &grant, t22(&mut kernel));
-        let exit = timeout(Duration::from_secs(3), crate::create_receipt_witness_tests::next_exit(&mut session))
+        let exit = timeout(Duration::from_secs(3), crate::boundary_tests::create_receipt_witness_tests::next_exit(&mut session))
             .await.expect("T22 did not return the bridge while the writer was busy");
         held.resume(&session).await;
         assert_eq!(session.shared_receipts.lookup_receipt(key).0, "absent");

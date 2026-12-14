@@ -1,7 +1,7 @@
 //! C7.2 / D4 / D7. Inject mismatches at the owner and observe the next operation.
 use super::super::EpochCoordinator;
 use crate::SessionControlLoop;
-use crate::create_receipt_witness_tests::{admit, collection_facts, desired, open_session};
+use crate::boundary_tests::create_receipt_witness_tests::{admit, collection_facts, desired, open_session};
 use crate::exec_core::Clock;
 use crate::exec_core::{
     AttemptGrant, AttemptKey, AttemptResidue, AttemptReturns, ControlAction,
@@ -9,8 +9,8 @@ use crate::exec_core::{
 };
 use crate::exec_core::ExecutorOutcome;
 use crate::contract::HostObjectWant::{Absent, Run};
-use crate::release_recut_tests::{sandbox, transfer};
-use crate::session_test_peer::FixtureRoot;
+use crate::boundary_tests::release_recut_tests::{sandbox, transfer};
+use crate::boundary_tests::session_test_peer::FixtureRoot;
 use crate::exec_core::SecretBuf;
 use serde_json::json;
 
@@ -42,7 +42,7 @@ fn prepare(label: &str) -> (FixtureRoot, SessionControlLoop, AttemptGrant) {
 }
 
 fn ready(owner: &mut SessionControlLoop, key: AttemptKey) {
-    crate::create_receipt_witness_tests::join_fixture_create(
+    crate::boundary_tests::create_receipt_witness_tests::join_fixture_create(
         owner, key, json!({"state":"created"}), Some(collection_facts("native-id".into())),
     );
     assert!(owner.control.has_live_sandbox_named(NAME));

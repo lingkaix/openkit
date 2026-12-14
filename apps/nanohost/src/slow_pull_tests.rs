@@ -1,7 +1,7 @@
 //! H1 qualification through the real session owner, H2 listener and production dispatcher.
 
 use crate::epoch_runtime::EpochCoordinator;
-use crate::session_test_peer::{AppPeer, FixtureRoot, session_inputs};
+use crate::boundary_tests::session_test_peer::{AppPeer, FixtureRoot, session_inputs};
 use std::cell::Cell;
 use std::future::poll_fn;
 use std::os::unix::fs::PermissionsExt;

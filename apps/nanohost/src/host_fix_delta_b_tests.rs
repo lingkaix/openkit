@@ -4,8 +4,8 @@
 mod transfers {
     use crate::exec_core::{ExecCtx, ExecutorOutcome, AttemptResidue, test_points as points};
     use crate::contract::FailureResidue;
-    use crate::host_u3_cases_a_tests::run_in_child;
-    use crate::host_u3_cases_b_tests::{self as boundary, start_import};
+    use crate::boundary_tests::host_u3_cases_a_tests::run_in_child;
+    use crate::boundary_tests::host_u3_cases_b_tests::{self as boundary, start_import};
     use crate::exec_core::FileStage;
 use crate::workers::{OpenShellTransferClient, TransferImportFetcher, TransferImportWorkerDeps, run_transfer_import_attempt};
     use crate::session::RawImportEntry;
@@ -14,13 +14,13 @@ use crate::workers::{OpenShellTransferClient, TransferImportFetcher, TransferImp
     use std::{fs, io::Write, path::Path, pin::Pin, sync::Arc};
     use sha2::{Sha256,Digest};
     use crate::exec_core::{AttemptWorkResult, SpawnOutcome};
-    use crate::create_receipt_witness_tests as f;
+    use crate::boundary_tests::create_receipt_witness_tests as f;
     use crate::epoch_runtime::EpochCoordinator;
     use crate::exec_core::Clock;
     use crate::exec_core::{GuardedReceiptAdmission, ReceiptKey};
-    use crate::release_recut_tests::Dispatch;
+    use crate::boundary_tests::release_recut_tests::Dispatch;
     use crate::contract::{HostDesiredObject, HostObjectKind, HostObjectWant};
-    use crate::session_test_peer::FixtureRoot;
+    use crate::boundary_tests::session_test_peer::FixtureRoot;
     use std::time::{Duration, Instant};
     use tokio::time::timeout;
 
@@ -202,7 +202,7 @@ use crate::workers::{OpenShellTransferClient, TransferImportFetcher, TransferImp
                 AttemptWorkResult::simple(ExecutorOutcome::Succeeded { result: Value::Null }, AttemptResidue::None)
             }), SpawnOutcome::Registered { .. }));
             timeout(LIMIT, entered).await.unwrap().unwrap();
-            let object = crate::release_recut_tests::sandbox(ID, HostObjectWant::Run);
+            let object = crate::boundary_tests::release_recut_tests::sandbox(ID, HostObjectWant::Run);
             let stop = f::start_stop(&mut s, Dispatch::StopObject {
                 id: object.id, kind: object.kind, spec: object.spec, attempt: 2, deadline_ms: 120_000,
             });
@@ -288,7 +288,7 @@ use crate::workers::{OpenShellTransferClient, TransferImportFetcher, TransferImp
         use crate::exec_core::ControlAction;
         let (_dir, mut s) = session("spare");
         f::resident(&mut s, "native-id".into());
-        let object = crate::release_recut_tests::sandbox(ID, HostObjectWant::Absent);
+        let object = crate::boundary_tests::release_recut_tests::sandbox(ID, HostObjectWant::Absent);
         let key = ReceiptKey::Stop {
             delete_request_id:object.spec["deleteRequestId"].as_str().unwrap().into(),
             sandbox_id:ID.into(), incarnation_id:ID.into(),
@@ -384,8 +384,8 @@ use crate::workers::{OpenShellTransferClient, TransferImportFetcher, TransferImp
 mod reservations {
     use crate::epoch_runtime::DockerIngress;
     use crate::exec_core::test_points;
-    use crate::host_u3_cases_a_tests::{LIMIT,root,run_in_child};
-    use crate::host_u3_cases_b_tests::create;
+    use crate::boundary_tests::host_u3_cases_a_tests::{LIMIT,root,run_in_child};
+    use crate::boundary_tests::host_u3_cases_b_tests::create;
     use tokio::net::{UnixListener,UnixStream};
     use tokio::time::timeout;
     use tokio::io::{AsyncReadExt,AsyncWriteExt};

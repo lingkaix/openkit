@@ -3,11 +3,11 @@
 #![cfg(target_os = "linux")]
 
 use super::*;
-use crate::create_receipt_witness_tests as fixtures;
+use crate::boundary_tests::create_receipt_witness_tests as fixtures;
 use crate::epoch_runtime::EpochCoordinator;
 use crate::exec_core::ReceiptStore;
-use crate::release_recut_tests as release;
-use crate::session_test_peer::FixtureRoot;
+use crate::boundary_tests::release_recut_tests as release;
+use crate::boundary_tests::session_test_peer::FixtureRoot;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -908,6 +908,6 @@ async fn exit_guard_waits_for_all_attempt_children_but_not_adopted_standing_serv
 #[tokio::test]
 async fn l4b_transfer_import_static_provider_honors_d7_revocation_and_wipes_secret() {
     if !run_in_child() {
-        crate::host_u3_cases_b_tests::queued_publication(false).await;
+        crate::boundary_tests::host_u3_cases_b_tests::queued_publication(false).await;
     }
 }
