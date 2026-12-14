@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, resolve, sep } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread } from 'node:worker_threads';
 import {
@@ -19,8 +19,30 @@ import { z } from 'zod';
 import { ControlPendingCommandInputSchema } from '../runtime/pending-request-codecs.js';
 import {
   assertControlProductWriter,
+  bindWorkspaceProductReaderResetHook,
+  CONTROL_PRODUCT_LIMITS,
   ControlProductPreconditionError,
+  closeWorkspaceProductReadHandles,
+  drainMainScopeReadHandles,
+  getRegisteredWorkspaceProductReader,
+  hasActiveWorkspaceMainReadHandle,
+  ownMainScopeReadHandle,
+  registerWorkspaceProductReader,
+  reserveMainScopeReadAcquisition,
 } from './control-product-writer.js';
+
+export {
+  assertControlProductWriter,
+  bindWorkspaceProductReaderResetHook,
+  CONTROL_PRODUCT_LIMITS,
+  ControlProductPreconditionError,
+  closeWorkspaceProductReadHandles,
+  drainMainScopeReadHandles,
+  hasActiveWorkspaceMainReadHandle,
+  ownMainScopeReadHandle,
+  reserveMainScopeReadAcquisition,
+};
+
 import { commandInputHash } from './control-store-input.js';
 import { assertWorkspaceWorkOwner } from './fs-layout.js';
 import { assertSupportedNativeLedger } from './migrate.js';
@@ -52,18 +74,6 @@ import { serverWorkUnavailable } from './server-work-command.js';
 import { fitsTurnWithObservationControl } from './work-observation-collection.js';
 import type { WorkspaceAgentBootstrap } from './workspace-agent-bootstrap-codec.js';
 import { initialWorkspaceAgentScope, writeAgentScopes } from './workspace-agent-native.js';
-
-/** Current finite metadata/page defaults; exact work bodies use inline bytes or immutable Storage objects. */
-export const CONTROL_PRODUCT_LIMITS = {
-  metadataBytes: 64 * 1024,
-  entries: 32,
-  pageRows: 128,
-  payloadBytes: 1024 * 1024,
-  inlineBytes: 65_536,
-  // File-backed canonical bodies are separate from bounded control envelopes.
-  immutableBodyBytes: 32 * 1024 * 1024,
-  bodyPreparationBytes: 64 * 1024 * 1024,
-} as const;
 
 /** Admitted transient Storage binding; reference parsing cannot select another Knowledge Base or mount. */
 export const ControlProductContentMountSchema = z
@@ -341,8 +351,6 @@ export function inlineControlContentBytes(
     throw new ControlProductPreconditionError();
   return bytes;
 }
-
-export { assertControlProductWriter, ControlProductPreconditionError };
 
 /** Persists only the current Turn's private observation patch under its original byte and revision bounds. */
 export function writeControlTurnObservationPatch(
@@ -942,93 +950,10 @@ export interface ControlStoreProductReadHandle {
   close(): void;
 }
 
-/** Main-owned physical readers must release before the matching native writer's final close. */
-const ownedMainReadHandles = new Map<
-  Database.Database,
-  { path: string; cached: boolean; failure?: { error: unknown } }
->();
-const pendingMainReadAcquisitions = new Set<{ path: string }>();
-const mainReadHandleWaiters = new Set<() => void>();
-
-/** Wakes existing close owners after a real acquisition, release or close failure. */
-function wakeMainReadHandleWaiters(): void {
-  const waiters = [...mainReadHandleWaiters];
-  mainReadHandleWaiters.clear();
-  for (const wake of waiters) wake();
-}
-
-/** Accounts for an accepted native initialization before its future Main reader exists. */
-export function reserveMainScopeReadAcquisition(path: string): () => void {
-  if (!isMainThread) return () => {};
-  const acquisition = { path: resolve(path) };
-  pendingMainReadAcquisitions.add(acquisition);
-  return () => {
-    if (pendingMainReadAcquisitions.delete(acquisition)) wakeMainReadHandleWaiters();
-  };
-}
-
-/** Preserves the owned raw connection while joining its actual close, including raw SQLite callers. */
-export function ownMainScopeReadHandle(sqlite: Database.Database): Database.Database {
-  if (!isMainThread || ownedMainReadHandles.has(sqlite)) return sqlite;
-  if (!sqlite.readonly) throw new ControlProductPreconditionError();
-  // Use SQLite's cached filename for this actual open handle: .name preserves caller
-  // aliases, while another Main filesystem lookup would duplicate admission work.
-  const main = (sqlite.pragma('database_list') as { name: string; file: unknown }[]).find(
-    (database) => database.name === 'main'
-  );
-  if (typeof main?.file !== 'string' || !isAbsolute(main.file))
-    throw new ControlProductPreconditionError();
-  const entry = { path: resolve(main.file), cached: false } as {
-    path: string;
-    cached: boolean;
-    failure?: { error: unknown };
-  };
-  const close = sqlite.close.bind(sqlite);
-  ownedMainReadHandles.set(sqlite, entry);
-  sqlite.close = () => {
-    try {
-      return close();
-    } catch (error) {
-      entry.failure = { error };
-      throw error;
-    } finally {
-      if (!sqlite.open) ownedMainReadHandles.delete(sqlite);
-      wakeMainReadHandleWaiters();
-    }
-  };
-  return sqlite;
-}
-
-/** Joins caller-owned reader releases; lifecycle owners separately release their existing idle cache. */
-export async function drainMainScopeReadHandles(
-  paths: readonly string[],
-  wait = true
-): Promise<void> {
-  const selected = new Set(paths.map((path) => resolve(path)));
-  for (;;) {
-    const pending = [...ownedMainReadHandles.values()].filter((entry) => selected.has(entry.path));
-    const failed = pending.find((entry) => entry.failure !== undefined);
-    if (failed) throw failed.failure!.error;
-    const acquiring = [...pendingMainReadAcquisitions].some((entry) => selected.has(entry.path));
-    if (!acquiring && pending.every((entry) => entry.cached)) return;
-    if (!wait) throw new ControlProductPreconditionError();
-    await new Promise<void>((resolve) => mainReadHandleWaiters.add(resolve));
-  }
-}
-
 /** Admission and statement reuse expire with the actual query-only SQLite connection. */
 const admittedWorkspaceReads = new WeakMap<
   Database.Database,
   { identity: string; workspaceId: string; prepared: ProductReadStatements }
->();
-
-const workspaceProductReaders = new Map<
-  string,
-  {
-    owner: Extract<ControlProductOwner, { kind: 'workspace' }>;
-    identity: string;
-    reader: ControlStoreProductReadHandle;
-  }
 >();
 
 /** Reuses a Workspace metadata connection and statements, never rows or a SQL snapshot. */
@@ -1040,7 +965,7 @@ export function getWorkspaceProductReadHandle(
 ): ControlStoreProductReadHandle {
   if (borrowed) return openControlStoreProductReadHandle(path, owner, borrowed);
   path = resolve(path);
-  const cached = workspaceProductReaders.get(path);
+  const cached = getRegisteredWorkspaceProductReader(path);
   try {
     const file = lstatSync(path);
     if (!file.isFile() || realpathSync(dirname(path)) !== dirname(path))
@@ -1049,49 +974,15 @@ export function getWorkspaceProductReadHandle(
     if (cached) {
       if (!isDeepStrictEqual(cached.owner, owner) || cached.identity !== identity)
         throw new ControlProductPreconditionError();
-      return cached.reader;
+      return cached.reader as ControlStoreProductReadHandle;
     }
     if (existingOnly) throw new ControlProductPreconditionError();
     const reader = openControlStoreProductReadHandle(path, owner);
-    workspaceProductReaders.set(path, { owner: { ...owner }, identity, reader });
-    const owned = ownedMainReadHandles.get(reader.sqlite);
-    if (owned) owned.cached = true;
+    registerWorkspaceProductReader(path, { owner: { ...owner }, identity, reader });
     return reader;
   } catch (error) {
     if (cached) closeWorkspaceProductReadHandles(path);
     throw error;
-  }
-}
-
-let productReaderResetHook: ((selected?: string) => void) | undefined;
-
-/** Binds the single lifecycle-projection reset hook to existing product-reader eviction boundaries. */
-export function bindWorkspaceProductReaderResetHook(hook: (selected?: string) => void): void {
-  if (productReaderResetHook && productReaderResetHook !== hook)
-    throw new Error('Control-store product reader reset hook already has an owner.');
-  productReaderResetHook = hook;
-}
-
-/** True when Main already holds a retained Workspace product reader or caller-owned scope reader on `path`. */
-export function hasActiveWorkspaceMainReadHandle(path: string): boolean {
-  if (!isMainThread) return false;
-  const resolved = resolve(path);
-  if (workspaceProductReaders.has(resolved)) return true;
-  for (const [sqlite, entry] of ownedMainReadHandles) {
-    if (sqlite.open && entry.path === resolved) return true;
-  }
-  return false;
-}
-
-/** Releases retained readers before their database or containing root is closed or replaced. */
-export function closeWorkspaceProductReadHandles(root?: string): void {
-  const selected = root === undefined ? undefined : resolve(root);
-  productReaderResetHook?.(selected);
-  for (const [path, { reader }] of workspaceProductReaders) {
-    if (selected !== undefined && path !== selected && !path.startsWith(`${selected}${sep}`))
-      continue;
-    if (reader.sqlite.open) reader.close();
-    workspaceProductReaders.delete(path);
   }
 }
 

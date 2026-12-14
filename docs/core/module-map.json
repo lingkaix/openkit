@@ -326,9 +326,18 @@
           "id": "P64",
           "path": "apps/nanocore/src/storage/control-product-writer.ts",
           "exports": [
+            "CONTROL_PRODUCT_LIMITS",
             "assertControlProductWriter",
+            "bindWorkspaceProductReaderResetHook",
             "ControlProductPreconditionError",
-            "ControlWriteReceiptAction"
+            "ControlWriteReceiptAction",
+            "closeWorkspaceProductReadHandles",
+            "drainMainScopeReadHandles",
+            "getRegisteredWorkspaceProductReader",
+            "hasActiveWorkspaceMainReadHandle",
+            "ownMainScopeReadHandle",
+            "registerWorkspaceProductReader",
+            "reserveMainScopeReadAcquisition"
           ]
         },
         {
@@ -1162,7 +1171,6 @@
         "apps/nanocore/src/storage/core-journal-codecs.ts",
         "apps/nanocore/src/storage/core-journal-native.ts",
         "apps/nanocore/src/storage/core-journal-obligations.ts",
-        "apps/nanocore/src/storage/core-journal-readback.ts",
         "apps/nanocore/src/storage/core-write-reads.ts",
         "apps/nanocore/src/storage/execution-attempt-codecs.ts",
         "apps/nanocore/src/storage/execution-attempt-native.ts",

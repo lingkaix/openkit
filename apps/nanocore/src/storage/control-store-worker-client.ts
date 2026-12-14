@@ -197,6 +197,12 @@ import type {
 import type { ControlKernelStore, WorkInputRef } from './control-kernel-port.js';
 import type { ControlWriteReceiptAction } from './control-product-writer.js';
 import {
+  CONTROL_PRODUCT_LIMITS,
+  closeWorkspaceProductReadHandles,
+  drainMainScopeReadHandles,
+  reserveMainScopeReadAcquisition,
+} from './control-product-writer.js';
+import {
   type CommandReceipt,
   CommandReceiptSchema,
   type ControlAdmission,
@@ -232,14 +238,9 @@ import {
 } from './control-store-input.js';
 import type { ControlPendingTransition } from './control-store-pending.js';
 import type { ControlPendingPlan } from './control-store-pending-plan.js';
-import {
-  CONTROL_PRODUCT_LIMITS,
-  type ControlProductEntry,
-  type ControlProductTransition,
-  closeWorkspaceProductReadHandles,
-  drainMainScopeReadHandles,
-  openControlStoreProductReadHandle,
-  reserveMainScopeReadAcquisition,
+import type {
+  ControlProductEntry,
+  ControlProductTransition,
 } from './control-store-product-records.js';
 import {
   type ControlEventAppend,
@@ -3822,9 +3823,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
               let workspace = this.openings.get(workspaceKey);
               if (!workspace) {
-                // Some admitted preparation scopes have not published a product row yet.
-                // Verify the scoped ledger here; each operation validates its own retained lineage.
-                openControlStoreProductReadHandle(scope.path, scope.owner).close();
+                // Some admitted preparation scopes have not published a product row yet;
+                // openFrozen validates the scoped ledger inside the worker.
                 await this.openFrozen(command, undefined, lease);
                 workspace = this.openings.get(workspaceKey);
               } else {
