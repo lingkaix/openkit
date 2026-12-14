@@ -447,20 +447,39 @@ it.each(['export', 'collect'] as const)(
 it.each(['export', 'collect'] as const)(
   'S7 a %s report with no digest does not forget the transfer',
   async (op) => {
-    const { exchange, targetId, conn, objectId, prop, statusMeta, wire, renewals } =
+    const { coreDb, exchange, targetId, conn, objectId, prop, statusMeta, wire, renewals } =
       await stageTransfer(op);
     await exchange.advanceDesiredWant(targetId, objectId, 'run', {
       [prop]: { ...statusMeta, sha256: TEST_DIGEST },
     });
-    await expect(exchange.exchange(conn, wire(`sha256:${'b'.repeat(64)}`))).rejects.toThrow();
+    const mismatched = await exchange
+      .exchange(conn, wire(`sha256:${'b'.repeat(64)}`))
+      .catch((error: unknown) => error);
+    expect(mismatched).not.toBeInstanceOf(Error);
+    expect(renewals()).toBe(1);
     await exchange
       .advanceDesiredWant(targetId, objectId, 'run', { [prop]: statusMeta })
       .catch(() => undefined);
-    const answer = await exchange.exchange(conn, wire()).catch((error: unknown) => error);
+    const header = op === 'export' ? { state: 'exported' } : { outcome: 'candidate' };
+    const applied = readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
+    const answer = await exchange
+      .exchange(
+        conn,
+        inventory(2, applied, [
+          {
+            id: objectId,
+            kind: 'transfer',
+            phase: 'succeeded',
+            attempt: 1,
+            result: { ...header, byteLength: 5 },
+          },
+        ])
+      )
+      .catch((error: unknown) => error);
     const row = exchange.readDesiredObject(targetId, objectId);
     expect(row?.want).toBe('absent');
     expect(answer).not.toBeInstanceOf(Error);
-    expect(renewals()).toBe(1);
+    expect(renewals()).toBe(2);
   }
 );
 
