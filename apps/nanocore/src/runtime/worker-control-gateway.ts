@@ -296,14 +296,6 @@ export interface WorkerControlGatewayOptions {
   readObservationOmission?: (input: WorkerControlSequenceRecorderInput) => boolean;
   /** Optional durable sandbox binding resolver for live lease enforcement. */
   resolveTokenBinding?: WorkerControlTokenBindingResolver;
-  /**
-   * Legacy bounded ACK wait option (no-op passthrough in C3; reads use independent snapshots).
-   * // CORE-WRITE-DELETE-AT-MERGE
-   */
-  afterWorkerControlAcknowledgement?: <Value>(
-    read: () => Value,
-    signal?: AbortSignal
-  ) => Promise<Value>;
   /** Optional durable sequence fingerprint recorder. */
   sequenceRecorder?: WorkerControlSequenceRecorder;
   /** Optional transaction boundary for atomic heartbeat persistence. */
@@ -1832,18 +1824,6 @@ export class WorkerControlGateway {
       nextExpectedSequence: nextExpectedEventSequence(state),
       schemaVersion: 2,
     });
-  }
-
-  /**
-   * Direct read passthrough retained only for non-C3 test callers until merge.
-   * // CORE-WRITE-DELETE-AT-MERGE
-   */
-  public async afterWorkerControlAcknowledgement<Value>(
-    read: () => Value,
-    signal?: AbortSignal
-  ): Promise<Value> {
-    signal?.throwIfAborted();
-    return read();
   }
 
   /** Preserves immediate synchronous fixture calls and keeps writes outside the wait callback. */

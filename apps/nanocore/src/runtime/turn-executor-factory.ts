@@ -144,7 +144,10 @@ import {
   assertCurrentWorkerCredentialAuthority,
 } from './agent-environment.js';
 import { publishCoreJournal } from './core-journal-owner.js';
-import { readSandboxReleaseRefusalFence } from './core-journal-records.js';
+import {
+  readCoreIdleDeleteReceipt,
+  readSandboxReleaseRefusalFence,
+} from './core-journal-records.js';
 import { readReleasedSandboxRefusalPredecessor } from './execution-attempt-records.js';
 import {
   acceptSchedulerExecutionObservation,
@@ -472,12 +475,7 @@ type NanoHostLifecycleOwner = Pick<
     NanoHostOwnerBinding,
     'verifyCaptureAtGate'
   > &
-  Partial<
-    Pick<
-      NanoHostOwnerBinding,
-      'readWorkerCompletion' | 'commitCleanupOnly' | 'admitRetirementInspection'
-    >
-  >;
+  Partial<Pick<NanoHostOwnerBinding, 'commitCleanupOnly' | 'admitRetirementInspection'>>;
 
 export interface AdmittedNanoHostIdleSandbox {
   readonly writeIdleHarnessDrain: WriteNanoHostIdleSandboxLifecycle;
@@ -516,10 +514,6 @@ export interface CreateConfiguredTurnExecutorOptions {
         readonly admitSubmission?: AdmitNanoHostSubmission;
         readonly commitCloseout?: WorkerGovernanceTurnExecutorOptions['commitNanoHostCloseout'];
         readonly releaseTerminalScopes?: WorkerGovernanceTurnExecutorOptions['releaseTerminalScopes'];
-        /** // CORE-WRITE-DELETE-AT-MERGE */
-        readonly readWorkerCompletion?: NonNullable<
-          Parameters<typeof waitForWorkerControlFinalStatus>[2]
-        >;
         readonly writeStorageAttachment?: WriteNanoHostStorageAttachment;
         readonly harnessTurnLifecycle?: AdmittedNanoHostHarnessTurnLifecycle;
         readonly idleSandbox?: AdmittedNanoHostIdleSandbox;
@@ -698,12 +692,6 @@ function createNanoHostWorkerLifecycleRuntime(
   const readNanoHostEnvironment: NanoHostEnvironmentRead | undefined = nanoHostOwner
     ? (read) => (nanoHostOwner.state === 'ready' ? nanoHostOwner.value.read(read) : nanoHostOwner)
     : undefined;
-  // CORE-WRITE-DELETE-AT-MERGE: waitForWorkerControlFinalStatus expects `{ state: 'pending' }`
-  // until C1's off-Main read pool removes `nanoHostWritePending` from `owner.read`.
-  const readWorkerCompletion =
-    nanoHostOwner?.state === 'ready'
-      ? (nanoHostRecovery?.readWorkerCompletion ?? readNanoHostEnvironment)
-      : readNanoHostEnvironment;
   const canBindAppDependencies =
     !policyInterception && !goalTaskPolicy && env.OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR !== '1';
   let boundAppDependencies:
@@ -818,7 +806,7 @@ function createNanoHostWorkerLifecycleRuntime(
                   workspaceId: environmentPackage.scope.workspaceId,
                 },
               },
-              readWorkerCompletion
+              readNanoHostEnvironment
             ),
           backend,
           coreDb,
@@ -10251,6 +10239,18 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       ? createScopedHarnessJournalReader(workspaceScope, journal.execution.ref.owner)
       : createExecutionStepJournalReader(this.coreDb, journal.execution.ref.owner);
     const ref = { execution: journal.execution.ref, stepId: journal.stepId };
+    // S6: A late sandbox.delete whose exact_stop was already retained during idle-intent admission
+    // settles immediately in Core without dispatching a second delete to NanoHost.
+    if (!workspaceScope && operation === 'sandbox.delete') {
+      const preSettled = await reader.readInvocation(ref);
+      if (preSettled.state === 'completed' || preSettled.state === 'failed') {
+        const retainedReceipt = readCoreIdleDeleteReceipt(this.coreDb, preSettled);
+        if (retainedReceipt) {
+          this.idleCleanup.onCommit();
+          return retainedReceipt.result as Record<string, unknown>;
+        }
+      }
+    }
     const effectSignal = AbortSignal.any([
       ...(signal ? [signal] : []),
       AbortSignal.timeout(Math.max(1, deadlineUnixMs - Date.now())),

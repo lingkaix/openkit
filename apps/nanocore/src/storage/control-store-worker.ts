@@ -545,7 +545,6 @@ import {
 import { applyControlThreadReadReceipt } from './thread-read-membership-native.js';
 import { takeVaultUserHomes } from './vault-home-readers.js';
 import {
-  lastVaultHomeCommit,
   runWithActiveVaultStageContext,
   VaultTenantStagePreCommitAbortError,
 } from './vault-home-transaction.js';
@@ -1079,18 +1078,19 @@ function readHost0CurrentReadyFactsInTx(
     return readCurrentHostReadyFactsFromNative(sqlite, targetId);
   }
   if (owner.scopeDb?.scope !== 'core') return null;
-  // Locate the co-located host-0 NanoHost extension database (D1-W5).
+  // Locate the co-located host-0 NanoHost extension database for THIS Core dataRoot (D1-W5).
+  const expectedNativePath = serverStoragePath(owner.scopeDb.dataRoot, 'nanohost');
   let nativePath: string | undefined;
   let nativeIdentity: string | undefined;
   for (const candidate of databases.values()) {
-    if (candidate.serverOwner === 'nanohost') {
+    if (candidate.serverOwner === 'nanohost' && candidate.path === expectedNativePath) {
       nativePath = candidate.path;
       nativeIdentity = candidate.identity;
       break;
     }
   }
   if (!nativePath) {
-    nativePath = serverStoragePath(owner.scopeDb.dataRoot, 'nanohost');
+    nativePath = expectedNativePath;
     const stat = lstatSync(nativePath, { bigint: true, throwIfNoEntry: false });
     if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) return null;
     nativeIdentity = `${stat.dev}:${stat.ino}`;
@@ -6687,75 +6687,8 @@ function flush(owner: OwnedDatabase): void {
     return;
   }
 
-  // CORE-WRITE-DELETE-AT-MERGE: legacy pre-v101 write execution path kept until C1 switches all callers to v101 envelopes.
-  let bodyStarted = false;
-  let bodyFinished = false;
-  let commitSucceeded = false;
-  const homeCommit = lastVaultHomeCommit(owner.sqlite);
-  let checkpointBlocked = false;
-  let outcome: ControlWorkerReply;
-  try {
-    outcome = owner.writer.write((sqlite) => {
-      bodyStarted = true;
-      // A deliberate protocol refusal commits only its required Audit, never the product tuple.
-      const result = refusal ?? applyRequest(request.operation, owner, sqlite, request);
-      if (refusal && request.protocolAudit) apply(sqlite, [request.protocolAudit]);
-      if (!isControlWorkerReply(result)) throw new Error('Invalid database writer result.');
-      structuredClone(result);
-      bodyFinished = true;
-      return result;
-    });
-    commitSucceeded = true;
-  } catch (error) {
-    checkpointBlocked = error instanceof ControlStoreBusyError;
-    // A proven Core rollback cannot undo an earlier tenant COMMIT.
-    const unknown =
-      lastVaultHomeCommit(owner.sqlite) !== homeCommit ||
-      (!(error instanceof ControlStoreNoSpaceError) &&
-        (bodyFinished || !owner.sqlite.open || owner.sqlite.inTransaction));
-    const code = failureCode(error, [request.id]);
-    owner.poisoned = unknown || code === 'integrity';
-    const domain =
-      bodyStarted && !owner.poisoned ? domainRefusal(request.operation, error, request) : undefined;
-    outcome = domain
-      ? { ...failure(request.id, 'precondition'), domain }
-      : failure(
-          request.id,
-          code === 'integrity' ? code : unknown ? 'commit-unknown' : code,
-          unknown ? 'unknown' : 'not-committed'
-        );
-    // An unimplemented recovery decision leaves no predecessor for unrelated work (#776).
-    const isolatedUnsupportedRecovery =
-      request.operation === 'workspace-recovery-decision' &&
-      request.input.action === 'decide' &&
-      !request.barrier &&
-      request.lanes.size === 0 &&
-      error instanceof WorkspaceRecoveryDecisionRefusal &&
-      error.code === 'unsupported_decision';
-    if (!isolatedUnsupportedRecovery && !isolatedSchemaRefusal(owner, request, outcome))
-      refuseSuccessors(owner, request);
-  }
-  if ((commitSucceeded || checkpointBlocked) && owner.pressureTelemetry) {
-    const cutoff =
-      outcome.status === 'ok' &&
-      (outcome.operation === 'observation' || outcome.operation === 'provenance'
-        ? 'disposition' in outcome.result && outcome.result.disposition === 'truncated'
-        : outcome.operation === 'server-work-owner' &&
-          outcome.result.kind === 'append-observation' &&
-          outcome.result.value.disposition === 'truncated');
-    owner.pressureTelemetry.observe(
-      commitSucceeded ? owner.writer.lastCommitMs : undefined,
-      cutoff ? 1 : 0,
-      performance.now(),
-      () => ({
-        ...owner.writer.pressure(),
-        checkpointAgeMs: owner.writer.checkpointAgeMs,
-        queued: owner.pending.length,
-        open: databases.size,
-      })
-    );
-  }
-  complete(owner, request, outcome);
+  // All write commands must arrive as v101 CoreWriteWireCommandEnvelope; fail closed if unframed.
+  complete(owner, request, failure(request.id, 'invalid-request', 'not-committed'));
   if (owner.poisoned) refusePoisonedPending(owner);
   else schedule(owner);
 }

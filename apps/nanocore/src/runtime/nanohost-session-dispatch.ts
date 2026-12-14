@@ -806,19 +806,35 @@ export function createNanoHostSessionDispatch(
           parentSpanId: rootSpan.spanId,
         },
       };
-      const admittedJson = await publishCoreJournal(coreDb, {
-        kind: 'image-intent',
-        intentJson: encodeExecutionJournalValue(intent),
-        processWitness: executionJournalProcessWitness(),
-        target: {
-          targetId: readiness.targetId,
-          identityId: readiness.identityId,
-          deploymentId: readiness.deploymentId,
-          connectionGeneration: readiness.connectionGeneration,
-          physicalEpoch: readiness.physicalEpoch,
+      const admittedJson = await publishCoreJournal(
+        coreDb,
+        {
+          kind: 'image-intent',
+          intentJson: encodeExecutionJournalValue(intent),
+          processWitness: executionJournalProcessWitness(),
+          target: {
+            targetId: readiness.targetId,
+            identityId: readiness.identityId,
+            deploymentId: readiness.deploymentId,
+            connectionGeneration: readiness.connectionGeneration,
+            physicalEpoch: readiness.physicalEpoch,
+          },
+          settlementMeta: { ...settlementMeta },
         },
-        settlementMeta: { ...settlementMeta },
-      });
+        {
+          expectedTenure: {
+            targetId: readiness.targetId,
+            identityId: readiness.identityId,
+            deploymentId: readiness.deploymentId,
+            physicalEpoch: readiness.physicalEpoch,
+            connectionGeneration: readiness.connectionGeneration,
+            receiptStoreId: readiness.receiptStoreId,
+            connectionId:
+              readiness.connectionId ??
+              `${readiness.targetId}:${readiness.physicalEpoch}:${readiness.connectionGeneration}`,
+          },
+        }
+      );
       if (admittedJson === null) throw new Error('Image intent acknowledgement is missing.');
       const admitted = decodeExecutionJournalInvocation(admittedJson);
       if (!imageExecution.authorize()) {

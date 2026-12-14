@@ -212,6 +212,7 @@ import {
 } from './runtime/captured-pending-call.js';
 import { publishCoreJournal } from './runtime/core-journal-owner.js';
 import { markSchedulerAttemptForTerminalTurn } from './runtime/execution-attempts.js';
+import { readExecutionJournalInvocation } from './runtime/execution-journal.js';
 import { createGoalCoordinator, type GoalWorkerCandidate } from './runtime/goal-coordinator.js';
 import { advanceGoalForThread } from './runtime/goal-native.js';
 import {
@@ -231,7 +232,6 @@ import {
   isRc2SandboxIngressSealed,
 } from './runtime/nanohost-harness-records.js';
 import { buildTurnImageObjectInput } from './runtime/nanohost-image-journal.js';
-
 import {
   createProductionNanoHostSessionDispatch,
   type NanoHostSessionDispatch,
@@ -1005,14 +1005,15 @@ export async function settlePreparedNanoHostImage(
       if (!ref || ref.execution.owner.kind !== 'server') throw new WorkerImageSettlementDeferred();
       if (coreSettled) {
         // S3/S8: Core `image-result` already committed inside `apply-sync`; read its committed decision digest without re-writing Core.
-        const committed = coreDb.sqlite
-          .prepare(
-            `SELECT outcome_digest AS digest FROM control_execution_steps
-             WHERE execution_id = ? AND step_id = ? AND state IN ('completed', 'failed')`
-          )
-          .get(ref.execution.executionId, ref.stepId) as { digest?: string | null } | undefined;
-        if (committed?.digest) {
-          acquisitionDecisionDigest = committed.digest;
+        const committed = readExecutionJournalInvocation(coreDb, {
+          execution: { owner: { kind: 'server' }, executionId: ref.execution.executionId },
+          stepId: ref.stepId,
+        });
+        if (
+          (committed.state === 'completed' || committed.state === 'failed') &&
+          committed.control.outputRefs[0]
+        ) {
+          acquisitionDecisionDigest = committed.control.outputRefs[0];
         }
       }
       if (!acquisitionDecisionDigest) {
@@ -1993,8 +1994,6 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
                     writeIdleHarnessDrain: nanoHostStorage.value.owner.writeIdleHarnessDrain,
                     releaseStorage: nanoHostStorage.value.owner.releaseIdleSandboxStorage,
                   },
-                  // CORE-WRITE-DELETE-AT-MERGE
-                  readWorkerCompletion: nanoHostStorage.value.owner.readWorkerCompletion,
                   releaseTerminalScopes: nanoHostStorage.value.owner.releaseTerminalScopes,
                   writeStorageAttachment: nanoHostStorage.value.owner.writeStorageAttachment,
                   commitCloseout: nanoHostStorage.value.owner.classifyRecovery,

@@ -86,13 +86,11 @@ export async function readNanoHostObservationAsync<QueryName extends CoreWriteRe
   );
 }
 
-// CORE-WRITE-DELETE-AT-MERGE: superseded by `bindNanoHostSnapshotReader` (W6)
 /** Supplies the live opening lookup without making retained projections depend on the Worker client. */
 export function bindNanoHostObservationReader(read: NanoHostRead): void {
   readCurrentOpening = read;
 }
 
-// CORE-WRITE-DELETE-AT-MERGE: superseded by `readNanoHostObservationAsync` (W6)
 /** Resolves each read against the currently acknowledged opening for this Data Root. */
 export function readNanoHostObservation<Value>(
   dataRoot: string,

@@ -583,15 +583,9 @@ export interface AdmittedNanoHostTransportStorage {
       readonly target: NanoHostRuntimeTargetRecord;
       closeDisconnected(authoritativeGeneration: number | null): Promise<void>;
     }>;
-    // CORE-WRITE-DELETE-AT-MERGE: superseded by `v2.readNanoHostSnapshot` (W6, A1)
     read<Value>(query: (sqlite: Database.Database) => Value): StorageResult<'nanohost', Value>;
     /** Reads the original incarnation's durable ingress decision through the admitted owner. */
     readIngressSealed(incarnationId: string): StorageResult<'nanohost', boolean>;
-    // CORE-WRITE-DELETE-AT-MERGE: superseded by `TargetPublicationBarrier.awaitPublished` + `BoundedSnapshotReader` (W2, W6, W7)
-    afterWorkerControlAcknowledgement?<Value>(
-      read: () => Value | Promise<Value>,
-      signal?: AbortSignal
-    ): Promise<Value>;
     /** Reads only the admitted RuntimeTarget when a separate Native write is awaiting its ACK. */
     readRuntimeTarget?(
       targetId: string
@@ -614,23 +608,6 @@ export class NanoHostAcknowledgementUnavailable extends Error {
   constructor(cause: ControlStoreWorkerError) {
     super('NanoHost acknowledged storage is unavailable.', { cause });
   }
-}
-
-// CORE-WRITE-DELETE-AT-MERGE: legacy helper replaced by `TargetPublicationBarrier.awaitPublished` + `BoundedSnapshotReader` (W2, W6, W7)
-/** Reuses the serving owner's bounded wait without changing synchronous fixture reads. */
-export function afterAdmittedNanoHostAcknowledgement<Value>(
-  storage: AdmittedNanoHostTransportStorage | undefined,
-  read: () => Value,
-  signal?: AbortSignal
-): Value | Promise<Value> {
-  if (storage?.v2) return read();
-  const owner = storage?.owner;
-  if (!owner?.afterWorkerControlAcknowledgement) return read();
-  return owner.afterWorkerControlAcknowledgement(read, signal).catch((error: unknown) => {
-    if (error instanceof ControlStoreWorkerError)
-      throw new NanoHostAcknowledgementUnavailable(error);
-    throw error;
-  });
 }
 
 function publicationStageForTransition(

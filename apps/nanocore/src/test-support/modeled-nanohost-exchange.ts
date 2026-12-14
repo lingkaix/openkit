@@ -264,6 +264,7 @@ export function createRealBackedModeledNanoHostExchange(
 ): NanoHostObjectExchange {
   const physicalConnection = {};
   const allocatedTargets = new Set<string>();
+  const readyKeyByTarget = new Map<string, string>();
 
   const shared = config.sharedLifecycle;
   let storage: AdmittedNanoHostTransportStorage | undefined = shared?.storage;
@@ -274,7 +275,7 @@ export function createRealBackedModeledNanoHostExchange(
     : undefined;
 
   let activeTargetId = shared?.targetId ?? 'modeled-target';
-  const activeIdentityId = shared?.identityId ?? activeTargetId;
+  let activeIdentityId = shared?.identityId ?? activeTargetId;
   let activePhysicalEpoch = shared?.physicalEpoch ?? DEFAULT_MODELED_PHYSICAL_EPOCH;
   let epochPinned = false;
   let connectionGeneration = shared?.connectionGeneration ?? 1;
@@ -285,7 +286,9 @@ export function createRealBackedModeledNanoHostExchange(
   const setSessionEpoch = (epoch: string, pin: boolean) => {
     if (epoch !== activePhysicalEpoch) {
       activePhysicalEpoch = epoch;
-      connectionGeneration += 1;
+      if (readyKeyByTarget.size > 0 || shared) {
+        connectionGeneration += 1;
+      }
       syncSeq = 0;
     }
     if (pin) epochPinned = true;
@@ -301,7 +304,10 @@ export function createRealBackedModeledNanoHostExchange(
     ...(storage ? { nativeStorage: storage } : {}),
   });
 
-  const ensureStorage = async (targetId?: string): Promise<AdmittedNanoHostTransportStorage> => {
+  const ensureStorage = async (
+    targetId?: string,
+    initialEpoch?: string
+  ): Promise<AdmittedNanoHostTransportStorage> => {
     if (!storageInit) {
       storageInit = (async () => {
         const dir = mkdtempSync(join(tmpdir(), 'openkit-modeled-nh-'));
@@ -330,7 +336,42 @@ export function createRealBackedModeledNanoHostExchange(
       }
       allocatedTargets.add(resolvedTarget);
     }
-    if (targetId) activeTargetId = targetId;
+    if (initialEpoch && !readyKeyByTarget.has(resolvedTarget)) {
+      setSessionEpoch(initialEpoch, true);
+    }
+    const desiredReadyKey = `${activePhysicalEpoch}:${connectionGeneration}`;
+    if (!shared && readyKeyByTarget.get(resolvedTarget) !== desiredReadyKey) {
+      if (readyKeyByTarget.has(resolvedTarget)) {
+        await transitionAdmittedNanoHostRuntimeTarget(readyStorage, {
+          kind: 'close',
+          targetId: resolvedTarget,
+          closedGeneration: Math.max(1, connectionGeneration - 1),
+          authoritativeGeneration: null,
+          observedAt: new Date().toISOString(),
+        });
+      }
+      const ready = await transitionAdmittedNanoHostRuntimeTarget(readyStorage, {
+        kind: 'ready',
+        connectionGeneration,
+        deploymentId,
+        identityId: resolvedTarget,
+        targetId: resolvedTarget,
+        freshEmpty: true,
+        observedAt: new Date().toISOString(),
+        physicalEpoch: activePhysicalEpoch,
+        receiptStoreId: sessionReceiptStoreId,
+        predecessorFenced: true,
+        ready: true,
+      });
+      if (ready.state !== 'ready') {
+        throw new Error(`Modeled NanoHost target readiness failed: ${ready.state}.`);
+      }
+      readyKeyByTarget.set(resolvedTarget, desiredReadyKey);
+    }
+    if (targetId) {
+      activeTargetId = targetId;
+      if (!shared) activeIdentityId = targetId;
+    }
     return readyStorage;
   };
 
@@ -513,9 +554,15 @@ export function createRealBackedModeledNanoHostExchange(
     },
 
     async admitSandboxObject(request) {
-      await ensureStorage(request.targetId);
+      await ensureStorage(
+        request.targetId,
+        isNonEmptyString(request.spec.originPhysicalEpoch)
+          ? request.spec.originPhysicalEpoch
+          : undefined
+      );
       if (isNonEmptyString(request.spec.originPhysicalEpoch)) {
         setSessionEpoch(request.spec.originPhysicalEpoch, true);
+        await ensureStorage(request.targetId);
       }
       return realExchange.admitSandboxObject(request);
     },
@@ -539,6 +586,7 @@ export function createRealBackedModeledNanoHostExchange(
           const targetId = request.targetId ?? activeTargetId;
           if (!realExchange.readDesiredObject(targetId, parsedSpec.data.incarnationId)) {
             setSessionEpoch(parsedSpec.data.originPhysicalEpoch, true);
+            await ensureStorage(request.targetId);
             await realExchange.admitSandboxObject({
               spec: parsedSpec.data,
               ...(request.targetId ? { targetId: request.targetId } : {}),
@@ -556,6 +604,7 @@ export function createRealBackedModeledNanoHostExchange(
       let admittedTargetId = request.targetId ?? activeTargetId;
       if (parsedSpec.success) {
         setSessionEpoch(parsedSpec.data.originPhysicalEpoch, true);
+        await ensureStorage(request.targetId);
         const admitted = await realExchange.admitSandboxObject({
           spec: parsedSpec.data,
           ...(request.targetId ? { targetId: request.targetId } : {}),
@@ -643,6 +692,7 @@ export function createRealBackedModeledNanoHostExchange(
         : undefined;
       if (explicitOriginEpoch) {
         setSessionEpoch(explicitOriginEpoch, true);
+        await ensureStorage();
       }
       const existing = realExchange.readDesiredObject(activeTargetId, request.incarnationId);
       const effectiveSandboxId = request.sandboxId ?? request.incarnationId;
@@ -684,6 +734,7 @@ export function createRealBackedModeledNanoHostExchange(
         hostStatus.proof.kind === 'exact_stop'
       ) {
         setSessionEpoch(hostStatus.proof.observingPhysicalEpoch, false);
+        await ensureStorage();
       }
       if (deferStandaloneWithdraw && !shared) {
         await realExchange.withdrawSandboxObject({

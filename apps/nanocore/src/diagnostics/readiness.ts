@@ -17,7 +17,6 @@ export async function observeOperationalReadiness(
     | 'appUpdateServices'
     | 'readNanoHostTarget'
     | 'readNanoHostTargetAsync'
-    | 'afterNanoHostTransportAcknowledgement'
   >,
   boot: BootReadinessSnapshot,
   now: () => number = Date.now,

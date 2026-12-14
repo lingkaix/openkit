@@ -68,12 +68,6 @@ export function runWithActiveVaultStageContext<T>(
   }
 }
 
-// CORE-WRITE-DELETE-AT-MERGE: kept for pre-merge callers; C2a worker now tracks `vault-tenant-sql` via `StageCommitOutcome`.
-const commits = new WeakMap<Database.Database, object>();
-export function lastVaultHomeCommit(core: Database.Database) {
-  return commits.get(core);
-}
-
 function finalizeTenantCellNotCommitted(cell: DecisionCellRef): void {
   if (!sealDecisionFinal(cell, 'OPEN', 'NOT_COMMITTED')) {
     sealDecisionFinal(cell, 'REVOKED', 'NOT_COMMITTED');
@@ -132,7 +126,6 @@ export function writeVaultHome<T>(
     if (user && !present) applyScopedMigrations(user);
     if (!stageContext) {
       const result = sqlite.transaction(() => write(sqlite)).immediate();
-      commits.set(core.sqlite, {});
       return result;
     }
     const { cell, deadline, originalKey } = stageContext;
@@ -233,7 +226,6 @@ export function writeVaultHome<T>(
         disposition: 'committed',
         originalKey,
       });
-      commits.set(core.sqlite, {});
       stageContext.onAfterTenantCommit?.();
       return result;
     } catch (error) {

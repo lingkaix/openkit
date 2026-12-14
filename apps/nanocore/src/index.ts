@@ -625,8 +625,6 @@ const bootResult = await runBootPhases({
                     writeIdleHarnessDrain: nanoHostStorage.value.owner.writeIdleHarnessDrain,
                     releaseStorage: nanoHostStorage.value.owner.releaseIdleSandboxStorage,
                   },
-                  // CORE-WRITE-DELETE-AT-MERGE
-                  readWorkerCompletion: nanoHostStorage.value.owner.readWorkerCompletion,
                   releaseTerminalScopes: nanoHostStorage.value.owner.releaseTerminalScopes,
                   writeStorageAttachment: nanoHostStorage.value.owner.writeStorageAttachment,
                   commitCloseout: nanoHostStorage.value.owner.classifyRecovery,

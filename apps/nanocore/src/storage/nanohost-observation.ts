@@ -95,7 +95,6 @@ export async function requireNanoHostObservationAsync<QueryName extends CoreWrit
   return unwrapAsyncReadResult(result);
 }
 
-// CORE-WRITE-DELETE-AT-MERGE: superseded by `requireNanoHostObservationAsync` (W6)
 /** Keeps one snapshot on the acknowledged owner and stops at the existing storage hold. */
 export function requireNanoHostObservation<Value>(
   coreDb: Pick<CoreDb, 'dataRoot'>,

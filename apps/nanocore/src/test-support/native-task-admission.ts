@@ -673,7 +673,6 @@ export async function createNativeTaskAdmissionFixture(
     nanoHostRecovery: {
       owner: { state: 'ready', value: owner },
       admitSubmission: owner.firstSubmission,
-      readWorkerCompletion: owner.readWorkerCompletion,
       harnessTurnLifecycle: harnessWriter,
       // Same idle Sandbox join as the App (`app.ts`); without it the runtime posts the idle drain
       // to the retired Core writer.

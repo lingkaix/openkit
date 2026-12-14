@@ -9,7 +9,7 @@
  * 4. Zero `: activeLeaseTarget` fallback in `nanohost-session-dispatch.ts`.
  * 5. Zero `coreAllocationCommitted` local flag in `turn-executor-factory.ts`.
  * 6. Zero production calls to `afterWorkerControlAcknowledgement` / `afterNanoHostTransportAcknowledgement`
- *    in C3's owned runtime/auth/routes/diagnostics/app files (outside `// CORE-WRITE-DELETE-AT-MERGE` shims).
+ *    in C3's owned runtime/auth/routes/diagnostics/app files.
  */
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -134,9 +134,6 @@ check('D1-W11-6/no-production-ack-wait-calls', () => {
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
       if (!callRe.test(line)) continue;
-      // Allow declaration lines marked with CORE-WRITE-DELETE-AT-MERGE within 4 lines above.
-      const windowText = lines.slice(Math.max(0, i - 4), i + 1).join('\n');
-      if (windowText.includes('CORE-WRITE-DELETE-AT-MERGE')) continue;
       errs.push(`${rel}:${i + 1}: unexpected production ACK-wait call: ${line.trim()}`);
     }
   }

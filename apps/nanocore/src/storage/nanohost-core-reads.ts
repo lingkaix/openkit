@@ -965,7 +965,6 @@ export function executeProductReadback(
   }
 }
 
-// CORE-WRITE-DELETE-AT-MERGE: legacy synchronous NanoHostCoreReads adapter kept until C2b/C3 migrate to BoundedSnapshotReader.
 /** The owning admission rechecks the captured query-only opening for each read. */
 export function createNanoHostCoreReads(owner: {
   read<Value>(query: (sqlite: Database.Database) => Value): StorageResult<'nanohost', Value>;

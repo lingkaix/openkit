@@ -187,7 +187,6 @@ export function testNanoHostRecoveryJoins(storage: {
       writeIdleHarnessDrain: owner.writeIdleHarnessDrain,
       releaseStorage: owner.releaseIdleSandboxStorage,
     },
-    readWorkerCompletion: owner.readWorkerCompletion,
     releaseTerminalScopes: owner.releaseTerminalScopes,
     writeStorageAttachment: owner.writeStorageAttachment,
     commitCloseout: owner.classifyRecovery,

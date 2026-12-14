@@ -242,11 +242,6 @@ export interface OperationInvocationDependencies {
     targetId: string,
     signal?: AbortSignal
   ) => Promise<AsyncReadResult<NanoHostRuntimeTargetRecord | null>>;
-  /** // CORE-WRITE-DELETE-AT-MERGE */
-  readonly afterNanoHostTransportAcknowledgement?: <Value>(
-    read: () => Value,
-    signal?: AbortSignal
-  ) => Promise<Value>;
   readonly nanoHostEnrollment?: Parameters<
     typeof createNanoHostOperationImplementations
   >[0]['nanoHostEnrollment'];

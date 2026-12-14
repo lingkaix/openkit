@@ -131,8 +131,6 @@ export async function dispatchOpenkitWorkTool(
     readonly fileAdmission?: FileStorageAdmission;
     readonly signal?: AbortSignal;
     readonly requireAdmission?: () => void;
-    /** // CORE-WRITE-DELETE-AT-MERGE */
-    readonly afterWorkerControlAcknowledgement?: WorkerControlGateway['afterWorkerControlAcknowledgement'];
     readonly knowledgeAgent?: OperationInvocationDependencies['knowledgeAgent'];
     readonly automationStore?: OperationInvocationDependencies['automationStore'];
     readonly turnStartServices?: OperationInvocationDependencies['turnStartServices'];

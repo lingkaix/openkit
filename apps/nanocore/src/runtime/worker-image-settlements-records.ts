@@ -7,9 +7,15 @@ import {
 import type Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
-import { controlStoreFor } from '../storage/control-store.js';
+import {
+  ControlStoreBusyError,
+  ControlStoreNoSpaceError,
+  controlStoreFor,
+} from '../storage/control-store.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import type { ControlCoreJournalInput } from '../storage/core-journal-codecs.js';
+import { createCommandDecisionCell } from '../storage/core-write-decision-word.js';
+import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import type { CoreDb } from '../storage/db.js';
 import * as schema from '../storage/schema/index.js';
 import {
@@ -98,12 +104,24 @@ export function readWorkerImageSettlement(
  */
 export function writeWorkerImageSettlement(coreDb: CoreDb, input: WorkerImageSettlement): void {
   const value = WorkerImageSettlementSchema.parse(input);
-  controlStoreFor(coreDb.sqlite).write((sqlite) => {
-    // Recovery may hold another handle to the same file; bind the whole tuple to its writer.
-    const owningCoreDb =
-      sqlite === coreDb.sqlite ? coreDb : { ...coreDb, sqlite, db: drizzle(sqlite, { schema }) };
-    writeWorkerImageSettlementInTransaction(owningCoreDb, value, sqlite);
+  const tx = controlStoreFor(coreDb.sqlite).commitWithDecisionWord({
+    cell: createCommandDecisionCell(0n),
+    deadline: deadlineFromTimeoutMs(10_000),
+    stage: 'outer-core-sql',
+    originalKey: { kind: 'receipt', scope: 'image-settlement', key: value.requestId },
+    apply: (sqlite) => {
+      // Recovery may hold another handle to the same file; bind the whole tuple to its writer.
+      const owningCoreDb =
+        sqlite === coreDb.sqlite ? coreDb : { ...coreDb, sqlite, db: drizzle(sqlite, { schema }) };
+      writeWorkerImageSettlementInTransaction(owningCoreDb, value, sqlite);
+    },
   });
+  if (tx.reason !== 'committed') {
+    if (tx.error) throw tx.error;
+    if (tx.reason === 'checkpoint-pressure') throw new ControlStoreBusyError();
+    if (tx.reason === 'no-space') throw new ControlStoreNoSpaceError(new Error('SQLITE_FULL'));
+    throw new Error(`Worker image settlement commit failed (${tx.reason}).`);
+  }
 }
 
 /** Keeps every receipt and journal statement on the supplied owning transaction, never a caller's sibling handle. */

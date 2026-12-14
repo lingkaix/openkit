@@ -19,7 +19,7 @@ import {
   buildWorkerCanonicalTerminalEventRecord,
   WorkerCanonicalTerminalEventDataSchema,
 } from '@openkit/worker-protocol';
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { z } from 'zod';
@@ -4335,6 +4335,63 @@ export function reserveCoreIdleCleanupInDb(
   // X8 rebind cutpoint: strictly after identifying the old intent and before executing the withdraw decision.
   hooks?.beforeWithdrawDecision?.();
 
+  // Re-verify fresh Native drain/residency state right before the withdraw decision so a concurrent rebind
+  // committed before the decision refuses withdrawal without adding any receipt obligation (X8, W11).
+  // `native` holds a deferred WAL snapshot from before `beforeWithdrawDecision`; open a short query-only
+  // handle on the same Native file to observe any competing rebind commit that landed before the decision.
+  if (hooks?.beforeWithdrawDecision && native.name && native.name !== ':memory:') {
+    const freshNative = new Database(native.name, { readonly: true });
+    let stillValid = false;
+    try {
+      freshNative.pragma('query_only = ON');
+      const freshNanoHost = { sqlite: freshNative };
+      stillValid = freshNative
+        .transaction(() => {
+          const freshResident = freshNative
+            .prepare(`SELECT sandbox_runtime_id AS id, drain_state AS drain FROM sandbox_runtime_records
+              WHERE sandbox_binding_ref = ? AND runtime_target_id = ? AND origin_physical_epoch = ?
+              AND sandbox_runtime_id = ?`)
+            .get(input.sandboxBindingRef, target.targetId, input.originPhysicalEpoch, sandboxId) as
+            | { id: string; drain: string }
+            | undefined;
+          if (
+            !freshResident ||
+            (cleanup && freshResident.drain !== 'draining') ||
+            (mountedWithdrawal &&
+              (!anchor.originalPlacement || freshResident.drain !== 'accepting')) ||
+            nonClosedSandboxAttempts(
+              db,
+              input.backendId,
+              { scope: input.package, snapshotId: input.package.snapshotId },
+              target.targetId,
+              input.originPhysicalEpoch,
+              freshResident.id,
+              freshNanoHost
+            ).some((active) => !refusal || active.attemptId !== attempt.attemptId) ||
+            (!refusal &&
+              drizzle(
+                freshNative
+              ).get(sql`SELECT 1 FROM harness_instance_records h WHERE h.sandbox_runtime_id = ${freshResident.id}
+                AND (h.schema_version <> 1 OR h.active_turn_count <> 0
+                  OR (h.harness_instance_id IS NOT ${warmClose} AND h.operation_state NOT IN ('idle', 'settled'))
+                  OR EXISTS (SELECT 1 FROM harness_residency b
+                    WHERE b.harness_instance_id = h.harness_instance_id
+                    AND (b.schema_version <> 1 OR b.occupied_turn_id IS NOT NULL
+                      OR b.occupied_attempt_id IS NOT NULL))) LIMIT 1`))
+          ) {
+            return false;
+          }
+          return true;
+        })
+        .deferred();
+    } finally {
+      freshNative.close();
+    }
+    if (!stillValid) {
+      throw new CoreJournalRefusal('Core idle cleanup resident is stale or has live work.');
+    }
+  }
+
   if (cleanup) {
     const existingDesired = readNanoHostDesiredObject(db.sqlite, target.targetId, sandboxId);
     if (!existingDesired) {
@@ -4363,7 +4420,19 @@ export function reserveCoreIdleCleanupInDb(
           connectionGeneration: target.connectionGeneration,
         },
       });
-      if (coveredReceipt) {
+      const attachedPlacement =
+        anchor.originalPlacement?.attachment.kind === 'attached'
+          ? anchor.originalPlacement.attachment
+          : null;
+      const coversAttachedStorage =
+        !attachedPlacement ||
+        (coveredReceipt !== null &&
+          'writerObservation' in coveredReceipt.result &&
+          coveredReceipt.result.writerObservation?.state === 'detached' &&
+          coveredReceipt.result.writerObservation.storageRef === attachedPlacement.storageRef &&
+          coveredReceipt.result.writerObservation.attachmentGeneration ===
+            attachedPlacement.attachmentGeneration);
+      if (coveredReceipt && coversAttachedStorage) {
         const written = writeExecutionJournalIntent(db, intent, input.processWitness);
         if (expectedKind === 'release') {
           const { requestId: _ignoredReqId, ...outcome } = coveredReceipt.result;

@@ -290,11 +290,6 @@ export function createNanoHostOperationImplementations({
     targetId: string,
     signal?: AbortSignal
   ) => Promise<AsyncReadResult<NanoHostRuntimeTargetRecord | null>>;
-  /** // CORE-WRITE-DELETE-AT-MERGE */
-  readonly afterNanoHostTransportAcknowledgement?: <Value>(
-    read: () => Value,
-    signal?: AbortSignal
-  ) => Promise<Value>;
   readonly nanoHostEnrollment?: {
     readonly storage: StorageResult<'nanohost', AdmittedNanoHostTransportStorage>;
     readonly commitEnroll: NanoHostAdministratorEnroll;

@@ -1,4 +1,7 @@
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import {
+  type CoreWriteCallOptions,
+  getControlStoreWorkerClient,
+} from '../storage/control-store-worker-client.js';
 import type {
   ControlCoreImageResult,
   ControlCoreJournalInput,
@@ -8,7 +11,8 @@ import { nativeProductScope } from '../storage/workspace-file-records.js';
 /** Joins the original Core producer through the existing FIFO until its covering FULL acknowledgement. */
 export async function publishCoreJournal(
   db: CoreDb,
-  input: ControlCoreJournalInput | ControlCoreImageResult
+  input: ControlCoreJournalInput | ControlCoreImageResult,
+  options?: CoreWriteCallOptions
 ): Promise<string | null> {
   const snapshot = structuredClone(input);
   const scope = nativeProductScope(db.dataRoot, { kind: 'server' });
@@ -24,6 +28,6 @@ export async function publishCoreJournal(
       productOwner: scope.owner,
       contentMount: scope.contentMount,
     });
-    return client.coreJournal(database, snapshot);
+    return client.coreJournal(database, snapshot, options);
   });
 }

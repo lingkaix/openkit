@@ -555,58 +555,6 @@ class ControlStore implements CoreWriteControlStoreDecisionPort {
     }
   }
 
-  // CORE-WRITE-DELETE-AT-MERGE: legacy write entry kept until runtime/worker-image-settlements-records.ts migrates off direct ControlStore.write().
-  /**
-   * Commits one bounded SQL body and its receipts, or rolls the whole body back.
-   *
-   * @param apply Bounded synchronous statements on the owning connection.
-   * @returns Committed result; callers may publish disposable projections afterward.
-   */
-  write<T>(apply: (sqlite: Database.Database) => T): T {
-    this.assertIdle();
-    let pressure = this.pressure();
-    if (
-      pressure.walBytes >= this.budget.checkpointBytes ||
-      pressure.walAgeMs >= this.budget.checkpointAgeMs
-    ) {
-      pressure = this.checkpoint();
-    }
-    if (
-      pressure.walBytes >= this.budget.maxWalBytes ||
-      pressure.walAgeMs >= this.budget.maxWalAgeMs
-    ) {
-      throw new ControlStoreBusyError();
-    }
-    this.active = true;
-    let committing = false;
-    try {
-      this.sqlite.exec('BEGIN IMMEDIATE');
-      const result = apply(this.sqlite);
-      this.assertSynchronous(result);
-      // COMMIT can apply even when acknowledgement fails; retain conservative age first.
-      this.uncheckpointedSince ??= performance.now();
-      committing = true;
-      const enteredCommit = performance.now();
-      this.sqlite.exec('COMMIT');
-      this.successfulCommitMs = performance.now() - enteredCommit;
-      return result;
-    } catch (error) {
-      let rolledBack = !committing && !this.sqlite.inTransaction;
-      if (this.sqlite.inTransaction) {
-        try {
-          this.sqlite.exec('ROLLBACK');
-          rolledBack = !this.sqlite.inTransaction;
-        } catch {
-          // Cleanup cannot replace the primary failure or establish non-commit.
-        }
-      }
-      if (isNoSpace(error) && rolledBack) throw new ControlStoreNoSpaceError(error);
-      throw error;
-    } finally {
-      this.active = false;
-    }
-  }
-
   /**
    * Reads one bounded page without retaining a transaction across caller waits.
    *

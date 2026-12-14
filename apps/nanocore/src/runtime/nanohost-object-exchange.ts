@@ -1198,12 +1198,16 @@ export function createNanoHostObjectExchange(
     readiness: NanoHostExchangeReadiness,
     _observedAt: string,
     connection: object,
-    context: { readonly wasSettled: boolean; readonly coreSettled: boolean }
+    context: {
+      readonly wasSettled: boolean;
+      readonly coreSettled: boolean;
+      readonly buildPreSettled?: boolean;
+    }
   ): Promise<void> {
     if (record.kind === 'image') {
       if (status.phase === 'succeeded' || status.phase === 'failed') {
         const meta = parseImageSettlementMeta(record.settlementMeta);
-        if (meta && !context.wasSettled) {
+        if (meta && !context.wasSettled && !context.buildPreSettled) {
           const outcome =
             status.phase === 'succeeded'
               ? {
@@ -1369,21 +1373,39 @@ export function createNanoHostObjectExchange(
       readiness.nativeStorage?.v2?.publicationBarrier ??
       readiness.nativeStorage?.publicationBarrier;
 
-    // S4/S5 pre-decision validation: `exact_stop` binds strictly to `sandbox`, and any injected
-    // stop-receipt verifier runs BEFORE commit and its refusal prevents discharge without failing the exchange (S7).
+    // S4/S5/S7/S8 pre-decision hooks:
+    // - Non-sandbox `exact_stop` is left as a per-object non-proof for C2b `apply-sync` (S5/S7).
+    // - Injected stop-receipt verifiers run BEFORE commit; refusal prevents discharge without failing exchange (S7).
+    // - Pure-Native `image.build` receipts commit BEFORE `apply-sync` so an aborted receipt leaves Core unchanged (S8).
     const acceptedInventoryObjects: HostObjectStatus[] = [];
+    const preSettledBuildImageIds = new Set<string>();
     let inventoryModified = false;
     for (const status of inventory.objects) {
-      if (
-        status.phase === 'absent' &&
-        status.proof.kind === 'exact_stop' &&
-        status.kind !== 'sandbox'
-      ) {
-        throw new NanoHostObjectExchangeError(
-          409,
-          'nanohost_object_protocol_fault',
-          `Exact stop proof is invalid for non-sandbox object ${status.id} (${status.kind}).`
-        );
+      if (status.kind === 'image' && (status.phase === 'succeeded' || status.phase === 'failed')) {
+        const durable = readDesiredObject(readiness.targetId, status.id);
+        const meta =
+          durable?.kind === 'image' ? parseImageSettlementMeta(durable.settlementMeta) : null;
+        if (durable && meta && meta.operation === 'image.build' && durable.settledAt === null) {
+          const outcome =
+            status.phase === 'succeeded'
+              ? {
+                  kind: 'success' as const,
+                  imageDigest: requireSha256Field(status.result.digest, 'image digest'),
+                }
+              : { kind: 'failure' as const, failureCode: 'effect_failed' as const };
+          const originalExecutionRef = parseExecutionStepRefMeta(
+            durable.settlementMeta?.originalExecutionRef
+          );
+          await deps.settlePreparedImage({
+            objectId: durable.objectId,
+            meta,
+            outcome,
+            readiness,
+            ...(originalExecutionRef ? { originalExecutionRef } : {}),
+            coreSettled: false,
+          });
+          preSettledBuildImageIds.add(durable.objectId);
+        }
       }
       if (
         deps.settleSandboxStopReceipt &&
@@ -1480,6 +1502,7 @@ export function createNanoHostObjectExchange(
         {
           wasSettled: update.wasSettled,
           coreSettled: coreSettledIds.has(update.record.objectId),
+          buildPreSettled: preSettledBuildImageIds.has(update.record.objectId),
         }
       );
       const kindConsumers = consumers.get(update.record.kind) ?? [];

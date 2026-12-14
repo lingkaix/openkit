@@ -578,10 +578,25 @@ describe('Lane C2b — S1 FORMAT-02, S4/S5 validators, S6 retained exact_stop, a
     const corePath = coreDb.sqlite.name;
     coreDb.sqlite.close();
 
+    const now = '2026-12-14T00:00:00.000Z';
+    const nativePath = serverStoragePath(dataRoot, 'nanohost');
+    mkdirSync(join(dataRoot, 'server', 'extensions', 'nanohost'), { recursive: true });
+    const nativeDb = new Database(nativePath);
+    applyServerOwnerJournal(nativeDb, 'nanohost', () => new Database(':memory:'));
+    nativeDb
+      .prepare(
+        `INSERT INTO nanohost_runtime_targets
+         (target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
+          ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count,
+          lifecycle_state, reattach_pending)
+         VALUES ('host-s8', 'host-s8', 'dep-s8', 1, 1, 1, 1, ?, ?, ?, 2, 'Online', 0)`
+      )
+      .run(TEST_EPOCH, TEST_STORE, now);
+    nativeDb.close();
+
     const scope = nativeProductScope(dataRoot, { kind: 'server' });
     const dbKey = `core:${scope.path}`;
     const { worker, hostIncarnation, nextMessage } = spawnWriterWorker();
-    const now = '2026-12-14T00:00:00.000Z';
     const imgId = '2'.repeat(64);
 
     worker.postMessage({
@@ -616,22 +631,47 @@ describe('Lane C2b — S1 FORMAT-02, S4/S5 validators, S6 retained exact_stop, a
       (m) => (m as CoreWriteWireBarrierReplyMessage)?.reply?.barrierId === 's8-open'
     );
 
-    // Legacy non-v101 post to test host-desired-objects mutation directly through worker.
     const postJournal = async (id: number, mutation: Record<string, unknown>) => {
+      const cell = createCommandDecisionCell();
       worker.postMessage({
-        version: CONTROL_WORKER_VERSION,
+        kind: 'core-write-command',
+        protocolVersion: CONTROL_WORKER_VERSION,
+        hostIncarnation,
         id,
-        database: dbKey,
         operation: 'core-journal',
-        input: { kind: 'host-desired-objects', mutation },
-      });
-      const reply = await nextMessage<{
+        portKind: 'ordinary',
+        crossPortOrder: { causalLaneKey: 's8-lane', barrierEpoch: 0 },
+        originalKey: { kind: 'host-desired-object', scope: 'host-s8', key: `s8-${id}` },
+        inputDigest: sha256CanonicalJson(mutation),
+        expectedTenure: {
+          deploymentId: 'dep-s8',
+          identityId: 'host-s8',
+          targetId: 'host-s8',
+          physicalEpoch: TEST_EPOCH,
+          connectionGeneration: 1,
+          receiptStoreId: TEST_STORE,
+          connectionId: 'conn-s8-1',
+        },
+        deadline: deadlineFromTimeoutMs(5_000),
+        decisionCell: cell,
+        stagePlan: null,
+        command: {
+          database: dbKey,
+          operation: 'core-journal',
+          input: { kind: 'host-desired-objects', mutation },
+        },
+      } satisfies CoreWriteWireCommandEnvelope);
+      const envelope = await nextMessage<CoreWriteWireReplyEnvelope>(
+        (m) =>
+          (m as CoreWriteWireReplyEnvelope)?.kind === 'core-write-reply' &&
+          (m as CoreWriteWireReplyEnvelope).id === id
+      );
+      return envelope.reply as {
         id: number;
         status: string;
         result?: string;
         message?: string;
-      }>((m) => (m as { id?: number })?.id === id);
-      return reply;
+      };
     };
 
     const upserted = await postJournal(1, {

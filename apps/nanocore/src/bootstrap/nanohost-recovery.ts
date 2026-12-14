@@ -127,8 +127,6 @@ export interface BootNanoHostRecovery extends AdmittedNanoHostAttemptRecovery {
 export async function cleanupNanoHostPreparation(
   coreDb: CoreDb,
   owner: Pick<NanoHostOwnerBinding, 'read' | 'commitCleanupOnly'> & {
-    /** // CORE-WRITE-DELETE-AT-MERGE */
-    readonly readWorkerCompletion?: NanoHostOwnerBinding['readWorkerCompletion'];
     readonly writeStorageTransition: WriteNanoHostStorageTransition;
   },
   attempt: SchedulerExecutionAttemptRecord,

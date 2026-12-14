@@ -1578,6 +1578,12 @@ export function applyNanoHostDesiredObjectsMutation(
           // occurrence, withhold forget when idleDeleteReceiptRequired is set until the receiver accepts
           // (via complete-handoff or C3 validation). When Core owns the idle-delete occurrence, Core
           // settles it atomically in-tx above and derives forget here.
+          const awaitsAttachedStorageDelete =
+            meta?.idleDeleteReceiptRequired === true &&
+            meta?.deleteObligationRegistered === true &&
+            !hasOpenIdleDelete &&
+            !hasWriterObservation &&
+            isPlainRecord((spec as { readonly storage?: unknown }).storage);
           if (
             input.hasStopReceiptReceiver === true &&
             meta?.idleDeleteReceiptRequired === true &&
@@ -1588,7 +1594,7 @@ export function applyNanoHostDesiredObjectsMutation(
               originalKey: deleteRequestId ?? row.objectId,
               resultDigest: sha256CanonicalJson(receiptResult),
             });
-          } else {
+          } else if (!awaitsAttachedStorageDelete) {
             dischargedIds.add(row.objectId);
           }
         }
