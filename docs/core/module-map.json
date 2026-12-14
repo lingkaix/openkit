@@ -258,6 +258,7 @@
             "ControlStoreWorkerError",
             "LifecycleCommitUnknownError",
             "readSingleFileSnapshot",
+            "runSingleFileTransaction",
             "executeRegisteredCommitWithReadback",
             "isControlWorkerCommitUnknown",
             "notifyHostLossInTransaction",

@@ -1,11 +1,6 @@
-import type { ControlCheckpoint } from './control-store.js';
 import type { DecisionCellRef } from './core-write-decision-word.js';
 import type { AbsoluteMonotonicDeadline } from './core-write-time.js';
 import type { CoreWriteOpenCommand } from './core-write-types.js';
-import type {
-  RuntimePolicyPublicationInput,
-  RuntimePolicyPublicationResult,
-} from './runtime-policy-publication.js';
 
 /** Monotonic generation of one admitted database opening on its pinned worker host (W3, D1-W3). */
 export type OpeningGeneration = number & { readonly __brand: 'OpeningGeneration' };
@@ -19,30 +14,8 @@ export type CaptureGeneration = number & { readonly __brand: 'CaptureGeneration'
 /** Real OPEN command payload from `control-store-worker-protocol.ts` preserving create, initialize, and migrateServerOwner (A5). */
 export type CoreWriteOpenBarrierInput = CoreWriteOpenCommand;
 
-/** Closed set of worker FIFO lifecycle barrier operations (W3, D1-W3, A5). */
-export type WorkerBarrierKind =
-  | 'backup-pause'
-  | 'backup-resume'
-  | 'capture-cut'
-  | 'capture-cut-action'
-  | 'capture-cut-release'
-  | 'close'
-  | 'open'
-  | 'policy-publication'
-  | 'checkpoint'
-  | 'reclaim'
-  | 'seal';
-
-/**
- * Exact bounded actions permitted inside an active Workspace capture cut for its ORIGINAL `(openingGeneration, cutId, captureGeneration)` (A5, D1-W11-7).
- * Executed on the cut's bypass channel so they NEVER queue behind their own pause barrier.
- */
-export type CaptureCutScopedActionKind =
-  | 'pin'
-  | 'authorized-open'
-  | 'recovery'
-  | 'cleanup'
-  | 'finish';
+/** Closed set of worker FIFO lifecycle barrier operations still carried on the wire (`open` only; pause/cut/close/checkpoint/reclaim/seal/policy-publication moved to Main holds or ordinary command envelopes). */
+export type WorkerBarrierKind = 'open';
 
 /**
  * Shared cross-port barrier ordering coordinate aligned with `CoreWriteCrossPortOrder.barrierEpoch` (A2).
@@ -66,67 +39,14 @@ interface WorkerBarrierBase<Kind extends WorkerBarrierKind> {
 }
 
 /**
- * Worker FIFO barrier entries and generation-matched release / in-cut operations (W3, D1-W3, A2, A5).
- * - Ordinary entries queue behind an active pause/capture barrier with their own decision cells.
- * - `capture-cut-action`, `capture-cut-release`, and `backup-resume` match `(barrierId, captureGeneration / pauseTokenId)`
- *   and execute without queueing behind the pause they hold; an older generation can NEVER release a newer cut.
- * - A barrier holder never submits or waits for a command that its own barrier excludes (D1-W11-7).
+ * Worker FIFO open barrier entry carried on the wire (W3, D1-W3, A2, A5).
  */
-export type WorkerBarrierEntry =
-  | (WorkerBarrierBase<'backup-pause'> & {
-      readonly rootScope: string;
-      readonly pauseTokenId: string;
-    })
-  | (WorkerBarrierBase<'backup-resume'> & {
-      readonly rootScope: string;
-      readonly pauseTokenId: string;
-      readonly reason: 'completed' | 'failed';
-    })
-  | (WorkerBarrierBase<'capture-cut'> & {
-      readonly cutId: string;
-      readonly workspaceId: string;
-      readonly captureGeneration: CaptureGeneration;
-      readonly enrolledChildAppIds: readonly string[];
-      readonly rawCaptureExcludesColdOpen: boolean;
-    })
-  | (WorkerBarrierBase<'capture-cut-action'> & {
-      readonly cutId: string;
-      readonly workspaceId: string;
-      readonly captureGeneration: CaptureGeneration;
-      readonly action: CaptureCutScopedActionKind;
-      readonly bypassesOwnPause: true;
-      readonly openInput?: CoreWriteOpenBarrierInput | undefined;
-    })
-  | (WorkerBarrierBase<'capture-cut-release'> & {
-      readonly cutId: string;
-      readonly workspaceId: string;
-      readonly captureGeneration: CaptureGeneration;
-      readonly reason: 'completed' | 'failed';
-      readonly bypassesOwnPause: true;
-    })
-  | (WorkerBarrierBase<'close'> & {
-      readonly expectedReaderGeneration: ReaderGeneration;
-      readonly drainReadersBeforeClose: true;
-      readonly childAppDatabaseKeys: readonly string[];
-    })
-  | (WorkerBarrierBase<'open'> & {
-      readonly hostIndex: 0 | 1 | 2 | 3 | 4;
-      readonly openInput: CoreWriteOpenBarrierInput;
-      readonly readOnlyProbeOnRefusal: boolean;
-      readonly forbidSyntheticReplacement: true;
-    })
-  | (WorkerBarrierBase<'policy-publication'> & {
-      readonly input: RuntimePolicyPublicationInput;
-    })
-  | (WorkerBarrierBase<'checkpoint'> & {
-      readonly mode: 'PASSIVE' | 'TRUNCATE' | 'RESTART';
-    })
-  | (WorkerBarrierBase<'reclaim'> & {
-      readonly maxPages: number;
-    })
-  | (WorkerBarrierBase<'seal'> & {
-      readonly reason: string;
-    });
+export type WorkerBarrierEntry = WorkerBarrierBase<'open'> & {
+  readonly hostIndex: 0 | 1 | 2 | 3 | 4;
+  readonly openInput: CoreWriteOpenBarrierInput;
+  readonly readOnlyProbeOnRefusal: boolean;
+  readonly forbidSyntheticReplacement: true;
+};
 
 interface WorkerBarrierOkReplyBase<Kind extends WorkerBarrierKind> {
   readonly ok: true;
@@ -137,40 +57,10 @@ interface WorkerBarrierOkReplyBase<Kind extends WorkerBarrierKind> {
   readonly barrierEpoch: number;
 }
 
-type WorkerBarrierOkReplyUnion =
-  | WorkerBarrierOkReplyBase<'backup-pause'>
-  | WorkerBarrierOkReplyBase<'backup-resume'>
-  | WorkerBarrierOkReplyBase<'open'>
-  | WorkerBarrierOkReplyBase<'close'>
-  | (WorkerBarrierOkReplyBase<'capture-cut'> & {
-      readonly cutId: string;
-      readonly captureGeneration: CaptureGeneration;
-    })
-  | (WorkerBarrierOkReplyBase<'capture-cut-action'> & {
-      readonly cutId: string;
-      readonly captureGeneration: CaptureGeneration;
-    })
-  | (WorkerBarrierOkReplyBase<'capture-cut-release'> & {
-      readonly cutId: string;
-      readonly captureGeneration: CaptureGeneration;
-    })
-  | (WorkerBarrierOkReplyBase<'policy-publication'> & {
-      readonly result: RuntimePolicyPublicationResult;
-    })
-  | (WorkerBarrierOkReplyBase<'checkpoint'> & {
-      readonly checkpoint: ControlCheckpoint;
-    })
-  | (WorkerBarrierOkReplyBase<'reclaim'> & {
-      readonly complete: boolean;
-    })
-  | (WorkerBarrierOkReplyBase<'seal'> & {
-      readonly digest: string | null;
-    });
+type WorkerBarrierOkReplyUnion = WorkerBarrierOkReplyBase<'open'>;
 
 /**
  * Typed worker reply discriminated by `barrierKind` (A2, A5).
- * Preserves per-barrier results: `policy-publication` carries `RuntimePolicyPublicationResult` (`Q:1964-1968`),
- * `checkpoint` carries `ControlCheckpoint`, `reclaim` carries `complete: boolean`, and `seal` carries `digest: string | null`.
  */
 export type WorkerBarrierOkReply<Kind extends WorkerBarrierKind = WorkerBarrierKind> = Extract<
   WorkerBarrierOkReplyUnion,

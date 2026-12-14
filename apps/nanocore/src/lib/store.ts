@@ -34,8 +34,10 @@ import {
   isRecordedItemFailure,
   prepareControlReadMetadata,
 } from '../storage/control-store-read-metadata.js';
-import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
-import { commitInSingleFileTransaction } from '../storage/receipt-table-writes.js';
+import {
+  readDurableOriginalCommitByKey,
+  runSingleFileTransaction,
+} from '../storage/lifecycle-commit-p03.js';
 import {
   StoredTaskSteerDispositionV1Schema,
   type TaskSteerDisposition,
@@ -1710,7 +1712,7 @@ export class FsStore {
           assertCanonicalDirectory(stagingRoot);
           parseCanonicalWorkspaceHistory({ ...records, turnEvents: records.streamEvents });
           const writes = workspaceHistoryWrites(productDb.sqlite, products);
-          commitInSingleFileTransaction(
+          runSingleFileTransaction(
             productDb.sqlite,
             writes.readEvidence,
             writes.verifyGate,

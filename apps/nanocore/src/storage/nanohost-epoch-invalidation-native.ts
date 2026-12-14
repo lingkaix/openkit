@@ -14,7 +14,7 @@ import {
 } from '../runtime/nanohost-runtime-target-records.js';
 import { assertControlProductWriter } from './control-product-writer.js';
 import type { HostTenurePredicateRegistry, StorageResult } from './core-write-ports.js';
-import { notifyHostLossInTransaction } from './lifecycle-commit-p03.js';
+import { notifyHostLossInTransaction, runSingleFileTransaction } from './lifecycle-commit-p03.js';
 import {
   coversLaterNanoHostReadinessClose,
   type EpochTargetRow,
@@ -40,7 +40,6 @@ import {
   NanoHostRuntimeTargetTransitionSchema,
 } from './nanohost-epoch-invalidation-codecs.js';
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
-import { commitInSingleFileTransaction } from './receipt-table-writes.js';
 import {
   type ControlRuntimeTargetInput,
   type ControlRuntimeTargetResult,
@@ -180,7 +179,7 @@ export function beginNanoHostEpochRetirement(
 ): boolean {
   assertControlProductWriter(sqlite);
   const placement = epochPlacement.parse(input);
-  return commitInSingleFileTransaction(
+  return runSingleFileTransaction(
     sqlite,
     (db) => {
       const target = readTarget(db, placement.runtimeTargetId);

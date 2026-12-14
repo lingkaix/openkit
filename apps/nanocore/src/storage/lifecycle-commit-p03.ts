@@ -353,3 +353,31 @@ export function hasTurnSettledWithoutAdmitCommit(
             AND (${reservedRevision ?? null} IS NULL OR original_key = ${`turn-admit:${turnId}:${reservedRevision}`}))`)
   );
 }
+
+type SingleFileTxDecision<TEvidence, TResult> =
+  | { readonly kind: 'idempotent'; readonly value: TResult }
+  | { readonly kind: 'proceed'; readonly evidence: TEvidence };
+
+/**
+ * Pure single-file SQLite transaction runner for callers that do not write a
+ * `lifecycle_original_commits` receipt row.
+ */
+export function runSingleFileTransaction<TEvidence, TResult>(
+  sqlite: Database.Database,
+  readEvidence: (sqlite: Database.Database) => SingleFileTxDecision<TEvidence, TResult>,
+  verifyGate: (evidence: TEvidence) => void,
+  commitDurableState: (sqlite: Database.Database, evidence: TEvidence) => TResult
+): TResult {
+  const run = (): TResult => {
+    const decision = readEvidence(sqlite);
+    if (decision.kind === 'idempotent') {
+      return decision.value;
+    }
+    verifyGate(decision.evidence);
+    return commitDurableState(sqlite, decision.evidence);
+  };
+  if (sqlite.inTransaction) {
+    return run();
+  }
+  return sqlite.transaction(run)();
+}

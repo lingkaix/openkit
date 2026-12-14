@@ -14,7 +14,7 @@ import { z } from 'zod';
 import type { WorkInputRef } from './storage/control-kernel-port.js';
 import { commandInputHash } from './storage/control-store-input.js';
 import type { CoreDb } from './storage/db.js';
-import { commitInSingleFileTransaction } from './storage/receipt-table-writes.js';
+import { runSingleFileTransaction } from './storage/lifecycle-commit-p03.js';
 import type {
   SchedulerAdmissionDenialReason,
   SchedulerAdmissionStatus,
@@ -441,7 +441,7 @@ export function retryDeniedSchedulerAdmissionEntry(
   coreDb: CoreDb,
   input: RetryDeniedSchedulerAdmissionEntryInput
 ): CoreSchedulerQueueEntry {
-  return commitInSingleFileTransaction(
+  return runSingleFileTransaction(
     coreDb.sqlite,
     () => ({
       kind: 'proceed',

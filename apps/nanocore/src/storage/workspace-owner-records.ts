@@ -4,7 +4,7 @@ import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import type { WorkspaceMembershipSnapshot } from '../auth/identity-port.js';
 import { insertInitialWorkspaceRegistry } from '../workspace-sharing.js';
 import { type CoreDb, readWorkspaceLifecycle } from './db.js';
-import { commitInSingleFileTransaction } from './receipt-table-writes.js';
+import { runSingleFileTransaction } from './lifecycle-commit-p03.js';
 
 const workspaceInitializations = new WeakMap<object, Map<string, number>>();
 
@@ -111,7 +111,7 @@ export function resolvePersonalWorkspaceIdInDb(
 export function recordWorkspaceOwnerMembership(input: RecordWorkspaceOwnerMembershipInput): void {
   const now = (input.now ?? new Date()).toISOString();
 
-  commitInSingleFileTransaction(
+  runSingleFileTransaction(
     input.coreDb.sqlite,
     () => ({ kind: 'proceed' as const, evidence: null }),
     () => {},

@@ -11,7 +11,7 @@ import {
 
 import type Database from 'better-sqlite3';
 import type { CoreDb } from '../storage/db.js';
-import { commitInSingleFileTransaction } from '../storage/receipt-table-writes.js';
+import { runSingleFileTransaction } from '../storage/lifecycle-commit-p03.js';
 
 type WorkerStorageBindingDb = { readonly sqlite: Database.Database };
 
@@ -199,7 +199,7 @@ export function createWorkerStorageBinding(
     target: targetPath,
     volumeRef: opaqueRef('wsv', `${storageRef}\0${targetPath}`),
   }));
-  return commitInSingleFileTransaction(
+  return runSingleFileTransaction(
     owner.sqlite,
     () => ({
       kind: 'proceed',
@@ -406,7 +406,7 @@ export function reserveWorkerStorageAttachment(
 ): WorkerStorageBinding {
   const now = input.now ?? new Date().toISOString();
   const sandboxBindingRef = requireIdentity(input.sandboxBindingRef, 'Sandbox binding');
-  return commitInSingleFileTransaction(
+  return runSingleFileTransaction(
     owner.sqlite,
     () => {
       const binding = selectWorkerStorageBinding(owner, input);
@@ -514,7 +514,7 @@ export function admitWorkerStorageContributor(
   input: WorkerStorageSelectionInput & { readonly now?: string }
 ): WorkerStorageBinding {
   const now = input.now ?? new Date().toISOString();
-  return commitInSingleFileTransaction(
+  return runSingleFileTransaction(
     owner.sqlite,
     () => {
       const binding = requireWorkerStorageBinding(owner, input.storageRef);
@@ -592,7 +592,7 @@ export function activateWorkerStorageAttachment(
   }
 ): WorkerStorageBinding {
   const expectedSandboxRef = requireIdentity(input.sandboxBindingRef, 'Sandbox binding');
-  return commitInSingleFileTransaction(
+  return runSingleFileTransaction(
     owner.sqlite,
     () => {
       const binding = requireWorkerStorageBinding(owner, input.storageRef);
@@ -709,7 +709,7 @@ export function releaseWorkerStorageAttachment(
   if (!input.cleanupProved) {
     throw new WorkerStorageBindingError('storage_fenced', 'Worker storage cleanup is not proved.');
   }
-  return commitInSingleFileTransaction(
+  return runSingleFileTransaction(
     owner.sqlite,
     () => {
       const binding = requireWorkerStorageBinding(owner, input.storageRef);
@@ -786,7 +786,7 @@ export function markWorkerStorageAttachmentUnknown(
     readonly storageRef: string;
   }
 ): WorkerStorageBinding {
-  return commitInSingleFileTransaction(
+  return runSingleFileTransaction(
     owner.sqlite,
     () => {
       const binding = requireWorkerStorageBinding(owner, input.storageRef);
@@ -891,7 +891,7 @@ export function markWorkerStoragePurgePending(
     readonly storageRef: string;
   }
 ): WorkerStorageBinding {
-  return commitInSingleFileTransaction(
+  return runSingleFileTransaction(
     owner.sqlite,
     () => {
       const binding = requireWorkerStorageBinding(owner, input.storageRef);
@@ -1018,7 +1018,7 @@ export function settleWorkerStoragePurge(
     readonly storageRef: string;
   }
 ): WorkerStorageBinding {
-  return commitInSingleFileTransaction(
+  return runSingleFileTransaction(
     owner.sqlite,
     () => {
       const binding = requireWorkerStorageBinding(owner, input.storageRef);
