@@ -1,0 +1,541 @@
+import Database from 'better-sqlite3';
+import type { FrozenCoreWriteCommand } from './core-write-command.js';
+import {
+  type CommandFinalAck,
+  type DecisionCellRef,
+  type MultiStageDecisionPlan,
+  tryMainRevoke,
+  tryMainRevokeStagePlan,
+} from './core-write-decision-word.js';
+import type {
+  CoreWriteLostAckReconciler,
+  CoreWriteOriginalKey,
+  CoreWriteReadbackEvidence,
+  IsolatedHostRecord,
+} from './core-write-original-key.js';
+import type {
+  CoreWriteTestSeams,
+  LostReplyLiveWorkerHandle,
+  LostReplyLiveWorkerObservation,
+  PostCommitKillHandle,
+  PostCommitKillObservation,
+  ProductReadbackRequest,
+  ReattachFailureHandle,
+  ReattachFailureObservation,
+  ReattachFailureTarget,
+  SqliteExternalLockHandle,
+  SqliteExternalLockMode,
+  WorkerPauseCutpoint,
+  WorkerPauseHandle,
+  WorkerPauseObservation,
+  WorkerSeamTarget,
+} from './core-write-test-seams.js';
+import { nowMonotonicMs } from './core-write-time.js';
+
+/** Product readback delegate invoked by C1 after a host's real worker exit + reattach (W8, 01:15Z SUP-ANSWER). */
+export type ProductReadbackRouteExecutor = (input: {
+  readonly databaseKey: string;
+  readonly originalKey: CoreWriteOriginalKey;
+  readonly inputDigest: string;
+  readonly originalCommand: FrozenCoreWriteCommand | null;
+  readonly workerRealExitObserved: boolean;
+}) => Promise<CoreWriteReadbackEvidence>;
+
+/** Host observation callbacks supplied by `ControlStoreWorkerClient` to `CoreWriteC1Reconciler`. */
+export interface C1HostReconciliationHooks {
+  readonly listPossiblyDeliveredCommandIds: (hostIndex: number) => readonly string[];
+  readonly getHostIncarnation: (hostIndex: number) => string;
+  readonly isHostExited: (hostIncarnation: string) => boolean;
+  readonly awaitHostExit: (hostIncarnation: string) => Promise<void>;
+  readonly hostIndexForDatabase: (databaseKey: string) => number | undefined;
+  readonly executeProductReadback?: ProductReadbackRouteExecutor | undefined;
+}
+
+function originalKeySignature(databaseKey: string, originalKey: CoreWriteOriginalKey): string {
+  return `${databaseKey}\0${originalKey.kind}\0${originalKey.scope}\0${originalKey.key}`;
+}
+
+function ackIdentityKey(ack: CommandFinalAck): string {
+  return `${ack.hostIncarnation}\0${ack.commandId}\0${ack.operation}\0${ack.originalKey.kind}\0${ack.originalKey.scope}\0${ack.originalKey.key}`;
+}
+
+/**
+ * Main-side W8 lost-ACK reconciler owned by Lane C1 (D1-W8, 01:15Z SUP-ANSWER).
+ * - Isolates hosts immediately on lost reply or live-worker timeout (stopping conflicting posts).
+ * - Never frees business holds or claims `proved-not-committed` before observing real worker exit.
+ * - Retains original frozen commands keyed by `(databaseKey, originalKey)` so C1 routes them to
+ *   C2b's product readback query (which recomputes product digests rather than comparing `frozen.inputDigest`).
+ * - Deduplicates late valid ACKs so each settles at most once.
+ */
+export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
+  private readonly isolatedHosts = new Map<number, IsolatedHostRecord>();
+  private readonly reattachFailedHosts = new Set<number>();
+  private readonly settledLateAcks = new Set<string>();
+  private readonly retainedCommands = new Map<string, FrozenCoreWriteCommand>();
+  private productReadbackExecutor: ProductReadbackRouteExecutor | undefined;
+
+  constructor(private readonly hooks: C1HostReconciliationHooks) {
+    this.productReadbackExecutor = hooks.executeProductReadback;
+  }
+
+  /** Wires or replaces the product readback router (used when C2a/C2b worker readback queries attach). */
+  setProductReadbackExecutor(executor: ProductReadbackRouteExecutor | undefined): void {
+    this.productReadbackExecutor = executor;
+  }
+
+  /** Retains the original frozen command so C1 can route it to C2b product readback on W8 loss (01:15Z SUP-ANSWER). */
+  retainFrozenCommand(command: FrozenCoreWriteCommand): void {
+    this.retainedCommands.set(
+      originalKeySignature(command.databaseKey, command.originalKey),
+      command
+    );
+  }
+
+  /** Releases retained command reference once settled and no longer unknown. */
+  releaseRetainedCommand(databaseKey: string, originalKey: CoreWriteOriginalKey): void {
+    this.retainedCommands.delete(originalKeySignature(databaseKey, originalKey));
+  }
+
+  /** Returns whether `hostIndex` is currently isolated and must reject new conflicting posts. */
+  isHostIsolated(hostIndex: number): boolean {
+    return this.isolatedHosts.has(hostIndex) || this.reattachFailedHosts.has(hostIndex);
+  }
+
+  /** Returns whether `hostIndex` failed reattach and requires Boot recovery after process stop (F200). */
+  isReattachFailed(hostIndex: number): boolean {
+    return this.reattachFailedHosts.has(hostIndex);
+  }
+
+  /** Returns the current isolation record for `hostIndex`, if any. */
+  getIsolationRecord(hostIndex: number): IsolatedHostRecord | undefined {
+    return this.isolatedHosts.get(hostIndex);
+  }
+
+  isolateHost(hostIndex: number, _reason: string): IsolatedHostRecord {
+    const existing = this.isolatedHosts.get(hostIndex);
+    const currentIds = this.hooks.listPossiblyDeliveredCommandIds(hostIndex);
+    if (existing) {
+      const merged = Array.from(new Set([...existing.possiblyDeliveredCommandIds, ...currentIds]));
+      const updated: IsolatedHostRecord = Object.freeze({
+        ...existing,
+        possiblyDeliveredCommandIds: Object.freeze(merged),
+      });
+      this.isolatedHosts.set(hostIndex, updated);
+      return updated;
+    }
+    const record: IsolatedHostRecord = Object.freeze({
+      hostIndex,
+      hostIncarnation: this.hooks.getHostIncarnation(hostIndex),
+      isolatedAtMs: nowMonotonicMs(),
+      possiblyDeliveredCommandIds: Object.freeze([...currentIds]),
+    });
+    this.isolatedHosts.set(hostIndex, record);
+    return record;
+  }
+
+  async awaitWorkerExit(hostIncarnation: string): Promise<void> {
+    await this.hooks.awaitHostExit(hostIncarnation);
+  }
+
+  /** Marks host reattach succeeded strictly after real worker exit, lifting isolation for the new incarnation. */
+  markHostReattached(hostIndex: number, previousHostIncarnation: string): void {
+    if (!this.hooks.isHostExited(previousHostIncarnation)) {
+      throw new Error('Cannot reattach host before observing real worker exit (W8).');
+    }
+    this.isolatedHosts.delete(hostIndex);
+    this.reattachFailedHosts.delete(hostIndex);
+  }
+
+  /** Marks host reattach failed, pinning Boot-recovery state without fabricating non-commit (F200). */
+  markHostReattachFailed(hostIndex: number): void {
+    this.reattachFailedHosts.add(hostIndex);
+  }
+
+  async readbackByOriginalKey(input: {
+    readonly databaseKey: string;
+    readonly originalKey: CoreWriteOriginalKey;
+    readonly inputDigest: string;
+  }): Promise<CoreWriteReadbackEvidence> {
+    const hostIndex = this.hooks.hostIndexForDatabase(input.databaseKey);
+    if (hostIndex !== undefined) {
+      if (this.reattachFailedHosts.has(hostIndex)) {
+        return {
+          kind: 'still-unknown',
+          originalKey: input.originalKey,
+          reason: 'reattach-failed',
+        };
+      }
+      const isolated = this.isolatedHosts.get(hostIndex);
+      if (isolated && !this.hooks.isHostExited(isolated.hostIncarnation)) {
+        return {
+          kind: 'still-unknown',
+          originalKey: input.originalKey,
+          reason: 'worker-alive',
+        };
+      }
+    }
+    const originalCommand =
+      this.retainedCommands.get(originalKeySignature(input.databaseKey, input.originalKey)) ?? null;
+    if (!this.productReadbackExecutor) {
+      return {
+        kind: 'still-unknown',
+        originalKey: input.originalKey,
+        reason: 'incomplete-history',
+      };
+    }
+    const isolated = hostIndex !== undefined ? this.isolatedHosts.get(hostIndex) : undefined;
+    const workerRealExitObserved =
+      isolated === undefined ? true : this.hooks.isHostExited(isolated.hostIncarnation);
+    const evidence = await this.productReadbackExecutor({
+      databaseKey: input.databaseKey,
+      originalKey: input.originalKey,
+      inputDigest: input.inputDigest,
+      originalCommand,
+      workerRealExitObserved,
+    });
+    // W8: missing row cannot be `proved-not-committed` unless real worker exit was observed.
+    if (evidence.kind === 'proved-not-committed' && !workerRealExitObserved) {
+      return {
+        kind: 'still-unknown',
+        originalKey: input.originalKey,
+        reason: 'worker-alive',
+      };
+    }
+    return evidence;
+  }
+
+  settleLateAckOnce(ack: CommandFinalAck): boolean {
+    const key = ackIdentityKey(ack);
+    if (this.settledLateAcks.has(key)) {
+      return false;
+    }
+    this.settledLateAcks.add(key);
+    return true;
+  }
+
+  clear(): void {
+    this.isolatedHosts.clear();
+    this.reattachFailedHosts.clear();
+    this.settledLateAcks.clear();
+    this.retainedCommands.clear();
+  }
+}
+
+/**
+ * Main-thread connectionId -> active decision cells registry (A1, D1-W5, D1-W7).
+ * C1 registers each Host-authority command's decision cell before posting; C3 calls `revokeConnectionCommands`
+ * synchronously on transport session revocation to race W4 for every undecided command.
+ */
+export class CoreWriteC1ConnectionRegistry {
+  private readonly byConnection = new Map<string, Set<DecisionCellRef | MultiStageDecisionPlan>>();
+
+  register(connectionId: string, cell: DecisionCellRef | MultiStageDecisionPlan): () => void {
+    let set = this.byConnection.get(connectionId);
+    if (!set) {
+      set = new Set();
+      this.byConnection.set(connectionId, set);
+    }
+    set.add(cell);
+    let disposed = false;
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      const current = this.byConnection.get(connectionId);
+      if (!current) return;
+      current.delete(cell);
+      if (current.size === 0) this.byConnection.delete(connectionId);
+    };
+  }
+
+  revoke(connectionId: string): number {
+    const set = this.byConnection.get(connectionId);
+    if (!set || set.size === 0) return 0;
+    let revokedCount = 0;
+    for (const target of set) {
+      if ('stages' in target) {
+        const res = tryMainRevokeStagePlan(target);
+        if (res.revokedStages.length > 0) revokedCount += 1;
+      } else {
+        const res = tryMainRevoke(target);
+        if (res.revoked) revokedCount += 1;
+      }
+    }
+    return revokedCount;
+  }
+
+  activeCount(connectionId: string): number {
+    return this.byConnection.get(connectionId)?.size ?? 0;
+  }
+
+  clear(): void {
+    this.byConnection.clear();
+  }
+}
+
+/** Worker-side control dispatch hooks wired by `ControlStoreWorkerClient` for C2a/C2b test seams. */
+export interface C1WorkerTestSeamDispatch {
+  readonly sendPauseArm?: (
+    armId: string,
+    cutpoint: WorkerPauseCutpoint,
+    target?: WorkerSeamTarget
+  ) => void;
+  readonly sendPauseRelease?: (armId: string) => void;
+  readonly sendPauseDisarm?: (armId: string) => void;
+  readonly sendKillArm?: (armId: string, target: WorkerSeamTarget) => void;
+  readonly sendKillDisarm?: (armId: string) => void;
+  readonly sendDropReplyArm?: (armId: string, target: WorkerSeamTarget) => void;
+  readonly sendDropReplyDeliver?: (armId: string) => void;
+  readonly sendDropReplyDisarm?: (armId: string) => void;
+}
+
+interface ArmedReattachFault {
+  readonly target: ReattachFailureTarget | undefined;
+  readonly deferred: PromiseWithResolvers<ReattachFailureObservation>;
+  disarmed: boolean;
+}
+
+/**
+ * Live `CoreWriteTestSeams` controller bound by Lane C1 to `ControlStoreWorkerClient` (C0 R1/R2).
+ * Directly executes all C1-owned seams (`observeAck`, `holdSqliteLock`, `seedNextCommandId`,
+ * `armFailNextReattach`, `readbackByOriginalKey`) and bridges C2-owned worker seams over the client's
+ * worker control channel.
+ */
+export class CoreWriteC1TestSeamController implements CoreWriteTestSeams {
+  private readonly ackListeners = new Set<(ack: CommandFinalAck) => void>();
+  private readonly pauseWaiters = new Map<string, PromiseWithResolvers<WorkerPauseObservation>>();
+  private readonly killWaiters = new Map<string, PromiseWithResolvers<PostCommitKillObservation>>();
+  private readonly dropReplyWaiters = new Map<
+    string,
+    PromiseWithResolvers<LostReplyLiveWorkerObservation>
+  >();
+  private readonly activeSqliteLocks = new Set<SqliteExternalLockHandle>();
+  private armedReattachFaults: ArmedReattachFault[] = [];
+  private seededCommandId: number | null = null;
+  private armCounter = 0;
+
+  constructor(
+    private readonly reconciler: CoreWriteC1Reconciler,
+    private readonly workerDispatch: C1WorkerTestSeamDispatch = {}
+  ) {}
+
+  /** Consumes an armed command-id seed if present; returns `null` to use sequential allocation. */
+  consumeSeededCommandId(): number | null {
+    const value = this.seededCommandId;
+    this.seededCommandId = null;
+    return value;
+  }
+
+  /** Emits a correlated `CommandFinalAck` to all registered observers without altering settlement. */
+  emitAck(ack: CommandFinalAck): void {
+    for (const listener of this.ackListeners) {
+      try {
+        listener(ack);
+      } catch {
+        // Test observer failure must never corrupt Main settlement.
+      }
+    }
+  }
+
+  /** Delivers a worker pause observation arriving over the private control channel (C2 -> C1). */
+  notifyWorkerPaused(armId: string, observation: WorkerPauseObservation): void {
+    this.pauseWaiters.get(armId)?.resolve(observation);
+  }
+
+  /** Delivers a post-COMMIT worker kill observation arriving over the private control channel (C2 -> C1). */
+  notifyWorkerKilled(armId: string, observation: PostCommitKillObservation): void {
+    const waiter = this.killWaiters.get(armId);
+    if (!waiter) return;
+    this.killWaiters.delete(armId);
+    waiter.resolve(observation);
+  }
+
+  /** Delivers a lost-reply-live-worker observation arriving over the private control channel (C2 -> C1). */
+  notifyReplyDropped(armId: string, observation: LostReplyLiveWorkerObservation): void {
+    this.dropReplyWaiters.get(armId)?.resolve(observation);
+  }
+
+  /**
+   * Checks whether an armed `armFailNextReattach` fault matches `(hostIndex, databaseKey)` and consumes it.
+   * Returns the failure reason when armed, or `null` when normal reattach should proceed.
+   */
+  consumeReattachFailure(input: {
+    readonly hostIndex: 0 | 1 | 2 | 3 | 4;
+    readonly failedHostIncarnation: string;
+    readonly databaseKey: string;
+  }): string | null {
+    const index = this.armedReattachFaults.findIndex((fault) => {
+      if (fault.disarmed) return false;
+      if (fault.target?.hostIndex !== undefined && fault.target.hostIndex !== input.hostIndex) {
+        return false;
+      }
+      if (
+        fault.target?.databaseKey !== undefined &&
+        fault.target.databaseKey !== input.databaseKey
+      ) {
+        return false;
+      }
+      return true;
+    });
+    if (index === -1) return null;
+    const [fault] = this.armedReattachFaults.splice(index, 1);
+    const reason = fault!.target?.reason ?? 'injected-reattach-failure';
+    fault!.deferred.resolve({
+      hostIndex: input.hostIndex,
+      failedHostIncarnation: input.failedHostIncarnation,
+      databaseKey: input.databaseKey,
+      failedAtMs: nowMonotonicMs(),
+      reason,
+    });
+    return reason;
+  }
+
+  pauseWorkerAt(cutpoint: WorkerPauseCutpoint, target?: WorkerSeamTarget): WorkerPauseHandle {
+    const armId = `pause-${++this.armCounter}`;
+    const deferred = Promise.withResolvers<WorkerPauseObservation>();
+    this.pauseWaiters.set(armId, deferred);
+    this.workerDispatch.sendPauseArm?.(armId, cutpoint, target);
+    let closed = false;
+    return {
+      reached: deferred.promise,
+      release: () => {
+        if (closed) return;
+        closed = true;
+        this.pauseWaiters.delete(armId);
+        this.workerDispatch.sendPauseRelease?.(armId);
+      },
+      disarm: () => {
+        if (closed) return;
+        closed = true;
+        this.pauseWaiters.delete(armId);
+        this.workerDispatch.sendPauseDisarm?.(armId);
+      },
+    };
+  }
+
+  observeAck(listener: (ack: CommandFinalAck) => void): () => void {
+    this.ackListeners.add(listener);
+    let disposed = false;
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      this.ackListeners.delete(listener);
+    };
+  }
+
+  armKillAfterCommitBeforeReply(target: WorkerSeamTarget): PostCommitKillHandle {
+    const armId = `kill-${++this.armCounter}`;
+    const deferred = Promise.withResolvers<PostCommitKillObservation>();
+    this.killWaiters.set(armId, deferred);
+    this.workerDispatch.sendKillArm?.(armId, target);
+    let disarmed = false;
+    return {
+      killed: deferred.promise,
+      disarm: () => {
+        if (disarmed) return;
+        disarmed = true;
+        this.killWaiters.delete(armId);
+        this.workerDispatch.sendKillDisarm?.(armId);
+      },
+    };
+  }
+
+  async holdSqliteLock(
+    dbPath: string,
+    mode: SqliteExternalLockMode = 'immediate'
+  ): Promise<SqliteExternalLockHandle> {
+    const sqlite = new Database(dbPath);
+    try {
+      sqlite.exec(mode === 'exclusive' ? 'BEGIN EXCLUSIVE' : 'BEGIN IMMEDIATE');
+    } catch (error) {
+      sqlite.close();
+      throw error;
+    }
+    let released = false;
+    const handle: SqliteExternalLockHandle = {
+      dbPath,
+      mode,
+      release: () => {
+        if (released) return;
+        released = true;
+        this.activeSqliteLocks.delete(handle);
+        try {
+          if (sqlite.inTransaction) sqlite.exec('ROLLBACK');
+        } finally {
+          if (sqlite.open) sqlite.close();
+        }
+      },
+    };
+    this.activeSqliteLocks.add(handle);
+    return handle;
+  }
+
+  seedNextCommandId(nextId: number | bigint): () => void {
+    const numeric = typeof nextId === 'bigint' ? Number(nextId) : nextId;
+    if (!Number.isSafeInteger(numeric) || numeric < 0) {
+      throw new RangeError(
+        `Command id seed must be a non-negative safe integer (received ${String(nextId)}).`
+      );
+    }
+    this.seededCommandId = numeric;
+    let disposed = false;
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      if (this.seededCommandId === numeric) {
+        this.seededCommandId = null;
+      }
+    };
+  }
+
+  armDropReplyKeepWorkerAlive(target: WorkerSeamTarget): LostReplyLiveWorkerHandle {
+    const armId = `drop-reply-${++this.armCounter}`;
+    const deferred = Promise.withResolvers<LostReplyLiveWorkerObservation>();
+    this.dropReplyWaiters.set(armId, deferred);
+    this.workerDispatch.sendDropReplyArm?.(armId, target);
+    let disarmed = false;
+    return {
+      dropped: deferred.promise,
+      deliverLateReply: () => {
+        if (disarmed) return;
+        this.workerDispatch.sendDropReplyDeliver?.(armId);
+      },
+      disarm: () => {
+        if (disarmed) return;
+        disarmed = true;
+        this.dropReplyWaiters.delete(armId);
+        this.workerDispatch.sendDropReplyDisarm?.(armId);
+      },
+    };
+  }
+
+  armFailNextReattach(target?: ReattachFailureTarget): ReattachFailureHandle {
+    const entry: ArmedReattachFault = {
+      target,
+      deferred: Promise.withResolvers<ReattachFailureObservation>(),
+      disarmed: false,
+    };
+    this.armedReattachFaults.push(entry);
+    return {
+      failed: entry.deferred.promise,
+      disarm: () => {
+        entry.disarmed = true;
+        this.armedReattachFaults = this.armedReattachFaults.filter((item) => item !== entry);
+      },
+    };
+  }
+
+  readbackByOriginalKey(request: ProductReadbackRequest): Promise<CoreWriteReadbackEvidence> {
+    return this.reconciler.readbackByOriginalKey(request);
+  }
+
+  /** Releases all active external SQLite locks and resets test-seam state during client shutdown. */
+  dispose(): void {
+    for (const lock of [...this.activeSqliteLocks]) lock.release();
+    this.ackListeners.clear();
+    this.pauseWaiters.clear();
+    this.killWaiters.clear();
+    this.dropReplyWaiters.clear();
+    this.armedReattachFaults = [];
+    this.seededCommandId = null;
+  }
+}
