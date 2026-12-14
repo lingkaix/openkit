@@ -909,7 +909,7 @@ it('D22 B07 W8 the posted handoff completion remains recoverable after the write
   }
 }, 20000);
 
-it('D23 B11 W8 matching coordinates without the retained Sync digest cannot prove commitment', async () => {
+it('D23 B11 W8 a committed Sync receipt survives cursor loss; coordinates alone are insufficient', async () => {
   const f = await transport();
   f.authority.bindPublicationBarrier!(f.storage.v2!.publicationBarrier);
   const peer = await f.connectPeer();
@@ -940,19 +940,32 @@ it('D23 B11 W8 matching coordinates without the retained Sync digest cannot prov
     await vi.waitFor(() => expect(wire.writer(originalKey.key).threadId).toBe(-1));
     await waitForRestart();
     const read = () =>
-      executeProductReadback(opening(f.core), {
+      getControlStoreWorkerClient().reconciler.readbackByOriginalKey({
+        databaseKey,
         originalKey,
         inputDigest: post!.inputDigest,
-        frozenCommand: post!.command,
-        writerRealEndObserved: true,
       });
-    expect(read().kind).toBe('committed');
+    const committed = { kind: 'committed', originalKey, inputDigest: post!.inputDigest };
+    expect(await read()).toMatchObject(committed);
     expect(
       f.core.sqlite
         .prepare('UPDATE host_desired_revisions SET last_sync_digest=NULL WHERE target_id=?')
         .run(targetId).changes
     ).toBe(1);
-    expect(read().kind).toBe('still-unknown');
+    // SUP-W1-READBACK-1214: the cursor is a projection, not the deciding receipt.
+    expect.soft(await read()).toMatchObject(committed);
+    expect(
+      f.core.sqlite
+        .prepare(
+          "DELETE FROM idempotency_requests WHERE command_name='core-write.receipt' AND request_id=? AND input_hash=?"
+        )
+        .run(originalKey.key, post!.inputDigest).changes
+    ).toBe(1);
+    expect(await read()).toMatchObject({
+      kind: 'still-unknown',
+      reason: 'decided-without-receipt',
+      originalKey,
+    });
   } finally {
     kill.disarm();
     await result;

@@ -23,8 +23,8 @@ import { schedulerFixtureInput as fixtureSchedulerInput } from '../test-support/
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { CONTROL_WORKER_VERSION } from './control-store-worker-protocol.js';
-import { freezeCoreWriteCommand } from './core-write-command.js';
-import { isFrozenPayloadRetained } from './core-write-test-points.js';
+import type { CommandFinalAck } from './core-write-decision-word.js';
+import { armFrozenPayloadRetention, isFrozenPayloadRetained } from './core-write-test-points.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { host, targetId } from './core-write-witness-host.fixture.js';
 import {
@@ -173,26 +173,31 @@ it('D4 overlapping conflicting submissions keep the committed command digest', a
 
 it('D5 direct journal releases confirmed commands while the database stays open', async () => {
   const { f, client } = await setup();
-  async function one(key: string) {
-    const { input, options } = f.admission(key);
-    await whilePayloadIsLive(f, key, () => client.coreJournal(f.database, input, options));
-    expect(f.object(key)?.want).toBe('run');
-    return options.originalKey;
-  }
-  const keys = [];
-  for (let i = 0; i < 8; i++) keys.push(await one('retention-' + i));
-  const witness = new WeakRef({});
-  await delay(0);
-  const session = new Session();
-  session.connect();
+  const disarm = armFrozenPayloadRetention();
   try {
-    await session.post('HeapProfiler.collectGarbage');
+    async function one(key: string) {
+      const { input, options } = f.admission(key);
+      await whilePayloadIsLive(f, key, () => client.coreJournal(f.database, input, options));
+      expect(f.object(key)?.want).toBe('run');
+      return options.originalKey;
+    }
+    const keys = [];
+    for (let i = 0; i < 8; i++) keys.push(await one('retention-' + i));
+    const witness = new WeakRef({});
+    await delay(0);
+    const session = new Session();
+    session.connect();
+    try {
+      await session.post('HeapProfiler.collectGarbage');
+    } finally {
+      session.disconnect();
+    }
+    expect(witness.deref()).toBeUndefined();
+    expect(keys.filter(isFrozenPayloadRetained)).toHaveLength(0);
+    expect(client.getOpeningRef(f.database)).toBeDefined();
   } finally {
-    session.disconnect();
+    disarm();
   }
-  expect(witness.deref()).toBeUndefined();
-  expect(keys.filter(isFrozenPayloadRetained)).toHaveLength(0);
-  expect(client.getOpeningRef(f.database)).toBeDefined();
 }, 15000);
 
 it('D6 after restart recover Native close with the original posted command digest', async () => {
@@ -512,7 +517,7 @@ it('D15 a stored run is not evidence for an undecided advance to absent', async 
 }, 15000);
 
 it('D16 a durable audit-only ACK cannot enter the success variant that guarantees a product write', async () => {
-  const { owner, client, f } = await setup();
+  const { h, client, f } = await setup();
   const now = new Date();
   const bootId = randomUUID();
   const input = prepareAuditEvent({
@@ -535,24 +540,33 @@ it('D16 a durable audit-only ACK cannot enter the success variant that guarantee
       deadlineForcedExit: false,
     },
   });
-  const command = freezeCoreWriteCommand({
-    family: 'audit-and-auth',
-    operation: 'boot-audit',
-    commandId: 999001,
-    owner,
-    deadline: deadlineFromTimeoutMs(5000),
-    originalKey: { kind: 'receipt', scope: f.database, key: input.id },
-    payload: { operation: 'boot-audit' as const, database: f.database, input },
-  });
-  const result = await client.submitWrite(command);
-  if (!result.ok) throw new Error('Audit not accepted');
-  expect(result.ack).toMatchObject({
-    decisionState: 'COMMITTED',
-    productWritten: false,
-    auditWritten: true,
-  });
-  // CoreWriteSubmitResult narrows productWritten to true in its committed variant.
-  expect(result.writeDisposition).not.toBe('committed');
+  const originalKey = { kind: 'receipt' as const, scope: f.database, key: input.id };
+  const acks: CommandFinalAck[] = [];
+  const stop = arm((s) =>
+    s.observeAck((ack) => {
+      if (ack.originalKey.key === input.id) acks.push(ack);
+    })
+  );
+  try {
+    const result = await client.coreBootAudit(h.core, input, {
+      originalKey,
+      deadline: deadlineFromTimeoutMs(5000),
+    });
+    expect(acks).toHaveLength(1);
+    expect(acks[0]).toMatchObject({
+      decisionState: 'COMMITTED',
+      productWritten: false,
+      auditWritten: true,
+    });
+    expect(result).toMatchObject({
+      disposition: 'audit-only-committed',
+      productWritten: false,
+      auditWritten: true,
+    });
+    expect(result.disposition).not.toBe('product-committed');
+  } finally {
+    stop();
+  }
 });
 
 it('D17 a caller cannot extend a backup deadline after the wait starts', async () => {

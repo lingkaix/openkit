@@ -799,14 +799,22 @@ it('RA09 a maintenance-pruned acknowledged SQL write is not proof of non-commit'
   }
 });
 
-it('RA22 a withheld ACK cannot be reconciled while the original attempt is still pending', async () => {
+it('RA22 a committed receipt answers readback while the original caller still needs its own ACK', async () => {
   const { f, client } = await setup();
   const wire = f.observePosts();
   const id = 'before-deadline';
   const loss = arm((s) => s.armDropReplyKeepWorkerAlive(f.target(id)));
+  const acks: number[] = [];
+  const stop = arm((s) =>
+    s.observeAck((ack) => {
+      if (ack.originalKey.key === id) acks.push(ack.commandId);
+    })
+  );
+  let delivered = false;
   const pending = f.submit(id, undefined, 10000);
   try {
-    await within(loss.dropped);
+    const dropped = await within(loss.dropped);
+    expect(await Promise.race([pending, delay(20, 'waiting')])).toBe('waiting');
     expect(wire.posted(id)).toHaveLength(1);
     const evidence = await client.reconciler.readbackByOriginalKey({
       databaseKey: f.database,
@@ -814,11 +822,27 @@ it('RA22 a withheld ACK cannot be reconciled while the original attempt is still
       inputDigest: wire.posted(id)[0]!.inputDigest,
     });
     expect(wire.writer(id).threadId).toBeGreaterThan(0);
-    expect(evidence.kind).toBe('still-unknown');
-  } finally {
+    // SUP-W1-READBACK-1214. A receipt proves the commit but cannot settle this caller.
+    expect.soft(evidence).toMatchObject({
+      kind: 'committed',
+      originalKey: dropped.originalKey,
+      inputDigest: wire.posted(id)[0]!.inputDigest,
+    });
+    expect(await Promise.race([pending, delay(20, 'waiting')])).toBe('waiting');
+    expect(acks).toEqual([]);
     loss.deliverLateReply();
-    await within(pending);
+    delivered = true;
+    expect(await within(pending)).toMatchObject({
+      ok: true,
+      value: { disposition: 'product-committed', productWritten: true },
+    });
+    expect(acks).toEqual([dropped.commandId]);
+    expect(wire.posted(id)).toHaveLength(1);
+  } finally {
+    if (!delivered) loss.deliverLateReply();
+    stop();
     loss.disarm();
+    await within(pending);
   }
 }, 15000);
 
@@ -857,7 +881,7 @@ it('receipt/readback matrix uses the original attempt, receipt and connection te
   try {
     await within(drop.dropped);
     expect(f.object(saved)?.want).toBe('run');
-    await check(saved, true, pending);
+    await check(saved, true, committed);
   } finally {
     drop.deliverLateReply();
     await within(write);

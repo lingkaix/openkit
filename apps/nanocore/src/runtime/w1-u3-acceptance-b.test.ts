@@ -33,6 +33,7 @@ import {
   observeCoreWriteEntry,
   readCoreWriteWorkerCounters,
 } from '../storage/core-write-test-points.js';
+import type { PostCommitKillHandle } from '../storage/core-write-test-seams.js';
 import {
   host,
   inventory,
@@ -532,29 +533,41 @@ it('RB26 WB5 lost Turn allocation ACK must query W8 with the deciding input dige
 
     const { events } = observeEntries();
     let id: string | undefined;
+    let loss: PostCommitKillHandle | undefined;
     const spy = vi.spyOn(client, 'coreJournal').mockImplementation(async (...args) => {
       const input = args[1];
-      const ack = await publishCore(...args);
       if (
         !id &&
         input.kind === 'host-desired-objects' &&
         input.mutation.kind === 'admit-sandbox-allocation'
       ) {
         id = input.mutation.spec.incarnationId;
-        throw new Error('lost allocation ACK');
+        loss = arm((s) =>
+          s.armKillAfterCommitBeforeReply({
+            databaseKey: args[0],
+            operation: 'core-journal',
+            originalKey: args[2]?.originalKey,
+          })
+        );
       }
-      return ack;
+      return publishCore(...args);
     });
     try {
       await observe(native.admitTurn(first.entry, { ...first, candidateLaunchId: first.launchId }));
       expect(id).toBeDefined();
+      if (!loss) throw new Error('no allocation was submitted');
+      const ended = await within(loss.killed);
+      expect(ended.originalKey.key).toBe(id);
+      await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
       const write = events.find((e) => e.kind === 'post' && e.originalKey.key === id);
       expect(write).toBeDefined();
-      const recovery = events.find((e) => e.kind === 'readback' && e.originalKey.key === id);
-      expect(recovery).toBeDefined();
+      const reads = events.filter((e) => e.kind === 'readback' && e.originalKey.key === id);
+      expect(reads).toHaveLength(1);
+      const [recovery] = reads;
       expect(recovery?.originalKey).toEqual(write!.originalKey);
       expect(recovery?.inputDigest).toEqual(write!.inputDigest);
     } finally {
+      loss?.disarm();
       spy.mockRestore();
     }
   } finally {
@@ -779,3 +792,19 @@ it('RB30 WB5 loss of a committed withdrawal receipt does not prove non-commit', 
     await pending;
   }
 }, 20000);
+
+it('RB23 WB5 an existing Run under a different admission digest cannot prove a Turn allocation', async () => {
+  const { f, spec, sandboxId, step } = await allocationRequest();
+  const wire = journal(f).observePosts();
+  await f.exchange.upsertDesiredObject(
+    targetId,
+    { kind: 'sandbox', id: sandboxId, want: 'run', spec },
+    { stopMode: 'idle' }
+  );
+  expect(wire.posted(sandboxId)).toHaveLength(1);
+  const [original] = wire.posted(sandboxId);
+  expect(original!.command).toMatchObject({ input: { mutation: { kind: 'upsert' } } });
+  expect(step()).toMatchObject({ state: 'intent' });
+  const result = await observe(f.dispatch.admitSandboxAllocation!({ spec }));
+  expect(result.ok).toBe(false);
+});

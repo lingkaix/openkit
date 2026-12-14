@@ -15,9 +15,8 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import { type CoreWriteOwnerRef, freezeCoreWriteCommand } from './core-write-command.js';
 import type { OpeningGeneration } from './core-write-lifecycle.js';
-import { observeCoreWriteEntry } from './core-write-test-points.js';
+import { type CoreWriteEntryObservation, observeCoreWriteEntry } from './core-write-test-points.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { host, targetId } from './core-write-witness-host.fixture.js';
 import {
@@ -25,6 +24,7 @@ import {
   arm,
   journal,
   observe,
+  watchDecision,
   within,
 } from './core-write-witness-journal.fixture.js';
 import { openCoreDb } from './db.js';
@@ -132,7 +132,7 @@ it('DA06 revoking close before entry cannot retire the live opening', async () =
   });
 });
 
-function auditCommand(owner: CoreWriteOwnerRef) {
+function auditCommand({ h, f, client }: Awaited<ReturnType<typeof setup>>) {
   const bootId = randomUUID();
   const now = new Date();
   const input = prepareAuditEvent({
@@ -155,31 +155,42 @@ function auditCommand(owner: CoreWriteOwnerRef) {
       deadlineForcedExit: false,
     },
   });
-  return freezeCoreWriteCommand({
-    family: 'audit-and-auth',
-    operation: 'boot-audit',
-    commandId: 999001,
-    owner,
-    deadline: deadlineFromTimeoutMs(5000),
-    originalKey: { kind: 'receipt', scope: owner.databaseKey, key: input.id },
-    payload: { operation: 'boot-audit' as const, database: owner.databaseKey, input },
+  const originalKey = { kind: 'receipt' as const, scope: f.database, key: input.id };
+  const { events, stop } = observeAudit(input.id);
+  return {
+    databaseKey: f.database,
+    originalKey,
+    operation: 'boot-audit' as const,
+    send: () =>
+      observe(
+        client.coreBootAudit(h.core, input, { originalKey, deadline: deadlineFromTimeoutMs(5000) })
+      ),
+    events,
+    stop,
+    digest: () => {
+      const post = events.filter((e) => e.kind === 'post');
+      expect(post).toHaveLength(1);
+      const inputDigest = post[0]!.inputDigest;
+      expect
+        .soft(events.filter((e) => e.kind === 'readback'))
+        .toMatchObject([{ databaseKey: f.database, originalKey, inputDigest }]);
+      return inputDigest;
+    },
+  };
+}
+
+function observeAudit(id: string) {
+  const events: CoreWriteEntryObservation[] = [];
+  const stop = observeCoreWriteEntry((e) => {
+    if (e.originalKey.key === id) events.push(e);
   });
+  return { events, stop };
 }
 
 it('DA07 losing just the final ACK cannot turn Audit-only into a product write', async () => {
-  const { client, owner } = await setup();
-  const cmd = auditCommand(owner);
+  const cmd = auditCommand(await setup());
   const emit = Worker.prototype.emit;
   let removed = 0;
-  let attemptId: number | undefined;
-  const stop = observeCoreWriteEntry((event) => {
-    if (
-      event.kind === 'post' &&
-      event.operation === 'boot-audit' &&
-      event.originalKey.key === cmd.originalKey.key
-    )
-      attemptId = event.attemptId;
-  });
   const fault = vi.spyOn(Worker.prototype, 'emit').mockImplementation(function (
     this: Worker,
     event,
@@ -190,6 +201,8 @@ it('DA07 losing just the final ACK cannot turn Audit-only into a product write',
       reply?: { id?: number };
       ack?: { productWritten: boolean; auditWritten: boolean };
     };
+    const post = cmd.events.find((e) => e.kind === 'post' && e.operation === 'boot-audit');
+    const attemptId = post?.kind === 'post' ? post.attemptId : undefined;
     if (
       event === 'message' &&
       message?.kind === 'core-write-reply' &&
@@ -204,15 +217,16 @@ it('DA07 losing just the final ACK cannot turn Audit-only into a product write',
     return Reflect.apply(emit, this, [event, ...args]);
   });
   try {
-    const result = await client.submitWrite(cmd);
-    expect(attemptId).toBeDefined();
+    const result = await cmd.send();
     expect(removed).toBe(1);
-    expect({ ok: result.ok, product: result.ack?.productWritten }).not.toEqual({
+    cmd.digest();
+    expect({ ok: result.ok, product: result.ok && result.value.productWritten }).not.toEqual({
       ok: true,
       product: true,
     });
+    expect(result).toMatchObject({ ok: false, error: { commit: 'unknown' } });
   } finally {
-    stop();
+    cmd.stop();
     fault.mockRestore();
   }
 });
@@ -345,8 +359,9 @@ it('DA11 a fresh writer lifetime cannot reuse an unrelated SQL receipt from the 
 });
 
 it('DA12 a committed boot audit with lost reply cannot read back as proved absent', async () => {
-  const { client, owner, h } = await setup();
-  const cmd = auditCommand(owner);
+  const context = await setup();
+  const { client, h } = context;
+  const cmd = auditCommand(context);
   const kill = arm((s) =>
     s.armKillAfterCommitBeforeReply({
       databaseKey: cmd.databaseKey,
@@ -355,9 +370,10 @@ it('DA12 a committed boot audit with lost reply cannot read back as proved absen
     })
   );
   try {
-    const pending = client.submitWrite(cmd);
+    const pending = cmd.send();
     const ended = await within(kill.killed);
-    expect(await pending).toMatchObject({ ok: false, outcome: { outcomeClass: 'unknown' } });
+    expect(await pending).toMatchObject({ ok: false, error: { commit: 'unknown' } });
+    const inputDigest = cmd.digest();
     await client.reconciler.awaitWorkerExit(ended.hostIncarnation);
     await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
       timeout: 5000,
@@ -370,10 +386,11 @@ it('DA12 a committed boot audit with lost reply cannot read back as proved absen
     const read = await client.reconciler.readbackByOriginalKey({
       databaseKey: cmd.databaseKey,
       originalKey: cmd.originalKey,
-      inputDigest: cmd.inputDigest,
+      inputDigest,
     });
     expect(read.kind).not.toBe('proved-not-committed');
   } finally {
+    cmd.stop();
     kill.disarm();
   }
 });
@@ -629,7 +646,7 @@ it('DA19 one writer exit is not proof that its replacement has ended', async () 
   }
 });
 
-it('DA20 the receipt owner prunes acknowledged SQL writes after the replay window', async () => {
+async function pruneAcknowledgedSqlWrite() {
   const { client, f, h } = await setup();
   const probe = await client.write(
     f.database,
@@ -644,6 +661,14 @@ it('DA20 the receipt owner prunes acknowledged SQL writes after the replay windo
     WHERE command_name='core-write.receipt' AND request_id='expired-sql'`)
       .pluck()
       .get();
+  // The first subsequent owner transaction carries the pending ACK.
+  expect(
+    (
+      await client.write(f.database, [
+        { mode: 'run', sql: 'INSERT INTO prune_probe VALUES (1)', parameters: [] },
+      ])
+    ).disposition
+  ).toBe('committed');
   expect(typeof read()).toBe('string');
   // Simulate the end of the replay window before the regular receipt maintenance command.
   h.core.sqlite
@@ -658,7 +683,50 @@ it('DA20 the receipt owner prunes acknowledged SQL writes after the replay windo
     referenceTime: new Date().toISOString(),
   });
   expect(read()).toBeUndefined();
+  return { f, h };
+}
+
+it('DA20 the receipt owner prunes acknowledged SQL writes after the replay window', async () => {
+  await pruneAcknowledgedSqlWrite();
 });
+
+it('an older prune horizon does not hide an OPEN attempt or its later rollback', async () => {
+  const { f, h } = await pruneAcknowledgedSqlWrite();
+  const horizon = h.core.sqlite
+    .prepare('SELECT pruned_through_ms FROM receipt_prune_horizon WHERE prune_generation>0')
+    .pluck()
+    .get();
+  expect(horizon).toBeGreaterThan(0);
+  await vi.waitFor(() => expect(Date.now()).toBeGreaterThan(Number(horizon)));
+  const id = 'after-pruning';
+  const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target(id)));
+  const verify = watchDecision(f.database, 'core-journal');
+  const wire = f.observePosts();
+  const caller = new AbortController();
+  const pending = f.submit(id, caller.signal, 12000);
+  try {
+    const reached = await within(pause.reached);
+    expect(reached.decisionWord.state).toBe('OPEN');
+    expect(wire.posted(id)).toHaveLength(1);
+    expect
+      .soft(await wire.readback(id))
+      .toMatchObject({ kind: 'still-unknown', reason: 'attempt-running' });
+    caller.abort();
+    pause.release();
+    expect((await within(pending)).ok).toBe(false);
+    await verify(reached.commandId);
+    expect(f.object(id)).toBeNull();
+    expect(await wire.readback(id)).toMatchObject({
+      kind: 'proved-not-committed',
+      historyComplete: true,
+    });
+  } finally {
+    caller.abort();
+    pause.release();
+    pause.disarm();
+    await pending;
+  }
+}, 15000);
 
 it('DA21 Vault admission cannot invoke caller code after entry', async () => {
   const { client, h } = await setup();
