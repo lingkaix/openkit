@@ -933,6 +933,7 @@ impl EpochMemberMonitor {
     }
 
     /// Joins the existing fence before a completed local effect can publish its result.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn check_liveness(&mut self) -> Result<(), EpochFault> {
         // The monitor publishes the fence before it can finish cleanup and send the fault.
         if self.member_failure_signal.is_failed()
@@ -1786,6 +1787,7 @@ impl EpochCoordinator {
         ))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn commit_readiness_check(
         &mut self,
         output: ReadinessCheckOutput,
@@ -3509,6 +3511,7 @@ impl EpochCoordinator {
     /// # Errors
     ///
     /// Returns the winning member fault after export-before-fence and sibling reap.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn check_member_liveness(&mut self) -> Result<(), EpochFault> {
         self.monitor.check_liveness()
     }

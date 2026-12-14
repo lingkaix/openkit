@@ -36,10 +36,12 @@ pub(crate) use docker_ingress::DockerIngress;
 pub(crate) use environment_provider::{AbsenceProof, Absent, EnvironmentProvider, ProviderInventory};
 #[cfg(test)]
 pub(crate) use fixtures::{
-    KeepAbsent, KeepPresent, LifecycleEffectError, LifecycleEffectOutput, Present, VaultHoldGuard,
-    dormant_provider_create, dormant_provider_import, hold_session_vault, storage_driver_config,
-    tests,
+    KeepAbsent, KeepPresent, LifecycleEffectError, LifecycleEffectOutput, Present,
+    dormant_provider_create, dormant_provider_import, storage_driver_config, tests,
 };
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use fixtures::{VaultHoldGuard, hold_session_vault};
 
 pub(crate) use epoch_coordinator::{EpochCoordinator, EpochPlan};
 #[cfg(test)]

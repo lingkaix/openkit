@@ -1439,11 +1439,6 @@ impl AttemptRuntime {
         done_rx
     }
 
-    /// Registers an attempt child (`register_child(Key, Child) -> JoinTicket`).
-    pub fn register_child(&self, key: &AttemptKey, child: ChildResource) -> Option<JoinTicket> {
-        self.register_child_internal(key, child, false)
-    }
-
     fn register_child_for_entry(
         key: &AttemptKey,
         entry: Arc<SharedAttemptEntry>,
@@ -1471,23 +1466,6 @@ impl AttemptRuntime {
         })
     }
 
-    fn register_child_internal(
-        &self,
-        key: &AttemptKey,
-        child: ChildResource,
-        auto_reaped: bool,
-    ) -> Option<JoinTicket> {
-        let entry = {
-            let active = self
-                .inner
-                .active
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            Arc::clone(active.get(key)?)
-        };
-        Self::register_child_for_entry(key, entry, child, auto_reaped)
-    }
-
     fn adopt_standing_for_entry(
         &self,
         entry: &SharedAttemptEntry,
@@ -1510,27 +1488,6 @@ impl AttemptRuntime {
             .or_default()
             .push(service);
         Ok(())
-    }
-
-    /// Registers a standing service under an incarnation so it is not treated as an attempt child (Delta 1 D3).
-    pub fn adopt_standing(
-        &self,
-        key: &AttemptKey,
-        service: StandingServiceRecord,
-    ) -> Result<(), String> {
-        let entry = {
-            let active = self
-                .inner
-                .active
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            Arc::clone(
-                active
-                    .get(key)
-                    .ok_or_else(|| format!("attempt {:?} is not active", key.attempt_id))?,
-            )
-        };
-        self.adopt_standing_for_entry(&entry, service)
     }
 
     /// Completes off-loop reaper verification for a panicked attempt once the reaper has proved
@@ -1604,20 +1561,6 @@ impl AttemptRuntime {
             runtime.prune_if_emitted(&key_clone);
         }));
         Some(caller_ticket)
-    }
-
-    /// Runs `StagedTempDir::remove_now` on the isolated cleanup lane while holding a `JoinTicket`
-    /// so `AttemptExited` cannot fire before staging removal finishes (`cleanup(Stage) -> JoinTicket`).
-    pub fn cleanup(&self, key: &AttemptKey, stage: StagedTempDir) -> Option<JoinTicket> {
-        let entry = {
-            let active = self
-                .inner
-                .active
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            Arc::clone(active.get(key)?)
-        };
-        self.cleanup_for_entry(key, entry, stage)
     }
 
     /// Returns the count of currently active (not yet exited) attempts tracked by this runtime.
