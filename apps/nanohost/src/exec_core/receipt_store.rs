@@ -2122,6 +2122,8 @@ impl SharedReceiptStore {
                         }
                         let mut res = store.guarded_write_admitted(&key);
                         if let Ok(GuardedReceiptAdmission::First(ref mut permit)) = res {
+                            #[cfg(test)]
+                            super::test_points::hit_writer_after_disk_commit_blocking();
                             let req_id = receipt_key_request_id(&key);
                             let owner_id = next_owner_id;
                             next_owner_id = next_owner_id.saturating_add(1);

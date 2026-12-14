@@ -672,3 +672,52 @@ pub(crate) async fn hit_after_layout_refusal_async() {
         p.arrive_and_wait_async().await;
     }
 }
+
+// === 14. R2 points: R2-2 after-disk-commit pause, R2-3 image inspect callback counter, R2-7 ExactStopProof counters ===
+
+static WRITER_AFTER_DISK_COMMIT_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static IMAGE_INSPECT_CALLBACK_ENTERED: AtomicUsize = AtomicUsize::new(0);
+static EXACT_STOP_PROOF_CONSTRUCTED: AtomicUsize = AtomicUsize::new(0);
+static EXACT_STOP_PROOF_KEYED_VERIFIED: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn arm_writer_after_disk_commit() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&WRITER_AFTER_DISK_COMMIT_SLOT))
+}
+
+pub(super) fn hit_writer_after_disk_commit_blocking() {
+    if let Some(p) = current_slot(slot(&WRITER_AFTER_DISK_COMMIT_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+pub(crate) fn record_image_inspect_callback_entered() {
+    IMAGE_INSPECT_CALLBACK_ENTERED.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn image_inspect_callback_entered_count() -> usize {
+    IMAGE_INSPECT_CALLBACK_ENTERED.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_image_inspect_callback_entered_count() {
+    IMAGE_INSPECT_CALLBACK_ENTERED.store(0, Ordering::SeqCst);
+}
+
+pub(super) fn record_exact_stop_proof_constructed() {
+    EXACT_STOP_PROOF_CONSTRUCTED.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(super) fn record_exact_stop_proof_keyed_verified() {
+    EXACT_STOP_PROOF_KEYED_VERIFIED.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn exact_stop_proof_counts() -> (usize, usize) {
+    (
+        EXACT_STOP_PROOF_CONSTRUCTED.load(Ordering::SeqCst),
+        EXACT_STOP_PROOF_KEYED_VERIFIED.load(Ordering::SeqCst),
+    )
+}
+
+pub(crate) fn reset_exact_stop_proof_counts() {
+    EXACT_STOP_PROOF_CONSTRUCTED.store(0, Ordering::SeqCst);
+    EXACT_STOP_PROOF_KEYED_VERIFIED.store(0, Ordering::SeqCst);
+}

@@ -3327,6 +3327,8 @@ pub async fn run_image_inspect_attempt(
     let ctx_for_inspect = grant.ctx.clone();
     let inspected = match handle
         .run_blocking("image.inspect", move || {
+            #[cfg(test)]
+            crate::exec_core::test_points::record_image_inspect_callback_entered();
             volumes.inspect_image_with_ctx(&image_digest, &ctx_for_inspect)
         })
         .await

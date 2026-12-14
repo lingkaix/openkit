@@ -127,6 +127,8 @@ pub(super) fn verify_exact_stop_observation(
     {
         return Err("exact_stop_layout_digest_mismatch");
     }
+    #[cfg(test)]
+    super::test_points::record_exact_stop_proof_constructed();
     Ok(ExactStopProof {
         inner: HostObjectAbsenceProof::ExactStop {
             incarnation_id: spec.incarnation_id.clone(),
@@ -149,12 +151,15 @@ impl ExactStopProof {
         writer_observation: Value,
         resource_summary: Option<Value>,
     ) -> Result<Self, &'static str> {
-        verify_exact_stop_observation(
+        let proof = verify_exact_stop_observation(
             spec,
             observing_physical_epoch,
             writer_observation,
             resource_summary,
-        )
+        )?;
+        #[cfg(test)]
+        super::test_points::record_exact_stop_proof_keyed_verified();
+        Ok(proof)
     }
 
     /// Read-only view of the underlying wire `HostObjectAbsenceProof::ExactStop`.

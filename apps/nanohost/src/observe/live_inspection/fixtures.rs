@@ -26,6 +26,40 @@ impl InspectionState {
             }
         }
     }
+
+    /// Holds the inspection reply mutex once a binding is present, signaling acquisition and
+    /// waiting for release with a bounded 5s fallback (R2-6 test point).
+    #[allow(dead_code)]
+    pub(crate) fn fixture_hold_reply_guard(
+        self: &Arc<Self>,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let state = Arc::clone(self);
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("inspection-reply-guard-fixture".to_owned())
+            .spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    let guard = match state.current.lock() {
+                        Ok(guard) => guard,
+                        Err(_) => return,
+                    };
+                    if guard.binding.is_some() {
+                        let _ = acquired_tx.send(());
+                        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+                        drop(guard);
+                        return;
+                    }
+                    drop(guard);
+                    if std::time::Instant::now() >= deadline {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+        (acquired_rx, release_tx)
+    }
 }
 
 impl InspectionServer {
