@@ -626,7 +626,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       );
 
       const workerClient = getControlStoreWorkerClient();
-      const journalSpy = vi.spyOn(workerClient, 'submitWrite');
+      const journalSpy = vi.spyOn(workerClient, 'coreJournalClassified');
       const exactStop = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: {
@@ -655,7 +655,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       });
       const desired = await exchange.exchange(conn, Buffer.from(JSON.stringify(exactStop), 'utf8'));
       const txCalls = journalSpy.mock.calls.filter(
-        ([command]) => command.family === 'host-desired-objects'
+        ([, input]) => input.kind === 'host-desired-objects'
       );
       journalSpy.mockRestore();
       expect(desired.revision).toBe(revBefore + 1);
@@ -822,7 +822,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       expect(leaseRenewals).toBe(0);
 
       const workerClient = getControlStoreWorkerClient();
-      const journalSpy = vi.spyOn(workerClient, 'submitWrite');
+      const journalSpy = vi.spyOn(workerClient, 'coreJournalClassified');
 
       // Valid inspect result settles Core retirement inspection receipt + advances want->forget + bumps rev ONCE.
       const validInspect = HostObjectInventorySchema.parse({
@@ -860,7 +860,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         Buffer.from(JSON.stringify(validInspect), 'utf8')
       );
       const txCalls = journalSpy.mock.calls.filter(
-        ([command]) => command.family === 'host-desired-objects'
+        ([, input]) => input.kind === 'host-desired-objects'
       );
       journalSpy.mockRestore();
       expect(desired.revision).toBe(revBefore + 1);
@@ -1013,12 +1013,12 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         ],
       });
       const workerClient = getControlStoreWorkerClient();
-      const journalSpy = vi.spyOn(workerClient, 'submitWrite');
+      const journalSpy = vi.spyOn(workerClient, 'coreJournalClassified');
       const answer = await exchange
         .exchange(conn, Buffer.from(JSON.stringify(mixedBadSync), 'utf8'))
         .catch((error: unknown) => error);
       const txCalls = journalSpy.mock.calls.filter(
-        ([command]) => command.family === 'host-desired-objects'
+        ([, input]) => input.kind === 'host-desired-objects'
       );
       journalSpy.mockRestore();
       expect(answer).not.toBeInstanceOf(Error);
@@ -1130,7 +1130,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
       );
       const revBefore = readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
       const workerClient = getControlStoreWorkerClient();
-      const journalSpy = vi.spyOn(workerClient, 'submitWrite');
+      const journalSpy = vi.spyOn(workerClient, 'coreJournalClassified');
       const validBatchSync = HostObjectInventorySchema.parse({
         schemaVersion: 1,
         session: {
@@ -1173,7 +1173,7 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         Buffer.from(JSON.stringify(validBatchSync), 'utf8')
       );
       const txCalls = journalSpy.mock.calls.filter(
-        ([command]) => command.family === 'host-desired-objects'
+        ([, input]) => input.kind === 'host-desired-objects'
       );
       journalSpy.mockRestore();
       expect(desired.revision).toBe(revBefore + 1);
