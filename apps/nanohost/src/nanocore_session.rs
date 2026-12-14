@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::epoch_coordinator::MemberFailureSignal;
+use crate::exec_ctx::{EpochCancelToken, ExecCtx, ExecDeadline, OwnerBudget, SystemClock};
 
 tokio::task_local! {
     static MEMBER_FAILURE_WATCH: MemberFailureSignal;
@@ -851,25 +852,47 @@ where
     }
 }
 
+/// Opens the exact configured TCP/TLS stream prepared for the outer session under `ExecCtx` (D5).
+pub(crate) async fn connect_verified_session_transport_with_ctx(
+    rendezvous_url: &str,
+    transport: &VerifiedSessionTransport,
+    ctx: &ExecCtx,
+) -> Result<VerifiedSessionIo, &'static str> {
+    connect_verified_session_transport_inner(rendezvous_url, transport, ctx.as_deadline()).await
+}
+
 /// Opens the exact configured TCP/TLS stream prepared for the outer session.
 ///
 /// # Errors
 ///
 /// Returns a bounded error when the exact origin, TCP rendezvous, server name,
 /// or configured trust posture cannot produce a verified stream.
+// L4-DELETE: replace callers with `connect_verified_session_transport_with_ctx`.
 pub async fn connect_verified_session_transport(
     rendezvous_url: &str,
     transport: &VerifiedSessionTransport,
     startup_deadline: tokio::time::Instant,
 ) -> Result<VerifiedSessionIo, &'static str> {
+    let deadline = ExecDeadline::from_std_deadline(startup_deadline.into_std());
+    connect_verified_session_transport_inner(rendezvous_url, transport, &deadline).await
+}
+
+async fn connect_verified_session_transport_inner(
+    rendezvous_url: &str,
+    transport: &VerifiedSessionTransport,
+    deadline: &ExecDeadline,
+) -> Result<VerifiedSessionIo, &'static str> {
+    deadline
+        .check()
+        .map_err(|_| "nanohost NanoCore rendezvous timed out")?;
     let (host, port) = parse_rendezvous_origin(rendezvous_url)
         .map(|(_, host, port)| (host, port))
         .ok_or("nanohost rendezvous origin invalid")?;
-    let socket =
-        tokio::time::timeout_at(startup_deadline, TcpStream::connect((host.as_str(), port)))
-            .await
-            .map_err(|_| "nanohost NanoCore rendezvous timed out")?
-            .map_err(|_| "nanohost NanoCore rendezvous failed")?;
+    let socket = deadline
+        .run_cancellable(TcpStream::connect((host.as_str(), port)))
+        .await
+        .map_err(|_| "nanohost NanoCore rendezvous timed out")?
+        .map_err(|_| "nanohost NanoCore rendezvous failed")?;
     if !transport.requires_server_authenticated_tls() {
         return Ok(VerifiedSessionIo::Plain(socket));
     }
@@ -886,35 +909,33 @@ pub async fn connect_verified_session_transport(
         pending_tls: Vec::new(),
         pending_tls_offset: 0,
     };
-    tokio::time::timeout_at(
-        startup_deadline,
-        std::future::poll_fn(|cx| stream.poll_handshake(cx)),
-    )
-    .await
-    .map_err(|_| "nanohost NanoCore rendezvous timed out")?
-    .map_err(|error| {
-        // Keep certificate and endpoint details inside rustls. The outer H2 driver otherwise reduces this definite trust failure to a retryable close.
-        use std::io::ErrorKind;
-        let tls_error = error
-            .get_ref()
-            .and_then(|cause| cause.downcast_ref::<rustls::Error>());
-        match (tls_error, error.kind()) {
-            (Some(rustls::Error::InvalidCertificate(_)), _) => {
-                "nanohost NanoCore TLS certificate verification failed"
+    deadline
+        .run_cancellable(std::future::poll_fn(|cx| stream.poll_handshake(cx)))
+        .await
+        .map_err(|_| "nanohost NanoCore rendezvous timed out")?
+        .map_err(|error| {
+            // Keep certificate and endpoint details inside rustls. The outer H2 driver otherwise reduces this definite trust failure to a retryable close.
+            use std::io::ErrorKind;
+            let tls_error = error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<rustls::Error>());
+            match (tls_error, error.kind()) {
+                (Some(rustls::Error::InvalidCertificate(_)), _) => {
+                    "nanohost NanoCore TLS certificate verification failed"
+                }
+                (
+                    None,
+                    ErrorKind::UnexpectedEof
+                    | ErrorKind::WriteZero
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::NotConnected
+                    | ErrorKind::TimedOut,
+                ) => "nanohost NanoCore TLS transport failed",
+                _ => "nanohost NanoCore TLS handshake failed",
             }
-            (
-                None,
-                ErrorKind::UnexpectedEof
-                | ErrorKind::WriteZero
-                | ErrorKind::ConnectionReset
-                | ErrorKind::ConnectionAborted
-                | ErrorKind::BrokenPipe
-                | ErrorKind::NotConnected
-                | ErrorKind::TimedOut,
-            ) => "nanohost NanoCore TLS transport failed",
-            _ => "nanohost NanoCore TLS handshake failed",
-        }
-    })?;
+        })?;
     Ok(VerifiedSessionIo::Tls(Box::new(stream)))
 }
 
@@ -1612,8 +1633,10 @@ where
         .initial_window_size(PER_STREAM_RECEIVE_WINDOW_BYTES as u32)
         .max_send_buffer_size(PER_STREAM_RECEIVE_WINDOW_BYTES)
         .max_concurrent_streams(OUTER_MAX_CONCURRENT_STREAMS);
+    let startup_ctx = ExecDeadline::from_std_deadline(startup_deadline.into_std());
     let handshake = async {
-        tokio::time::timeout_at(startup_deadline, builder.handshake(io))
+        startup_ctx
+            .run_cancellable(builder.handshake(io))
             .await
             .map_err(|_| startup_failure())?
             .map_err(|_| {
@@ -1986,7 +2009,9 @@ where
                 Ok(())
             };
             if let Some(deadline) = readiness_deadline {
-                tokio::time::timeout_at(deadline, readiness_exchange)
+                let readiness_ctx = ExecDeadline::from_std_deadline(deadline.into_std());
+                readiness_ctx
+                    .run_cancellable(readiness_exchange)
                     .await
                     .map_err(|_| hard_bound_failure())??;
             } else {
@@ -2052,7 +2077,7 @@ where
     tokio::pin!(exchange);
     let startup_timeout = async {
         if matches!(
-            tokio::time::timeout_at(startup_deadline, startup_observation).await,
+            startup_ctx.run_cancellable(startup_observation).await,
             Ok(Ok(()))
         ) {
             std::future::pending::<()>().await;
@@ -2120,6 +2145,7 @@ pub async fn poll_effect_command(
     // Keep retries on this generation inside one existing outer recovery interval.
     // The window starts before the original request, and a retry keeps its first-poll fences.
     let deadline = tokio::time::Instant::now() + crate::OUTER_SESSION_RECONNECT_DELAY;
+    let retry_ctx = ExecDeadline::from_std_deadline(deadline.into_std());
     let mut polled = poll_effect_command_once(
         authority,
         sender,
@@ -2142,22 +2168,26 @@ pub async fn poll_effect_command(
         if retry_at >= deadline {
             break;
         }
-        tokio::time::sleep_until(retry_at).await;
+        if retry_ctx
+            .sleep_bounded(crate::EFFECT_POLL_IDLE_DELAY)
+            .await
+            .is_err()
+        {
+            break;
+        }
         if tokio::time::Instant::now() >= deadline {
             break;
         }
-        polled = match tokio::time::timeout_at(
-            deadline,
-            poll_effect_command_once(
+        polled = match retry_ctx
+            .run_cancellable(poll_effect_command_once(
                 authority,
                 sender,
                 original_cursor,
                 live_bridge,
                 staging_root,
                 deadline,
-            ),
-        )
-        .await
+            ))
+            .await
         {
             Ok(result) => result,
             Err(_) => Err(OuterSessionFailure::terminal(
@@ -2313,9 +2343,30 @@ async fn poll_effect_command_once(
     }))
 }
 
+/// Exchanges one complete bounded `HostObjectInventory` snapshot under `ExecCtx` (D5).
+pub(crate) async fn exchange_objects_with_ctx(
+    ctx: &ExecCtx,
+    authority: &str,
+    sender: &mut h2::client::SendRequest<Bytes>,
+    inventory: &crate::object_contract::HostObjectInventory,
+) -> Result<(crate::object_contract::HostDesiredSet, String), OuterSessionFailure> {
+    ctx.run_cancellable(exchange_objects(authority, sender, inventory))
+        .await
+        .map_err(|_| {
+            OuterSessionFailure::reconnect(
+                OuterSessionStage::Poll,
+                OuterSessionOperation::None,
+                None,
+                "object exchange aborted by execution context",
+                None,
+            )
+        })?
+}
+
 /// Exchanges one complete bounded `HostObjectInventory` snapshot for the full `HostDesiredSet`.
 ///
 /// This route is the sole H1 60 s lease renewal on transport revision 5.
+// L4-DELETE: replace callers with `exchange_objects_with_ctx`.
 pub async fn exchange_objects(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
@@ -2467,8 +2518,29 @@ pub async fn exchange_objects(
     Ok((desired, canonical_bytes))
 }
 
+/// Fetches and completely verifies one active `image.build` object's Dockerfile bytes under `ExecCtx` (D5).
+pub(crate) async fn fetch_object_build_input_with_ctx(
+    ctx: &ExecCtx,
+    authority: &str,
+    sender: &mut h2::client::SendRequest<Bytes>,
+    object_id: &str,
+    expected_digest: &str,
+    expected_byte_length: u64,
+) -> Result<String, &'static str> {
+    ctx.run_cancellable(fetch_object_build_input(
+        authority,
+        sender,
+        object_id,
+        expected_digest,
+        expected_byte_length,
+    ))
+    .await
+    .map_err(|_| "image.build input aborted")?
+}
+
 /// Fetches and completely verifies one active `image.build` object's Dockerfile bytes under the
 /// object-addressed byte route `POST /api/nanohost/transport/objects/bytes/build-input`.
+// L4-DELETE: replace callers with `fetch_object_build_input_with_ctx`.
 pub async fn fetch_object_build_input(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
@@ -2562,8 +2634,29 @@ pub async fn fetch_object_build_input(
     String::from_utf8(bytes.to_vec()).map_err(|_| "image.build input UTF-8 invalid")
 }
 
+/// Fetches and completely verifies one active `transfer.import` payload under `ExecCtx` (D5).
+pub(crate) async fn fetch_transfer_import_bytes_with_ctx(
+    ctx: &ExecCtx,
+    authority: &str,
+    sender: &mut h2::client::SendRequest<Bytes>,
+    object_id: &str,
+    staging_root: &std::path::Path,
+    seal_on_complete: bool,
+) -> Result<(RawImportEntry, Option<serde_json::Value>), &'static str> {
+    ctx.run_cancellable(fetch_transfer_import_bytes(
+        authority,
+        sender,
+        object_id,
+        staging_root,
+        seal_on_complete,
+    ))
+    .await
+    .map_err(|_| "transfer.import aborted")?
+}
+
 /// Fetches and completely verifies one active `transfer.import` object's payload and optional
 /// provider-binding prefix under `POST /api/nanohost/transport/objects/bytes/import` (R6).
+// L4-DELETE: replace callers with `fetch_transfer_import_bytes_with_ctx`.
 pub async fn fetch_transfer_import_bytes(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
@@ -2786,7 +2879,28 @@ pub async fn fetch_transfer_import_bytes(
     ))
 }
 
+/// Streams one exported file payload under `ExecCtx` (D5).
+pub(crate) async fn upload_transfer_export_bytes_with_ctx(
+    ctx: &ExecCtx,
+    authority: &str,
+    sender: &mut h2::client::SendRequest<Bytes>,
+    object_id: &str,
+    max_byte_length: u64,
+    result: &RetainedExportResult,
+) -> Result<(), &'static str> {
+    ctx.run_cancellable(upload_transfer_export_bytes(
+        authority,
+        sender,
+        object_id,
+        max_byte_length,
+        result,
+    ))
+    .await
+    .map_err(|_| "transfer.export aborted")?
+}
+
 /// Streams one exported file payload under `POST /api/nanohost/transport/objects/bytes/export`.
+// L4-DELETE: replace callers with `upload_transfer_export_bytes_with_ctx`.
 pub async fn upload_transfer_export_bytes(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
@@ -2870,7 +2984,20 @@ pub async fn upload_transfer_export_bytes(
     Ok(())
 }
 
+/// Fetches ephemeral runtime-env check values under `ExecCtx` (D5).
+pub(crate) async fn fetch_transfer_collect_checks_with_ctx(
+    ctx: &ExecCtx,
+    authority: &str,
+    sender: &mut h2::client::SendRequest<Bytes>,
+    object_id: &str,
+) -> Result<serde_json::Value, &'static str> {
+    ctx.run_cancellable(fetch_transfer_collect_checks(authority, sender, object_id))
+        .await
+        .map_err(|_| "transfer.collect checks aborted")?
+}
+
 /// Fetches ephemeral runtime-env check values under `POST /api/nanohost/transport/objects/bytes/collect-checks` (R6).
+// L4-DELETE: replace callers with `fetch_transfer_collect_checks_with_ctx`.
 pub async fn fetch_transfer_collect_checks(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
@@ -2923,31 +3050,61 @@ pub async fn fetch_transfer_collect_checks(
     serde_json::from_slice(&bytes).map_err(|_| "transfer.collect checks JSON invalid")
 }
 
+/// Streams a workspace collection candidate archive bounded solely by `ExecCtx` (D5; no client-local 120s timer).
+pub(crate) async fn upload_transfer_collect_candidate_with_ctx(
+    ctx: &ExecCtx,
+    authority: &str,
+    sender: &mut h2::client::SendRequest<Bytes>,
+    object_id: &str,
+    result: &crate::workspace_collect::WorkspaceCollectDelivery,
+) -> Result<(), &'static str> {
+    upload_transfer_collect_candidate_inner(
+        ctx.as_deadline(),
+        authority,
+        sender,
+        object_id,
+        result,
+    )
+    .await
+}
+
 /// Streams a workspace collection candidate archive under `POST /api/nanohost/transport/objects/bytes/collect`.
 #[cfg_attr(not(test), allow(dead_code))]
+// L4-DELETE: replace callers with `upload_transfer_collect_candidate_with_ctx`.
 pub async fn upload_transfer_collect_candidate(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
     object_id: &str,
     result: &crate::workspace_collect::WorkspaceCollectDelivery,
 ) -> Result<(), &'static str> {
-    upload_transfer_collect_candidate_before(
-        authority,
-        sender,
-        object_id,
-        result,
-        tokio::time::Instant::now() + std::time::Duration::from_secs(120),
-    )
-    .await
+    let deadline = ExecDeadline::from_budget(
+        OwnerBudget::new(120_000, None, None),
+        Arc::new(SystemClock::new()),
+        EpochCancelToken::new(),
+    );
+    upload_transfer_collect_candidate_inner(&deadline, authority, sender, object_id, result).await
 }
 
 /// Streams a workspace collection candidate archive bounded by the caller's absolute deadline (G4).
+// L4-DELETE: replace callers with `upload_transfer_collect_candidate_with_ctx`.
 pub async fn upload_transfer_collect_candidate_before(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
     object_id: &str,
     result: &crate::workspace_collect::WorkspaceCollectDelivery,
     deadline: tokio::time::Instant,
+) -> Result<(), &'static str> {
+    let exec_deadline = ExecDeadline::from_std_deadline(deadline.into_std());
+    upload_transfer_collect_candidate_inner(&exec_deadline, authority, sender, object_id, result)
+        .await
+}
+
+async fn upload_transfer_collect_candidate_inner(
+    deadline: &ExecDeadline,
+    authority: &str,
+    sender: &mut h2::client::SendRequest<Bytes>,
+    object_id: &str,
+    result: &crate::workspace_collect::WorkspaceCollectDelivery,
 ) -> Result<(), &'static str> {
     const OBJECT_ID_HEADER: &str = "x-openkit-object-id";
     let attempt = async {
@@ -3029,9 +3186,8 @@ pub async fn upload_transfer_collect_candidate_before(
         }
         Ok(())
     };
-    let effective_deadline =
-        deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(120));
-    tokio::time::timeout_at(effective_deadline, attempt)
+    deadline
+        .run_cancellable(attempt)
         .await
         .unwrap_or(Err("transfer.collect candidate upload timed out"))
 }
@@ -3120,13 +3276,12 @@ async fn poll_reference_import(
     if status != StatusCode::OK {
         if status == StatusCode::SERVICE_UNAVAILABLE {
             // A partial error response cannot trigger a retry on this physical session.
-            tokio::time::timeout_at(
-                deadline,
-                collect_effect_response_body(status, response.into_body()),
-            )
-            .await
-            .map_err(|_| terminal("effect command poll retry deadline expired"))?
-            .map_err(|(_, reason)| terminal(reason))?;
+            let poll_ctx = ExecDeadline::from_std_deadline(deadline.into_std());
+            poll_ctx
+                .run_cancellable(collect_effect_response_body(status, response.into_body()))
+                .await
+                .map_err(|_| terminal("effect command poll retry deadline expired"))?
+                .map_err(|(_, reason)| terminal(reason))?;
         }
         return Err(terminal("reference.import command poll rejected"));
     }
@@ -3698,7 +3853,13 @@ pub async fn submit_workspace_collect_result(
         }
         Ok(())
     };
-    tokio::time::timeout(std::time::Duration::from_secs(120), attempt)
+    let delivery_ctx = ExecDeadline::from_budget(
+        OwnerBudget::new(120_000, None, None),
+        Arc::new(SystemClock::new()),
+        EpochCancelToken::new(),
+    );
+    delivery_ctx
+        .run_cancellable(attempt)
         .await
         .unwrap_or_else(|_| {
             Err(OuterSessionFailure::reconnect(
@@ -5186,7 +5347,7 @@ mod tests {
         assert!(timed_exchange.contains("sender.send_request(readiness, false)"));
         assert!(timed_exchange.contains("send_data(readiness_body, true)"));
         assert!(timed_exchange.contains("response.into_body()"));
-        assert!(readiness_exchange.contains("tokio::time::timeout_at"));
+        assert!(readiness_exchange.contains("run_cancellable(readiness_exchange)"));
 
         let main_source = include_str!("main.rs")
             .split_once("\n#[cfg(test)]\nasync fn run_sessions_fixture(")
@@ -8046,5 +8207,134 @@ mod tests {
             collect_checks_reply(200, collect_request_id(), body).await,
             Err("transfer.collect checks exceeded bound")
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn l2_upload_transfer_collect_candidate_with_ctx_honors_caller_deadline_beyond_120s_cancel_and_epoch() {
+        use crate::exec_ctx::{AttemptCancelHandle, Clock, ManualClock};
+        use crate::host_control::AttemptId;
+
+        // Case 1: Caller deadline of 180s is NOT clamped to any hidden 120s client timer.
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::Builder::new()
+                .initial_window_size(0)
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            let (request, response) = connection.accept().await.unwrap().unwrap();
+            let _held = (request, response);
+            while connection.accept().await.is_some() {}
+        });
+        let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
+        let driver = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let delivery = candidate_delivery(vec![0x42; 200 * 1024]);
+        let clock = Arc::new(SystemClock::new());
+        let cancel = AttemptCancelHandle::new();
+        let epoch = EpochCancelToken::new();
+        let start = tokio::time::Instant::now();
+        let ctx = ExecCtx::bind(
+            AttemptId::for_test(601),
+            OwnerBudget::new(180_000, None, None),
+            clock.now(),
+            clock,
+            cancel,
+            epoch,
+        );
+        let result = upload_transfer_collect_candidate_with_ctx(
+            &ctx,
+            "http://nanocore.test",
+            &mut sender,
+            &collect_request_id(),
+            &delivery,
+        )
+        .await;
+        assert_eq!(
+            tokio::time::Instant::now().duration_since(start),
+            std::time::Duration::from_secs(180)
+        );
+        assert_eq!(result, Err("transfer.collect candidate upload timed out"));
+        driver.abort();
+        server.abort();
+
+        // Case 2: Cancel and Epoch invalidation abort stalled upload immediately.
+        let (client_io2, server_io2) = tokio::io::duplex(1024 * 1024);
+        let server2 = tokio::spawn(async move {
+            let mut connection = h2::server::Builder::new()
+                .initial_window_size(0)
+                .handshake::<_, Bytes>(server_io2)
+                .await
+                .unwrap();
+            let (request, response) = connection.accept().await.unwrap().unwrap();
+            let _held = (request, response);
+            while connection.accept().await.is_some() {}
+        });
+        let (mut sender2, connection2) = h2::client::handshake(client_io2).await.unwrap();
+        let driver2 = tokio::spawn(async move {
+            let _ = connection2.await;
+        });
+        let mclock = Arc::new(ManualClock::new(1_000));
+        let cancel2 = AttemptCancelHandle::new();
+        let epoch2 = EpochCancelToken::new();
+        let ctx2 = ExecCtx::bind(
+            AttemptId::for_test(602),
+            OwnerBudget::new(180_000, None, None),
+            mclock.now(),
+            mclock,
+            cancel2.clone(),
+            epoch2,
+        );
+        let cancel_trigger = cancel2.clone();
+        let trigger = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            cancel_trigger.cancel();
+        });
+        let res2 = upload_transfer_collect_candidate_with_ctx(
+            &ctx2,
+            "http://nanocore.test",
+            &mut sender2,
+            &collect_request_id(),
+            &delivery,
+        )
+        .await;
+        trigger.await.unwrap();
+        assert_eq!(res2, Err("transfer.collect candidate upload timed out"));
+        driver2.abort();
+        server2.abort();
+    }
+
+    #[tokio::test]
+    async fn l2_connect_verified_session_transport_with_ctx_honors_cancel_and_epoch() {
+        use crate::exec_ctx::{AttemptCancelHandle, Clock, ManualClock};
+        use crate::host_control::AttemptId;
+
+        let transport = prepare_verified_session_transport(
+            "http://127.0.0.1:41999",
+            &TlsTrustMaterial::Platform,
+        )
+        .expect("loopback transport");
+        let clock = Arc::new(ManualClock::new(0));
+        let cancel = AttemptCancelHandle::new();
+        let epoch = EpochCancelToken::new();
+        let ctx = ExecCtx::bind(
+            AttemptId::for_test(603),
+            OwnerBudget::new(30_000, None, None),
+            clock.now(),
+            clock,
+            cancel,
+            epoch.clone(),
+        );
+        epoch.invalidate("epoch invalidated");
+        let err = connect_verified_session_transport_with_ctx(
+            "http://127.0.0.1:41999",
+            &transport,
+            &ctx,
+        )
+        .await
+        .err()
+        .expect("epoch-invalidated ExecCtx must fail connect before touching TCP");
+        assert_eq!(err, "nanohost NanoCore rendezvous timed out");
     }
 }

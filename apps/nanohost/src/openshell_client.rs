@@ -29,7 +29,6 @@ use openshell_sdk::{
 use prost_types::{ListValue, Struct, Value as ProstValue, value::Kind};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
 use tonic::codegen::Body as _;
@@ -44,6 +43,7 @@ use crate::epoch_coordinator::{
     CreateCertaintyLossPoint, EpochFault, MemberFailureSubject, WatchedTask,
     record_task_abort, record_task_return,
 };
+use crate::exec_ctx::{EpochCancelToken, ExecCtx, ExecDeadline, OwnerBudget, SystemClock};
 #[cfg(test)]
 use crate::epoch_coordinator::CreateUncertainty;
 use crate::nanocore_session::OuterRouteProjection;
@@ -523,6 +523,7 @@ impl<T> std::future::Future for AbortOnDropJoin<T> {
 }
 
 /// Reads the connected Gateway's health and returns only its observed release identity.
+// L4-DELETE: replace callers with `observed_release_identity_with_ctx`.
 pub(crate) async fn observed_release_identity(
     client: &OpenShellClient,
 ) -> Result<String, EpochFault> {
@@ -537,6 +538,17 @@ pub(crate) async fn observed_release_identity(
         return Err(EpochFault::PartialStart);
     }
     Ok(health.version)
+}
+
+/// Reads the connected Gateway's health bounded by `ExecCtx` (D5).
+#[allow(dead_code)]
+pub(crate) async fn observed_release_identity_with_ctx(
+    client: &OpenShellClient,
+    ctx: &ExecCtx,
+) -> Result<String, EpochFault> {
+    ctx.run_cancellable(observed_release_identity(client))
+        .await
+        .map_err(|_| EpochFault::PartialStart)?
 }
 
 impl NanoHostOpenShellClient {
@@ -580,12 +592,33 @@ impl NanoHostOpenShellClient {
         Ok(())
     }
 
+    /// Connects the stock SDK through the epoch-local generated CA bounded by `ExecCtx` (D5).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EpochFault::PartialStart`] when the CA, channel, or `ExecCtx` fails.
+    #[allow(dead_code)]
+    pub(crate) async fn connect_with_ctx(&mut self, ctx: &ExecCtx) -> Result<(), EpochFault> {
+        self.connect_with_deadline(Some(ctx.as_deadline())).await
+    }
+
     /// Connects the stock SDK through the epoch-local generated CA.
     ///
     /// # Errors
     ///
     /// Returns [`EpochFault::PartialStart`] when the CA or channel is unavailable.
+    // L4-DELETE: replace callers with `connect_with_ctx`.
     pub async fn connect(&mut self) -> Result<(), EpochFault> {
+        self.connect_with_deadline(None).await
+    }
+
+    async fn connect_with_deadline(
+        &mut self,
+        deadline: Option<&ExecDeadline>,
+    ) -> Result<(), EpochFault> {
+        if let Some(deadline) = deadline {
+            deadline.check().map_err(|_| EpochFault::PartialStart)?;
+        }
         let namespace_descriptor = Arc::clone(
             self.network_namespace
                 .as_ref()
@@ -600,12 +633,12 @@ impl NanoHostOpenShellClient {
             .domain_name("127.0.0.1")
             .ca_certificate(Certificate::from_pem(ca))
             .identity(Identity::from_pem(cert, key));
+        // D5: no client-local connect or request timeout on the shared channel;
+        // every RPC derives its bound solely from the caller's `ExecCtx`.
         let endpoint = Endpoint::from_shared(self.endpoint.clone())
             .map_err(|_| EpochFault::PartialStart)?
             .tls_config(tls)
-            .map_err(|_| EpochFault::PartialStart)?
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(120));
+            .map_err(|_| EpochFault::PartialStart)?;
         let connector = service_fn(move |uri: http::Uri| {
             let namespace_descriptor = Arc::clone(&namespace_descriptor);
             async move {
@@ -634,10 +667,18 @@ impl NanoHostOpenShellClient {
                 tokio::net::TcpStream::from_std(stream).map(TokioIo::new)
             }
         });
-        let channel: Channel = endpoint
-            .connect_with_connector(connector)
-            .await
-            .map_err(|_| EpochFault::PartialStart)?;
+        let channel: Channel = {
+            let connect_fut = endpoint.connect_with_connector(connector);
+            if let Some(deadline) = deadline {
+                deadline
+                    .run_cancellable(connect_fut)
+                    .await
+                    .map_err(|_| EpochFault::PartialStart)?
+                    .map_err(|_| EpochFault::PartialStart)?
+            } else {
+                connect_fut.await.map_err(|_| EpochFault::PartialStart)?
+            }
+        };
         self.client = Some(Arc::new(OpenShellClient::from_parts(
             channel,
             EdgeAuthInterceptor::noop(),
@@ -645,21 +686,64 @@ impl NanoHostOpenShellClient {
         Ok(())
     }
 
+    /// Proves the connected Gateway is healthy and matches the supported release, bounded by `ExecCtx` (D5).
+    #[allow(dead_code)]
+    pub(crate) async fn health_with_ctx(&self, ctx: &ExecCtx) -> Result<(), EpochFault> {
+        observed_release_identity_with_ctx(self.connected()?, ctx)
+            .await
+            .map(|_| ())
+    }
+
     /// Proves the connected Gateway is healthy and matches the supported release.
     ///
     /// # Errors
     ///
     /// Returns an epoch-invalidating fault for unavailable or mismatched identity.
+    // L4-DELETE: replace callers with `health_with_ctx`.
     pub async fn health(&self) -> Result<(), EpochFault> {
         observed_release_identity(self.connected()?)
             .await
             .map(|_| ())
     }
 
+    /// Realizes one admitted static Provider under `ExecCtx` (D5).
+    #[allow(dead_code)]
+    pub(crate) async fn activate_static_provider_with_ctx(
+        &self,
+        ctx: &ExecCtx,
+        sandbox: &SandboxRef,
+        prior: &[crate::openshell_provider_delivery::StaticProviderBinding],
+        binding: &crate::openshell_provider_delivery::StaticProviderBinding,
+        material: String,
+    ) -> Result<serde_json::Value, crate::openshell_provider::ProviderRefusal> {
+        ctx.run_cancellable(self.activate_static_provider_inner(
+            Some(ctx.as_deadline()),
+            sandbox,
+            prior,
+            binding,
+            material,
+        ))
+        .await
+        .map_err(|_| crate::openshell_provider::ProviderRefusal::NativeUnproved)?
+    }
+
     /// Realizes one admitted static Provider and verifies policy plus a fresh Worker-process placeholder.
     /// Raw material and probe output remain private to this call and are never logged.
+    // L4-DELETE: replace callers with `activate_static_provider_with_ctx`.
     pub(crate) async fn activate_static_provider(
         &self,
+        sandbox: &SandboxRef,
+        prior: &[crate::openshell_provider_delivery::StaticProviderBinding],
+        binding: &crate::openshell_provider_delivery::StaticProviderBinding,
+        material: String,
+    ) -> Result<serde_json::Value, crate::openshell_provider::ProviderRefusal> {
+        self.activate_static_provider_inner(None, sandbox, prior, binding, material)
+            .await
+    }
+
+    async fn activate_static_provider_inner(
+        &self,
+        deadline: Option<&ExecDeadline>,
         sandbox: &SandboxRef,
         prior: &[crate::openshell_provider_delivery::StaticProviderBinding],
         binding: &crate::openshell_provider_delivery::StaticProviderBinding,
@@ -846,7 +930,8 @@ impl NanoHostOpenShellClient {
             .ok_or(ProviderRefusal::InvalidProjection)?;
         let mut output = Vec::new();
         let completion = self
-            .exec_sandbox_interactive(
+            .exec_sandbox_interactive_inner(
+                deadline,
                 &sandbox.name,
                 &["/usr/bin/printenv".into(), key.into()],
                 &mut io::empty(),
@@ -875,7 +960,20 @@ impl NanoHostOpenShellClient {
         static_protection_proof(binding, &digest, &openshell_release)
     }
 
+    /// Removes only known private projections after exact Sandbox absence, bounded by `ExecCtx` (D5).
+    #[allow(dead_code)]
+    pub(crate) async fn remove_static_providers_with_ctx(
+        &self,
+        ctx: &ExecCtx,
+        bindings: &[crate::openshell_provider_delivery::StaticProviderBinding],
+    ) -> Result<(), EpochFault> {
+        ctx.run_cancellable(self.remove_static_providers(bindings))
+            .await
+            .map_err(|_| EpochFault::DeleteOutcomeUncertain)?
+    }
+
     /// Removes only known private projections after exact Sandbox absence, never while a Worker can use them.
+    // L4-DELETE: replace callers with `remove_static_providers_with_ctx`.
     pub(crate) async fn remove_static_providers(
         &self,
         bindings: &[crate::openshell_provider_delivery::StaticProviderBinding],
@@ -986,15 +1084,21 @@ impl NanoHostOpenShellClient {
         if let Some(accepted) = &self.fixture_accepted_create {
             let _ = accepted.send((sandbox.name.clone(), sandbox.id.clone()));
         }
-        let deadline = tokio::time::Instant::now() + self.ready_timeout;
+        let deadline = ExecDeadline::from_budget(
+            OwnerBudget::new(self.ready_timeout.as_millis() as u64, None, None),
+            Arc::new(SystemClock::new()),
+            EpochCancelToken::new(),
+        );
         let mut delay = READY_POLL_INITIAL_DELAY;
         loop {
-            let observation =
-                match tokio::time::timeout_at(deadline, client.get_sandbox(&sandbox.name)).await {
-                    Ok(observation) => observation,
-                    // Gateway absence cannot join an accepted provisioning task.
-                    Err(_) => return Err(uncertain(CreateCertaintyLossPoint::ReadyTimeout).into()),
-                };
+            let observation = match deadline
+                .run_cancellable(client.get_sandbox(&sandbox.name))
+                .await
+            {
+                Ok(observation) => observation,
+                // Gateway absence cannot join an accepted provisioning task.
+                Err(_) => return Err(uncertain(CreateCertaintyLossPoint::ReadyTimeout).into()),
+            };
             let classified = classify_ready_observation(
                 observation
                     .as_ref()
@@ -1002,7 +1106,7 @@ impl NanoHostOpenShellClient {
                     .map_err(|_| ()),
                 &sandbox.id,
                 &sandbox.name,
-                tokio::time::Instant::now() >= deadline,
+                deadline.check().is_err(),
             );
             match classified {
                 Ok(true) => {
@@ -1011,8 +1115,9 @@ impl NanoHostOpenShellClient {
                     });
                 }
                 Ok(false) => {
-                    tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(deadline))
-                        .await;
+                    if deadline.sleep_bounded(delay).await.is_err() {
+                        return Err(uncertain(CreateCertaintyLossPoint::ReadyTimeout).into());
+                    }
                 }
                 // The stock Gateway can publish Error before timed-out compute is reclaimed.
                 Err(ReadinessFailure::Uncertain(point)) => return Err(uncertain(point).into()),
@@ -1031,12 +1136,14 @@ impl NanoHostOpenShellClient {
         name: &str,
         unproved: EpochFault,
     ) -> LifecycleEffectError {
-        let deadline = tokio::time::Instant::now() + READY_POLL_TIMEOUT;
-        match tokio::time::timeout_at(
-            deadline,
-            self.delete_sandbox(name, None, READY_POLL_TIMEOUT),
-        )
-        .await
+        let deadline = ExecDeadline::from_budget(
+            OwnerBudget::new(READY_POLL_TIMEOUT.as_millis() as u64, None, None),
+            Arc::new(SystemClock::new()),
+            EpochCancelToken::new(),
+        );
+        match deadline
+            .run_cancellable(self.delete_sandbox(name, None, READY_POLL_TIMEOUT))
+            .await
         {
             Ok(Ok(())) => LifecycleEffectError::CreateCleanupProved,
             // Keep the original create lineage, loss point, and elapsed evidence
@@ -1076,6 +1183,18 @@ impl NanoHostOpenShellClient {
         })
     }
 
+    /// Gets one sandbox and verifies the returned name, bounded by `ExecCtx` (D5).
+    #[allow(dead_code)]
+    pub(crate) async fn get_sandbox_with_ctx(
+        &self,
+        ctx: &ExecCtx,
+        name: &str,
+    ) -> Result<SandboxRef, EpochFault> {
+        ctx.run_cancellable(self.get_sandbox(name))
+            .await
+            .map_err(|_| EpochFault::MemberExited(None))?
+    }
+
     /// Gets one sandbox and verifies the returned name.
     ///
     /// # Errors
@@ -1083,6 +1202,7 @@ impl NanoHostOpenShellClient {
     /// Returns an epoch-invalidating fault when the request fails or identity differs.
     /// Provider behavior tests call this. The production session loop does not.
     #[cfg_attr(not(test), allow(dead_code))]
+    // L4-DELETE: replace callers with `get_sandbox_with_ctx`.
     pub async fn get_sandbox(&self, name: &str) -> Result<SandboxRef, EpochFault> {
         let sandbox = self
             .connected()?
@@ -1095,11 +1215,24 @@ impl NanoHostOpenShellClient {
         Ok(sandbox)
     }
 
+    /// Lists sandboxes through the typed SDK bounded by `ExecCtx` (D5).
+    #[allow(dead_code)]
+    pub(crate) async fn list_sandboxes_with_ctx(
+        &self,
+        ctx: &ExecCtx,
+        options: ListOptions,
+    ) -> Result<Vec<SandboxRef>, EpochFault> {
+        ctx.run_cancellable(self.list_sandboxes(options))
+            .await
+            .map_err(|_| EpochFault::MemberExited(None))?
+    }
+
     /// Lists sandboxes through the typed SDK and validates returned identities.
     ///
     /// # Errors
     ///
     /// Returns an epoch-invalidating fault for transport or identity failure.
+    // L4-DELETE: replace callers with `list_sandboxes_with_ctx`.
     pub async fn list_sandboxes(
         &self,
         options: ListOptions,
@@ -1172,6 +1305,28 @@ impl NanoHostOpenShellClient {
             .map_err(|_| EpochFault::DeleteOutcomeUncertain)
     }
 
+    /// Opens the one stock forward pair for a sandbox's fixed Integration target under `ExecCtx` (D5).
+    #[allow(dead_code)]
+    pub(crate) async fn open_sandbox_bridge_with_ctx(
+        &self,
+        ctx: &ExecCtx,
+        sandbox_name: &str,
+        sandbox_id: &str,
+        sandbox_integration_binding_ref: String,
+        sandbox_binding_ref: String,
+        route_projection: OuterRouteProjection,
+    ) -> Result<(OpenSandboxBridge, WatchedTask<Result<(), h2::Error>>), EpochFault> {
+        self.open_sandbox_bridge_inner(
+            ctx.as_deadline(),
+            sandbox_name,
+            sandbox_id,
+            sandbox_integration_binding_ref,
+            sandbox_binding_ref,
+            route_projection,
+        )
+        .await
+    }
+
     /// Opens the one stock forward pair for a sandbox's fixed Integration target.
     ///
     /// The same connected SDK client first issues short-lived target authorization,
@@ -1181,6 +1336,7 @@ impl NanoHostOpenShellClient {
     ///
     /// Returns an epoch-invalidating fault when authorization, identity validation,
     /// initialization, or the stock forward RPC fails.
+    // L4-DELETE: replace callers with `open_sandbox_bridge_with_ctx`.
     pub async fn open_sandbox_bridge(
         &self,
         sandbox_name: &str,
@@ -1189,14 +1345,41 @@ impl NanoHostOpenShellClient {
         sandbox_binding_ref: String,
         route_projection: OuterRouteProjection,
     ) -> Result<(OpenSandboxBridge, WatchedTask<Result<(), h2::Error>>), EpochFault> {
+        let deadline = ExecDeadline::from_budget(
+            OwnerBudget::new(BRIDGE_REESTABLISH_HARD_BOUND.as_millis() as u64, None, None),
+            Arc::new(SystemClock::new()),
+            EpochCancelToken::new(),
+        );
+        self.open_sandbox_bridge_inner(
+            &deadline,
+            sandbox_name,
+            sandbox_id,
+            sandbox_integration_binding_ref,
+            sandbox_binding_ref,
+            route_projection,
+        )
+        .await
+    }
+
+    async fn open_sandbox_bridge_inner(
+        &self,
+        deadline: &ExecDeadline,
+        sandbox_name: &str,
+        sandbox_id: &str,
+        sandbox_integration_binding_ref: String,
+        sandbox_binding_ref: String,
+        route_projection: OuterRouteProjection,
+    ) -> Result<(OpenSandboxBridge, WatchedTask<Result<(), h2::Error>>), EpochFault> {
+        deadline.check().map_err(|_| EpochFault::MemberExited(None))?;
         let client = self.connected()?;
         let mut grpc = client.raw_grpc();
-        let session = grpc
-            .create_ssh_session(CreateSshSessionRequest {
+        let session = deadline
+            .run_cancellable(grpc.create_ssh_session(CreateSshSessionRequest {
                 sandbox: sandbox_name.to_string(),
                 workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
-            })
+            }))
             .await
+            .map_err(|_| EpochFault::MemberExited(None))?
             .map_err(|_| EpochFault::MemberExited(None))?
             .into_inner();
         if session.token.is_empty() || session.sandbox_id != sandbox_id {
@@ -1209,26 +1392,26 @@ impl NanoHostOpenShellClient {
         let port = port
             .parse::<u32>()
             .map_err(|_| EpochFault::IdentityMismatch)?;
-        let deadline = tokio::time::Instant::now() + BRIDGE_REESTABLISH_HARD_BOUND;
         loop {
             let (outbound, outbound_rx) = mpsc::channel(FORWARD_FRAME_CHANNEL_CAPACITY);
             let forward = grpc.forward_tcp(ReceiverStream::new(outbound_rx));
-            if outbound
-                .send(TcpForwardFrame {
-                    payload: Some(tcp_forward_frame::Payload::Init(TcpForwardInit {
-                        sandbox: sandbox_name.to_string(),
-                        workspace: GATEWAY_WORKSPACE.into(),
-                        service_id: "openkit-sandbox-integration".to_string(),
-                        target: Some(tcp_forward_init::Target::Tcp(TcpRelayTarget {
-                            host: host.to_string(),
-                            port,
+            if !matches!(
+                deadline
+                    .run_cancellable(outbound.send(TcpForwardFrame {
+                        payload: Some(tcp_forward_frame::Payload::Init(TcpForwardInit {
+                            sandbox: sandbox_name.to_string(),
+                            workspace: GATEWAY_WORKSPACE.into(),
+                            service_id: "openkit-sandbox-integration".to_string(),
+                            target: Some(tcp_forward_init::Target::Tcp(TcpRelayTarget {
+                                host: host.to_string(),
+                                port,
+                            })),
+                            authorization_token: session.token.clone(),
                         })),
-                        authorization_token: session.token.clone(),
-                    })),
-                })
-                .await
-                .is_err()
-            {
+                    }))
+                    .await,
+                Ok(Ok(()))
+            ) {
                 drop(forward);
                 let _ = grpc
                     .revoke_ssh_session(RevokeSshSessionRequest {
@@ -1238,16 +1421,13 @@ impl NanoHostOpenShellClient {
                     .await;
                 return Err(EpochFault::MemberExited(None));
             }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let response = match timeout(remaining, forward).await {
+            let response = match deadline.run_cancellable(forward).await {
                 Ok(Ok(response)) => response,
                 Ok(Err(_)) => {
-                    if timeout(
-                        deadline.saturating_duration_since(tokio::time::Instant::now()),
-                        tokio::time::sleep(Duration::from_millis(50)),
-                    )
-                    .await
-                    .is_err()
+                    if deadline
+                        .sleep_bounded(Duration::from_millis(50))
+                        .await
+                        .is_err()
                     {
                         let _ = grpc
                             .revoke_ssh_session(RevokeSshSessionRequest {
@@ -1313,9 +1493,10 @@ impl NanoHostOpenShellClient {
                 record_task_return(MemberFailureSubject::HarnessRoute, error_kind.as_deref());
                 result
             }));
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let mut route_server_finished = false;
-            let deadline_reached = tokio::select! {
+            let aborted = tokio::select! {
+                biased;
+                _ = deadline.wait_until_aborted() => true,
                 readiness = harness_ready_rx.recv() => {
                     if readiness.is_some() && !route_server.is_finished() {
                         let bridge = OpenSandboxBridge::new(
@@ -1332,21 +1513,18 @@ impl NanoHostOpenShellClient {
                 _ = &mut route_server => {
                     route_server_finished = true;
                     false
-                },
-                _ = tokio::time::sleep(remaining) => true,
+                }
             };
             if !route_server_finished {
                 record_task_abort(MemberFailureSubject::HarnessRoute);
                 route_server.abort();
                 let _ = route_server.await;
             }
-            if !deadline_reached {
-                if timeout(
-                    deadline.saturating_duration_since(tokio::time::Instant::now()),
-                    tokio::time::sleep(Duration::from_millis(50)),
-                )
-                .await
-                .is_err()
+            if !aborted {
+                if deadline
+                    .sleep_bounded(Duration::from_millis(50))
+                    .await
+                    .is_err()
                 {
                     let _ = grpc
                         .revoke_ssh_session(RevokeSshSessionRequest {
@@ -1368,12 +1546,25 @@ impl NanoHostOpenShellClient {
         }
     }
 
+    /// Closes one bridge and revokes its short-lived authorization under `ExecCtx` (D5).
+    #[allow(dead_code)]
+    pub(crate) async fn close_sandbox_bridge_with_ctx(
+        &self,
+        ctx: &ExecCtx,
+        bridge: OpenSandboxBridge,
+    ) -> Result<(), EpochFault> {
+        ctx.run_cancellable(self.close_sandbox_bridge(bridge))
+            .await
+            .map_err(|_| EpochFault::MemberExited(None))?
+    }
+
     /// Closes one bridge and revokes or discards its short-lived authorization.
     ///
     /// # Errors
     ///
     /// Returns an epoch-invalidating fault when the connected Gateway does not
     /// accept the revocation request.
+    // L4-DELETE: replace callers with `close_sandbox_bridge_with_ctx`.
     pub async fn close_sandbox_bridge(&self, bridge: OpenSandboxBridge) -> Result<(), EpochFault> {
         let token = bridge.into_close_parts();
         self.connected()?
@@ -1387,12 +1578,84 @@ impl NanoHostOpenShellClient {
         Ok(())
     }
 
+    /// Opens or closes the bridge of a previously proved incarnation under `ExecCtx` (D5).
+    #[allow(dead_code)]
+    pub(crate) async fn execute_lifecycle_effect_with_ctx(
+        &self,
+        ctx: &ExecCtx,
+        request: &LifecycleEffectRequest,
+        bridge: Option<OpenSandboxBridge>,
+        worker_bootstrap: Option<WorkerBootstrapRequest>,
+        route_projection: Option<OuterRouteProjection>,
+    ) -> Result<LifecycleEffectResult, EpochFault> {
+        ctx.check().map_err(|_| EpochFault::MemberExited(None))?;
+        request
+            .validate()
+            .map_err(|_| EpochFault::IdentityMismatch)?;
+        if request.kind != LifecycleEffectKind::OpenBridge
+            && (worker_bootstrap.is_some() || route_projection.is_some())
+        {
+            return Err(EpochFault::IdentityMismatch);
+        }
+        match request.kind {
+            LifecycleEffectKind::CreateSandbox | LifecycleEffectKind::DeleteSandbox => {
+                Err(EpochFault::IdentityMismatch)
+            }
+            LifecycleEffectKind::OpenBridge => {
+                let bootstrap = worker_bootstrap.ok_or(EpochFault::IdentityMismatch)?;
+                let routes = route_projection.ok_or(EpochFault::IdentityMismatch)?;
+                let sandbox_id = bootstrap.sandbox_id.clone();
+                let sandbox_integration_binding_ref =
+                    bootstrap.sandbox_integration_binding_ref.clone();
+                let sandbox_binding_ref = bootstrap.sandbox_binding_ref.clone();
+                let mut exec_monitor = self
+                    .exec_sandbox_worker_bootstrap_with_ctx(ctx, bootstrap, request.sandbox_id())
+                    .await?;
+                let (bridge, route_monitor) = tokio::select! {
+                    bridge = self.open_sandbox_bridge_with_ctx(
+                        ctx,
+                        request.sandbox_id(),
+                        &sandbox_id,
+                        sandbox_integration_binding_ref,
+                        sandbox_binding_ref,
+                        routes,
+                    ) => match bridge {
+                        Ok(bridge) => bridge,
+                        Err(fault) => {
+                            record_task_abort(MemberFailureSubject::HarnessResponse);
+                            exec_monitor.response.abort();
+                            return Err(fault);
+                        }
+                    },
+                    _ = &mut exec_monitor.response => return Err(EpochFault::MemberExited(None)),
+                };
+                exec_monitor.bridge_route = Some(route_monitor);
+                if !bridge.harness_ready() || !exec_monitor.is_live() {
+                    return Err(EpochFault::MemberExited(None));
+                }
+                Ok(LifecycleEffectResult::BridgeOpened {
+                    bridge,
+                    exec_monitor,
+                })
+            }
+            LifecycleEffectKind::CloseBridge => {
+                self.close_sandbox_bridge_with_ctx(
+                    ctx,
+                    bridge.ok_or(EpochFault::IdentityMismatch)?,
+                )
+                .await?;
+                Ok(LifecycleEffectResult::BridgeClosed)
+            }
+        }
+    }
+
     /// Opens or closes the bridge of a previously proved incarnation.
     ///
     /// # Errors
     ///
     /// Returns an identity fault for malformed or mismatched input and otherwise
     /// preserves the existing lifecycle owner's fail-stop error.
+    // L4-DELETE: replace callers with `execute_lifecycle_effect_with_ctx`.
     pub async fn execute_lifecycle_effect(
         &self,
         request: &LifecycleEffectRequest,
@@ -1500,8 +1763,32 @@ impl NanoHostOpenShellClient {
     /// terminal event, a missing or duplicate exit status, an exit other than
     /// the file-helper success statuses zero and two, or an unclean RPC end.
     /// The caller interprets status two only for an optional export.
+    // L4-DELETE: replace callers with `exec_sandbox_interactive_with_ctx`.
     pub async fn exec_sandbox_interactive(
         &self,
+        sandbox_name: &str,
+        command: &[String],
+        stdin: &mut dyn Read,
+        stdin_length: usize,
+        stdout: &mut dyn Write,
+        output_limit: usize,
+    ) -> Result<ExecSandboxInteractiveResult, EpochFault> {
+        self.exec_sandbox_interactive_inner(
+            None,
+            sandbox_name,
+            command,
+            stdin,
+            stdin_length,
+            stdout,
+            output_limit,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exec_sandbox_interactive_inner(
+        &self,
+        deadline: Option<&ExecDeadline>,
         sandbox_name: &str,
         command: &[String],
         stdin: &mut dyn Read,
@@ -1519,6 +1806,17 @@ impl NanoHostOpenShellClient {
         {
             return Err(EpochFault::IdentityMismatch);
         }
+        let execution_timeout = match deadline {
+            Some(deadline) => {
+                deadline.check().map_err(|_| EpochFault::MemberExited(None))?;
+                let rem = deadline.remaining();
+                Some(prost_types::Duration {
+                    seconds: i64::try_from(rem.as_secs()).unwrap_or(i64::MAX),
+                    nanos: rem.subsec_nanos() as i32,
+                })
+            }
+            None => None,
+        };
         let (input, input_rx) = mpsc::channel(4);
         let start = ExecSandboxInput {
             payload: Some(exec_sandbox_input::Payload::Start(ExecSandboxRequest {
@@ -1527,10 +1825,7 @@ impl NanoHostOpenShellClient {
                 command: command.to_vec(),
                 workdir: String::new(),
                 environment: Default::default(),
-                execution_timeout: Some(prost_types::Duration {
-                    seconds: 300,
-                    nanos: 0,
-                }),
+                execution_timeout,
                 stdin: Vec::new(),
                 tty: false,
                 cols: 0,
@@ -1538,15 +1833,26 @@ impl NanoHostOpenShellClient {
                 ..Default::default()
             })),
         };
-        if input.send(start).await.is_err() {
+        let start_send = input.send(start);
+        let start_ok = match deadline {
+            Some(deadline) => deadline
+                .run_cancellable(start_send)
+                .await
+                .is_ok_and(|res| res.is_ok()),
+            None => start_send.await.is_ok(),
+        };
+        if !start_ok {
             return Err(EpochFault::MemberExited(None));
         }
-        let mut events = self
-            .connected()?
-            .raw_grpc()
-            .exec_sandbox_interactive(ReceiverStream::new(input_rx))
-            .await
-            .map_err(|_| {
+        let mut grpc = self.connected()?.raw_grpc();
+        let rpc_fut = grpc.exec_sandbox_interactive(ReceiverStream::new(input_rx));
+        let rpc_result = match deadline {
+            Some(deadline) => deadline.run_cancellable(rpc_fut).await.ok(),
+            None => Some(rpc_fut.await),
+        };
+        let mut events = rpc_result
+            .and_then(Result::ok)
+            .ok_or_else(|| {
                 eprintln!("stage=file-effect outcome=rpc-admission");
                 EpochFault::MemberExited(None)
             })?
@@ -1558,15 +1864,19 @@ impl NanoHostOpenShellClient {
             stdin
                 .read_exact(&mut buffer[..wanted])
                 .map_err(|_| EpochFault::IdentityMismatch)?;
-            if input
-                .send(ExecSandboxInput {
-                    payload: Some(exec_sandbox_input::Payload::Stdin(
-                        buffer[..wanted].to_vec(),
-                    )),
-                })
-                .await
-                .is_err()
-            {
+            let send_fut = input.send(ExecSandboxInput {
+                payload: Some(exec_sandbox_input::Payload::Stdin(
+                    buffer[..wanted].to_vec(),
+                )),
+            });
+            let sent = match deadline {
+                Some(deadline) => deadline
+                    .run_cancellable(send_fut)
+                    .await
+                    .is_ok_and(|res| res.is_ok()),
+                None => send_fut.await.is_ok(),
+            };
+            if !sent {
                 eprintln!("stage=file-effect outcome=request-stream");
                 return Err(EpochFault::MemberExited(None));
             }
@@ -1574,10 +1884,19 @@ impl NanoHostOpenShellClient {
         }
         let mut stdout_bytes = 0;
         let mut exit_status = None;
-        while let Some(event) = events.message().await.map_err(|_| {
-            eprintln!("stage=file-effect outcome=event-stream");
-            EpochFault::MemberExited(None)
-        })? {
+        loop {
+            let next_event = match deadline {
+                Some(deadline) => deadline.run_cancellable(events.message()).await.ok(),
+                None => Some(events.message().await),
+            }
+            .and_then(Result::ok)
+            .ok_or_else(|| {
+                eprintln!("stage=file-effect outcome=event-stream");
+                EpochFault::MemberExited(None)
+            })?;
+            let Some(event) = next_event else {
+                break;
+            };
             match event.payload {
                 Some(exec_sandbox_event::Payload::Stdout(event))
                     if exit_status.is_none()
@@ -1631,11 +1950,25 @@ impl NanoHostOpenShellClient {
     ///
     /// Rejects malformed static lineage, request admission failure, a
     /// missing or malformed entry marker, and any unclean terminal response.
+    // L4-DELETE: replace callers with `exec_sandbox_worker_bootstrap_with_ctx`.
     pub async fn exec_sandbox_worker_bootstrap(
         &self,
         request: WorkerBootstrapRequest,
         sandbox_name: &str,
     ) -> Result<WorkerBootstrapMonitor, EpochFault> {
+        self.exec_sandbox_worker_bootstrap_inner(None, request, sandbox_name)
+            .await
+    }
+
+    async fn exec_sandbox_worker_bootstrap_inner(
+        &self,
+        deadline: Option<&ExecDeadline>,
+        request: WorkerBootstrapRequest,
+        sandbox_name: &str,
+    ) -> Result<WorkerBootstrapMonitor, EpochFault> {
+        if let Some(deadline) = deadline {
+            deadline.check().map_err(|_| EpochFault::MemberExited(None))?;
+        }
         request.validate()?;
         let WorkerBootstrapRequest {
             sandbox_id: _,
@@ -1644,10 +1977,8 @@ impl NanoHostOpenShellClient {
             sandbox_binding_ref: _,
         } = request;
         let _request_id = request_id;
-        let events = self
-            .connected()?
-            .raw_grpc()
-            .exec_sandbox(ExecSandboxRequest {
+        let mut grpc = self.connected()?.raw_grpc();
+        let rpc_fut = grpc.exec_sandbox(ExecSandboxRequest {
                 sandbox: sandbox_name.to_string(),
                 workspace_scope: Some(workspace_selector(GATEWAY_WORKSPACE)),
                 command: vec!["/usr/local/bin/openkit-worker-shim".to_string()],
@@ -1659,21 +1990,46 @@ impl NanoHostOpenShellClient {
                 cols: 0,
                 rows: 0,
                 ..Default::default()
-            })
-            .await
-            .map_err(|_| EpochFault::MemberExited(None))?
-            .into_inner();
+            });
+        let events = match deadline {
+            Some(deadline) => deadline
+                .run_cancellable(rpc_fut)
+                .await
+                .map_err(|_| EpochFault::MemberExited(None))?,
+            None => rpc_fut.await,
+        }
+        .map_err(|_| EpochFault::MemberExited(None))?
+        .into_inner();
         let (marker_ready, marker_received) = oneshot::channel();
         let mut response = spawn_bootstrap_monitor(events, marker_ready);
-        tokio::select! {
-            biased;
-            _ = &mut response => Err(EpochFault::MemberExited(None)),
-            ready = marker_received => {
-                ready.map_err(|_| EpochFault::MemberExited(None))?;
-                if response.is_finished() {
-                    return Err(EpochFault::MemberExited(None));
+        if let Some(deadline) = deadline {
+            tokio::select! {
+                biased;
+                _ = deadline.wait_until_aborted() => {
+                    record_task_abort(MemberFailureSubject::HarnessResponse);
+                    response.abort();
+                    Err(EpochFault::MemberExited(None))
                 }
-                Ok(WorkerBootstrapMonitor { response: WatchedTask::new(response), bridge_route: None })
+                _ = &mut response => Err(EpochFault::MemberExited(None)),
+                ready = marker_received => {
+                    ready.map_err(|_| EpochFault::MemberExited(None))?;
+                    if response.is_finished() {
+                        return Err(EpochFault::MemberExited(None));
+                    }
+                    Ok(WorkerBootstrapMonitor { response: WatchedTask::new(response), bridge_route: None })
+                }
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = &mut response => Err(EpochFault::MemberExited(None)),
+                ready = marker_received => {
+                    ready.map_err(|_| EpochFault::MemberExited(None))?;
+                    if response.is_finished() {
+                        return Err(EpochFault::MemberExited(None));
+                    }
+                    Ok(WorkerBootstrapMonitor { response: WatchedTask::new(response), bridge_route: None })
+                }
             }
         }
     }
@@ -1760,7 +2116,21 @@ where
 // Static provider activation reaches import and create. Stock refresh configuration
 // has no production caller. Never log SDK payloads.
 
+/// Imports an already-projected non-secret profile bounded by `ExecCtx` (D5).
+#[allow(dead_code)]
+pub(crate) async fn dormant_provider_import_with_ctx(
+    ctx: &ExecCtx,
+    client: &OpenShellClient,
+    deployment: &str,
+    profile: openshell_sdk::raw::proto::ProviderProfile,
+) -> Result<(), crate::openshell_provider::ProviderRefusal> {
+    ctx.run_cancellable(dormant_provider_import(client, deployment, profile))
+        .await
+        .map_err(|_| crate::openshell_provider::ProviderRefusal::NativeUnproved)?
+}
+
 /// Imports an already-projected non-secret profile through the pinned SDK only.
+// L4-DELETE: replace callers with `dormant_provider_import_with_ctx`.
 pub(crate) async fn dormant_provider_import(
     client: &OpenShellClient,
     deployment: &str,
@@ -1800,7 +2170,21 @@ pub(crate) async fn dormant_provider_import(
     Ok(())
 }
 
+/// Supplies transient credential material directly to native instance creation under `ExecCtx` (D5).
+#[allow(dead_code)]
+pub(crate) async fn dormant_provider_create_with_ctx(
+    ctx: &ExecCtx,
+    client: &OpenShellClient,
+    deployment: &str,
+    provider: openshell_sdk::raw::proto::Provider,
+) -> Result<serde_json::Value, crate::openshell_provider::ProviderRefusal> {
+    ctx.run_cancellable(dormant_provider_create(client, deployment, provider))
+        .await
+        .map_err(|_| crate::openshell_provider::ProviderRefusal::NativeUnproved)?
+}
+
 /// Supplies transient credential material directly to native instance creation.
+// L4-DELETE: replace callers with `dormant_provider_create_with_ctx`.
 pub(crate) async fn dormant_provider_create(
     client: &OpenShellClient,
     deployment: &str,
@@ -1873,7 +2257,54 @@ fn has_final_grpc_error(headers: &http::HeaderMap) -> bool {
 
 #[allow(dead_code)]
 impl NanoHostOpenShellClient {
+    /// Executes one fixed helper command through the retained authenticated raw client under `ExecCtx` (D5).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn exec_sandbox_interactive_with_ctx(
+        &self,
+        ctx: &ExecCtx,
+        sandbox_name: &str,
+        command: &[String],
+        stdin: &mut dyn Read,
+        stdin_length: usize,
+        stdout: &mut dyn Write,
+        output_limit: usize,
+    ) -> Result<ExecSandboxInteractiveResult, EpochFault> {
+        self.exec_sandbox_interactive_inner(
+            Some(ctx.as_deadline()),
+            sandbox_name,
+            command,
+            stdin,
+            stdin_length,
+            stdout,
+            output_limit,
+        )
+        .await
+    }
+
+    /// Starts the timeout-zero Harness and awaits its entry marker bounded by `ExecCtx` (D5).
+    pub(crate) async fn exec_sandbox_worker_bootstrap_with_ctx(
+        &self,
+        ctx: &ExecCtx,
+        request: WorkerBootstrapRequest,
+        sandbox_name: &str,
+    ) -> Result<WorkerBootstrapMonitor, EpochFault> {
+        self.exec_sandbox_worker_bootstrap_inner(Some(ctx.as_deadline()), request, sandbox_name)
+            .await
+    }
+
+    /// Reads the original operation address only, bounded by `ExecCtx` (D5).
+    pub(crate) async fn inspect_incarnation_with_ctx(
+        &self,
+        ctx: &ExecCtx,
+        bound: &BoundAddress<'_, '_>,
+    ) -> Result<Option<SandboxRef>, AddressError> {
+        ctx.run_cancellable(self.inspect_incarnation(bound))
+            .await
+            .map_err(|_| AddressError::Unknown)?
+    }
+
     /// Reads the original operation address only. A miss leaves delivery unknown.
+    // L4-DELETE: replace callers with `inspect_incarnation_with_ctx`.
     pub(crate) async fn inspect_incarnation(
         &self,
         bound: &BoundAddress<'_, '_>,
@@ -1897,7 +2328,36 @@ impl NanoHostOpenShellClient {
         Ok(Some(observed))
     }
 
+    /// Submits the already-authorized original create once under `ExecCtx` (D5).
+    pub(crate) async fn create_incarnation_with_ctx(
+        &self,
+        ctx: &ExecCtx,
+        bound: &BoundAddress<'_, '_>,
+        original_intent: &str,
+        spec: SandboxSpec,
+        policy: SandboxPolicy,
+        mounts: &[StorageMount],
+    ) -> Result<SandboxRef, AddressError> {
+        match self
+            .create_projected_incarnation_with_ctx(
+                ctx,
+                bound,
+                original_intent,
+                spec,
+                policy,
+                (mounts, None),
+            )
+            .await
+        {
+            Ok(IncarnationCreate::Ready(sandbox)) => Ok(sandbox),
+            Err(IncarnationCreateFailure::Unproved(error, _)) => Err(error),
+            Ok(IncarnationCreate::Rejected(_))
+            | Err(IncarnationCreateFailure::ObservationUnproved(_)) => Err(AddressError::Unknown),
+        }
+    }
+
     /// Submits the already-authorized original create once. Recovery calls inspect.
+    // L4-DELETE: replace callers with `create_incarnation_with_ctx`.
     pub(crate) async fn create_incarnation(
         &self,
         bound: &BoundAddress<'_, '_>,
@@ -1925,16 +2385,60 @@ impl NanoHostOpenShellClient {
         }
     }
 
+    /// Sends the original Create with only the Epoch-owned daemon projections under `ExecCtx` (D5).
+    pub(crate) async fn create_projected_incarnation_with_ctx(
+        &self,
+        ctx: &ExecCtx,
+        bound: &BoundAddress<'_, '_>,
+        original_intent: &str,
+        spec: SandboxSpec,
+        policy: SandboxPolicy,
+        storage: (&[StorageMount], Option<&Path>),
+    ) -> Result<IncarnationCreate, IncarnationCreateFailure> {
+        self.create_projected_incarnation_inner(
+            ctx.as_deadline(),
+            bound,
+            original_intent,
+            spec,
+            policy,
+            storage,
+        )
+        .await
+    }
+
     /// Sends the original Create with only the Epoch-owned daemon projections.
+    // L4-DELETE: replace callers with `create_projected_incarnation_with_ctx`.
     pub(crate) async fn create_projected_incarnation(
         &self,
+        bound: &BoundAddress<'_, '_>,
+        original_intent: &str,
+        spec: SandboxSpec,
+        policy: SandboxPolicy,
+        storage: (&[StorageMount], Option<&Path>),
+        deadline: tokio::time::Instant,
+    ) -> Result<IncarnationCreate, IncarnationCreateFailure> {
+        let deadline = ExecDeadline::from_std_deadline(deadline.into_std());
+        self.create_projected_incarnation_inner(
+            &deadline,
+            bound,
+            original_intent,
+            spec,
+            policy,
+            storage,
+        )
+        .await
+    }
+
+    async fn create_projected_incarnation_inner(
+        &self,
+        deadline: &ExecDeadline,
         bound: &BoundAddress<'_, '_>,
         original_intent: &str,
         mut spec: SandboxSpec,
         policy: SandboxPolicy,
         storage: (&[StorageMount], Option<&Path>),
-        deadline: tokio::time::Instant,
     ) -> Result<IncarnationCreate, IncarnationCreateFailure> {
+        deadline.check().map_err(|_| AddressError::Unknown)?;
         bound.create_labels(original_intent, &mut spec.labels)?;
         if spec.name.is_some() {
             return Err(AddressError::Conflict.into());
@@ -1984,79 +2488,96 @@ impl NanoHostOpenShellClient {
         });
         let mut grpc =
             openshell_sdk::raw::GrpcClient::with_interceptor(transport, client.auth_interceptor());
-        tokio::time::timeout_at(deadline, async {
-            #[cfg(test)]
-            if let Some(observer) = &self.fixture_create_dispatch {
-                let _ = observer.send(bound.name().to_owned());
-            }
-            let accepted_id = match grpc.create_sandbox(request).await {
-                Ok(response) => {
-                    let meta = response
-                        .into_inner()
-                        .sandbox
-                        .and_then(|item| item.metadata)
-                        .ok_or(AddressError::Unknown)?;
-                    bound.observe(&meta.workspace, &meta.name, &meta.id, &meta.labels)?;
-                    meta.id
+        deadline
+            .run_cancellable(async {
+                #[cfg(test)]
+                if let Some(observer) = &self.fixture_create_dispatch {
+                    let _ = observer.send(bound.name().to_owned());
                 }
-                Err(_) if replied.load(Ordering::Relaxed) => {
-                    return self
-                        .observe_create_rejection_scope(bound)
+                let accepted_id = match grpc.create_sandbox(request).await {
+                    Ok(response) => {
+                        let meta = response
+                            .into_inner()
+                            .sandbox
+                            .and_then(|item| item.metadata)
+                            .ok_or(AddressError::Unknown)?;
+                        bound.observe(&meta.workspace, &meta.name, &meta.id, &meta.labels)?;
+                        meta.id
+                    }
+                    Err(_) if replied.load(Ordering::Relaxed) => {
+                        return self
+                            .observe_create_rejection_scope(bound)
+                            .await
+                            .map(IncarnationCreate::Rejected)
+                            .map_err(IncarnationCreateFailure::ObservationUnproved);
+                    }
+                    Err(_) => return Err(AddressError::Unknown.into()),
+                };
+                #[cfg(test)]
+                if let Some(accepted) = &self.fixture_accepted_create {
+                    let _ = accepted.send((bound.name().to_owned(), accepted_id.clone()));
+                }
+                loop {
+                    let observed = self
+                        .inspect_incarnation(bound)
                         .await
-                        .map(IncarnationCreate::Rejected)
-                        .map_err(IncarnationCreateFailure::ObservationUnproved);
-                }
-                Err(_) => return Err(AddressError::Unknown.into()),
-            };
-            #[cfg(test)]
-            if let Some(accepted) = &self.fixture_accepted_create {
-                let _ = accepted.send((bound.name().to_owned(), accepted_id.clone()));
-            }
-            loop {
-                let observed = self
-                    .inspect_incarnation(bound)
-                    .await
-                    .and_then(|sandbox| sandbox.ok_or(AddressError::Unknown))
-                    .map_err(|error| {
-                        IncarnationCreateFailure::Unproved(
-                            error,
-                            CreateCertaintyLossPoint::ReadyObservationUnproved,
-                        )
-                    })?;
-                if observed.id != accepted_id {
-                    return Err(AddressError::Conflict.into());
-                }
-                match observed.phase {
-                    SandboxPhase::Ready => return Ok(IncarnationCreate::Ready(observed)),
-                    SandboxPhase::Error => {
-                        return Err(IncarnationCreateFailure::Unproved(
-                            AddressError::Unknown,
-                            CreateCertaintyLossPoint::ReadyErrorPhase,
-                        ));
+                        .and_then(|sandbox| sandbox.ok_or(AddressError::Unknown))
+                        .map_err(|error| {
+                            IncarnationCreateFailure::Unproved(
+                                error,
+                                CreateCertaintyLossPoint::ReadyObservationUnproved,
+                            )
+                        })?;
+                    if observed.id != accepted_id {
+                        return Err(AddressError::Conflict.into());
                     }
-                    SandboxPhase::Deleting => {
-                        return Err(IncarnationCreateFailure::Unproved(
-                            AddressError::Unknown,
-                            CreateCertaintyLossPoint::ReadyObservationUnproved,
-                        ));
+                    match observed.phase {
+                        SandboxPhase::Ready => return Ok(IncarnationCreate::Ready(observed)),
+                        SandboxPhase::Error => {
+                            return Err(IncarnationCreateFailure::Unproved(
+                                AddressError::Unknown,
+                                CreateCertaintyLossPoint::ReadyErrorPhase,
+                            ));
+                        }
+                        SandboxPhase::Deleting => {
+                            return Err(IncarnationCreateFailure::Unproved(
+                                AddressError::Unknown,
+                                CreateCertaintyLossPoint::ReadyObservationUnproved,
+                            ));
+                        }
+                        _ => {
+                            if deadline.sleep_bounded(READY_POLL_INITIAL_DELAY).await.is_err() {
+                                return Err(AddressError::Unknown.into());
+                            }
+                        }
                     }
-                    _ => tokio::time::sleep(READY_POLL_INITIAL_DELAY).await,
                 }
-            }
-        })
-        .await
-        .map_err(|_| {
-            if replied.load(Ordering::Relaxed) {
-                IncarnationCreateFailure::ObservationUnproved(
-                    "Sandbox Create rejection listing timed out",
-                )
-            } else {
-                AddressError::Unknown.into()
-            }
-        })?
+            })
+            .await
+            .map_err(|_| {
+                if replied.load(Ordering::Relaxed) {
+                    IncarnationCreateFailure::ObservationUnproved(
+                        "Sandbox Create rejection listing timed out",
+                    )
+                } else {
+                    AddressError::Unknown.into()
+                }
+            })?
+    }
+
+    /// Reads the complete workspace census for a finished Create bounded by `ExecCtx` (D5).
+    pub(crate) async fn observe_create_rejection_scope_with_ctx(
+        &self,
+        ctx: &ExecCtx,
+        bound: &BoundAddress<'_, '_>,
+    ) -> Result<Option<SandboxRef>, &'static str> {
+        ctx.run_cancellable(self.observe_create_rejection_scope(bound))
+            .await
+            .map_err(|_| "Sandbox Create rejection listing timed out")?
     }
 
     /// Reads the complete workspace census for a finished Create and verifies its original identity.
+    // L4-DELETE: replace callers with `observe_create_rejection_scope_with_ctx`.
     pub(crate) async fn observe_create_rejection_scope(
         &self,
         bound: &BoundAddress<'_, '_>,
@@ -2098,7 +2619,21 @@ impl NanoHostOpenShellClient {
         Ok(Some(sandbox))
     }
 
+    /// Validates complete stock inventory against the admitted incarnation map under `ExecCtx` (D5).
+    pub(crate) async fn inventory_incarnations_with_ctx(
+        &self,
+        ctx: &ExecCtx,
+        scope: ProviderScope<'_>,
+        rows: &[IncarnationRow<'_>],
+        page_size: i32,
+    ) -> Result<ProviderInventory<SandboxRef>, AddressError> {
+        ctx.run_cancellable(self.inventory_incarnations(scope, rows, page_size))
+            .await
+            .map_err(|_| AddressError::Unknown)?
+    }
+
     /// Validates complete stock inventory against the admitted incarnation map.
+    // L4-DELETE: replace callers with `inventory_incarnations_with_ctx`.
     pub(crate) async fn inventory_incarnations(
         &self,
         scope: ProviderScope<'_>,
@@ -2128,8 +2663,26 @@ impl NanoHostOpenShellClient {
         })
     }
 
+    /// Dispatches name-addressed Delete under `ExecCtx` and reads back absence (D5).
+    pub(crate) async fn delete_incarnation_with_ctx(
+        &self,
+        ctx: &ExecCtx,
+        bound: &BoundAddress<'_, '_>,
+        original_native_id: &str,
+        original_attachment_generation: u64,
+    ) -> Result<Absent, AddressError> {
+        self.delete_incarnation_inner(
+            ctx.as_deadline(),
+            bound,
+            original_native_id,
+            original_attachment_generation,
+        )
+        .await
+    }
+
     /// Dispatches name-addressed Delete under the caller's held row, then reads back absence.
     /// Stock inventory cannot join all accepted work, so release requires epoch renewal.
+    // L4-DELETE: replace callers with `delete_incarnation_with_ctx`.
     pub(crate) async fn delete_incarnation(
         &self,
         bound: &BoundAddress<'_, '_>,
@@ -2137,33 +2690,54 @@ impl NanoHostOpenShellClient {
         original_attachment_generation: u64,
         deadline: tokio::time::Instant,
     ) -> Result<Absent, AddressError> {
+        let deadline = ExecDeadline::from_std_deadline(deadline.into_std());
+        self.delete_incarnation_inner(
+            &deadline,
+            bound,
+            original_native_id,
+            original_attachment_generation,
+        )
+        .await
+    }
+
+    async fn delete_incarnation_inner(
+        &self,
+        deadline: &ExecDeadline,
+        bound: &BoundAddress<'_, '_>,
+        original_native_id: &str,
+        original_attachment_generation: u64,
+    ) -> Result<Absent, AddressError> {
+        deadline.check().map_err(|_| AddressError::Unknown)?;
         bound.check_delete(original_native_id, original_attachment_generation)?;
         let client = self.connected().map_err(|_| AddressError::Unknown)?;
-        tokio::time::timeout_at(deadline, async {
-            if self.inspect_incarnation(bound).await?.is_none() {
-                return Ok(Absent::AwaitingPhysicalProof);
-            }
-            let scoped = client.workspace(bound.scope().workspace);
-            match scoped
-                .delete_sandbox(bound.name(), DeleteOptions::default())
-                .await
-            {
-                Ok(receipt)
-                    if matches!(
-                        receipt.outcome,
-                        DeletionOutcome::Completed | DeletionOutcome::Accepted
-                    ) && receipt.sandbox_id.as_deref() == Some(original_native_id) => {}
-                Ok(_) => return Err(AddressError::Conflict),
-                Err(openshell_sdk::SdkError::NotFound { .. }) => {}
-                Err(_) => return Err(AddressError::Unknown),
-            }
-            while self.inspect_incarnation(bound).await?.is_some() {
-                tokio::time::sleep(READY_POLL_INITIAL_DELAY).await;
-            }
-            Ok(Absent::AwaitingPhysicalProof)
-        })
-        .await
-        .map_err(|_| AddressError::Unknown)?
+        deadline
+            .run_cancellable(async {
+                if self.inspect_incarnation(bound).await?.is_none() {
+                    return Ok(Absent::AwaitingPhysicalProof);
+                }
+                let scoped = client.workspace(bound.scope().workspace);
+                match scoped
+                    .delete_sandbox(bound.name(), DeleteOptions::default())
+                    .await
+                {
+                    Ok(receipt)
+                        if matches!(
+                            receipt.outcome,
+                            DeletionOutcome::Completed | DeletionOutcome::Accepted
+                        ) && receipt.sandbox_id.as_deref() == Some(original_native_id) => {}
+                    Ok(_) => return Err(AddressError::Conflict),
+                    Err(openshell_sdk::SdkError::NotFound { .. }) => {}
+                    Err(_) => return Err(AddressError::Unknown),
+                }
+                while self.inspect_incarnation(bound).await?.is_some() {
+                    if deadline.sleep_bounded(READY_POLL_INITIAL_DELAY).await.is_err() {
+                        return Err(AddressError::Unknown);
+                    }
+                }
+                Ok(Absent::AwaitingPhysicalProof)
+            })
+            .await
+            .map_err(|_| AddressError::Unknown)?
     }
 }
 
@@ -3439,7 +4013,7 @@ pub(crate) mod tests {
             .expect("OpenShell client production section")
             .0;
         let bridge = source
-            .split_once("pub async fn open_sandbox_bridge(")
+            .split_once("async fn open_sandbox_bridge_inner(")
             .expect("the stock bridge owner must be present")
             .1
             .split_once("/// Closes one bridge")
@@ -3466,9 +4040,10 @@ pub(crate) mod tests {
         let fixed_target = bridge
             .find("SANDBOX_INTEGRATION_TARGET")
             .expect("one fixed bridge target");
-        let hard_bound = bridge
-            .find("BRIDGE_REESTABLISH_HARD_BOUND")
-            .expect("existing bridge hard bound");
+        assert!(
+            !bridge.contains("BRIDGE_REESTABLISH_HARD_BOUND"),
+            "D5: open_sandbox_bridge_inner must use ExecCtx deadline, not a local 20s timer"
+        );
         let attempt_loop = bridge.find("loop {").expect("bounded bridge attempt loop");
         let select = bridge
             .find("tokio::select!")
@@ -3504,9 +4079,9 @@ pub(crate) mod tests {
             .map(|position| abort + position)
             .expect("active attempt join");
         let backoff = bridge[await_active..]
-            .find("sleep(Duration::from_millis(")
+            .find("sleep_bounded(Duration::from_millis(")
             .map(|position| await_active + position)
-            .expect("short bridge attempt backoff");
+            .expect("short ExecCtx-bounded bridge attempt backoff");
         let final_revoke = bridge
             .rfind(&revoke_rpc)
             .expect("deadline revokes the shared SSH token");
@@ -3515,8 +4090,7 @@ pub(crate) mod tests {
             .expect("deadline fails bridge admission");
         assert!(
             create < fixed_target
-                && fixed_target < hard_bound
-                && hard_bound < attempt_loop
+                && fixed_target < attempt_loop
                 && attempt_loop < forward
                 && forward < select
                 && select < harness_ready
@@ -3939,5 +4513,152 @@ pub(crate) mod tests {
                 "unary worker bootstrap retained interactive shape {forbidden}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn l2_openshell_client_exec_ctx_honors_cancel_epoch_and_manual_deadline() {
+        use std::sync::Arc;
+        use crate::exec_ctx::{AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget};
+        use crate::host_control::AttemptId;
+
+        // Verify connect() no longer installs client-local 10s/120s timeouts on the channel.
+        let connect_src = include_str!("openshell_client.rs")
+            .split_once("async fn connect_with_deadline(")
+            .expect("connect_with_deadline")
+            .1
+            .split_once("pub(crate) async fn health_with_ctx(")
+            .expect("end of connect_with_deadline")
+            .0;
+        assert!(!connect_src.contains(".timeout("));
+        assert!(!connect_src.contains(".connect_timeout("));
+
+        // Pre-cancelled / expired / epoch-failed ExecCtx aborts before touching any Gateway RPC.
+        let epoch_id = "hepoch_01960000-0000-7000-8000-000000000001";
+        let inc_id = "sbxi_01960000-0000-7000-8000-000000000001";
+        let sandbox_name = crate::openshell_address::sandbox_name(inc_id).expect("sandbox name");
+        let (sdk_client, _gateway) = create_gateway_fixture_for(
+            "ready-stalled",
+            &sandbox_name,
+            Some((inc_id, epoch_id)),
+        )
+        .await;
+        let mut client = super::NanoHostOpenShellClient::new(
+            "https://127.0.0.1:17670".to_string(),
+            PathBuf::from("/tmp"),
+        );
+        client.fixture_client(sdk_client);
+
+        let clock = Arc::new(ManualClock::new(1_000));
+        let cancel = AttemptCancelHandle::new();
+        let epoch = EpochCancelToken::new();
+        let ctx = ExecCtx::bind(
+            AttemptId::for_test(201),
+            OwnerBudget::new(60_000, None, None),
+            clock.now(),
+            clock.clone(),
+            cancel.clone(),
+            epoch.clone(),
+        );
+        cancel.cancel();
+        assert!(client.health_with_ctx(&ctx).await.is_err());
+
+        // In-flight create_projected_incarnation_with_ctx aborts promptly on ManualClock expiry
+        // instead of waiting for any hardcoded 120s timer.
+        let clock2 = Arc::new(ManualClock::new(2_000));
+        let cancel2 = AttemptCancelHandle::new();
+        let epoch2 = EpochCancelToken::new();
+        let ctx2 = ExecCtx::bind(
+            AttemptId::for_test(202),
+            OwnerBudget::new(500, None, None),
+            clock2.now(),
+            clock2.clone(),
+            cancel2,
+            epoch2,
+        );
+        let scope = crate::openshell_address::ProviderScope {
+            gateway: "https://127.0.0.1:17670",
+            workspace: crate::openshell_address::GATEWAY_WORKSPACE,
+            host_epoch: epoch_id,
+        };
+        let mut rows = [crate::openshell_address::IncarnationRow {
+            scope,
+            incarnation: inc_id,
+            mapping_version: 1,
+            create_intent: "intent-l2",
+            native_id: None,
+            attachment_generation: 1,
+            stopped: false,
+        }];
+        let bound = crate::openshell_address::BoundAddress::from_rows(scope, &mut rows, inc_id)
+            .expect("bind address");
+        let spec = openshell_sdk::SandboxSpec::default();
+        let policy = SandboxPolicy::default();
+        let clock_adv = clock2.clone();
+        let adv = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            clock_adv.advance_ms(500);
+        });
+        let started = std::time::Instant::now();
+        let res = client
+            .create_projected_incarnation_with_ctx(
+                &ctx2,
+                &bound,
+                "intent-l2",
+                spec,
+                policy,
+                (&[], None),
+            )
+            .await;
+        adv.await.unwrap();
+        assert!(res.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // Epoch invalidation aborts an in-flight delete_incarnation_with_ctx immediately.
+        let (sdk_client_del, _gateway_del) = create_gateway_fixture_for(
+            "delete-stalled",
+            &sandbox_name,
+            Some((inc_id, epoch_id)),
+        )
+        .await;
+        let mut client_del = super::NanoHostOpenShellClient::new(
+            "https://127.0.0.1:17670".to_string(),
+            PathBuf::from("/tmp"),
+        );
+        client_del.fixture_client(sdk_client_del);
+        let clock3 = Arc::new(ManualClock::new(3_000));
+        let cancel3 = AttemptCancelHandle::new();
+        let epoch3 = EpochCancelToken::new();
+        let ctx3 = ExecCtx::bind(
+            AttemptId::for_test(203),
+            OwnerBudget::new(60_000, None, None),
+            clock3.now(),
+            clock3,
+            cancel3,
+            epoch3.clone(),
+        );
+        let mut del_rows = [crate::openshell_address::IncarnationRow {
+            scope,
+            incarnation: inc_id,
+            mapping_version: 1,
+            create_intent: "intent-l2",
+            native_id: Some("native-id"),
+            attachment_generation: 1,
+            stopped: false,
+        }];
+        let bound_del =
+            crate::openshell_address::BoundAddress::from_rows(scope, &mut del_rows, inc_id)
+                .expect("bind delete address");
+        let epoch_inv = epoch3.clone();
+        let inv = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            epoch_inv.invalidate("epoch fault");
+        });
+        let started_del = std::time::Instant::now();
+        let del_res = client_del
+            .delete_incarnation_with_ctx(&ctx3, &bound_del, "native-id", 1)
+            .await;
+        inv.await.unwrap();
+        assert!(del_res.is_err());
+        assert!(started_del.elapsed() < Duration::from_secs(5));
     }
 }

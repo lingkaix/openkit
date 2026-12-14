@@ -11,12 +11,16 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
+
+use crate::exec_ctx::{
+    EpochCancelToken, ExecCtx, ExecDeadline, OwnerBudget, RegisteredChild, SystemClock,
+};
 
 /// Host root for private scan repositories, outside the bind-mounted worktree.
 pub const WORKSPACE_SCAN_ROOT: &str = "/var/lib/openkit/nanohost-workspace-scan";
@@ -502,15 +506,46 @@ pub fn execute_collect(
     collector.collect(&command)
 }
 
+/// Runs the production collection scan completely off-lock using a by-value `CollectPlan` and `ExecCtx` (D5).
+#[allow(dead_code)]
+pub(crate) fn execute_collect_with_exec_ctx(
+    plan: &crate::epoch_coordinator::CollectPlan,
+    request_id: &str,
+    input: &serde_json::Value,
+    ctx: &ExecCtx,
+) -> WorkspaceCollectDelivery {
+    execute_collect_with_plan_inner(
+        plan,
+        request_id,
+        input,
+        CollectCancelCtx::Exec(ctx.as_deadline().clone()),
+    )
+}
+
 /// Runs the production collection scan completely off-lock using a by-value `CollectPlan` and `ExecutionContext` (C7, A10).
+// L4-DELETE: replace callers with `execute_collect_with_exec_ctx`.
 pub(crate) fn execute_collect_with_plan(
     plan: &crate::epoch_coordinator::CollectPlan,
     request_id: &str,
     input: &serde_json::Value,
     ctx: &crate::epoch_coordinator::ExecutionContext,
 ) -> WorkspaceCollectDelivery {
+    execute_collect_with_plan_inner(
+        plan,
+        request_id,
+        input,
+        CollectCancelCtx::Legacy(ctx.clone()),
+    )
+}
+
+fn execute_collect_with_plan_inner(
+    plan: &crate::epoch_coordinator::CollectPlan,
+    request_id: &str,
+    input: &serde_json::Value,
+    ctx: CollectCancelCtx,
+) -> WorkspaceCollectDelivery {
     let started = Instant::now();
-    if ctx.check_gate().is_err() {
+    if ctx.check().is_err() {
         return effect_failed(request_id);
     }
     let mut command = match validate_collect_value(input) {
@@ -525,7 +560,7 @@ pub(crate) fn execute_collect_with_plan(
         Ok(resolved) => resolved,
         Err(_) => return effect_failed(request_id),
     };
-    if ctx.check_gate().is_err() {
+    if ctx.check().is_err() {
         return effect_failed(request_id);
     }
     command.native_provider_values = plan.native_provider_values.clone();
@@ -544,7 +579,7 @@ pub(crate) fn execute_collect_with_plan(
         &store,
         resolved.worktree,
         started,
-        Some(ctx.clone()),
+        Some(ctx),
     ) {
         Ok(collector) => collector,
         Err(()) => return effect_failed(request_id),
@@ -567,6 +602,12 @@ pub fn pinned_git() -> Result<PathBuf, ()> {
     }
 }
 
+/// Admits the profile-owned Git capability bounded by `ExecCtx` (D5).
+#[allow(dead_code)]
+pub(crate) fn verify_host_git_with_ctx(ctx: &ExecCtx) -> Result<(), &'static str> {
+    verify_git_capability_with_deadline(Path::new(HOST_GIT), Some(ctx.as_deadline()))
+}
+
 /// Admits the profile-owned Git capability before the service accepts work.
 ///
 /// # Errors
@@ -582,6 +623,13 @@ pub fn verify_host_git() -> Result<(), &'static str> {
 ///
 /// Rejects absent, non-executable, symlink, malformed, failed, oversized, or timed-out observations.
 fn verify_git_capability(path: &Path) -> Result<(), &'static str> {
+    verify_git_capability_with_deadline(path, None)
+}
+
+fn verify_git_capability_with_deadline(
+    path: &Path,
+    override_deadline: Option<&ExecDeadline>,
+) -> Result<(), &'static str> {
     const REJECTED: &str = "nanohost git prerequisite rejected";
     let profile: serde_json::Value =
         serde_json::from_str(include_str!("../deploy/host-manifest.json")).map_err(|_| REJECTED)?;
@@ -606,15 +654,25 @@ fn verify_git_capability(path: &Path) -> Result<(), &'static str> {
     if !meta.file_type().is_file() || meta.mode() & 0o111 == 0 {
         return Err(REJECTED);
     }
+    let exec_deadline = match override_deadline {
+        Some(deadline) => deadline.clone(),
+        None => ExecDeadline::from_budget(
+            OwnerBudget::new(timeout.saturating_mul(1_000), None, None),
+            Arc::new(SystemClock::new()),
+            EpochCancelToken::new(),
+        ),
+    };
+    let cancel_ctx = CollectCancelCtx::Exec(exec_deadline.clone());
     let mut command = Command::new(path);
     command.arg("--version").env_clear();
-    let observed = capture(
+    let observed = capture_with_ctx(
         &mut command,
         StdinSource::None,
         false,
         4096,
         0,
-        Instant::now() + Duration::from_secs(timeout),
+        exec_deadline.deadline_at(),
+        Some(&cancel_ctx),
         None,
     )
     .map_err(|_| REJECTED)?;
@@ -773,6 +831,36 @@ impl CollectLimits {
     }
 }
 
+#[derive(Clone)]
+enum CollectCancelCtx {
+    Exec(ExecDeadline),
+    // L4-DELETE: legacy `epoch_coordinator::ExecutionContext` bridge.
+    Legacy(crate::epoch_coordinator::ExecutionContext),
+}
+
+impl CollectCancelCtx {
+    fn deadline_at(&self) -> Instant {
+        match self {
+            Self::Exec(d) => d.deadline_at(),
+            Self::Legacy(c) => c.deadline_at,
+        }
+    }
+
+    fn check(&self) -> Result<(), ()> {
+        match self {
+            Self::Exec(d) => d.check().map_err(|_| ()),
+            Self::Legacy(c) => c.check_gate().map_err(|_| ()),
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        match self {
+            Self::Exec(d) => d.remaining(),
+            Self::Legacy(c) => c.remaining(),
+        }
+    }
+}
+
 struct GitStore {
     bin: PathBuf,
     dir: PathBuf,
@@ -781,7 +869,7 @@ struct GitStore {
     home: PathBuf,
     template: PathBuf,
     attempt: PathBuf,
-    ctx: Option<crate::epoch_coordinator::ExecutionContext>,
+    ctx: Option<CollectCancelCtx>,
 }
 
 struct TreeObject {
@@ -882,7 +970,7 @@ impl WorkspaceCollector {
         store: &Path,
         worktree_fd: OwnedFd,
         started: Instant,
-        ctx: Option<crate::epoch_coordinator::ExecutionContext>,
+        ctx: Option<CollectCancelCtx>,
     ) -> Result<Self, ()> {
         let mut collector = Self {
             git: GitStore {
@@ -2143,6 +2231,9 @@ impl WorkspaceCollector {
     }
 
     fn expired(&self) -> bool {
+        if let Some(ctx) = self.git.ctx.as_ref() {
+            return ctx.check().is_err();
+        }
         std::time::Instant::now() >= self.deadline_at()
     }
 
@@ -2150,7 +2241,7 @@ impl WorkspaceCollector {
         self.git
             .ctx
             .as_ref()
-            .map(|ctx| ctx.deadline_at)
+            .map(CollectCancelCtx::deadline_at)
             .unwrap_or_else(|| {
                 self.started
                     .checked_add(self.limits.deadline)
@@ -2313,7 +2404,7 @@ impl GitStore {
         attempt: bool,
         deadline: Instant,
     ) -> Result<(i32, Vec<u8>), ScanFault> {
-        if std::time::Instant::now() >= deadline {
+        if check_capture_live(deadline, self.ctx.as_ref()).is_err() {
             return Err(ScanFault::Failed);
         }
         let mut command = self.command(attempt);
@@ -2406,6 +2497,7 @@ struct CaptureOutcome {
 
 type ChunkObserver<'a> = dyn FnMut(&[u8]) -> Result<bool, ScanFault> + 'a;
 
+#[cfg(test)]
 fn capture(
     command: &mut Command,
     stdin: StdinSource,
@@ -2427,6 +2519,82 @@ fn capture(
     )
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn capture_with_exec_ctx(
+    command: &mut Command,
+    stdin: StdinSource,
+    allow_nonzero: bool,
+    max_stdout: usize,
+    max_stdin: u64,
+    ctx: &ExecCtx,
+    on_chunk: Option<&mut ChunkObserver<'_>>,
+) -> Result<CaptureOutcome, ScanFault> {
+    let cancel_ctx = CollectCancelCtx::Exec(ctx.as_deadline().clone());
+    capture_with_ctx(
+        command,
+        stdin,
+        allow_nonzero,
+        max_stdout,
+        max_stdin,
+        ctx.deadline_at(),
+        Some(&cancel_ctx),
+        on_chunk,
+    )
+}
+
+fn check_capture_live(deadline: Instant, ctx: Option<&CollectCancelCtx>) -> Result<(), ScanFault> {
+    if let Some(ctx) = ctx {
+        ctx.check().map_err(|()| ScanFault::Failed)
+    } else if std::time::Instant::now() >= deadline {
+        Err(ScanFault::Failed)
+    } else {
+        Ok(())
+    }
+}
+
+enum ManagedChild {
+    Registered(RegisteredChild),
+    Legacy(Child, u32),
+}
+
+impl ManagedChild {
+    fn kill_and_reap(&mut self) -> Option<ExitStatus> {
+        match self {
+            Self::Registered(registered) => registered.kill_and_reap(),
+            Self::Legacy(child, pid) => {
+                kill_group(*pid);
+                child.wait().ok()
+            }
+        }
+    }
+
+    fn wait_until_exit(
+        self,
+        deadline: Instant,
+        ctx: Option<&CollectCancelCtx>,
+    ) -> Result<ExitStatus, ScanFault> {
+        match self {
+            Self::Registered(registered) => registered
+                .wait_blocking()
+                .map_err(|_| ScanFault::Failed),
+            Self::Legacy(mut child, pid) => loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => return Ok(status),
+                    Ok(None) if check_capture_live(deadline, ctx).is_ok() => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    _ => {
+                        kill_group(pid);
+                        let _ = child.wait();
+                        return Err(ScanFault::Failed);
+                    }
+                }
+            },
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_with_ctx(
     command: &mut Command,
@@ -2435,12 +2603,10 @@ fn capture_with_ctx(
     max_stdout: usize,
     max_stdin: u64,
     deadline: Instant,
-    ctx: Option<&crate::epoch_coordinator::ExecutionContext>,
+    ctx: Option<&CollectCancelCtx>,
     mut on_chunk: Option<&mut ChunkObserver<'_>>,
 ) -> Result<CaptureOutcome, ScanFault> {
-    if std::time::Instant::now() >= deadline || ctx.is_some_and(|c| c.check_gate().is_err()) {
-        return Err(ScanFault::Failed);
-    }
+    check_capture_live(deadline, ctx)?;
     let has_stdin = !matches!(stdin, StdinSource::None);
     command.process_group(0);
     command.stdin(if has_stdin {
@@ -2451,100 +2617,171 @@ fn capture_with_ctx(
     command.stdout(Stdio::piped());
     command.stderr(Stdio::null());
     let mut child = command.spawn().map_err(|_| ScanFault::Failed)?;
-    let pid = child.id();
-    let writer = match spawn_writer(has_stdin, &mut child, stdin, max_stdin) {
-        Ok(writer) => writer,
-        Err(fault) => {
+    let child_stdin = if has_stdin {
+        Some(child.stdin.take().ok_or_else(|| {
+            let pid = child.id();
             kill_group(pid);
             let _ = child.wait();
-            return Err(fault);
+            ScanFault::Failed
+        })?)
+    } else {
+        None
+    };
+    let child_stdout = child.stdout.take().ok_or_else(|| {
+        let pid = child.id();
+        kill_group(pid);
+        let _ = child.wait();
+        ScanFault::Failed
+    })?;
+    let mut managed = match ctx {
+        Some(CollectCancelCtx::Exec(exec_deadline)) => ManagedChild::Registered(
+            exec_deadline
+                .register_child(child, true)
+                .map_err(|_| ScanFault::Failed)?,
+        ),
+        None => {
+            let exec_deadline = ExecDeadline::from_std_deadline(deadline);
+            ManagedChild::Registered(
+                exec_deadline
+                    .register_child(child, true)
+                    .map_err(|_| ScanFault::Failed)?,
+            )
+        }
+        Some(CollectCancelCtx::Legacy(_)) => {
+            let pid = child.id();
+            ManagedChild::Legacy(child, pid)
         }
     };
-    let read_result = match child.stdout.take() {
-        Some(stdout) => read_stdout(stdout, pid, max_stdout, deadline, ctx, &mut on_chunk),
-        None => Err(ScanFault::Failed),
-    };
-    if read_result.is_err() {
-        kill_group(pid);
-    }
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) if writer.as_ref().is_none_or(|writer| writer.is_finished()) => {
-                break status;
-            }
-            Ok(_)
-                if Instant::now() < deadline && ctx.is_none_or(|c| c.check_gate().is_ok()) =>
-            {
-                thread::sleep(Duration::from_millis(1))
-            }
-            _ => {
-                kill_group(pid);
-                let _ = child.wait();
-                let _ = join_writer(writer);
+
+    let io_result = pump_child_io(
+        child_stdin,
+        stdin,
+        max_stdin,
+        child_stdout,
+        max_stdout,
+        deadline,
+        ctx,
+        &mut on_chunk,
+    );
+    match io_result {
+        Err(fault) => {
+            let _ = managed.kill_and_reap();
+            Err(fault)
+        }
+        Ok(outcome) if outcome.halted => {
+            let status = managed.kill_and_reap();
+            Ok(CaptureOutcome {
+                code: status.and_then(|s| s.code()).unwrap_or(0),
+                stdout: outcome.stdout,
+            })
+        }
+        Ok(outcome) => {
+            let status = managed.wait_until_exit(deadline, ctx)?;
+            if !outcome.stdin_ok {
                 return Err(ScanFault::Failed);
             }
-        }
-    };
-    let write_result = join_writer(writer);
-    let outcome = read_result?;
-    if outcome.halted {
-        return Ok(CaptureOutcome {
-            code: status.code().unwrap_or(0),
-            stdout: outcome.stdout,
-        });
-    }
-    write_result?;
-    let code = status.code().ok_or(ScanFault::Failed)?;
-    if code == 0 || allow_nonzero {
-        Ok(CaptureOutcome {
-            code,
-            stdout: outcome.stdout,
-        })
-    } else {
-        Err(ScanFault::Failed)
-    }
-}
-
-fn spawn_writer(
-    has_stdin: bool,
-    child: &mut Child,
-    stdin: StdinSource,
-    max_stdin: u64,
-) -> Result<Option<thread::JoinHandle<Result<(), ()>>>, ScanFault> {
-    if !has_stdin {
-        return Ok(None);
-    }
-    let input = child.stdin.take().ok_or(ScanFault::Failed)?;
-    Ok(Some(thread::spawn(move || {
-        write_stdin(input, stdin, max_stdin)
-    })))
-}
-
-fn write_stdin(mut input: impl Write, source: StdinSource, limit: u64) -> Result<(), ()> {
-    match source {
-        StdinSource::None => Ok(()),
-        StdinSource::Bytes(bytes) => {
-            if bytes.len() as u64 > limit {
-                return Err(());
+            let code = status.code().ok_or(ScanFault::Failed)?;
+            if code == 0 || allow_nonzero {
+                Ok(CaptureOutcome {
+                    code,
+                    stdout: outcome.stdout,
+                })
+            } else {
+                Err(ScanFault::Failed)
             }
-            input.write_all(&bytes).map_err(|_| ())
         }
-        StdinSource::File(fd) => {
-            let mut file = File::from(fd);
-            let mut buf = [0u8; 65_536];
-            let mut total = 0u64;
-            loop {
-                let read = file.read(&mut buf).map_err(|_| ())?;
-                if read == 0 {
-                    break;
-                }
-                total = total.saturating_add(read as u64);
-                if total > limit {
+    }
+}
+
+struct StdinFeeder {
+    pipe: ChildStdin,
+    source: StdinFeederSource,
+    buf: Vec<u8>,
+    offset: usize,
+    written: u64,
+    limit: u64,
+}
+
+enum StdinFeederSource {
+    Bytes,
+    File(File),
+}
+
+impl StdinFeeder {
+    fn new(pipe: ChildStdin, source: StdinSource, limit: u64) -> Result<Option<Self>, ()> {
+        match source {
+            StdinSource::None => Ok(None),
+            StdinSource::Bytes(bytes) => {
+                if bytes.len() as u64 > limit {
                     return Err(());
                 }
-                input.write_all(&buf[..read]).map_err(|_| ())?;
+                if bytes.is_empty() {
+                    return Ok(None);
+                }
+                set_nonblocking(pipe.as_raw_fd()).map_err(|_| ())?;
+                Ok(Some(Self {
+                    pipe,
+                    source: StdinFeederSource::Bytes,
+                    buf: bytes,
+                    offset: 0,
+                    written: 0,
+                    limit,
+                }))
             }
-            Ok(())
+            StdinSource::File(fd) => {
+                set_nonblocking(pipe.as_raw_fd()).map_err(|_| ())?;
+                Ok(Some(Self {
+                    pipe,
+                    source: StdinFeederSource::File(File::from(fd)),
+                    buf: Vec::new(),
+                    offset: 0,
+                    written: 0,
+                    limit,
+                }))
+            }
+        }
+    }
+
+    fn as_raw_fd(&self) -> i32 {
+        self.pipe.as_raw_fd()
+    }
+
+    /// Writes as much buffered data as possible without blocking.
+    /// Returns `Ok(true)` when finished (caller should drop the feeder to send EOF),
+    /// `Ok(false)` when more bytes remain, or `Err(())` on limit overflow or write failure.
+    fn step_write(&mut self) -> Result<bool, ()> {
+        loop {
+            if self.offset < self.buf.len() {
+                match self.pipe.write(&self.buf[self.offset..]) {
+                    Ok(0) => return Err(()),
+                    Ok(n) => {
+                        self.offset += n;
+                        continue;
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => return Ok(false),
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => return Err(()),
+                }
+            }
+            match &mut self.source {
+                StdinFeederSource::Bytes => return Ok(true),
+                StdinFeederSource::File(file) => {
+                    self.buf.resize(65_536, 0);
+                    match file.read(&mut self.buf) {
+                        Ok(0) => return Ok(true),
+                        Ok(n) => {
+                            self.buf.truncate(n);
+                            self.offset = 0;
+                            self.written = self.written.saturating_add(n as u64);
+                            if self.written > self.limit {
+                                return Err(());
+                            }
+                        }
+                        Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                        Err(_) => return Err(()),
+                    }
+                }
+            }
         }
     }
 }
@@ -2552,92 +2789,138 @@ fn write_stdin(mut input: impl Write, source: StdinSource, limit: u64) -> Result
 struct ReadOutcome {
     stdout: Vec<u8>,
     halted: bool,
+    stdin_ok: bool,
 }
 
-fn read_stdout(
-    mut stdout: impl Read + AsRawFd,
-    pid: u32,
+/// Multiplexes non-blocking stdin writes and stdout reads on the calling thread under `ExecCtx`/deadline
+/// without spawning an extra writer thread (D5 / SC2).
+#[allow(clippy::too_many_arguments)]
+fn pump_child_io(
+    child_stdin: Option<ChildStdin>,
+    stdin_source: StdinSource,
+    max_stdin: u64,
+    mut stdout: ChildStdout,
     max_stdout: usize,
     deadline: Instant,
-    ctx: Option<&crate::epoch_coordinator::ExecutionContext>,
+    ctx: Option<&CollectCancelCtx>,
     on_chunk: &mut Option<&mut ChunkObserver<'_>>,
 ) -> Result<ReadOutcome, ScanFault> {
     set_nonblocking(stdout.as_raw_fd()).map_err(|_| ScanFault::Failed)?;
+    let mut stdin_ok = true;
+    let mut feeder = match child_stdin {
+        Some(pipe) => match StdinFeeder::new(pipe, stdin_source, max_stdin) {
+            Ok(feeder) => feeder,
+            Err(()) => {
+                stdin_ok = false;
+                None
+            }
+        },
+        None => None,
+    };
     let mut buf = Vec::new();
     let mut total = 0usize;
     let mut chunk = [0u8; 65_536];
     loop {
-        if std::time::Instant::now() >= deadline || ctx.is_some_and(|c| c.check_gate().is_err()) {
-            kill_group(pid);
-            return Err(ScanFault::Failed);
-        }
-        let Some(timeout) = poll_timeout(deadline) else {
-            kill_group(pid);
+        check_capture_live(deadline, ctx)?;
+        let Some(timeout) = poll_timeout_for(deadline, ctx) else {
             return Err(ScanFault::Failed);
         };
-        let timeout = if ctx.is_some() { timeout.min(25) } else { timeout };
-        let mut polled = libc::pollfd {
-            fd: stdout.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ready = unsafe { libc::poll(&mut polled, 1, timeout) };
+        let mut pollfds = [
+            libc::pollfd {
+                fd: stdout.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: feeder.as_ref().map_or(-1, StdinFeeder::as_raw_fd),
+                events: libc::POLLOUT,
+                revents: 0,
+            },
+        ];
+        let nfds = if feeder.is_some() { 2 } else { 1 };
+        let ready = unsafe { libc::poll(pollfds.as_mut_ptr(), nfds, timeout) };
         if ready < 0 {
             if errno_value() == libc::EINTR {
                 continue;
             }
-            kill_group(pid);
             return Err(ScanFault::Failed);
         }
         if ready == 0 {
             continue;
         }
-        match stdout.read(&mut chunk) {
-            Ok(0) => {
-                return Ok(ReadOutcome {
-                    stdout: buf,
-                    halted: false,
-                });
-            }
-            Ok(read) => {
-                total = total.saturating_add(read);
-                if total > max_stdout {
-                    kill_group(pid);
-                    return Err(ScanFault::Failed);
-                }
-                let bytes = &chunk[..read];
-                if let Some(callback) = on_chunk.as_mut() {
-                    match callback(bytes) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            kill_group(pid);
-                            return Ok(ReadOutcome {
-                                stdout: buf,
-                                halted: true,
-                            });
-                        }
-                        Err(fault) => {
-                            kill_group(pid);
-                            return Err(fault);
-                        }
+        if nfds == 2 && pollfds[1].revents != 0 {
+            if (pollfds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                stdin_ok = false;
+                feeder = None;
+            } else if let Some(active) = feeder.as_mut() {
+                match active.step_write() {
+                    Ok(true) => {
+                        feeder = None;
+                    }
+                    Ok(false) => {}
+                    Err(()) => {
+                        stdin_ok = false;
+                        feeder = None;
                     }
                 }
-                if on_chunk.is_none() {
-                    buf.extend_from_slice(bytes);
-                }
             }
-            Err(error)
-                if error.kind() == ErrorKind::WouldBlock
-                    || error.kind() == ErrorKind::Interrupted => {}
-            Err(_) => {
-                kill_group(pid);
-                return Err(ScanFault::Failed);
+        }
+        if pollfds[0].revents != 0 {
+            match stdout.read(&mut chunk) {
+                Ok(0) => {
+                    if feeder.is_some() {
+                        stdin_ok = false;
+                    }
+                    return Ok(ReadOutcome {
+                        stdout: buf,
+                        halted: false,
+                        stdin_ok,
+                    });
+                }
+                Ok(read) => {
+                    total = total.saturating_add(read);
+                    if total > max_stdout {
+                        return Err(ScanFault::Failed);
+                    }
+                    let bytes = &chunk[..read];
+                    if let Some(callback) = on_chunk.as_mut() {
+                        match callback(bytes) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                return Ok(ReadOutcome {
+                                    stdout: buf,
+                                    halted: true,
+                                    stdin_ok,
+                                });
+                            }
+                            Err(fault) => {
+                                return Err(fault);
+                            }
+                        }
+                    }
+                    if on_chunk.is_none() {
+                        buf.extend_from_slice(bytes);
+                    }
+                }
+                Err(error)
+                    if error.kind() == ErrorKind::WouldBlock
+                        || error.kind() == ErrorKind::Interrupted => {}
+                Err(_) => {
+                    return Err(ScanFault::Failed);
+                }
             }
         }
     }
 }
 
-fn poll_timeout(deadline: Instant) -> Option<i32> {
+fn poll_timeout_for(deadline: Instant, ctx: Option<&CollectCancelCtx>) -> Option<i32> {
+    if let Some(ctx) = ctx {
+        if ctx.check().is_err() {
+            return None;
+        }
+        let millis = ctx.remaining().as_millis();
+        return Some(i32::try_from(millis).unwrap_or(i32::MAX).clamp(1, 25));
+    }
     let now = std::time::Instant::now();
     if now >= deadline {
         return None;
@@ -2652,16 +2935,6 @@ fn kill_group(pid: u32) {
     }
     unsafe {
         libc::kill(-i32::try_from(pid).unwrap_or(i32::MAX), libc::SIGKILL);
-    }
-}
-
-fn join_writer(writer: Option<thread::JoinHandle<Result<(), ()>>>) -> Result<(), ScanFault> {
-    let Some(writer) = writer else {
-        return Ok(());
-    };
-    match writer.join() {
-        Ok(Ok(())) => Ok(()),
-        _ => Err(ScanFault::Failed),
     }
 }
 
@@ -3966,6 +4239,105 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::*;
+
+    #[test]
+    fn l2_capture_with_exec_ctx_kills_process_group_and_streams_stdin_without_spawn() {
+        use crate::exec_ctx::{AttemptCancelHandle, Clock, ManualClock};
+        use crate::host_control::AttemptId;
+
+        // Case 1: Large stdin (> 64 KiB pipe buffer) streams cleanly via multiplexed poll.
+        let clock = Arc::new(SystemClock::new());
+        let cancel = AttemptCancelHandle::new();
+        let epoch = EpochCancelToken::new();
+        let ctx = ExecCtx::bind(
+            AttemptId::for_test(501),
+            OwnerBudget::new(10_000, None, None),
+            clock.now(),
+            clock.clone(),
+            cancel.clone(),
+            epoch.clone(),
+        );
+        let payload = vec![b'z'; 256 * 1024];
+        let mut cat = Command::new("/bin/cat");
+        let out = capture_with_exec_ctx(
+            &mut cat,
+            StdinSource::Bytes(payload.clone()),
+            false,
+            512 * 1024,
+            512 * 1024,
+            &ctx,
+            None,
+        )
+        .expect("multiplexed stdin/stdout capture");
+        assert_eq!(out.code, 0);
+        assert_eq!(out.stdout, payload);
+
+        // Case 2: Process-group kill and reap on cancel kills grandchild too.
+        let pid_file = std::env::temp_dir().join(format!(
+            "openkit-collect-pgid-{}.pid",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&pid_file);
+        let mut sh = Command::new("/bin/sh");
+        sh.arg("-c")
+            .arg("sleep 30 & echo $! > \"$1\"; wait")
+            .arg("sh")
+            .arg(&pid_file);
+        let pid_file_bg = pid_file.clone();
+        let cancel_bg = cancel.clone();
+        let trigger = thread::spawn(move || {
+            for _ in 0..200 {
+                if let Ok(text) = fs::read_to_string(&pid_file_bg)
+                    && let Ok(pid) = text.trim().parse::<libc::pid_t>()
+                    && pid > 1
+                {
+                    cancel_bg.cancel();
+                    return pid;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("grandchild pid file missing");
+        });
+        let res = capture_with_exec_ctx(&mut sh, StdinSource::None, false, 1024, 0, &ctx, None);
+        let grandchild_pid = trigger.join().unwrap();
+        let _ = fs::remove_file(&pid_file);
+        assert!(res.is_err());
+        let mut dead = false;
+        for _ in 0..50 {
+            if unsafe { libc::kill(grandchild_pid, 0) } == -1 {
+                dead = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(dead, "grandchild pid {grandchild_pid} survived process-group kill");
+
+        // Case 3: ManualClock deadline expiry aborts capture immediately.
+        let mclock = Arc::new(ManualClock::new(1_000));
+        let mcancel = AttemptCancelHandle::new();
+        let mepoch = EpochCancelToken::new();
+        let mctx = ExecCtx::bind(
+            AttemptId::for_test(502),
+            OwnerBudget::new(200, None, None),
+            mclock.now(),
+            mclock.clone(),
+            mcancel,
+            mepoch,
+        );
+        let mclock_bg = mclock.clone();
+        let adv = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            mclock_bg.advance_ms(200);
+        });
+        let mut sleeper = Command::new("sleep");
+        sleeper.arg("30");
+        let started = Instant::now();
+        let res =
+            capture_with_exec_ctx(&mut sleeper, StdinSource::None, false, 1024, 0, &mctx, None);
+        adv.join().unwrap();
+        assert!(res.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 
     struct Fixture {
         root: PathBuf,

@@ -6,9 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,6 +26,7 @@ use oci_client::{Client, Reference, RegistryOperation};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
 
+use crate::exec_ctx::{EpochCancelToken, ExecCtx, ExecDeadline, OwnerBudget, SystemClock};
 use crate::image_store::{IMAGE_ARCHIVE_MAX_BYTES, ImageStore, StoreError, StoreLineage};
 
 /// Hard build wall-clock ceiling.
@@ -456,18 +459,49 @@ impl RegistryAcquisition {
         }
     }
 
+    /// Retrieves one anonymous exact-digest image graph and admits its verified OCI archive
+    /// bounded exclusively by `ExecCtx` (D5).
+    pub(crate) async fn acquire_with_ctx(
+        &self,
+        ctx: &ExecCtx,
+        staging_root: &Path,
+        store: &ImageStore,
+        acquired_at: u64,
+    ) -> Result<String, AcquisitionError> {
+        self.acquire_with_deadline(ctx.as_deadline(), staging_root, store, acquired_at)
+            .await
+    }
+
     /// Retrieves one anonymous exact-digest image graph and admits its verified OCI archive.
     ///
     /// # Errors
     ///
     /// Fails closed on client construction, authentication, retrieval, descriptor,
     /// bound, staging, archive, cleanup, or store-admission failure.
+    // L4-DELETE: replace callers with `acquire_with_ctx`.
     pub async fn acquire(
         &self,
         staging_root: &Path,
         store: &ImageStore,
         acquired_at: u64,
     ) -> Result<String, AcquisitionError> {
+        let deadline = ExecDeadline::from_budget(
+            OwnerBudget::new(REGISTRY_MAX_TIME.as_millis() as u64, None, None),
+            Arc::new(SystemClock::new()),
+            EpochCancelToken::new(),
+        );
+        self.acquire_with_deadline(&deadline, staging_root, store, acquired_at)
+            .await
+    }
+
+    async fn acquire_with_deadline(
+        &self,
+        deadline: &ExecDeadline,
+        staging_root: &Path,
+        store: &ImageStore,
+        acquired_at: u64,
+    ) -> Result<String, AcquisitionError> {
+        deadline.check().map_err(|_| AcquisitionError::Backend)?;
         match store.read_verified(&self.digest) {
             Ok(_) => return Ok(self.digest.clone()),
             Err(error) => retained_store_read(error)?,
@@ -476,19 +510,18 @@ impl RegistryAcquisition {
         if staging_root.exists() {
             return Err(AcquisitionError::InvalidRegistryReference);
         }
-        let staged = tokio::time::timeout(
-            REGISTRY_MAX_TIME,
-            self.stage_verified_archive(staging_root, store),
-        )
-        .await
-        .map_err(|_| AcquisitionError::Backend)
-        .and_then(|result| result);
+        let staged = deadline
+            .run_cancellable(self.stage_verified_archive(deadline, staging_root, store))
+            .await
+            .map_err(|_| AcquisitionError::Backend)
+            .and_then(|result| result);
         let cleanup_result = match fs::remove_dir_all(staging_root) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(AcquisitionError::io_at(ImageIoStage::Cleanup, error)),
         };
         let staged = staged?;
+        deadline.check().map_err(|_| AcquisitionError::Backend)?;
         let digest = match staged {
             StagedArchive::Retained(digest) => digest,
             StagedArchive::Fresh { digest, archive } => {
@@ -526,25 +559,28 @@ impl RegistryAcquisition {
     /// Fetches the verified manifest, and stages an image manifest or a selected child.
     async fn stage_verified_archive(
         &self,
+        deadline: &ExecDeadline,
         staging_root: &Path,
         store: &ImageStore,
     ) -> Result<StagedArchive, AcquisitionError> {
         #[cfg(test)]
         if fixture_active() {
             return self
-                .stage_authenticated_archive(staging_root, store, None, None)
+                .stage_authenticated_archive(deadline, staging_root, store, None, None)
                 .await;
         }
         let client = registry_client()?;
-        let bearer_token = client
-            .auth(
+        let bearer_token = deadline
+            .run_cancellable(client.auth(
                 &self.reference,
                 &RegistryAuth::Anonymous,
                 RegistryOperation::Pull,
-            )
+            ))
             .await
+            .map_err(|_| AcquisitionError::Backend)?
             .map_err(|_| AcquisitionError::Backend)?;
         self.stage_authenticated_archive(
+            deadline,
             staging_root,
             store,
             Some(&client),
@@ -556,15 +592,16 @@ impl RegistryAcquisition {
     /// Stages from one already authenticated registry client.
     async fn stage_authenticated_archive(
         &self,
+        deadline: &ExecDeadline,
         staging_root: &Path,
         store: &ImageStore,
         client: Option<&Client>,
         bearer_token: Option<&str>,
     ) -> Result<StagedArchive, AcquisitionError> {
-        let raw_manifest = self.fetch_verified_manifest(bearer_token).await?;
+        let raw_manifest = self.fetch_verified_manifest(deadline, bearer_token).await?;
         if pulled_document_kind(&raw_manifest)? == DocumentKind::Image {
             let archive = self
-                .retrieve_registry_archive(staging_root, &raw_manifest, client)
+                .retrieve_registry_archive(deadline, staging_root, &raw_manifest, client)
                 .await?;
             return Ok(StagedArchive::Fresh {
                 digest: self.digest.clone(),
@@ -601,13 +638,15 @@ impl RegistryAcquisition {
             Err(error) => retained_store_read(error)?,
         }
         let child = self.with_digest(&selected.digest)?;
-        let child_manifest = child.fetch_verified_manifest(bearer_token).await?;
+        let child_manifest = child
+            .fetch_verified_manifest(deadline, bearer_token)
+            .await?;
         manifest_matches_descriptor(&child_manifest, &selected.media_type, selected.size)?;
         if pulled_document_kind(&child_manifest)? != DocumentKind::Image {
             return Err(AcquisitionError::InvalidOciResult);
         }
         let archive = child
-            .retrieve_registry_archive(staging_root, &child_manifest, client)
+            .retrieve_registry_archive(deadline, staging_root, &child_manifest, client)
             .await?;
         Ok(StagedArchive::Fresh {
             digest: selected.digest,
@@ -618,6 +657,7 @@ impl RegistryAcquisition {
     /// Retrieves one verified manifest document without downloading blobs.
     async fn fetch_verified_manifest(
         &self,
+        deadline: &ExecDeadline,
         bearer_token: Option<&str>,
     ) -> Result<Vec<u8>, AcquisitionError> {
         #[cfg(test)]
@@ -628,12 +668,16 @@ impl RegistryAcquisition {
                 .ok_or(AcquisitionError::InvalidRegistryReference)?;
             let (raw_manifest, delay) = fixture_manifest(digest)?;
             if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
+                deadline
+                    .sleep_bounded(delay)
+                    .await
+                    .map_err(|_| AcquisitionError::Backend)?;
             }
             self.verify_content(&raw_manifest)?;
             return Ok(raw_manifest);
         }
-        let raw_manifest = pull_manifest_bounded(&self.reference, bearer_token).await?;
+        let raw_manifest =
+            pull_manifest_bounded(deadline, &self.reference, bearer_token).await?;
         self.verify_content(&raw_manifest)?;
         Ok(raw_manifest)
     }
@@ -641,16 +685,19 @@ impl RegistryAcquisition {
     /// Retrieves and stages the exact graph without touching the store or backend.
     async fn retrieve_registry_archive(
         &self,
+        deadline: &ExecDeadline,
         staging_root: &Path,
         raw_manifest: &[u8],
         client: Option<&Client>,
     ) -> Result<File, AcquisitionError> {
+        deadline.check().map_err(|_| AcquisitionError::Backend)?;
         self.verify_content(raw_manifest)?;
         let manifest = parse_image_manifest(raw_manifest)?;
         let descriptor_sizes = prepare_registry_layout(self, raw_manifest, &manifest, staging_root)
             .map_err(|error| error.at_io_stage(ImageIoStage::Staging))?;
         let mut downloaded = BTreeSet::new();
         for descriptor in std::iter::once(&manifest.config).chain(manifest.layers.iter()) {
+            deadline.check().map_err(|_| AcquisitionError::Backend)?;
             if !downloaded.insert(descriptor.digest.clone()) {
                 continue;
             }
@@ -669,7 +716,7 @@ impl RegistryAcquisition {
                 .open(&partial_path)
                 .map_err(|error| AcquisitionError::io_at(ImageIoStage::BlobOpen, error))?;
             let mut writer = BoundedBlobWriter::new(tokio::fs::File::from_std(file), declared_size);
-            self.pull_registry_blob(client, descriptor, &mut writer)
+            self.pull_registry_blob(deadline, client, descriptor, &mut writer)
                 .await?;
             writer.sync_all().await?;
             if writer.written() != declared_size {
@@ -678,6 +725,7 @@ impl RegistryAcquisition {
             fs::rename(partial_path, final_path)
                 .map_err(|error| AcquisitionError::io_at(ImageIoStage::BlobRename, error))?;
         }
+        deadline.check().map_err(|_| AcquisitionError::Backend)?;
         archive_registry_layout(staging_root, &self.digest, &descriptor_sizes)
             .map_err(|error| error.at_io_stage(ImageIoStage::Archive))
     }
@@ -685,6 +733,7 @@ impl RegistryAcquisition {
     /// Transfers one size-bounded blob and preserves local writer failures.
     async fn pull_registry_blob(
         &self,
+        deadline: &ExecDeadline,
         client: Option<&Client>,
         descriptor: &oci_client::manifest::OciDescriptor,
         writer: &mut BoundedBlobWriter,
@@ -692,6 +741,7 @@ impl RegistryAcquisition {
         #[cfg(test)]
         if fixture_active() {
             use tokio::io::AsyncWriteExt;
+            deadline.check().map_err(|_| AcquisitionError::Backend)?;
             let bytes = fixture_blob(&descriptor.digest, writer.limit)?;
             return writer
                 .write_all(&bytes)
@@ -699,10 +749,11 @@ impl RegistryAcquisition {
                 .map_err(|error| AcquisitionError::io_at(ImageIoStage::BlobWrite, error));
         }
 
-        client
-            .ok_or(AcquisitionError::Backend)?
-            .pull_blob(&self.reference, descriptor, &mut *writer)
+        let client = client.ok_or(AcquisitionError::Backend)?;
+        deadline
+            .run_cancellable(client.pull_blob(&self.reference, descriptor, &mut *writer))
             .await
+            .map_err(|_| AcquisitionError::Backend)?
             .map_err(|error| match error {
                 // The client wraps local writer errors here. HTTP body failures are RequestError.
                 OciDistributionError::IoError(error) if !writer.limit_exceeded => {
@@ -713,31 +764,31 @@ impl RegistryAcquisition {
     }
 }
 
-/// Builds the anonymous HTTPS registry client used for blob transfer.
+/// Builds the anonymous HTTPS registry client used for blob transfer (D5: no client-local timers).
 fn registry_client() -> Result<Client, AcquisitionError> {
     Client::try_from(ClientConfig {
         protocol: ClientProtocol::Https,
         accept_invalid_certificates: false,
         platform_resolver: None,
         max_concurrent_download: 1,
-        connect_timeout: Some(Duration::from_secs(10)),
-        read_timeout: Some(REGISTRY_MAX_TIME),
+        connect_timeout: None,
+        read_timeout: None,
         ..Default::default()
     })
     .map_err(|_| AcquisitionError::Backend)
 }
 
-/// Retrieves one raw manifest with a pre-allocation and running byte ceiling.
+/// Retrieves one raw manifest with a pre-allocation and running byte ceiling under `ExecDeadline`.
 async fn pull_manifest_bounded(
+    deadline: &ExecDeadline,
     reference: &Reference,
     bearer_token: Option<&str>,
 ) -> Result<Vec<u8>, AcquisitionError> {
+    deadline.check().map_err(|_| AcquisitionError::Backend)?;
+    // D5: no client-local connect/read/request timeouts; every await is bounded by `deadline`.
     let client = reqwest::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(REGISTRY_MAX_TIME)
-        .timeout(REGISTRY_MAX_TIME)
         .build()
         .map_err(|_| AcquisitionError::Backend)?;
     let digest = reference
@@ -757,9 +808,10 @@ async fn pull_manifest_bounded(
     if let Some(token) = bearer_token {
         request = request.bearer_auth(token);
     }
-    let mut response = request
-        .send()
+    let mut response = deadline
+        .run_cancellable(request.send())
         .await
+        .map_err(|_| AcquisitionError::Backend)?
         .map_err(|_| AcquisitionError::Backend)?;
     if response.status() != reqwest::StatusCode::OK {
         return Err(AcquisitionError::Backend);
@@ -794,9 +846,10 @@ async fn pull_manifest_bounded(
         }
     }
     let mut raw_manifest = Vec::with_capacity(OCI_DOCUMENT_MAX_BYTES);
-    while let Some(chunk) = response
-        .chunk()
+    while let Some(chunk) = deadline
+        .run_cancellable(response.chunk())
         .await
+        .map_err(|_| AcquisitionError::Backend)?
         .map_err(|_| AcquisitionError::Backend)?
     {
         extend_manifest_bounded(&mut raw_manifest, &chunk)?;
@@ -1389,15 +1442,34 @@ impl BuildCapabilities {
         }
     }
 
+    /// Probes the exact epoch-private Docker driver bounded by `ExecCtx` (D5).
+    pub(crate) fn probe_with_ctx(
+        docker_socket: &Path,
+        build_root: &Path,
+        ctx: &ExecCtx,
+    ) -> Result<Self, AcquisitionError> {
+        Self::probe_with_deadline(docker_socket, build_root, ctx.as_deadline())
+    }
+
     /// Probes the exact epoch-private Docker driver without selecting another builder.
     ///
     /// # Errors
     ///
     /// Returns a fail-closed capability error for unavailable or ambiguous output.
+    // L4-DELETE: replace callers with `probe_with_ctx`.
     pub fn probe(
         docker_socket: &Path,
         build_root: &Path,
         deadline: Instant,
+    ) -> Result<Self, AcquisitionError> {
+        let deadline = ExecDeadline::from_std_deadline(deadline);
+        Self::probe_with_deadline(docker_socket, build_root, &deadline)
+    }
+
+    fn probe_with_deadline(
+        docker_socket: &Path,
+        build_root: &Path,
+        deadline: &ExecDeadline,
     ) -> Result<Self, AcquisitionError> {
         validate_owned_path(docker_socket)?;
         let mut buildx = Command::new("/usr/bin/docker");
@@ -1405,7 +1477,7 @@ impl BuildCapabilities {
             .args(["buildx", "version"])
             .env("DOCKER_HOST", format!("unix://{}", docker_socket.display()))
             .env_remove("BUILDX_BUILDER");
-        let buildx_output = bounded_command_output(
+        let buildx_output = bounded_command_output_with_deadline(
             &mut buildx,
             &build_root.join("buildx-version.txt"),
             deadline,
@@ -1418,7 +1490,7 @@ impl BuildCapabilities {
             .args(["buildx", "inspect", "--bootstrap"])
             .env("DOCKER_HOST", format!("unix://{}", docker_socket.display()))
             .env_remove("BUILDX_BUILDER");
-        let inspect_output = bounded_command_output(
+        let inspect_output = bounded_command_output_with_deadline(
             &mut inspect,
             &build_root.join("buildx-inspect.txt"),
             deadline,
@@ -1538,6 +1610,220 @@ impl BuildPlan {
         })
     }
 
+    /// Executes and atomically admits one verified attempt image under `ExecCtx` (D5).
+    /// Child processes run in their own process group and are registered with `ExecCtx::register_child`.
+    pub(crate) fn execute_and_admit_with_ctx<F>(
+        &self,
+        ctx: &ExecCtx,
+        store: &ImageStore,
+        acquired_at: u64,
+        mutated: &std::sync::atomic::AtomicBool,
+        mut bind_retained_parent: F,
+    ) -> Result<String, AcquisitionError>
+    where
+        F: FnMut(
+            &str,
+            &str,
+            File,
+            &ExecCtx,
+            &std::sync::atomic::AtomicBool,
+        ) -> Result<(), AcquisitionError>,
+    {
+        let result = self.execute_with_ctx(ctx, store, mutated, &mut bind_retained_parent)?;
+        ctx.check().map_err(|_| AcquisitionError::Backend)?;
+        mutated.store(true, std::sync::atomic::Ordering::SeqCst);
+        store
+            .admit_oci_file(
+                &result.digest,
+                result.archive,
+                StoreLineage::Build(self.lineage()),
+                acquired_at,
+            )
+            .map_err(|_| AcquisitionError::InvalidOciResult)?;
+        Ok(result.digest)
+    }
+
+    /// Executes the direct bounded build under `ExecCtx`, registering all child processes
+    /// as process groups with `ExecCtx::register_child` (D5).
+    pub(crate) fn execute_with_ctx<F>(
+        &self,
+        ctx: &ExecCtx,
+        store: &ImageStore,
+        mutated: &std::sync::atomic::AtomicBool,
+        bind_retained_parent: &mut F,
+    ) -> Result<VerifiedOciImage, AcquisitionError>
+    where
+        F: FnMut(
+            &str,
+            &str,
+            File,
+            &ExecCtx,
+            &std::sync::atomic::AtomicBool,
+        ) -> Result<(), AcquisitionError>,
+    {
+        let mut owns_build_root = false;
+        let result = (|| {
+            ctx.check().map_err(|_| AcquisitionError::Backend)?;
+            create_private_dir(&self.build_root)?;
+            owns_build_root = true;
+            let context_root = self.build_root.join("context");
+            create_private_dir(&context_root)?;
+            if fs::read_dir(&context_root)?.next().transpose()?.is_some() {
+                return Err(AcquisitionError::InvalidBuildDefinition);
+            }
+            ctx.check().map_err(|_| AcquisitionError::Backend)?;
+            BuildCapabilities::probe_with_ctx(&self.docker_socket, &self.build_root, ctx)?;
+            ctx.check().map_err(|_| AcquisitionError::Backend)?;
+            let args = self.prepare_build_args_with_ctx(
+                ctx,
+                store,
+                IMAGE_ARCHIVE_MAX_BYTES,
+                mutated,
+                bind_retained_parent,
+            )?;
+            ctx.check().map_err(|_| AcquisitionError::Backend)?;
+            write_private_file(
+                &self.build_root.join("Dockerfile"),
+                self.definition.dockerfile.as_bytes(),
+            )?;
+            write_private_file(
+                &self.build_root.join("policy.rego"),
+                self.policy_contents.as_bytes(),
+            )?;
+            ctx.check().map_err(|_| AcquisitionError::Backend)?;
+            let mut cmd = Command::new(&self.program);
+            cmd.args(&args)
+                .envs(self.env.iter().cloned())
+                .env_remove("BUILDX_BUILDER")
+                .current_dir(&self.build_root)
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .process_group(0);
+            let child = cmd.spawn().map_err(|_| AcquisitionError::Backend)?;
+            mutated.store(true, std::sync::atomic::Ordering::SeqCst);
+            let registered = ctx
+                .register_child(child, true)
+                .map_err(|_| AcquisitionError::Backend)?;
+            let status = registered
+                .wait_blocking()
+                .map_err(|_| AcquisitionError::Backend)?;
+            if !status.success() {
+                return Err(AcquisitionError::Backend);
+            }
+            ctx.check().map_err(|_| AcquisitionError::Backend)?;
+            verify_oci_result(
+                &self.build_root.join("result.oci.tar"),
+                &self.build_root.join("metadata.json"),
+                self.definition.output_limit_bytes,
+                self.definition.layer_limit,
+                ctx.deadline_at(),
+            )
+        })();
+        if owns_build_root {
+            match fs::remove_dir_all(&self.build_root) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(AcquisitionError::io_at(ImageIoStage::Cleanup, error)),
+            }
+        }
+        result
+    }
+
+    fn prepare_build_args_with_ctx<F>(
+        &self,
+        ctx: &ExecCtx,
+        store: &ImageStore,
+        max_bytes: u64,
+        mutated: &std::sync::atomic::AtomicBool,
+        bind_retained_parent: &mut F,
+    ) -> Result<Vec<String>, AcquisitionError>
+    where
+        F: FnMut(
+            &str,
+            &str,
+            File,
+            &ExecCtx,
+            &std::sync::atomic::AtomicBool,
+        ) -> Result<(), AcquisitionError>,
+    {
+        if max_bytes > IMAGE_ARCHIVE_MAX_BYTES {
+            return Err(AcquisitionError::InvalidBuildDefinition);
+        }
+        let deadline = ctx.deadline_at();
+        let mut retained_archives = BTreeMap::<String, Option<File>>::new();
+        let mut retained_archive_bytes = 0_u64;
+        for reference in &self.from_references {
+            if retained_archives.contains_key(&reference.digest) {
+                continue;
+            }
+            ctx.check().map_err(|_| AcquisitionError::Backend)?;
+            match store.read_verified_before(&reference.digest, deadline) {
+                Ok(archive) => {
+                    retained_archive_bytes = retained_archive_bytes
+                        .checked_add(archive.metadata()?.len())
+                        .filter(|total| *total <= max_bytes)
+                        .ok_or(AcquisitionError::InvalidOciResult)?;
+                    retained_archives.insert(reference.digest.clone(), Some(archive));
+                }
+                Err(StoreError::Missing) => {
+                    retained_archives.insert(reference.digest.clone(), None);
+                }
+                Err(_) => return Err(AcquisitionError::InvalidOciResult),
+            }
+        }
+
+        let mut retained = BTreeMap::<String, Option<String>>::new();
+        let mut projected_bytes = 0_u64;
+        for (digest, archive) in retained_archives {
+            ctx.check().map_err(|_| AcquisitionError::Backend)?;
+            match archive {
+                Some(mut archive) => {
+                    ctx.check().map_err(|_| AcquisitionError::Backend)?;
+                    let parents_root = self.build_root.join("parents");
+                    if !parents_root.exists() {
+                        create_private_dir(&parents_root)?;
+                    }
+                    let archive_path =
+                        parents_root.join(format!("{}.oci.tar", digest_hex(&digest)?));
+                    let normalized = create_naming_neutral_oci_archive(
+                        &mut archive,
+                        &digest,
+                        &archive_path,
+                        &mut projected_bytes,
+                        max_bytes,
+                        deadline,
+                    )?;
+                    let alias = retained_parent_alias(&digest)?;
+                    ctx.check().map_err(|_| AcquisitionError::Backend)?;
+                    bind_retained_parent(&digest, &alias, normalized, ctx, mutated)?;
+                    retained.insert(digest, Some(alias));
+                }
+                None => {
+                    retained.insert(digest, None);
+                }
+            }
+        }
+
+        let context = self
+            .args
+            .last()
+            .cloned()
+            .ok_or(AcquisitionError::InvalidBuildDefinition)?;
+        let mut args = self.args[..self.args.len() - 1].to_vec();
+        for reference in &self.from_references {
+            if let Some(alias) = retained
+                .get(&reference.digest)
+                .ok_or(AcquisitionError::InvalidOciResult)?
+            {
+                args.push("--build-context".into());
+                args.push(format!("{}=docker-image://{}", reference.authored, alias));
+            }
+        }
+        args.push(context);
+        Ok(args)
+    }
+
     /// Executes the direct bounded build and verifies its OCI-only result.
     ///
     /// This method exclusively creates the build root and the accepted empty
@@ -1549,6 +1835,7 @@ impl BuildPlan {
     /// Fails closed before execution on missing capabilities, then on timeout,
     /// command failure, output overflow, layer overflow, or digest mismatch.
     #[cfg_attr(not(test), allow(dead_code))]
+    // L4-DELETE: replace callers with `execute_with_ctx`.
     pub fn execute<F>(
         &self,
         store: &ImageStore,
@@ -1558,6 +1845,7 @@ impl BuildPlan {
         F: FnMut(&str, &str, File, Instant) -> Result<(), AcquisitionError>,
     {
         let deadline = Instant::now() + self.definition.time_limit;
+        let deadline_scope = ExecDeadline::from_std_deadline(deadline);
         let mut owns_build_root = false;
         let result = (|| {
             create_private_dir(&self.build_root)?;
@@ -1585,17 +1873,23 @@ impl BuildPlan {
                 self.policy_contents.as_bytes(),
             )?;
             ensure_before(deadline)?;
-            let mut child = Command::new(&self.program)
-                .args(&args)
+            let mut cmd = Command::new(&self.program);
+            cmd.args(&args)
                 .envs(self.env.iter().cloned())
                 .env_remove("BUILDX_BUILDER")
                 .current_dir(&self.build_root)
                 .stdin(Stdio::null())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
-                .spawn()
+                .process_group(0);
+            let child = cmd.spawn().map_err(|_| AcquisitionError::Backend)?;
+            let registered = deadline_scope
+                .register_child(child, true)
                 .map_err(|_| AcquisitionError::Backend)?;
-            if !wait_for_child(&mut child, deadline)? {
+            let status = registered
+                .wait_blocking()
+                .map_err(|_| AcquisitionError::Backend)?;
+            if !status.success() {
                 return Err(AcquisitionError::Backend);
             }
             ensure_before(deadline)?;
@@ -1623,6 +1917,7 @@ impl BuildPlan {
     ///
     /// Returns a build or store-verification failure without changing epoch health.
     #[cfg_attr(not(test), allow(dead_code))]
+    // L4-DELETE: replace callers with `execute_and_admit_with_ctx`.
     pub fn execute_and_admit<F>(
         &self,
         store: &ImageStore,
@@ -1646,6 +1941,7 @@ impl BuildPlan {
 
     /// Executes and atomically admits one verified attempt image under a single propagated
     /// `ExecutionContext`, setting `mutated = true` only at the first call that can write (C7, A9, A10).
+    // L4-DELETE: replace callers with `execute_and_admit_with_ctx`.
     pub(crate) fn execute_and_admit_cancellable<F>(
         &self,
         store: &ImageStore,
@@ -1732,6 +2028,7 @@ impl BuildPlan {
                 .stdin(Stdio::null())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
+                .process_group(0)
                 .spawn()
                 .map_err(|_| AcquisitionError::Backend)?;
             // Only after spawn succeeded can buildx write to Docker/buildkit state (A9).
@@ -2465,6 +2762,7 @@ fn bounded_command_output_cancellable(
         .stdin(Stdio::null())
         .stdout(Stdio::from(output))
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
     if !wait_for_child_cancellable(&mut child, ctx)
@@ -2481,6 +2779,16 @@ fn bounded_command_output_cancellable(
     Ok(output)
 }
 
+fn kill_child_process_group(child: &mut Child) {
+    let pid = child.id() as libc::pid_t;
+    if pid > 1 {
+        // SAFETY: child was spawned with `.process_group(0)` so its PGID equals its PID.
+        let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn wait_for_child_cancellable(
     child: &mut Child,
     ctx: &crate::epoch_coordinator::ExecutionContext,
@@ -2490,21 +2798,18 @@ fn wait_for_child_cancellable(
             Ok(Some(status)) => return Ok(status.success()),
             Ok(None) => {
                 if ctx.check_gate().is_err() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_child_process_group(child);
                     return Err(AcquisitionError::Backend);
                 }
                 let rem = ctx.remaining();
                 if rem.is_zero() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_child_process_group(child);
                     return Err(AcquisitionError::Backend);
                 }
                 thread::sleep(rem.min(Duration::from_millis(50)));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_process_group(child);
                 return Err(AcquisitionError::Backend);
             }
         }
@@ -2522,35 +2827,57 @@ fn verify_oci_result_cancellable(
     verify_oci_result(archive_path, metadata_path, output_limit, layer_limit, ctx.deadline_at)
 }
 
-/// Runs one fixed Docker capability command inside the whole-build deadline.
-fn bounded_command_output(
+/// Runs one fixed Docker capability command inside `ExecDeadline`, registering the child process group (D5).
+fn bounded_command_output_with_deadline(
     command: &mut Command,
     output_path: &Path,
-    deadline: Instant,
+    deadline: &ExecDeadline,
 ) -> Result<String, AcquisitionError> {
-    ensure_before(deadline).map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
+    deadline
+        .check()
+        .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
     let output = OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(output_path)?;
-    let mut child = command
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::from(output))
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
-    if !wait_for_child(&mut child, deadline)
-        .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?
-    {
+    let registered = deadline
+        .register_child(child, true)
+        .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
+    let status = registered
+        .wait_blocking()
+        .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
+    if !status.success() {
         return Err(AcquisitionError::UnsupportedBuildCapability);
     }
-    ensure_before(deadline).map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
+    deadline
+        .check()
+        .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
     let output = read_bounded_regular_utf8(output_path, OCI_DOCUMENT_MAX_BYTES)
         .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
-    ensure_before(deadline).map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
+    deadline
+        .check()
+        .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
     Ok(output)
+}
+
+/// Runs one fixed Docker capability command inside the whole-build deadline.
+// L4-DELETE: replace callers with `bounded_command_output_with_deadline`.
+fn bounded_command_output(
+    command: &mut Command,
+    output_path: &Path,
+    deadline: Instant,
+) -> Result<String, AcquisitionError> {
+    let deadline = ExecDeadline::from_std_deadline(deadline);
+    bounded_command_output_with_deadline(command, output_path, &deadline)
 }
 
 /// Returns the positive duration remaining in one whole-build deadline.
@@ -6470,5 +6797,214 @@ mod tests {
             }
         }
         Guard
+    }
+
+    #[tokio::test]
+    async fn l2_registry_acquire_with_ctx_honors_cancel_epoch_and_manual_deadline() {
+        use std::sync::Arc;
+        use crate::exec_ctx::{
+            AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget,
+        };
+        use crate::host_control::AttemptId;
+
+        let _guard = REGISTRY_TEST_LOCK.lock().await;
+        let _clear = clear_fixture_on_drop();
+        let root = test_root("l2-registry-exec-ctx");
+        let _cleanup = remove_test_root(root.clone());
+        let store = open_store(&root);
+        let bytes = host_platform_bytes();
+        install_registry_fixture(
+            BTreeMap::from([(
+                bytes.selected_digest.clone(),
+                bytes.selected_manifest.clone(),
+            )]),
+            BTreeMap::from([
+                (
+                    bytes.selected_config_digest.clone(),
+                    bytes.selected_config.clone(),
+                ),
+                (bytes.layer_digest.clone(), bytes.layer.clone()),
+            ]),
+        );
+        let acquisition = RegistryAcquisition::validate(
+            AcquisitionTrigger::AuthorizedAttempt,
+            &format!("ghcr.io/openkit/worker@{}", bytes.selected_digest),
+            &BTreeSet::from(["ghcr.io".to_string()]),
+        )
+        .expect("validate registry acquisition");
+
+        // Case 1: ManualClock deadline expiry aborts slow manifest fetch immediately.
+        let (entered_tx1, entered_rx1) = tokio::sync::oneshot::channel();
+        {
+            let mut fixture = super::REGISTRY_FIXTURE.lock().unwrap();
+            fixture.as_mut().unwrap().manifest_gate = Some((Duration::from_secs(30), entered_tx1));
+        }
+        let clock = Arc::new(ManualClock::new(1_000));
+        let cancel = AttemptCancelHandle::new();
+        let epoch = EpochCancelToken::new();
+        let ctx = ExecCtx::bind(
+            AttemptId::for_test(401),
+            OwnerBudget::new(250, None, None),
+            clock.now(),
+            clock.clone(),
+            cancel,
+            epoch,
+        );
+        let clock_adv = clock.clone();
+        let adv = tokio::spawn(async move {
+            let _ = entered_rx1.await;
+            clock_adv.advance_ms(250);
+        });
+        let staging_1 = root.join("staging-1");
+        let started = std::time::Instant::now();
+        let err = acquisition
+            .acquire_with_ctx(&ctx, &staging_1, &store, 1)
+            .await
+            .expect_err("deadline expiry must abort registry acquisition");
+        adv.await.unwrap();
+        assert_eq!(err, AcquisitionError::Backend);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!staging_1.exists(), "staging root must be cleaned after abort");
+        assert!(store.read_verified(&bytes.selected_digest).is_err());
+
+        // Case 2: Epoch invalidation aborts slow manifest fetch immediately.
+        let (entered_tx2, entered_rx2) = tokio::sync::oneshot::channel();
+        {
+            let mut fixture = super::REGISTRY_FIXTURE.lock().unwrap();
+            fixture.as_mut().unwrap().manifest_gate = Some((Duration::from_secs(30), entered_tx2));
+        }
+        let clock2 = Arc::new(ManualClock::new(2_000));
+        let cancel2 = AttemptCancelHandle::new();
+        let epoch2 = EpochCancelToken::new();
+        let ctx2 = ExecCtx::bind(
+            AttemptId::for_test(402),
+            OwnerBudget::new(60_000, None, None),
+            clock2.now(),
+            clock2,
+            cancel2,
+            epoch2.clone(),
+        );
+        let epoch_inv = epoch2.clone();
+        let inv = tokio::spawn(async move {
+            let _ = entered_rx2.await;
+            epoch_inv.invalidate("epoch fault");
+        });
+        let staging_2 = root.join("staging-2");
+        let err2 = acquisition
+            .acquire_with_ctx(&ctx2, &staging_2, &store, 2)
+            .await
+            .expect_err("epoch invalidation must abort registry acquisition");
+        inv.await.unwrap();
+        assert_eq!(err2, AcquisitionError::Backend);
+        assert!(!staging_2.exists());
+    }
+
+    #[test]
+    fn l2_bounded_command_output_with_ctx_kills_and_reaps_process_group() {
+        use std::sync::Arc;
+        use crate::exec_ctx::{
+            AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, OwnerBudget, SystemClock,
+        };
+        use crate::host_control::AttemptId;
+
+        let root = test_root("l2-build-pgid");
+        let _cleanup = remove_test_root(root.clone());
+        fs::create_dir_all(&root).expect("create test root");
+        let pid_file = root.join("grandchild.pid");
+        let output = root.join("cmd.out");
+
+        let clock = Arc::new(SystemClock::new());
+        let cancel = AttemptCancelHandle::new();
+        let epoch = EpochCancelToken::new();
+        let ctx = ExecCtx::bind(
+            AttemptId::for_test(403),
+            OwnerBudget::new(30_000, None, None),
+            clock.now(),
+            clock,
+            cancel.clone(),
+            epoch,
+        );
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("sleep 30 & echo $! > \"$1\"; wait")
+            .arg("sh")
+            .arg(&pid_file);
+
+        let pid_file_bg = pid_file.clone();
+        let cancel_bg = cancel.clone();
+        let trigger = std::thread::spawn(move || {
+            for _ in 0..200 {
+                if let Ok(text) = fs::read_to_string(&pid_file_bg)
+                    && let Ok(pid) = text.trim().parse::<libc::pid_t>()
+                    && pid > 1
+                {
+                    cancel_bg.cancel();
+                    return pid;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("grandchild pid file was not written");
+        });
+
+        let result =
+            super::bounded_command_output_with_deadline(&mut command, &output, ctx.as_deadline());
+        let grandchild_pid = trigger.join().unwrap();
+        assert_eq!(result, Err(AcquisitionError::UnsupportedBuildCapability));
+
+        let mut dead = false;
+        for _ in 0..50 {
+            if unsafe { libc::kill(grandchild_pid, 0) } == -1 {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(dead, "grandchild pid {grandchild_pid} survived process-group kill");
+    }
+
+    #[test]
+    fn l2_build_plan_execute_with_ctx_honors_caller_deadline_not_definition_time_limit() {
+        use std::sync::Arc;
+        use crate::exec_ctx::{
+            AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget,
+        };
+        use crate::host_control::AttemptId;
+
+        let root = test_root("l2-build-deadline");
+        let _cleanup = remove_test_root(root.clone());
+        let store = open_store(&root);
+        let digest_val = digest(b"l2-parent");
+        let mut definition = build_definition(format!(
+            "FROM docker.io/openkit/base@{digest_val}\nRUN echo hi\n"
+        ));
+        definition.time_limit = BUILD_MAX_TIME; // 30 minutes
+        let plan = BuildPlan::validate(
+            definition,
+            &BTreeSet::from(["docker.io".to_string()]),
+            &root.join("docker.sock"),
+            &root.join("build-root"),
+        )
+        .expect("validate plan");
+
+        let clock = Arc::new(ManualClock::new(10_000));
+        let cancel = AttemptCancelHandle::new();
+        let epoch = EpochCancelToken::new();
+        let ctx = ExecCtx::bind(
+            AttemptId::for_test(404),
+            OwnerBudget::new(100, None, None),
+            clock.now(),
+            clock.clone(),
+            cancel,
+            epoch,
+        );
+        // Expire ExecCtx via ManualClock while definition.time_limit is 30 minutes.
+        clock.advance_ms(100);
+        let mutated = std::sync::atomic::AtomicBool::new(false);
+        let err = plan
+            .execute_and_admit_with_ctx(&ctx, &store, 1, &mutated, |_, _, _, _, _| Ok(()))
+            .expect_err("expired ExecCtx must fail build before spawning");
+        assert_eq!(err, AcquisitionError::Backend);
+        assert!(!mutated.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

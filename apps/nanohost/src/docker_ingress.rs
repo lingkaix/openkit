@@ -19,7 +19,9 @@ use http_body_util::{BodyExt, Either, Full, Limited, combinators::UnsyncBoxBody}
 use hyper::{body::Incoming, client::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
-use tokio::{net::UnixStream, task::JoinHandle, time::timeout};
+use tokio::{net::UnixStream, task::JoinHandle};
+
+use crate::exec_ctx::{Clock, EpochCancelToken, ExecCtx, ExecDeadline, OwnerBudget, SystemClock};
 
 const STARTUP_OWNER: &str = "gateway-bootstrap";
 const OBSERVATION_BOUND: Duration = Duration::from_secs(100);
@@ -28,12 +30,55 @@ const RESPONSE_BOUND: usize = 16 * 1024 * 1024;
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type Body = UnsyncBoxBody<Bytes, BoxError>;
 
-#[derive(Default)]
 struct State {
     active: BTreeSet<String>,
     entries: BTreeMap<String, Incarnation>,
     owners: BTreeMap<String, String>,
     volume_owners: BTreeMap<String, String>,
+    clock: Arc<dyn Clock>,
+    epoch: EpochCancelToken,
+    startup_ctx: Option<ExecCtx>,
+}
+
+impl State {
+    fn new(clock: Arc<dyn Clock>, epoch: EpochCancelToken, startup_ctx: Option<ExecCtx>) -> Self {
+        Self {
+            active: BTreeSet::from([STARTUP_OWNER.to_owned()]),
+            entries: BTreeMap::from([(
+                STARTUP_OWNER.to_owned(),
+                Incarnation {
+                    exec_ctx: startup_ctx.clone(),
+                    ..Incarnation::default()
+                },
+            )]),
+            owners: BTreeMap::new(),
+            volume_owners: BTreeMap::new(),
+            clock,
+            epoch,
+            startup_ctx,
+        }
+    }
+
+    fn observation_deadline(&self, owner: Option<&str>) -> ExecDeadline {
+        if let Some(owner) = owner
+            && let Some(ctx) = self
+                .entries
+                .get(owner)
+                .and_then(|entry| entry.exec_ctx.as_ref())
+        {
+            return ctx.as_deadline().clone();
+        }
+        if owner == Some(STARTUP_OWNER)
+            && let Some(ctx) = self.startup_ctx.as_ref()
+        {
+            return ctx.as_deadline().clone();
+        }
+        ExecDeadline::from_budget(
+            OwnerBudget::new(OBSERVATION_BOUND.as_millis() as u64, None, None),
+            Arc::clone(&self.clock),
+            self.epoch.clone(),
+        )
+    }
 }
 
 #[derive(Default)]
@@ -42,6 +87,7 @@ struct Incarnation {
     uncertain: bool,
     native: Option<String>,
     containers: BTreeSet<String>,
+    exec_ctx: Option<ExecCtx>,
 }
 
 struct MarkListenerDead(Arc<AtomicBool>);
@@ -65,7 +111,34 @@ impl DockerIngressHandle {
         self.live.load(Ordering::Acquire)
     }
 
+    /// Admits one new name bound to the attempt's `ExecCtx` (D5).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn admit_with_ctx(&self, name: &str, ctx: &ExecCtx) -> Result<(), &'static str> {
+        ctx.check()
+            .map_err(|_| "Docker admission context aborted")?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "Docker admission unavailable")?;
+        if !self.is_live()
+            || state.active.contains(STARTUP_OWNER)
+            || state.entries.contains_key(name)
+        {
+            return Err("Docker admission conflicts with the original");
+        }
+        state.entries.insert(
+            name.to_owned(),
+            Incarnation {
+                exec_ctx: Some(ctx.clone()),
+                ..Incarnation::default()
+            },
+        );
+        state.active.insert(name.to_owned());
+        Ok(())
+    }
+
     /// Admits one new name. A stopped name is never admitted again in this Epoch.
+    // L4-DELETE: replace callers with `admit_with_ctx`.
     pub(crate) fn admit(&self, name: &str) -> Result<(), &'static str> {
         let mut state = self
             .state
@@ -123,16 +196,18 @@ pub(crate) struct DockerIngress {
 }
 
 impl DockerIngress {
-    /// Binds the Gateway-only socket before the Gateway starts.
-    pub(crate) fn start(path: &Path, upstream: &Path) -> io::Result<Self> {
+    /// Binds the Gateway-only socket bound to the Epoch's `Clock`, `EpochCancelToken`, and optional startup `ExecCtx` (D5).
+    pub(crate) fn start_with_ctx(
+        path: &Path,
+        upstream: &Path,
+        clock: Arc<dyn Clock>,
+        epoch: EpochCancelToken,
+        startup_ctx: Option<ExecCtx>,
+    ) -> io::Result<Self> {
         let listener = UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
-        let state = Arc::new(Mutex::new(State {
-            active: BTreeSet::from([STARTUP_OWNER.to_owned()]),
-            entries: BTreeMap::from([(STARTUP_OWNER.to_owned(), Incarnation::default())]),
-            ..State::default()
-        }));
+        let state = Arc::new(Mutex::new(State::new(clock, epoch, startup_ctx)));
         let live = Arc::new(AtomicBool::new(true));
         let listener_live = Arc::clone(&live);
         let serve_state = state.clone();
@@ -167,6 +242,18 @@ impl DockerIngress {
             listener: job,
             incarnation_bindings: Default::default(),
         })
+    }
+
+    /// Binds the Gateway-only socket before the Gateway starts.
+    // L4-DELETE: replace callers with `start_with_ctx`.
+    pub(crate) fn start(path: &Path, upstream: &Path) -> io::Result<Self> {
+        Self::start_with_ctx(
+            path,
+            upstream,
+            Arc::new(SystemClock::new()),
+            EpochCancelToken::new(),
+            None,
+        )
     }
 
     /// Returns a cloneable admission handle for off-lock executors (C6).
@@ -562,7 +649,7 @@ async fn relay_inner(
                     .ok_or(refused)?;
                 MutationTarget::VolumeCreate { native, name }
             };
-            let mutation = Mutation::begin(state, target).ok_or(refused)?;
+            let mutation = Mutation::begin(state.clone(), target).ok_or(refused)?;
             (Either::Right(Full::new(body)), Some(mutation))
         }
         class => {
@@ -578,10 +665,19 @@ async fn relay_inner(
             };
             (
                 Either::Left(body),
-                Some(Mutation::begin(state, target).ok_or(refused)?),
+                Some(Mutation::begin(state.clone(), target).ok_or(refused)?),
             )
         }
     };
+    let observation_deadline = {
+        let guard = state
+            .lock()
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        guard.observation_deadline(mutation.as_ref().map(|m| m.owner.as_str()))
+    };
+    if observation_deadline.check().is_err() {
+        return Err(StatusCode::GATEWAY_TIMEOUT);
+    }
     let mut request = Request::from_parts(parts, body);
     // Only one message uses the upstream connection. Never tunnel an upgraded socket.
     request.headers_mut().remove(header::UPGRADE);
@@ -631,8 +727,9 @@ async fn relay_inner(
             ))
         }
     };
-    // A locally cancelled Gateway response cannot cancel a forwarded mutation observation.
-    tokio::spawn(async move { timeout(OBSERVATION_BOUND, dispatch).await })
+    // A locally cancelled Gateway response cannot cancel a forwarded mutation observation;
+    // termination follows only the bound `ExecCtx` / Epoch deadline.
+    tokio::spawn(async move { observation_deadline.run_cancellable(dispatch).await })
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
@@ -899,5 +996,108 @@ mod tests {
                 .status(),
             StatusCode::CONFLICT
         );
+    }
+
+    #[tokio::test]
+    async fn l2_docker_ingress_exec_ctx_aborts_on_deadline_and_epoch_invalidation() {
+        use crate::exec_ctx::{AttemptCancelHandle, ManualClock};
+        use crate::host_control::AttemptId;
+
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "openkit-ingress-l2-{}-{suffix}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Scratch(root);
+        let daemon_path = root.0.join("daemon");
+        let gate_path = root.0.join("gate");
+        let daemon = tokio::net::UnixListener::bind(&daemon_path).unwrap();
+        // Fake daemon accepts connections and stalls forever without replying.
+        let stalled_daemon = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = daemon.accept().await {
+                held.push(socket);
+            }
+        });
+
+        let clock = Arc::new(ManualClock::new(10_000));
+        let epoch = EpochCancelToken::new();
+        let ingress = DockerIngress::start_with_ctx(
+            &gate_path,
+            &daemon_path,
+            clock.clone(),
+            epoch.clone(),
+            None,
+        )
+        .unwrap();
+        ingress.finish_startup().unwrap();
+        let handle = ingress.handle();
+
+        // Case 1: Admitted sandbox mutation aborts promptly on ManualClock deadline expiry
+        // (far below the old 100s OBSERVATION_BOUND) and marks mutation uncertain.
+        let cancel = AttemptCancelHandle::new();
+        let ctx = ExecCtx::bind(
+            AttemptId::for_test(301),
+            OwnerBudget::new(250, None, None),
+            clock.now(),
+            clock.clone(),
+            cancel,
+            epoch.clone(),
+        );
+        handle.admit_with_ctx("nh-l2-deadline", &ctx).unwrap();
+
+        let client = reqwest::Client::builder()
+            .unix_socket(gate_path.clone())
+            .build()
+            .unwrap();
+        let create_body = serde_json::json!({
+            "Image": format!("sha256:{}", "a".repeat(64)),
+            "Labels": {
+                "openshell.ai/managed-by": "openshell",
+                "openshell.ai/sandbox-id": "native-l2",
+                "openshell.ai/sandbox-name": "nh-l2-deadline",
+                "openshell.ai/isolation-role": "sandbox",
+            },
+        });
+        let clock_adv = clock.clone();
+        let adv = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            clock_adv.advance_ms(250);
+        });
+        let started = std::time::Instant::now();
+        let resp = client
+            .post("http://localhost/containers/create?name=sbx-l2-1")
+            .body(create_body.to_string())
+            .send()
+            .await
+            .unwrap();
+        adv.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(handle.close("nh-l2-deadline").unwrap(), None);
+
+        // Case 2: Epoch invalidation aborts an in-flight read immediately.
+        let epoch_inv = epoch.clone();
+        let inv = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            epoch_inv.invalidate("epoch failed");
+        });
+        let started_read = std::time::Instant::now();
+        let resp_read = client.get("http://localhost/_ping").send().await.unwrap();
+        inv.await.unwrap();
+        assert_eq!(resp_read.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(started_read.elapsed() < Duration::from_secs(5));
+
+        stalled_daemon.abort();
     }
 }
