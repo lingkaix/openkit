@@ -2581,10 +2581,32 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               },
             });
           }
+          const liveOpening = this.openings.get(nanoHostOpening.databaseKey);
+          if (liveOpening?.host.reattachPromise) {
+            const leftMs = Math.max(
+              0,
+              Math.ceil(remainingTimeMs(frozenDeadline, nowMonotonicMs()))
+            );
+            let timer: NodeJS.Timeout | undefined;
+            await Promise.race([
+              liveOpening.host.reattachPromise.catch(() => false),
+              new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, leftMs);
+                timer.unref?.();
+              }),
+            ]).finally(() => {
+              if (timer) clearTimeout(timer);
+            });
+          }
+          const currentOpening = this.openings.get(nanoHostOpening.databaseKey);
           const closePayload: CoreWriteOperationCommand<'nanohost-owner'> = {
             operation: 'nanohost-owner',
             database: nanoHostOpening.databaseKey,
-            openingRequestId,
+            openingRequestId:
+              currentOpening?.openingGeneration === nanoHostOpening.openingGeneration &&
+              currentOpening.openingRequestId !== undefined
+                ? currentOpening.openingRequestId
+                : openingRequestId,
             mutation: {
               kind: 'runtime-target',
               input: prepared.value,
@@ -12713,6 +12735,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         closeWorkspaceProductReadHandles();
         // A Worker can hold a Vault reader for a database owned by another Worker.
         // No writer may close until every live Worker has released its readers.
+        await Promise.allSettled(
+          this.hosts
+            .map((host) => host.reattachPromise)
+            .filter((pending): pending is Promise<boolean> => pending !== undefined)
+        );
         const hosts = this.hosts.filter((host) => host.worker && !host.failed);
         const releases = await Promise.allSettled(
           hosts.map((host) => this.request({ operation: 'shutdown-readers' }, undefined, host))
@@ -12914,7 +12941,10 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       if (
         !host ||
         host.failed ||
-        (!callOptions?.internalReattachOpen && this.reconciler.isHostIsolated(host.index))
+        (!callOptions?.internalReattachOpen &&
+          command.operation !== 'shutdown' &&
+          command.operation !== 'shutdown-readers' &&
+          this.reconciler.isHostIsolated(host.index))
       )
         return Promise.reject(
           new ControlStoreWorkerError(host ? 'unavailable' : 'not-open', 'not-committed')
