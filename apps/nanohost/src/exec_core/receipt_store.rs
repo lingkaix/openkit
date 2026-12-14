@@ -2043,14 +2043,27 @@ impl SharedReceiptStore {
                 Vec::new();
             let mut live_owners: BTreeMap<String, u64> = BTreeMap::new();
             let mut next_owner_id: u64 = 1;
-            let publish_snapshot = |current: &mut ReceiptIndexSnapshot,
+            // R2-2 / H4: advance `committed_version` strictly BEFORE every disk-mutating writer
+            // command so no reader (`ReceiptIndexSnapshot::lookup` or `readback_inner`) can ever
+            // observe `Absent` once a write may touch disk. Fail-closed guarantee: if this writer
+            // thread panics or exits between `begin_disk_mutation` and `publish_snapshot`,
+            // `committed_version > snapshot.version` holds permanently on every existing snapshot
+            // and both `lookup` (`receipt_store.rs:1731`) and `readback_inner` (`:1790`) keep
+            // answering `"unknown"` / `Err("receipt index snapshot lags committed version")`.
+            let begin_disk_mutation = |current: &ReceiptIndexSnapshot,
+                                       committed_version_writer: &AtomicU64|
+             -> u64 {
+                let next_version = current.version.saturating_add(1);
+                committed_version_writer.store(next_version, AtomicOrdering::SeqCst);
+                next_version
+            };
+            let publish_snapshot = |next_version: u64,
+                                    current: &mut ReceiptIndexSnapshot,
                                     watch_tx: &tokio::sync::watch::Sender<Arc<ReceiptIndexSnapshot>>,
                                     driver_subs: &mut Vec<
                 tokio::sync::mpsc::UnboundedSender<Arc<ReceiptIndexSnapshot>>,
-            >,
-                                    committed_version_writer: &AtomicU64| {
-                current.version = current.version.saturating_add(1);
-                committed_version_writer.store(current.version, AtomicOrdering::SeqCst);
+            >| {
+                current.version = next_version;
                 let snapshot = Arc::new(current.clone());
                 #[cfg(test)]
                 super::test_points::hit_writer_before_index_publish_blocking();
@@ -2061,37 +2074,37 @@ impl SharedReceiptStore {
             };
             let refresh_and_publish_key =
                 |req_id: &str,
+                 next_version: u64,
+                 write_succeeded: bool,
                  store: &ReceiptStore,
                  current: &mut ReceiptIndexSnapshot,
                  watch_tx: &tokio::sync::watch::Sender<Arc<ReceiptIndexSnapshot>>,
                  driver_subs: &mut Vec<
                     tokio::sync::mpsc::UnboundedSender<Arc<ReceiptIndexSnapshot>>,
-                >,
-                 committed_version_writer: &AtomicU64| {
-                    let next_version = current.version.saturating_add(1);
-                    current.version = next_version;
-                    committed_version_writer.store(next_version, AtomicOrdering::SeqCst);
-                    match store.read_record(req_id) {
-                        Ok(record) => {
-                            current.records.insert(req_id.to_owned(), record);
-                            current.staged_keys.remove(req_id);
-                            current.quarantined_keys.remove(req_id);
-                        }
-                        Err(_) => {
-                            // U8 / U9 / H4: a failed post-write reread MUST NEVER skip
-                            // publication or leave the committed key reading as absent.
-                            current.records.remove(req_id);
-                            current.staged_keys.remove(req_id);
-                            current.quarantined_keys.insert(req_id.to_owned());
+                >| {
+                    if crate::contract::Contract::hex_id(req_id) {
+                        match store.read_record(req_id) {
+                            Ok(record) => {
+                                current.records.insert(req_id.to_owned(), record);
+                                current.staged_keys.remove(req_id);
+                                current.quarantined_keys.remove(req_id);
+                            }
+                            Err(err)
+                                if !write_succeeded && err.kind() == io::ErrorKind::NotFound =>
+                            {
+                                current.records.remove(req_id);
+                                current.staged_keys.remove(req_id);
+                            }
+                            Err(_) => {
+                                // U8 / U9 / H4: a failed post-write reread or unreadable record
+                                // MUST NEVER skip publication or leave the key reading as absent.
+                                current.records.remove(req_id);
+                                current.staged_keys.remove(req_id);
+                                current.quarantined_keys.insert(req_id.to_owned());
+                            }
                         }
                     }
-                    let snapshot = Arc::new(current.clone());
-                    #[cfg(test)]
-                    super::test_points::hit_writer_before_index_publish_blocking();
-                    let _ = watch_tx.send(Arc::clone(&snapshot));
-                    #[cfg(test)]
-                    super::test_points::hit_writer_index_before_driver_copy_blocking();
-                    driver_subs.retain(|tx| tx.send(Arc::clone(&snapshot)).is_ok());
+                    publish_snapshot(next_version, current, watch_tx, driver_subs);
                 };
 
             while let Some(cmd) = writer_rx.blocking_recv() {
@@ -2120,11 +2133,15 @@ impl SharedReceiptStore {
                             reply.send(Ok(Err(reason)));
                             continue;
                         }
+                        let req_id = receipt_key_request_id(&key);
+                        let next_version =
+                            begin_disk_mutation(&current, &committed_version_writer);
                         let mut res = store.guarded_write_admitted(&key);
+                        let wrote_first =
+                            matches!(res, Ok(GuardedReceiptAdmission::First(_)));
                         if let Ok(GuardedReceiptAdmission::First(ref mut permit)) = res {
                             #[cfg(test)]
                             super::test_points::hit_writer_after_disk_commit_blocking();
-                            let req_id = receipt_key_request_id(&key);
                             let owner_id = next_owner_id;
                             next_owner_id = next_owner_id.saturating_add(1);
                             live_owners.insert(req_id.to_owned(), owner_id);
@@ -2133,15 +2150,16 @@ impl SharedReceiptStore {
                                 owner_id,
                                 writer_tx_weak.clone(),
                             ));
-                            refresh_and_publish_key(
-                                req_id,
-                                &store,
-                                &mut current,
-                                &watch_tx,
-                                &mut driver_subs,
-                                &committed_version_writer,
-                            );
                         }
+                        refresh_and_publish_key(
+                            req_id,
+                            next_version,
+                            wrote_first,
+                            &store,
+                            &mut current,
+                            &watch_tx,
+                            &mut driver_subs,
+                        );
                         reply.send(res.map(Ok));
                     }
                     ReceiptWriterCmd::WriteSettled {
@@ -2156,17 +2174,18 @@ impl SharedReceiptStore {
                         {
                             live_owners.remove(req_id);
                         }
+                        let next_version =
+                            begin_disk_mutation(&current, &committed_version_writer);
                         let res = store.guarded_write_settled(&key, settlement);
-                        if res.is_ok() {
-                            refresh_and_publish_key(
-                                req_id,
-                                &store,
-                                &mut current,
-                                &watch_tx,
-                                &mut driver_subs,
-                                &committed_version_writer,
-                            );
-                        }
+                        refresh_and_publish_key(
+                            req_id,
+                            next_version,
+                            res.is_ok(),
+                            &store,
+                            &mut current,
+                            &watch_tx,
+                            &mut driver_subs,
+                        );
                         reply.send(res);
                     }
                     ReceiptWriterCmd::AcquireRecoveryPermit { ctx, key, reply } => {
@@ -2189,13 +2208,17 @@ impl SharedReceiptStore {
                         match store.guarded_readback(&key) {
                             Ok(ReadbackEvidence::PendingAdmitted) => {
                                 if let Ok(record) = store.read_record(req_id) {
+                                    let next_version = begin_disk_mutation(
+                                        &current,
+                                        &committed_version_writer,
+                                    );
                                     current.records.insert(req_id.to_owned(), record);
                                     current.quarantined_keys.remove(req_id);
                                     publish_snapshot(
+                                        next_version,
                                         &mut current,
                                         &watch_tx,
                                         &mut driver_subs,
-                                        &committed_version_writer,
                                     );
                                 }
                                 let req_id_owned = req_id.to_owned();
@@ -2212,13 +2235,17 @@ impl SharedReceiptStore {
                             }
                             Ok(ReadbackEvidence::Settled(_)) => {
                                 if let Ok(record) = store.read_record(req_id) {
+                                    let next_version = begin_disk_mutation(
+                                        &current,
+                                        &committed_version_writer,
+                                    );
                                     current.records.insert(req_id.to_owned(), record);
                                     current.quarantined_keys.remove(req_id);
                                     publish_snapshot(
+                                        next_version,
                                         &mut current,
                                         &watch_tx,
                                         &mut driver_subs,
-                                        &committed_version_writer,
                                     );
                                 }
                                 reply.send(Err("receipt already settled".to_owned()));
@@ -2243,33 +2270,37 @@ impl SharedReceiptStore {
                         {
                             live_owners.remove(req_id);
                         }
+                        let next_version =
+                            begin_disk_mutation(&current, &committed_version_writer);
                         let res = store.guarded_write_settled(&key, settlement);
-                        if res.is_ok() {
-                            refresh_and_publish_key(
-                                req_id,
-                                &store,
-                                &mut current,
-                                &watch_tx,
-                                &mut driver_subs,
-                                &committed_version_writer,
-                            );
-                        }
+                        refresh_and_publish_key(
+                            req_id,
+                            next_version,
+                            res.is_ok(),
+                            &store,
+                            &mut current,
+                            &watch_tx,
+                            &mut driver_subs,
+                        );
                         reply.send(res);
                     }
                     #[cfg(test)]
                     ReceiptWriterCmd::SeedAdmittedForTest { key, reply } => {
+                        let req_id = receipt_key_request_id(&key);
+                        let next_version =
+                            begin_disk_mutation(&current, &committed_version_writer);
                         let res = store.guarded_write_admitted(&key);
-                        if matches!(res, Ok(GuardedReceiptAdmission::First(_))) {
-                            let req_id = receipt_key_request_id(&key);
-                            refresh_and_publish_key(
-                                req_id,
-                                &store,
-                                &mut current,
-                                &watch_tx,
-                                &mut driver_subs,
-                                &committed_version_writer,
-                            );
-                        }
+                        let wrote_first =
+                            matches!(res, Ok(GuardedReceiptAdmission::First(_)));
+                        refresh_and_publish_key(
+                            req_id,
+                            next_version,
+                            wrote_first,
+                            &store,
+                            &mut current,
+                            &watch_tx,
+                            &mut driver_subs,
+                        );
                         reply.send(res);
                     }
                     #[cfg(test)]
@@ -2278,31 +2309,34 @@ impl SharedReceiptStore {
                         settlement,
                         reply,
                     } => {
+                        let req_id = receipt_key_request_id(&key);
+                        let next_version =
+                            begin_disk_mutation(&current, &committed_version_writer);
                         let res = store.guarded_write_settled(&key, settlement);
-                        if res.is_ok() {
-                            let req_id = receipt_key_request_id(&key);
-                            refresh_and_publish_key(
-                                req_id,
-                                &store,
-                                &mut current,
-                                &watch_tx,
-                                &mut driver_subs,
-                                &committed_version_writer,
-                            );
-                        }
+                        refresh_and_publish_key(
+                            req_id,
+                            next_version,
+                            res.is_ok(),
+                            &store,
+                            &mut current,
+                            &watch_tx,
+                            &mut driver_subs,
+                        );
                         reply.send(res);
                     }
                     ReceiptWriterCmd::RecordReadiness { generation, reply } => {
+                        let next_version =
+                            begin_disk_mutation(&current, &committed_version_writer);
                         let res = store.record_readiness(generation);
                         if res.is_ok() {
                             current.identity = store.identity.clone();
-                            publish_snapshot(
-                                &mut current,
-                                &watch_tx,
-                                &mut driver_subs,
-                                &committed_version_writer,
-                            );
                         }
+                        publish_snapshot(
+                            next_version,
+                            &mut current,
+                            &watch_tx,
+                            &mut driver_subs,
+                        );
                         reply.send(res);
                     }
                     ReceiptWriterCmd::AckVerified {
@@ -2310,18 +2344,30 @@ impl SharedReceiptStore {
                         expected_origin_epoch,
                         reply,
                     } => {
+                        let req_id = receipt_key_request_id(&key);
+                        let next_version =
+                            begin_disk_mutation(&current, &committed_version_writer);
                         let res = store.ack_verified(&key, &expected_origin_epoch);
                         if res.is_ok() {
-                            let req_id = receipt_key_request_id(&key);
                             current.identity = store.identity.clone();
                             current.records.remove(req_id);
                             current.staged_keys.remove(req_id);
                             current.quarantined_keys.remove(req_id);
                             publish_snapshot(
+                                next_version,
                                 &mut current,
                                 &watch_tx,
                                 &mut driver_subs,
-                                &committed_version_writer,
+                            );
+                        } else {
+                            refresh_and_publish_key(
+                                req_id,
+                                next_version,
+                                false,
+                                &store,
+                                &mut current,
+                                &watch_tx,
+                                &mut driver_subs,
                             );
                         }
                         reply.send(res);
