@@ -1165,7 +1165,7 @@ impl ExecCtx {
         if let Some(epoch) = &self.deadline.epoch {
             epoch.invalidate(reason);
         } else {
-            self.deadline.cancel.signal_epoch_failed();
+            self.deadline.cancel.cancel();
         }
     }
 

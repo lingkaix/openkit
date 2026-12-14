@@ -1942,12 +1942,6 @@ mod tests {
         let epoch = EpochCancelToken::new();
         let mut ctrl = HostControl::new(1, clock.clone(), epoch);
         ctrl.step(
-            ControlEvent::ExchangeCompleted { generation, event } => {
-                if self.active_generation != Some(generation) {
-                    return actions;
-                }
-                return self.step(*event, now);
-            }
             ControlEvent::SessionConnected {
                 physical_epoch: "epoch-1".to_owned(),
                 connection_generation: 1,
