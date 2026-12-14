@@ -1469,7 +1469,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       predecessor = (
         JSON.parse(
           await getControlStoreWorkerClient().journal(
-            { dataRoot: db.dataRoot },
+            { dataRoot: db.dataRoot, workspacePath: db.sqlite.name },
             {
               kind: 'aep-snapshot-require-by-id',
               workspaceId,
@@ -2420,7 +2420,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
               readNamedSnapshot: async (wsId, launchId, snapshotId) =>
                 JSON.parse(
                   await getControlStoreWorkerClient().journal(
-                    { dataRoot: workspaceDb.dataRoot },
+                    { dataRoot: workspaceDb.dataRoot, workspacePath: workspaceDb.sqlite.name },
                     {
                       kind: 'aep-snapshot-read-named',
                       workspaceId: wsId,
@@ -3961,7 +3961,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
                 readNamedSnapshot: async (wsId, lId, snapshotId) =>
                   JSON.parse(
                     await getControlStoreWorkerClient().journal(
-                      { dataRoot: workspaceDb!.dataRoot },
+                      { dataRoot: workspaceDb!.dataRoot, workspacePath: workspaceDb!.sqlite.name },
                       {
                         kind: 'aep-snapshot-read-named',
                         workspaceId: wsId,
@@ -4231,7 +4231,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         await yieldToMain();
         if (workspaceDb) {
           await getControlStoreWorkerClient().journal(
-            { dataRoot: workspaceDb.dataRoot },
+            { dataRoot: workspaceDb.dataRoot, workspacePath: workspaceDb.sqlite.name },
             {
               kind: 'aep-snapshot-record',
               workspaceId: workspaceDb.workspaceId,

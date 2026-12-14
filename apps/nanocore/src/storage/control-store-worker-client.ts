@@ -1976,7 +1976,13 @@ class ControlStoreWorkerClient {
     creditedCloseout: boolean
   ): readonly NativeCapacityReservation[] {
     if (
-      ['shutdown-readers', 'shutdown', 'close', 'checkpoint', 'reclaim'].includes(command.operation)
+      ['shutdown-readers', 'shutdown', 'close', 'checkpoint', 'reclaim'].includes(
+        command.operation
+      ) ||
+      (command.operation === 'journal' &&
+        (command.input.kind === 'aep-snapshot-record' ||
+          command.input.kind === 'aep-snapshot-read-named' ||
+          command.input.kind === 'aep-snapshot-require-by-id'))
     )
       return [];
     const path = command.operation === 'open' ? command.path : opening?.path;
@@ -7961,7 +7967,11 @@ class ControlStoreWorkerClient {
   async journal(
     database:
       | string
-      | { readonly dataRoot: string; readonly attempt?: SchedulerExecutionAttemptRecord },
+      | {
+          readonly dataRoot: string;
+          readonly workspacePath?: string;
+          readonly attempt?: SchedulerExecutionAttemptRecord;
+        },
     input: ControlExecutionJournalInput
   ): Promise<string> {
     if (typeof database !== 'string') {
@@ -8090,20 +8100,36 @@ class ControlStoreWorkerClient {
         input.kind === 'aep-snapshot-read-named' ||
         input.kind === 'aep-snapshot-require-by-id'
       ) {
-        const scope = nativeProductScope(database.dataRoot, {
-          kind: 'workspace',
-          workspaceId: input.workspaceId,
-        });
-        const workspaceDatabase = `workspace:${scope.path}`;
-        await this.open({
-          database: workspaceDatabase,
-          path: scope.path,
-          dataRoot: database.dataRoot,
-          create: false,
-          initialize: 'workspace',
-          productOwner: scope.owner,
-          contentMount: scope.contentMount,
-        });
+        const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+        const workspacePath = database.workspacePath;
+        if (!workspacePath) {
+          throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+        }
+        const workspaceDatabase = `workspace:${workspacePath}`;
+        const admitted = this.openings.get(workspaceDatabase);
+        if (admitted) {
+          if (
+            admitted.command.path !== workspacePath ||
+            admitted.command.dataRoot !== database.dataRoot ||
+            !isDeepStrictEqual(admitted.command.productOwner, owner)
+          ) {
+            throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+          }
+        } else {
+          await this.open({
+            database: workspaceDatabase,
+            path: workspacePath,
+            dataRoot: database.dataRoot,
+            create: false,
+            initialize: 'workspace',
+            productOwner: owner,
+            contentMount: {
+              root: join(database.dataRoot, 'workspaces', input.workspaceId, 'evidence', 'backend'),
+              mount: 'backend-evidence',
+              knowledgeBaseId: null,
+            },
+          });
+        }
         const reply = await this.request({
           operation: 'journal',
           database: workspaceDatabase,

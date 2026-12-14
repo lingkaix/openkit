@@ -7293,7 +7293,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 async (wsId, lId, snapshotId) =>
                   JSON.parse(
                     await getControlStoreWorkerClient().journal(
-                      { dataRoot: beforeRun.workspaceDb.dataRoot },
+                      {
+                        dataRoot: beforeRun.workspaceDb.dataRoot,
+                        workspacePath: beforeRun.workspaceDb.sqlite.name,
+                      },
                       {
                         kind: 'aep-snapshot-read-named',
                         workspaceId: wsId,
@@ -12056,7 +12059,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                   async (wsId, lId, snapshotId) =>
                     JSON.parse(
                       await getControlStoreWorkerClient().journal(
-                        { dataRoot: beforeRun.workspaceDb.dataRoot },
+                        {
+                          dataRoot: beforeRun.workspaceDb.dataRoot,
+                          workspacePath: beforeRun.workspaceDb.sqlite.name,
+                        },
                         {
                           kind: 'aep-snapshot-read-named',
                           workspaceId: wsId,
