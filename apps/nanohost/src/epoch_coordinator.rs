@@ -1435,6 +1435,306 @@ impl<R: Seek> Seek for CancellableReadSeek<'_, R> {
 }
 
 /// Aborts local archive validation promptly when `ExecutionContext` aborts before backend contact (C7, A10).
+struct CancellableReadSeekExecCtx<'a, R> {
+    inner: &'a mut R,
+    ctx: &'a crate::exec_ctx::ExecCtx,
+}
+
+impl<R: Read> Read for CancellableReadSeekExecCtx<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.ctx.check().is_err() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "aborted"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl<R: Seek> Seek for CancellableReadSeekExecCtx<'_, R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        if self.ctx.check().is_err() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "aborted"));
+        }
+        self.inner.seek(pos)
+    }
+}
+
+#[allow(dead_code)]
+fn run_image_command_with_ctx(
+    mut command: Command,
+    ctx: &crate::exec_ctx::ExecCtx,
+    mutated: Option<&AtomicBool>,
+) -> Result<String, ImageImportError> {
+    if ctx.check().is_err() {
+        return Err(ImageImportError::Inspect);
+    }
+    let (mut stdout, writer) = UnixStream::pair().map_err(|_| ImageImportError::Inspect)?;
+    stdout
+        .set_nonblocking(true)
+        .map_err(|_| ImageImportError::Inspect)?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(OwnedFd::from(writer)))
+        .stderr(Stdio::inherit())
+        .process_group(0);
+    let child = command.spawn().map_err(|_| ImageImportError::Inspect)?;
+    if let Some(flag) = mutated {
+        flag.store(true, Ordering::SeqCst);
+    }
+    drop(command);
+    let mut registered = ctx
+        .register_child(child, true)
+        .map_err(|_| ImageImportError::Inspect)?;
+    let mut output = Vec::new();
+    let mut buffer = [0_u8; 1024];
+    let mut eof = false;
+    loop {
+        if ctx.check().is_err() {
+            let _ = registered.kill_and_reap();
+            return Err(ImageImportError::Inspect);
+        }
+        loop {
+            match stdout.read(&mut buffer) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(count) => {
+                    if output.len() + count > 8192 {
+                        let _ = registered.kill_and_reap();
+                        return Err(ImageImportError::Inspect);
+                    }
+                    output.extend_from_slice(&buffer[..count]);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    let _ = registered.kill_and_reap();
+                    return Err(ImageImportError::Inspect);
+                }
+            }
+        }
+        if eof {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let status = registered
+        .wait_blocking()
+        .map_err(|_| ImageImportError::Inspect)?;
+    if !status.success() {
+        return Err(ImageImportError::Inspect);
+    }
+    String::from_utf8(output).map_err(|_| ImageImportError::Inspect)
+}
+
+#[allow(dead_code)]
+fn run_bounded_probe_with_ctx(
+    mut command: Command,
+    ctx: &crate::exec_ctx::ExecCtx,
+) -> Result<bool, ImageImportError> {
+    if ctx.check().is_err() {
+        return Err(ImageImportError::Probe);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .process_group(0);
+    let child = command.spawn().map_err(|_| ImageImportError::Probe)?;
+    let registered = ctx
+        .register_child(child, true)
+        .map_err(|_| ImageImportError::Probe)?;
+    let status = registered
+        .wait_blocking()
+        .map_err(|_| ImageImportError::Probe)?;
+    Ok(status.success())
+}
+
+#[allow(dead_code)]
+impl DockerImageBackend {
+    pub(crate) fn contains_digest_with_ctx(
+        &self,
+        digest: &str,
+        ctx: &crate::exec_ctx::ExecCtx,
+    ) -> Result<bool, ImageImportError> {
+        let mut command = self.command();
+        command.args(["image", "inspect", digest]);
+        run_bounded_probe_with_ctx(command, ctx)
+    }
+
+    pub(crate) fn inspect_manifest_with_ctx(
+        &self,
+        reference: &str,
+        ctx: &crate::exec_ctx::ExecCtx,
+    ) -> Result<String, ImageImportError> {
+        let mut command = self.command();
+        command.args([
+            "image",
+            "inspect",
+            "--format",
+            "{{.Descriptor.digest}}",
+            reference,
+        ]);
+        let output = run_image_command_with_ctx(command, ctx, None)?;
+        let digest = output.trim();
+        if !is_canonical_local_digest(digest) {
+            return Err(ImageImportError::DigestMismatch);
+        }
+        Ok(digest.to_owned())
+    }
+
+    pub(crate) fn inspect_digest_with_ctx(
+        &self,
+        digest: &str,
+        ctx: &crate::exec_ctx::ExecCtx,
+    ) -> Result<String, ImageImportError> {
+        let actual = self.inspect_manifest_with_ctx(digest, ctx)?;
+        if actual == digest {
+            Ok(actual)
+        } else {
+            Err(ImageImportError::DigestMismatch)
+        }
+    }
+
+    fn retained_alias_digest_with_ctx(
+        &self,
+        alias: &str,
+        ctx: &crate::exec_ctx::ExecCtx,
+    ) -> Result<Option<String>, ImageImportError> {
+        let filter = format!("reference={alias}");
+        let mut command = self.command();
+        command.args([
+            "image",
+            "ls",
+            "--filter",
+            &filter,
+            "--format",
+            "{{.Repository}}:{{.Tag}}",
+        ]);
+        let output = run_image_command_with_ctx(command, ctx, None)?;
+        if output.is_empty() {
+            return Ok(None);
+        }
+        if output.trim() != alias {
+            return Err(ImageImportError::Inspect);
+        }
+        self.inspect_manifest_with_ctx(alias, ctx).map(Some)
+    }
+
+    pub(crate) fn import_verified_gated_with_ctx(
+        &self,
+        mut content: File,
+        ctx: &crate::exec_ctx::ExecCtx,
+        backend_contacted: Option<&AtomicBool>,
+    ) -> Result<(), crate::exec_ctx::ExecAbortReason> {
+        ctx.check()?;
+        {
+            let mut reader = CancellableReadSeekExecCtx {
+                inner: &mut content,
+                ctx,
+            };
+            if verify_raw_import_names_before(&mut reader, ctx.deadline_at()).is_err() {
+                return Err(ctx
+                    .check()
+                    .err()
+                    .unwrap_or(crate::exec_ctx::ExecAbortReason::DeadlineExceeded));
+            }
+        }
+        ctx.check()?;
+        let mut command = self.command();
+        command
+            .args(["image", "load"])
+            .stdin(Stdio::from(content))
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .process_group(0);
+        let child = command
+            .spawn()
+            .map_err(|_| crate::exec_ctx::ExecAbortReason::DeadlineExceeded)?;
+        if let Some(contacted) = backend_contacted {
+            contacted.store(true, Ordering::SeqCst);
+        }
+        let registered = ctx.register_child(child, true)?;
+        let status = registered.wait_blocking()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(ctx
+                .check()
+                .err()
+                .unwrap_or(crate::exec_ctx::ExecAbortReason::DeadlineExceeded))
+        }
+    }
+
+    /// Binds verified retained parent content under `&ExecCtx` with whole-process-group kill/reap (D5).
+    pub(crate) fn bind_retained_parent_with_ctx(
+        &self,
+        digest: &str,
+        alias: &str,
+        content: File,
+        ctx: &crate::exec_ctx::ExecCtx,
+        mutated: &AtomicBool,
+    ) -> Result<(), ImageImportError> {
+        if !is_canonical_local_digest(digest)
+            || alias
+                != retained_parent_alias(digest).map_err(|_| ImageImportError::DigestMismatch)?
+        {
+            return Err(ImageImportError::DigestMismatch);
+        }
+        if let Some(actual) = self.retained_alias_digest_with_ctx(alias, ctx)? {
+            return if actual == digest {
+                Ok(())
+            } else {
+                Err(ImageImportError::DigestMismatch)
+            };
+        }
+        self.import_verified_gated_with_ctx(content, ctx, Some(mutated))
+            .map_err(|_| ImageImportError::Load)?;
+        if self.inspect_manifest_with_ctx(digest, ctx)? != digest {
+            return Err(ImageImportError::DigestMismatch);
+        }
+        match self.retained_alias_digest_with_ctx(alias, ctx)? {
+            Some(actual) if actual == digest => return Ok(()),
+            Some(_) => return Err(ImageImportError::DigestMismatch),
+            None => {}
+        }
+        let mut command = self.command();
+        command.args(["image", "tag", digest, alias]);
+        run_image_command_with_ctx(command, ctx, Some(mutated))?;
+        if self.retained_alias_digest_with_ctx(alias, ctx)?.as_deref() != Some(digest) {
+            return Err(ImageImportError::DigestMismatch);
+        }
+        Ok(())
+    }
+
+    /// Imports an already-verified archive from `store` under `&ExecCtx` with contact tracking (D5).
+    pub(crate) fn import_attempt_image_with_ctx(
+        &self,
+        store: &ImageStore,
+        digest: &str,
+        ctx: &crate::exec_ctx::ExecCtx,
+        backend_contacted: &AtomicBool,
+    ) -> Result<AttemptImportOutcome, ImageImportError> {
+        ctx.check().map_err(|_| ImageImportError::Load)?;
+        let content = store.read_verified(digest)?;
+        ctx.check().map_err(|_| ImageImportError::Load)?;
+        if self.contains_digest_with_ctx(digest, ctx)? {
+            ctx.check().map_err(|_| ImageImportError::Inspect)?;
+            if self.inspect_digest_with_ctx(digest, ctx)? != digest {
+                return Err(ImageImportError::DigestMismatch);
+            }
+            return Ok(AttemptImportOutcome::AlreadyPresent);
+        }
+        self.import_verified_gated_with_ctx(content, ctx, Some(backend_contacted))
+            .map_err(|_| ImageImportError::Load)?;
+        ctx.check().map_err(|_| ImageImportError::Load)?;
+        if self.inspect_digest_with_ctx(digest, ctx)? != digest {
+            return Err(ImageImportError::DigestMismatch);
+        }
+        Ok(AttemptImportOutcome::Imported)
+    }
+}
+
 struct CancellableReadSeekCtx<'a, R> {
     inner: &'a mut R,
     ctx: &'a ExecutionContext,
