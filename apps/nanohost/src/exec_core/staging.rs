@@ -311,6 +311,11 @@ impl SecretSlot {
             slot: self,
             guard: Some(guard),
         };
+        #[cfg(test)]
+        super::test_points::hit_material_controlled_read_blocking();
+        if self.is_revoked() {
+            return Err(SecretBufError::Zeroed);
+        }
         let slice = holder
             .guard
             .as_ref()
@@ -496,12 +501,25 @@ impl SecretBuf {
         self.len() == 0
     }
 
-    /// Borrows the unsealed bytes for validation before the final delivery gate.
-    pub(crate) fn with_unsealed_bytes<R>(
+    /// Internal `exec_core`-only unsealed read used solely by `credential_slots` validation.
+    pub(super) fn with_unsealed_for_slot_check<R>(
         &self,
         f: impl FnOnce(&[u8]) -> R,
     ) -> Result<R, SecretBufError> {
         self.slot.with_unsealed_bytes(f)
+    }
+
+    /// Returns whether the unsealed buffer is valid UTF-8 without exposing or copying bytes (U7).
+    pub(crate) fn is_valid_utf8(&self) -> Result<bool, SecretBufError> {
+        self.slot
+            .with_unsealed_bytes(|bytes| std::str::from_utf8(bytes).is_ok())
+    }
+
+    /// Compares unsealed UTF-8 content against an exact expected string without copying bytes (U7).
+    #[cfg(test)]
+    pub(crate) fn equals_utf8(&self, expected: &str) -> Result<bool, SecretBufError> {
+        self.slot
+            .with_unsealed_bytes(|bytes| std::str::from_utf8(bytes) == Ok(expected))
     }
 
     /// Seals and transfers the secret bytes once at the final delivery gate.
@@ -650,21 +668,80 @@ pub(crate) struct RevocableView {
 }
 
 impl RevocableView {
-    /// Borrows unsealed bytes if the secret has not been zeroed or sealed.
-    pub(crate) fn with_unsealed_bytes<R>(
+    /// Internal `exec_core`-only unsealed read used solely by `credential_slots` validation.
+    pub(super) fn with_unsealed_for_slot_check<R>(
         &self,
         f: impl FnOnce(&[u8]) -> R,
     ) -> Result<R, SecretBufError> {
         self.slot.with_unsealed_bytes(f)
     }
 
-    /// Borrows unsealed UTF-8 text at the final delivery gate if not zeroed or sealed.
-    pub(crate) fn with_unsealed_utf8<R>(
-        &self,
-        f: impl FnOnce(&str) -> R,
-    ) -> Result<Result<R, std::str::Utf8Error>, SecretBufError> {
+    /// Returns whether the unsealed buffer is valid UTF-8 without exposing or copying bytes (U7 / B09).
+    pub(crate) fn is_valid_utf8(&self) -> Result<bool, SecretBufError> {
         self.slot
-            .with_unsealed_bytes(|bytes| std::str::from_utf8(bytes).map(f))
+            .with_unsealed_bytes(|bytes| std::str::from_utf8(bytes).is_ok())
+    }
+
+    /// Returns the unsealed byte length without exposing or copying bytes (U7 / B09).
+    pub(crate) fn byte_len(&self) -> Result<usize, SecretBufError> {
+        self.slot.with_unsealed_bytes(|bytes| bytes.len())
+    }
+
+    /// Verifies that the unsealed secret is non-empty and matches `expected_digest` (`sha256:...`) (U7 / B09).
+    pub(crate) fn matches_non_empty_sha256(
+        &self,
+        expected_digest: &str,
+    ) -> Result<bool, SecretBufError> {
+        self.slot.with_unsealed_bytes(|bytes| {
+            !bytes.is_empty() && format!("sha256:{:x}", Sha256::digest(bytes)) == expected_digest
+        })
+    }
+
+    /// Compares unsealed UTF-8 bytes against `expected` without exposing or copying bytes (U7 / B09).
+    pub(crate) fn equals_utf8(&self, expected: &str) -> Result<bool, SecretBufError> {
+        self.slot
+            .with_unsealed_bytes(|bytes| std::str::from_utf8(bytes) == Ok(expected))
+    }
+
+    /// Checks whether this unsealed secret occurs as a literal substring inside `haystack` (U7 / B09).
+    pub(crate) fn contains_in_haystack(&self, haystack: &[u8]) -> Result<bool, SecretBufError> {
+        self.slot.with_unsealed_bytes(|needle| {
+            !needle.is_empty()
+                && needle.len() <= haystack.len()
+                && haystack
+                    .windows(needle.len())
+                    .any(|item| item == needle)
+        })
+    }
+
+    /// Projects a static OpenShell provider instance directly from unsealed UTF-8 inside `staging`
+    /// without exposing raw secret slices or generic closure accessors to callers (U7 / B09).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn project_provider_instance(
+        &self,
+        deployment: &str,
+        workspace: &str,
+        grant: &str,
+        projection: &crate::contract::ProviderProjection,
+        key: &str,
+        expires_at_ms: Option<i64>,
+    ) -> Result<
+        Result<openshell_sdk::raw::proto::Provider, crate::contract::ProviderRefusal>,
+        SecretBufError,
+    > {
+        self.slot.with_unsealed_bytes(|bytes| {
+            let secret = std::str::from_utf8(bytes)
+                .map_err(|_| crate::contract::ProviderRefusal::InvalidProjection)?;
+            crate::contract::project_instance(
+                deployment,
+                workspace,
+                grant,
+                projection,
+                key,
+                secret,
+                expires_at_ms,
+            )
+        })
     }
 
     /// Seals the secret once at the final delivery gate.
@@ -781,6 +858,11 @@ impl SecretWipeObserver {
     /// Returns true if the buffer's lock-free revocation flag is set (reads already fail).
     pub(crate) fn is_revoked(&self) -> bool {
         self.slot.is_revoked()
+    }
+
+    /// Returns true if a real controlled read on this slot would currently be denied (12:39Z SUP-ANSWER).
+    pub(crate) fn is_read_denied(&self) -> bool {
+        self.slot.is_revoked() || self.slot.is_sealed()
     }
 }
 
@@ -1179,7 +1261,7 @@ impl FileStage {
             self.sealed = true;
         }
         Ok(VerifiedFile {
-            stage: self,
+            backing: VerifiedBacking::File(self),
             digest,
             revoked: Arc::new(AtomicBool::new(false)),
         })
@@ -1214,7 +1296,7 @@ impl FileStage {
             File::open(directory)?.sync_all()?;
         }
         Ok(VerifiedFile {
-            stage: self,
+            backing: VerifiedBacking::File(self),
             digest,
             revoked: Arc::new(AtomicBool::new(false)),
         })
@@ -1276,17 +1358,42 @@ impl Drop for FileStage {
     }
 }
 
-/// Complete exact body retained on disk or sealed memfd. Transient carriage only.
+enum VerifiedBacking {
+    File(FileStage),
+    Secret { secret: SecretBuf, length: u64 },
+}
+
+/// Complete exact body retained on disk, sealed memfd, or lock-free revocable RAM `SecretBuf`.
 pub(crate) struct VerifiedFile {
-    stage: FileStage,
+    backing: VerifiedBacking,
     digest: String,
     revoked: Arc<AtomicBool>,
 }
 
 impl VerifiedFile {
+    /// Wraps a verified lock-free revocable `SecretBuf` streamed directly from H2 chunks (U7).
+    pub(crate) fn from_secret(secret: SecretBuf, digest: String, length: u64) -> Self {
+        Self {
+            backing: VerifiedBacking::Secret { secret, length },
+            digest,
+            revoked: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Consumes this `VerifiedFile` and returns its live `SecretBuf` if backed by RAM material (U7).
+    pub(crate) fn into_secret_buf(self) -> Result<SecretBuf, Self> {
+        match self.backing {
+            VerifiedBacking::Secret { secret, .. } => Ok(secret),
+            VerifiedBacking::File(_) => Err(self),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn stage_directory_for_test(&self) -> Option<&Path> {
-        self.stage.directory.as_deref()
+        match &self.backing {
+            VerifiedBacking::File(stage) => stage.directory.as_deref(),
+            VerifiedBacking::Secret { .. } => None,
+        }
     }
 
     /// Reopens and rehashes the same single-link regular file before each delivery attempt.
@@ -1294,18 +1401,21 @@ impl VerifiedFile {
         if self.revoked.load(Ordering::SeqCst) {
             return Err(file_stage_invalid());
         }
-        let mut file = if let Some(directory) = &self.stage.directory {
+        let VerifiedBacking::File(stage) = &self.backing else {
+            return Err(file_stage_invalid());
+        };
+        let mut file = if let Some(directory) = &stage.directory {
             OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(directory.join("payload"))?
         } else {
-            self.stage.file.try_clone()?
+            stage.file.try_clone()?
         };
         file.seek(SeekFrom::Start(0))?;
         let before = file.metadata()?;
         if !before.is_file()
-            || before.nlink() != if self.stage.directory.is_some() { 1 } else { 0 }
+            || before.nlink() != if stage.directory.is_some() { 1 } else { 0 }
             || before.len() != self.length()
         {
             return Err(file_stage_invalid());
@@ -1341,7 +1451,10 @@ impl VerifiedFile {
 
     /// Actual immutable body size.
     pub(crate) fn length(&self) -> u64 {
-        self.stage.length
+        match &self.backing {
+            VerifiedBacking::File(stage) => stage.length,
+            VerifiedBacking::Secret { length, .. } => *length,
+        }
     }
 
     /// Digest of the exact body, independent of transfer framing.
@@ -1354,12 +1467,15 @@ impl VerifiedFile {
         if self.revoked.load(Ordering::SeqCst) {
             return Err(file_stage_invalid());
         }
-        if self.stage.directory.is_some() || self.stage.sealed {
+        let VerifiedBacking::File(stage) = &mut self.backing else {
+            return Ok(());
+        };
+        if stage.directory.is_some() || stage.sealed {
             return Ok(());
         }
         if unsafe {
             libc::fcntl(
-                self.stage.file.as_raw_fd(),
+                stage.file.as_raw_fd(),
                 libc::F_ADD_SEALS,
                 libc::F_SEAL_WRITE
                     | libc::F_SEAL_GROW
@@ -1370,7 +1486,7 @@ impl VerifiedFile {
         {
             return Err(file_stage_invalid());
         }
-        self.stage.sealed = true;
+        stage.sealed = true;
         Ok(())
     }
 }
@@ -1421,17 +1537,13 @@ mod tests {
         let observer = buf.wipe_observer();
         assert!(!observer.is_wiped());
         assert_eq!(buf.len(), "super-secret-token".len());
-        buf.with_unsealed_bytes(|bytes| assert_eq!(bytes, b"super-secret-token"))
-            .expect("unsealed bytes readable before zero");
+        assert_eq!(buf.equals_utf8("super-secret-token"), Ok(true));
 
         handle.zero_now();
         assert!(observer.is_wiped());
         assert!(buf.is_zeroed());
         assert_eq!(buf.len(), 0);
-        assert_eq!(
-            buf.with_unsealed_bytes(|_| ()),
-            Err(SecretBufError::Zeroed)
-        );
+        assert_eq!(buf.is_valid_utf8(), Err(SecretBufError::Zeroed));
         assert!(matches!(
             buf.seal_for_delivery(),
             Err(SecretBufError::Zeroed)

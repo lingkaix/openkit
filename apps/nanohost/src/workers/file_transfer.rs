@@ -837,7 +837,7 @@ pub(crate) async fn run_transfer_import_attempt(
             if metadata.get("expectedReceiptId").is_some() {
                 return Err("reference.import Provider replacement unavailable");
             }
-            let file = match &file_data.entry {
+            let file = match file_data.entry {
                 ImportEntry::File {
                     executable: false,
                     file,
@@ -858,46 +858,50 @@ pub(crate) async fn run_transfer_import_attempt(
             req.validate()
                 .map_err(|_| "reference.import Provider address invalid")?;
             let byte_length = file.length();
-            let expected_len =
-                usize::try_from(byte_length).map_err(|_| "reference.import Provider carriage invalid")?;
-            let unit = MaterialUnit::new(
-                grant.material_scope.clone(),
-                expected_len,
-                "provider-import-conversion",
-            );
-            let mut source = read_import_staging(file, &req)
-                .map_err(|_| "reference.import Provider sealed body invalid")?;
-            let mut chunk = [0_u8; CHUNK_BYTES];
-            let mut read_total = 0usize;
-            while read_total < expected_len {
-                let want = (expected_len - read_total).min(chunk.len());
-                match source.read(&mut chunk[..want]) {
-                    Ok(0) => {
-                        scrub_slice(&mut chunk);
-                        unit.scrub_now();
-                        return Err("reference.import Provider body incomplete");
-                    }
-                    Ok(n) => {
-                        let write_res = unit.write_chunk(&chunk[..n]);
-                        scrub_slice(&mut chunk[..n]);
-                        if write_res.is_err() {
-                            unit.scrub_now();
-                            return Err("reference.import Provider secret revoked");
+            let secret_buf = match file.into_secret_buf() {
+                Ok(secret) => secret,
+                Err(file) => {
+                    let expected_len = usize::try_from(byte_length)
+                        .map_err(|_| "reference.import Provider carriage invalid")?;
+                    let unit = MaterialUnit::new(
+                        grant.material_scope.clone(),
+                        expected_len,
+                        "provider-import-conversion",
+                    );
+                    let mut source = read_import_staging(&file, &req)
+                        .map_err(|_| "reference.import Provider sealed body invalid")?;
+                    let mut chunk = [0_u8; CHUNK_BYTES];
+                    let mut read_total = 0usize;
+                    while read_total < expected_len {
+                        let want = (expected_len - read_total).min(chunk.len());
+                        match source.read(&mut chunk[..want]) {
+                            Ok(0) => {
+                                scrub_slice(&mut chunk);
+                                unit.scrub_now();
+                                return Err("reference.import Provider body incomplete");
+                            }
+                            Ok(n) => {
+                                let write_res = unit.write_chunk(&chunk[..n]);
+                                scrub_slice(&mut chunk[..n]);
+                                if write_res.is_err() {
+                                    unit.scrub_now();
+                                    return Err("reference.import Provider secret revoked");
+                                }
+                                read_total += n;
+                            }
+                            Err(_) => {
+                                scrub_slice(&mut chunk);
+                                unit.scrub_now();
+                                return Err("reference.import Provider body incomplete");
+                            }
                         }
-                        read_total += n;
                     }
-                    Err(_) => {
-                        scrub_slice(&mut chunk);
-                        unit.scrub_now();
-                        return Err("reference.import Provider body incomplete");
-                    }
+                    unit.into_secret_buf()
+                        .map_err(|_| "reference.import Provider secret revoked")?
                 }
-            }
-            let secret_buf = unit
-                .into_secret_buf()
-                .map_err(|_| "reference.import Provider secret revoked")?;
+            };
             let valid_utf8 = secret_buf
-                .with_unsealed_bytes(|b| std::str::from_utf8(b).is_ok())
+                .is_valid_utf8()
                 .map_err(|_| "reference.import Provider secret revoked")?;
             if !valid_utf8 {
                 secret_buf.scrub_now();
@@ -906,7 +910,6 @@ pub(crate) async fn run_transfer_import_attempt(
             Ok((binding, secret_buf, byte_length))
         })();
         scrub_json_value(&mut metadata);
-        drop(file_data.entry);
 
         match prepared {
             Err(reason) => {
@@ -917,7 +920,10 @@ pub(crate) async fn run_transfer_import_attempt(
                 }
             }
             Ok((binding, secret_buf, byte_length)) => {
-                let secret_view = secret_buf.revocable_view();
+                // U7 (13:11Z): disarm the attempt's `SecretBuf` wrapper so standing material
+                // handed off to `HostControl` is NOT scrubbed when this attempt exits;
+                // `secret_view.zero_now()` scrubs transient-only custody via `zero_transient_now()`.
+                let (_zero_handle, secret_view) = secret_buf.into_handle_and_view();
                 if let Some(publisher) = deps.provider_publisher.clone() {
                     let sandbox_client = Arc::clone(&deps.sandbox_client);
                     let prior = loans.static_provider_bindings.clone();
@@ -934,7 +940,7 @@ pub(crate) async fn run_transfer_import_attempt(
                         &grant.ctx,
                         move |_ctx| async move {
                             // Verify the attempt's registered secret has not been revoked/wiped.
-                            match view_for_validate.with_unsealed_bytes(|b| std::str::from_utf8(b).is_ok()) {
+                            match view_for_validate.is_valid_utf8() {
                                 Ok(true) => ValidateDecision::Proceed(()),
                                 Ok(false) => ValidateDecision::Refused {
                                     cause: "reference.import Provider material encoding invalid"
@@ -997,6 +1003,24 @@ pub(crate) async fn run_transfer_import_attempt(
                                                 };
                                             }
                                         };
+                                        #[cfg(test)]
+                                        {
+                                            crate::exec_core::test_points::register_live_material_unit(
+                                                "provider-queued-publication".to_owned(),
+                                                crate::exec_core::test_points::MaterialUnitKind::QueuedPublication,
+                                                material.wipe_observer(),
+                                            );
+                                            crate::exec_core::test_points::hit_material_queued_publication_async().await;
+                                        }
+                                        if ctx.check().is_err() || material.is_revoked() {
+                                            material.scrub_now();
+                                            return IssueResult::Proved {
+                                                value: ImportWorkOutcome::PostContactUnproved(
+                                                    "reference.import Provider publication revoked",
+                                                ),
+                                                settlement: None,
+                                            };
+                                        }
                                         let proposal = PublicationProposal::NewProviderMaterial {
                                             sandbox_id: sandbox_id_for_pub,
                                             binding: binding.clone(),
@@ -1094,24 +1118,36 @@ pub(crate) async fn run_transfer_import_attempt(
         "runtime-credential" | "runtime-credential-replace"
     ) {
         // Sub-path B: Runtime credential delivery into lent `loans.carrier` via D8 `SecretBuf` / `RevocableView`.
-        let extracted: Result<(SecretBuf, SecretBuf, String, u64), &'static str> = match &file_data.entry {
+        let extracted: Result<(SecretBuf, SecretBuf, String, u64), &'static str> = match file_data.entry {
             ImportEntry::File {
                 executable: false,
                 file,
             } => {
                 let digest = file.digest().to_string();
                 let len = file.length();
-                read_verified_file_into_secret(file, FILE_BYTES, grant.material_scope.clone())
-                    .and_then(|deliver_buf| {
-                        let verify_buf = deliver_buf
-                            .try_duplicate_revocable()
-                            .map_err(|_| "reference.import secret revoked")?;
-                        Ok((deliver_buf, verify_buf, digest, len))
-                    })
+                let deliver_res = match file.into_secret_buf() {
+                    Ok(secret) => {
+                        #[cfg(test)]
+                        crate::exec_core::test_points::register_live_material_unit(
+                            "credential-import-conversion".to_owned(),
+                            crate::exec_core::test_points::MaterialUnitKind::ConversionOutput,
+                            secret.wipe_observer(),
+                        );
+                        Ok(secret)
+                    }
+                    Err(file) => {
+                        read_verified_file_into_secret(&file, FILE_BYTES, grant.material_scope.clone())
+                    }
+                };
+                deliver_res.and_then(|deliver_buf| {
+                    let verify_buf = deliver_buf
+                        .try_duplicate_revocable()
+                        .map_err(|_| "reference.import secret revoked")?;
+                    Ok((deliver_buf, verify_buf, digest, len))
+                })
             }
             _ => Err("reference.import credential carriage invalid"),
         };
-        drop(file_data.entry);
 
         match extracted {
             Err(reason) => {
@@ -1127,7 +1163,7 @@ pub(crate) async fn run_transfer_import_attempt(
                 let deliver_view = deliver_buf.revocable_view();
                 let verify_view = verify_buf.revocable_view();
                 if let Some(carrier_handle) = loans.carrier.take()
-                    && let Some(mut carrier) = deps.vault.take_carrier(&carrier_handle)
+                    && let Some(carrier) = deps.vault.take_carrier(&carrier_handle)
                 {
                     if let Err(abort) = grant.ctx.check() {
                         deps.vault.restore_carrier(&carrier_handle, carrier);

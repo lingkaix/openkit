@@ -222,7 +222,7 @@ fn load_usable_slot(
 ) -> Option<UsableSlotMaterial> {
     let secret = read_service_slot_secret(secret_path, service_uid)?;
     let valid_secret = secret
-        .with_unsealed_bytes(usable_okt_secret_bytes)
+        .with_unsealed_for_slot_check(usable_okt_secret_bytes)
         .unwrap_or(false);
     if !valid_secret {
         return None;
@@ -421,7 +421,7 @@ pub(crate) fn write_credential_slot_secret(
             message: "credential slot write requires a positive issuance generation".to_string(),
         });
     }
-    match material.secret.with_unsealed_bytes(usable_okt_secret_bytes) {
+    match material.secret.with_unsealed_for_slot_check(usable_okt_secret_bytes) {
         Ok(true) => {}
         Ok(false) => {
             return Err(SlotWriteError {
@@ -1636,9 +1636,12 @@ mod tests {
         assert_eq!(issuance_generation, 2);
         let observer = secret.wipe_observer();
         assert!(!observer.is_wiped());
-        secret
-            .with_unsealed_bytes(|bytes| assert_eq!(bytes, SECRET_B.as_bytes()))
-            .expect("unsealed bytes readable before delivery");
+        assert_eq!(
+            secret
+                .equals_utf8(SECRET_B)
+                .expect("unsealed bytes readable before delivery"),
+            true
+        );
         let sealed = secret.seal_for_delivery().expect("seal once at delivery");
         assert_eq!(sealed.as_bytes(), SECRET_B.as_bytes());
         assert!(observer.is_wiped());

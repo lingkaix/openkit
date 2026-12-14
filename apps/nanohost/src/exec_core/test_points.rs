@@ -195,6 +195,7 @@ static MATERIAL_CONVERSION_OUTPUT_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>>
 static MATERIAL_QUEUED_PUBLICATION_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> =
     OnceLock::new();
 static MATERIAL_REGISTRATION_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static MATERIAL_CONTROLLED_READ_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
 static STANDING_MONITOR_CUSTODY_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
 static WRITER_BEFORE_ADMISSION_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
 static WRITER_BEFORE_INDEX_PUBLISH_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
@@ -225,6 +226,8 @@ pub(crate) struct MaterialUnitSnapshot {
     pub kind: MaterialUnitKind,
     pub revoked: bool,
     pub scrubbed: bool,
+    /// Computed by the exact same lock-free read gate a real controlled read uses (12:39Z SUP-ANSWER).
+    pub read_denied: bool,
 }
 
 struct LiveMaterialUnitEntry {
@@ -325,6 +328,18 @@ pub(crate) fn hit_material_registration_blocking() {
     }
 }
 
+/// Point 16 (13:11Z SUP-ANSWER): pause inside a real controlled material read (after the read
+/// has begun and acquired the slot lock, before it returns).
+pub(crate) fn arm_material_controlled_read() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&MATERIAL_CONTROLLED_READ_SLOT))
+}
+
+pub(super) fn hit_material_controlled_read_blocking() {
+    if let Some(p) = current_slot(slot(&MATERIAL_CONTROLLED_READ_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
 pub(crate) fn register_live_material_unit(
     label: String,
     kind: MaterialUnitKind,
@@ -355,6 +370,7 @@ pub(crate) fn observe_material_units() -> Vec<MaterialUnitSnapshot> {
             kind: entry.kind,
             revoked: entry.observer.is_revoked(),
             scrubbed: entry.observer.is_wiped(),
+            read_denied: entry.observer.is_read_denied(),
         })
         .collect()
 }

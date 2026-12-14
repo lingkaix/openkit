@@ -2611,58 +2611,141 @@ async fn fetch_transfer_import_bytes_inner(
             let mut provider_metadata =
                 crate::exec_core::ScrubbedBytes::with_capacity(provider_metadata_length);
             let mut response_body = response.into_body();
-            let mut stage = if matches!(
+            let is_secret_slot = matches!(
                 slot.as_str(),
                 "runtime-credential" | "runtime-credential-replace"
-            ) {
-                crate::exec_core::FileStage::create_memory(byte_length)
+            );
+            let file = if let Some(exec_ctx) = ctx
+                && is_secret_slot
+            {
+                // U7: allocate the lock-free revocable RAM `MaterialUnit` BEFORE reading the
+                // first H2 body byte — zero memfd copy and zero shared control mutex.
+                let expected_len = usize::try_from(byte_length)
+                    .map_err(|_| "transfer.import byte length invalid")?;
+                let scope = crate::exec_core::MaterialRevocationScope::from_flags(
+                    exec_ctx.epoch_material_revoked_flag(),
+                    exec_ctx.attempt_material_revoked_flag(),
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                );
+                let unit =
+                    crate::exec_core::MaterialUnit::new(scope, expected_len, "h2-import-chunk");
+                let mut hash = Sha256::new();
+                let mut observed = 0_u64;
+                let mut first_chunk_hit = false;
+                while let Some(chunk) = response_body.data().await {
+                    if unit.is_revoked() || exec_ctx.check().is_err() {
+                        unit.scrub_now();
+                        return Err("transfer.import aborted");
+                    }
+                    let chunk = chunk.map_err(|_| "transfer.import response failed")?;
+                    let metadata_bytes =
+                        (provider_metadata_length - provider_metadata.len()).min(chunk.len());
+                    if metadata_bytes > 0 {
+                        provider_metadata.extend_from_slice(&chunk[..metadata_bytes]);
+                        response_body
+                            .flow_control()
+                            .release_capacity(metadata_bytes)
+                            .map_err(|_| "transfer.import flow control failed")?;
+                    }
+                    let material = &chunk[metadata_bytes..];
+                    if observed + material.len() as u64 > byte_length {
+                        unit.scrub_now();
+                        return Err("transfer.import body exceeded declared length");
+                    }
+                    for consumed in material.chunks(FILE_DATA_APPLICATION_CHUNK_BYTES) {
+                        if unit.write_chunk(consumed).is_err() {
+                            unit.scrub_now();
+                            return Err("transfer.import aborted");
+                        }
+                        hash.update(consumed);
+                        observed += consumed.len() as u64;
+                        response_body
+                            .flow_control()
+                            .release_capacity(consumed.len())
+                            .map_err(|_| "transfer.import flow control failed")?;
+                    }
+                    if !first_chunk_hit && !material.is_empty() {
+                        first_chunk_hit = true;
+                        #[cfg(test)]
+                        crate::exec_core::test_points::hit_material_first_chunk_async().await;
+                        if unit.is_revoked() || exec_ctx.check().is_err() {
+                            unit.scrub_now();
+                            return Err("transfer.import aborted");
+                        }
+                    }
+                }
+                if provider_metadata.len() != provider_metadata_length {
+                    unit.scrub_now();
+                    return Err("transfer.import provider metadata truncated");
+                }
+                if provider_metadata_length > 0 {
+                    let metadata: serde_json::Value =
+                        serde_json::from_slice(provider_metadata.as_slice())
+                            .map_err(|_| "transfer.import provider metadata invalid")?;
+                    crate::contract::prepare_static_binding(&metadata)
+                        .map_err(|_| "transfer.import provider intent invalid")?;
+                    provider_binding = Some(metadata);
+                }
+                let actual_digest = format!("sha256:{:x}", hash.finalize());
+                if observed != byte_length || actual_digest != sha256 {
+                    unit.scrub_now();
+                    return Err("transfer.import body digest or length mismatch");
+                }
+                let secret = unit
+                    .into_secret_buf()
+                    .map_err(|_| "transfer.import aborted")?;
+                crate::exec_core::VerifiedFile::from_secret(secret, sha256, byte_length)
             } else {
-                crate::exec_core::FileStage::create(staging_root, byte_length, byte_length)
-            }
-            .map_err(|_| "transfer.import capacity unavailable")?;
-            let mut observed = 0_u64;
-            while let Some(chunk) = response_body.data().await {
-                let chunk = chunk.map_err(|_| "transfer.import response failed")?;
-                let metadata_bytes =
-                    (provider_metadata_length - provider_metadata.len()).min(chunk.len());
-                if metadata_bytes > 0 {
-                    provider_metadata.extend_from_slice(&chunk[..metadata_bytes]);
-                    response_body
-                        .flow_control()
-                        .release_capacity(metadata_bytes)
-                        .map_err(|_| "transfer.import flow control failed")?;
+                let mut stage = if is_secret_slot {
+                    crate::exec_core::FileStage::create_memory(byte_length)
+                } else {
+                    crate::exec_core::FileStage::create(staging_root, byte_length, byte_length)
                 }
-                let material = &chunk[metadata_bytes..];
-                if observed + material.len() as u64 > byte_length {
-                    return Err("transfer.import body exceeded declared length");
+                .map_err(|_| "transfer.import capacity unavailable")?;
+                let mut observed = 0_u64;
+                while let Some(chunk) = response_body.data().await {
+                    let chunk = chunk.map_err(|_| "transfer.import response failed")?;
+                    let metadata_bytes =
+                        (provider_metadata_length - provider_metadata.len()).min(chunk.len());
+                    if metadata_bytes > 0 {
+                        provider_metadata.extend_from_slice(&chunk[..metadata_bytes]);
+                        response_body
+                            .flow_control()
+                            .release_capacity(metadata_bytes)
+                            .map_err(|_| "transfer.import flow control failed")?;
+                    }
+                    let material = &chunk[metadata_bytes..];
+                    if observed + material.len() as u64 > byte_length {
+                        return Err("transfer.import body exceeded declared length");
+                    }
+                    for consumed in material.chunks(FILE_DATA_APPLICATION_CHUNK_BYTES) {
+                        std::io::Write::write_all(&mut stage, consumed)
+                            .map_err(|_| "transfer.import staging failed")?;
+                        observed += consumed.len() as u64;
+                        response_body
+                            .flow_control()
+                            .release_capacity(consumed.len())
+                            .map_err(|_| "transfer.import flow control failed")?;
+                    }
                 }
-                for consumed in material.chunks(FILE_DATA_APPLICATION_CHUNK_BYTES) {
-                    std::io::Write::write_all(&mut stage, consumed)
-                        .map_err(|_| "transfer.import staging failed")?;
-                    observed += consumed.len() as u64;
-                    response_body
-                        .flow_control()
-                        .release_capacity(consumed.len())
-                        .map_err(|_| "transfer.import flow control failed")?;
+                if provider_metadata.len() != provider_metadata_length {
+                    return Err("transfer.import provider metadata truncated");
                 }
-            }
-            if provider_metadata.len() != provider_metadata_length {
-                return Err("transfer.import provider metadata truncated");
-            }
-            if provider_metadata_length > 0 {
-                let metadata: serde_json::Value =
-                    serde_json::from_slice(provider_metadata.as_slice())
-                        .map_err(|_| "transfer.import provider metadata invalid")?;
-                crate::contract::prepare_static_binding(&metadata)
-                    .map_err(|_| "transfer.import provider intent invalid")?;
-                provider_binding = Some(metadata);
-            }
-            let file = if seal_on_complete {
-                stage.complete(Some((byte_length, &sha256)))
-            } else {
-                stage.complete_unsealed(Some((byte_length, &sha256)))
-            }
-            .map_err(|_| "transfer.import body digest or length mismatch")?;
+                if provider_metadata_length > 0 {
+                    let metadata: serde_json::Value =
+                        serde_json::from_slice(provider_metadata.as_slice())
+                            .map_err(|_| "transfer.import provider metadata invalid")?;
+                    crate::contract::prepare_static_binding(&metadata)
+                        .map_err(|_| "transfer.import provider intent invalid")?;
+                    provider_binding = Some(metadata);
+                }
+                if seal_on_complete {
+                    stage.complete(Some((byte_length, &sha256)))
+                } else {
+                    stage.complete_unsealed(Some((byte_length, &sha256)))
+                }
+                .map_err(|_| "transfer.import body digest or length mismatch")?
+            };
             crate::exec_core::ImportEntry::File { executable, file }
         }
         _ => return Err("transfer.import entry kind invalid"),
