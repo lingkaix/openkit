@@ -28,22 +28,20 @@ import type {
 import {
   type AbsoluteMonotonicDeadline,
   attachClassifiedWriteInputDigest,
-  deadlineFromTimeoutMs,
-  freezeEntry,
-  freezePlainEntryValue,
-  readClassifiedWriteInputDigest,
-  remainingTimeMs,
-} from '../storage/core-write-ports.js';
-import {
   type ControlNanoHostDesiredObjectsInput,
   type ControlNanoHostDesiredObjectsResult,
   ControlNanoHostDesiredObjectsResultSchema,
+  deadlineFromTimeoutMs,
   doesRetainedExactStopCoverSandboxRequest,
+  freezeEntry,
+  freezePlainEntryValue,
   type HostExternalDesiredWant,
   NanoHostDesiredObjectsRefusal,
+  readClassifiedWriteInputDigest,
+  remainingTimeMs,
   type StoredHostDesiredSyncCoordinates,
   type StoredNanoHostDesiredObject,
-} from '../storage/nanohost-desired-objects-native.js';
+} from '../storage/core-write-ports.js';
 import {
   type AdmittedNanoHostTransportStorage,
   NanoHostClassifiedWriteError,

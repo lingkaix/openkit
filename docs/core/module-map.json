@@ -207,6 +207,7 @@
         "apps/nanocore/src/storage/layout-report.ts",
         "apps/nanocore/src/storage/lifecycle-commit-p03.ts",
         "apps/nanocore/src/storage/migrate.ts",
+        "apps/nanocore/src/storage/nanohost-desired-objects-codecs.ts",
         "apps/nanocore/src/storage/nanohost-desired-objects-native.ts",
         "apps/nanocore/src/storage/nanohost-desired-objects-schema.ts",
         "apps/nanocore/src/storage/schema/audit-events.ts",
@@ -270,10 +271,7 @@
             "readDurableOriginalCommitByRequestId",
             "DurableOriginalCommitInput",
             "DurableOriginalCommitRecord",
-            "openWorkspaceGenerationSqliteForWorker",
-            "readWorkspaceLifecycle",
             "serverStoragePath",
-            "tryBorrowWorkspaceGenerationSqliteOnMain",
             "WorkspaceDb",
             "hasTurnT1OriginalCommitForLaunch",
             "readActiveParticipantLaunchesWithJoinCommit",
@@ -282,7 +280,10 @@
             "releasedPreT1BindSubquerySql",
             "readParticipantIdsClosedByCoverKey",
             "readTurnT1RunningOriginalCommits",
-            "hasTurnSettledWithoutAdmitCommit"
+            "hasTurnSettledWithoutAdmitCommit",
+            "readDecidingReceiptAsEvidence",
+            "readDecidingReceiptRow",
+            "readReceiptPruneHorizon"
           ]
         },
         {
@@ -302,7 +303,11 @@
             "workspaceDbPath",
             "workspaceGenerationPath",
             "isActiveWorkspaceGeneration",
-            "workspaceProductStatus"
+            "workspaceProductStatus",
+            "serverStoragePath",
+            "inspectServerOwnerFile",
+            "lightAppDbPath",
+            "lightAppRoot"
           ]
         },
         {
@@ -338,7 +343,8 @@
             "readWorkspaceLifecycle",
             "bindWorkspaceSqlite",
             "borrowWorkspaceReadDb",
-            "borrowAdmittedWorkspaceReadDb"
+            "borrowAdmittedWorkspaceReadDb",
+            "tryBorrowWorkspaceGenerationSqliteOnMain"
           ]
         },
         {
@@ -480,14 +486,23 @@
             "nowMonotonicMs",
             "projectFrozenCommandPayloadCopy",
             "projectOutcomeForRoute",
-            "readDecidingReceiptAsEvidence",
-            "readDecidingReceiptRow",
-            "readReceiptPruneHorizon",
             "readDecisionWord",
             "remainingTimeMs",
             "resolveCoreWriteClientPort",
             "sealDecisionFinal",
-            "tryWorkerDecide"
+            "tryWorkerDecide",
+            "HOST_OBJECT_BLOB_MAX_BYTES",
+            "HostExternalDesiredWant",
+            "HostExternalDesiredWantSchema",
+            "ControlNanoHostDesiredObjectsInput",
+            "ControlNanoHostDesiredObjectsInputSchema",
+            "ControlNanoHostDesiredObjectsResult",
+            "ControlNanoHostDesiredObjectsResultSchema",
+            "NanoHostDesiredObjectsRefusal",
+            "StoredNanoHostDesiredObject",
+            "StoredNanoHostDesiredObjectSchema",
+            "StoredHostDesiredSyncCoordinates",
+            "doesRetainedExactStopCoverSandboxRequest"
           ]
         }
       ]
@@ -973,6 +988,7 @@
           "exports": [
             "HOST_TENURE_PREDICATE_REGISTRY",
             "NanoHostRuntimeTargetTransition",
+            "inspectNanoHostRuntimeTargetTransition",
             "readNanoHostEpochInvalidation",
             "readPendingNanoHostEpochRetirement",
             "readbackNanoHostNativeByOriginalKey"
@@ -1011,7 +1027,11 @@
         {
           "id": "P96",
           "path": "apps/nanocore/src/storage/runtime-target-codecs.ts",
-          "exports": ["ControlRuntimeTargetInput"]
+          "exports": [
+            "ControlRuntimeTargetInput",
+            "ControlRuntimeTargetResult",
+            "RuntimeTargetRefusal"
+          ]
         }
       ]
     },

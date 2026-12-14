@@ -549,11 +549,6 @@ export {
   type TargetPublicationWaitResult,
 } from './core-write-publication.js';
 export type { NanoHostCaptureGateInput } from './core-write-reads.js';
-export {
-  readDecidingReceiptAsEvidence,
-  readDecidingReceiptRow,
-  readReceiptPruneHorizon,
-} from './core-write-receipts.js';
 export type {
   CurrentHostReadyFacts,
   HostTenureBinding,
@@ -572,4 +567,18 @@ export type {
   DesiredAllocationTransition,
   DesiredStepTransition,
 } from './desired-object-decide.js';
+export {
+  type ControlNanoHostDesiredObjectsInput,
+  ControlNanoHostDesiredObjectsInputSchema,
+  type ControlNanoHostDesiredObjectsResult,
+  ControlNanoHostDesiredObjectsResultSchema,
+  doesRetainedExactStopCoverSandboxRequest,
+  HOST_OBJECT_BLOB_MAX_BYTES,
+  type HostExternalDesiredWant,
+  HostExternalDesiredWantSchema,
+  NanoHostDesiredObjectsRefusal,
+  type StoredHostDesiredSyncCoordinates,
+  type StoredNanoHostDesiredObject,
+  StoredNanoHostDesiredObjectSchema,
+} from './nanohost-desired-objects-codecs.js';
 export type { StorageResult } from './storage-owner.js';

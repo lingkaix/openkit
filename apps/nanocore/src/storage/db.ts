@@ -37,8 +37,10 @@ import {
   ensureUserLayout,
   ensureWorkspaceLayout,
   ensureWorkspaceLayoutRoot,
+  inspectServerOwnerFile,
   readDataRootLayoutMarker,
   resolveDataRootPath,
+  serverStoragePath,
   userDbPath,
   workspaceDbPath,
 } from './fs-layout.js';
@@ -54,43 +56,7 @@ import {
 import * as schema from './schema/index.js';
 import { closeVaultReaders } from './vault-home-readers.js';
 
-export { isScopeAdmitted, workspaceDbPath };
-
-/** Resolves an installed Server owner to its canonical SQLite path. */
-export function serverStoragePath(
-  dataRoot: string,
-  owner: 'control-kernel' | SplitStorageOwner
-): string {
-  return owner === 'control-kernel'
-    ? coreDbPath(dataRoot)
-    : resolveDataRootPath(dataRoot, 'server', SPLIT_STORAGE_JOURNALS[owner], 'state.sqlite');
-}
-
-/** Inspects a Server owner path without creating it or following owner-directory/file aliases. */
-export async function inspectServerOwnerFile(
-  dataRoot: string,
-  owner: 'control-kernel' | SplitStorageOwner
-) {
-  const path = serverStoragePath(dataRoot, owner);
-  let directory = dataRoot;
-  for (const part of relative(dataRoot, dirname(path)).split(sep)) {
-    directory = join(directory, part);
-    const metadata = await serverOwnerMetadata(directory);
-    if (!metadata) return undefined;
-    if (!metadata.isDirectory()) throw new ServerOwnerAdmissionError('unsupported');
-  }
-  const file = await serverOwnerMetadata(path);
-  if (file && (!file.isFile() || file.nlink !== 1))
-    throw new ServerOwnerAdmissionError('unsupported');
-  for (const suffix of ['-wal', '-shm', '-journal']) {
-    const sidecar = await serverOwnerMetadata(`${path}${suffix}`);
-    if (sidecar && (!sidecar.isFile() || sidecar.nlink !== 1))
-      throw new ServerOwnerAdmissionError('unsupported');
-    if (sidecar && !file) throw new ServerOwnerAdmissionError('recovery-required');
-  }
-  if (file?.size === 0) throw new ServerOwnerAdmissionError('corrupt');
-  return file;
-}
+export { inspectServerOwnerFile, isScopeAdmitted, serverStoragePath, workspaceDbPath };
 
 /** Returns absent only for a missing filesystem entry. */
 async function serverOwnerMetadata(path: string) {

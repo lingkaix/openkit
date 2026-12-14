@@ -19,8 +19,8 @@ import {
   KernelExecutionProofIntentSchema,
   SelectedKernelInputSchema,
 } from './control-kernel-proof-codecs.js';
+import { ControlNanoHostDesiredObjectsInputSchema } from './core-write-ports.js';
 import { SchedulerExecutionAttemptSchema } from './execution-attempt-codecs.js';
-import { ControlNanoHostDesiredObjectsInputSchema } from './nanohost-desired-objects-native.js';
 import {
   ControlWorkerFinalStatusInputSchema,
   ControlWorkerFinalStatusPayloadSchema,

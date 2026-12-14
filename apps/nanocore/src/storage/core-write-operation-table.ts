@@ -21,7 +21,7 @@ import type {
   HostTenureCheckResult,
 } from './core-write-tenure.js';
 import { type AbsoluteMonotonicDeadline, deadlineFromTimeoutMs } from './core-write-time.js';
-import type { ControlNanoHostDesiredObjectsInput } from './nanohost-desired-objects-native.js';
+import type { ControlNanoHostDesiredObjectsInput } from './nanohost-desired-objects-codecs.js';
 import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
 
 /** Database owner category declared per operation in the single operation table (A-P1). */

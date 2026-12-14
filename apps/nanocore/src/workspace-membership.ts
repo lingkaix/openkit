@@ -5,8 +5,11 @@ import {
   getControlStoreWorkerClient,
   readWorkspaceLifecycleAtRoot,
 } from './storage/control-store-worker-client.js';
-import { type CoreDb, enterWorkspaceLifecycleTransition } from './storage/db.js';
-import { readWorkspaceLifecycle } from './storage/lifecycle-commit-p03.js';
+import {
+  type CoreDb,
+  enterWorkspaceLifecycleTransition,
+  readWorkspaceLifecycle,
+} from './storage/db.js';
 import type { ControlPrivateWorkspaceInput } from './storage/private-workspace-codecs.js';
 import { nativeProductScope } from './storage/workspace-file-records.js';
 import {

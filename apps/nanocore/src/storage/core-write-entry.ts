@@ -137,8 +137,7 @@ import type {
   CoreWriteOperationOutcome,
   CoreWriteSqlOutcome,
 } from './core-write-types.js';
-import { serverStoragePath } from './db.js';
-import { resolveDataRootPath } from './fs-layout.js';
+import { resolveDataRootPath, serverStoragePath } from './fs-layout.js';
 import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
 import type { StorageResult } from './storage-owner.js';
 import { takeVaultUserHomes } from './vault-home-readers.js';
