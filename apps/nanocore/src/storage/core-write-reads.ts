@@ -242,6 +242,7 @@ export interface CoreWriteReadQueryMap {
   readonly 'core.execution-step-raw': {
     readonly params: { readonly executionId: string; readonly stepId: string };
     readonly result: {
+      readonly state: string;
       readonly schemaVersion: number;
       readonly parentStepId: string | null;
       readonly controlJson: string;
