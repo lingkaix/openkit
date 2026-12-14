@@ -533,6 +533,16 @@
       "gapOrLimit": "Fresh-install v0.2.0 format (`ENG-RC-DATA-1213`; rc data disposable; no migration path). Forgotten rows remain retained in `host_desired_objects` until journal retention closes."
     },
     {
+      "family": "Core write deciding receipts and prune horizon",
+      "predecessorLocation": "`idempotency_requests` (Core/Workspace/User/App), `lifecycle_original_commits` (NanoHost/Workspace/ServerWork), and single-row `receipt_prune_horizon`",
+      "predecessorOwner": "C/storage/core-write-receipts.ts",
+      "class": "canonical deciding-receipt replay and horizon-faithful readback authority",
+      "versionMarkerOrIdentity": "Fresh-install baseline columns `acknowledged_at` (nullable), `expires_at` (nullable until caller ACK), `receipt_seq`, and `receipt_prune_horizon(id=1, pruned_through_seq, pruned_through_ms, prune_generation)`",
+      "readerBoundary": "C/storage/core-write-receipts.ts writes deciding receipts with NULL acknowledged_at/expires_at, sets expiry only from explicit batched Main ACK, advances `receipt_prune_horizon` in the same SQLite transaction as pruning, and never proves non-commit once a prune horizon has advanced.",
+      "fixtureSources": "C/storage/w1-u3-acceptance-a.test.ts; C/runtime/w1-u3-acceptance-b.test.ts",
+      "gapOrLimit": "Fresh-install v0.2.0 format (`ENG-RC-DATA-1213`; rc data disposable; no migration path)."
+    },
+    {
       "family": "Native migration journals",
       "predecessorLocation": "`__drizzle_migrations` in each Core/User/Workspace/App database",
       "predecessorOwner": "L",

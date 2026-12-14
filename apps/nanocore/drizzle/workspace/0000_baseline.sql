@@ -309,8 +309,18 @@ CREATE TABLE `idempotency_requests` (
   `response_id` text NOT NULL,
   `response_json` text,
   `created_at` text NOT NULL,
-  `expires_at` text NOT NULL
-, `schema_version` integer DEFAULT 1 NOT NULL);
+  `expires_at` text,
+  `acknowledged_at` text,
+  `receipt_seq` integer,
+  `schema_version` integer DEFAULT 1 NOT NULL
+);
+--> statement-breakpoint
+CREATE TABLE `receipt_prune_horizon` (
+  `id` integer PRIMARY KEY NOT NULL CHECK (`id` = 1),
+  `pruned_through_seq` integer DEFAULT 0 NOT NULL,
+  `pruned_through_ms` integer DEFAULT 0 NOT NULL,
+  `prune_generation` integer DEFAULT 0 NOT NULL
+);
 --> statement-breakpoint
 CREATE TABLE `knowledge_notebook_heads` (
   `workspace_id` text NOT NULL,
@@ -338,7 +348,10 @@ CREATE TABLE `lifecycle_original_commits` (
   `committed_state` text NOT NULL,
   `intent_json` text NOT NULL,
   `receipt_digest` text NOT NULL,
-  `committed_at` text NOT NULL
+  `committed_at` text NOT NULL,
+  `acknowledged_at` text,
+  `expires_at` text,
+  `receipt_seq` integer
 );
 --> statement-breakpoint
 CREATE INDEX `lifecycle_original_commits_request_idx` ON `lifecycle_original_commits` (`request_id`);

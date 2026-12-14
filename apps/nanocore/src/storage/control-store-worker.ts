@@ -412,6 +412,7 @@ import type {
   CoreWriteWireReplyEnvelope,
 } from './core-write-ports.js';
 import {
+  acknowledgeDecidingReceiptsInTx,
   CoreWriteReceiptConflictError,
   type CoreWriteReceiptOwnerKind,
   DEFAULT_CORE_WRITE_RECEIPT_RETENTION_MS,
@@ -6049,6 +6050,8 @@ function flush(owner: OwnedDatabase): void {
       request.input.kind === 'host-desired-objects' &&
       request.input.mutation.kind === 'advance-want';
 
+    let receiptInsertedInTx = false;
+    let coreWriteCommittedInTx = false;
     const txResult = owner.writer.commitWithDecisionWord<ControlWorkerReply>(
       {
         cell: stageCell,
@@ -6075,6 +6078,16 @@ function flush(owner: OwnedDatabase): void {
               : owner.scopeDb?.scope === 'workspace'
                 ? 'workspace-idempotency-requests'
                 : null;
+        if (
+          receiptOwnerKind !== null &&
+          !(isApplySync || isAdvanceWant) &&
+          v101.acknowledgedReceipts &&
+          v101.acknowledgedReceipts.length > 0
+        ) {
+          // R6 / RA08 / RA09: Piggyback caller ACK stamps inside the existing transaction BEFORE
+          // maintenance or domain work runs (zero extra FULL transactions per ACK).
+          acknowledgeDecidingReceiptsInTx(sqlite, receiptOwnerKind, v101.acknowledgedReceipts);
+        }
         if (receiptOwnerKind !== null) {
           const existingReceipt = lookupDecidingReceiptInTx(
             sqlite,
@@ -6129,11 +6142,15 @@ function flush(owner: OwnedDatabase): void {
           if (!hadChanges) {
             verifiedNoWriteInTx = true;
           }
-          const shouldRecord =
-            hadChanges &&
-            lookupDecidingReceiptInTx(sqlite, receiptOwnerKind, v101.originalKey, v101.inputDigest)
-              .status === 'absent';
-          if (shouldRecord) {
+          if (hadChanges) {
+            coreWriteCommittedInTx = true;
+            if (
+              (isApplySync || isAdvanceWant) &&
+              v101.acknowledgedReceipts &&
+              v101.acknowledgedReceipts.length > 0
+            ) {
+              acknowledgeDecidingReceiptsInTx(sqlite, receiptOwnerKind, v101.acknowledgedReceipts);
+            }
             recordDecidingReceiptInTx(sqlite, {
               ownerKind: receiptOwnerKind,
               originalKey: v101.originalKey,
@@ -6147,11 +6164,24 @@ function flush(owner: OwnedDatabase): void {
               observedAt: new Date().toISOString(),
               replayRetentionMs: DEFAULT_CORE_WRITE_RECEIPT_RETENTION_MS,
             });
+            receiptInsertedInTx = true;
           }
         }
         return result;
       }
     );
+
+    if (
+      txResult.reason === 'committed' &&
+      !verifiedNoWriteInTx &&
+      !replayState.exactReplayMatched
+    ) {
+      v101.workerCountersDelta = {
+        coreWrites: coreWriteCommittedInTx ? 1 : 0,
+        receiptInserts: receiptInsertedInTx ? 1 : 0,
+        fullTransactions: 1,
+      };
+    }
 
     v101.stages.push(txResult.stageOutcome);
     const { earlierCommitted, earlierUnknown } = summarizeEarlierStages(v101.stages);
@@ -7612,6 +7642,9 @@ function receive(value: unknown, privateResultPort = false): void {
       deadline: envelope.deadline,
       decisionCell: envelope.decisionCell,
       stagePlan: envelope.stagePlan,
+      ...(envelope.acknowledgedReceipts
+        ? { acknowledgedReceipts: envelope.acknowledgedReceipts }
+        : {}),
       stages: [],
       productWritten: false,
       auditWritten: false,

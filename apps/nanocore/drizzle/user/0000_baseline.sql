@@ -50,8 +50,17 @@ CREATE TABLE `idempotency_requests` (
   `response_id` text NOT NULL,
   `response_json` text,
   `created_at` text NOT NULL,
-  `expires_at` text NOT NULL,
+  `expires_at` text,
+  `acknowledged_at` text,
+  `receipt_seq` integer,
   `schema_version` integer DEFAULT 1 NOT NULL
+);
+--> statement-breakpoint
+CREATE TABLE `receipt_prune_horizon` (
+  `id` integer PRIMARY KEY NOT NULL CHECK (`id` = 1),
+  `pruned_through_seq` integer DEFAULT 0 NOT NULL,
+  `pruned_through_ms` integer DEFAULT 0 NOT NULL,
+  `prune_generation` integer DEFAULT 0 NOT NULL
 );
 
 --> statement-breakpoint

@@ -1347,7 +1347,7 @@ export function pruneControlAdmissionReceipts(
   if (owner.kind === 'user') {
     sqlite
       .prepare(
-        `DELETE FROM idempotency_requests WHERE schema_version=1 AND expires_at IS NOT NULL AND expires_at<=? AND json_extract(scope_json,'$.userId')=? AND json_extract(scope_json,'$.coreId') IS NULL AND json_extract(scope_json,'$.workspaceId') IS NULL AND json_extract(scope_json,'$.appId') IS NULL`
+        `DELETE FROM idempotency_requests WHERE schema_version=1 AND command_name!='core-write.receipt' AND expires_at IS NOT NULL AND expires_at<=? AND json_extract(scope_json,'$.userId')=? AND json_extract(scope_json,'$.coreId') IS NULL AND json_extract(scope_json,'$.workspaceId') IS NULL AND json_extract(scope_json,'$.appId') IS NULL`
       )
       .run(referenceTime, owner.userId);
     pruneSettledDecidingReceiptsInTx(sqlite, {
@@ -1363,7 +1363,7 @@ export function pruneControlAdmissionReceipts(
       : `json_extract(scope_json,'$.workspaceId')=? AND json_extract(scope_json,'$.coreId') IS NULL AND NOT ${OPEN_PREPARATION}`;
   sqlite
     .prepare(
-      `DELETE FROM idempotency_requests WHERE schema_version=1 AND expires_at IS NOT NULL AND expires_at<=? AND ${scope} AND json_extract(scope_json,'$.userId') IS NULL AND json_extract(scope_json,'$.appId') IS NULL`
+      `DELETE FROM idempotency_requests WHERE schema_version=1 AND command_name!='core-write.receipt' AND expires_at IS NOT NULL AND expires_at<=? AND ${scope} AND json_extract(scope_json,'$.userId') IS NULL AND json_extract(scope_json,'$.appId') IS NULL`
     )
     .run(referenceTime, ...(owner.kind === 'workspace' ? [owner.workspaceId] : []));
   pruneSettledDecidingReceiptsInTx(sqlite, {

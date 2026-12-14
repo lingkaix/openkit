@@ -50,6 +50,7 @@ import type {
   CoreWriteReadQueryName,
   SandboxRuntimeSnapshotRow,
 } from './core-write-reads.js';
+import { readReceiptPruneHorizon } from './core-write-receipts.js';
 import { bindWorkspaceSqlite } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
 import {
@@ -906,6 +907,13 @@ export function executeProductReadback(
         return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
       }
 
+      // R6 / RA09: Once maintenance has pruned any acknowledged deciding receipt, missing receipt
+      // can NEVER prove non-commit (horizon-faithful readback).
+      const pruneHorizon = readReceiptPruneHorizon(sqlite);
+      if (pruneHorizon !== null && pruneHorizon.pruneGeneration > 0) {
+        return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
+      }
+
       // Check for unreceipted domain artifacts (indicating pruned/missing receipt history rather than proved non-commit).
       if (originalKey.kind === 'receipt' && hasTable('control_executions')) {
         const execRow = orm.get(
@@ -917,25 +925,29 @@ export function executeProductReadback(
       }
       if (originalKey.kind === 'host-desired-object') {
         const key = originalKey.key;
-        const isLaterMutation =
-          key.startsWith('advance-want:') ||
-          key.startsWith('withdraw:') ||
-          key.startsWith('complete-handoff:') ||
-          key.startsWith('withdraw-allocation:');
-        if (!isLaterMutation) {
-          if (
-            hasTable('host_desired_objects') &&
-            readNanoHostDesiredObject(sqlite, originalKey.scope, originalKey.key) !== null
-          ) {
+        const referencedObjectId = key.startsWith('withdraw:')
+          ? key.slice('withdraw:'.length)
+          : key.startsWith('advance-want:')
+            ? key.slice('advance-want:'.length).split(':')[0]
+            : key.startsWith('complete-handoff:')
+              ? key.slice('complete-handoff:'.length)
+              : key.startsWith('withdraw-allocation:')
+                ? null
+                : key;
+        if (
+          referencedObjectId !== null &&
+          referencedObjectId !== undefined &&
+          hasTable('host_desired_objects') &&
+          readNanoHostDesiredObject(sqlite, originalKey.scope, referencedObjectId) !== null
+        ) {
+          return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
+        }
+        if (hasTable('host_desired_revisions')) {
+          const revRow = orm.get<{ readonly revision: number }>(
+            sql`SELECT revision FROM host_desired_revisions WHERE target_id = ${originalKey.scope} LIMIT 1`
+          );
+          if (revRow && revRow.revision > 0) {
             return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
-          }
-          if (hasTable('host_desired_revisions')) {
-            const revRow = orm.get<{ readonly revision: number }>(
-              sql`SELECT revision FROM host_desired_revisions WHERE target_id = ${originalKey.scope} LIMIT 1`
-            );
-            if (revRow && revRow.revision > 0) {
-              return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
-            }
           }
         }
       }
