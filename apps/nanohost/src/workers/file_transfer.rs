@@ -74,7 +74,7 @@ fn scrub_json_value(value: &mut Value) {
 /// Proves an admitted standing Sandbox incarnation natively async under `ExecCtx` (D2, D5).
 /// All blocking/async work stays on the bounded worker lanes with explicit `ExecCtx` cancellation.
 #[allow(dead_code)]
-pub(crate) async fn prove_sandbox_with_ctx(
+pub async fn prove_sandbox_with_ctx(
     client: &NanoHostOpenShellClient,
     physical_epoch: &str,
     facts: &SandboxFacts,
@@ -112,7 +112,7 @@ pub(crate) async fn prove_sandbox_with_ctx(
 /// Classified error from interactive Sandbox helper execution during file transfer.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TransferExecError {
+pub enum TransferExecError {
     Aborted(ExecAbortReason),
     /// R6 / B2: local pre-send validation/staging refusal proved before any helper RPC was sent.
     LocalPreSendRefusal,
@@ -121,7 +121,7 @@ pub(crate) enum TransferExecError {
 
 /// Owner-loop D7 publication bridge for `transfer.import` static provider material (U4).
 #[allow(dead_code)]
-pub(crate) trait ProviderPublisher: Send + Sync {
+pub trait ProviderPublisher: Send + Sync {
     fn publish<'a>(
         &'a self,
         key: AttemptKey,
@@ -131,7 +131,7 @@ pub(crate) trait ProviderPublisher: Send + Sync {
 
 /// Async transport hook fetching `transfer.import` bytes bounded by `ExecCtx`.
 #[allow(dead_code)]
-pub(crate) trait TransferImportFetcher: Send + Sync {
+pub trait TransferImportFetcher: Send + Sync {
     fn fetch_import<'a>(
         &'a self,
         ctx: &'a ExecCtx,
@@ -143,7 +143,7 @@ pub(crate) trait TransferImportFetcher: Send + Sync {
 /// Production H2 implementation of `TransferImportFetcher`.
 #[allow(dead_code)]
 #[derive(Clone)]
-pub(crate) struct H2TransferImportFetcher {
+pub struct H2TransferImportFetcher {
     pub authority: String,
     pub sender: h2::client::SendRequest<Bytes>,
 }
@@ -173,7 +173,7 @@ impl TransferImportFetcher for H2TransferImportFetcher {
 
 /// Async transport hook uploading `transfer.export` bytes bounded by `ExecCtx`.
 #[allow(dead_code)]
-pub(crate) trait TransferExportUploader: Send + Sync {
+pub trait TransferExportUploader: Send + Sync {
     fn upload_export<'a>(
         &'a self,
         ctx: &'a ExecCtx,
@@ -186,7 +186,7 @@ pub(crate) trait TransferExportUploader: Send + Sync {
 /// Production H2 implementation of `TransferExportUploader`.
 #[allow(dead_code)]
 #[derive(Clone)]
-pub(crate) struct H2TransferExportUploader {
+pub struct H2TransferExportUploader {
     pub authority: String,
     pub sender: h2::client::SendRequest<Bytes>,
 }
@@ -218,7 +218,7 @@ impl TransferExportUploader for H2TransferExportUploader {
 /// Proved Sandbox identity returned by `SandboxTransferClient::prove_sandbox`.
 #[allow(dead_code)]
 #[derive(Clone)]
-pub(crate) struct ProvedSandbox {
+pub struct ProvedSandbox {
     pub id: String,
     pub name: String,
     pub raw: Option<openshell_sdk::SandboxRef>,
@@ -226,7 +226,7 @@ pub(crate) struct ProvedSandbox {
 
 /// Sandbox client operations used by `transfer.import`, `transfer.export`, and `transfer.collect` workers.
 #[allow(dead_code)]
-pub(crate) trait SandboxTransferClient: Send + Sync {
+pub trait SandboxTransferClient: Send + Sync {
     fn prove_sandbox<'a>(
         &'a self,
         facts: &'a SandboxFacts,
@@ -287,7 +287,7 @@ pub(crate) trait SandboxTransferClient: Send + Sync {
 /// Production OpenShell-backed implementation of `SandboxTransferClient` using native async `ExecCtx` calls.
 #[allow(dead_code)]
 #[derive(Clone)]
-pub(crate) struct OpenShellTransferClient {
+pub struct OpenShellTransferClient {
     pub client: NanoHostOpenShellClient,
     pub physical_epoch: String,
     pub docker_socket: PathBuf,
@@ -471,7 +471,7 @@ impl SandboxTransferClient for OpenShellTransferClient {
 /// Cloneable dependency bundle for `transfer.import` attempt workers (U4 / U7).
 #[allow(dead_code)]
 #[derive(Clone)]
-pub(crate) struct TransferImportWorkerDeps {
+pub struct TransferImportWorkerDeps {
     pub sandbox_client: Arc<dyn SandboxTransferClient>,
     pub fetcher: Option<Arc<dyn TransferImportFetcher>>,
     pub provider_publisher: Option<Arc<dyn ProviderPublisher>>,
@@ -482,7 +482,7 @@ pub(crate) struct TransferImportWorkerDeps {
 /// Cloneable dependency bundle for `transfer.export` attempt workers (D2).
 #[allow(dead_code)]
 #[derive(Clone)]
-pub(crate) struct TransferExportWorkerDeps {
+pub struct TransferExportWorkerDeps {
     pub sandbox_client: Arc<dyn SandboxTransferClient>,
     pub uploader: Option<Arc<dyn TransferExportUploader>>,
     pub file_staging_root: PathBuf,
@@ -587,7 +587,7 @@ fn read_verified_file_into_secret(
 /// Attempt worker for `transfer.import` (static provider, runtime-credential, regular file/dir)
 /// matching frozen L0 `AttemptRuntime::spawn` shape (D2, D5, D6, D7, D8, Ruling 3).
 #[allow(dead_code)]
-pub(crate) async fn run_transfer_import_attempt(
+pub async fn run_transfer_import_attempt(
     deps: TransferImportWorkerDeps,
     grant: AttemptGrant,
     mut loans: AttemptLoans,
@@ -1697,7 +1697,7 @@ pub(crate) async fn run_transfer_import_attempt(
 
 /// Attempt worker for `transfer.export` matching frozen L0 `AttemptRuntime::spawn` shape (D2, D5, D8, Ruling 3).
 #[allow(dead_code)]
-pub(crate) async fn run_transfer_export_attempt(
+pub async fn run_transfer_export_attempt(
     deps: TransferExportWorkerDeps,
     grant: AttemptGrant,
     loans: AttemptLoans,

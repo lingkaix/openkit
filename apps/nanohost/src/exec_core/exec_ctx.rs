@@ -4,6 +4,9 @@
 //! Every inner client and subprocess takes `&ExecCtx` and derives remaining timeouts
 //! exclusively from `ExecCtx::remaining()`, with no independent timers outside this module.
 
+// Owner of ExecCtx clocks, pgid command factory, named Epoch threads, and cancellation locks.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
 use std::ffi::OsStr;
 use std::fmt;
 use std::future::Future;
@@ -18,7 +21,7 @@ use tokio::sync::Notify;
 use super::capabilities::AttemptId;
 
 /// Monotonic clock source bound into `HostControl`, `ExecCtx`, and the witness harness.
-pub(crate) trait Clock: Send + Sync {
+pub trait Clock: Send + Sync {
     /// Returns the current monotonic `Instant`.
     fn now(&self) -> Instant;
 
@@ -40,16 +43,31 @@ fn system_clock_now() -> Instant {
 }
 
 /// Production monotonic clock backed by `std::time::Instant::now()` (or Tokio's paused clock in tests).
-pub(crate) struct SystemClock {
+pub struct SystemClock {
     origin: Instant,
 }
 
 impl SystemClock {
     /// Creates a new `SystemClock` anchored at the current instant.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             origin: system_clock_now(),
         }
+    }
+
+    /// Returns the current Tokio monotonic instant (clock owner boundary).
+    pub fn tokio_now() -> tokio::time::Instant {
+        tokio::time::Instant::now()
+    }
+
+    /// Returns the current standard monotonic instant (clock owner boundary).
+    pub fn std_now() -> Instant {
+        Instant::now()
+    }
+
+    /// Returns the current wall-clock timestamp (clock owner boundary).
+    pub fn wall_now() -> std::time::SystemTime {
+        std::time::SystemTime::now()
     }
 }
 
@@ -72,7 +90,7 @@ impl Clock for SystemClock {
 }
 
 /// Deterministic controllable monotonic clock for unit tests and W1..W8 witnesses.
-pub(crate) struct ManualClock {
+pub struct ManualClock {
     origin: Instant,
     elapsed_ms: Mutex<u64>,
     notify: Arc<Notify>,
@@ -80,7 +98,7 @@ pub(crate) struct ManualClock {
 
 impl ManualClock {
     /// Creates a `ManualClock` starting at `initial_ms` elapsed from an internal origin.
-    pub(crate) fn new(initial_ms: u64) -> Self {
+    pub fn new(initial_ms: u64) -> Self {
         Self {
             origin: Instant::now(),
             elapsed_ms: Mutex::new(initial_ms),
@@ -89,7 +107,7 @@ impl ManualClock {
     }
 
     /// Advances the manual clock by `delta` and wakes all sleepers bound to it.
-    pub(crate) fn advance(&self, delta: Duration) {
+    pub fn advance(&self, delta: Duration) {
         let add_ms = delta.as_millis() as u64;
         let mut guard = self
             .elapsed_ms
@@ -101,12 +119,12 @@ impl ManualClock {
     }
 
     /// Advances the manual clock by `delta_ms` milliseconds.
-    pub(crate) fn advance_ms(&self, delta_ms: u64) {
+    pub fn advance_ms(&self, delta_ms: u64) {
         self.advance(Duration::from_millis(delta_ms));
     }
 
     /// Returns the clock's origin `Instant`.
-    pub(crate) fn origin(&self) -> Instant {
+    pub fn origin(&self) -> Instant {
         self.origin
     }
 }
@@ -135,7 +153,7 @@ impl Clock for ManualClock {
 /// Admission-time execution budget combining contract class cap, spec user limit,
 /// and optional Core owner expiry with transit deducted (Delta 1 D5).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct OwnerBudget {
+pub struct OwnerBudget {
     /// Static class ceiling from `docs/core/nanohost-object-contract.json` `deadlinesMs`.
     pub class_cap_ms: u64,
     /// Optional per-spec user limit (for example `image.build` `timeLimitSeconds * 1000`).
@@ -146,7 +164,7 @@ pub(crate) struct OwnerBudget {
 
 impl OwnerBudget {
     /// Creates an `OwnerBudget` from class cap, optional spec limit, and optional Core remaining budget.
-    pub(crate) const fn new(
+    pub const fn new(
         class_cap_ms: u64,
         spec_user_limit_ms: Option<u64>,
         core_owner_remaining_ms: Option<u64>,
@@ -159,7 +177,7 @@ impl OwnerBudget {
     }
 
     /// Returns `min(class_cap_ms, spec_user_limit_ms, core_owner_remaining_ms)` in milliseconds.
-    pub(crate) fn effective_budget_ms(&self) -> u64 {
+    pub fn effective_budget_ms(&self) -> u64 {
         let mut bound = self.class_cap_ms;
         if let Some(user_ms) = self.spec_user_limit_ms {
             bound = bound.min(user_ms);
@@ -171,19 +189,19 @@ impl OwnerBudget {
     }
 
     /// Anchors an absolute monotonic deadline at admission (`admitted_at + effective_budget_ms`).
-    pub(crate) fn deadline_from(&self, admitted_at: Instant) -> Instant {
+    pub fn deadline_from(&self, admitted_at: Instant) -> Instant {
         admitted_at + Duration::from_millis(self.effective_budget_ms())
     }
 
     /// Tightens (never extends) an existing deadline using an updated remaining budget.
-    pub(crate) fn tighten(current_deadline: Instant, now: Instant, updated: &Self) -> Instant {
+    pub(super) fn tighten(current_deadline: Instant, now: Instant, updated: &Self) -> Instant {
         current_deadline.min(updated.deadline_from(now))
     }
 }
 
 /// Why an `ExecCtx` stopped authorizing further work.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ExecAbortReason {
+pub enum ExecAbortReason {
     /// The owning attempt was cancelled (for example `desired_absent` / `T13` / `T12` / `T22`).
     Cancelled,
     /// The attempt's single end-to-end monotonic deadline elapsed.
@@ -206,19 +224,19 @@ impl std::error::Error for ExecAbortReason {}
 
 /// Constructs a `Command` placed in its own process group (`process_group(0)`) via the single
 /// `exec_ctx` process boundary (SC7 / H-P3 / R5).
-pub(crate) fn command_pgid(program: impl AsRef<OsStr>) -> Command {
+pub fn command_pgid(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = Command::new(program);
     cmd.process_group(0);
     cmd
 }
 
 /// Sleeps a blocking caller for a bounded poll step via `exec_ctx` (SC3).
-pub(crate) fn sleep_blocking_step(step: Duration) {
+pub fn sleep_blocking_step(step: Duration) {
     std::thread::sleep(step);
 }
 
 /// Sleeps an async caller for a bounded poll step via `exec_ctx` (SC3).
-pub(crate) async fn sleep_async_step(step: Duration) {
+pub async fn sleep_async_step(step: Duration) {
     tokio::time::sleep(step).await;
 }
 
@@ -369,14 +387,14 @@ impl EpochCancelInner {
 ///
 /// One `close(reason)` closes permits, marks all Epoch material revoked, records the first
 /// cause, and wakes the monitor in one atomic step.
-pub(crate) struct EpochOwner {
+pub struct EpochOwner {
     inner: Arc<EpochCancelInner>,
     _sealed: (),
 }
 
 impl EpochOwner {
     /// Creates an `EpochOwner` backed by an existing `EpochCancelToken`.
-    pub(crate) fn from_token(token: &EpochCancelToken) -> Self {
+    pub(super) fn from_token(token: &EpochCancelToken) -> Self {
         Self {
             inner: Arc::clone(&token.inner),
             _sealed: (),
@@ -385,34 +403,34 @@ impl EpochOwner {
 
     /// Closes this Epoch atomically (U6): revokes material, closes permits, records first cause,
     /// and wakes the monitor directly.
-    pub(crate) fn close(&self, reason: impl Into<String>) {
+    pub fn close(&self, reason: impl Into<String>) {
         self.inner.close(reason.into());
     }
 
     /// Returns true once this Epoch has been closed.
-    pub(crate) fn is_closed(&self) -> bool {
+    pub(super) fn is_closed(&self) -> bool {
         self.inner.invalidated.load(Ordering::SeqCst)
     }
 
     /// Returns the first recorded cause of Epoch close, if closed.
-    pub(crate) fn cause(&self) -> Option<String> {
+    pub fn cause(&self) -> Option<String> {
         self.inner.first_cause.get().cloned()
     }
 
     /// Returns the cloneable read/cancel token view sharing this owner's state.
-    pub(crate) fn cancel_token(&self) -> EpochCancelToken {
+    pub(super) fn cancel_token(&self) -> EpochCancelToken {
         EpochCancelToken {
             inner: Arc::clone(&self.inner),
         }
     }
 
     /// Returns the lock-free Epoch material revocation atomic flag (U7).
-    pub(crate) fn material_revoked_flag(&self) -> Arc<AtomicBool> {
+    pub(super) fn material_revoked_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.inner.material_revoked)
     }
 
     /// Installs the direct monitor wake hook invoked synchronously when `close(reason)` runs.
-    pub(crate) fn attach_monitor_wake(&self, wake: Arc<dyn Fn(&str) + Send + Sync>) {
+    pub fn attach_monitor_wake(&self, wake: Arc<dyn Fn(&str) + Send + Sync>) {
         let already_closed = {
             let mut guard = self
                 .inner
@@ -436,33 +454,33 @@ impl EpochOwner {
 
 /// Root Epoch cancellation handle; invalidation cascades via the single `EpochCancelInner::close`.
 #[derive(Clone, Default)]
-pub(crate) struct EpochCancelToken {
+pub struct EpochCancelToken {
     inner: Arc<EpochCancelInner>,
 }
 
 impl EpochCancelToken {
     /// Creates a healthy root Epoch cancellation token.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
     /// Latches Epoch close monotonically, revoking material, waking attempts, and waking monitor.
-    pub(crate) fn invalidate(&self, reason: impl Into<String>) {
+    pub fn invalidate(&self, reason: impl Into<String>) {
         self.inner.close(reason.into());
     }
 
     /// Installs the direct monitor wake hook invoked synchronously on Epoch close (U6).
-    pub(crate) fn attach_monitor_wake(&self, wake: Arc<dyn Fn(&str) + Send + Sync>) {
+    pub fn attach_monitor_wake(&self, wake: Arc<dyn Fn(&str) + Send + Sync>) {
         EpochOwner::from_token(self).attach_monitor_wake(wake);
     }
 
     /// Returns the lock-free Epoch material revocation flag (U7).
-    pub(crate) fn material_revoked_flag(&self) -> Arc<AtomicBool> {
+    pub(super) fn material_revoked_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.inner.material_revoked)
     }
 
     /// Awaits until this Epoch permit is invalidated (R7 / B3).
-    pub(crate) async fn wait_invalidated(&self) {
+    pub async fn wait_invalidated(&self) {
         loop {
             let notified = self.inner.notify.notified();
             tokio::pin!(notified);
@@ -475,12 +493,12 @@ impl EpochCancelToken {
     }
 
     /// Returns true once the Epoch has been invalidated.
-    pub(crate) fn is_invalidated(&self) -> bool {
+    pub fn is_invalidated(&self) -> bool {
         self.inner.invalidated.load(Ordering::SeqCst)
     }
 
     /// Returns the latched invalidation reason, if any.
-    pub(crate) fn reason(&self) -> Option<String> {
+    pub fn reason(&self) -> Option<String> {
         self.inner.first_cause.get().cloned()
     }
 
@@ -526,13 +544,13 @@ struct AttemptCancelState {
 
 /// Level-triggered per-attempt cancel handle owned by `HostControl` (never blocks, zero I/O).
 #[derive(Clone)]
-pub(crate) struct AttemptCancelHandle {
+pub struct AttemptCancelHandle {
     state: Arc<AttemptCancelState>,
 }
 
 impl AttemptCancelHandle {
     /// Creates an unarmed level-triggered cancel handle.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             state: Arc::new(AttemptCancelState {
                 cancelled: AtomicBool::new(false),
@@ -546,13 +564,13 @@ impl AttemptCancelHandle {
     }
 
     /// Returns the lock-free attempt material revocation flag (U7).
-    pub(crate) fn material_revoked_flag(&self) -> Arc<AtomicBool> {
+    pub(super) fn material_revoked_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.state.material_revoked)
     }
 
     /// Latches cancellation, flips lock-free material revocation flag, SIGKILLs registered
     /// children, and wakes all waiters on the bound `ExecCtx` (U7: zero cancel hooks / zero I/O).
-    pub(crate) fn cancel(&self) {
+    pub fn cancel(&self) {
         self.state.material_revoked.store(true, Ordering::SeqCst);
         self.state.cancelled.store(true, Ordering::SeqCst);
         self.kill_all_registered();
@@ -560,13 +578,13 @@ impl AttemptCancelHandle {
     }
 
     /// Marks this cancel handle closed after attempt exit so the Epoch root can prune it.
-    pub(crate) fn close(&self) {
+    pub fn close(&self) {
         self.state.material_revoked.store(true, Ordering::SeqCst);
         self.state.closed.store(true, Ordering::SeqCst);
     }
 
     /// Returns true if cancellation has been latched.
-    pub(crate) fn is_cancelled(&self) -> bool {
+    pub fn is_cancelled(&self) -> bool {
         self.state.cancelled.load(Ordering::SeqCst)
     }
 
@@ -614,7 +632,7 @@ impl fmt::Debug for AttemptCancelHandle {
 /// Used internally by `ExecCtx` and by pre-Epoch bootstrap entry points
 /// without minting an `AttemptId` outside `HostControl` (D4 / SC2).
 #[derive(Clone)]
-pub(crate) struct ExecDeadline {
+pub struct ExecDeadline {
     deadline_at: Instant,
     clock: Arc<dyn Clock>,
     cancel: AttemptCancelHandle,
@@ -623,7 +641,7 @@ pub(crate) struct ExecDeadline {
 
 impl ExecDeadline {
     /// Creates an execution deadline bound to an existing clock, cancel handle, and Epoch latch.
-    pub(crate) fn bind_deadline(
+    pub fn bind_deadline(
         deadline_at: Instant,
         clock: Arc<dyn Clock>,
         cancel: AttemptCancelHandle,
@@ -640,7 +658,7 @@ impl ExecDeadline {
 
     /// Creates a pre-Epoch or standalone deadline scope using `SystemClock` without allocating
     /// a second `EpochCancelToken` (SC8).
-    pub(crate) fn from_std_deadline(deadline_at: Instant) -> Self {
+    pub fn from_std_deadline(deadline_at: Instant) -> Self {
         Self {
             deadline_at,
             clock: Arc::new(SystemClock::new()),
@@ -650,7 +668,7 @@ impl ExecDeadline {
     }
 
     /// Creates an Epoch-bound deadline scope from a budget anchored at `clock.now()`.
-    pub(crate) fn from_budget(
+    pub fn from_budget(
         budget: OwnerBudget,
         clock: Arc<dyn Clock>,
         epoch: EpochCancelToken,
@@ -660,17 +678,17 @@ impl ExecDeadline {
     }
 
     /// Returns the absolute monotonic deadline.
-    pub(crate) const fn deadline_at(&self) -> Instant {
+    pub const fn deadline_at(&self) -> Instant {
         self.deadline_at
     }
 
     /// Returns the remaining monotonic budget (`Duration::ZERO` once expired).
-    pub(crate) fn remaining(&self) -> Duration {
+    pub fn remaining(&self) -> Duration {
         self.deadline_at.saturating_duration_since(self.clock.now())
     }
 
     /// Checks Epoch health, level-triggered cancellation, and absolute deadline in priority order.
-    pub(crate) fn check(&self) -> Result<(), ExecAbortReason> {
+    pub fn check(&self) -> Result<(), ExecAbortReason> {
         if self.epoch.as_ref().is_some_and(EpochCancelToken::is_invalidated)
             || self.cancel.state.epoch_failed.load(Ordering::SeqCst)
         {
@@ -686,7 +704,7 @@ impl ExecDeadline {
     }
 
     /// Awaits until this deadline scope aborts (by Epoch failure, cancel, or deadline expiry).
-    pub(crate) async fn wait_until_aborted(&self) -> ExecAbortReason {
+    pub async fn wait_until_aborted(&self) -> ExecAbortReason {
         loop {
             let notified = self.cancel.state.notify.notified();
             tokio::pin!(notified);
@@ -718,7 +736,7 @@ impl ExecDeadline {
     }
 
     /// Runs an async future bounded by this deadline scope's cancel token, Epoch latch, and deadline.
-    pub(crate) async fn run_cancellable<F, T>(&self, fut: F) -> Result<T, ExecAbortReason>
+    pub async fn run_cancellable<F, T>(&self, fut: F) -> Result<T, ExecAbortReason>
     where
         F: Future<Output = T>,
     {
@@ -734,7 +752,7 @@ impl ExecDeadline {
     }
 
     /// Sleeps for at most `max_wait`, bounded by `self.remaining()` and immediately waking on abort.
-    pub(crate) async fn sleep_bounded(&self, max_wait: Duration) -> Result<(), ExecAbortReason> {
+    pub async fn sleep_bounded(&self, max_wait: Duration) -> Result<(), ExecAbortReason> {
         self.check()?;
         let bound = max_wait.min(self.remaining());
         if bound.is_zero() {
@@ -775,14 +793,14 @@ impl ExecDeadline {
 
     /// Spawns `command` in its own process group (`process_group(0)`) and registers it with this
     /// deadline scope (R5 / H-P3 / SC7). This is the single managed child-process primitive.
-    pub(crate) fn spawn_pgid(
+    pub fn spawn_pgid(
         &self,
         command: &mut std::process::Command,
     ) -> Result<std::io::Result<RegisteredChild>, ExecAbortReason> {
         self.spawn_pgid_notifying(command, None)
     }
 
-    pub(crate) fn spawn_pgid_notifying(
+    pub fn spawn_pgid_notifying(
         &self,
         command: &mut std::process::Command,
         on_spawned: Option<&AtomicBool>,
@@ -803,7 +821,7 @@ impl ExecDeadline {
     /// kills it immediately; if already aborted, kills and reaps the child before returning `Err`.
     /// R4 / A15: if the process group cannot be proved empty (`ESRCH`), the registration is kept
     /// so `AttemptRuntime` retains responsibility until `ESRCH`.
-    pub(crate) fn register_child(
+    pub fn register_child(
         &self,
         mut child: Child,
         own_process_group: bool,
@@ -842,7 +860,7 @@ impl ExecDeadline {
     }
 
     /// Returns true iff any registered child PIDs/PGIDs remain unproved/unreaped (R4 / A15).
-    pub(crate) fn has_remaining_children(&self) -> bool {
+    pub(super) fn has_remaining_children(&self) -> bool {
         !self
             .cancel
             .state
@@ -854,7 +872,7 @@ impl ExecDeadline {
 
     /// Reaps any still-registered child PIDs/PGIDs, unregistering ONLY entries proved empty
     /// (`ESRCH`). Returns `true` iff no unproved child registrations remain (R4 / A15).
-    pub(crate) fn reap_remaining_children_once(&self) -> bool {
+    pub(super) fn reap_remaining_children_once(&self) -> bool {
         let entries: Vec<RegisteredPid> = {
             let guard = self
                 .cancel
@@ -894,7 +912,7 @@ impl ExecDeadline {
 
     /// Returns a child `ExecDeadline` sharing the same cancel handle, Epoch permit, and clock,
     /// with its deadline capped to `min(self.deadline_at, cap)`.
-    pub(crate) fn with_capped_deadline(&self, cap: Instant) -> Self {
+    pub fn with_capped_deadline(&self, cap: Instant) -> Self {
         Self {
             deadline_at: self.deadline_at.min(cap),
             clock: Arc::clone(&self.clock),
@@ -918,7 +936,7 @@ impl ExecDeadline {
 
 /// Single execution context passed to every inner client and subprocess (D5 / EP3).
 #[derive(Clone)]
-pub(crate) struct ExecCtx {
+pub struct ExecCtx {
     attempt_id: AttemptId,
     deadline: ExecDeadline,
 }
@@ -926,7 +944,7 @@ pub(crate) struct ExecCtx {
 impl ExecCtx {
     /// Binds one `ExecCtx` from `(OwnerBudget, Clock, Cancel, Epoch)` anchored at `admitted_at`
     /// (Delta 1: `bind(OwnerBudget, Clock, Cancel, Epoch) -> ExecCtx`).
-    pub(crate) fn bind(
+    pub fn bind(
         attempt_id: AttemptId,
         budget: OwnerBudget,
         admitted_at: Instant,
@@ -939,7 +957,7 @@ impl ExecCtx {
     }
 
     /// Binds an `ExecCtx` directly to an already-anchored absolute `deadline_at`.
-    pub(crate) fn bind_deadline(
+    pub fn bind_deadline(
         attempt_id: AttemptId,
         deadline_at: Instant,
         clock: Arc<dyn Clock>,
@@ -954,42 +972,42 @@ impl ExecCtx {
     }
 
     /// Returns a borrowed view of this context's deadline/cancel/Epoch core.
-    pub(crate) fn as_deadline(&self) -> &ExecDeadline {
+    pub fn as_deadline(&self) -> &ExecDeadline {
         &self.deadline
     }
 
     /// Returns the attempt identity bound to this context.
-    pub(crate) const fn attempt_id(&self) -> AttemptId {
+    pub const fn attempt_id(&self) -> AttemptId {
         self.attempt_id
     }
 
     /// Returns the single absolute monotonic deadline for this attempt.
-    pub(crate) const fn deadline_at(&self) -> Instant {
+    pub const fn deadline_at(&self) -> Instant {
         self.deadline.deadline_at
     }
 
     /// Returns the remaining monotonic budget (`Duration::ZERO` once expired).
-    pub(crate) fn remaining(&self) -> Duration {
+    pub fn remaining(&self) -> Duration {
         self.deadline.remaining()
     }
 
     /// Checks Epoch health, level-triggered cancellation, and absolute deadline in priority order.
-    pub(crate) fn check(&self) -> Result<(), ExecAbortReason> {
+    pub fn check(&self) -> Result<(), ExecAbortReason> {
         self.deadline.check()
     }
 
     /// Returns true iff Epoch is healthy, attempt is not cancelled, and deadline has not elapsed.
-    pub(crate) fn is_live(&self) -> bool {
+    pub fn is_live(&self) -> bool {
         self.deadline.check().is_ok()
     }
 
     /// Awaits until this context aborts (by Epoch failure, cancel, or deadline expiry).
-    pub(crate) async fn wait_until_aborted(&self) -> ExecAbortReason {
+    pub async fn wait_until_aborted(&self) -> ExecAbortReason {
         self.deadline.wait_until_aborted().await
     }
 
     /// Runs an async future bounded by this context's cancel token, Epoch latch, and deadline.
-    pub(crate) async fn run_cancellable<F, T>(&self, fut: F) -> Result<T, ExecAbortReason>
+    pub async fn run_cancellable<F, T>(&self, fut: F) -> Result<T, ExecAbortReason>
     where
         F: Future<Output = T>,
     {
@@ -997,13 +1015,13 @@ impl ExecCtx {
     }
 
     /// Sleeps for at most `max_wait`, bounded by `self.remaining()` and immediately waking on abort.
-    pub(crate) async fn sleep_bounded(&self, max_wait: Duration) -> Result<(), ExecAbortReason> {
+    pub async fn sleep_bounded(&self, max_wait: Duration) -> Result<(), ExecAbortReason> {
         self.deadline.sleep_bounded(max_wait).await
     }
 
     /// Registers a spawned child process with this context so cancellation or Epoch invalidation
     /// kills it immediately; if already aborted, kills and reaps the child before returning `Err`.
-    pub(crate) fn register_child(
+    pub fn register_child(
         &self,
         child: Child,
         own_process_group: bool,
@@ -1013,14 +1031,14 @@ impl ExecCtx {
 
     /// Spawns `command` in its own process group (`process_group(0)`) and registers it with this
     /// context (H-P3 / SC7 / R5). Delegates to the single `ExecDeadline::spawn_pgid_notifying` primitive.
-    pub(crate) fn spawn_pgid(
+    pub fn spawn_pgid(
         &self,
         command: &mut std::process::Command,
     ) -> Result<std::io::Result<RegisteredChild>, ExecAbortReason> {
         self.deadline.spawn_pgid(command)
     }
 
-    pub(crate) fn spawn_pgid_notifying(
+    pub fn spawn_pgid_notifying(
         &self,
         command: &mut std::process::Command,
         on_spawned: Option<&AtomicBool>,
@@ -1029,7 +1047,7 @@ impl ExecCtx {
     }
 
     /// Returns a derived `ExecCtx` with the same attempt/cancel/Epoch permit and a capped deadline.
-    pub(crate) fn with_capped_deadline(&self, cap: Instant) -> Self {
+    pub fn with_capped_deadline(&self, cap: Instant) -> Self {
         Self {
             attempt_id: self.attempt_id,
             deadline: self.deadline.with_capped_deadline(cap),
@@ -1037,12 +1055,12 @@ impl ExecCtx {
     }
 
     /// Returns the lock-free attempt material revocation flag (U7).
-    pub(crate) fn attempt_material_revoked_flag(&self) -> Arc<AtomicBool> {
+    pub fn attempt_material_revoked_flag(&self) -> Arc<AtomicBool> {
         self.deadline.cancel.material_revoked_flag()
     }
 
     /// Returns the lock-free Epoch material revocation flag (U7).
-    pub(crate) fn epoch_material_revoked_flag(&self) -> Arc<AtomicBool> {
+    pub fn epoch_material_revoked_flag(&self) -> Arc<AtomicBool> {
         self.deadline
             .epoch
             .as_ref()
@@ -1051,7 +1069,7 @@ impl ExecCtx {
     }
 
     /// Builds a lock-free `MaterialRevocationScope` bound to this attempt and its Epoch (U7).
-    pub(crate) fn material_revocation_scope(&self) -> super::staging::MaterialRevocationScope {
+    pub(super) fn material_revocation_scope(&self) -> super::staging::MaterialRevocationScope {
         super::staging::MaterialRevocationScope::from_flags(
             self.epoch_material_revoked_flag(),
             self.attempt_material_revoked_flag(),
@@ -1060,18 +1078,18 @@ impl ExecCtx {
     }
 
     /// Returns true iff any registered child PIDs/PGIDs remain unproved/unreaped (R4 / A15).
-    pub(crate) fn has_remaining_children(&self) -> bool {
+    pub(super) fn has_remaining_children(&self) -> bool {
         self.deadline.has_remaining_children()
     }
 
     /// Reaps any still-registered child PIDs/PGIDs, returning `true` iff every registered group
     /// has reached `ESRCH` (R4 / A15).
-    pub(crate) fn reap_remaining_children_once(&self) -> bool {
+    pub(super) fn reap_remaining_children_once(&self) -> bool {
         self.deadline.reap_remaining_children_once()
     }
 
     /// Immediately invalidates the shared Epoch permit bound to this attempt (R7 / B3).
-    pub(crate) fn invalidate_epoch(&self, reason: impl Into<String>) {
+    pub fn invalidate_epoch(&self, reason: impl Into<String>) {
         if let Some(epoch) = &self.deadline.epoch {
             epoch.invalidate(reason);
         } else {
@@ -1081,7 +1099,7 @@ impl ExecCtx {
 
     /// Sleeps synchronously on a blocking worker thread for at most `max_wait`, bounded by
     /// `self.remaining()` so blocking poll loops never bypass `exec_ctx` timers (SC3).
-    pub(crate) fn sleep_blocking_bounded(&self, max_wait: Duration) {
+    pub fn sleep_blocking_bounded(&self, max_wait: Duration) {
         let bound = max_wait.min(self.remaining());
         if !bound.is_zero() {
             std::thread::sleep(bound);
@@ -1100,7 +1118,7 @@ impl fmt::Debug for ExecCtx {
 }
 
 /// Registered OS child process tied to an `ExecCtx`; guarantees kill and reap on abort or drop.
-pub(crate) struct RegisteredChild {
+pub struct RegisteredChild {
     child: Option<Child>,
     entry: RegisteredPid,
     deadline: ExecDeadline,
@@ -1108,17 +1126,17 @@ pub(crate) struct RegisteredChild {
 
 impl RegisteredChild {
     /// Returns the child's OS PID.
-    pub(crate) const fn pid(&self) -> libc::pid_t {
+    pub const fn pid(&self) -> libc::pid_t {
         self.entry.pid
     }
 
     /// Takes the child's piped stdin handle, if configured.
-    pub(crate) fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+    pub fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
         self.child.as_mut().and_then(|c| c.stdin.take())
     }
 
     /// Takes the child's piped stdout handle, if configured.
-    pub(crate) fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+    pub fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
         self.child.as_mut().and_then(|c| c.stdout.take())
     }
 
@@ -1127,7 +1145,7 @@ impl RegisteredChild {
     /// until the group is proved empty (`ESRCH`) before unregistering and returning (H-P3 / R4).
     /// If `ESRCH` cannot be proved, the registration is KEPT so `AttemptRuntime` retains
     /// responsibility until `ESRCH`.
-    pub(crate) fn wait_blocking(mut self) -> Result<ExitStatus, ExecAbortReason> {
+    pub fn wait_blocking(mut self) -> Result<ExitStatus, ExecAbortReason> {
         let poll_interval = Duration::from_millis(10);
         loop {
             if let Some(child) = self.child.as_mut() {
@@ -1181,7 +1199,7 @@ impl RegisteredChild {
     /// Sends SIGKILL (to process group if owned, else PID), synchronously reaps the leader via
     /// `wait()`, and waits until the entire process group reaches `ESRCH` (H-P3 / R4).
     /// Unregisters ONLY when `ESRCH` is proved.
-    pub(crate) fn kill_and_reap(&mut self) -> Option<ExitStatus> {
+    pub fn kill_and_reap(&mut self) -> Option<ExitStatus> {
         let mut child = self.child.take()?;
         self.entry.kill();
         let status = child.wait().ok();
@@ -1205,7 +1223,7 @@ impl Drop for RegisteredChild {
 }
 
 /// Spawns a named OS thread for an Epoch-scoped service (e.g., receipt writer, monitor).
-pub(crate) fn spawn_epoch_thread<F, T>(
+pub fn spawn_epoch_thread<F, T>(
     name: &str,
     f: F,
 ) -> std::io::Result<std::thread::JoinHandle<T>>

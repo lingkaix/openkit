@@ -4,6 +4,8 @@
 //! mark responsibility boundaries inside one binary; they are not separate
 //! crates or public interfaces.
 
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
+
 mod contract;
 mod exec_core;
 mod observe;
@@ -47,7 +49,8 @@ use exec_core::{CredentialSelectionContext, SlotPairPaths};
 use contract::RuntimeEffectKind;
 use epoch_runtime::{
     DockerImageBackend, EpochCoordinator, EpochFault, EpochPlan, MemberFailureSignal,
-    RuntimeBackend, STARTUP_READINESS_HARD_LIMIT, configured_backend, resolve_epoch_nameservers,
+    RuntimeBackend, STARTUP_READINESS_HARD_LIMIT, SharedEpochCoordinator, configured_backend,
+    resolve_epoch_nameservers,
 };
 use epoch_runtime::{REBUILD_HARD_LIMIT, measure_fence_to_ready};
 use exec_core::{
@@ -69,7 +72,7 @@ use workers::{
 };
 use epoch_runtime::NanoHostOpenShellClient;
 use durable_store::PersistentVolumeStore;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::mpsc;
 
 /// The original attachment could not be selected. No resident received the body.
 #[cfg(test)]
@@ -340,7 +343,7 @@ fn prepare_epoch_rebuild(
     }
     // A missed interval remains a measured violation. Only a proved process-start
     // boundary can preserve its roots and start another bounded fresh attempt.
-    let mut startup_deadline = tokio::time::Instant::now() + STARTUP_READINESS_HARD_LIMIT;
+    let mut startup_deadline = SystemClock::tokio_now() + STARTUP_READINESS_HARD_LIMIT;
     if expired {
         recovery
             .custody_prior_epoch_roots(state_root, run_root)
@@ -354,7 +357,7 @@ fn prepare_epoch_rebuild(
             let remaining = REBUILD_HARD_LIMIT
                 .checked_sub(elapsed)
                 .ok_or("epoch rebuild hard bound exceeded")?;
-            startup_deadline = startup_deadline.min(tokio::time::Instant::now() + remaining);
+            startup_deadline = startup_deadline.min(SystemClock::tokio_now() + remaining);
         }
         recovery
             .remove_prior_epoch_roots(state_root, run_root)
@@ -387,7 +390,7 @@ async fn run() -> Result<(), NanoHostRunFailure> {
         Path::new("/var/lib/openkit/nanohost"),
         Path::new("/run/openkit/nanohost"),
         &session_inputs.rebuild_marker,
-        SystemTime::now(),
+        SystemClock::wall_now(),
     )?;
     let mut image_store =
         Some(ImageStore::open_fixed().map_err(|_| "nanohost image store unavailable")?);
@@ -516,7 +519,7 @@ async fn submit_stop_before_fault(
         biased;
         fault = epoch_fault => {
             match exec_core::ExecDeadline::from_std_deadline(
-                std::time::Instant::now() + STOP_RESULT_DRAIN_LIMIT,
+                SystemClock::std_now() + STOP_RESULT_DRAIN_LIMIT,
             )
             .run_cancellable(submit)
             .await
@@ -1239,7 +1242,7 @@ fn drain_object_events(
 #[allow(clippy::too_many_arguments)]
 async fn run_object_exchange(
     session_loop: &mut SessionControlLoop,
-    coordinator: &Arc<Mutex<EpochCoordinator>>,
+    coordinator: &SharedEpochCoordinator,
     member_failure: &MemberFailureSignal,
     authority: &str,
     established: &mut session::EstablishedOuterSession,
@@ -1374,7 +1377,7 @@ async fn run_sessions(
         owner_bridge.clone(),
         vault,
     );
-    let coordinator = Arc::new(Mutex::new(coordinator));
+    let coordinator = SharedEpochCoordinator::new(coordinator);
     let clock = Arc::new(SystemClock::new());
     let mut session_loop = SessionControlLoop::new(
         2,
@@ -1432,8 +1435,8 @@ async fn run_sessions(
         let (io, startup_deadline) = loop {
             // Outage retries preserve a healthy Epoch; each successor attempt gets one budget.
             let startup_deadline = initial_startup_deadline
-                .unwrap_or_else(|| tokio::time::Instant::now() + STARTUP_READINESS_HARD_LIMIT);
-            if initial_startup_deadline.is_some() && tokio::time::Instant::now() >= startup_deadline
+                .unwrap_or_else(|| SystemClock::tokio_now() + STARTUP_READINESS_HARD_LIMIT);
+            if initial_startup_deadline.is_some() && SystemClock::tokio_now() >= startup_deadline
             {
                 coordinator.lock().await.invalidate_startup();
                 return Err(terminal_connect("outer-session startup hard bound exceeded").into());
@@ -1499,7 +1502,7 @@ async fn run_sessions(
                     // Initial transport failures cannot outlive startup; a healthy successor
                     // retains its existing delay even after a timed-out connect.
                     let retry_deadline =
-                        tokio::time::Instant::now() + OUTER_SESSION_RECONNECT_DELAY;
+                        SystemClock::tokio_now() + OUTER_SESSION_RECONNECT_DELAY;
                     let retry_deadline = if initial_startup_deadline.is_some() {
                         retry_deadline.min(startup_deadline)
                     } else {
@@ -1672,13 +1675,13 @@ async fn run_sessions(
                                         let Some(started) = readiness_fence else {
                                             return Ok(None);
                                         };
-                                        SystemTime::now()
+                                        SystemClock::wall_now()
                                             .duration_since(started)
                                             .ok()
                                             .filter(|elapsed| measure_fence_to_ready(*elapsed, true).ready)
                                             .and_then(|elapsed| REBUILD_HARD_LIMIT.checked_sub(elapsed))
                                             .and_then(|remaining| {
-                                                tokio::time::Instant::now().checked_add(remaining)
+                                                SystemClock::tokio_now().checked_add(remaining)
                                             })
                                             .map(Some)
                                             .ok_or_else(|| {
@@ -1884,7 +1887,7 @@ async fn run_sessions(
                 let mut exchange_due = session_loop
                     .apply_control_actions(connect_actions, Some(authority), Some(&worker_sender))
                     .map_err(|failure| failure.with_reconnect_after(Some(generation)))?;
-                let mut last_exchange_at = tokio::time::Instant::now();
+                let mut last_exchange_at = SystemClock::tokio_now();
                 if exchange_due {
                     exchange_due = run_object_exchange(
                         &mut session_loop,
@@ -1894,7 +1897,7 @@ async fn run_sessions(
                         &mut established,
                     )
                     .await?;
-                    last_exchange_at = tokio::time::Instant::now();
+                    last_exchange_at = SystemClock::tokio_now();
                 }
                 // Bind resident Harness and capability route projection after the initial
                 // reconnect object exchange reconciles this connection generation (R2).
@@ -1918,7 +1921,7 @@ async fn run_sessions(
                             &mut established,
                         )
                         .await?;
-                        last_exchange_at = tokio::time::Instant::now();
+                        last_exchange_at = SystemClock::tokio_now();
                         if exchange_due || session_loop.control.is_dirty() {
                             exchange_due = run_object_exchange(
                                 &mut session_loop,
@@ -1928,7 +1931,7 @@ async fn run_sessions(
                                 &mut established,
                             )
                             .await?;
-                            last_exchange_at = tokio::time::Instant::now();
+                            last_exchange_at = SystemClock::tokio_now();
                         }
                     }
                     let worker_sender = established.sender.clone();
@@ -2009,7 +2012,7 @@ async fn run_sessions(
                     // H-P6 / SC3: bound reconnect backoff via ExecDeadline while resident driver
                     // continues servicing ticks, exits, and owner messages.
                     let reconnect_bound = exec_core::ExecDeadline::from_std_deadline(
-                        (tokio::time::Instant::now() + OUTER_SESSION_RECONNECT_DELAY).into_std(),
+                        (SystemClock::tokio_now() + OUTER_SESSION_RECONNECT_DELAY).into_std(),
                     );
                     let (rb_tx, rb_rx) = tokio::sync::oneshot::channel();
                     let _rb_task = exec_core::spawn_epoch_standing_task(
@@ -2178,6 +2181,7 @@ mod startup_tls_tests;
 mod epoch_rebuild_tests;
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::Mutex;

@@ -1,13 +1,21 @@
-//! Workspace collection command and staged candidate delivery types (Rank 3 `durable_store`).
+//! Workspace collection staged candidate file ownership and command/delivery validation (Rank 3 `durable_store`).
 //!
+//! Owns `StagedCandidate` file cleanup on `Drop`, bounded chunk reads, and collect command parsing.
 //! Shared cleanly downward by `durable_store::persistent_volume`, `session`, and `workers::workspace_collect`.
 
+// Owner of StagedCandidate temporary file cleanup on Drop.
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
+#[cfg(test)]
+use std::fs::OpenOptions;
 use std::io::ErrorKind;
 #[cfg(test)]
 use std::io::Write;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::FileExt;
+#[cfg(test)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -67,9 +75,9 @@ pub struct CollectCommand {
     /// SHA-256 digests of the two loopback credentials. Memory only.
     pub loopback_digests: [String; 2],
     /// Native-only raw-frame Provider evidence. Never included by `input()` or any wire schema.
-    pub(crate) native_provider_values: Vec<String>,
+    pub native_provider_values: Vec<String>,
     /// Revocable Provider views checked directly without copying secret bytes (SC6).
-    pub(crate) native_provider_views: Vec<RevocableView>,
+    pub native_provider_views: Vec<RevocableView>,
 }
 
 impl CollectCommand {
@@ -122,13 +130,13 @@ pub enum WorkspaceCollectDelivery {
 
 /// Immutable staged candidate; production never accumulates the complete content in memory.
 #[derive(Clone)]
-pub struct CandidateBody(pub(crate) Arc<StagedCandidate>);
+pub struct CandidateBody(pub Arc<StagedCandidate>);
 
-pub(crate) struct StagedCandidate {
-    pub(crate) file: File,
-    pub(crate) path: PathBuf,
-    pub(crate) len: u64,
-    pub(crate) digest: String,
+pub struct StagedCandidate {
+    pub file: File,
+    pub path: PathBuf,
+    pub len: u64,
+    pub digest: String,
 }
 
 impl Drop for StagedCandidate {
@@ -294,7 +302,7 @@ pub fn validate_collect_command(body: &[u8]) -> Result<CollectCommand, &'static 
     validate_collect_value(&value)
 }
 
-pub(crate) fn validate_collect_value(value: &serde_json::Value) -> Result<CollectCommand, &'static str> {
+pub fn validate_collect_value(value: &serde_json::Value) -> Result<CollectCommand, &'static str> {
     let object = value
         .as_object()
         .ok_or("workspace.collect command invalid")?;
@@ -692,7 +700,7 @@ fn skip_ws(body: &[u8], cursor: &mut usize) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(crate) fn is_base64url(byte: u8) -> bool {
+pub fn is_base64url(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
 }
 
@@ -707,7 +715,7 @@ fn required_string<'a>(
 }
 
 /// Stable private lookup scoped to association, volume, and slot across reattachment.
-pub(crate) fn store_directory(
+pub fn store_directory(
     root: &Path,
     storage_ref: &str,
     volume_ref: &str,
@@ -718,7 +726,7 @@ pub(crate) fn store_directory(
     root.join(format!("{:x}", sha2::Sha256::digest(framed)))
 }
 
-pub(crate) fn required_pair(
+pub fn required_pair(
     object: &serde_json::Map<String, serde_json::Value>,
     key: &str,
 ) -> Result<SnapshotPair, &'static str> {
@@ -744,18 +752,18 @@ fn pair_oid(
     Ok(value.to_string())
 }
 
-pub(crate) fn is_request_id(value: &str) -> bool {
+pub fn is_request_id(value: &str) -> bool {
     is_lowercase_hex(value, 64)
 }
 
-pub(crate) fn is_lowercase_hex(value: &str, len: usize) -> bool {
+pub fn is_lowercase_hex(value: &str, len: usize) -> bool {
     value.len() == len
         && value
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-pub(crate) fn is_identifier(value: &str) -> bool {
+pub fn is_identifier(value: &str) -> bool {
     let mut bytes = value.bytes();
     match bytes.next() {
         Some(byte) if byte.is_ascii_alphanumeric() => {}

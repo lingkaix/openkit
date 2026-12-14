@@ -33,11 +33,11 @@ use crate::contract::{
 use crate::exec_core::{FileStage, ImportEntry, VerifiedFile};
 use super::fault::{WatchedTask, record_task_abort};
 
-pub(crate) const FORWARD_FRAME_CHANNEL_CAPACITY: usize = 4;
+pub const FORWARD_FRAME_CHANNEL_CAPACITY: usize = 4;
 const PRODUCED_FACT_CAPACITY_BYTES: usize = 8 * 1024 * 1024;
 const PRODUCED_FACT_MAX_AGE: Duration = Duration::from_secs(300);
 const EFFECT_REFERENCE_MAX_BYTES: usize = 4096;
-pub(crate) const FILE_EFFECT_MAX_BYTES: u64 = EVIDENCE_BYTES;
+pub const FILE_EFFECT_MAX_BYTES: u64 = EVIDENCE_BYTES;
 const FILE_EFFECT_HELPER: &str = "/usr/local/bin/openkit-file-effect";
 
 /// Direct receive shapes needed by live gRPC and the released channel check.
@@ -94,7 +94,7 @@ impl TcpForwardByteStream {
     }
 
     /// Creates an adapter over the live stock gRPC response stream.
-    pub(crate) fn from_grpc(
+    pub fn from_grpc(
         inbound: tonic::Streaming<TcpForwardFrame>,
         outbound: mpsc::Sender<TcpForwardFrame>,
     ) -> Self {
@@ -251,7 +251,7 @@ struct WorkerBootstrapBinding {
 
 impl OpenSandboxBridge {
     /// Creates one retained bridge after the authenticated starting round trip.
-    pub(crate) fn new(
+    pub fn new(
         route_server: JoinHandle<Result<(), h2::Error>>,
         authorization_token: String,
         sandbox_integration_binding_ref: String,
@@ -269,7 +269,7 @@ impl OpenSandboxBridge {
     }
 
     /// Shares only the existing route join and abort proof for member diagnostics.
-    pub(crate) fn task_handle(&self) -> WatchedTask<Result<(), h2::Error>> {
+    pub fn task_handle(&self) -> WatchedTask<Result<(), h2::Error>> {
         self.route_server.clone()
     }
 
@@ -291,7 +291,7 @@ impl OpenSandboxBridge {
     }
 
     /// Splits the bridge for explicit close and authorization revocation.
-    pub(crate) fn into_close_parts(mut self) -> String {
+    pub(super) fn into_close_parts(mut self) -> String {
         record_task_abort(MemberFailureSubject::HarnessRoute);
         self.route_server.abort();
         self.bootstrap.sandbox_integration_binding_ref.clear();

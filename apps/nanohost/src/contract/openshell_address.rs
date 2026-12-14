@@ -12,20 +12,20 @@ use sha2::{Digest, Sha256};
 use super::runtime_identity::canonical_v7;
 
 /// The gateway is private to one Epoch. This scope is independent of OpenKit Workspaces.
-pub(crate) const GATEWAY_WORKSPACE: &str = "default";
-pub(crate) const INCARNATION_LABEL: &str = "openkit.dev/sbxi";
-pub(crate) const EPOCH_LABEL: &str = "openkit.dev/hepoch";
+pub const GATEWAY_WORKSPACE: &str = "default";
+pub const INCARNATION_LABEL: &str = "openkit.dev/sbxi";
+pub const EPOCH_LABEL: &str = "openkit.dev/hepoch";
 
 /// A physical locator is never authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AddressError {
+pub enum AddressError {
     Conflict,
     Unknown,
 }
 
 /// Scope bound to the authenticated epoch-local SDK connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ProviderScope<'a> {
+pub struct ProviderScope<'a> {
     pub gateway: &'a str,
     pub workspace: &'a str,
     pub host_epoch: &'a str,
@@ -33,7 +33,7 @@ pub(crate) struct ProviderScope<'a> {
 
 /// The adapter reads these fields from the incarnation owner. The owner must
 /// include every overlapping or still-actionable row in this routing domain.
-pub(crate) struct IncarnationRow<'a> {
+pub struct IncarnationRow<'a> {
     pub scope: ProviderScope<'a>,
     pub incarnation: &'a str,
     pub mapping_version: u8,
@@ -45,13 +45,13 @@ pub(crate) struct IncarnationRow<'a> {
 
 /// Borrows the owner's exclusive operation view for the whole provider call.
 /// The incarnation owner holds the durable exclusion across an unknown outcome.
-pub(crate) struct BoundAddress<'row, 'scope> {
+pub struct BoundAddress<'row, 'scope> {
     row: &'row IncarnationRow<'scope>,
     name: String,
 }
 
 impl<'row, 'scope> BoundAddress<'row, 'scope> {
-    pub(crate) fn from_rows(
+    pub fn from_rows(
         scope: ProviderScope<'scope>,
         rows: &'row mut [IncarnationRow<'scope>],
         incarnation: &str,
@@ -92,7 +92,7 @@ impl<'row, 'scope> BoundAddress<'row, 'scope> {
     }
 
     /// Verifies one inventory object without issuing a mutation capability.
-    pub(crate) fn observe_inventory(
+    pub fn observe_inventory(
         scope: ProviderScope<'scope>,
         rows: &'row [IncarnationRow<'scope>],
         observed: &openshell_sdk::SandboxRef,
@@ -110,21 +110,21 @@ impl<'row, 'scope> BoundAddress<'row, 'scope> {
         )
     }
 
-    pub(crate) fn scope(&self) -> ProviderScope<'_> {
+    pub fn scope(&self) -> ProviderScope<'_> {
         self.row.scope
     }
 
-    pub(crate) fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         &self.name
     }
 
     /// Returns the exact original identity for the scoped listing.
-    pub(crate) fn incarnation(&self) -> &str {
+    pub fn incarnation(&self) -> &str {
         self.row.incarnation
     }
 
     /// Project reserved labels only from the original admitted create.
-    pub(crate) fn create_labels(
+    pub fn create_labels(
         &self,
         intent: &str,
         labels: &mut HashMap<String, String>,
@@ -143,7 +143,7 @@ impl<'row, 'scope> BoundAddress<'row, 'scope> {
     }
 
     /// Verify reverse labels as evidence against the original authority.
-    pub(crate) fn observe(
+    pub fn observe(
         &self,
         workspace: &str,
         name: &str,
@@ -166,7 +166,7 @@ impl<'row, 'scope> BoundAddress<'row, 'scope> {
     }
 
     /// Delete consumes the original command's expectation after ingress closes.
-    pub(crate) fn check_delete(
+    pub fn check_delete(
         &self,
         original_native_id: &str,
         original_attachment_generation: u64,
@@ -182,12 +182,12 @@ impl<'row, 'scope> BoundAddress<'row, 'scope> {
 }
 
 /// The Core-issued ID is the only Sandbox identity on commands and receipts.
-pub(crate) fn is_incarnation(value: &str) -> bool {
+pub fn is_incarnation(value: &str) -> bool {
     canonical_v7(value, "sbxi_")
 }
 
 /// Resolves only a Core-issued identity. A file export has no separate incarnationId.
-pub(crate) fn command_address(input: &serde_json::Value) -> Option<(&str, String)> {
+pub fn command_address(input: &serde_json::Value) -> Option<(&str, String)> {
     let id = input["backendSessionId"].as_str()?;
     if input["sandboxId"].as_str() != Some(id)
         || input.get("incarnationId").is_some_and(|value| value.as_str() != Some(id))
@@ -204,7 +204,7 @@ fn backend_binding(id: &str, package: &str) -> String {
 }
 
 /// Host-only evidence carried by the original Create receipt and its live reply.
-pub(crate) fn receipt_binding(input: &serde_json::Value) -> Option<serde_json::Value> {
+pub fn receipt_binding(input: &serde_json::Value) -> Option<serde_json::Value> {
     let (id, locator) = command_address(input)?;
     if input["incarnationId"].as_str()? != id {
         return None;
@@ -219,7 +219,7 @@ pub(crate) fn receipt_binding(input: &serde_json::Value) -> Option<serde_json::V
 
 /// OpenShell Gateway, Physical Sandbox Address. The domain tag and all 41
 /// canonical ASCII identity bytes precede truncation to the first 80 bits.
-pub(crate) fn sandbox_name(incarnation: &str) -> Result<String, AddressError> {
+pub fn sandbox_name(incarnation: &str) -> Result<String, AddressError> {
     if !is_incarnation(incarnation) {
         return Err(AddressError::Conflict);
     }

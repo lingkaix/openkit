@@ -1,5 +1,8 @@
 //! Epoch-external verified image-content store.
 
+// Owner of persistent OCI image store filesystem writes.
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -490,7 +493,7 @@ impl ImageStore {
     /// Opens and re-verifies one retained archive bounded by `ExecCtx` (D5).
     ///
     /// The returned descriptor is rewound and the store lock is released.
-    pub(crate) fn read_verified_with_ctx(
+    pub fn read_verified_with_ctx(
         &self,
         digest: &str,
         ctx: &crate::exec_core::ExecCtx,

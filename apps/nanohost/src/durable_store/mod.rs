@@ -3,14 +3,14 @@
 //!
 //! Depends ONLY on `crate::contract` (Rank 0) and `crate::exec_core` (Rank 1).
 
-mod collect_types;
+mod collect_staging;
 mod image_backend;
 mod image_store;
 mod oci_archive;
 mod persistent_volume;
 
 #[allow(unused_imports)]
-pub(crate) use collect_types::{
+pub(crate) use collect_staging::{
     required_pair, store_directory,
     CandidateBody, CollectCommand, StagedCandidate, WorkspaceCandidate, WorkspaceCollectDelivery,
     delivery_headers, is_base64url, is_identifier, is_lowercase_hex, is_request_id,

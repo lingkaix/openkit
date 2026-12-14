@@ -2,6 +2,9 @@
 //!
 //! Zero network, zero Docker, zero `image_store` imports (strictly below `image_store`).
 
+// Owner of bounded OCI archive deadline reads.
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -20,14 +23,14 @@ use sha2::{Digest, Sha256};
 use crate::contract::{IMAGE_ARCHIVE_MAX_BYTES, host_oci_platform_tuple};
 use crate::exec_core::ExecDeadline;
 
-pub(crate) const BUILD_MAX_LAYERS: u32 = 128;
-pub(crate) const OCI_DOCUMENT_MAX_BYTES: usize = 512 * 1024;
-pub(crate) const ARCHIVE_CHUNK_BYTES: usize = 64 * 1024;
-pub(crate) const RETAINED_PARENT_ALIAS_REPOSITORY: &str = "openkit.invalid/retained-parent";
+pub(super) const BUILD_MAX_LAYERS: u32 = 128;
+pub const OCI_DOCUMENT_MAX_BYTES: usize = 512 * 1024;
+pub const ARCHIVE_CHUNK_BYTES: usize = 64 * 1024;
+pub const RETAINED_PARENT_ALIAS_REPOSITORY: &str = "openkit.invalid/retained-parent";
 
 /// Host-local stages in which an image filesystem error can occur.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ImageIoStage {
+pub enum ImageIoStage {
     Staging,
     BlobOpen,
     BlobWrite,
@@ -65,11 +68,11 @@ pub struct ImageIoFailure {
 }
 
 impl ImageIoFailure {
-    pub(crate) fn new(stage: ImageIoStage, kind: io::ErrorKind) -> Self {
+    pub fn new(stage: ImageIoStage, kind: io::ErrorKind) -> Self {
         Self { stage, kind }
     }
 
-    pub(crate) fn at_stage(self, stage: ImageIoStage) -> Self {
+    pub fn at_stage(self, stage: ImageIoStage) -> Self {
         Self { stage, ..self }
     }
 
@@ -124,7 +127,7 @@ impl AcquisitionError {
     /// Returns the closed journal and CLI reason for this failure.
     ///
     /// The text is static. It contains no reference, header, path, body, or credential.
-    pub(crate) fn static_reason(self) -> &'static str {
+    pub fn static_reason(self) -> &'static str {
         match self {
             Self::UnauthorizedTrigger
             | Self::InvalidRegistryReference
@@ -140,11 +143,11 @@ impl AcquisitionError {
         }
     }
 
-    pub(crate) fn io_at(stage: ImageIoStage, error: io::Error) -> Self {
+    pub fn io_at(stage: ImageIoStage, error: io::Error) -> Self {
         Self::Io(ImageIoFailure::new(stage, error.kind()))
     }
 
-    pub(crate) fn at_io_stage(self, stage: ImageIoStage) -> Self {
+    pub fn at_io_stage(self, stage: ImageIoStage) -> Self {
         match self {
             Self::Io(error) => Self::Io(error.at_stage(stage)),
             other => other,
@@ -154,7 +157,7 @@ impl AcquisitionError {
     /// Reports safe host-local evidence and preserves the existing effect failure reason.
     ///
     /// Diagnostic output cannot change the result if the journal writer fails.
-    pub(crate) fn report_effect_failure(self, journal: &mut impl Write) -> &'static str {
+    pub fn report_effect_failure(self, journal: &mut impl Write) -> &'static str {
         if let Self::Io(error) = self {
             let _ = writeln!(
                 journal,
@@ -174,7 +177,7 @@ impl From<io::Error> for AcquisitionError {
 }
 
 /// Parses and restricts raw registry bytes to one concrete image manifest.
-pub(crate) fn parse_image_manifest(raw_manifest: &[u8]) -> Result<OciImageManifest, AcquisitionError> {
+pub fn parse_image_manifest(raw_manifest: &[u8]) -> Result<OciImageManifest, AcquisitionError> {
     if raw_manifest.is_empty() || raw_manifest.len() > OCI_DOCUMENT_MAX_BYTES {
         return Err(AcquisitionError::InvalidOciResult);
     }
@@ -197,7 +200,7 @@ pub(crate) fn parse_image_manifest(raw_manifest: &[u8]) -> Result<OciImageManife
 }
 
 /// Requires the fetched manifest bytes to match one descriptor's media type and length.
-pub(crate) fn manifest_matches_descriptor(
+pub fn manifest_matches_descriptor(
     manifest_bytes: &[u8],
     media_type: &str,
     declared_size: u64,
@@ -212,7 +215,7 @@ pub(crate) fn manifest_matches_descriptor(
 }
 
 /// Returns the index or manifest-list media type declared by one document.
-pub(crate) fn indexed_document_media_type(bytes: &[u8]) -> Result<String, AcquisitionError> {
+pub fn indexed_document_media_type(bytes: &[u8]) -> Result<String, AcquisitionError> {
     let document: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| AcquisitionError::InvalidOciResult)?;
     match document
@@ -236,7 +239,7 @@ pub(crate) fn indexed_document_media_type(bytes: &[u8]) -> Result<String, Acquis
 /// # Errors
 ///
 /// Returns [`AcquisitionError::NoHostPlatform`] for any other operating system or architecture.
-pub(crate) fn host_oci_platform() -> Result<(&'static str, &'static str), AcquisitionError> {
+pub fn host_oci_platform() -> Result<(&'static str, &'static str), AcquisitionError> {
     let architecture = match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
@@ -249,7 +252,7 @@ pub(crate) fn host_oci_platform() -> Result<(&'static str, &'static str), Acquis
 }
 
 /// Validates every unique config and layer descriptor and the whole graph bound.
-pub(crate) fn validated_descriptor_sizes(
+pub fn validated_descriptor_sizes(
     manifest: &OciImageManifest,
     manifest_size: u64,
 ) -> Result<BTreeMap<String, u64>, AcquisitionError> {
@@ -284,7 +287,7 @@ pub(crate) fn validated_descriptor_sizes(
 }
 
 /// Returns the canonical hex path component for one SHA-256 digest.
-pub(crate) fn digest_hex(digest: &str) -> Result<&str, AcquisitionError> {
+pub fn digest_hex(digest: &str) -> Result<&str, AcquisitionError> {
     validate_digest(digest).map_err(|_| AcquisitionError::InvalidOciResult)?;
     digest
         .strip_prefix("sha256:")
@@ -294,7 +297,7 @@ pub(crate) fn digest_hex(digest: &str) -> Result<&str, AcquisitionError> {
 /// # Errors
 ///
 /// Rejects a non-canonical digest before forming a Docker reference.
-pub(crate) fn retained_parent_alias(digest: &str) -> Result<String, AcquisitionError> {
+pub fn retained_parent_alias(digest: &str) -> Result<String, AcquisitionError> {
     Ok(format!(
         "{RETAINED_PARENT_ALIAS_REPOSITORY}:{}",
         digest_hex(digest)?
@@ -303,7 +306,7 @@ pub(crate) fn retained_parent_alias(digest: &str) -> Result<String, AcquisitionE
 
 /// One exact immutable parent reference, preserving both source spelling and identity.
 /// Validates a canonical lowercase SHA-256 digest.
-pub(crate) fn validate_digest(value: &str) -> Result<(), AcquisitionError> {
+pub fn validate_digest(value: &str) -> Result<(), AcquisitionError> {
     let Some(hex) = value.strip_prefix("sha256:") else {
         return Err(AcquisitionError::InvalidBuildDefinition);
     };
@@ -319,7 +322,7 @@ pub(crate) fn validate_digest(value: &str) -> Result<(), AcquisitionError> {
 }
 
 /// Returns the positive duration remaining in one whole-build deadline.
-pub(crate) fn remaining_before(deadline: Instant) -> Result<Duration, AcquisitionError> {
+pub fn remaining_before(deadline: Instant) -> Result<Duration, AcquisitionError> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|remaining| !remaining.is_zero())
@@ -327,18 +330,18 @@ pub(crate) fn remaining_before(deadline: Instant) -> Result<Duration, Acquisitio
 }
 
 /// Fails when local preparation consumed the complete build deadline.
-pub(crate) fn ensure_before(deadline: Instant) -> Result<(), AcquisitionError> {
+pub fn ensure_before(deadline: Instant) -> Result<(), AcquisitionError> {
     remaining_before(deadline).map(|_| ())
 }
 
 /// Read-and-seek view that enforces an `ExecDeadline` (cancel + Epoch + virtual clock) around every bounded operation.
-pub(crate) struct ExecDeadlineReader<'a, R> {
+pub struct ExecDeadlineReader<'a, R> {
     inner: &'a mut R,
     deadline: &'a ExecDeadline,
 }
 
 impl<'a, R> ExecDeadlineReader<'a, R> {
-    pub(crate) fn new(inner: &'a mut R, deadline: &'a ExecDeadline) -> Self {
+    pub fn new(inner: &'a mut R, deadline: &'a ExecDeadline) -> Self {
         Self { inner, deadline }
     }
 
@@ -372,13 +375,13 @@ impl<R: Seek> Seek for ExecDeadlineReader<'_, R> {
 }
 
 /// Read-and-seek view that checks one absolute deadline around every bounded operation.
-pub(crate) struct DeadlineReader<'a, R> {
+pub struct DeadlineReader<'a, R> {
     inner: &'a mut R,
     deadline: Instant,
 }
 
 impl<'a, R> DeadlineReader<'a, R> {
-    pub(crate) fn new(inner: &'a mut R, deadline: Instant) -> Self {
+    pub fn new(inner: &'a mut R, deadline: Instant) -> Self {
         Self { inner, deadline }
     }
 
@@ -416,7 +419,7 @@ impl<R: Seek> Seek for DeadlineReader<'_, R> {
 /// # Errors
 ///
 /// Rejects malformed archives, missing index/blob members, and blob mismatch.
-pub(crate) fn verify_oci_archive<R: Read + Seek>(
+pub fn verify_oci_archive<R: Read + Seek>(
     archive: &mut R,
     expected_digest: Option<&str>,
 ) -> Result<VerifiedArchive, AcquisitionError> {
@@ -491,7 +494,7 @@ pub(crate) fn verify_oci_archive<R: Read + Seek>(
 }
 
 /// Verifies one OCI archive while enforcing an `ExecDeadline` (cancel + Epoch + virtual clock).
-pub(crate) fn verify_oci_archive_with_deadline<R: Read + Seek>(
+pub fn verify_oci_archive_with_deadline<R: Read + Seek>(
     archive: &mut R,
     expected_digest: Option<&str>,
     deadline: &ExecDeadline,
@@ -501,7 +504,7 @@ pub(crate) fn verify_oci_archive_with_deadline<R: Read + Seek>(
 }
 
 /// Verifies one OCI archive while enforcing an absolute caller deadline.
-pub(crate) fn verify_oci_archive_before<R: Read + Seek>(
+pub fn verify_oci_archive_before<R: Read + Seek>(
     archive: &mut R,
     expected_digest: Option<&str>,
     deadline: Instant,
@@ -516,7 +519,7 @@ pub(crate) fn verify_oci_archive_before<R: Read + Seek>(
 ///
 /// Rejects malformed or ambiguous naming metadata and any normalized name in the
 /// fixed private retained-parent repository. The reader is rewound on success.
-pub(crate) fn verify_raw_import_names<R: Read + Seek>(
+pub fn verify_raw_import_names<R: Read + Seek>(
     archive: &mut R,
 ) -> Result<(), AcquisitionError> {
     let index_bytes = read_bounded_tar_member(archive, "index.json", OCI_DOCUMENT_MAX_BYTES)?
@@ -587,7 +590,7 @@ pub(crate) fn verify_raw_import_names<R: Read + Seek>(
 }
 
 /// Verifies raw import names while enforcing an absolute caller deadline.
-pub(crate) fn verify_raw_import_names_before<R: Read + Seek>(
+pub fn verify_raw_import_names_before<R: Read + Seek>(
     archive: &mut R,
     deadline: Instant,
 ) -> Result<(), AcquisitionError> {
@@ -606,19 +609,19 @@ fn image_name_uses_reserved_alias(value: &str) -> Result<bool, AcquisitionError>
 }
 
 /// Bounded verification result needed by store and build admission.
-pub(crate) struct VerifiedArchive {
-    pub(crate) digest: String,
-    pub(crate) layers: u32,
-    pub(crate) manifest_media_type: String,
-    pub(crate) config_digest: String,
-    pub(crate) members: BTreeMap<String, VerifiedArchiveMember>,
+pub struct VerifiedArchive {
+    pub digest: String,
+    pub layers: u32,
+    pub manifest_media_type: String,
+    pub config_digest: String,
+    pub members: BTreeMap<String, VerifiedArchiveMember>,
 }
 
 /// Exact member identity for one verified OCI image graph projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VerifiedArchiveMember {
-    pub(crate) size: u64,
-    pub(crate) sha256: String,
+pub struct VerifiedArchiveMember {
+    pub size: u64,
+    pub sha256: String,
 }
 
 impl VerifiedArchiveMember {
@@ -639,7 +642,7 @@ pub(crate) fn oci_manifest_digest(content: &[u8]) -> Result<String, AcquisitionE
 }
 
 /// Verifies all referenced blobs in one streaming archive pass.
-pub(crate) fn verify_descriptor_members<R: Read + Seek>(
+pub fn verify_descriptor_members<R: Read + Seek>(
     archive: &mut R,
     config_digest: &str,
     descriptors: &BTreeMap<String, u64>,
@@ -706,14 +709,14 @@ pub(crate) fn verify_descriptor_members<R: Read + Seek>(
 }
 
 
-pub(crate) struct TarHeader {
-    pub(crate) name: String,
-    pub(crate) size: u64,
-    pub(crate) regular: bool,
+pub struct TarHeader {
+    pub name: String,
+    pub size: u64,
+    pub regular: bool,
 }
 
 /// Reads one bounded regular member while seeking past all unrelated payloads.
-pub(crate) fn read_bounded_tar_member<R: Read + Seek>(
+pub fn read_bounded_tar_member<R: Read + Seek>(
     archive: &mut R,
     wanted: &str,
     limit: usize,
@@ -742,7 +745,7 @@ pub(crate) fn read_bounded_tar_member<R: Read + Seek>(
 }
 
 /// Parses one validated ustar header and leaves the reader at member data.
-pub(crate) fn next_tar_header<R: Read>(archive: &mut R) -> Result<Option<TarHeader>, AcquisitionError> {
+pub fn next_tar_header<R: Read>(archive: &mut R) -> Result<Option<TarHeader>, AcquisitionError> {
     let mut header = [0_u8; 512];
     let first = archive.read(&mut header[..1])?;
     if first == 0 {
@@ -804,7 +807,7 @@ pub(crate) fn next_tar_header<R: Read>(archive: &mut R) -> Result<Option<TarHead
     }))
 }
 
-pub(crate) fn tar_octal(bytes: &[u8]) -> Result<u64, AcquisitionError> {
+pub fn tar_octal(bytes: &[u8]) -> Result<u64, AcquisitionError> {
     let value = tar_text(bytes)?;
     let value = value.trim();
     if value.is_empty() || !value.bytes().all(|byte| matches!(byte, b'0'..=b'7')) {
@@ -813,7 +816,7 @@ pub(crate) fn tar_octal(bytes: &[u8]) -> Result<u64, AcquisitionError> {
     u64::from_str_radix(value, 8).map_err(|_| AcquisitionError::InvalidOciResult)
 }
 
-pub(crate) fn read_member_stream<R: Read>(
+pub fn read_member_stream<R: Read>(
     reader: &mut R,
     size: u64,
     mut consume: impl FnMut(&[u8]) -> Result<(), AcquisitionError>,
@@ -830,7 +833,7 @@ pub(crate) fn read_member_stream<R: Read>(
     Ok(())
 }
 
-pub(crate) fn read_archive_exact<R: Read>(reader: &mut R, buffer: &mut [u8]) -> Result<(), AcquisitionError> {
+pub fn read_archive_exact<R: Read>(reader: &mut R, buffer: &mut [u8]) -> Result<(), AcquisitionError> {
     reader.read_exact(buffer).map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof {
             AcquisitionError::InvalidOciResult
@@ -840,12 +843,12 @@ pub(crate) fn read_archive_exact<R: Read>(reader: &mut R, buffer: &mut [u8]) -> 
     })
 }
 
-pub(crate) fn seek_tar_padding<R: Read>(reader: &mut R, size: u64) -> Result<(), AcquisitionError> {
+pub fn seek_tar_padding<R: Read>(reader: &mut R, size: u64) -> Result<(), AcquisitionError> {
     let padding = (512 - size % 512) % 512;
     read_member_stream(reader, padding, |_| Ok(()))
 }
 
-pub(crate) fn copy_reader<R: Read, W: Write>(
+pub fn copy_reader<R: Read, W: Write>(
     source: &mut R,
     destination: &mut W,
     size: u64,
@@ -870,7 +873,7 @@ pub(crate) fn copy_reader<R: Read, W: Write>(
 }
 
 /// Parses a NUL-terminated UTF-8 tar header field.
-pub(crate) fn tar_text(bytes: &[u8]) -> Result<String, AcquisitionError> {
+pub fn tar_text(bytes: &[u8]) -> Result<String, AcquisitionError> {
     let end = bytes
         .iter()
         .position(|byte| *byte == 0)
@@ -958,7 +961,7 @@ pub(crate) fn append_test_tar_entry(archive: &mut Vec<u8>, name: &str, contents:
 }
 
 /// Import resolution for one local archive.
-pub(crate) enum ResolvedImport {
+pub enum ResolvedImport {
     /// The archive's single descriptor is already the expected image manifest.
     Original,
     /// A projected single-manifest archive for the selected host platform.
@@ -972,10 +975,10 @@ pub(crate) enum ResolvedImport {
 
 /// One host-platform image manifest named by an index descriptor.
 #[derive(Debug)]
-pub(crate) struct SelectedPlatformManifest {
-    pub(crate) digest: String,
-    pub(crate) media_type: String,
-    pub(crate) size: u64,
+pub struct SelectedPlatformManifest {
+    pub digest: String,
+    pub media_type: String,
+    pub size: u64,
 }
 
 /// Returns the image-manifest descriptor for one host platform inside an index.
@@ -985,7 +988,7 @@ pub(crate) struct SelectedPlatformManifest {
 /// Returns a named selection error when the platform is missing or repeated, and
 /// [`AcquisitionError::InvalidOciResult`] when the index is malformed. A nested
 /// index is not walked.
-pub(crate) fn select_host_platform_manifest(
+pub fn select_host_platform_manifest(
     index_bytes: &[u8],
     os: &str,
     architecture: &str,
@@ -1109,7 +1112,7 @@ pub(crate) fn select_host_platform_manifest(
 
 
 /// the existing digest or OCI errors for a malformed archive.
-pub(crate) fn resolve_import_archive<R: Read + Seek>(
+pub fn resolve_import_archive<R: Read + Seek>(
     archive: &mut R,
     expected_digest: &str,
 ) -> Result<ResolvedImport, AcquisitionError> {
@@ -1326,7 +1329,7 @@ fn import_metadata(
 }
 
 /// Computes the exact uncompressed projection size before any staging write.
-pub(crate) fn import_projection_size(
+pub fn import_projection_size(
     digest: &str,
     manifest: &[u8],
     descriptor_sizes: &BTreeMap<String, u64>,
@@ -1349,7 +1352,7 @@ pub(crate) fn import_projection_size(
 /// Streams one selected archive directly into the store's already attributed staging file.
 ///
 /// Rechecks referenced bytes while copying so a changed source cannot be published.
-pub(crate) fn write_import_projection<R: Read + Seek>(
+pub fn write_import_projection<R: Read + Seek>(
     source: &mut R,
     output: &mut File,
     digest: &str,
@@ -1400,7 +1403,7 @@ pub(crate) fn write_import_projection<R: Read + Seek>(
 
 
 /// Encodes one deterministic regular-file ustar header.
-pub(crate) fn regular_tar_header(name: &str, contents_len: u64) -> Result<[u8; 512], AcquisitionError> {
+pub(super) fn regular_tar_header(name: &str, contents_len: u64) -> Result<[u8; 512], AcquisitionError> {
     if !name.is_ascii() || name.len() > 100 {
         return Err(AcquisitionError::InvalidOciResult);
     }

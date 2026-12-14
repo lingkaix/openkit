@@ -6,6 +6,9 @@
 //! standing services are adopted before `Running`, and all authority publications pass through
 //! `OwnerControlBridge` to `HostControl::publish` / `HostControl::step` on the owner loop.
 
+// Owner of sandbox worker attempt deadline clocks.
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::os::fd::OwnedFd;
@@ -54,7 +57,7 @@ use crate::observe::Observation;
 /// Only gated publication and non-terminal progress cross this channel.
 /// Zero mid-attempt setters, zero re-queries by ID, zero one-shot hand-overs, zero Epoch forwarding.
 #[allow(dead_code)]
-pub(crate) enum ControlPublicationMsg {
+pub enum ControlPublicationMsg {
     Publish {
         key: AttemptKey,
         proposal: PublicationProposal,
@@ -76,7 +79,7 @@ pub(crate) enum ControlPublicationMsg {
 
 /// Pure, synchronous owner-loop handler for `ControlPublicationMsg` (zero async, zero I/O, zero locks).
 #[allow(dead_code)]
-pub(crate) fn handle_owner_control_msg(
+pub fn handle_owner_control_msg(
     control: &mut HostControl,
     msg: ControlPublicationMsg,
     now: Instant,
@@ -121,20 +124,20 @@ pub(crate) fn handle_owner_control_msg(
 /// Cloneable worker-side channel into `HostControl` on the owner loop (U4).
 #[derive(Clone)]
 #[allow(dead_code)]
-pub(crate) struct OwnerControlBridge {
+pub struct OwnerControlBridge {
     tx: mpsc::UnboundedSender<ControlPublicationMsg>,
 }
 
 #[allow(dead_code)]
 impl OwnerControlBridge {
     /// Creates a new `(bridge, owner_rx)` pair (lock-free; zero shared secret registry).
-    pub(crate) fn channel() -> (Self, mpsc::UnboundedReceiver<ControlPublicationMsg>) {
+    pub fn channel() -> (Self, mpsc::UnboundedReceiver<ControlPublicationMsg>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (Self { tx }, rx)
     }
 
     /// Submits a D7 publication proposal to `HostControl::publish` bounded by `&ExecCtx`.
-    pub(crate) async fn publish(
+    pub async fn publish(
         &self,
         key: AttemptKey,
         proposal: PublicationProposal,
@@ -168,7 +171,7 @@ impl OwnerControlBridge {
     }
 
     /// Submits matching `LatePhysicalEvidence` even after cancel/deadline/Epoch invalidation (Delta 1 D7).
-    pub(crate) async fn publish_late_evidence(
+    pub async fn publish_late_evidence(
         &self,
         key: AttemptKey,
         sandbox_id: String,
@@ -199,7 +202,7 @@ impl OwnerControlBridge {
     }
 
     /// Attaches a standing `WorkerBootstrapMonitor` under the D7 publication gate (D3, D7).
-    pub(crate) async fn attach_standing_bootstrap(
+    pub async fn attach_standing_bootstrap(
         &self,
         key: AttemptKey,
         sandbox_id: String,
@@ -226,7 +229,7 @@ impl OwnerControlBridge {
     }
 
     /// Reports non-terminal progress facts for an active attempt to `HostControl`.
-    pub(crate) fn report_progress(
+    pub(super) fn report_progress(
         &self,
         key: AttemptKey,
         step: Option<String>,
@@ -271,7 +274,7 @@ impl super::file_transfer::ProviderPublisher for OwnerControlBridge {
 /// Immutable per-Epoch backend handles cloned into Sandbox Start/Stop workers (zero mutexes, zero `EpochCoordinator`).
 #[derive(Clone)]
 #[allow(dead_code)]
-pub(crate) struct SandboxWorkerDeps {
+pub struct SandboxWorkerDeps {
     pub physical_epoch: String,
     pub client: NanoHostOpenShellClient,
     pub persistent_volumes: PersistentVolumeStore,
@@ -318,7 +321,7 @@ impl SandboxWorkerDeps {
 
 
 /// Builds `SandboxWorkerDeps` in `workers` from narrow `EpochCoordinator` ports (U10 Ruling 7).
-pub(crate) fn build_sandbox_worker_deps(
+pub fn build_sandbox_worker_deps(
     coordinator: &EpochCoordinator,
     receipts: SharedReceiptStore,
     owner: OwnerControlBridge,
@@ -351,7 +354,7 @@ pub(crate) fn build_sandbox_worker_deps(
 }
 
 /// Starts one content-free local execution span linked to the Epoch's startup span (TRACE-R7).
-pub(crate) fn start_effect_observation(
+pub fn start_effect_observation(
     operation: &'static str,
     startup_context: &SpanContext,
 ) -> Observation {
@@ -364,7 +367,7 @@ pub(crate) fn start_effect_observation(
 }
 
 /// Finishes a local execution span before returning an `AttemptWorkResult` (TRACE-R7).
-pub(crate) fn finish_effect_observation(observation: &mut Observation, outcome: &ExecutorOutcome) {
+pub fn finish_effect_observation(observation: &mut Observation, outcome: &ExecutorOutcome) {
     let returned = !matches!(outcome, ExecutorOutcome::Unknown { .. });
     observation.finish(returned);
 }
@@ -413,7 +416,7 @@ fn abort_outcome(
 }
 
 /// Canonical create command JSON reconstructed from `HostSandboxObjectSpec` for `ReceiptStore`.
-pub(crate) fn canonical_create_input(spec: &HostSandboxObjectSpec) -> Value {
+pub fn canonical_create_input(spec: &HostSandboxObjectSpec) -> Value {
     if let Some(input) = &spec.create_input {
         return input.clone();
     }
@@ -441,7 +444,7 @@ pub(crate) fn canonical_create_input(spec: &HostSandboxObjectSpec) -> Value {
 }
 
 /// Parses bounded non-secret environment variables for Sandbox creation.
-pub(crate) fn parse_sandbox_environment(
+pub fn parse_sandbox_environment(
     value: Option<&Value>,
 ) -> Result<HashMap<String, String>, &'static str> {
     let Some(value) = value else {
@@ -473,7 +476,7 @@ pub(crate) fn parse_sandbox_environment(
 }
 
 /// Parses one Core-owned storage association without admitting host paths.
-pub(crate) fn parse_storage_attachment(
+pub fn parse_storage_attachment(
     value: Option<&Value>,
 ) -> Result<StorageAttachmentRequest, &'static str> {
     let object = value
@@ -542,7 +545,7 @@ pub(crate) fn parse_storage_attachment(
 }
 
 /// Requires every retained mount target to be writable under the admitted policy.
-pub(crate) fn storage_targets_allowed(
+pub fn storage_targets_allowed(
     policy: &SandboxPolicy,
     storage: &StorageAttachmentRequest,
 ) -> bool {
@@ -605,7 +608,7 @@ fn verify_create_input_matches_spec(
 
 /// Projects the exact detached writer observation JSON carried inside an `ExactStop` proof.
 
-pub(crate) fn stopped_writer_projection(
+pub fn stopped_writer_projection(
     storage_ref: &str,
     scope_digest: &str,
     generation: u64,
@@ -731,7 +734,7 @@ struct LiveCreatedSandbox {
 /// Executes one `sandbox.run` attempt via `GuardedMutation`, `&ExecCtx`, `SharedReceiptStore`,
 /// and `OwnerControlBridge` (D1–D8, O2, D11).
 #[allow(dead_code)]
-pub(crate) async fn run_sandbox_start_attempt(
+pub async fn run_sandbox_start_attempt(
     deps: SandboxWorkerDeps,
     grant: AttemptGrant,
     loans: AttemptLoans,
@@ -2347,7 +2350,7 @@ async fn execute_physical_stop_once(
 /// Executes one `sandbox.release` (Stop) attempt via `GuardedMutation`, `&ExecCtx`, `SharedReceiptStore`,
 /// lent `carrier` + `bridge`, and `OwnerControlBridge` (D1–D8, O3, W8).
 #[allow(dead_code)]
-pub(crate) async fn run_sandbox_stop_attempt(
+pub async fn run_sandbox_stop_attempt(
     deps: SandboxWorkerDeps,
     grant: AttemptGrant,
     mut loans: AttemptLoans,

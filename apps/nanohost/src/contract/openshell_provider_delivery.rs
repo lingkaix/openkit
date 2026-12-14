@@ -9,18 +9,18 @@ use sha2::{Digest, Sha256};
 
 /// Private cleanup/projection and comparison facts held only by the live Sandbox owner.
 #[derive(Clone)]
-pub(crate) struct StaticProviderBinding {
-    pub(crate) metadata: Value,
-    pub(crate) profile: ProviderProfile,
-    pub(crate) provider_name: String,
-    pub(crate) deployment: String,
-    pub(crate) workspace: String,
-    pub(crate) grant: String,
-    pub(crate) base_policy: SandboxPolicy,
-    pub(crate) expires_at_ms: Option<i64>,
+pub struct StaticProviderBinding {
+    pub metadata: Value,
+    pub profile: ProviderProfile,
+    pub provider_name: String,
+    pub deployment: String,
+    pub workspace: String,
+    pub grant: String,
+    pub base_policy: SandboxPolicy,
+    pub expires_at_ms: Option<i64>,
     /// Raw-frame deny-list values. Never project these into metadata, effects or Worker input.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) comparison_values: Vec<String>,
+    pub comparison_values: Vec<String>,
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, ProviderRefusal> {
@@ -38,7 +38,7 @@ fn namespace(value: &[u8]) -> String {
 }
 
 /// Validates all Core authority fields before the stock SDK receives an effect.
-pub(crate) fn prepare_static_binding(
+pub fn prepare_static_binding(
     value: &Value,
 ) -> Result<StaticProviderBinding, ProviderRefusal> {
     let invalid = ProviderRefusal::InvalidProjection;
@@ -158,7 +158,7 @@ fn policy_rule_name(provider_name: &str) -> String {
 }
 
 /// Expected policy is derived from Core intent and known projections, never the observed policy.
-pub(crate) fn expected_static_policy(
+pub fn expected_static_policy(
     base: &SandboxPolicy,
     bindings: &[StaticProviderBinding],
 ) -> Result<SandboxPolicy, ProviderRefusal> {
@@ -181,7 +181,7 @@ pub(crate) fn expected_static_policy(
 }
 
 /// Builds only bounded value-free evidence after the complete effective policy has matched.
-pub(crate) fn static_protection_proof(
+pub fn static_protection_proof(
     binding: &StaticProviderBinding,
     policy_digest: &str,
     openshell_release: &str,

@@ -6,6 +6,9 @@
 //! only at the final delivery gate. Non-secret staged files live in `StagedTempDir` and
 //! are removed on the isolated cleanup lane before `AttemptExited`.
 
+// Owner of staged temp-dir/file I/O and per-slot secret buffer locks.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -29,7 +32,7 @@ static STAGED_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Errors returned when accessing a `SecretBuf` or `RevocableView` after zeroing or sealing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SecretBufError {
+pub enum SecretBufError {
     /// The secret was already zeroed (for example by withdrawal, settlement, or drop).
     Zeroed,
     /// The secret was already sealed for final delivery and cannot be read again.
@@ -52,7 +55,7 @@ impl std::error::Error for SecretBufError {}
 /// Control-thread revocation (attempt cancel, object withdrawal, or Epoch close) flips only
 /// an `AtomicBool` — zero mutexes shared with workers, zero syscalls on the control thread.
 #[derive(Clone, Debug)]
-pub(crate) struct MaterialRevocationScope {
+pub struct MaterialRevocationScope {
     epoch_revoked: Arc<AtomicBool>,
     attempt_revoked: Arc<AtomicBool>,
     object_revoked: Arc<AtomicBool>,
@@ -60,7 +63,7 @@ pub(crate) struct MaterialRevocationScope {
 
 impl MaterialRevocationScope {
     /// Creates a scope backed by explicit lock-free atomic flags from Epoch, attempt, and object.
-    pub(crate) fn from_flags(
+    pub fn from_flags(
         epoch_revoked: Arc<AtomicBool>,
         attempt_revoked: Arc<AtomicBool>,
         object_revoked: Arc<AtomicBool>,
@@ -73,7 +76,7 @@ impl MaterialRevocationScope {
     }
 
     /// Creates a standalone unarmed scope (for non-attempt local uses).
-    pub(crate) fn standalone() -> Self {
+    pub fn standalone() -> Self {
         Self {
             epoch_revoked: Arc::new(AtomicBool::new(false)),
             attempt_revoked: Arc::new(AtomicBool::new(false)),
@@ -82,24 +85,24 @@ impl MaterialRevocationScope {
     }
 
     /// Returns true if any transient-governing flag (Epoch, object, or attempt) is revoked.
-    pub(crate) fn is_revoked_transient(&self) -> bool {
+    pub(super) fn is_revoked_transient(&self) -> bool {
         self.epoch_revoked.load(Ordering::SeqCst)
             || self.object_revoked.load(Ordering::SeqCst)
             || self.attempt_revoked.load(Ordering::SeqCst)
     }
 
     /// Returns true if any standing-governing flag (Epoch or object) is revoked.
-    pub(crate) fn is_revoked_standing(&self) -> bool {
+    pub(super) fn is_revoked_standing(&self) -> bool {
         self.epoch_revoked.load(Ordering::SeqCst) || self.object_revoked.load(Ordering::SeqCst)
     }
 
     /// Marks the attempt flag revoked lock-free.
-    pub(crate) fn revoke_attempt(&self) {
+    pub(super) fn revoke_attempt(&self) {
         self.attempt_revoked.store(true, Ordering::SeqCst);
     }
 
     /// Marks the object flag revoked lock-free.
-    pub(crate) fn revoke_object(&self) {
+    pub(super) fn revoke_object(&self) {
         self.object_revoked.store(true, Ordering::SeqCst);
     }
 }
@@ -453,7 +456,7 @@ impl Drop for SecretSlot {
 }
 
 /// Overwrites every byte in `buf` using volatile writes followed by a compiler fence.
-pub(crate) fn scrub_slice(buf: &mut [u8]) {
+pub fn scrub_slice(buf: &mut [u8]) {
     for slot in buf.iter_mut() {
         // SAFETY: `slot` is a valid, aligned, exclusively borrowed mutable reference to a `u8`.
         unsafe {
@@ -469,14 +472,14 @@ fn scrub_vec(buf: &mut Vec<u8>) {
 }
 
 /// Owned secret byte buffer that zeroes synchronously on withdrawal, settlement, or drop (D8).
-pub(crate) struct SecretBuf {
+pub struct SecretBuf {
     slot: WorkerSlotRef,
     disarmed: AtomicBool,
 }
 
 impl SecretBuf {
     /// Creates a new unsealed `SecretBuf` taking ownership of secret bytes.
-    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+    pub fn new(bytes: Vec<u8>) -> Self {
         Self {
             slot: WorkerSlotRef::new(Arc::new(SecretSlot::new(bytes, None))),
             disarmed: AtomicBool::new(false),
@@ -484,7 +487,7 @@ impl SecretBuf {
     }
 
     /// Creates a new unsealed `SecretBuf` bound to a lock-free `MaterialRevocationScope` (U7).
-    pub(crate) fn new_scoped(bytes: Vec<u8>, scope: MaterialRevocationScope) -> Self {
+    pub fn new_scoped(bytes: Vec<u8>, scope: MaterialRevocationScope) -> Self {
         #[cfg(test)]
         super::test_points::hit_material_registration_blocking();
         let slot = Arc::new(SecretSlot::new(bytes, Some(scope)));
@@ -503,53 +506,53 @@ impl SecretBuf {
     }
 
     /// Creates a new unsealed `SecretBuf` taking ownership of a secret `String`.
-    pub(crate) fn from_string(secret: String) -> Self {
+    pub fn from_string(secret: String) -> Self {
         Self::new(secret.into_bytes())
     }
 
     /// Returns true if the buffer is revoked (flag set or zeroed); lock-free.
-    pub(crate) fn is_revoked(&self) -> bool {
+    pub fn is_revoked(&self) -> bool {
         self.slot.is_revoked()
     }
 
     /// Returns true ONLY after physical RAM bytes have been zeroed (never flag-only).
-    pub(crate) fn is_scrubbed(&self) -> bool {
+    pub fn is_scrubbed(&self) -> bool {
         self.slot.is_scrubbed()
     }
 
     /// Physically scrubs bytes on the calling worker task.
-    pub(crate) fn scrub_now(&self) {
+    pub fn scrub_now(&self) {
         self.slot.scrub_blocking();
     }
 
     /// Synchronously zeroes the underlying bytes without waiting for any worker pool.
-    pub(crate) fn zero_now(&self) {
+    pub fn zero_now(&self) {
         self.slot.zero_now();
     }
 
     /// Promotes this buffer from attempt-scoped custody to accepted standing custody (R9 / B6).
     /// Returns `false` if withdrawal or invalidation already zeroed the backing slot.
-    pub(crate) fn promote_to_standing(&self) -> bool {
+    pub(super) fn promote_to_standing(&self) -> bool {
         self.slot.promote_to_standing()
     }
 
     /// Returns whether the buffer has been zeroed.
-    pub(crate) fn is_zeroed(&self) -> bool {
+    pub fn is_zeroed(&self) -> bool {
         self.slot.is_zeroed()
     }
 
     /// Returns whether the buffer has been sealed for final delivery.
-    pub(crate) fn is_sealed(&self) -> bool {
+    pub fn is_sealed(&self) -> bool {
         self.slot.is_sealed()
     }
 
     /// Returns the current unzeroed byte length (0 once zeroed or sealed).
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.slot.len()
     }
 
     /// Returns true if the buffer currently holds zero bytes.
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
@@ -562,7 +565,7 @@ impl SecretBuf {
     }
 
     /// Returns whether the unsealed buffer is valid UTF-8 without exposing or copying bytes (U7).
-    pub(crate) fn is_valid_utf8(&self) -> Result<bool, SecretBufError> {
+    pub fn is_valid_utf8(&self) -> Result<bool, SecretBufError> {
         self.slot
             .with_unsealed_bytes(|bytes| std::str::from_utf8(bytes).is_ok())
     }
@@ -578,19 +581,19 @@ impl SecretBuf {
     ///
     /// The returned `SealedSecret` scrubs its bytes on drop; the source `SecretBuf`
     /// is simultaneously marked sealed and zeroed.
-    pub(crate) fn seal_for_delivery(&self) -> Result<SealedSecret, SecretBufError> {
+    pub fn seal_for_delivery(&self) -> Result<SealedSecret, SecretBufError> {
         self.slot.seal_for_delivery()
     }
 
     /// Returns a synchronous revocation handle for `HostControl` / `SecretRegistry`.
-    pub(crate) fn zero_handle(&self) -> SecretZeroHandle {
+    pub(super) fn zero_handle(&self) -> SecretZeroHandle {
         SecretZeroHandle {
             slot: Arc::clone(self.slot.arc()),
         }
     }
 
     /// Returns a worker-facing `RevocableView` sharing the same zeroable slot.
-    pub(crate) fn revocable_view(&self) -> RevocableView {
+    pub fn revocable_view(&self) -> RevocableView {
         RevocableView {
             slot: self.slot.clone(),
         }
@@ -598,7 +601,7 @@ impl SecretBuf {
 
     /// Transfers custody of the underlying `SecretSlot` into a `(SecretZeroHandle, RevocableView)`
     /// pair without triggering `SecretBuf::drop`'s zeroing and without leaking an `Arc` refcount.
-    pub(crate) fn into_handle_and_view(self) -> (SecretZeroHandle, RevocableView) {
+    pub fn into_handle_and_view(self) -> (SecretZeroHandle, RevocableView) {
         let handle = self.zero_handle();
         let view = self.revocable_view();
         self.disarmed.store(true, Ordering::SeqCst);
@@ -607,7 +610,7 @@ impl SecretBuf {
 
     /// Duplicates an unsealed `SecretBuf` into a second revocable `SecretBuf` inside `staging`
     /// inheriting the SAME lock-free `MaterialRevocationScope` (U7 / SC6).
-    pub(crate) fn try_duplicate_revocable(&self) -> Result<SecretBuf, SecretBufError> {
+    pub fn try_duplicate_revocable(&self) -> Result<SecretBuf, SecretBufError> {
         let scope = self.slot.scope.clone();
         self.slot.with_unsealed_bytes(|b| match scope {
             Some(s) => SecretBuf::new_scoped(b.to_vec(), s),
@@ -616,7 +619,7 @@ impl SecretBuf {
     }
 
     /// Returns an independent observer for witnesses to check wipe status without exposing bytes.
-    pub(crate) fn wipe_observer(&self) -> SecretWipeObserver {
+    pub fn wipe_observer(&self) -> SecretWipeObserver {
         SecretWipeObserver {
             slot: Arc::clone(self.slot.arc()),
         }
@@ -642,28 +645,28 @@ impl fmt::Debug for SecretBuf {
 }
 
 /// Final-delivery secret payload sealed out of a `SecretBuf`; zeroes on drop.
-pub(crate) struct SealedSecret {
+pub struct SealedSecret {
     bytes: Vec<u8>,
 }
 
 impl SealedSecret {
     /// Returns the sealed bytes strictly for final delivery.
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
 
     /// Returns the sealed bytes as UTF-8 strictly for final delivery.
-    pub(crate) fn as_str(&self) -> Result<&str, std::str::Utf8Error> {
+    pub fn as_str(&self) -> Result<&str, std::str::Utf8Error> {
         std::str::from_utf8(&self.bytes)
     }
 
     /// Returns the sealed byte length.
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.bytes.len()
     }
 
     /// Returns true if the sealed payload is empty.
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
 }
@@ -684,23 +687,23 @@ impl fmt::Debug for SealedSecret {
 
 /// Control-side handle that zeroes a registered `SecretBuf` synchronously on withdrawal or settlement.
 #[derive(Clone)]
-pub(crate) struct SecretZeroHandle {
+pub struct SecretZeroHandle {
     slot: Arc<SecretSlot>,
 }
 
 impl SecretZeroHandle {
     /// Immediately scrubs the secret bytes in RAM without waiting for any worker pool.
-    pub(crate) fn zero_now(&self) {
+    pub fn zero_now(&self) {
         self.slot.zero_now();
     }
 
     /// Immediately scrubs the secret bytes unless already promoted to accepted standing custody.
-    pub(crate) fn zero_transient_now(&self) {
+    pub fn zero_transient_now(&self) {
         self.slot.zero_transient_now();
     }
 
     /// Returns true once the underlying secret buffer has been wiped.
-    pub(crate) fn is_zeroed(&self) -> bool {
+    pub fn is_zeroed(&self) -> bool {
         self.slot.is_zeroed()
     }
 }
@@ -715,7 +718,7 @@ impl fmt::Debug for SecretZeroHandle {
 
 /// Worker-side view of a registered `SecretBuf` returned by `register_secret(Key, Buf)`.
 #[derive(Clone)]
-pub(crate) struct RevocableView {
+pub struct RevocableView {
     slot: WorkerSlotRef,
 }
 
@@ -729,18 +732,18 @@ impl RevocableView {
     }
 
     /// Returns whether the unsealed buffer is valid UTF-8 without exposing or copying bytes (U7 / B09).
-    pub(crate) fn is_valid_utf8(&self) -> Result<bool, SecretBufError> {
+    pub fn is_valid_utf8(&self) -> Result<bool, SecretBufError> {
         self.slot
             .with_unsealed_bytes(|bytes| std::str::from_utf8(bytes).is_ok())
     }
 
     /// Returns the unsealed byte length without exposing or copying bytes (U7 / B09).
-    pub(crate) fn byte_len(&self) -> Result<usize, SecretBufError> {
+    pub fn byte_len(&self) -> Result<usize, SecretBufError> {
         self.slot.with_unsealed_bytes(|bytes| bytes.len())
     }
 
     /// Verifies that the unsealed secret is non-empty and matches `expected_digest` (`sha256:...`) (U7 / B09).
-    pub(crate) fn matches_non_empty_sha256(
+    pub fn matches_non_empty_sha256(
         &self,
         expected_digest: &str,
     ) -> Result<bool, SecretBufError> {
@@ -750,13 +753,13 @@ impl RevocableView {
     }
 
     /// Compares unsealed UTF-8 bytes against `expected` without exposing or copying bytes (U7 / B09).
-    pub(crate) fn equals_utf8(&self, expected: &str) -> Result<bool, SecretBufError> {
+    pub fn equals_utf8(&self, expected: &str) -> Result<bool, SecretBufError> {
         self.slot
             .with_unsealed_bytes(|bytes| std::str::from_utf8(bytes) == Ok(expected))
     }
 
     /// Checks whether this unsealed secret occurs as a literal substring inside `haystack` (U7 / B09).
-    pub(crate) fn contains_in_haystack(&self, haystack: &[u8]) -> Result<bool, SecretBufError> {
+    pub fn contains_in_haystack(&self, haystack: &[u8]) -> Result<bool, SecretBufError> {
         self.slot.with_unsealed_bytes(|needle| {
             !needle.is_empty()
                 && needle.len() <= haystack.len()
@@ -769,7 +772,7 @@ impl RevocableView {
     /// Projects a static OpenShell provider instance directly from unsealed UTF-8 inside `staging`
     /// without exposing raw secret slices or generic closure accessors to callers (U7 / B09).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn project_provider_instance(
+    pub fn project_provider_instance(
         &self,
         deployment: &str,
         workspace: &str,
@@ -797,35 +800,35 @@ impl RevocableView {
     }
 
     /// Seals the secret once at the final delivery gate.
-    pub(crate) fn seal_for_delivery(&self) -> Result<SealedSecret, SecretBufError> {
+    pub fn seal_for_delivery(&self) -> Result<SealedSecret, SecretBufError> {
         self.slot.seal_for_delivery()
     }
 
     /// Hands off this attempt's revocable secret slot into a standing-commit `SecretBuf` for
     /// `HostControl` publication after activation proof (H-P5 / R9 / B6). The returned `SecretBuf`
     /// remains attached to the attempt's revocation unit until `HostControl::publish` accepts it.
-    pub(crate) fn take_for_standing_commit(&self) -> Result<SecretBuf, SecretBufError> {
+    pub fn take_for_standing_commit(&self) -> Result<SecretBuf, SecretBufError> {
         SecretSlot::take_for_standing_commit(self.slot.arc())
     }
 
     /// Synchronously zeroes the underlying secret buffer if still in transient attempt custody.
-    pub(crate) fn zero_now(&self) {
+    pub fn zero_now(&self) {
         self.slot.zero_transient_now();
     }
 
     /// Returns true if the secret has been zeroed.
-    pub(crate) fn is_zeroed(&self) -> bool {
+    pub fn is_zeroed(&self) -> bool {
         self.slot.is_zeroed()
     }
 
     /// Returns true if the secret has been sealed.
-    pub(crate) fn is_sealed(&self) -> bool {
+    pub fn is_sealed(&self) -> bool {
         self.slot.is_sealed()
     }
 
     /// Duplicates an unsealed `SecretBuf` into a second revocable `SecretBuf` inside `staging`
     /// inheriting the SAME lock-free `MaterialRevocationScope` (U7 / SC6).
-    pub(crate) fn try_duplicate_revocable(&self) -> Result<SecretBuf, SecretBufError> {
+    pub fn try_duplicate_revocable(&self) -> Result<SecretBuf, SecretBufError> {
         let scope = self.slot.scope.clone();
         self.slot.with_unsealed_bytes(|b| match scope {
             Some(s) => SecretBuf::new_scoped(b.to_vec(), s),
@@ -834,17 +837,17 @@ impl RevocableView {
     }
 
     /// Returns true if revoked via flag or zeroing (lock-free).
-    pub(crate) fn is_revoked(&self) -> bool {
+    pub fn is_revoked(&self) -> bool {
         self.slot.is_revoked()
     }
 
     /// Returns true ONLY after physical RAM bytes have been zeroed.
-    pub(crate) fn is_scrubbed(&self) -> bool {
+    pub fn is_scrubbed(&self) -> bool {
         self.slot.is_scrubbed()
     }
 
     /// Returns an independent wipe observer for witness verification.
-    pub(crate) fn wipe_observer(&self) -> SecretWipeObserver {
+    pub fn wipe_observer(&self) -> SecretWipeObserver {
         SecretWipeObserver {
             slot: Arc::clone(self.slot.arc()),
         }
@@ -852,22 +855,22 @@ impl RevocableView {
 }
 
 /// Transient byte buffer owned by staging that scrubs all bytes on drop (SC6).
-pub(crate) struct ScrubbedBytes(Vec<u8>);
+pub struct ScrubbedBytes(Vec<u8>);
 
 impl ScrubbedBytes {
-    pub(crate) fn with_capacity(capacity: usize) -> Self {
+    pub fn with_capacity(capacity: usize) -> Self {
         Self(Vec::with_capacity(capacity))
     }
 
-    pub(crate) fn extend_from_slice(&mut self, bytes: &[u8]) {
+    pub fn extend_from_slice(&mut self, bytes: &[u8]) {
         self.0.extend_from_slice(bytes);
     }
 
-    pub(crate) fn as_slice(&self) -> &[u8] {
+    pub fn as_slice(&self) -> &[u8] {
         &self.0
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.0.len()
     }
 }
@@ -897,23 +900,23 @@ impl fmt::Debug for RevocableView {
 
 /// Independent observer for checking whether a `SecretBuf` is fully wiped (zeroed and no non-zero bytes).
 #[derive(Clone)]
-pub(crate) struct SecretWipeObserver {
+pub struct SecretWipeObserver {
     slot: Arc<SecretSlot>,
 }
 
 impl SecretWipeObserver {
     /// Returns true iff the buffer has been physically scrubbed (never true for flag-only revoke, U7).
-    pub(crate) fn is_wiped(&self) -> bool {
+    pub fn is_wiped(&self) -> bool {
         self.slot.is_scrubbed() && !self.slot.has_any_nonzero_byte()
     }
 
     /// Returns true if the buffer's lock-free revocation flag is set (reads already fail).
-    pub(crate) fn is_revoked(&self) -> bool {
+    pub fn is_revoked(&self) -> bool {
         self.slot.is_revoked()
     }
 
     /// Returns true if a real controlled read on this slot would currently be denied (12:39Z SUP-ANSWER).
-    pub(crate) fn is_read_denied(&self) -> bool {
+    pub fn is_read_denied(&self) -> bool {
         self.slot.is_revoked() || self.slot.is_sealed()
     }
 
@@ -950,7 +953,7 @@ impl fmt::Debug for SecretWipeObserver {
 /// - Reads and writes fail at once once revoked.
 /// - Physical scrub runs on drop or `scrub_now()` on the owning worker task; `is_scrubbed()`
 ///   becomes true ONLY after bytes are physically overwritten with zeros.
-pub(crate) struct MaterialUnit {
+pub struct MaterialUnit {
     slot: WorkerSlotRef,
     max_bytes: usize,
     disarmed: AtomicBool,
@@ -958,7 +961,7 @@ pub(crate) struct MaterialUnit {
 
 impl MaterialUnit {
     /// Allocates an empty revocable material unit bound to `scope` BEFORE the first byte.
-    pub(crate) fn new(
+    pub fn new(
         scope: MaterialRevocationScope,
         max_bytes: usize,
         #[cfg_attr(not(test), allow(unused_variables))] label: impl Into<String>,
@@ -990,7 +993,7 @@ impl MaterialUnit {
     }
 
     /// Appends one chunk while checking the lock-free revocation flag BEFORE and AFTER copy.
-    pub(crate) fn write_chunk(&self, chunk: &[u8]) -> Result<(), SecretBufError> {
+    pub fn write_chunk(&self, chunk: &[u8]) -> Result<(), SecretBufError> {
         if self.slot.is_revoked() {
             self.slot.scrub_blocking();
             return Err(SecretBufError::Zeroed);
@@ -1024,29 +1027,29 @@ impl MaterialUnit {
     }
 
     /// Returns true if this unit is logically revoked (lock-free).
-    pub(crate) fn is_revoked(&self) -> bool {
+    pub fn is_revoked(&self) -> bool {
         self.slot.is_revoked()
     }
 
     /// Returns true ONLY after physical RAM bytes have been scrubbed.
-    pub(crate) fn is_scrubbed(&self) -> bool {
+    pub fn is_scrubbed(&self) -> bool {
         self.slot.is_scrubbed()
     }
 
     /// Returns an independent observer for wipe/revocation status.
-    pub(crate) fn wipe_observer(&self) -> SecretWipeObserver {
+    pub fn wipe_observer(&self) -> SecretWipeObserver {
         SecretWipeObserver {
             slot: Arc::clone(self.slot.arc()),
         }
     }
 
     /// Physically scrubs this unit's RAM bytes on the owning worker task.
-    pub(crate) fn scrub_now(&self) {
+    pub fn scrub_now(&self) {
         self.slot.scrub_blocking();
     }
 
     /// Transfers this populated unit into a `SecretBuf` sharing the SAME `SecretSlot` (zero copy).
-    pub(crate) fn into_secret_buf(self) -> Result<SecretBuf, SecretBufError> {
+    pub fn into_secret_buf(self) -> Result<SecretBuf, SecretBufError> {
         if self.slot.is_revoked() {
             self.slot.scrub_blocking();
             return Err(SecretBufError::Zeroed);
@@ -1069,27 +1072,27 @@ impl Drop for MaterialUnit {
 
 /// Independent observer for checking whether a `StagedTempDir` has been cleaned off-loop.
 #[derive(Clone, Debug)]
-pub(crate) struct StagedDirCleanupObserver {
+pub struct StagedDirCleanupObserver {
     cleaned: Arc<AtomicBool>,
 }
 
 impl StagedDirCleanupObserver {
     /// Returns true once `StagedTempDir::remove_now()` has succeeded.
-    pub(crate) fn is_cleaned(&self) -> bool {
+    pub fn is_cleaned(&self) -> bool {
         self.cleaned.load(Ordering::SeqCst)
     }
 }
 
 /// Non-secret disk staging directory removed on the isolated cleanup lane before `AttemptExited` (D8).
 #[derive(Debug)]
-pub(crate) struct StagedTempDir {
+pub struct StagedTempDir {
     path: PathBuf,
     cleaned: Arc<AtomicBool>,
 }
 
 impl StagedTempDir {
     /// Creates a new owner-private (`0o700`) staging directory under `parent`.
-    pub(crate) fn create(parent: &Path, prefix: &str) -> io::Result<Self> {
+    pub fn create(parent: &Path, prefix: &str) -> io::Result<Self> {
         fs::create_dir_all(parent)?;
         let seq = STAGED_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
@@ -1107,7 +1110,7 @@ impl StagedTempDir {
     }
 
     /// Wraps an already-created staging directory path for tracked cleanup.
-    pub(crate) fn from_existing(path: PathBuf) -> Self {
+    pub(super) fn from_existing(path: PathBuf) -> Self {
         Self {
             path,
             cleaned: Arc::new(AtomicBool::new(false)),
@@ -1115,19 +1118,19 @@ impl StagedTempDir {
     }
 
     /// Returns the root path of the staging directory.
-    pub(crate) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.path
     }
 
     /// Returns an independent observer for off-loop cleanup completion.
-    pub(crate) fn cleanup_observer(&self) -> StagedDirCleanupObserver {
+    pub fn cleanup_observer(&self) -> StagedDirCleanupObserver {
         StagedDirCleanupObserver {
             cleaned: Arc::clone(&self.cleaned),
         }
     }
 
     /// Writes a non-secret file inside the staging directory with `0o600` permissions.
-    pub(crate) fn stage_file(&self, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    pub fn stage_file(&self, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
         if self.is_cleaned() {
             return Err(io::Error::other("staged temp dir has already been cleaned"));
         }
@@ -1153,7 +1156,7 @@ impl StagedTempDir {
     ///
     /// The `StagedTempDir` itself remains live until removed via `remove_now()` or
     /// handed to `AttemptRuntime::cleanup` off-loop.
-    pub(crate) fn publish_file(&self, name: &str, destination: &Path) -> io::Result<()> {
+    pub(super) fn publish_file(&self, name: &str, destination: &Path) -> io::Result<()> {
         if self.is_cleaned() {
             return Err(io::Error::other("staged temp dir has already been cleaned"));
         }
@@ -1167,7 +1170,7 @@ impl StagedTempDir {
     }
 
     /// Removes the staging directory recursively; idempotent if already removed.
-    pub(crate) fn remove_now(&self) -> io::Result<()> {
+    pub fn remove_now(&self) -> io::Result<()> {
         if self.cleaned.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
@@ -1182,7 +1185,7 @@ impl StagedTempDir {
     }
 
     /// Returns true once `remove_now()` has succeeded.
-    pub(crate) fn is_cleaned(&self) -> bool {
+    pub fn is_cleaned(&self) -> bool {
         self.cleaned.load(Ordering::SeqCst)
     }
 }
@@ -1195,7 +1198,7 @@ impl Drop for StagedTempDir {
 
 /// A private partial file. Drop removes its complete request directory on every exit,
 /// and scrubs/truncates any unsealed anonymous memory stage before closing its descriptor.
-pub(crate) struct FileStage {
+pub struct FileStage {
     file: File,
     directory: Option<PathBuf>,
     length: u64,
@@ -1207,7 +1210,7 @@ pub(crate) struct FileStage {
 
 impl FileStage {
     /// Reserves worst-case overlap before the first body write, on the supplied local disk.
-    pub(crate) fn create(root: &Path, maximum: u64, overlap: u64) -> io::Result<Self> {
+    pub fn create(root: &Path, maximum: u64, overlap: u64) -> io::Result<Self> {
         let mut parent = PathBuf::new();
         for component in root.components() {
             parent.push(component);
@@ -1274,7 +1277,7 @@ impl FileStage {
 
     /// Stages credential carriage only in a sealed anonymous memory inode.
     /// No disk reservation or pathname is created for this private branch.
-    pub(crate) fn create_memory(maximum: u64) -> io::Result<Self> {
+    pub fn create_memory(maximum: u64) -> io::Result<Self> {
         if maximum > EVIDENCE_BYTES {
             return Err(file_stage_invalid());
         }
@@ -1299,7 +1302,7 @@ impl FileStage {
     }
 
     /// Verifies a complete source before a helper or a retained result can use it.
-    pub(crate) fn complete(mut self, expected: Option<(u64, &str)>) -> io::Result<VerifiedFile> {
+    pub fn complete(mut self, expected: Option<(u64, &str)>) -> io::Result<VerifiedFile> {
         self.file.sync_all()?;
         if let Some(directory) = &self.directory {
             require_file_stage_capacity(
@@ -1341,12 +1344,12 @@ impl FileStage {
     }
 
     /// Returns actual bytes, used to refuse nonempty optional absence or helper refusal.
-    pub(crate) fn length(&self) -> u64 {
+    pub fn length(&self) -> u64 {
         self.length
     }
 
     /// Verifies a complete source while deferring anonymous memory seals until delivery gate entry.
-    pub(crate) fn complete_unsealed(
+    pub fn complete_unsealed(
         mut self,
         expected: Option<(u64, &str)>,
     ) -> io::Result<VerifiedFile> {
@@ -1437,7 +1440,7 @@ enum VerifiedBacking {
 }
 
 /// Complete exact body retained on disk, sealed memfd, or lock-free revocable RAM `SecretBuf`.
-pub(crate) struct VerifiedFile {
+pub struct VerifiedFile {
     backing: VerifiedBacking,
     digest: String,
     revoked: Arc<AtomicBool>,
@@ -1445,7 +1448,7 @@ pub(crate) struct VerifiedFile {
 
 impl VerifiedFile {
     /// Wraps a verified lock-free revocable `SecretBuf` streamed directly from H2 chunks (U7).
-    pub(crate) fn from_secret(secret: SecretBuf, digest: String, length: u64) -> Self {
+    pub fn from_secret(secret: SecretBuf, digest: String, length: u64) -> Self {
         #[cfg(test)]
         {
             secret.slot.complete_length.store(length, Ordering::SeqCst);
@@ -1459,7 +1462,7 @@ impl VerifiedFile {
     }
 
     /// Consumes this `VerifiedFile` and returns its live `SecretBuf` if backed by RAM material (U7).
-    pub(crate) fn into_secret_buf(self) -> Result<SecretBuf, Self> {
+    pub fn into_secret_buf(self) -> Result<SecretBuf, Self> {
         match self.backing {
             VerifiedBacking::Secret { secret, .. } => Ok(secret),
             VerifiedBacking::File(_) => Err(self),
@@ -1475,7 +1478,7 @@ impl VerifiedFile {
     }
 
     /// Reopens and rehashes the same single-link regular file before each delivery attempt.
-    pub(crate) fn reader(&self) -> io::Result<File> {
+    pub fn reader(&self) -> io::Result<File> {
         if self.revoked.load(Ordering::SeqCst) {
             return Err(file_stage_invalid());
         }
@@ -1528,7 +1531,7 @@ impl VerifiedFile {
     }
 
     /// Actual immutable body size.
-    pub(crate) fn length(&self) -> u64 {
+    pub fn length(&self) -> u64 {
         match &self.backing {
             VerifiedBacking::File(stage) => stage.length,
             VerifiedBacking::Secret { length, .. } => *length,
@@ -1536,12 +1539,12 @@ impl VerifiedFile {
     }
 
     /// Digest of the exact body, independent of transfer framing.
-    pub(crate) fn digest(&self) -> &str {
+    pub fn digest(&self) -> &str {
         &self.digest
     }
 
     /// Applies immutable seals to an unsealed anonymous memory inode immediately before delivery.
-    pub(crate) fn seal_for_delivery(&mut self) -> io::Result<()> {
+    pub fn seal_for_delivery(&mut self) -> io::Result<()> {
         if self.revoked.load(Ordering::SeqCst) {
             return Err(file_stage_invalid());
         }
@@ -1570,7 +1573,7 @@ impl VerifiedFile {
 }
 
 /// One completely admitted source entry for the existing reference import.
-pub(crate) enum ImportEntry {
+pub enum ImportEntry {
     /// Exact verified bytes and the normalized executable fact.
     File {
         /// Only worker-supply files may be executable.

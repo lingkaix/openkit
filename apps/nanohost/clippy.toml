@@ -1,0 +1,53 @@
+# U10 Ruling 5 facility bans for NanoHost (enforced via #![deny(clippy::disallowed_methods, clippy::disallowed_types)]).
+# Every production allow site is audited by scripts/check-host-exec.mjs --strict (MG3):
+# - Process, task, and thread spawning: per-function allow ONLY on the named owner functions.
+# - FS writes, net connects/binds, locks, and clocks: per-file allow ONLY on the named owner files.
+
+disallowed-methods = [
+    # Process spawning (owner: exec_core::exec_ctx::command_pgid, exec_core::credential_slots::spawn_slot_child, epoch_runtime::epoch_coordinator::{gateway_cert_command,spawn_member})
+    { path = "std::process::Command::new", reason = "Use exec_core::command_pgid or an approved owner process factory" },
+    { path = "tokio::process::Command::new", reason = "Use exec_core::command_pgid or an approved owner process factory" },
+
+    # Task & thread spawning (owner: exec_core::attempt_runtime, exec_core::exec_ctx::spawn_epoch_thread)
+    { path = "tokio::spawn", reason = "Route all task spawning through exec_core::attempt_runtime" },
+    { path = "tokio::task::spawn", reason = "Route all task spawning through exec_core::attempt_runtime" },
+    { path = "tokio::task::spawn_blocking", reason = "Route all blocking work through exec_core::attempt_runtime" },
+    { path = "tokio::task::block_in_place", reason = "Route startup block_in_place through exec_core::run_startup_block_in_place" },
+    { path = "std::thread::spawn", reason = "Route OS thread spawning through exec_core::spawn_epoch_thread or attempt_runtime" },
+    { path = "std::thread::Builder::spawn", reason = "Route OS thread spawning through exec_core::spawn_epoch_thread or attempt_runtime" },
+
+    # Clocks (owner: exec_core::exec_ctx::Clock and approved runtime/boundary files; forbidden in kernel/host_control/driver)
+    { path = "std::time::Instant::now", reason = "Accept clock/deadline via exec_core::ExecCtx or approved boundary owner" },
+    { path = "std::time::SystemTime::now", reason = "Use approved boundary clock owner" },
+    { path = "tokio::time::Instant::now", reason = "Accept clock/deadline via exec_core::ExecCtx or approved boundary owner" },
+
+    # Filesystem writes (owner: receipt_store, credential_slots, staging, durable_store, epoch_runtime owners, live_inspection, worker git/image leaves)
+    { path = "std::fs::write", reason = "Filesystem writes belong to their storage/staging owner module" },
+    { path = "std::fs::File::create", reason = "Filesystem writes belong to their storage/staging owner module" },
+    { path = "std::fs::OpenOptions::open", reason = "Filesystem opens/writes belong to their storage/staging owner module" },
+    { path = "std::fs::remove_file", reason = "Filesystem removals belong to their storage/staging owner module" },
+    { path = "std::fs::remove_dir_all", reason = "Filesystem removals belong to their storage/staging owner module" },
+    { path = "std::fs::rename", reason = "Filesystem renames belong to their storage/staging owner module" },
+    { path = "std::fs::create_dir_all", reason = "Filesystem directory creation belongs to its storage/staging owner module" },
+    { path = "tokio::fs::write", reason = "Filesystem writes belong to their storage/staging owner module" },
+    { path = "tokio::fs::File::create", reason = "Filesystem writes belong to their storage/staging owner module" },
+    { path = "tokio::fs::OpenOptions::open", reason = "Filesystem opens/writes belong to their storage/staging owner module" },
+    { path = "tokio::fs::remove_file", reason = "Filesystem removals belong to their storage/staging owner module" },
+    { path = "tokio::fs::remove_dir_all", reason = "Filesystem removals belong to their storage/staging owner module" },
+    { path = "tokio::fs::rename", reason = "Filesystem renames belong to their storage/staging owner module" },
+    { path = "tokio::fs::create_dir_all", reason = "Filesystem directory creation belongs to its storage/staging owner module" },
+
+    # Network connects/binds (owner: session::nanocore_session, epoch_runtime::{docker_ingress,sandbox_bridge,openshell_client,epoch_coordinator}, observe::live_inspection)
+    { path = "tokio::net::TcpStream::connect", reason = "Network connects belong to session or epoch_runtime transport owners" },
+    { path = "tokio::net::TcpListener::bind", reason = "Network binds belong to epoch_runtime or observe transport owners" },
+    { path = "tokio::net::UnixStream::connect", reason = "UNIX socket connects belong to epoch_runtime or observe transport owners" },
+    { path = "tokio::net::UnixListener::bind", reason = "UNIX socket binds belong to epoch_runtime or observe transport owners" },
+]
+
+disallowed-types = [
+    # Locks (forbidden in exec_core::{kernel,host_control,driver} and unapproved modules)
+    { path = "std::sync::Mutex", reason = "Locks are restricted to approved stateful owners and forbidden in pure control" },
+    { path = "std::sync::RwLock", reason = "Locks are restricted to approved stateful owners and forbidden in pure control" },
+    { path = "tokio::sync::Mutex", reason = "Async locks are restricted to approved stateful owners and forbidden in pure control" },
+    { path = "tokio::sync::RwLock", reason = "Async locks are restricted to approved stateful owners and forbidden in pure control" },
+]

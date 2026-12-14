@@ -1,5 +1,8 @@
 //! Outside observations for exact same-Epoch Sandbox stop.
 
+// Owner of cgroup freeze/kill writes and stop verification clocks.
+#![allow(clippy::disallowed_methods)]
+
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -31,7 +34,7 @@ fn stop_verifier_key() -> &'static crate::exec_core::StopVerifierMintKey {
 }
 
 /// Fixed production systemd cgroup parent selected by the private daemon.
-pub(crate) struct StopContainers {
+pub struct StopContainers {
     client: reqwest::Client,
     ids: BTreeSet<String>,
     groups: BTreeSet<PathBuf>,
@@ -46,7 +49,7 @@ impl StopContainers {
     /// Decides once inside the `stop_verifier` inner ring: refuses cross-Epoch requests,
     /// non-detached/attached writers, missing or mismatched `attachmentGeneration`,
     /// mismatched `storageRef`/`scopeDigest`/`layoutDigest`, and unexpected observation keys.
-    pub(crate) fn mint_exact_stop_proof(
+    pub fn mint_exact_stop_proof(
         spec: &crate::contract::HostSandboxObjectSpec,
         observing_physical_epoch: &str,
         writer_observation: serde_json::Value,
@@ -106,7 +109,7 @@ impl StopContainers {
     }
 
     /// Unions the private daemon census with IDs observed at the ingress before it closed.
-    pub(crate) async fn observe(
+    pub async fn observe(
         socket: &Path,
         name: &str,
         native_id: Option<&str>,
@@ -263,7 +266,7 @@ impl StopContainers {
 
     /// Freezes every extant original group and observes frozen state before source withdrawal,
     /// checking `ExecCtx` before each cgroup control write and during wait (D5, A3).
-    pub(crate) fn freeze_with_ctx(&self, ctx: &crate::exec_core::ExecCtx) -> Result<(), &'static str> {
+    pub fn freeze_with_ctx(&self, ctx: &crate::exec_core::ExecCtx) -> Result<(), &'static str> {
         for group in &self.groups {
             ctx.check()
                 .map_err(|_| "Sandbox cgroup freeze aborted before control write")?;
@@ -279,7 +282,7 @@ impl StopContainers {
 
     /// Joins the original tasks and clears the freezer, checking `ExecCtx` before each control write (D5, A3).
     #[allow(dead_code)]
-    pub(crate) fn kill_join_with_ctx(
+    pub fn kill_join_with_ctx(
         &self,
         ctx: &crate::exec_core::ExecCtx,
     ) -> Result<(), &'static str> {
@@ -363,7 +366,7 @@ impl StopContainers {
 
     /// Removes exact stopped daemon records and proves absence under an attempt `ExecCtx`.
     #[allow(dead_code)]
-    pub(crate) async fn remove_and_prove_with_ctx(
+    pub async fn remove_and_prove_with_ctx(
         &self,
         ctx: &crate::exec_core::ExecCtx,
     ) -> Result<(), Cow<'static, str>> {
@@ -469,7 +472,7 @@ impl StopContainers {
     }
 
     /// Rechecks independently observable facts without mutating a stopped or foreign resident.
-    pub(crate) async fn prove_absent(&self) -> Result<(), &'static str> {
+    pub async fn prove_absent(&self) -> Result<(), &'static str> {
         if !self.inventory().await?.is_empty() {
             return Err("Sandbox containers remain");
         }

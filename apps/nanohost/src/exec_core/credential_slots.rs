@@ -13,7 +13,8 @@
 //! `select_usable_credential` is called from the NanoHost session loop. Write
 //! helpers remain available to that owner and to tests.
 
-#![allow(dead_code)]
+// Owner of credential slot file materialization and atomic slot replacement.
+#![allow(clippy::disallowed_methods)]
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -67,7 +68,7 @@ pub enum SelectedCredential {
 
 /// Result of runtime credential selection at connection time using `SecretBuf` custody (D8).
 #[derive(Debug)]
-pub(crate) enum SelectedSecretCredential {
+pub enum SelectedSecretCredential {
     /// Exactly one usable slot's material; secret stays in `SecretBuf` until final delivery.
     Usable {
         slot: CredentialSlot,
@@ -117,7 +118,7 @@ struct UsableSlotMaterial {
 /// Reads both declared slots and returns only the usable higher-generation
 /// credential inside `SecretBuf` (D8). Unselected or mismatched slot secrets are
 /// synchronously zeroed on drop.
-pub(crate) fn select_usable_credential_secret(
+pub fn select_usable_credential_secret(
     paths: &SlotPairPaths,
     context: &CredentialSelectionContext,
 ) -> SelectedSecretCredential {
@@ -390,7 +391,7 @@ impl std::error::Error for SlotWriteError {}
 
 /// Material written once into a named execution-host credential slot under `SecretBuf` custody (D8).
 #[derive(Debug)]
-pub(crate) struct SlotSecretWriteMaterial {
+pub struct SlotSecretWriteMaterial {
     /// Durable Token id recorded in companion metadata.
     pub token_id: String,
     /// Issuance generation recorded in companion metadata.
@@ -410,7 +411,7 @@ pub(crate) struct SlotSecretWriteMaterial {
 /// `SecretBuf` and dropping `SealedSecret` immediately after writing), and schedules each
 /// `StagedTempDir` on `cleanup_handle` off-loop when running inside an attempt (or removes
 /// them synchronously when `cleanup_handle` is `None`).
-pub(crate) fn write_credential_slot_secret(
+pub fn write_credential_slot_secret(
     paths: &SlotPairPaths,
     slot: CredentialSlot,
     material: SlotSecretWriteMaterial,

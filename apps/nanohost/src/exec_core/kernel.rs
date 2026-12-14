@@ -16,7 +16,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Canonical `phase == "failed"` cause emitted by `T24` (`queued -> failed` on deadline expiry).
-pub(crate) const T24_DEADLINE_BEFORE_START_CAUSE: &str = "deadline_exceeded_before_start";
+pub(super) const T24_DEADLINE_BEFORE_START_CAUSE: &str = "deadline_exceeded_before_start";
 
 /// Pure read-only lookup abstraction used by `HostKernel` to check already-settled Stop receipts
 /// without depending on `receipt_store` (U10 R5: `exec_core::kernel` uses only `crate::contract`).
@@ -50,7 +50,7 @@ impl SettledStopLookup for EmptySettledStopLookup {
 /// Private fields, `!Clone`, `!Copy`, `!Default`, `!Deserialize`. Only the Stop verifier holding
 /// this key (or `exec_core`'s own settled-Stop receipt verifier) may mint an `ExactStopProof`.
 #[derive(Debug)]
-pub(crate) struct StopVerifierMintKey {
+pub struct StopVerifierMintKey {
     _sealed: (),
 }
 
@@ -60,6 +60,11 @@ impl StopVerifierMintKey {
     }
 }
 
+/// Hands one non-forgeable `StopVerifierMintKey` from `exec_core` to `epoch_runtime::stop_verifier` (U3 / U10 R5).
+pub const fn init_stop_verifier_key() -> StopVerifierMintKey {
+    StopVerifierMintKey::new()
+}
+
 /// Verified physical `ExactStop` absence proof for Sandbox T20 release (U3 / U10 R5).
 ///
 /// Carries private fields with no `Default`, `Deserialize`, or `From<HostObjectAbsenceProof>`,
@@ -67,13 +72,13 @@ impl StopVerifierMintKey {
 /// `ExecutorOutcome::Absent` or `AttemptProof::PhysicalAbsence` at compile time (A06).
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(transparent)]
-pub(crate) struct ExactStopProof {
+pub struct ExactStopProof {
     inner: HostObjectAbsenceProof,
 }
 
 impl ExactStopProof {
     /// Mints an `ExactStopProof` using the `StopVerifierMintKey` held by `epoch_runtime::stop_verifier`.
-    pub(crate) fn mint(
+    pub fn mint(
         _key: &StopVerifierMintKey,
         proof: HostObjectAbsenceProof,
     ) -> Result<Self, &'static str> {
@@ -92,7 +97,7 @@ impl ExactStopProof {
     }
 
     /// Read-only view of the underlying wire `HostObjectAbsenceProof::ExactStop`.
-    pub(crate) fn as_wire_proof(&self) -> &HostObjectAbsenceProof {
+    pub fn as_wire_proof(&self) -> &HostObjectAbsenceProof {
         &self.inner
     }
 
@@ -113,7 +118,7 @@ impl ExactStopProof {
 
 /// Outcome reported by an off-loop executor when an object finishes or releases.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum ExecutorOutcome {
+pub enum ExecutorOutcome {
     Succeeded {
         result: Value,
     },

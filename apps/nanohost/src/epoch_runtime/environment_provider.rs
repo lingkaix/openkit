@@ -60,7 +60,7 @@ pub(crate) enum KeepAbsent<'a, B> {
 /// The immediate outcome of a keep-absent order. Only the owner of the stop
 /// unit can settle physical absence and authorize release.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Absent {
+pub enum Absent {
     #[cfg(test)]
     CarrierClosed,
     /// Gateway NotFound for the original address. Retain the claim until the
@@ -70,7 +70,7 @@ pub(crate) enum Absent {
 
 /// The absence declaration from the Environment Provider Contract.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum AbsenceProof {
+pub enum AbsenceProof {
     /// Stock inventory cannot join every accepted effect, so release waits for epoch renewal.
     EpochRenewalOnly,
 }
@@ -79,14 +79,14 @@ pub(crate) enum AbsenceProof {
 /// needs a predecessor-end witness separately to use a fresh empty inventory.
 #[derive(Debug)]
 #[allow(dead_code)]
-pub(crate) struct ProviderInventory<S> {
+pub struct ProviderInventory<S> {
     pub observed: Vec<S>,
     pub absence: AbsenceProof,
 }
 
 /// Environment Provider Contract operations on the provider's current epoch.
 /// The outer session retains admission and owns rejection of stale authority.
-pub(crate) trait EnvironmentProvider {
+pub trait EnvironmentProvider {
     #[cfg(test)]
     type Template;
     #[cfg(test)]

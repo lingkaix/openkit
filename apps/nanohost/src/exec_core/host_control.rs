@@ -36,7 +36,7 @@ use crate::contract::{
 
 /// Monotonic Host physical Epoch health latch owned by `HostControl` (D1, I8).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum EpochHealth {
+pub enum EpochHealth {
     Healthy,
     Invalidated { reason: String },
 }
@@ -44,7 +44,7 @@ pub(crate) enum EpochHealth {
 /// Immutable snapshot of one tracked Sandbox for off-loop readiness census (O1, D1, H-P2).
 #[derive(Clone)]
 #[allow(dead_code)]
-pub(crate) struct ReadinessSandboxSnapshot {
+pub struct ReadinessSandboxSnapshot {
     pub object_id: String,
     pub incarnation_id: String,
     pub sandbox_id: String,
@@ -921,7 +921,7 @@ mod target_table {
 use target_table::TargetTable;
 
 /// Proposal submitted by an attempt to `HostControl::publish` (D7, Delta 1).
-pub(crate) enum PublicationProposal {
+pub enum PublicationProposal {
     /// New in-memory provider material; gated by full D7 publication check.
     NewProviderMaterial {
         sandbox_id: String,
@@ -956,14 +956,14 @@ pub(crate) enum PublicationProposal {
 
 /// Result of `HostControl::publish(Key, Proposal)` (Delta 1).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PublicationDecision {
+pub enum PublicationDecision {
     Accepted,
     Revoked(PublicationRefusal),
 }
 
 /// Exact reason a D7 publication gate rejected a proposal.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PublicationRefusal {
+pub enum PublicationRefusal {
     EpochInvalidated,
     ObjectNotFound,
     AttemptMismatch,
@@ -973,7 +973,7 @@ pub(crate) enum PublicationRefusal {
 }
 
 /// Pure input events delivered to `HostControl::step(event, now)` (D1, D11, O1).
-pub(crate) enum ControlEvent {
+pub enum ControlEvent {
     SessionConnected {
         physical_epoch: String,
         connection_generation: u64,
@@ -1022,7 +1022,7 @@ pub(crate) enum ControlEvent {
 }
 
 /// Pure commands returned by `HostControl::step(event, now)` for the imperative shell (D1, O3).
-pub(crate) enum ControlAction {
+pub enum ControlAction {
     SendExchange,
     SpawnAttempt {
         grant: AttemptGrant,
@@ -1061,7 +1061,7 @@ struct ObjectControlMeta {
 
 /// Sole control-plane owner uniting `HostKernel`, standing Sandbox facts, provider material,
 /// lock-free per-object revocation flags, and the driver-owned receipt index (U1..U8).
-pub(crate) struct HostControl {
+pub struct HostControl {
     kernel: HostKernel,
     next_attempt_id: u64,
     targets: TargetTable,
@@ -1083,7 +1083,7 @@ pub(crate) struct HostControl {
 
 impl HostControl {
     /// Creates a new `HostControl` owner with `configured_slots` Sandbox capacity.
-    pub(crate) fn new(
+    pub fn new(
         configured_slots: usize,
         clock: Arc<dyn Clock>,
         epoch_cancel: EpochCancelToken,
@@ -1097,7 +1097,7 @@ impl HostControl {
     }
 
     /// Creates a `HostControl` owner initialized with the driver-owned `ReceiptIndexSnapshot` (U8).
-    pub(crate) fn with_receipt_index(
+    pub fn with_receipt_index(
         configured_slots: usize,
         clock: Arc<dyn Clock>,
         epoch_cancel: EpochCancelToken,
@@ -1128,7 +1128,7 @@ impl HostControl {
 
     /// Replaces the driver-owned immutable receipt index snapshot from the writer channel (U8).
     /// Zero locks shared with workers or the receipt writer.
-    pub(crate) fn update_receipt_index(&mut self, snapshot: Arc<ReceiptIndexSnapshot>) {
+    pub fn update_receipt_index(&mut self, snapshot: Arc<ReceiptIndexSnapshot>) {
         if snapshot.version() >= self.driver_index.version() {
             self.driver_index = snapshot;
         }
@@ -1136,7 +1136,7 @@ impl HostControl {
 
     /// Closes the single Epoch owner atomically (U6): closes permits, revokes all Epoch material,
     /// records the first cause, and wakes the monitor before returning `EpochInvalidated`.
-    pub(crate) fn close_epoch(&mut self, reason: impl Into<String>) -> Vec<ControlAction> {
+    pub fn close_epoch(&mut self, reason: impl Into<String>) -> Vec<ControlAction> {
         let reason = reason.into();
         self.epoch_cancel.invalidate(reason.clone());
         let first_reason = self.epoch_cancel.reason().unwrap_or(reason);
@@ -1170,7 +1170,7 @@ impl HostControl {
     }
 
     /// Purely computes the admission `OwnerBudget = min(class_cap, spec_user_limit, core_owner_remaining)` (D5).
-    pub(crate) fn compute_admission_budget(
+    pub(super) fn compute_admission_budget(
         kind: HostObjectKind,
         spec: &Value,
         core_owner_remaining_ms: Option<u64>,
@@ -1197,7 +1197,7 @@ impl HostControl {
     /// Checks the D7 publication gate for new in-memory authority (B3, H-P1):
     /// Epoch healthy, object exists in kernel, matching active attempt, not cancelling,
     /// `want == Run`, `now < deadline`.
-    pub(crate) fn check_publication_gate(
+    pub fn check_publication_gate(
         &self,
         key: &AttemptKey,
         now: Instant,
@@ -1235,7 +1235,7 @@ impl HostControl {
     /// New authority (`NewProviderMaterial`, `NewSandboxFacts`, `AdoptStandingService`) requires
     /// `check_publication_gate`. Matching `LatePhysicalEvidence` is always accepted for the exact
     /// attempt without reopening new authority access (Delta 1 D7).
-    pub(crate) fn publish(
+    pub fn publish(
         &mut self,
         key: AttemptKey,
         proposal: PublicationProposal,
@@ -1331,7 +1331,7 @@ impl HostControl {
 
     /// Handles spawn failure by consuming the original unstarted `(AttemptGrant, AttemptLoans)`
     /// returned by `AttemptRuntime::spawn` (U4 / D02: checks full `AttemptKey` before any mutation).
-    pub(crate) fn handle_spawn_failure(
+    pub fn handle_spawn_failure(
         &mut self,
         grant: AttemptGrant,
         loans: AttemptLoans,
@@ -1374,7 +1374,7 @@ impl HostControl {
     }
 
     /// Pure single-step state machine transition (`step(Event, Now) -> Actions`) (D1 / EP1).
-    pub(crate) fn step(&mut self, event: ControlEvent, now: Instant) -> Vec<ControlAction> {
+    pub fn step(&mut self, event: ControlEvent, now: Instant) -> Vec<ControlAction> {
         let now_ms = self.clock_ms_for(now);
         let mut actions = Vec::new();
 
@@ -1644,7 +1644,7 @@ impl HostControl {
 
     /// Expires any `queued` (`want == Run`, never started) object whose admission deadline has
     /// elapsed (`T24`, Delta 1 D12). Single authority lives in `HostKernel`.
-    pub(crate) fn expire_queued_deadlines(&mut self, now: Instant) -> usize {
+    pub(super) fn expire_queued_deadlines(&mut self, now: Instant) -> usize {
         self.kernel.expire_queued_deadlines(self.clock_ms_for(now))
     }
 
@@ -1895,12 +1895,12 @@ impl HostControl {
     }
 
     /// Returns the latched Epoch health.
-    pub(crate) fn epoch_health(&self) -> &EpochHealth {
+    pub fn epoch_health(&self) -> &EpochHealth {
         &self.epoch_health
     }
 
     /// Returns true iff the Epoch has not been invalidated.
-    pub(crate) fn is_epoch_healthy(&self) -> bool {
+    pub fn is_epoch_healthy(&self) -> bool {
         matches!(self.epoch_health, EpochHealth::Healthy) && !self.epoch_cancel.is_invalidated()
     }
 
@@ -1917,27 +1917,27 @@ impl HostControl {
     }
 
     /// Returns whether the control owner currently considers Host readiness established.
-    pub(crate) fn is_ready(&self) -> bool {
+    pub fn is_ready(&self) -> bool {
         self.readiness_ready
     }
 
     /// Returns whether an exchange is pending because local control state changed.
-    pub(crate) fn is_dirty(&self) -> bool {
+    pub fn is_dirty(&self) -> bool {
         self.kernel.is_dirty() || !self.untracked_census.is_empty()
     }
 
     /// Marks that an exchange request has been sent on the wire at `now_ms`.
-    pub(crate) fn note_exchange_sent(&mut self, now_ms: u64) {
+    pub fn note_exchange_sent(&mut self, now_ms: u64) {
         self.kernel.note_exchange_sent(now_ms);
     }
 
     /// Returns the `HostKernel` execution id bound to an active `AttemptKey`, if matching.
-    pub(crate) fn kernel_exec_id_for(&self, key: &AttemptKey) -> Option<u64> {
+    pub fn kernel_exec_id_for(&self, key: &AttemptKey) -> Option<u64> {
         self.matching_kernel_exec_id(key)
     }
 
     /// Resolves a legacy `(object_id, kernel_exec_id)` pair to its current `AttemptKey`.
-    pub(crate) fn attempt_key_for_kernel_exec(
+    pub(super) fn attempt_key_for_kernel_exec(
         &self,
         object_id: &str,
         kernel_exec_id: u64,
@@ -1957,7 +1957,7 @@ impl HostControl {
     }
 
     /// Returns the standing `AttemptKey` for a currently `Running` Sandbox, if any (D11 T16).
-    pub(crate) fn running_attempt_key(&self, object_id: &str) -> Option<AttemptKey> {
+    pub fn running_attempt_key(&self, object_id: &str) -> Option<AttemptKey> {
         let (attempt_id, _) = self.objects.get(object_id)?.running_attempt?;
         Some(AttemptKey::new(object_id, attempt_id))
     }
@@ -1970,7 +1970,7 @@ impl HostControl {
     }
 
     /// Attaches a standing bootstrap monitor custody handle under the D7 publication gate via R1 (A08).
-    pub(crate) fn attach_standing_bootstrap(
+    pub fn attach_standing_bootstrap(
         &mut self,
         key: &AttemptKey,
         sandbox_id: &str,
@@ -1986,18 +1986,18 @@ impl HostControl {
     }
 
     /// Drains any standing custody IDs retired outside `step` (e.g. `attach_standing_bootstrap` replacement).
-    pub(crate) fn drain_retired_standing_custody(&mut self) -> Vec<StandingCustodyId> {
+    pub(super) fn drain_retired_standing_custody(&mut self) -> Vec<StandingCustodyId> {
         self.targets.take_pending_retired_custody()
     }
 
     /// Pure non-blocking inspection returning `(object_id, incarnation_id)` for any live Sandbox
     /// whose standing bridge or bootstrap monitor has exited unexpectedly (D11 T16).
-    pub(crate) fn poll_standing_health_losses(&self) -> Vec<(String, String)> {
+    pub fn poll_standing_health_losses(&self) -> Vec<(String, String)> {
         self.targets.poll_standing_health_losses()
     }
 
     /// Pure immutable snapshot mapping `sandbox_name -> incarnation_id` for `storage.inspect` (D2).
-    pub(crate) fn incarnation_by_sandbox_name(&self) -> BTreeMap<String, String> {
+    pub fn incarnation_by_sandbox_name(&self) -> BTreeMap<String, String> {
         self.targets.incarnation_by_sandbox_name()
     }
 
@@ -2070,13 +2070,13 @@ impl HostControl {
     }
 
     /// Pure snapshot of tracked Sandboxes from T04 target records for off-loop readiness census (O1, H-P2).
-    pub(crate) fn readiness_known_sandboxes(&self) -> Vec<ReadinessSandboxSnapshot> {
+    pub fn readiness_known_sandboxes(&self) -> Vec<ReadinessSandboxSnapshot> {
         self.targets.readiness_known_sandboxes()
     }
 
     /// Snapshots the wire `HostObjectInventory` including any `T24` and `T25` statuses,
     /// sorted by UTF-16 code units as required by the wire contract.
-    pub(crate) fn snapshot_inventory(&mut self, now_ms: u64) -> Option<HostObjectInventory> {
+    pub fn snapshot_inventory(&mut self, now_ms: u64) -> Option<HostObjectInventory> {
         let mut inventory = self.kernel.snapshot_inventory(now_ms)?;
         for (id, status) in &self.untracked_census {
             let already_tracked = inventory.objects.iter().any(|obj| status_id_ref(obj) == id);
@@ -2093,7 +2093,7 @@ impl HostControl {
     }
 
     /// Returns the earliest pending admission or release deadline across tracked objects.
-    pub(crate) fn next_deadline_at(&self) -> Option<Instant> {
+    pub(super) fn next_deadline_at(&self) -> Option<Instant> {
         self.kernel
             .next_deadline_ms()
             .map(|ms| self.instant_for_ms(ms))

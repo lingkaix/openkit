@@ -20,7 +20,7 @@ fn timestamp_ms(value: Option<&prost_types::Timestamp>) -> Result<i64, ProviderR
 
 /// Omits credential values, config, labels, annotations and account or native locators.
 /// Lineage must be supplied by the authorized Core consumer, never inferred from native names.
-pub(crate) fn normalize_provider(provider: &Provider) -> Result<Value, ProviderRefusal> {
+pub fn normalize_provider(provider: &Provider) -> Result<Value, ProviderRefusal> {
     if provider.metadata.is_none()
         || provider.credentials.len() > 64
         || provider.config.len() > 64

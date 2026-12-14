@@ -6,16 +6,16 @@ use openshell_sdk::raw::proto::ProviderCredentialRefreshStrategy;
 
 /// Observed upstream facilities. Unknown is distinct from a supported facility.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ProviderFacilities {
-    pub(crate) providers_v2: Option<bool>,
-    pub(crate) endpoint_override: Option<bool>,
-    pub(crate) effective_policy: Option<bool>,
-    pub(crate) refresh_status: Option<bool>,
-    pub(crate) stable_refresh_logs: Option<bool>,
+pub struct ProviderFacilities {
+    pub providers_v2: Option<bool>,
+    pub endpoint_override: Option<bool>,
+    pub effective_policy: Option<bool>,
+    pub refresh_status: Option<bool>,
+    pub stable_refresh_logs: Option<bool>,
 }
 
 /// Refuses before native effects when a required facility has not been proved.
-pub(crate) fn require_facilities(
+pub fn require_facilities(
     facilities: &ProviderFacilities,
     delegated: bool,
 ) -> Result<(), ProviderRefusal> {
@@ -32,7 +32,7 @@ pub(crate) fn require_facilities(
 
 /// Names only the five accepted strategies; unknown values never become static defaults.
 #[allow(dead_code)]
-pub(crate) fn strategy_name(strategy: i32) -> Result<&'static str, ProviderRefusal> {
+pub fn strategy_name(strategy: i32) -> Result<&'static str, ProviderRefusal> {
     use ProviderCredentialRefreshStrategy as S;
     match S::try_from(strategy) {
         Ok(S::Static) => Ok("static"),

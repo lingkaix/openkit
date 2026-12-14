@@ -1,37 +1,37 @@
 //! Closed Docker Runtime Epoch process coordination.
 
+// Owner of Epoch coordinator member monitor and shared coordinator locks.
+#![allow(clippy::disallowed_types)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
-use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, Read, Write};
 use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use opentelemetry::trace::TraceContextExt;
 use opentelemetry::{Context, KeyValue};
 use tokio::runtime::Handle;
-use tokio::task::AbortHandle;
 
 use super::environment_provider::EnvironmentProvider;
 use super::epoch_evidence::{REBUILD_FENCE_STARTED_PATH, record_fence_started_at};
-use crate::durable_store::{ImageStore, StoreError};
+use crate::durable_store::ImageStore;
 use super::route_projection::OuterRouteProjection;
 use crate::contract::{
-    MemberFailure, MemberFailureSubject, MemberObservation, MemberProofKind, RuntimeEffectKind,
-    StorageAttachmentRequest, StorageTargetBinding, VolumeMount, parse_bindings,
+    MemberFailure, MemberFailureSubject, MemberObservation, MemberProofKind,
 };
-use crate::exec_core::WriterAbsenceProof;
+use crate::exec_core::{SystemClock, WriterAbsenceProof};
 #[cfg(test)]
 use super::docker_image::{IMAGE_METADATA_TIMEOUT, MID_EPOCH_IMPORT_TIMEOUT, is_canonical_local_digest, race_cancel_deadline, run_image_metadata_command};
 use super::docker_image::{
@@ -131,10 +131,13 @@ unsafe fn unshare_network() -> i32 {
 
 /// Reads one fresh 128-bit discriminator from the execution host's OS random device.
 fn fresh_epoch_discriminator() -> io::Result<[u8; 16]> {
-    let mut source = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .open("/dev/urandom")?;
+    if fs::symlink_metadata("/dev/urandom")?.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "epoch randomness source must not be a symlink",
+        ));
+    }
+    let mut source = File::open("/dev/urandom")?;
     if !source.metadata()?.file_type().is_char_device() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -344,7 +347,7 @@ impl EpochPlan {
         gateway: &Path,
         nameservers: &[Ipv4Addr],
     ) -> io::Result<Self> {
-        let discriminator = epoch_uuid_v7(fresh_epoch_discriminator()?, SystemTime::now())?;
+        let discriminator = epoch_uuid_v7(fresh_epoch_discriminator()?, SystemClock::wall_now())?;
         let epoch_name = compose_epoch_name(&discriminator);
         let hex = &epoch_name["epoch-".len()..];
         let physical_epoch = format!(
@@ -535,7 +538,7 @@ impl EpochPlan {
 }
 
 /// Returns the identity allocated once for this physical Epoch.
-pub(crate) fn physical_epoch_for_plan(plan: &EpochPlan) -> String {
+pub fn physical_epoch_for_plan(plan: &EpochPlan) -> String {
     plan.physical_epoch.clone()
 }
 
@@ -982,8 +985,8 @@ fn observe_fresh_writer_renewal(
             }
             Ok(())
         }))?;
-        let left = startup_deadline.saturating_duration_since(tokio::time::Instant::now());
-        docker.prove_empty_containers(Instant::now() + left.min(Duration::from_secs(2)))?;
+        let left = startup_deadline.saturating_duration_since(SystemClock::tokio_now());
+        docker.prove_empty_containers(SystemClock::std_now() + left.min(Duration::from_secs(2)))?;
         Ok(WriterAbsenceProof::for_renewal())
     })
 }
@@ -1341,7 +1344,7 @@ impl EpochCoordinator {
     }
 
     /// Configures physical Sandbox slot capacity for multi-Sandbox hosting on this Epoch (r15, A2).
-    pub(crate) fn set_max_slots(&mut self, slots: usize) {
+    pub fn set_max_slots(&mut self, slots: usize) {
         if let Some(bindings) = self.incarnation_bindings_mut() {
             bindings.max_slots = slots.max(1);
         }
@@ -1350,7 +1353,7 @@ impl EpochCoordinator {
 }
 
 /// Snapshot inputs captured purely in memory before off-loop readiness observation (O1, D11).
-pub(crate) struct ReadinessCheckInput {
+pub struct ReadinessCheckInput {
     docker_socket: PathBuf,
     slot_count: usize,
     known: BTreeMap<String, (SandboxIncarnation, Option<super::credential_carrier::CredentialMountView>)>,
@@ -1359,7 +1362,7 @@ pub(crate) struct ReadinessCheckInput {
 }
 
 /// Verified off-loop readiness result ready for pure in-memory commit on the owner loop (O1).
-pub(crate) struct ReadinessCheckOutput {
+pub struct ReadinessCheckOutput {
     slot_count: usize,
     live_mounts: BTreeSet<String>,
     confirmed_ids: Vec<String>,
@@ -1381,19 +1384,19 @@ impl EpochCoordinator {
     }
 
     /// Narrow port getters for root and workers (U10 Ruling 7: no facility bundle crosses a group).
-    pub(crate) fn image_store_handle(&self) -> ImageStore {
+    pub fn image_store_handle(&self) -> ImageStore {
         self.image_store.clone()
     }
 
-    pub(crate) fn image_backend_handle(&self) -> Arc<DockerImageBackend> {
+    pub fn image_backend_handle(&self) -> Arc<DockerImageBackend> {
         Arc::new(self.image_backend.clone())
     }
 
-    pub(crate) fn epoch_root(&self) -> &Path {
+    pub fn epoch_root(&self) -> &Path {
         &self.epoch_root
     }
 
-    pub(crate) fn epoch_cancel_token(&self) -> crate::exec_core::EpochCancelToken {
+    pub fn epoch_cancel_token(&self) -> crate::exec_core::EpochCancelToken {
         self.monitor.member_failure_signal.epoch_cancel_token()
     }
 
@@ -1416,21 +1419,21 @@ impl EpochCoordinator {
 
     /// Narrow port getters used by `workers::sandbox_worker` to build `SandboxWorkerDeps`
     /// without passing the coordinator bundle across groups (U10 Ruling 7).
-    pub(crate) fn mount_namespace(&self) -> Option<Arc<OwnedFd>> {
+    pub fn mount_namespace(&self) -> Option<Arc<OwnedFd>> {
         self.monitor.mount_namespace.clone()
     }
 
-    pub(crate) fn docker_ingress_handle(&self) -> Option<DockerIngressHandle> {
+    pub fn docker_ingress_handle(&self) -> Option<DockerIngressHandle> {
         self.docker_ingress
             .as_ref()
             .map(|ingress| ingress.handle())
     }
 
-    pub(crate) fn source_projection(&self) -> Option<SourceProjection> {
+    pub fn source_projection(&self) -> Option<SourceProjection> {
         self.source_projection.clone()
     }
 
-    pub(crate) fn epoch_fence_pair(
+    pub fn epoch_fence_pair(
         &self,
     ) -> Option<(
         mpsc::SyncSender<Option<EpochFault>>,
@@ -1442,15 +1445,15 @@ impl EpochCoordinator {
         ))
     }
 
-    pub(crate) fn run_root(&self) -> &Path {
+    pub fn run_root(&self) -> &Path {
         &self.run_root
     }
 
-    pub(crate) fn docker_socket_path(&self) -> &Path {
+    pub fn docker_socket_path(&self) -> &Path {
         self.image_backend.docker_socket()
     }
 
-    pub(crate) fn openshell_client_handle(&self) -> NanoHostOpenShellClient {
+    pub fn openshell_client_handle(&self) -> NanoHostOpenShellClient {
         self.client.clone()
     }
 
@@ -1472,7 +1475,7 @@ impl EpochCoordinator {
     }
 
     /// Captures pure in-memory readiness inputs from `HostControl` plus the Epoch's mount owner (O1, D1).
-    pub(crate) fn prepare_readiness_check_with_control(
+    pub fn prepare_readiness_check_with_control(
         &self,
         control: &crate::exec_core::HostControl,
         vault: &super::standing_vault::StandingResourceVault,
@@ -1505,7 +1508,7 @@ impl EpochCoordinator {
                     targets: snap.storage_targets,
                 },
                 native_id: snap.native_id,
-                stop_deadline: snap.stop_in_progress.then(Instant::now),
+                stop_deadline: snap.stop_in_progress.then(SystemClock::std_now),
             };
             let credential_view = snap
                 .credential_view_custody
@@ -1527,7 +1530,7 @@ impl EpochCoordinator {
     }
 
     /// Runs off-loop readiness checks against `SharedReceiptStore` (O1, D6).
-    pub(crate) async fn execute_readiness_check_shared(
+    pub async fn execute_readiness_check_shared(
         input: ReadinessCheckInput,
         receipts: crate::exec_core::SharedReceiptStore,
     ) -> Result<ReadinessCheckOutput, (&'static str, Vec<(String, String)>)> {
@@ -1715,7 +1718,7 @@ impl EpochCoordinator {
     /// Live Sandboxes are already authenticated against `HostControl`'s admitted target records,
     /// active mounts, volume ledger, and confirmed Create receipts during `execute_readiness_check_shared`;
     /// no secondary `admitted_slots` filter is applied.
-    pub(crate) fn commit_readiness_check(
+    pub fn commit_readiness_check(
         &mut self,
         output: ReadinessCheckOutput,
     ) -> Result<(), &'static str> {
@@ -1744,7 +1747,7 @@ impl EpochCoordinator {
 
     /// Returns only the ended startup context for one optional later-effect link.
     #[allow(dead_code)]
-    pub(crate) fn startup_context(&self) -> &opentelemetry::trace::SpanContext {
+    pub fn startup_context(&self) -> &opentelemetry::trace::SpanContext {
         &self.startup_context
     }
 
@@ -1754,7 +1757,7 @@ impl EpochCoordinator {
     }
 
     /// Shares only the ephemeral operator observation with native connection carriage.
-    pub(crate) fn inspection_state(&self) -> Option<Arc<crate::observe::InspectionState>> {
+    pub fn inspection_state(&self) -> Option<Arc<crate::observe::InspectionState>> {
         self.monitor.inspection.clone()
     }
 
@@ -1773,7 +1776,7 @@ impl EpochCoordinator {
 
     /// Takes the pending renewed writer proof and volume store so readiness commit can run
     /// off the control driver without holding the coordinator lock across blocking I/O (H-P6).
-    pub(crate) fn take_renewed_writer_commit(
+    pub fn take_renewed_writer_commit(
         &mut self,
     ) -> (
         Option<WriterAbsenceProof<'static>>,
@@ -1786,7 +1789,7 @@ impl EpochCoordinator {
     }
 
     /// Restores an unconsumed renewed writer proof if readiness commit did not complete.
-    pub(crate) fn restore_renewed_writer_proof(&mut self, proof: WriterAbsenceProof<'static>) {
+    pub fn restore_renewed_writer_proof(&mut self, proof: WriterAbsenceProof<'static>) {
         self.renewed_writer_proof = Some(proof);
     }
 
@@ -1795,7 +1798,7 @@ impl EpochCoordinator {
         self.route_projection.clone()
     }
 
-    pub(crate) fn incarnation_bindings(&self) -> Option<&EpochIncarnationBindings> {
+    pub fn incarnation_bindings(&self) -> Option<&EpochIncarnationBindings> {
         match &self.docker_ingress {
             Some(ingress) => Some(&ingress.incarnation_bindings),
             #[cfg(test)]
@@ -1824,7 +1827,7 @@ impl EpochCoordinator {
     }
 
     /// Returns a cloned handle to the persistent volume store.
-    pub(crate) fn persistent_volumes_handle(&self) -> PersistentVolumeStore {
+    pub fn persistent_volumes_handle(&self) -> PersistentVolumeStore {
         self.persistent_volumes.clone()
     }
 
@@ -2608,7 +2611,7 @@ impl EpochCoordinator {
     }
 
     /// Returns the fixed private store root; fixtures substitute only its placement.
-    pub(crate) fn collection_scan_root(&self) -> &Path {
+    pub fn collection_scan_root(&self) -> &Path {
         #[cfg(test)]
         {
             &self.collection_scan_root
@@ -2750,7 +2753,7 @@ impl EpochCoordinator {
 
     /// Keep the original writer when the empty daemon takes over the fixture ledger.
     #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn fixture_sibling_stop(
+    pub fn fixture_sibling_stop(
         &mut self,
         root: &Path,
     ) -> Arc<std::sync::atomic::AtomicUsize> {
@@ -3801,7 +3804,7 @@ impl EpochCoordinator {
 
     /// Shares the monitor's fence decision so connect and admission can observe it
     /// without borrowing the coordinator for the whole session.
-    pub(crate) fn member_failure_signal(&self) -> MemberFailureSignal {
+    pub fn member_failure_signal(&self) -> MemberFailureSignal {
         self.monitor.member_failure_signal.clone()
     }
 
@@ -3852,7 +3855,7 @@ impl Drop for EpochCoordinator {
 /// The kill comes first and the log line is detached, so that no disk or log write can delay containment. A lost
 /// marker only makes the next process start its rebuild measurement at its own start.
 fn fence_initiated(children: &mut [Child], fault: &EpochFault, fence_started_path: &Path) {
-    let fence_started = SystemTime::now();
+    let fence_started = SystemClock::wall_now();
     terminate_children(children);
     let _ = record_fence_started_at(fence_started_path, fence_started);
     let fields = invalidation_report_fields(fault)
@@ -3976,8 +3979,7 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
 
 /// Writes one private epoch configuration file with mode `0600`.
 fn write_private_file(path: &Path, contents: &str) -> io::Result<()> {
-    fs::write(path, contents)?;
-    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+    super::epoch_evidence::write_private_file(path, contents)
 }
 
 /// Generates the stock epoch-local TLS and JWT bundle within the startup bound.
@@ -4020,6 +4022,8 @@ fn generate_gateway_auth(plan: &EpochPlan) -> bool {
 }
 
 /// Builds the stock cert-generation command with all writable homes epoch-local.
+// Owner of Epoch gateway certificate process factory.
+#[allow(clippy::disallowed_methods)]
 fn gateway_cert_command(plan: &EpochPlan) -> Command {
     let mut command = Command::new(&plan.gateway_program);
     command
@@ -4038,6 +4042,8 @@ fn gateway_cert_command(plan: &EpochPlan) -> Command {
 }
 
 /// Starts one direct foreground member in its declared namespace placement.
+// Owner of Epoch member process spawning.
+#[allow(clippy::disallowed_methods)]
 fn spawn_member(
     children: &mut Vec<Child>,
     member: &EpochMemberSpec,
@@ -4240,8 +4246,8 @@ fn retain_private_namespaces(child: &mut Child) -> io::Result<PrivateNamespaceDe
     let host_mount_identity = namespace_identity(Path::new("/proc/self/ns/mnt"))?;
     let network_path = PathBuf::from(format!("/proc/{}/ns/net", child.id()));
     let mount_path = PathBuf::from(format!("/proc/{}/ns/mnt", child.id()));
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
-    while Instant::now() < deadline {
+    let deadline = SystemClock::std_now() + STARTUP_TIMEOUT;
+    while SystemClock::std_now() < deadline {
         if !matches!(child.try_wait(), Ok(None)) {
             return Err(io::Error::other("containerd exited before namespace proof"));
         }
@@ -4283,8 +4289,8 @@ fn wait_for_member_namespaces(
     .ok();
     let member_network_path = PathBuf::from(format!("/proc/{}/ns/net", child.id()));
     let member_mount_path = PathBuf::from(format!("/proc/{}/ns/mnt", child.id()));
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
-    while Instant::now() < deadline {
+    let deadline = SystemClock::std_now() + STARTUP_TIMEOUT;
+    while SystemClock::std_now() < deadline {
         if !matches!(child.try_wait(), Ok(None)) {
             return false;
         }
@@ -4349,8 +4355,8 @@ fn wait_for_slirp_ready(
 
 /// Waits a bounded interval for a dependency socket while its process stays alive.
 fn wait_for_socket(child: &mut Child, socket: &Path) -> bool {
-    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
-    while std::time::Instant::now() < deadline {
+    let deadline = SystemClock::std_now() + STARTUP_TIMEOUT;
+    while SystemClock::std_now() < deadline {
         if socket.exists() {
             return matches!(child.try_wait(), Ok(None));
         }
@@ -4368,8 +4374,8 @@ fn wait_for_socket(child: &mut Child, socket: &Path) -> bool {
 ///
 /// Returns a fixed outcome for a nonzero exit, wait failure, or timeout.
 fn wait_for_success(child: &mut Child) -> Result<(), &'static str> {
-    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
-    while std::time::Instant::now() < deadline {
+    let deadline = SystemClock::std_now() + STARTUP_TIMEOUT;
+    while SystemClock::std_now() < deadline {
         match child.try_wait() {
             Ok(Some(status)) => {
                 return status.success().then_some(()).ok_or("nonzero");
@@ -4387,22 +4393,18 @@ fn wait_for_success(child: &mut Child) -> Result<(), &'static str> {
     Err("timeout")
 }
 
-/// Waits for a direct child without extending the caller's absolute deadline.
-fn wait_for_child_success(child: &mut Child, deadline: Instant) -> bool {
-    while std::time::Instant::now() < deadline {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success() && Instant::now() < deadline,
-            Ok(None) => crate::exec_core::sleep_blocking_step(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(25)),
-            ),
-            Err(_) => break,
-        }
+/// Shared async lock owner for `EpochCoordinator` held by the root runtime driver.
+#[derive(Clone)]
+pub struct SharedEpochCoordinator(Arc<tokio::sync::Mutex<EpochCoordinator>>);
+
+impl SharedEpochCoordinator {
+    pub fn new(coordinator: EpochCoordinator) -> Self {
+        Self(Arc::new(tokio::sync::Mutex::new(coordinator)))
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    false
+
+    pub async fn lock(&self) -> tokio::sync::MutexGuard<'_, EpochCoordinator> {
+        self.0.lock().await
+    }
 }
 
 fn terminate_children(children: &mut [Child]) {

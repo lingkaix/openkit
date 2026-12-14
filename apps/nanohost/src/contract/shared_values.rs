@@ -11,85 +11,85 @@ use serde_json::Value;
 // --- Transport & framing constants ---
 
 /// One source for the first-party native admission framing contract.
-pub(crate) const NANOHOST_TRANSPORT_REVISION: &str =
+pub const NANOHOST_TRANSPORT_REVISION: &str =
     include_str!("../../../nanocore/src/auth/nanohost-transport-revision.json");
 
 /// Exact revision carriage on the single native admission exchange.
-pub(crate) const NANOHOST_TRANSPORT_REVISION_HEADER: &str =
+pub const NANOHOST_TRANSPORT_REVISION_HEADER: &str =
     "x-openkit-nanohost-transport-revision";
 
 /// Delay between failed successor connection attempts.
-pub(crate) const OUTER_SESSION_RECONNECT_DELAY: Duration = Duration::from_millis(250);
+pub const OUTER_SESSION_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 
 /// Idle delay between legacy effect poll retries.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const EFFECT_POLL_IDLE_DELAY: Duration = Duration::from_millis(250);
+pub const EFFECT_POLL_IDLE_DELAY: Duration = Duration::from_millis(250);
 
 /// Fixed image-private Sandbox Integration listener reached by stock `ForwardTcp`.
-pub(crate) const SANDBOX_INTEGRATION_HTTP_AUTHORITY: &str = "127.0.0.1:17891";
-pub(crate) const SANDBOX_INTEGRATION_TARGET: &str = "127.0.0.1:17891";
+pub const SANDBOX_INTEGRATION_HTTP_AUTHORITY: &str = "127.0.0.1:17891";
+pub const SANDBOX_INTEGRATION_TARGET: &str = "127.0.0.1:17891";
 
 /// HTTP/2 connection receive window used by both accepted sessions.
-pub(crate) const CONNECTION_RECEIVE_WINDOW_BYTES: usize = 5 * 1024 * 1024;
+pub const CONNECTION_RECEIVE_WINDOW_BYTES: usize = 5 * 1024 * 1024;
 
 /// HTTP/2 receive window for one stream.
-pub(crate) const PER_STREAM_RECEIVE_WINDOW_BYTES: usize = 256 * 1024;
+pub const PER_STREAM_RECEIVE_WINDOW_BYTES: usize = 256 * 1024;
 
 /// Maximum concurrent streams in one sandbox-nested HTTP/2 session.
-pub(crate) const NESTED_MAX_CONCURRENT_STREAMS: u32 = 16;
+pub const NESTED_MAX_CONCURRENT_STREAMS: u32 = 16;
 
 /// Maximum concurrent streams in the NanoHost-to-NanoCore HTTP/2 session.
-pub(crate) const OUTER_MAX_CONCURRENT_STREAMS: u32 = 18;
+pub const OUTER_MAX_CONCURRENT_STREAMS: u32 = 18;
 
 /// Worker-control aggregate in-flight DATA ceiling.
-pub(crate) const WORKER_CONTROL_IN_FLIGHT_BYTES: usize = 1024 * 1024;
+pub const WORKER_CONTROL_IN_FLIGHT_BYTES: usize = 1024 * 1024;
 
 /// Inference aggregate in-flight DATA ceiling.
-pub(crate) const INFERENCE_IN_FLIGHT_BYTES: usize = 2 * 1024 * 1024;
+pub const INFERENCE_IN_FLIGHT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Capability aggregate in-flight DATA ceiling when the family is enabled.
-pub(crate) const CAPABILITY_IN_FLIGHT_BYTES: usize = 1024 * 1024;
+pub const CAPABILITY_IN_FLIGHT_BYTES: usize = 1024 * 1024;
 
 /// NanoHost control/readiness aggregate in-flight DATA ceiling.
-pub(crate) const NANOHOST_CONTROL_IN_FLIGHT_BYTES: usize = 512 * 1024;
+pub const NANOHOST_CONTROL_IN_FLIGHT_BYTES: usize = 512 * 1024;
 
 /// Largest byte chunk written into the stock forward stream.
-pub(crate) const MAX_INFERENCE_WRITE_BYTES: usize = 64 * 1024;
+pub const MAX_INFERENCE_WRITE_BYTES: usize = 64 * 1024;
 
 /// Records that HTTP/2 priority is not part of route isolation.
-pub(crate) const HTTP2_PRIORITY_ENABLED: bool = false;
+pub const HTTP2_PRIORITY_ENABLED: bool = false;
 
 /// Normal bridge re-establishment target.
-pub(crate) const BRIDGE_REESTABLISH_TARGET: Duration = Duration::from_secs(30);
+pub const BRIDGE_REESTABLISH_TARGET: Duration = Duration::from_secs(30);
 
 /// Hard bridge re-establishment deadline.
-pub(crate) const BRIDGE_REESTABLISH_HARD_BOUND: Duration = Duration::from_secs(120);
+pub const BRIDGE_REESTABLISH_HARD_BOUND: Duration = Duration::from_secs(120);
 
 /// Streaming chunk size for file transfer and credential carrier writes.
-pub(crate) const CHUNK_BYTES: usize = 64 * 1024;
+pub const CHUNK_BYTES: usize = 64 * 1024;
 
 /// Decimal maximum for one admitted source file.
-pub(crate) const FILE_BYTES: u64 = 1_000_000_000;
+pub const FILE_BYTES: u64 = 1_000_000_000;
 
 /// Terminal capture and non-file snapshot inputs keep their existing ceiling.
-pub(crate) const EVIDENCE_BYTES: u64 = 256 * 1024 * 1024;
+pub const EVIDENCE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Fixed execution-host root retained independently of Runtime Epoch roots.
-pub(crate) const PERSISTENT_VOLUME_ROOT: &str = "/var/lib/openkit/nanohost-work";
+pub const PERSISTENT_VOLUME_ROOT: &str = "/var/lib/openkit/nanohost-work";
 
 /// Host root for private scan repositories, outside the bind-mounted worktree.
-pub(crate) const WORKSPACE_SCAN_ROOT: &str = "/var/lib/openkit/nanohost-workspace-scan";
+pub const WORKSPACE_SCAN_ROOT: &str = "/var/lib/openkit/nanohost-workspace-scan";
 
 /// Review-candidate ceiling shared with the fixed file-data stream.
-pub(crate) const COLLECT_CANDIDATE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+pub const COLLECT_CANDIDATE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Maximum local OCI image archive size (20 GiB).
-pub(crate) const IMAGE_ARCHIVE_MAX_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+pub const IMAGE_ARCHIVE_MAX_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
 // --- Pure identity & wire validators ---
 
 /// NanoHost effect identities and digests use unprefixed lowercase SHA-256.
-pub(crate) fn hex_id(value: &str) -> bool {
+pub fn hex_id(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -97,12 +97,12 @@ pub(crate) fn hex_id(value: &str) -> bool {
 }
 
 /// Returns whether one physical Epoch witness has the exact closed wire grammar.
-pub(crate) fn is_physical_epoch(value: &str) -> bool {
+pub fn is_physical_epoch(value: &str) -> bool {
     super::runtime_identity::canonical_v7(value, "hepoch_")
 }
 
 /// With no whitespace or comma, a private binding survives header parsing byte-for-byte.
-pub(crate) fn valid_sandbox_bridge_binding(value: &str) -> bool {
+pub fn valid_sandbox_bridge_binding(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 512
         && value
@@ -111,12 +111,12 @@ pub(crate) fn valid_sandbox_bridge_binding(value: &str) -> bool {
 }
 
 /// Returns whether a collect result body is within the file-data ceiling.
-pub(crate) fn collect_result_is_admissible(len: u64) -> bool {
+pub fn collect_result_is_admissible(len: u64) -> bool {
     len <= COLLECT_CANDIDATE_MAX_BYTES
 }
 
 /// Validates an opaque storage reference identifier.
-pub(crate) fn validate_opaque_ref(value: &str) -> Result<(), &'static str> {
+pub fn validate_opaque_ref(value: &str) -> Result<(), &'static str> {
     if value.is_empty()
         || value.len() > 512
         || value.chars().any(char::is_control)
@@ -128,7 +128,7 @@ pub(crate) fn validate_opaque_ref(value: &str) -> Result<(), &'static str> {
 }
 
 /// Validates the canonical SHA-256 image and storage lineage accepted by NanoHost.
-pub(crate) fn validate_digest(value: &str) -> Result<(), &'static str> {
+pub fn validate_digest(value: &str) -> Result<(), &'static str> {
     let valid = value.strip_prefix("sha256:").is_some_and(|digest| {
         digest.len() == 64
             && digest
@@ -141,7 +141,7 @@ pub(crate) fn validate_digest(value: &str) -> Result<(), &'static str> {
 }
 
 /// Validates the collection identity triple (`storageRef`, `scopeDigest`, `sandboxId`).
-pub(crate) fn valid_collection_identity(
+pub fn valid_collection_identity(
     storage_ref: &str,
     scope_digest: &str,
     sandbox_id: &str,
@@ -157,7 +157,7 @@ pub(crate) fn valid_collection_identity(
 
 /// One of the three fixed Sandbox Integration route namespaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RouteFamily {
+pub enum RouteFamily {
     /// Existing worker-control protocol traffic.
     WorkerControl,
     /// Existing inference protocol traffic.
@@ -167,7 +167,7 @@ pub(crate) enum RouteFamily {
 }
 
 /// Classifies one origin-form path into the exact fixed route table.
-pub(crate) fn route_family(path: &str) -> Result<RouteFamily, &'static str> {
+pub fn route_family(path: &str) -> Result<RouteFamily, &'static str> {
     if path.starts_with("/worker-control/") && path.len() > "/worker-control/".len() {
         Ok(RouteFamily::WorkerControl)
     } else if path.starts_with("/inference/") && path.len() > "/inference/".len() {
@@ -180,7 +180,7 @@ pub(crate) fn route_family(path: &str) -> Result<RouteFamily, &'static str> {
 }
 
 /// Returns the active per-family stream reservation derived from DATA ceilings.
-pub(crate) const fn route_stream_limit(family: RouteFamily) -> usize {
+pub const fn route_stream_limit(family: RouteFamily) -> usize {
     match family {
         RouteFamily::WorkerControl => {
             WORKER_CONTROL_IN_FLIGHT_BYTES / PER_STREAM_RECEIVE_WINDOW_BYTES
@@ -194,26 +194,26 @@ pub(crate) const fn route_stream_limit(family: RouteFamily) -> usize {
 
 /// Core-selected fixed target identity for one retained association.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StorageTargetBinding {
-    pub(crate) target: String,
-    pub(crate) volume_ref: String,
+pub struct StorageTargetBinding {
+    pub target: String,
+    pub volume_ref: String,
 }
 
 /// Exact Core-selected attachment input; it contains no host path.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StorageAttachmentRequest {
-    pub(crate) storage_ref: String,
-    pub(crate) scope_digest: String,
-    pub(crate) attachment_generation: u64,
-    pub(crate) layout_digest: String,
-    pub(crate) targets: Vec<StorageTargetBinding>,
+pub struct StorageAttachmentRequest {
+    pub storage_ref: String,
+    pub scope_digest: String,
+    pub attachment_generation: u64,
+    pub layout_digest: String,
+    pub targets: Vec<StorageTargetBinding>,
 }
 
 /// One NanoHost-derived retained persistent volume bind mount (no credential fd).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VolumeMount {
-    pub(crate) source: std::path::PathBuf,
-    pub(crate) target: String,
+pub struct VolumeMount {
+    pub source: std::path::PathBuf,
+    pub target: String,
 }
 
 // --- Credential binding pure spec & validator ---
@@ -223,19 +223,19 @@ const MAX_CREDENTIAL_BINDINGS: usize = 32;
 
 /// Transient Core intent. No host path or secret is accepted in this shape.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct CredentialBinding {
+pub struct CredentialBinding {
     /// Current AEP declaration admitted by Core.
-    pub(crate) declaration_id: String,
+    pub declaration_id: String,
     /// Existing immutable injection intent identity.
-    pub(crate) plan_id: String,
+    pub plan_id: String,
     /// Existing receipt identity, not a claim of completed delivery.
-    pub(crate) receipt_id: String,
+    pub receipt_id: String,
     /// Canonical single-file destination inside the admitted Worker home.
-    pub(crate) target_path: String,
+    pub target_path: String,
 }
 
 /// Keeps the accepted home namespace and rejects normalization and traversal.
-pub(crate) fn validate_credential_target(target: &str) -> Result<(), &'static str> {
+pub fn validate_credential_target(target: &str) -> Result<(), &'static str> {
     if !target.starts_with("/sandbox/")
         || target == "/sandbox/openkit"
         || target.starts_with("/sandbox/openkit/")
@@ -254,7 +254,7 @@ pub(crate) fn validate_credential_target(target: &str) -> Result<(), &'static st
 }
 
 /// Parses the closed private sandbox.create credential binding branch before any native effect.
-pub(crate) fn parse_bindings(value: Option<&Value>) -> Result<Vec<CredentialBinding>, &'static str> {
+pub fn parse_bindings(value: Option<&Value>) -> Result<Vec<CredentialBinding>, &'static str> {
     let Some(value) = value else {
         return Ok(Vec::new());
     };
@@ -365,22 +365,22 @@ pub(crate) fn parse_bindings(value: Option<&Value>) -> Result<Vec<CredentialBind
 
 /// Git tree id paired with the blob id of the canonical full-permission manifest.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SnapshotPair {
+pub struct SnapshotPair {
     /// Lowercase hexadecimal tree object id.
-    pub(crate) tree: String,
+    pub tree: String,
     /// Lowercase hexadecimal manifest blob id.
-    pub(crate) manifest: String,
+    pub manifest: String,
 }
 
 impl SnapshotPair {
-    pub(crate) fn wire(&self) -> String {
+    pub fn wire(&self) -> String {
         format!("{} {}", self.tree, self.manifest)
     }
 }
 
 /// Closed collection mode; Core alone decides baseline acceptance.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CollectMode {
+pub enum CollectMode {
     /// Extend the Core-named snapshot chain.
     Capture,
     /// Observe the first initialization without accepting it.
@@ -389,17 +389,17 @@ pub(crate) enum CollectMode {
 
 /// One file-data response header. Each name is emitted once.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CollectHeader {
+pub struct CollectHeader {
     /// Lowercase header name.
-    pub(crate) name: &'static str,
+    pub name: &'static str,
     /// Header value.
-    pub(crate) value: String,
+    pub value: String,
 }
 
 // --- OCI platform pure helper ---
 
 /// Resolves the host's supported OCI `(os, architecture)` pair.
-pub(crate) fn host_oci_platform_tuple() -> Option<(&'static str, &'static str)> {
+pub fn host_oci_platform_tuple() -> Option<(&'static str, &'static str)> {
     let architecture = match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
@@ -415,7 +415,7 @@ pub(crate) fn host_oci_platform_tuple() -> Option<(&'static str, &'static str)> 
 
 /// Role or watched task that the member monitor names as the first failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MemberFailureSubject {
+pub enum MemberFailureSubject {
     Containerd,
     Slirp4netns,
     Dockerd,
@@ -427,7 +427,7 @@ pub(crate) enum MemberFailureSubject {
 
 impl MemberFailureSubject {
     /// Returns the closed journal and report spelling for this subject.
-    pub(crate) const fn token(self) -> &'static str {
+    pub const fn token(self) -> &'static str {
         match self {
             Self::Containerd => "containerd",
             Self::Slirp4netns => "slirp4netns",
@@ -442,7 +442,7 @@ impl MemberFailureSubject {
 
 /// Closed reason a member-failure proof did not produce an exit status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MemberProofKind {
+pub enum MemberProofKind {
     WaitError,
     LockFailure,
     MonitorDisconnected,
@@ -452,7 +452,7 @@ pub(crate) enum MemberProofKind {
 
 impl MemberProofKind {
     /// Returns the closed `proof` token for this kind.
-    pub(crate) const fn token(self) -> &'static str {
+    pub const fn token(self) -> &'static str {
         match self {
             Self::WaitError => "wait-error",
             Self::LockFailure => "lock-failure",
@@ -465,7 +465,7 @@ impl MemberProofKind {
 
 /// Why the member monitor stopped, without raw output or an invented status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MemberObservation {
+pub enum MemberObservation {
     ExitCode(u8),
     Signal(u8),
     Finished,
@@ -474,13 +474,13 @@ pub(crate) enum MemberObservation {
 
 /// First observed member or Harness-task failure carried into the report and journal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MemberFailure {
+pub struct MemberFailure {
     subject: MemberFailureSubject,
     observation: MemberObservation,
 }
 
 impl MemberFailure {
-    pub(crate) const fn new(
+    pub const fn new(
         subject: MemberFailureSubject,
         observation: MemberObservation,
     ) -> Self {
@@ -490,16 +490,16 @@ impl MemberFailure {
         }
     }
 
-    pub(crate) const fn subject(self) -> MemberFailureSubject {
+    pub const fn subject(self) -> MemberFailureSubject {
         self.subject
     }
 
-    pub(crate) const fn observation(self) -> MemberObservation {
+    pub const fn observation(self) -> MemberObservation {
         self.observation
     }
 
     /// Returns the space-separated cause-line tokens for this observation.
-    pub(crate) fn journal_tokens(self) -> String {
+    pub fn journal_tokens(self) -> String {
         let subject = self.subject.token();
         match self.observation {
             MemberObservation::ExitCode(code) => {
@@ -520,7 +520,7 @@ impl MemberFailure {
 /// Closed runtime-effect vocabulary accepted from the authoritative NanoCore session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) enum RuntimeEffectKind {
+pub enum RuntimeEffectKind {
     CreateSandbox,
     DeleteSandbox,
     OpenBridge,
@@ -537,7 +537,7 @@ pub(crate) enum RuntimeEffectKind {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl RuntimeEffectKind {
-    pub(crate) fn parse(value: &str) -> Result<Self, &'static str> {
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
         match value {
             "sandbox.create" => Ok(Self::CreateSandbox),
             "sandbox.delete" => Ok(Self::DeleteSandbox),

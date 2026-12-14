@@ -1,5 +1,8 @@
 //! Source-projection mount owner and Docker readiness container census (Rank 4 `epoch_runtime`).
 
+// Owner of source projection filesystem writes, locks, and clocks.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Mutex;
@@ -30,7 +33,7 @@ pub(super) const CGROUP_ROOT: &str = "/sys/fs/cgroup/openkit.slice/openkit-nanoh
 /// `parent_gate` serializes only local kernel remount/mkdir/unmount syscalls on `root` so
 /// concurrent disjoint Sandboxes never race the read-only mount parent invariant (C6).
 #[derive(Clone)]
-pub(crate) struct SourceProjection {
+pub struct SourceProjection {
     namespace: Arc<OwnedFd>,
     root: PathBuf,
     parent_gate: Arc<Mutex<()>>,
@@ -38,7 +41,7 @@ pub(crate) struct SourceProjection {
 
 impl SourceProjection {
     /// Establishes the source parent as a distinct read-only mount before Gateway ingress opens.
-    pub(crate) fn start(namespace: Arc<OwnedFd>, root: PathBuf) -> Result<Self, &'static str> {
+    pub fn start(namespace: Arc<OwnedFd>, root: PathBuf) -> Result<Self, &'static str> {
         in_mount_namespace(Some(&namespace), || {
             fs::create_dir(&root).map_err(|_| "Sandbox source parent unavailable")?;
             mount(Some(&root), &root, libc::MS_BIND)?;
@@ -53,7 +56,7 @@ impl SourceProjection {
     }
 
     /// Mounts only NanoHost-owned sources at deterministic ordinal paths below the original name.
-    pub(crate) fn prepare(
+    pub fn prepare(
         &self,
         name: &str,
         mounts: &[StorageMount],
@@ -89,7 +92,7 @@ impl SourceProjection {
     }
 
     /// Strictly withdraws every original projection before cgroup kill.
-    pub(crate) fn withdraw(&self, name: &str) -> Result<(), &'static str> {
+    pub fn withdraw(&self, name: &str) -> Result<(), &'static str> {
         let parent = self.root.join(name);
         in_mount_namespace(Some(&self.namespace), || {
             self.with_writable_parent(|| {
@@ -132,7 +135,7 @@ impl SourceProjection {
     }
 
     /// Checks the final outside absence and the source parent's closed kernel gate.
-    pub(crate) fn require_absent(&self, name: &str) -> Result<(), &'static str> {
+    pub fn require_absent(&self, name: &str) -> Result<(), &'static str> {
         let _gate = self
             .parent_gate
             .lock()
@@ -149,7 +152,7 @@ impl SourceProjection {
     }
 
     /// Checks the deterministically named carrier in the same retained daemon namespace.
-    pub(crate) fn require_carrier_absent(
+    pub fn require_carrier_absent(
         &self,
         run_root: &Path,
         name: &str,
@@ -165,7 +168,7 @@ impl SourceProjection {
     }
 
     /// Takes the kernel's view of every projected Volume and credential source.
-    pub(crate) fn readiness_mounts(&self) -> Result<(PathBuf, BTreeSet<PathBuf>), &'static str> {
+    pub(super) fn readiness_mounts(&self) -> Result<(PathBuf, BTreeSet<PathBuf>), &'static str> {
         let _gate = self
             .parent_gate
             .lock()
@@ -184,7 +187,7 @@ impl SourceProjection {
     }
 
     /// Observes the kernel gate after any incomplete source operation.
-    pub(crate) fn require_closed_gate(&self) -> Result<(), &'static str> {
+    pub fn require_closed_gate(&self) -> Result<(), &'static str> {
         let _gate = self
             .parent_gate
             .lock()
@@ -249,7 +252,7 @@ impl ContainerState {
 }
 
 /// Physical identity and mounts from a single private-daemon readback.
-pub(crate) struct ReadinessContainer {
+pub struct ReadinessContainer {
     pub name: String,
     pub native_id: String,
     pub workload: bool,
@@ -306,7 +309,7 @@ pub(super) async fn inspect_container(
 }
 
 /// Enumerates every state on the private daemon; no labels are used to hide unknown footprints.
-pub(crate) async fn observe_readiness_containers(
+pub async fn observe_readiness_containers(
     socket: &Path,
 ) -> Result<Vec<ReadinessContainer>, &'static str> {
     crate::exec_core::ExecDeadline::from_std_deadline(Instant::now() + Duration::from_secs(20))

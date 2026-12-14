@@ -11,12 +11,12 @@ use std::collections::HashMap;
 
 /// Backend-private generated profile; its digest is computed from the current declaration.
 /// Credential material is never part of this profile or its digest.
-pub(crate) struct ProviderProjection {
-    pub(crate) profile: ProviderProfile,
+pub struct ProviderProjection {
+    pub profile: ProviderProfile,
 }
 
 /// Restricts generated identity parts so prefixes cannot alias another deployment.
-pub(crate) fn identity_part(value: &str) -> bool {
+pub fn identity_part(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 48
         && value
@@ -25,7 +25,7 @@ pub(crate) fn identity_part(value: &str) -> bool {
 }
 
 /// Projects one exact deployment/access-shape profile without importing built-in profiles.
-pub(crate) fn project_profile(
+pub fn project_profile(
     deployment: &str,
     shape: &str,
     mapping_major: u32,
@@ -88,7 +88,7 @@ pub(crate) fn project_profile(
 
 /// Builds a transient SDK instance request. The return value must never be logged or retained.
 /// Core integration must supply already-authorized material and lineage before using this adapter.
-pub(crate) fn project_instance(
+pub fn project_instance(
     deployment: &str,
     workspace: &str,
     grant: &str,
@@ -138,7 +138,7 @@ pub(crate) fn project_instance(
 
 /// Digests the current non-secret profile, including any delegated refresh declaration.
 /// Computing on demand prevents a later refresh projection from retaining a stale digest.
-pub(crate) fn profile_digest(profile: &ProviderProfile) -> Result<String, ProviderRefusal> {
+pub fn profile_digest(profile: &ProviderProfile) -> Result<String, ProviderRefusal> {
     let endpoints = profile
         .endpoints
         .iter()

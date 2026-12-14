@@ -1,5 +1,8 @@
 //! Closed NanoHost-local image acquisition and bounded build execution.
 
+// Owner of image build/acquisition staging writes and deadline clocks.
+#![allow(clippy::disallowed_methods)]
+
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -337,7 +340,7 @@ impl RegistryAcquisition {
 
     /// Retrieves one anonymous exact-digest image graph and admits its verified OCI archive
     /// bounded exclusively by `ExecCtx` (D5).
-    pub(crate) async fn acquire_with_ctx(
+    pub(super) async fn acquire_with_ctx(
         &self,
         ctx: &ExecCtx,
         staging_root: &Path,
@@ -755,7 +758,7 @@ fn extend_manifest_bounded(
 /// Rejects non-image manifests, missing or extra blobs, digest or size mismatch,
 /// unsafe paths, bounds overflow, and every partial filesystem result. A failure
 /// removes the staging root created by this call.
-pub(crate) fn stage_registry_layout(
+pub fn stage_registry_layout(
     acquisition: &RegistryAcquisition,
     raw_manifest: &[u8],
     blobs: &[(&str, &[u8])],
@@ -1047,7 +1050,7 @@ impl BuildCapabilities {
     }
 
     /// Probes the exact epoch-private Docker driver bounded by `ExecCtx` (D5).
-    pub(crate) fn probe_with_ctx(
+    pub(super) fn probe_with_ctx(
         docker_socket: &Path,
         build_root: &Path,
         ctx: &ExecCtx,
@@ -1201,7 +1204,7 @@ impl BuildPlan {
 
     /// Executes and atomically admits one verified attempt image under `ExecCtx` (D5).
     /// Child processes run in their own process group and are registered with `ExecCtx::register_child`.
-    pub(crate) fn execute_and_admit_with_ctx<F>(
+    pub fn execute_and_admit_with_ctx<F>(
         &self,
         ctx: &ExecCtx,
         store: &ImageStore,
@@ -1234,7 +1237,7 @@ impl BuildPlan {
 
     /// Executes the direct bounded build under `ExecCtx`, registering all child processes
     /// as process groups with `ExecCtx::register_child` (D5).
-    pub(crate) fn execute_with_ctx<F>(
+    pub(super) fn execute_with_ctx<F>(
         &self,
         ctx: &ExecCtx,
         store: &ImageStore,
@@ -2296,7 +2299,7 @@ fn write_projected_bytes(
 }
 
 /// Async transport hook that fetches verified inline Dockerfile bytes for `image.build`.
-pub(crate) trait BuildInputFetcher: Send + Sync {
+pub trait BuildInputFetcher: Send + Sync {
     fn fetch_build_input<'a>(
         &'a self,
         ctx: &'a ExecCtx,
@@ -2308,7 +2311,7 @@ pub(crate) trait BuildInputFetcher: Send + Sync {
 
 /// Production H2 implementation of `BuildInputFetcher` backed by `nanocore_session::fetch_object_build_input_with_ctx`.
 #[derive(Clone)]
-pub(crate) struct H2BuildInputFetcher {
+pub struct H2BuildInputFetcher {
     pub authority: String,
     pub sender: h2::client::SendRequest<Bytes>,
 }
@@ -2339,7 +2342,7 @@ impl BuildInputFetcher for H2BuildInputFetcher {
 
 /// Cloneable dependency bundle passed to image attempt workers (D2).
 #[derive(Clone)]
-pub(crate) struct ImageWorkerDeps {
+pub struct ImageWorkerDeps {
     pub image_store: ImageStore,
     pub image_backend: Arc<dyn ImageBackendOps>,
     pub persistent_volumes: PersistentVolumeStore,
@@ -2432,7 +2435,7 @@ fn image_abort_result(
 }
 
 /// Attempt worker for `image.acquire` matching frozen L0 `AttemptRuntime::spawn` shape (D2, D5, D6, D8).
-pub(crate) async fn run_image_acquire_attempt(
+pub async fn run_image_acquire_attempt(
     deps: ImageWorkerDeps,
     grant: AttemptGrant,
     loans: AttemptLoans,
@@ -2750,7 +2753,7 @@ pub(crate) async fn run_image_acquire_attempt(
 }
 
 /// Attempt worker for `image.build` matching frozen L0 `AttemptRuntime::spawn` shape (D2, D5, D6, D8).
-pub(crate) async fn run_image_build_attempt(
+pub async fn run_image_build_attempt(
     deps: ImageWorkerDeps,
     grant: AttemptGrant,
     loans: AttemptLoans,
@@ -3232,7 +3235,7 @@ pub(crate) async fn run_image_build_attempt(
 }
 
 /// Attempt worker for `image.inspect` matching frozen L0 `AttemptRuntime::spawn` shape (D2, D5).
-pub(crate) async fn run_image_inspect_attempt(
+pub async fn run_image_inspect_attempt(
     deps: ImageWorkerDeps,
     grant: AttemptGrant,
     loans: AttemptLoans,
@@ -3317,7 +3320,7 @@ pub(crate) async fn run_image_inspect_attempt(
 }
 
 /// Unified dispatcher for image objects (`image.acquire` / `image.build` / `image.inspect`).
-pub(crate) async fn run_image_attempt(
+pub async fn run_image_attempt(
     deps: ImageWorkerDeps,
     grant: AttemptGrant,
     loans: AttemptLoans,
@@ -3649,7 +3652,7 @@ fn json_string(input: &str, key: &str) -> Option<String> {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) use tests::session_registry;
+pub use tests::session_registry;
 
 #[cfg(test)]
 mod tests {

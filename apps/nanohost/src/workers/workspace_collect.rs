@@ -2,6 +2,9 @@
 //!
 //! Core owns the capture cursor. A produced pair stays unacknowledged until a later command names it. The private store is not canonical Workspace storage. Runtime-env values and loopback digests stay in memory for the scan and are never written or logged.
 
+// Owner of workspace collect Git leaf staging writes and clocks.
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -128,7 +131,7 @@ pub fn execute_collect(
 
 /// Runs `workspace.collect` directly from immutable worker inputs and `RevocableView` provider secrets
 /// without `CollectPlan` or `ExecutionContext` (D2, D5, D8).
-pub(crate) fn execute_collect_direct_with_ctx(
+pub fn execute_collect_direct_with_ctx(
     persistent_volumes: &PersistentVolumeStore,
     collection_scan_root: &Path,
     native_provider_views: &[RevocableView],
@@ -198,7 +201,7 @@ pub(crate) fn execute_collect_direct_with_ctx(
 
 /// Async transport hook fetching `transfer.collect` ephemeral credential check values bounded by `ExecCtx`.
 #[allow(dead_code)]
-pub(crate) trait CollectChecksFetcher: Send + Sync {
+pub trait CollectChecksFetcher: Send + Sync {
     fn fetch_checks<'a>(
         &'a self,
         ctx: &'a ExecCtx,
@@ -209,7 +212,7 @@ pub(crate) trait CollectChecksFetcher: Send + Sync {
 /// Production H2 implementation of `CollectChecksFetcher`.
 #[allow(dead_code)]
 #[derive(Clone)]
-pub(crate) struct H2CollectChecksFetcher {
+pub struct H2CollectChecksFetcher {
     pub authority: String,
     pub sender: h2::client::SendRequest<Bytes>,
 }
@@ -236,7 +239,7 @@ impl CollectChecksFetcher for H2CollectChecksFetcher {
 
 /// Async transport hook uploading `transfer.collect` candidate archives bounded by `ExecCtx`.
 #[allow(dead_code)]
-pub(crate) trait CollectCandidateUploader: Send + Sync {
+pub trait CollectCandidateUploader: Send + Sync {
     fn upload_candidate<'a>(
         &'a self,
         ctx: &'a ExecCtx,
@@ -248,7 +251,7 @@ pub(crate) trait CollectCandidateUploader: Send + Sync {
 /// Production H2 implementation of `CollectCandidateUploader`.
 #[allow(dead_code)]
 #[derive(Clone)]
-pub(crate) struct H2CollectCandidateUploader {
+pub struct H2CollectCandidateUploader {
     pub authority: String,
     pub sender: h2::client::SendRequest<Bytes>,
 }
@@ -278,7 +281,7 @@ impl CollectCandidateUploader for H2CollectCandidateUploader {
 /// Cloneable dependency bundle passed to `transfer.collect` attempt workers (D2, D8).
 #[allow(dead_code)]
 #[derive(Clone)]
-pub(crate) struct TransferCollectWorkerDeps {
+pub struct TransferCollectWorkerDeps {
     pub sandbox_client: Arc<dyn SandboxTransferClient>,
     pub persistent_volumes: PersistentVolumeStore,
     pub collection_scan_root: PathBuf,
@@ -318,7 +321,7 @@ fn collect_abort_result(reason: ExecAbortReason, returns: AttemptReturns) -> Att
 
 /// Attempt worker for `transfer.collect` matching frozen L0 `AttemptRuntime::spawn` shape (D2, D5, D8).
 #[allow(dead_code)]
-pub(crate) async fn run_transfer_collect_attempt(
+pub async fn run_transfer_collect_attempt(
     deps: TransferCollectWorkerDeps,
     grant: AttemptGrant,
     mut loans: AttemptLoans,
@@ -685,7 +688,7 @@ pub fn pinned_git() -> Result<PathBuf, ()> {
 
 /// Admits the profile-owned Git capability bounded by `ExecCtx` (D5).
 #[allow(dead_code)]
-pub(crate) fn verify_host_git_with_ctx(ctx: &ExecCtx) -> Result<(), &'static str> {
+pub fn verify_host_git_with_ctx(ctx: &ExecCtx) -> Result<(), &'static str> {
     verify_git_capability_with_deadline(Path::new(HOST_GIT), Some(ctx.as_deadline()))
 }
 
@@ -788,7 +791,7 @@ fn is_regular_nonlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
 }
 
-pub(crate) use crate::durable_store::store_directory;
+pub use crate::durable_store::store_directory;
 
 fn effect_failed(request_id: &str) -> WorkspaceCollectDelivery {
     json_delivery(

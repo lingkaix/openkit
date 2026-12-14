@@ -12,14 +12,14 @@ use super::oci_archive::AcquisitionError;
 
 /// Outcome of importing one verified attempt image into the private Docker backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ImageBackendImportOutcome {
+pub enum ImageBackendImportOutcome {
     AlreadyPresent,
     Imported,
 }
 
 /// Classified error from importing one verified attempt image into the private Docker backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ImageBackendImportError {
+pub enum ImageBackendImportError {
     CancelledBeforeContact,
     DeadlineBeforeContact,
     EpochFailedBeforeContact,
@@ -28,7 +28,7 @@ pub(crate) enum ImageBackendImportError {
 }
 
 /// Backend contract implemented by L4a's `DockerImageBackend` for `image.acquire` and `image.build` workers.
-pub(crate) trait ImageBackendOps: Send + Sync {
+pub trait ImageBackendOps: Send + Sync {
     /// Returns the epoch-private Docker socket path bound to this backend.
     fn docker_socket(&self) -> &Path;
 

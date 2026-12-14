@@ -8,14 +8,14 @@ use opentelemetry::{Context, KeyValue, global};
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 
 /// One bounded local operation; early returns close it with a safe failure status.
-pub(crate) struct Observation {
+pub struct Observation {
     context: Context,
     finished: bool,
 }
 
 impl Observation {
     /// Starts a fixed-name observation with only caller-allowlisted attributes.
-    pub(crate) fn start(
+    pub fn start(
         name: &'static str,
         parent: &Context,
         attributes: Vec<KeyValue>,
@@ -34,12 +34,12 @@ impl Observation {
     }
 
     /// Returns a context that can outlive the ended observation for result delivery.
-    pub(crate) fn context(&self) -> Context {
+    pub fn context(&self) -> Context {
         self.context.clone()
     }
 
     /// Ends at the local result, without waiting for transport or Core acceptance.
-    pub(crate) fn finish(&mut self, returned: bool) {
+    pub fn finish(&mut self, returned: bool) {
         if self.finished {
             return;
         }
@@ -107,7 +107,7 @@ pub(crate) fn inject(context: &Context, headers: &mut http::HeaderMap) {
 }
 
 /// Reads only the existing standard exporter controls at normal service entry.
-pub(crate) fn initialize() -> Option<opentelemetry_sdk::trace::SdkTracerProvider> {
+pub fn initialize() -> Option<opentelemetry_sdk::trace::SdkTracerProvider> {
     let environment = [
         "OTEL_EXPORTER_OTLP_ENDPOINT",
         "OTEL_SDK_DISABLED",
@@ -228,7 +228,7 @@ pub(super) fn provider_for_endpoint(
 }
 
 /// Starts a bounded best-effort flush without extending any product shutdown bound.
-pub(crate) fn shutdown(provider: Option<opentelemetry_sdk::trace::SdkTracerProvider>) {
+pub fn shutdown(provider: Option<opentelemetry_sdk::trace::SdkTracerProvider>) {
     if let Some(provider) = provider {
         let _ = crate::exec_core::spawn_epoch_thread("nanohost-telemetry-shutdown", move || {
             let _ = provider.shutdown_with_timeout(std::time::Duration::from_secs(1));

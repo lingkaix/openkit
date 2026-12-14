@@ -1,5 +1,8 @@
 //! NanoHost's durable admission and outcome evidence for one keyed Sandbox Create.
 
+// Owner of durable receipt store file I/O and writer-thread coordination locks.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -16,14 +19,54 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 use super::capabilities::CredentialSelectionContext;
+use super::kernel::ExactStopProof;
 use crate::contract::{
-    PERSISTENT_VOLUME_ROOT, StorageAttachmentRequest, hex_id, is_incarnation, is_physical_epoch,
-    receipt_binding,
+    HostObjectAbsenceProof, HostSandboxObjectSpec, PERSISTENT_VOLUME_ROOT,
+    StorageAttachmentRequest, hex_id, is_incarnation, is_physical_epoch,
 };
+
+/// Mints an `ExactStopProof` inside `exec_core` ONLY from a verified `SettledReceiptEvidence::StopDeleted`
+/// matching the Sandbox spec and current physical Epoch (U3).
+pub fn exact_stop_proof_from_settled(
+    spec: &HostSandboxObjectSpec,
+    observing_physical_epoch: &str,
+    evidence: &SettledReceiptEvidence,
+) -> Result<ExactStopProof, &'static str> {
+    let SettledReceiptEvidence::StopDeleted {
+        storage_ref,
+        scope_digest,
+        attachment_generation,
+        ..
+    } = evidence
+    else {
+        return Err("sandbox_stop_receipt_kind_mismatch");
+    };
+    if spec.origin_physical_epoch != observing_physical_epoch
+        || storage_ref != &spec.storage.storage_ref
+        || scope_digest != &spec.storage.scope_digest
+        || *attachment_generation != spec.storage.attachment_generation
+    {
+        return Err("sandbox_stop_receipt_target_mismatch");
+    }
+    let proof = HostObjectAbsenceProof::ExactStop {
+        incarnation_id: spec.incarnation_id.clone(),
+        sandbox_id: spec.sandbox_id.clone(),
+        origin_physical_epoch: spec.origin_physical_epoch.clone(),
+        observing_physical_epoch: observing_physical_epoch.to_owned(),
+        writer_observation: json!({
+            "state": "detached",
+            "storageRef": storage_ref,
+            "scopeDigest": scope_digest,
+            "attachmentGeneration": attachment_generation,
+        }),
+        resource_summary: None,
+    };
+    ExactStopProof::from_settled_exact_stop(proof)
+}
 
 /// Host-side receipt keys — strictly scoped to `Create` and `Stop` (Delta 1 D6).
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum ReceiptKey {
+pub enum ReceiptKey {
     Create {
         request_id: String,
         attempt_id: String,
@@ -40,7 +83,7 @@ pub(crate) enum ReceiptKey {
 
 /// Settled evidence carried in a replayed receipt or returned by `readback(Key) -> Evidence`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum SettledReceiptEvidence {
+pub enum SettledReceiptEvidence {
     Create(CreateOutcome),
     StopDeleted {
         storage_ref: String,
@@ -55,7 +98,7 @@ pub(crate) enum SettledReceiptEvidence {
 /// Non-`Clone`: `First` carries the unique, non-`Clone` `SettlementPermit` bound to the
 /// original `ReceiptKey`.
 #[derive(Debug)]
-pub(crate) enum GuardedReceiptAdmission {
+pub enum GuardedReceiptAdmission {
     /// First admission recorded and synced; caller holds the unique `SettlementPermit`.
     First(SettlementPermit),
     /// Receipt already exists and is still pending/in-flight — NEVER treated as proved deletion.
@@ -66,7 +109,7 @@ pub(crate) enum GuardedReceiptAdmission {
 
 /// Durable readback state returned by `GuardedMutation::readback(Key) -> Evidence` (Delta 1).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum ReadbackEvidence {
+pub enum ReadbackEvidence {
     Absent,
     PendingAdmitted,
     Settled(SettledReceiptEvidence),
@@ -74,7 +117,7 @@ pub(crate) enum ReadbackEvidence {
 
 /// Settlement payload consumed alongside a `SettlementPermit` or `RecoveryPermit`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum GuardedReceiptSettlement {
+pub enum GuardedReceiptSettlement {
     CreateCreated {
         outcome_digest: String,
     },
@@ -101,7 +144,7 @@ pub(crate) trait ReconnectGateHook: Send + Sync {
 ///
 /// Non-`Clone`, non-`Default`, non-`Deserialize`, private fields. Consumed by settlement.
 #[derive(Debug)]
-pub(crate) struct SettlementPermit {
+pub struct SettlementPermit {
     key: ReceiptKey,
     _sealed: (),
 }
@@ -111,7 +154,7 @@ impl SettlementPermit {
         Self { key, _sealed: () }
     }
 
-    pub(crate) fn key(&self) -> &ReceiptKey {
+    pub fn key(&self) -> &ReceiptKey {
         &self.key
     }
 }
@@ -121,7 +164,7 @@ impl SettlementPermit {
 ///
 /// Non-`Clone`, non-`Default`, non-`Deserialize`, private fields. Consumed by recovery settlement.
 #[derive(Debug)]
-pub(crate) struct RecoveryPermit {
+pub struct RecoveryPermit {
     key: ReceiptKey,
     _sealed: (),
 }
@@ -131,7 +174,7 @@ impl RecoveryPermit {
         Self { key, _sealed: () }
     }
 
-    pub(crate) fn key(&self) -> &ReceiptKey {
+    pub fn key(&self) -> &ReceiptKey {
         &self.key
     }
 }
@@ -149,7 +192,7 @@ const RESERVED_OUTCOME_BYTES: usize = 192;
 /// Storage evidence for a definite Create failure.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum StorageEvidence {
+pub enum StorageEvidence {
     NotTouched,
     PriorAvailable,
     DetachedAvailable,
@@ -164,7 +207,7 @@ pub(crate) enum StorageEvidence {
     rename_all_fields = "camelCase",
     deny_unknown_fields
 )]
-pub(crate) enum CreateOutcome {
+pub enum CreateOutcome {
     Created {
         outcome_digest: String,
     },
@@ -187,7 +230,7 @@ impl CreateOutcome {
 /// Minimal retained Host commitment for one command, excluding its launch inputs.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct ReceiptRecord {
+pub struct ReceiptRecord {
     schema_version: u32,
     request_id: String,
     operation: String,
@@ -238,7 +281,7 @@ struct StoreIdentity {
 }
 
 /// The sole writer holds the root lock for the lifetime of the NanoHost process.
-pub(crate) struct ReceiptStore {
+pub struct ReceiptStore {
     root: PathBuf,
     directory: File,
     _lock: File,
@@ -249,7 +292,7 @@ pub(crate) struct ReceiptStore {
 
 impl ReceiptStore {
     /// Opens the fixed Host directory, allowing a new identity only before any retained history.
-    pub(crate) fn open_fixed(
+    pub fn open_fixed(
         context: &CredentialSelectionContext,
         rebuild_marker: &Path,
         epoch: &str,
@@ -263,7 +306,7 @@ impl ReceiptStore {
         )
     }
 
-    pub(crate) fn open(
+    pub fn open(
         root: &Path,
         volume_root: &Path,
         rebuild_marker: &Path,
@@ -364,12 +407,12 @@ impl ReceiptStore {
     }
 
     /// Returns the store pin for authenticated readiness.
-    pub(crate) fn instance_id(&self) -> &str {
+    pub fn instance_id(&self) -> &str {
         &self.identity.store_instance_id
     }
 
     /// Advances the attestation only after Core acknowledged this readiness.
-    pub(crate) fn record_readiness(&mut self, generation: u64) -> io::Result<()> {
+    pub fn record_readiness(&mut self, generation: u64) -> io::Result<()> {
         self.check_identity()?;
         if generation < self.identity.last_readiness_generation {
             return Err(invalid());
@@ -1035,7 +1078,7 @@ impl ReceiptStore {
     }
 
     /// Retires a verified key before unlinking its receipt, including an older still-retained Q.
-    pub(crate) fn ack(&mut self, key: &str) -> io::Result<()> {
+    pub fn ack(&mut self, key: &str) -> io::Result<()> {
         self.check_identity()?;
         if !hex_id(key) || !is_missing(&self.staging_path(key))? {
             return Err(invalid());
@@ -1210,7 +1253,7 @@ impl ReceiptStore {
         self.directory.sync_all()
     }
 
-    pub(crate) fn check_identity(&self) -> io::Result<()> {
+    pub fn check_identity(&self) -> io::Result<()> {
         if !is_missing(&self.root.join(IDENTITY_STAGING))?
             || read_json::<StoreIdentity>(&self.root.join(IDENTITY), None)? != self.identity
         {
@@ -1342,7 +1385,7 @@ impl ReceiptStore {
 }
 
 /// Recreates Core's complete canonical command hash from the private carriage.
-pub(crate) fn create_request_id(input: &Value) -> Option<String> {
+pub fn create_request_id(input: &Value) -> Option<String> {
     let identity = |name| input.get(name)?.as_str();
     canonical_hash(&json!({
         "backendSessionId": identity("backendSessionId")?,
@@ -1355,7 +1398,7 @@ pub(crate) fn create_request_id(input: &Value) -> Option<String> {
 }
 
 /// Stop replay proves the same writer observation, not the live resource counters.
-pub(crate) fn stop_outcome_digest(result: &Value) -> io::Result<String> {
+pub fn stop_outcome_digest(result: &Value) -> io::Result<String> {
     let mut proof = result.clone();
     proof
         .as_object_mut()
@@ -1365,7 +1408,7 @@ pub(crate) fn stop_outcome_digest(result: &Value) -> io::Result<String> {
 }
 
 /// Hashes a complete canonical proof without storing its unbounded target array.
-pub(crate) fn outcome_digest(value: &Value) -> Result<String, &'static str> {
+pub fn outcome_digest(value: &Value) -> Result<String, &'static str> {
     Ok(format!("sha256:{}", canonical_hash(value)?))
 }
 
@@ -1508,11 +1551,11 @@ fn read_staging<T: serde::de::DeserializeOwned>(
 
 /// Outcome of attempting to authorize a new Create receipt vs replaying a settled one (C7, A3).
 /// Candidate submitted to the single-writer receipt actor for readiness confirmation (C7, A11).
-pub(crate) struct LiveCreateCandidate {
-    pub(crate) id: String,
-    pub(crate) original_request: String,
-    pub(crate) attempt: String,
-    pub(crate) storage: StorageAttachmentRequest,
+pub struct LiveCreateCandidate {
+    pub id: String,
+    pub original_request: String,
+    pub attempt: String,
+    pub storage: StorageAttachmentRequest,
 }
 
 /// Immutable read-only snapshot of `ReceiptStore`'s committed records (U8 / U9 / Ruling 7).
@@ -1521,7 +1564,7 @@ pub(crate) struct LiveCreateCandidate {
 /// durable disk commit. Has ZERO write methods. The driver owns its own `Arc<ReceiptIndexSnapshot>`
 /// updated via a channel from the writer (zero `RwLock`, zero lock shared with writer/workers).
 #[derive(Clone)]
-pub(crate) struct ReceiptIndexSnapshot {
+pub struct ReceiptIndexSnapshot {
     version: u64,
     identity: StoreIdentity,
     records: BTreeMap<String, ReceiptRecord>,
@@ -1533,7 +1576,7 @@ pub(crate) struct ReceiptIndexSnapshot {
 
 impl ReceiptIndexSnapshot {
     /// Empty placeholder snapshot (version 0, no records) before a store is attached.
-    pub(crate) fn empty() -> Arc<Self> {
+    pub fn empty() -> Arc<Self> {
         Arc::new(Self {
             version: 0,
             identity: StoreIdentity {
@@ -1554,27 +1597,27 @@ impl ReceiptIndexSnapshot {
     }
 
     /// Monotonic durable commit version of this snapshot.
-    pub(crate) fn version(&self) -> u64 {
+    pub fn version(&self) -> u64 {
         self.version
     }
 
     /// Store instance ID pin from the committed identity.
-    pub(crate) fn instance_id(&self) -> &str {
+    pub fn instance_id(&self) -> &str {
         &self.identity.store_instance_id
     }
 
     /// Current physical Epoch from the committed store identity.
-    pub(crate) fn current_physical_epoch(&self) -> &str {
+    pub(super) fn current_physical_epoch(&self) -> &str {
         &self.identity.current_physical_epoch
     }
 
     /// Returns true if `key` was quarantined due to an unreadable/corrupt disk record (U9).
-    pub(crate) fn is_quarantined(&self, key: &str) -> bool {
+    pub(super) fn is_quarantined(&self, key: &str) -> bool {
         self.quarantined_keys.contains(key)
     }
 
     /// Closed read-only lookup of a receipt key from this immutable snapshot.
-    pub(crate) fn lookup(&self, key: &str) -> (&'static str, Option<ReceiptRecord>) {
+    pub fn lookup(&self, key: &str) -> (&'static str, Option<ReceiptRecord>) {
         if !hex_id(key)
             || self.staged_keys.contains(key)
             || self.quarantined_keys.contains(key)
@@ -1593,7 +1636,7 @@ impl ReceiptIndexSnapshot {
 
     /// Read-only settled Stop evidence lookup used by `HostKernel::schedule` before counting
     /// `exec:aggregate` capacity (U2 / U8). Zero locks, zero disk I/O.
-    pub(crate) fn settled_stop_evidence(&self, key: &ReceiptKey) -> Option<(String, String, u64)> {
+    pub(super) fn settled_stop_evidence(&self, key: &ReceiptKey) -> Option<(String, String, u64)> {
         match self.readback_inner(key) {
             Ok(ReadbackEvidence::Settled(SettledReceiptEvidence::StopDeleted {
                 storage_ref,
@@ -1608,7 +1651,7 @@ impl ReceiptIndexSnapshot {
     }
 
     /// Readback used by workers (triggers test reconnect gate when Stop receipt is missing).
-    pub(crate) fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String> {
+    pub fn readback(&self, key: &ReceiptKey) -> Result<ReadbackEvidence, String> {
         let res = self.readback_inner(key);
         #[cfg(test)]
         if matches!(res, Ok(ReadbackEvidence::Absent))
@@ -1724,7 +1767,7 @@ impl ReceiptIndexSnapshot {
         }
     }
 
-    pub(crate) fn settled_unmaterialized_create_evidence(
+    pub fn settled_unmaterialized_create_evidence(
         &self,
         request_id: &str,
         origin_physical_epoch: &str,
@@ -1861,7 +1904,7 @@ fn receipt_key_request_id(key: &ReceiptKey) -> &str {
 /// the driver. All durable writes serialize on the single writer thread; settlement requires a
 /// non-`Clone` `SettlementPermit` or `RecoveryPermit` minted exclusively by the writer.
 #[derive(Clone)]
-pub(crate) struct SharedReceiptStore {
+pub struct SharedReceiptStore {
     latest: tokio::sync::watch::Receiver<Arc<ReceiptIndexSnapshot>>,
     committed_version: Arc<AtomicU64>,
     writer_tx: tokio::sync::mpsc::UnboundedSender<ReceiptWriterCmd>,
@@ -1872,7 +1915,7 @@ impl SharedReceiptStore {
     /// Opens the initial immutable index snapshot and dedicated writer thread.
     /// Refuses start (`Err`) if directory enumeration or shared identity read fails;
     /// quarantines individual unreadable record keys while healthy keys proceed (U9 / Ruling 3).
-    pub(crate) fn try_new(store: ReceiptStore) -> Result<Self, String> {
+    pub fn try_new(store: ReceiptStore) -> Result<Self, String> {
         let initial = store.build_memory_index()?;
         Ok(Self::spawn_writer(store, initial))
     }
@@ -2151,13 +2194,13 @@ impl SharedReceiptStore {
     }
 
     /// Returns a cloned `Arc` to the latest immutable `ReceiptIndexSnapshot` (read-only view).
-    pub(crate) fn snapshot(&self) -> Arc<ReceiptIndexSnapshot> {
+    pub fn snapshot(&self) -> Arc<ReceiptIndexSnapshot> {
         Arc::clone(&*self.latest.borrow())
     }
 
     /// Subscribes the driver to immutable `Arc<ReceiptIndexSnapshot>` updates published by the
     /// writer after each durable commit (U8: zero lock shared with writer on the driver thread).
-    pub(crate) fn subscribe_driver_index(
+    pub fn subscribe_driver_index(
         &self,
     ) -> (
         Arc<ReceiptIndexSnapshot>,
@@ -2214,12 +2257,12 @@ impl SharedReceiptStore {
     }
 
     /// Returns the store pin for authenticated readiness from the latest immutable snapshot.
-    pub(crate) fn instance_id(&self) -> Result<String, String> {
+    pub fn instance_id(&self) -> Result<String, String> {
         Ok(self.snapshot().instance_id().to_owned())
     }
 
     /// Advances the readiness attestation synchronously on the dedicated writer thread.
-    pub(crate) fn record_readiness(&self, generation: u64) -> io::Result<()> {
+    pub fn record_readiness(&self, generation: u64) -> io::Result<()> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.writer_tx
             .send(ReceiptWriterCmd::RecordReadiness {
@@ -2232,7 +2275,7 @@ impl SharedReceiptStore {
     }
 
     /// Advances the readiness attestation asynchronously on the dedicated writer thread (H-P6).
-    pub(crate) async fn record_readiness_async(&self, generation: u64) -> io::Result<()> {
+    pub async fn record_readiness_async(&self, generation: u64) -> io::Result<()> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.writer_tx
             .send(ReceiptWriterCmd::RecordReadiness {
@@ -2245,7 +2288,7 @@ impl SharedReceiptStore {
     }
 
     /// Verifies the store identity file is intact on disk via the dedicated writer thread.
-    pub(crate) fn check_identity(&self) -> io::Result<()> {
+    pub fn check_identity(&self) -> io::Result<()> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.writer_tx
             .send(ReceiptWriterCmd::CheckIdentity {
@@ -2257,7 +2300,7 @@ impl SharedReceiptStore {
     }
 
     /// Retires a verified receipt key after Core ACK on the dedicated writer thread.
-    pub(crate) fn ack(&self, key: &str) -> io::Result<()> {
+    pub fn ack(&self, key: &str) -> io::Result<()> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.writer_tx
             .send(ReceiptWriterCmd::Ack {
@@ -2270,7 +2313,7 @@ impl SharedReceiptStore {
     }
 
     /// Enqueues T18 receipt retirement verified against the known target's sandbox/epoch (U2).
-    pub(crate) fn enqueue_ack_verified(
+    pub fn enqueue_ack_verified(
         &self,
         key: String,
         expected_sandbox_id: String,
@@ -2286,12 +2329,12 @@ impl SharedReceiptStore {
     }
 
     /// Returns the closed receipt status and optional retained record from the immutable snapshot.
-    pub(crate) fn lookup_receipt(&self, key: &str) -> (&'static str, Option<ReceiptRecord>) {
+    pub fn lookup_receipt(&self, key: &str) -> (&'static str, Option<ReceiptRecord>) {
         self.snapshot().lookup(key)
     }
 
     /// Confirms which live-Create candidates match settled or retired receipts from snapshot.
-    pub(crate) fn confirm_live_creates(
+    pub fn confirm_live_creates(
         &self,
         candidates: &[LiveCreateCandidate],
     ) -> Result<Vec<String>, String> {
@@ -2311,7 +2354,7 @@ impl SharedReceiptStore {
     }
 
     /// Returns settled `StorageEvidence` when a Create request settled as an unmaterialized failure.
-    pub(crate) fn settled_unmaterialized_create_evidence(
+    pub fn settled_unmaterialized_create_evidence(
         &self,
         request_id: &str,
         origin_physical_epoch: &str,
@@ -2331,7 +2374,7 @@ impl SharedReceiptStore {
     }
 
     /// Checks whether a Create request settled as an unmaterialized pre-dispatch failure.
-    pub(crate) fn is_settled_unmaterialized_create(
+    pub(super) fn is_settled_unmaterialized_create(
         &self,
         request_id: &str,
         origin_physical_epoch: &str,

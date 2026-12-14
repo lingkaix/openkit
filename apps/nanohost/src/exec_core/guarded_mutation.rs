@@ -77,7 +77,7 @@ pub(super) trait ReceiptStoreAccess: Send + Sync {
 }
 
 /// Decision returned by the pre-commit validation closure in `GuardedMutation::guarded`.
-pub(crate) enum ValidateDecision<P> {
+pub enum ValidateDecision<P> {
     /// Inputs valid and no local mutation occurred yet; proceed to admission + issue.
     Proceed(P),
     /// Pre-commit refusal with zero external write/residue (always maps to `NoIssue`, never `PendingRecovery`).
@@ -94,7 +94,7 @@ pub(crate) enum ValidateDecision<P> {
 ///
 /// Each submit reports one closed outcome: proved-not-sent, proved result, partial local work,
 /// maybe-sent/uncertain, or Epoch fault.
-pub(crate) enum IssueResult<T> {
+pub enum IssueResult<T> {
     /// Backend effect succeeded with optional durable settlement evidence.
     Proved {
         value: T,
@@ -126,13 +126,13 @@ pub(crate) enum IssueResult<T> {
 /// Internal variants are constructed exclusively by `GuardedMutation` so pre-commit closures
 /// cannot forge `PendingRecovery` (`Unknown`) without crossing the admission/dispatch boundary.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct MutationDisposition<T> {
+pub struct MutationDisposition<T> {
     inner: DispositionKind<T>,
 }
 
 /// Public read-only classification of a `MutationDisposition<T>`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum DispositionKind<T> {
+pub enum DispositionKind<T> {
     /// Refused or cancelled before any backend issue (`residue == None`).
     NoIssue {
         cause: String,
@@ -227,12 +227,12 @@ impl<T> MutationDisposition<T> {
     }
 
     /// Borrows the sealed disposition classification.
-    pub(crate) fn kind(&self) -> &DispositionKind<T> {
+    pub fn kind(&self) -> &DispositionKind<T> {
         &self.inner
     }
 
     /// Consumes the wrapper and exposes its classification for settlement mapping.
-    pub(crate) fn into_kind(self) -> DispositionKind<T> {
+    pub fn into_kind(self) -> DispositionKind<T> {
         self.inner
     }
 }
@@ -263,11 +263,11 @@ impl ActivePermit {
 }
 
 /// Namespace for the single guarded-mutation delivery engine and receipt readback (U5 / U9).
-pub(crate) struct GuardedMutation;
+pub struct GuardedMutation;
 
 impl GuardedMutation {
     /// Reads back durable receipt evidence for `key` (`readback(Key) -> Evidence`).
-    pub(crate) fn readback(
+    pub fn readback(
         receipts: &SharedReceiptStore,
         key: &ReceiptKey,
     ) -> Result<ReadbackEvidence, String> {
@@ -278,7 +278,7 @@ impl GuardedMutation {
     ///
     /// Replaces caller-composed `Option<store>/Option<key>`. First admission mints a non-`Clone`
     /// `SettlementPermit` that this delivery point consumes to settle (normal, refused, or late).
-    pub(crate) async fn guarded_with_receipt<P, T, V, VFut, I, IFut>(
+    pub async fn guarded_with_receipt<P, T, V, VFut, I, IFut>(
         ctx: &ExecCtx,
         receipts: &SharedReceiptStore,
         key: ReceiptKey,
@@ -295,7 +295,7 @@ impl GuardedMutation {
     }
 
     /// Delivery entry for non-receipt mutations (Image, Volume, Transfer, Provider, Carrier — U5 / U9).
-    pub(crate) async fn guarded_without_receipt<P, T, V, VFut, I, IFut>(
+    pub async fn guarded_without_receipt<P, T, V, VFut, I, IFut>(
         ctx: &ExecCtx,
         validate: V,
         issue: I,
@@ -383,7 +383,7 @@ impl GuardedMutation {
     ///
     /// Re-verifies the original disk record on the writer (including quarantined keys) and
     /// issues a limited `RecoveryPermit` only when the record is `PendingAdmitted`.
-    pub(crate) async fn recover_pending_async<T, I, IFut>(
+    pub async fn recover_pending_async<T, I, IFut>(
         ctx: &ExecCtx,
         receipts: &SharedReceiptStore,
         key: ReceiptKey,

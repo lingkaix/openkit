@@ -6,6 +6,9 @@
 //! Admission requires proof that existing siblings report `populated 0` or a sibling directory is proved removed; only readable, well-formed population may wait for a bounded drain, and every other refusal is immediate.
 //! A refusal prints one fixed cause and returns a restartable error so `ExecStopPost=` repeats the slice signal and systemd tries again.
 
+// Owner of Epoch start-barrier polling clock.
+#![allow(clippy::disallowed_methods)]
+
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -37,7 +40,7 @@ const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Immediately returns a static cause when a cgroup cannot be read, this process is not directly in `openkit-nanohost.service` under `openkit-nanohost.slice`, the service cgroup contains any other process, or a sibling population field is malformed, missing or duplicated.
 /// Returns the same populated-subtree cause if a well-formed sibling still reports `populated 1` at the bound.
 /// `populated 0` covers that sibling's whole subtree; a missing events file or entry type counts as absence only when metadata proves the sibling directory removed under a still-valid slice.
-pub(crate) fn require_previous_failure_group_gone(
+pub fn require_previous_failure_group_gone(
     cgroup_mount: &Path,
     self_cgroup_path: &Path,
     self_pid: u32,

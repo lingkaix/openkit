@@ -4,6 +4,9 @@
 //! measurements hold their admission slot until they end, even after a response
 //! deadline; they never hold the runtime monitor or a connection-state lock.
 
+// Owner of live inspection UNIX listener, snapshot locks, and clocks.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -32,7 +35,7 @@ const SERVER_LIMIT: Duration = Duration::from_secs(5);
 
 /// Closed evidence refusals; never expose underlying OS errors or observations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Failure {
+pub enum Failure {
     NotRunning,
     AccessDenied,
     ConnectionUnavailable,
@@ -131,14 +134,14 @@ struct Current {
 
 /// Read-only projection retained by the real coordinator and its fence monitor.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ReadinessInventory {
-    pub(crate) host_sequence: u64,
-    pub(crate) slot_count: usize,
-    pub(crate) live_sandboxes: Vec<String>,
-    pub(crate) live_mounts: Vec<String>,
+pub struct ReadinessInventory {
+    pub host_sequence: u64,
+    pub slot_count: usize,
+    pub live_sandboxes: Vec<String>,
+    pub live_mounts: Vec<String>,
 }
 
-pub(crate) struct InspectionState {
+pub struct InspectionState {
     epoch: String,
     coordinator: ProcessStamp,
     gateway: ProcessStamp,
@@ -148,7 +151,7 @@ pub(crate) struct InspectionState {
 
 impl InspectionState {
     /// Pins this coordinator and its already proved distinct Gateway child.
-    pub(crate) fn new(epoch: String, gateway_pid: u32) -> Result<Arc<Self>, Failure> {
+    pub fn new(epoch: String, gateway_pid: u32) -> Result<Arc<Self>, Failure> {
         let coordinator = ProcessStamp::read(std::process::id())?;
         let gateway = ProcessStamp::read(gateway_pid)?;
         if !crate::contract::canonical_v7(&epoch, "hepoch_") || gateway == coordinator {
@@ -168,7 +171,7 @@ impl InspectionState {
     }
 
     /// Updates real Host-reported readiness inventory and monotonic per-Epoch sequence (r15, H2).
-    pub(crate) fn record_readiness_inventory(
+    pub fn record_readiness_inventory(
         &self,
         inventory: ReadinessInventory,
     ) -> Result<(), &'static str> {
@@ -179,7 +182,7 @@ impl InspectionState {
     }
 
     /// A missing or unreadable census cannot attest that the Epoch is empty.
-    pub(crate) fn readiness_inventory(&self) -> Option<ReadinessInventory> {
+    pub fn readiness_inventory(&self) -> Option<ReadinessInventory> {
         let guard = self.readiness_inventory.lock().ok()?;
         (guard.host_sequence > 0).then(|| guard.clone())
     }
@@ -205,14 +208,14 @@ impl InspectionState {
     }
 
     /// Clears availability before reconnect; the Epoch itself stays unchanged.
-    pub(crate) fn clear(&self) {
+    pub fn clear(&self) {
         if let Ok(mut current) = self.current.lock() {
             Self::advance(&mut current);
         }
     }
 
     /// Permanently closes this owner before fencing or teardown.
-    pub(crate) fn close(&self) {
+    pub fn close(&self) {
         if let Ok(mut current) = self.current.lock() {
             Self::advance(&mut current);
             current.alive = false;
@@ -257,14 +260,14 @@ impl InspectionState {
 }
 
 /// Clears observation on every native-session return or future cancellation.
-pub(crate) struct ConnectionObservation {
+pub struct ConnectionObservation {
     state: Arc<InspectionState>,
     version: Option<u64>,
 }
 
 impl ConnectionObservation {
     /// Starts a non-ready attempt; only the native readiness ACK can admit it.
-    pub(crate) fn new(state: Arc<InspectionState>) -> Self {
+    pub fn new(state: Arc<InspectionState>) -> Self {
         let version = state.current.lock().ok().map(|mut current| {
             InspectionState::advance(&mut current);
             current.version
@@ -273,7 +276,7 @@ impl ConnectionObservation {
     }
 
     /// A transport that ended before readiness cannot republish a stale binding.
-    pub(crate) fn record_admission(&self, identity: &str, deployment: &str, generation: u64) {
+    pub fn record_admission(&self, identity: &str, deployment: &str, generation: u64) {
         if let Ok(mut current) = self.state.current.lock()
             && current.alive
             && self.version == Some(current.version)
@@ -336,14 +339,14 @@ impl Sources {
 }
 
 /// Coordinator-owned local listener; dropping it aborts all response tasks.
-pub(crate) struct InspectionServer {
+pub struct InspectionServer {
     state: Arc<InspectionState>,
     task: AbortHandle,
 }
 
 impl InspectionServer {
     /// Binds the one production abstract entry. Failure affects inspection only.
-    pub(crate) fn start(state: Arc<InspectionState>) -> Result<Self, Failure> {
+    pub fn start(state: Arc<InspectionState>) -> Result<Self, Failure> {
         // SAFETY: geteuid has no memory preconditions or side effects.
         if unsafe { libc::geteuid() } != 0 {
             return Err(Failure::AccessDenied);
@@ -1272,7 +1275,7 @@ fn output_before(value: &Value, deadline: Instant) -> Result<(), Failure> {
 }
 
 /// Executes the fixed command before TLS, credentials, Epoch or service setup.
-pub(crate) fn cli() -> Result<(), Failure> {
+pub fn cli() -> Result<(), Failure> {
     let deadline = Instant::now() + CLI_LIMIT;
     let nonce = request_nonce(&input_before(deadline)?)?;
     // SAFETY: geteuid has no memory preconditions or side effects.

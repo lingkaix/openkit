@@ -2,6 +2,9 @@
 //!
 //! Invalidation and prior-epoch facts are plain log lines written by their callers. Recovery never reads them back.
 
+// Owner of Epoch rebuild fence evidence files.
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
@@ -17,6 +20,12 @@ pub const REBUILD_TARGET: Duration = Duration::from_secs(90);
 
 /// Inclusive fence-to-ready hard bound; a violation is reported before the next process rebuilds.
 pub const REBUILD_HARD_LIMIT: Duration = Duration::from_secs(300);
+
+/// Writes one private epoch configuration file with mode `0600`.
+pub(super) fn write_private_file(path: &Path, contents: &str) -> io::Result<()> {
+    fs::write(path, contents)?;
+    fs::set_permissions(path, PermissionsExt::from_mode(0o600))
+}
 
 /// Observable startup state needed to distinguish fresh start from recovery.
 pub struct RecoveryObservation {
@@ -206,7 +215,7 @@ fn prune_custody(root: &Path, current: &str) -> io::Result<()> {
 /// # Errors
 ///
 /// Returns an I/O or invalid-data error when observable recovery state cannot be read safely.
-pub(crate) fn observe_recovery_at(
+pub fn observe_recovery_at(
     state_root: &Path,
     run_root: &Path,
     fence_path: &Path,
@@ -263,7 +272,7 @@ fn read_fence_started(path: &Path) -> io::Result<Option<SystemTime>> {
 }
 
 /// Creates one marker atomically and preserves an existing first-fence timestamp.
-pub(crate) fn record_fence_started_at(path: &Path, fence_started: SystemTime) -> io::Result<()> {
+pub fn record_fence_started_at(path: &Path, fence_started: SystemTime) -> io::Result<()> {
     let nanos = u64::try_from(
         fence_started
             .duration_since(UNIX_EPOCH)
@@ -290,7 +299,7 @@ pub(crate) fn record_fence_started_at(path: &Path, fence_started: SystemTime) ->
 }
 
 /// Removes one consumed marker at an explicit path while preserving removal failures.
-pub(crate) fn clear_fence_started_at(path: &Path) -> io::Result<()> {
+pub fn clear_fence_started_at(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),

@@ -1,5 +1,8 @@
 //! Local administrator command surface for the fixed NanoHost Image Store.
 
+// Owner of image-store CLI command deadline clocks.
+#![allow(clippy::disallowed_methods)]
+
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Host-global strictly monotonic attempt identity (D4 / SC2).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(crate) struct AttemptId(u64);
+pub struct AttemptId(u64);
 
 impl AttemptId {
     /// Internal constructor used only by `HostControl::mint_attempt_id`.
@@ -17,7 +17,7 @@ impl AttemptId {
     }
 
     /// Returns the positive monotonic `u64` value for wire reporting and diagnostics.
-    pub(crate) const fn as_u64(self) -> u64 {
+    pub const fn as_u64(self) -> u64 {
         self.0
     }
 
@@ -30,14 +30,14 @@ impl AttemptId {
 
 /// Exact attempt target key tying one `AttemptId` to its owning `object_id`.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(crate) struct AttemptKey {
+pub struct AttemptKey {
     pub object_id: String,
     pub attempt_id: AttemptId,
 }
 
 impl AttemptKey {
     /// Creates an `AttemptKey` pairing `object_id` with `attempt_id`.
-    pub(crate) fn new(object_id: impl Into<String>, attempt_id: AttemptId) -> Self {
+    pub fn new(object_id: impl Into<String>, attempt_id: AttemptId) -> Self {
         Self {
             object_id: object_id.into(),
             attempt_id,
@@ -47,21 +47,21 @@ impl AttemptKey {
 
 /// Operation kind for an admitted attempt (`StartObject` vs `StopObject`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AttemptOp {
+pub enum AttemptOp {
     StartObject,
     StopObject,
 }
 
 /// Standing service categories adopted under a Sandbox incarnation before `Running` (Delta 1 D3).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum StandingServiceKind {
+pub enum StandingServiceKind {
     Bridge,
     BootstrapMonitor,
 }
 
 /// Metadata record for a standing service adopted under an incarnation (not an attempt child).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct StandingServiceRecord {
+pub struct StandingServiceRecord {
     pub kind: StandingServiceKind,
     pub incarnation_id: String,
     pub service_id: String,
@@ -70,7 +70,7 @@ pub(crate) struct StandingServiceRecord {
 /// Partial-work cleanup facts retained when Create is cancelled after attach or projection
 /// and before Gateway Create (Delta 1 O2).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct RetainedCleanupFacts {
+pub struct RetainedCleanupFacts {
     pub storage_attached: bool,
     pub projection_prepared: bool,
     pub ingress_admitted: bool,
@@ -78,23 +78,23 @@ pub(crate) struct RetainedCleanupFacts {
 }
 
 /// Original writer absence or a retiring epoch's complete renewal proof.
-pub(crate) struct WriterAbsenceProof<'a>(Option<&'a str>);
+pub struct WriterAbsenceProof<'a>(Option<&'a str>);
 
 impl<'a> WriterAbsenceProof<'a> {
     #[allow(dead_code)]
-    pub(crate) fn for_sandbox(sandbox_name: &'a str) -> Self {
+    pub fn for_sandbox(sandbox_name: &'a str) -> Self {
         Self(Some(sandbox_name))
     }
 
-    pub(crate) fn for_renewal() -> Self {
+    pub fn for_renewal() -> Self {
         Self(None)
     }
 
-    pub(crate) fn covers(&self, sandbox_id: &str) -> bool {
+    pub fn covers(&self, sandbox_id: &str) -> bool {
         self.0.is_none_or(|original| original == sandbox_id)
     }
 
-    pub(crate) fn is_renewal(&self) -> bool {
+    pub fn is_renewal(&self) -> bool {
         self.0.is_none()
     }
 
@@ -108,17 +108,17 @@ static NEXT_STANDING_CUSTODY_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Opaque monotonic identifier for a heavy standing resource owned by `epoch_runtime` (U4 / U8 / U10 R4).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(crate) struct StandingCustodyId(u64);
+pub struct StandingCustodyId(u64);
 
 impl StandingCustodyId {
     /// Allocates a fresh process-unique standing custody ID.
-    pub(crate) fn allocate() -> Self {
+    pub fn allocate() -> Self {
         Self(NEXT_STANDING_CUSTODY_ID.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Returns the underlying monotonic value for diagnostics/vault indexing.
     #[allow(dead_code)]
-    pub(crate) const fn as_u64(self) -> u64 {
+    pub const fn as_u64(self) -> u64 {
         self.0
     }
 }
@@ -128,7 +128,7 @@ impl StandingCustodyId {
 /// Carries zero heavy I/O objects and performs zero I/O or blocking Drop on the control loop.
 /// The actual heavy `CredentialCarrier`, `OpenSandboxBridge`, and `WorkerBootstrapMonitor`
 /// stay in `epoch_runtime::StandingResourceVault` indexed by `id()`.
-pub(crate) struct StandingCustodyHandle {
+pub struct StandingCustodyHandle {
     id: StandingCustodyId,
     alive: Arc<AtomicBool>,
     probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -145,7 +145,7 @@ impl std::fmt::Debug for StandingCustodyHandle {
 
 impl StandingCustodyHandle {
     /// Creates a new live custody handle paired with its vault ID.
-    pub(crate) fn new(id: StandingCustodyId) -> Self {
+    pub fn new(id: StandingCustodyId) -> Self {
         Self {
             id,
             alive: Arc::new(AtomicBool::new(true)),
@@ -154,7 +154,7 @@ impl StandingCustodyHandle {
     }
 
     /// Creates a new live custody handle paired with a lock-free liveness probe.
-    pub(crate) fn with_probe(
+    pub fn with_probe(
         id: StandingCustodyId,
         probe: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Self {
@@ -166,13 +166,13 @@ impl StandingCustodyHandle {
     }
 
     /// Returns the vault ID for this standing resource.
-    pub(crate) const fn id(&self) -> StandingCustodyId {
+    pub const fn id(&self) -> StandingCustodyId {
         self.id
     }
 
     /// Returns true while this standing custody handle has not been retired and its
     /// underlying standing resource remains live.
-    pub(crate) fn is_alive(&self) -> bool {
+    pub(super) fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire) && self.probe.as_ref().is_none_or(|p| p())
     }
 
@@ -183,14 +183,14 @@ impl StandingCustodyHandle {
 
     /// Returns a read-only clone of the atomic alive flag for vault/test observation.
     #[allow(dead_code)]
-    pub(crate) fn alive_flag(&self) -> Arc<AtomicBool> {
+    pub fn alive_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.alive)
     }
 }
 
 /// Configured NanoHost identity and deployment used to filter companion metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CredentialSelectionContext {
+pub struct CredentialSelectionContext {
     /// Configured NanoHost identity id.
     pub identity_id: String,
     /// Declared deployment id.
@@ -199,7 +199,7 @@ pub(crate) struct CredentialSelectionContext {
 
 /// Storage identity tuple bound to one standing Sandbox incarnation.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SandboxStorageTuple {
+pub struct SandboxStorageTuple {
     pub storage_ref: String,
     pub attachment_generation: u64,
     pub scope_digest: String,
@@ -210,7 +210,7 @@ pub(crate) struct SandboxStorageTuple {
 ///
 /// Carries only lightweight custody references (zero heavy I/O handles or fds).
 #[derive(Clone)]
-pub(crate) struct SandboxFacts {
+pub struct SandboxFacts {
     pub incarnation_id: String,
     pub sandbox_id: String,
     pub sandbox_binding_ref: String,
@@ -229,7 +229,7 @@ pub(crate) struct SandboxFacts {
 impl SandboxFacts {
     /// R2 / H-P2: compares every admitted identity field including `layout_digest` and both
     /// binding refs before allowing publication or update of a target record.
-    pub(crate) fn matches_admitted_identity(&self, admitted: &Self) -> bool {
+    pub(super) fn matches_admitted_identity(&self, admitted: &Self) -> bool {
         self.incarnation_id == admitted.incarnation_id
             && self.sandbox_id == admitted.sandbox_id
             && self.sandbox_binding_ref == admitted.sandbox_binding_ref

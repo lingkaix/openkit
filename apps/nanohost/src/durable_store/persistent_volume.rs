@@ -1,5 +1,8 @@
 //! Epoch-external retained Worker volume storage.
 
+// Owner of persistent volume filesystem writes and bounded storage clocks.
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -35,13 +38,13 @@ use crate::contract::{
 
 
 /// Definite seed refusal after the stopped container and staging are removed.
-pub(crate) const IMAGE_SEED_REJECTED: &str = "persistent storage image seed failed";
+pub const IMAGE_SEED_REJECTED: &str = "persistent storage image seed failed";
 
 /// Failed Docker copy after the stopped container and staging are removed.
-pub(crate) const IMAGE_SEED_COPY_FAILED: &str = "private Docker seed copy failed";
+pub const IMAGE_SEED_COPY_FAILED: &str = "private Docker seed copy failed";
 
 /// Unwound extractor after the stopped container and staging are removed.
-pub(crate) const IMAGE_SEED_EXTRACTION_FAILED: &str = "private Docker seed extraction failed";
+pub const IMAGE_SEED_EXTRACTION_FAILED: &str = "private Docker seed extraction failed";
 
 const METADATA_NAME: &str = "identity.json";
 const MAX_TARGETS: usize = 32;
@@ -229,7 +232,7 @@ impl PersistentVolumeStore {
     /// Resolves only the currently admitted association; never discovers or repairs storage.
     pub fn resolve_collection(
         &self,
-        command: &super::collect_types::CollectCommand,
+        command: &super::collect_staging::CollectCommand,
     ) -> Result<CollectionWorktree, &'static str> {
         let invalid = "collection attachment unproved";
         let open = |parent: &OwnedFd, name: &OsStr, directory: bool| {
@@ -346,7 +349,7 @@ impl PersistentVolumeStore {
     }
 
     /// Reads one exact locally installed image without acquisition or build, bounded by `ExecCtx` (D5).
-    pub(crate) fn inspect_image_with_ctx(
+    pub fn inspect_image_with_ctx(
         &self,
         digest: &str,
         ctx: &ExecCtx,
@@ -360,7 +363,7 @@ impl PersistentVolumeStore {
     }
 
     /// Initializes only new targets, records attachment, and returns fixed mounts, bounded by `ExecCtx` (D5).
-    pub(crate) fn attach_with_ctx(
+    pub fn attach_with_ctx(
         &mut self,
         sandbox_id: &str,
         request: &StorageAttachmentRequest,
@@ -725,7 +728,7 @@ impl PersistentVolumeStore {
     }
 
     /// The only writer release transition. Evaluate proof against retained attachments.
-    pub(crate) fn release_writer(
+    pub fn release_writer(
         &mut self,
         proof: &crate::exec_core::WriterAbsenceProof<'_>,
     ) -> Result<(), &'static str> {
@@ -771,7 +774,7 @@ impl PersistentVolumeStore {
     }
 
     /// Detaches only the original association and writer after outside stop proof.
-    pub(crate) fn detach_stopped_writer(
+    pub fn detach_stopped_writer(
         &mut self,
         sandbox_id: &str,
         request: &StorageAttachmentRequest,
@@ -793,7 +796,7 @@ impl PersistentVolumeStore {
     }
 
     /// A historical observation can prove the original writer gone without touching a successor.
-    pub(crate) fn require_stopped_writer_detached(
+    pub fn require_stopped_writer_detached(
         &self,
         sandbox_id: &str,
         request: &StorageAttachmentRequest,
@@ -844,7 +847,7 @@ impl PersistentVolumeStore {
     }
 
     /// Clears the exact writer prepared by an unsubmitted Create.
-    pub(crate) fn release_unsubmitted_writer(
+    pub fn release_unsubmitted_writer(
         &mut self,
         proof: &crate::exec_core::WriterAbsenceProof<'_>,
         request: &StorageAttachmentRequest,
@@ -940,7 +943,7 @@ impl PersistentVolumeStore {
 
     /// Purges one exact detached association bounded by `ExecCtx` contact-point checks before rename and deletion (D5, D9).
     #[allow(dead_code)]
-    pub(crate) fn purge_with_ctx(
+    pub(super) fn purge_with_ctx(
         &mut self,
         storage_ref: &str,
         expected_generation: u64,
@@ -1666,7 +1669,7 @@ impl<R: AsRawFd + Read, F: Fn() -> Result<Duration, ()>> Read for NonBlockingPip
 /// Immutable dependency bundle passed to storage attempt workers (D2).
 #[allow(dead_code)]
 #[derive(Clone)]
-pub(crate) struct StorageWorkerDeps {
+pub struct StorageWorkerDeps {
     pub store: PersistentVolumeStore,
     /// Snapshot of attached physical sandbox names -> incarnation IDs captured by `HostControl` at dispatch time.
     pub incarnation_by_sandbox_name: BTreeMap<String, String>,
@@ -1726,7 +1729,7 @@ fn returns_from_loans(loans: AttemptLoans) -> AttemptReturns {
 
 /// Attempt worker for `storage.inspect` matching frozen L0 `AttemptRuntime::spawn` shape (D2, D5).
 #[allow(dead_code)]
-pub(crate) async fn run_storage_inspect_attempt(
+pub async fn run_storage_inspect_attempt(
     deps: StorageWorkerDeps,
     grant: AttemptGrant,
     loans: AttemptLoans,
@@ -1826,7 +1829,7 @@ pub(crate) async fn run_storage_inspect_attempt(
 
 /// Attempt worker for `storage.purge` matching frozen L0 `AttemptRuntime::spawn` shape (D2, D5, D6, D9).
 #[allow(dead_code)]
-pub(crate) async fn run_storage_purge_attempt(
+pub async fn run_storage_purge_attempt(
     deps: StorageWorkerDeps,
     grant: AttemptGrant,
     loans: AttemptLoans,
@@ -1985,7 +1988,7 @@ pub(crate) async fn run_storage_purge_attempt(
 
 /// Unified dispatcher for storage objects (`storage.inspect` / `storage.purge`) matching L0 `AttemptRuntime::spawn`.
 #[allow(dead_code)]
-pub(crate) async fn run_storage_attempt(
+pub async fn run_storage_attempt(
     deps: StorageWorkerDeps,
     grant: AttemptGrant,
     loans: AttemptLoans,

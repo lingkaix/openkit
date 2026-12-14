@@ -26,7 +26,7 @@ const FIXED_READ_ONLY_ROOTS: [&str; 10] = [
 /// # Errors
 ///
 /// Refuses every missing, unknown, malformed or unsupported authority-bearing field before effects.
-pub(crate) fn render_sandbox_policy(intent: &Value) -> Result<SandboxPolicy, &'static str> {
+pub fn render_sandbox_policy(intent: &Value) -> Result<SandboxPolicy, &'static str> {
     parse_native_policy(&render_worker_policy(intent)?)
 }
 

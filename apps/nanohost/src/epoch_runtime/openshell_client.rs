@@ -339,7 +339,7 @@ impl LifecycleEffectRequest {
     }
 
     /// Returns the original attempt lineage admitted for this request.
-    pub(crate) fn attempt_lineage(&self) -> &str {
+    pub(super) fn attempt_lineage(&self) -> &str {
         &self.authority_id
     }
 
@@ -400,7 +400,7 @@ impl WorkerBootstrapRequest {
     /// # Errors
     ///
     /// Rejects missing, oversized, or control-bearing bootstrap lineage.
-    pub(crate) fn validate(&self) -> Result<(), EpochFault> {
+    pub fn validate(&self) -> Result<(), EpochFault> {
         let lineage_valid = [
             &self.sandbox_id,
             &self.request_id,
@@ -429,7 +429,7 @@ pub struct WorkerBootstrapMonitor {
 }
 
 /// Existing response/route completion proofs with shared joins used only for diagnostics.
-pub(crate) type HarnessTaskHandles = (
+pub(super) type HarnessTaskHandles = (
     WatchedTask<Result<WorkerBootstrapCompletion, EpochFault>>,
     WatchedTask<Result<(), h2::Error>>,
 );
@@ -534,7 +534,7 @@ impl<T> std::future::Future for AbortOnDropJoin<T> {
 }
 
 /// Reads the connected Gateway's health and returns only its observed release identity.
-pub(crate) async fn observed_release_identity(
+pub async fn observed_release_identity(
     client: &OpenShellClient,
 ) -> Result<String, EpochFault> {
     let health = client
@@ -552,7 +552,7 @@ pub(crate) async fn observed_release_identity(
 
 /// Reads the connected Gateway's health bounded by `ExecCtx` (D5).
 #[allow(dead_code)]
-pub(crate) async fn observed_release_identity_with_ctx(
+pub(super) async fn observed_release_identity_with_ctx(
     client: &OpenShellClient,
     ctx: &ExecCtx,
 ) -> Result<String, EpochFault> {
@@ -563,7 +563,7 @@ pub(crate) async fn observed_release_identity_with_ctx(
 
 /// Classification of static provider activation failure at the delivery point (H-P4 / H-P5).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StaticProviderActivationError {
+pub enum StaticProviderActivationError {
     /// Read-only preflight refused or aborted BEFORE any Gateway provider write RPC was sent.
     PreWriteRefused(crate::contract::ProviderRefusal),
     /// Failed or aborted AT OR AFTER the first Gateway provider write RPC (`ImportProviderProfiles`,
@@ -573,7 +573,7 @@ pub(crate) enum StaticProviderActivationError {
 
 impl NanoHostOpenShellClient {
     /// Returns the Gateway endpoint already bound to this Epoch's SDK.
-    pub(crate) fn endpoint(&self) -> &str {
+    pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
 
@@ -618,7 +618,7 @@ impl NanoHostOpenShellClient {
     ///
     /// Returns [`EpochFault::PartialStart`] when the CA, channel, or `ExecCtx` fails.
     #[allow(dead_code)]
-    pub(crate) async fn connect_with_ctx(&mut self, ctx: &ExecCtx) -> Result<(), EpochFault> {
+    pub(super) async fn connect_with_ctx(&mut self, ctx: &ExecCtx) -> Result<(), EpochFault> {
         self.connect_with_deadline(Some(ctx.as_deadline())).await
     }
 
@@ -710,7 +710,7 @@ impl NanoHostOpenShellClient {
 
     /// Proves the connected Gateway is healthy and matches the supported release, bounded by `ExecCtx` (D5).
     #[allow(dead_code)]
-    pub(crate) async fn health_with_ctx(&self, ctx: &ExecCtx) -> Result<(), EpochFault> {
+    pub(super) async fn health_with_ctx(&self, ctx: &ExecCtx) -> Result<(), EpochFault> {
         observed_release_identity_with_ctx(self.connected()?, ctx)
             .await
             .map(|_| ())
@@ -729,7 +729,7 @@ impl NanoHostOpenShellClient {
 
     /// Realizes one admitted static Provider under `ExecCtx` (D5, H-P4, H-P5), separating
     /// read-only preflight refusals (`PreWriteRefused`) from post-write uncertainty (`PostWriteUnproved`).
-    pub(crate) async fn activate_static_provider_with_ctx(
+    pub async fn activate_static_provider_with_ctx(
         &self,
         ctx: &ExecCtx,
         sandbox: &SandboxRef,
@@ -1005,7 +1005,7 @@ impl NanoHostOpenShellClient {
     }
 
     /// Removes only known private projections after exact Sandbox absence, bounded by `ExecCtx` (D5).
-    pub(crate) async fn remove_static_providers_with_ctx(
+    pub async fn remove_static_providers_with_ctx(
         &self,
         ctx: &ExecCtx,
         bindings: &[crate::contract::StaticProviderBinding],
@@ -1235,7 +1235,7 @@ impl NanoHostOpenShellClient {
 
     /// Gets one sandbox and verifies the returned name, bounded by `ExecCtx` (D5).
     #[allow(dead_code)]
-    pub(crate) async fn get_sandbox_with_ctx(
+    pub(super) async fn get_sandbox_with_ctx(
         &self,
         ctx: &ExecCtx,
         name: &str,
@@ -1270,7 +1270,7 @@ impl NanoHostOpenShellClient {
 
     /// Lists sandboxes through the typed SDK bounded by `ExecCtx` (D5).
     #[allow(dead_code)]
-    pub(crate) async fn list_sandboxes_with_ctx(
+    pub(super) async fn list_sandboxes_with_ctx(
         &self,
         ctx: &ExecCtx,
         options: ListOptions,
@@ -1359,7 +1359,7 @@ impl NanoHostOpenShellClient {
 
     /// Opens the one stock forward pair for a sandbox's fixed Integration target under `ExecCtx` (D5).
     #[allow(dead_code)]
-    pub(crate) async fn open_sandbox_bridge_with_ctx(
+    pub(super) async fn open_sandbox_bridge_with_ctx(
         &self,
         ctx: &ExecCtx,
         sandbox_name: &str,
@@ -1602,7 +1602,7 @@ impl NanoHostOpenShellClient {
     }
 
     /// Closes one bridge and revokes its short-lived authorization under `ExecCtx` (D5).
-    pub(crate) async fn close_sandbox_bridge_with_ctx(
+    pub(super) async fn close_sandbox_bridge_with_ctx(
         &self,
         ctx: &ExecCtx,
         bridge: OpenSandboxBridge,
@@ -1638,7 +1638,7 @@ impl NanoHostOpenShellClient {
 
     /// Opens or closes the bridge of a previously proved incarnation under `ExecCtx` (D5).
     #[allow(dead_code)]
-    pub(crate) async fn execute_lifecycle_effect_with_ctx(
+    pub async fn execute_lifecycle_effect_with_ctx(
         &self,
         ctx: &ExecCtx,
         request: &LifecycleEffectRequest,
@@ -2173,7 +2173,7 @@ where
 
 /// Imports an already-projected non-secret profile bounded by `ExecCtx` (D5).
 #[allow(dead_code)]
-pub(crate) async fn dormant_provider_import_with_ctx(
+pub(super) async fn dormant_provider_import_with_ctx(
     ctx: &ExecCtx,
     client: &OpenShellClient,
     deployment: &str,
@@ -2235,7 +2235,7 @@ async fn dormant_provider_import_inner(
 
 /// Supplies transient credential material directly to native instance creation under `ExecCtx` (D5).
 #[allow(dead_code)]
-pub(crate) async fn dormant_provider_create_with_ctx(
+pub(super) async fn dormant_provider_create_with_ctx(
     ctx: &ExecCtx,
     client: &OpenShellClient,
     deployment: &str,
@@ -2298,7 +2298,7 @@ async fn dormant_provider_create_inner(
 }
 
 /// Distinguishes a closed provider request from uncertain Create delivery.
-pub(crate) enum IncarnationCreateFailure {
+pub enum IncarnationCreateFailure {
     /// No trustworthy error reply or ready object was received.
     Unproved(AddressError, #[cfg_attr(not(test), allow(dead_code))] CreateCertaintyLossPoint),
     /// The peer replied, but the exact scoped inventory could not be proved.
@@ -2312,7 +2312,7 @@ impl From<AddressError> for IncarnationCreateFailure {
 }
 
 /// Observed disposition of the original Create on the pinned provider.
-pub(crate) enum IncarnationCreate {
+pub enum IncarnationCreate {
     Ready(SandboxRef),
     Rejected(Option<SandboxRef>),
 }
@@ -2330,7 +2330,7 @@ fn has_final_grpc_error(headers: &http::HeaderMap) -> bool {
 impl NanoHostOpenShellClient {
     /// Executes one fixed helper command through the retained authenticated raw client under `ExecCtx` (D5).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn exec_sandbox_interactive_with_ctx(
+    pub async fn exec_sandbox_interactive_with_ctx(
         &self,
         ctx: &ExecCtx,
         sandbox_name: &str,
@@ -2353,7 +2353,7 @@ impl NanoHostOpenShellClient {
     }
 
     /// Starts the timeout-zero Harness and awaits its entry marker bounded by `ExecCtx` (D5).
-    pub(crate) async fn exec_sandbox_worker_bootstrap_with_ctx(
+    pub(super) async fn exec_sandbox_worker_bootstrap_with_ctx(
         &self,
         ctx: &ExecCtx,
         request: WorkerBootstrapRequest,
@@ -2364,7 +2364,7 @@ impl NanoHostOpenShellClient {
     }
 
     /// Reads the original operation address only, bounded by `ExecCtx` (D5).
-    pub(crate) async fn inspect_incarnation_with_ctx(
+    pub async fn inspect_incarnation_with_ctx(
         &self,
         ctx: &ExecCtx,
         bound: &BoundAddress<'_, '_>,
@@ -2407,7 +2407,7 @@ impl NanoHostOpenShellClient {
     }
 
     /// Submits the already-authorized original create once under `ExecCtx` (D5).
-    pub(crate) async fn create_incarnation_with_ctx(
+    pub(super) async fn create_incarnation_with_ctx(
         &self,
         ctx: &ExecCtx,
         bound: &BoundAddress<'_, '_>,
@@ -2464,7 +2464,7 @@ impl NanoHostOpenShellClient {
     }
 
     /// Sends the original Create with only the Epoch-owned daemon projections under `ExecCtx` (D5).
-    pub(crate) async fn create_projected_incarnation_with_ctx(
+    pub async fn create_projected_incarnation_with_ctx(
         &self,
         ctx: &ExecCtx,
         bound: &BoundAddress<'_, '_>,
@@ -2644,7 +2644,7 @@ impl NanoHostOpenShellClient {
     }
 
     /// Reads the complete workspace census for a finished Create bounded by `ExecCtx` (D5).
-    pub(crate) async fn observe_create_rejection_scope_with_ctx(
+    pub async fn observe_create_rejection_scope_with_ctx(
         &self,
         ctx: &ExecCtx,
         bound: &BoundAddress<'_, '_>,
@@ -2705,7 +2705,7 @@ impl NanoHostOpenShellClient {
     }
 
     /// Validates complete stock inventory against the admitted incarnation map under `ExecCtx` (D5).
-    pub(crate) async fn inventory_incarnations_with_ctx(
+    pub(super) async fn inventory_incarnations_with_ctx(
         &self,
         ctx: &ExecCtx,
         scope: ProviderScope<'_>,
@@ -2759,7 +2759,7 @@ impl NanoHostOpenShellClient {
     }
 
     /// Dispatches name-addressed Delete under `ExecCtx` and reads back absence (D5).
-    pub(crate) async fn delete_incarnation_with_ctx(
+    pub(super) async fn delete_incarnation_with_ctx(
         &self,
         ctx: &ExecCtx,
         bound: &BoundAddress<'_, '_>,
@@ -2945,7 +2945,7 @@ impl EnvironmentProvider for NanoHostOpenShellClient {
 #[cfg(test)]
 impl NanoHostOpenShellClient {
     /// Reports the actual accepted identity before readiness polling in the stock fixture.
-    pub(crate) fn fixture_track_accepted_create(
+    pub fn fixture_track_accepted_create(
         &mut self,
     ) -> mpsc::UnboundedReceiver<(String, String)> {
         let (sender, receiver) = mpsc::unbounded_channel();
@@ -2954,7 +2954,7 @@ impl NanoHostOpenShellClient {
     }
 
     /// Authenticates the stock provider's admitted identity before its delayed provisioning ends.
-    pub(crate) async fn fixture_dispatch_pending_create(
+    pub(super) async fn fixture_dispatch_pending_create(
         &self,
         bound: &BoundAddress<'_, '_>,
         original_intent: &str,
@@ -2989,19 +2989,19 @@ impl NanoHostOpenShellClient {
     }
 
     /// Observes real Create dispatches, including refused provider calls.
-    pub(crate) fn fixture_track_create_dispatch(&mut self) -> mpsc::UnboundedReceiver<String> {
+    pub fn fixture_track_create_dispatch(&mut self) -> mpsc::UnboundedReceiver<String> {
         let (sender, receiver) = mpsc::unbounded_channel();
         self.fixture_create_dispatch = Some(sender);
         receiver
     }
 
     /// Shortens only the test caller's accepted-Create readiness deadline.
-    pub(crate) fn fixture_create_ready_timeout(&mut self, timeout: Duration) {
+    pub(super) fn fixture_create_ready_timeout(&mut self, timeout: Duration) {
         self.ready_timeout = timeout;
     }
 
     /// Installs a fixture-owned channel at the external Gateway boundary.
-    pub(crate) fn fixture_client(&mut self, client: OpenShellClient) {
+    pub fn fixture_client(&mut self, client: OpenShellClient) {
         self.client = Some(Arc::new(client));
     }
 }
@@ -3009,7 +3009,7 @@ impl NanoHostOpenShellClient {
 #[cfg(test)]
 impl WorkerBootstrapMonitor {
     /// Creates a real response-task monitor for coordinator lifecycle regressions.
-    pub(crate) fn from_test_task(
+    pub fn from_test_task(
         response: JoinHandle<Result<WorkerBootstrapCompletion, EpochFault>>,
         bridge_route: WatchedTask<Result<(), h2::Error>>,
     ) -> Self {

@@ -1,5 +1,8 @@
 //! Outer H2 route projection owned by the Runtime Epoch (Rank 4 `epoch_runtime`).
 
+// Owner of outer route projection state locks and readiness clocks.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -276,7 +279,7 @@ impl OuterRouteProjection {
 }
 
 /// Sends one exact byte block after the peer grants stream capacity.
-pub(crate) async fn send_h2_bytes(
+pub async fn send_h2_bytes(
     stream: &mut h2::SendStream<Bytes>,
     bytes: Bytes,
     end_stream: bool,
@@ -322,7 +325,7 @@ fn send_nested_status(
 }
 
 /// Recognizes the known Integration-scoped poll eligible for the readiness latch.
-pub(crate) fn is_initial_harness_poll(method: &Method, path: &str, headers: &HeaderMap, body: &[u8]) -> bool {
+pub fn is_initial_harness_poll(method: &Method, path: &str, headers: &HeaderMap, body: &[u8]) -> bool {
     if method != Method::POST
         || path != HARNESS_POLL_PATH
         || headers.contains_key(http::header::AUTHORIZATION)

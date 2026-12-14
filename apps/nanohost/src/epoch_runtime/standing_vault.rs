@@ -4,6 +4,9 @@
 //! Actual heavy objects (`CredentialCarrier`, `OpenSandboxBridge`, `WorkerBootstrapMonitor`,
 //! `CredentialMountView`) live here and are discarded off the control loop when retired.
 
+// Owner of standing resource vault lock-protected handle table.
+#![allow(clippy::disallowed_types)]
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,18 +27,18 @@ struct VaultInner {
 
 /// Process-local vault holding heavy standing Sandbox handles keyed by `StandingCustodyId`.
 #[derive(Clone, Default)]
-pub(crate) struct StandingResourceVault {
+pub struct StandingResourceVault {
     inner: Arc<Mutex<VaultInner>>,
 }
 
 impl StandingResourceVault {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
     /// Registers a `CredentialCarrier` and its immutable `CredentialMountView`, returning
     /// `(carrier_custody_handle, credential_view_custody_id)`.
-    pub(crate) fn store_carrier(
+    pub fn store_carrier(
         &self,
         carrier: CredentialCarrier,
     ) -> (StandingCustodyHandle, StandingCustodyId) {
@@ -50,13 +53,13 @@ impl StandingResourceVault {
     }
 
     /// Borrows a lent `CredentialCarrier` by its custody handle for a worker attempt.
-    pub(crate) fn take_carrier(&self, handle: &StandingCustodyHandle) -> Option<CredentialCarrier> {
+    pub fn take_carrier(&self, handle: &StandingCustodyHandle) -> Option<CredentialCarrier> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.carriers.remove(&handle.id())
     }
 
     /// Verifies live credential mounts on a standing carrier by its custody handle.
-    pub(crate) fn verify_carrier_mounts(
+    pub fn verify_carrier_mounts(
         &self,
         handle: &StandingCustodyHandle,
         observations: &serde_json::Value,
@@ -70,7 +73,7 @@ impl StandingResourceVault {
     }
 
     /// Restores a lent `CredentialCarrier` back under its existing custody handle.
-    pub(crate) fn restore_carrier(
+    pub fn restore_carrier(
         &self,
         handle: &StandingCustodyHandle,
         carrier: CredentialCarrier,
@@ -80,7 +83,7 @@ impl StandingResourceVault {
     }
 
     /// Registers an `OpenSandboxBridge`, returning its lightweight `StandingCustodyHandle`.
-    pub(crate) fn store_bridge(&self, bridge: OpenSandboxBridge) -> StandingCustodyHandle {
+    pub fn store_bridge(&self, bridge: OpenSandboxBridge) -> StandingCustodyHandle {
         let id = StandingCustodyId::allocate();
         let handle = StandingCustodyHandle::with_probe(id, bridge.liveness_probe());
         let alive = handle.alive_flag();
@@ -91,13 +94,13 @@ impl StandingResourceVault {
     }
 
     /// Borrows a lent `OpenSandboxBridge` by its custody handle for Stop/close.
-    pub(crate) fn take_bridge(&self, handle: &StandingCustodyHandle) -> Option<OpenSandboxBridge> {
+    pub fn take_bridge(&self, handle: &StandingCustodyHandle) -> Option<OpenSandboxBridge> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.bridges.remove(&handle.id()).map(|(b, _)| b)
     }
 
     /// Restores an unclosed `OpenSandboxBridge` back under its custody handle.
-    pub(crate) fn restore_bridge(&self, handle: &StandingCustodyHandle, bridge: OpenSandboxBridge) {
+    pub fn restore_bridge(&self, handle: &StandingCustodyHandle, bridge: OpenSandboxBridge) {
         let alive = handle.alive_flag();
         alive.store(bridge.harness_ready(), Ordering::Release);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -105,7 +108,7 @@ impl StandingResourceVault {
     }
 
     /// Registers a standing `WorkerBootstrapMonitor`, returning its lightweight custody handle.
-    pub(crate) fn store_bootstrap(&self, monitor: WorkerBootstrapMonitor) -> StandingCustodyHandle {
+    pub fn store_bootstrap(&self, monitor: WorkerBootstrapMonitor) -> StandingCustodyHandle {
         let id = StandingCustodyId::allocate();
         let handle = StandingCustodyHandle::with_probe(id, monitor.liveness_probe());
         let alive = handle.alive_flag();
@@ -116,13 +119,13 @@ impl StandingResourceVault {
     }
 
     /// Looks up a cloned `CredentialMountView` for off-loop readiness census.
-    pub(crate) fn credential_view(&self, id: StandingCustodyId) -> Option<CredentialMountView> {
+    pub(super) fn credential_view(&self, id: StandingCustodyId) -> Option<CredentialMountView> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.credential_views.get(&id).cloned()
     }
 
     /// Updates atomic liveness flags on all standing bridge/monitor handles before T16 poll.
-    pub(crate) fn sync_health_flags(&self) {
+    pub fn sync_health_flags(&self) {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for (bridge, alive) in guard.bridges.values() {
             alive.store(bridge.harness_ready(), Ordering::Release);
@@ -134,7 +137,7 @@ impl StandingResourceVault {
 
     /// Discards retired heavy standing objects (calling `discard_after_sandbox_deletion` on
     /// monitors). Should be invoked off the control loop or on a dedicated cleanup task.
-    pub(crate) fn retire_custody_ids(&self, ids: &[StandingCustodyId]) {
+    pub fn retire_custody_ids(&self, ids: &[StandingCustodyId]) {
         let (carriers, bridges, monitors, views) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mut carriers = Vec::new();

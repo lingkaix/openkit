@@ -1,5 +1,8 @@
 //! Epoch-private Docker image load/import backend implementing `durable_store::ImageBackendOps` (Rank 4).
 
+// Owner of Docker image probe/import deadline clocks.
+#![allow(clippy::disallowed_methods)]
+
 use std::fs::{self, File};
 use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -243,7 +246,7 @@ impl DockerImageBackend {
     }
 
     /// Reads independent physical absence on the one-slot private daemon.
-    pub(crate) fn prove_empty_containers(&self, deadline: Instant) -> Result<(), EpochFault> {
+    pub fn prove_empty_containers(&self, deadline: Instant) -> Result<(), EpochFault> {
         let mut command = self.command();
         command.args(["container", "ls", "--all", "--quiet"]);
         let output = run_image_metadata_command(command, deadline)
@@ -468,7 +471,7 @@ fn run_bounded_probe_with_ctx(
 
 #[allow(dead_code)]
 impl DockerImageBackend {
-    pub(crate) fn contains_digest_with_ctx(
+    pub fn contains_digest_with_ctx(
         &self,
         digest: &str,
         ctx: &crate::exec_core::ExecCtx,
@@ -478,7 +481,7 @@ impl DockerImageBackend {
         run_bounded_probe_with_ctx(command, ctx)
     }
 
-    pub(crate) fn inspect_manifest_with_ctx(
+    pub(super) fn inspect_manifest_with_ctx(
         &self,
         reference: &str,
         ctx: &crate::exec_core::ExecCtx,
@@ -499,7 +502,7 @@ impl DockerImageBackend {
         Ok(digest.to_owned())
     }
 
-    pub(crate) fn inspect_digest_with_ctx(
+    pub(super) fn inspect_digest_with_ctx(
         &self,
         digest: &str,
         ctx: &crate::exec_core::ExecCtx,
@@ -546,7 +549,7 @@ enum GatedLoadError {
 }
 
 impl DockerImageBackend {
-    pub(crate) fn import_verified_gated_with_ctx(
+    pub(super) fn import_verified_gated_with_ctx(
         &self,
         mut content: File,
         ctx: &crate::exec_core::ExecCtx,
@@ -587,7 +590,7 @@ impl DockerImageBackend {
     }
 
     /// Binds verified retained parent content under `&ExecCtx` with whole-process-group kill/reap (D5).
-    pub(crate) fn bind_retained_parent_with_ctx(
+    pub fn bind_retained_parent_with_ctx(
         &self,
         digest: &str,
         alias: &str,
@@ -628,7 +631,7 @@ impl DockerImageBackend {
     }
 
     /// Imports an already-verified archive from `store` under `&ExecCtx` with contact tracking (D5).
-    pub(crate) fn import_attempt_image_with_ctx(
+    pub fn import_attempt_image_with_ctx(
         &self,
         store: &ImageStore,
         digest: &str,

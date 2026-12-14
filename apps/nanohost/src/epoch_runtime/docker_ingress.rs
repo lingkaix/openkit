@@ -1,5 +1,8 @@
 //! The private Gateway socket serializes Sandbox admission with Docker mutations.
 
+// Owner of Docker ingress UNIX socket bind/connect and reservation table lock.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     convert::Infallible,
@@ -118,20 +121,20 @@ impl Drop for MarkListenerDead {
 
 /// Cloneable lock-free handle to the Epoch's Docker admission state (C6).
 #[derive(Clone)]
-pub(crate) struct DockerIngressHandle {
+pub struct DockerIngressHandle {
     state: Arc<Mutex<State>>,
     live: Arc<AtomicBool>,
 }
 
 impl DockerIngressHandle {
     /// Reports whether the fixed Gateway listener task is still live.
-    pub(crate) fn is_live(&self) -> bool {
+    pub fn is_live(&self) -> bool {
         self.live.load(Ordering::Acquire)
     }
 
     /// Admits one new name bound to the attempt's `ExecCtx` (D5).
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn admit_with_ctx(&self, name: &str, ctx: &ExecCtx) -> Result<(), &'static str> {
+    pub fn admit_with_ctx(&self, name: &str, ctx: &ExecCtx) -> Result<(), &'static str> {
         ctx.check()
             .map_err(|_| "Docker admission context aborted")?;
         let mut state = self
@@ -156,7 +159,7 @@ impl DockerIngressHandle {
     }
 
     /// Closes ingress before reporting whether every admitted mutation is joined.
-    pub(crate) fn close(&self, name: &str) -> Result<Option<BTreeSet<String>>, &'static str> {
+    pub fn close(&self, name: &str) -> Result<Option<BTreeSet<String>>, &'static str> {
         let mut state = self
             .state
             .lock()
@@ -169,7 +172,7 @@ impl DockerIngressHandle {
     }
 
     /// Reads the original closed gate without changing any live admission.
-    pub(crate) fn closed_mutations(
+    pub fn closed_mutations(
         &self,
         name: &str,
     ) -> Result<Option<BTreeSet<String>>, &'static str> {
@@ -185,17 +188,17 @@ impl DockerIngressHandle {
 }
 
 /// A sealed listener and the admission state of its one physical Epoch.
-pub(crate) struct DockerIngress {
+pub struct DockerIngress {
     state: Arc<Mutex<State>>,
     live: Arc<AtomicBool>,
     listener: JoinHandle<()>,
     /// Lifecycle bindings owned by the Epoch. Gateway socket tasks only update `state`.
-    pub(crate) incarnation_bindings: super::fault::EpochIncarnationBindings,
+    pub incarnation_bindings: super::fault::EpochIncarnationBindings,
 }
 
 impl DockerIngress {
     /// Binds the Gateway-only socket bound to the Epoch's `Clock`, `EpochCancelToken`, and optional startup `ExecCtx` (D5).
-    pub(crate) fn start_with_ctx(
+    pub fn start_with_ctx(
         path: &Path,
         upstream: &Path,
         clock: Arc<dyn Clock>,
@@ -258,7 +261,7 @@ impl DockerIngress {
     }
 
     /// Returns a cloneable admission handle for off-lock executors (C6).
-    pub(crate) fn handle(&self) -> DockerIngressHandle {
+    pub fn handle(&self) -> DockerIngressHandle {
         DockerIngressHandle {
             state: Arc::clone(&self.state),
             live: Arc::clone(&self.live),
@@ -272,7 +275,7 @@ impl DockerIngress {
     }
 
     /// Revokes stock bootstrap authority as soon as the Gateway proves healthy.
-    pub(crate) fn finish_startup(&self) -> Result<(), &'static str> {
+    pub fn finish_startup(&self) -> Result<(), &'static str> {
         self.close(STARTUP_OWNER)?
             .ok_or("Docker bootstrap mutations remain unproved")?;
         Ok(())
@@ -299,7 +302,7 @@ impl DockerIngress {
     }
 
     /// Closes ingress before reporting whether every admitted mutation is joined.
-    pub(crate) fn close(&self, name: &str) -> Result<Option<BTreeSet<String>>, &'static str> {
+    pub fn close(&self, name: &str) -> Result<Option<BTreeSet<String>>, &'static str> {
         let mut state = self
             .state
             .lock()
@@ -425,7 +428,7 @@ fn docker_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
-pub(crate) fn container_id(value: &str) -> bool {
+pub(super) fn container_id(value: &str) -> bool {
     crate::contract::hex_id(value)
 }
 

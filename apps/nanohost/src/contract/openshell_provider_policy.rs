@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 /// Closed diagnostics never retain native messages, identifiers, or material.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProviderRefusal {
+pub enum ProviderRefusal {
     /// A projection input is outside the understood native subset.
     InvalidProjection,
     /// The complete effective native policy is absent, unsupported, or different.
@@ -85,7 +85,7 @@ fn policy_document(policy: &SandboxPolicy) -> Result<Value, ProviderRefusal> {
 }
 
 /// Limits the dormant bearer adapter to the existing understood REST enforcement fields.
-pub(crate) fn endpoint_document(endpoint: &NetworkEndpoint) -> Result<Value, ProviderRefusal> {
+pub fn endpoint_document(endpoint: &NetworkEndpoint) -> Result<Value, ProviderRefusal> {
     let invalid = ProviderRefusal::PolicyUnproved;
     let understood = NetworkEndpoint {
         host: endpoint.host.clone(),
@@ -150,7 +150,7 @@ pub(crate) fn endpoint_document(endpoint: &NetworkEndpoint) -> Result<Value, Pro
 
 /// Requires complete native equality, including base and every Provider layer, before a digest.
 /// Missing or unsupported policy structure is an unproved policy, not an empty grant.
-pub(crate) fn verify_effective_policy(
+pub fn verify_effective_policy(
     expected: &SandboxPolicy,
     observed: &SandboxPolicy,
 ) -> Result<String, ProviderRefusal> {
@@ -165,7 +165,7 @@ pub(crate) fn verify_effective_policy(
 }
 
 /// Admits an exact absolute path without alternate traversal spellings.
-pub(crate) fn absolute_path(path: &str) -> bool {
+pub fn absolute_path(path: &str) -> bool {
     path.starts_with('/')
         && !path.chars().any(char::is_control)
         && (path == "/"

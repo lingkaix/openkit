@@ -3,6 +3,9 @@
 //! Strictly below `sandbox_bridge`, `environment_provider`, `openshell_client`, `docker_ingress`,
 //! `stop_verifier`, and `epoch_coordinator`.
 
+// Owner of Epoch fence latch and member failure signal locks.
+#![allow(clippy::disallowed_types)]
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -27,9 +30,9 @@ use super::openshell_client::WorkerBootstrapMonitor;
 #[cfg(test)]
 use super::sandbox_bridge::OpenSandboxBridge;
 
-pub(crate) const OPENKIT_NANOHOST_SLICE: &str = "openkit-nanohost.slice";
-pub(crate) const STARTUP_READINESS_HARD_LIMIT: Duration = Duration::from_secs(120);
-pub(crate) const REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE: &str =
+pub const OPENKIT_NANOHOST_SLICE: &str = "openkit-nanohost.slice";
+pub const STARTUP_READINESS_HARD_LIMIT: Duration = Duration::from_secs(120);
+pub const REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE: &str =
     "reference.import carrier write failed; Sandbox absence proved";
 
 pub(super) const MEMBER_ROLE_BY_START_INDEX: [MemberFailureSubject; 4] = [
@@ -193,9 +196,9 @@ impl EpochFault {
 
 /// The coordinator writes them. Stop observations borrow a snapshot of the original binding.
 #[derive(Default)]
-pub(crate) struct EpochIncarnationBindings {
+pub struct EpochIncarnationBindings {
     /// Per-incarnation admitted slots for concurrent live Sandboxes (r15, A2).
-    pub(crate) admitted_slots: BTreeMap<String, SandboxIncarnation>,
+    pub admitted_slots: BTreeMap<String, SandboxIncarnation>,
     /// Configured physical slot capacity (0 or 1 defaults to 1).
     pub(super) max_slots: usize,
     #[cfg(test)]
@@ -215,24 +218,24 @@ pub(crate) enum StopIncarnationError {
 
 /// One Epoch-local original reservation, held even when the provider reply is lost.
 #[derive(Clone)]
-pub(crate) struct SandboxIncarnation {
-    pub(crate) id: String,
-    pub(crate) original_request: String,
-    pub(crate) attempt: String,
-    pub(crate) storage: StorageAttachmentRequest,
-    pub(crate) native_id: Option<String>,
-    pub(crate) stop_deadline: Option<Instant>,
+pub struct SandboxIncarnation {
+    pub id: String,
+    pub original_request: String,
+    pub attempt: String,
+    pub storage: StorageAttachmentRequest,
+    pub native_id: Option<String>,
+    pub stop_deadline: Option<Instant>,
 }
 
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct IncarnationResources {
-    pub(crate) sandbox: Option<SandboxRef>,
-    pub(crate) bridge: Option<OpenSandboxBridge>,
-    pub(crate) bootstrap: Option<WorkerBootstrapMonitor>,
-    pub(crate) credentials: Option<super::credential_carrier::CredentialCarrier>,
-    pub(crate) credential_view: Option<super::credential_carrier::CredentialMountView>,
-    pub(crate) providers: Vec<crate::contract::StaticProviderBinding>,
+    pub sandbox: Option<SandboxRef>,
+    pub bridge: Option<OpenSandboxBridge>,
+    pub bootstrap: Option<WorkerBootstrapMonitor>,
+    pub credentials: Option<super::credential_carrier::CredentialCarrier>,
+    pub credential_view: Option<super::credential_carrier::CredentialMountView>,
+    pub providers: Vec<crate::contract::StaticProviderBinding>,
 }
 
 #[cfg(test)]
@@ -251,7 +254,7 @@ pub(crate) enum ReservedCreate {
 /// and readiness consumption — zero separate `failed` or `epoch` flags.
 /// `commit_gate` serializes failure publication with readiness consumption commit brackets.
 #[derive(Clone)]
-pub(crate) struct MemberFailureSignal {
+pub struct MemberFailureSignal {
     commit_gate: Arc<Mutex<()>>,
     /// R7 / H-P4: THE ONE Epoch permit object closed atomically by whoever observes failure first
     /// (monitor thread, worker fault, or HostControl).
@@ -259,7 +262,7 @@ pub(crate) struct MemberFailureSignal {
 }
 
 impl MemberFailureSignal {
-    pub(crate) fn with_cancel_token(epoch_cancel: crate::exec_core::EpochCancelToken) -> Self {
+    pub(super) fn with_cancel_token(epoch_cancel: crate::exec_core::EpochCancelToken) -> Self {
         Self {
             commit_gate: Arc::new(Mutex::new(())),
             epoch_cancel,
@@ -271,7 +274,7 @@ impl MemberFailureSignal {
         Self::with_cancel_token(crate::exec_core::EpochCancelToken::new())
     }
 
-    pub(crate) fn epoch_cancel_token(&self) -> crate::exec_core::EpochCancelToken {
+    pub fn epoch_cancel_token(&self) -> crate::exec_core::EpochCancelToken {
         self.epoch_cancel.clone()
     }
 
@@ -284,14 +287,14 @@ impl MemberFailureSignal {
         self.epoch_cancel.invalidate("nanohost epoch member failed");
     }
 
-    pub(crate) fn is_failed(&self) -> bool {
+    pub fn is_failed(&self) -> bool {
         self.epoch_cancel.is_invalidated()
     }
 
     /// Reads the single Epoch permit in the same order as a readiness consumption permit.
     ///
     /// The gate is released before the caller performs network I/O.
-    pub(crate) fn observed_failed(&self) -> bool {
+    pub fn observed_failed(&self) -> bool {
         let _gate = self
             .commit_gate
             .lock()
@@ -300,7 +303,7 @@ impl MemberFailureSignal {
     }
 
     /// Permits marker removal only while the single shared Epoch permit is still open (U6).
-    pub(crate) fn begin_consumption(&self) -> Result<(), ()> {
+    pub fn begin_consumption(&self) -> Result<(), ()> {
         let _gate = self
             .commit_gate
             .lock()
@@ -315,7 +318,7 @@ impl MemberFailureSignal {
     ///
     /// `commit` must not perform filesystem or network I/O. `Err(())` means the
     /// Epoch permit was invalidated after `begin_consumption` and `commit` did not run.
-    pub(crate) fn finish_consumption<T>(&self, commit: impl FnOnce() -> T) -> Result<T, ()> {
+    pub fn finish_consumption<T>(&self, commit: impl FnOnce() -> T) -> Result<T, ()> {
         let _gate = self
             .commit_gate
             .lock()
@@ -328,7 +331,7 @@ impl MemberFailureSignal {
 
     /// Resolves when the single shared Epoch permit is invalidated, including an invalidation
     /// that won the race before this wait subscribed.
-    pub(crate) async fn cancelled(&self) {
+    pub async fn cancelled(&self) {
         self.epoch_cancel.wait_invalidated().await;
     }
 }
@@ -336,7 +339,7 @@ impl MemberFailureSignal {
 /// Completion latch resolved strictly AFTER `fence_initiated` has written `fence-started`
 /// and started member teardown (separate from the single `EpochCancelToken` permit, R7).
 #[derive(Clone, Default)]
-pub(crate) struct FenceCompletionLatch {
+pub struct FenceCompletionLatch {
     inner: Arc<FenceCompletionInner>,
 }
 
@@ -347,16 +350,16 @@ struct FenceCompletionInner {
 }
 
 impl FenceCompletionLatch {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
-    pub(crate) fn mark_done(&self) {
+    pub(super) fn mark_done(&self) {
         self.inner.done.store(true, Ordering::SeqCst);
         self.inner.notify.notify_waiters();
     }
 
-    pub(crate) async fn wait(&self) {
+    pub async fn wait(&self) {
         loop {
             let notified = self.inner.notify.notified();
             tokio::pin!(notified);
@@ -384,7 +387,7 @@ fn open_process_entry(process: &File, entry: &std::ffi::CStr) -> Option<File> {
 }
 
 /// Reads only a bounded kernel cgroup membership projection, with no retained path text.
-pub(crate) fn read_process_cgroup(process: &File) -> Option<Vec<u8>> {
+pub fn read_process_cgroup(process: &File) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     open_process_entry(process, c"cgroup")?
         .take(8193)
@@ -397,7 +400,7 @@ pub(crate) fn read_process_cgroup(process: &File) -> Option<Vec<u8>> {
 ///
 /// A completed join is consumed once, never cached. Reading it cannot choose a
 /// member fault, wait for completion, or add a second task to supervision.
-pub(crate) struct WatchedTask<T> {
+pub struct WatchedTask<T> {
     abort: AbortHandle,
     join: Arc<Mutex<Option<tokio::task::JoinHandle<T>>>>,
 }
@@ -413,7 +416,7 @@ impl<T> Clone for WatchedTask<T> {
 
 impl<T> WatchedTask<T> {
     /// Retains the original task identity and join ownership without another runner.
-    pub(crate) fn new(join: tokio::task::JoinHandle<T>) -> Self {
+    pub fn new(join: tokio::task::JoinHandle<T>) -> Self {
         Self {
             abort: join.abort_handle(),
             join: Arc::new(Mutex::new(Some(join))),
@@ -421,16 +424,16 @@ impl<T> WatchedTask<T> {
     }
 
     /// Uses exactly the prior abort-handle completion proof.
-    pub(crate) fn is_finished(&self) -> bool {
+    pub fn is_finished(&self) -> bool {
         self.abort.is_finished()
     }
 
-    pub(crate) fn abort_handle(&self) -> tokio::task::AbortHandle {
+    pub fn abort_handle(&self) -> tokio::task::AbortHandle {
         self.abort.clone()
     }
 
     /// Preserves the existing abort operation; callers separately log their intent.
-    pub(crate) fn abort(&self) {
+    pub fn abort(&self) {
         self.abort.abort();
     }
 
@@ -478,7 +481,7 @@ impl<T> WatchedTask<T> {
 }
 
 /// Logs a producer's actual return without raw error text or authority-bearing fields.
-pub(crate) fn record_task_return(member: MemberFailureSubject, error_kind: Option<&str>) {
+pub fn record_task_return(member: MemberFailureSubject, error_kind: Option<&str>) {
     record_task_outcome(
         member,
         if error_kind.is_some() {
@@ -491,7 +494,7 @@ pub(crate) fn record_task_return(member: MemberFailureSubject, error_kind: Optio
 }
 
 /// Records an actual owner abort request, not proof that cancellation completed.
-pub(crate) fn record_task_abort(member: MemberFailureSubject) {
+pub fn record_task_abort(member: MemberFailureSubject) {
     let _ = writeln!(
         io::stderr().lock(),
         "nanohost watched task abort member={} action=requested",

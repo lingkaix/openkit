@@ -37,7 +37,7 @@ pub(super) fn mount(source: Option<&Path>, target: &Path, flags: libc::c_ulong) 
     Ok(())
 }
 
-pub(crate) fn unmount(path: &Path) -> Result<(), &'static str> {
+pub fn unmount(path: &Path) -> Result<(), &'static str> {
     let path = c_path(path)?;
     // SAFETY: the caller has pinned the mount namespace and supplied its exact owned path.
     if unsafe { libc::umount2(path.as_ptr(), 0) } != 0 {
@@ -68,7 +68,7 @@ pub(super) fn mount_rows() -> Result<Vec<(PathBuf, bool)>, &'static str> {
 }
 
 /// Checks the start namespace before any former Epoch root can be removed or placed in custody.
-pub(crate) fn require_prior_mounts_absent(root: &Path) -> Result<(), &'static str> {
+pub fn require_prior_mounts_absent(root: &Path) -> Result<(), &'static str> {
     if mount_rows()?
         .iter()
         .any(|(mount, _)| mount != root && mount.starts_with(root))
@@ -78,11 +78,11 @@ pub(crate) fn require_prior_mounts_absent(root: &Path) -> Result<(), &'static st
     Ok(())
 }
 
-pub(crate) fn mount_present(path: &Path) -> Result<bool, &'static str> {
+pub fn mount_present(path: &Path) -> Result<bool, &'static str> {
     Ok(mount_rows()?.iter().any(|(mount, _)| mount == path))
 }
 
-pub(crate) fn require_no_mounts(path: &Path) -> Result<(), &'static str> {
+pub fn require_no_mounts(path: &Path) -> Result<(), &'static str> {
     if mount_rows()?
         .iter()
         .any(|(mount, _)| mount.starts_with(path))

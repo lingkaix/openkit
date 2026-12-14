@@ -11,6 +11,9 @@
 //! its nested HTTP/2 session; this surface remains the fail-closed verified-TLS
 //! presentation and credential boundary required for NanoHost→NanoCore admission.
 
+// Owner of NanoCore outer-session network transport, state locks, and clocks.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
 #![allow(dead_code, clippy::assertions_on_constants)]
 
 use std::future::Future;
@@ -30,7 +33,7 @@ tokio::task_local! {
 }
 
 /// Runs `future` where outer-session admission can observe member fencing.
-pub(crate) async fn scope_member_failure<F: Future>(
+pub async fn scope_member_failure<F: Future>(
     signal: MemberFailureSignal,
     future: F,
 ) -> F::Output {
@@ -266,10 +269,10 @@ pub enum VerifiedSessionIo {
 
 /// Minimal async rustls client stream over the existing Tokio TCP capability.
 pub struct AsyncRustlsClientStream<S = TcpStream> {
-    pub(crate) socket: S,
-    pub(crate) connection: ClientConnection,
-    pub(crate) pending_tls: Vec<u8>,
-    pub(crate) pending_tls_offset: usize,
+    pub socket: S,
+    pub connection: ClientConnection,
+    pub pending_tls: Vec<u8>,
+    pub pending_tls_offset: usize,
 }
 
 /// Polls a socket into rustls's own receive buffer, preserving partial-read ownership.
@@ -346,7 +349,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     /// Completes verified TLS before H2 can hide a definite certificate rejection.
-    pub(crate) fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    pub fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         loop {
             let flushed = match self.poll_flush_tls(cx) {
                 Poll::Ready(Ok(())) => true,
@@ -518,7 +521,7 @@ where
 }
 
 /// Opens the exact configured TCP/TLS stream prepared for the outer session under `ExecCtx` (D5).
-pub(crate) async fn connect_verified_session_transport_with_ctx(
+pub async fn connect_verified_session_transport_with_ctx(
     rendezvous_url: &str,
     transport: &VerifiedSessionTransport,
     ctx: &ExecCtx,
@@ -682,7 +685,7 @@ pub fn prepare_verified_session_transport(
 /// missing, untrusted, unreadable, invalid, or contains no usable CA, or
 /// [`VerifiedTransportReject::EmptyTrustReference`] when a configured reference
 /// is empty.
-pub(crate) fn build_verified_tls_client_config(
+pub fn build_verified_tls_client_config(
     trust: &TlsTrustMaterial,
 ) -> Result<Arc<ClientConfig>, VerifiedTransportReject> {
     match trust {
@@ -943,7 +946,7 @@ impl From<RuntimeEffectKind> for OuterSessionOperation {
 
 impl OuterSessionOperation {
     /// Returns the exact fixed operation literal or `none`.
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::CreateSandbox => "sandbox.create",
@@ -966,7 +969,7 @@ impl OuterSessionOperation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OuterSessionFailure {
     disposition: OuterSessionDisposition,
-    pub(crate) stage: OuterSessionStage,
+    pub stage: OuterSessionStage,
     operation: OuterSessionOperation,
     status: Option<u16>,
     reason: &'static str,
@@ -1115,7 +1118,7 @@ impl std::fmt::Display for OuterSessionFailure {
 
 
 /// Classifies a TLS processing failure before H2 erases its typed I/O source.
-pub(crate) fn format_tls_processing_failure(error: &rustls::Error) -> String {
+pub fn format_tls_processing_failure(error: &rustls::Error) -> String {
     let cause = match error {
         rustls::Error::InvalidCertificate(_) => "certificate",
         rustls::Error::AlertReceived(_) => "peer_alert",
@@ -1132,7 +1135,7 @@ pub(crate) fn format_tls_processing_failure(error: &rustls::Error) -> String {
 
 /// Projects the actual H2 driver's completion into closed, value-free journal fields.
 /// Peer debug bytes and underlying I/O messages are never formatted.
-pub(crate) fn format_h2_driver_close(result: &Result<(), h2::Error>) -> String {
+pub fn format_h2_driver_close(result: &Result<(), h2::Error>) -> String {
     let (outcome, initiator, reason, io) = match result {
         Ok(()) => ("clean_end", "none", "none", "none"),
         Err(error) => {
@@ -1208,7 +1211,7 @@ pub struct EstablishedOuterSession {
 impl EstablishedOuterSession {
     /// Returns a mutable reference to the bounded close-notification channel populated by the
     /// off-driver close-watch task (U8: driver never polls the H2 connection driver directly).
-    pub(crate) fn close_rx_mut(&mut self) -> &mut tokio::sync::oneshot::Receiver<OuterSessionFailure> {
+    pub fn close_rx_mut(&mut self) -> &mut tokio::sync::oneshot::Receiver<OuterSessionFailure> {
         &mut self.close_rx
     }
 
@@ -2150,7 +2153,7 @@ async fn poll_effect_command_once(
 }
 
 /// Exchanges one complete bounded `HostObjectInventory` snapshot under `ExecCtx` (D5).
-pub(crate) async fn exchange_objects_with_ctx(
+pub async fn exchange_objects_with_ctx(
     ctx: &ExecCtx,
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
@@ -2324,7 +2327,7 @@ pub async fn exchange_objects(
 }
 
 /// Fetches and completely verifies one active `image.build` object's Dockerfile bytes under `ExecCtx` (D5).
-pub(crate) async fn fetch_object_build_input_with_ctx(
+pub async fn fetch_object_build_input_with_ctx(
     ctx: &ExecCtx,
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
@@ -2439,7 +2442,7 @@ async fn fetch_object_build_input(
 }
 
 /// Fetches and completely verifies one active `transfer.import` payload under `ExecCtx` (D5).
-pub(crate) async fn fetch_transfer_import_bytes_with_ctx(
+pub async fn fetch_transfer_import_bytes_with_ctx(
     ctx: &ExecCtx,
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
@@ -2785,7 +2788,7 @@ async fn fetch_transfer_import_bytes_inner(
 }
 
 /// Streams one exported file payload under `ExecCtx` (D5).
-pub(crate) async fn upload_transfer_export_bytes_with_ctx(
+pub async fn upload_transfer_export_bytes_with_ctx(
     ctx: &ExecCtx,
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
@@ -2889,7 +2892,7 @@ async fn upload_transfer_export_bytes(
 }
 
 /// Fetches ephemeral runtime-env check values under `ExecCtx` (D5).
-pub(crate) async fn fetch_transfer_collect_checks_with_ctx(
+pub async fn fetch_transfer_collect_checks_with_ctx(
     ctx: &ExecCtx,
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
@@ -2954,7 +2957,7 @@ async fn fetch_transfer_collect_checks(
 }
 
 /// Streams a workspace collection candidate archive bounded solely by `ExecCtx` (D5; no client-local 120s timer).
-pub(crate) async fn upload_transfer_collect_candidate_with_ctx(
+pub async fn upload_transfer_collect_candidate_with_ctx(
     ctx: &ExecCtx,
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,

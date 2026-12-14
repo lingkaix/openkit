@@ -13,7 +13,7 @@ use super::receipt_store::ReceiptIndexSnapshot;
 
 /// Bounded events delivered to the synchronous `Driver` state machine (U8).
 #[allow(dead_code)]
-pub(crate) enum DriverEvent {
+pub(super) enum DriverEvent {
     /// Control-plane event (session lifecycle, desired snapshot, tick, attempt progress/exit, standing health).
     Control(ControlEvent),
     /// Writer-published immutable receipt index snapshot replacing the driver-owned copy (U8).
@@ -31,7 +31,7 @@ pub(crate) enum DriverEvent {
 
 /// Closed data commands emitted by `Driver::step` for root dispatch (U10 Ruling 2).
 #[allow(dead_code)]
-pub(crate) enum DriverCommand {
+pub(super) enum DriverCommand {
     /// Control action dispatched by root (`SendExchange`, `SpawnAttempt`, `EscalateExpiredQueuedStop`,
     /// `RetireSandboxReceipts`, `EpochInvalidated`, `RetireStandingCustody`).
     Control(ControlAction),
@@ -43,7 +43,7 @@ pub(crate) enum DriverCommand {
 
 /// Pure synchronous driver owning `HostControl` and active `connection_generation` (U8 / MG4).
 #[allow(dead_code)]
-pub(crate) struct Driver {
+pub(super) struct Driver {
     control: HostControl,
     active_generation: Option<u64>,
 }
@@ -51,7 +51,7 @@ pub(crate) struct Driver {
 #[allow(dead_code)]
 impl Driver {
     /// Creates a new pure `Driver` wrapping the sole `HostControl` owner.
-    pub(crate) fn new(control: HostControl) -> Self {
+    pub fn new(control: HostControl) -> Self {
         Self {
             control,
             active_generation: None,
@@ -59,22 +59,22 @@ impl Driver {
     }
 
     /// Read-only access to the underlying `HostControl`.
-    pub(crate) fn control(&self) -> &HostControl {
+    pub fn control(&self) -> &HostControl {
         &self.control
     }
 
     /// Mutable access to the underlying `HostControl` on the owner loop.
-    pub(crate) fn control_mut(&mut self) -> &mut HostControl {
+    pub fn control_mut(&mut self) -> &mut HostControl {
         &mut self.control
     }
 
     /// Returns the currently active `connection_generation`, if connected.
-    pub(crate) const fn active_generation(&self) -> Option<u64> {
+    pub(super) const fn active_generation(&self) -> Option<u64> {
         self.active_generation
     }
 
     /// Advances the driver by one bounded event without async, I/O, or locks (U8 / U10 Ruling 2).
-    pub(crate) fn step(&mut self, event: DriverEvent, now: Instant) -> Vec<DriverCommand> {
+    pub fn step(&mut self, event: DriverEvent, now: Instant) -> Vec<DriverCommand> {
         match event {
             DriverEvent::ReceiptIndexUpdated(snapshot) => {
                 self.control.update_receipt_index(snapshot);

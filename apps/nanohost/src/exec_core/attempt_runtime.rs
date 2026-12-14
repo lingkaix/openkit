@@ -13,6 +13,9 @@
 //! - A guard or ticket dropped during a panic unwind NEVER proves exit; it only signals the
 //!   off-loop reaper (`ReapSignal`), and only the reaper proves exit after joining/killing children.
 
+// Owner of attempt table, child tracking, and release pool locks.
+#![allow(clippy::disallowed_types)]
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -40,7 +43,7 @@ use crate::contract::{
 /// Non-`Clone`, non-`Default`, non-`Deserialize`, private `_sealed` field; constructed ONLY
 /// inside `HostControl` at T04 admission.
 #[derive(Debug)]
-pub(crate) struct AttemptGrant {
+pub struct AttemptGrant {
     pub key: AttemptKey,
     pub kind: HostObjectKind,
     pub op: AttemptOp,
@@ -117,7 +120,7 @@ impl AttemptGrant {
 ///
 /// Carries only lightweight custody handles (`StandingCustodyHandle`); heavy I/O handles
 /// stay in `epoch_runtime::StandingResourceVault`. Rights type: no `Clone`/`Copy`/`Default`.
-pub(crate) struct AttemptLoans {
+pub struct AttemptLoans {
     pub sandbox_id: Option<String>,
     pub carrier: Option<StandingCustodyHandle>,
     pub bridge: Option<StandingCustodyHandle>,
@@ -142,7 +145,7 @@ impl AttemptLoans {
 
 /// Handles and late physical evidence returned by an attempt on exit (Delta 1 D2, D7, O2).
 #[derive(Default)]
-pub(crate) struct AttemptReturns {
+pub struct AttemptReturns {
     pub sandbox_id: Option<String>,
     pub carrier: Option<StandingCustodyHandle>,
     pub bridge: Option<StandingCustodyHandle>,
@@ -152,7 +155,7 @@ pub(crate) struct AttemptReturns {
 
 /// Residue reported on attempt exit (Delta 1).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AttemptResidue {
+pub enum AttemptResidue {
     None,
     Present,
     Unknown,
@@ -170,7 +173,7 @@ impl From<AttemptResidue> for FailureResidue {
 
 /// Optional proof attached to an attempt exit (Delta 1).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum AttemptProof {
+pub enum AttemptProof {
     CreateReceipt { outcome_digest: String },
     StorageEvidence(StorageEvidence),
     PhysicalAbsence(ExactStopProof),
@@ -181,7 +184,7 @@ static CHILD_TICKET_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Execution and cleanup lane sizing parameters (D3).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct LaneConfig {
+pub struct LaneConfig {
     /// Configured Sandbox slot count (`slot:sandbox`).
     pub configured_slots: usize,
     /// Isolated local filesystem cleanup lane capacity (always `>= 1`).
@@ -190,7 +193,7 @@ pub(crate) struct LaneConfig {
 
 impl LaneConfig {
     /// Creates a `LaneConfig` sized to `configured_slots` with at least one isolated cleanup lane.
-    pub(crate) const fn new(configured_slots: usize, cleanup_lanes: usize) -> Self {
+    pub const fn new(configured_slots: usize, cleanup_lanes: usize) -> Self {
         Self {
             configured_slots,
             cleanup_lanes: if cleanup_lanes == 0 { 1 } else { cleanup_lanes },
@@ -198,19 +201,19 @@ impl LaneConfig {
     }
 
     /// Returns the execution lane capacity matching `exec:aggregate = configured_slots + 2`.
-    pub(crate) const fn exec_aggregate_lanes(&self) -> usize {
+    pub(super) const fn exec_aggregate_lanes(&self) -> usize {
         self.configured_slots.saturating_add(2)
     }
 
     /// Returns the isolated cleanup lane capacity.
-    pub(crate) const fn cleanup_lane_capacity(&self) -> usize {
+    pub(super) const fn cleanup_lane_capacity(&self) -> usize {
         self.cleanup_lanes
     }
 }
 
 /// Child resource registered under one attempt (must join before `AttemptExited`).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum ChildResource {
+pub enum ChildResource {
     Task { label: String },
     Thread { label: String },
     Process { pid: libc::pid_t, pgid: Option<libc::pid_t> },
@@ -220,7 +223,7 @@ pub(crate) enum ChildResource {
 
 /// Proved exit evidence produced when a child finishes or is reaped (`reap(Ticket) -> ExitEvidence`).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ExitEvidence {
+pub struct ExitEvidence {
     pub ticket_id: u64,
     pub key: AttemptKey,
     pub child: ChildResource,
@@ -230,7 +233,7 @@ pub(crate) struct ExitEvidence {
 
 /// Signal emitted to the off-loop reaper when a worker or child ticket unwinds via panic (Delta 1 D3).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ReapSignal {
+pub struct ReapSignal {
     pub key: AttemptKey,
     pub ticket_id: Option<u64>,
     pub child: Option<ChildResource>,
@@ -241,7 +244,7 @@ pub(crate) struct ReapSignal {
 ///
 /// U1: non-`Clone`, non-`Default`, non-`Deserialize`, private fields; built ONLY by
 /// `AttemptCompletionSlot::take_exit_notice` inside `attempt_runtime`.
-pub(crate) struct AttemptExitNotice {
+pub struct AttemptExitNotice {
     key: AttemptKey,
     outcome: ExecutorOutcome,
     returns: AttemptReturns,
@@ -268,19 +271,19 @@ impl AttemptExitNotice {
         }
     }
 
-    pub(crate) fn key(&self) -> &AttemptKey {
+    pub fn key(&self) -> &AttemptKey {
         &self.key
     }
 
-    pub(crate) fn outcome(&self) -> &ExecutorOutcome {
+    pub fn outcome(&self) -> &ExecutorOutcome {
         &self.outcome
     }
 
-    pub(crate) fn residue(&self) -> AttemptResidue {
+    pub fn residue(&self) -> AttemptResidue {
         self.residue
     }
 
-    pub(crate) fn proof(&self) -> Option<&AttemptProof> {
+    pub fn proof(&self) -> Option<&AttemptProof> {
         self.proof.as_ref()
     }
 
@@ -323,7 +326,7 @@ impl AttemptExitNotice {
 }
 
 /// Result of `AttemptRuntime::spawn(grant, loans, work)` (U4: returns original unstarted grant+loans on failure).
-pub(crate) enum SpawnOutcome {
+pub enum SpawnOutcome {
     Registered {
         key: AttemptKey,
     },
@@ -335,7 +338,7 @@ pub(crate) enum SpawnOutcome {
 }
 
 /// Return value produced by a worker body running inside `AttemptRuntime::spawn`.
-pub(crate) struct AttemptWorkResult {
+pub struct AttemptWorkResult {
     pub outcome: ExecutorOutcome,
     pub returns: AttemptReturns,
     pub residue: AttemptResidue,
@@ -344,7 +347,7 @@ pub(crate) struct AttemptWorkResult {
 
 impl AttemptWorkResult {
     /// Convenience constructor for an outcome with default empty returns and no proof.
-    pub(crate) fn simple(outcome: ExecutorOutcome, residue: AttemptResidue) -> Self {
+    pub fn simple(outcome: ExecutorOutcome, residue: AttemptResidue) -> Self {
         Self {
             outcome,
             returns: AttemptReturns::default(),
@@ -475,7 +478,7 @@ impl SharedAttemptEntry {
 /// Calling `mark_joined(evidence)` proves the child exited. Dropping a `JoinTicket` without
 /// proving exit (for example during a panic unwind) ONLY signals the reaper and does NOT
 /// release the attempt's exit gate.
-pub(crate) struct JoinTicket {
+pub struct JoinTicket {
     ticket_id: u64,
     key: AttemptKey,
     child: ChildResource,
@@ -486,17 +489,17 @@ pub(crate) struct JoinTicket {
 
 impl JoinTicket {
     /// Returns the ticket's unique ID.
-    pub(crate) const fn ticket_id(&self) -> u64 {
+    pub const fn ticket_id(&self) -> u64 {
         self.ticket_id
     }
 
     /// Returns the attempt key this child belongs to.
-    pub(crate) fn key(&self) -> &AttemptKey {
+    pub fn key(&self) -> &AttemptKey {
         &self.key
     }
 
     /// Returns the child resource metadata.
-    pub(crate) fn child(&self) -> &ChildResource {
+    pub fn child(&self) -> &ChildResource {
         &self.child
     }
 
@@ -646,7 +649,7 @@ impl Drop for AttemptExitGuard {
 /// Handle passed to a spawned worker so it can register children, adopt standing services,
 /// and offload local non-secret staging cleanup onto the isolated cleanup lane.
 #[derive(Clone)]
-pub(crate) struct AttemptHandle {
+pub struct AttemptHandle {
     key: AttemptKey,
     runtime: AttemptRuntime,
     is_release: bool,
@@ -654,7 +657,7 @@ pub(crate) struct AttemptHandle {
 
 /// Outcome error from `AttemptHandle::run_blocking_cancellable`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum BlockingError {
+pub enum BlockingError {
     /// Context aborted before the queued blocking job started (not a started child; D3).
     Aborted(super::exec_ctx::ExecAbortReason),
     /// Blocking child failed to register, panicked, or dropped without result.
@@ -663,31 +666,35 @@ pub(crate) enum BlockingError {
 
 impl AttemptHandle {
     /// Returns the exact attempt key for this worker.
-    pub(crate) fn key(&self) -> &AttemptKey {
+    pub fn key(&self) -> &AttemptKey {
         &self.key
     }
 
     /// Registers a child resource under this attempt (`register_child(Key, Child) -> JoinTicket`).
-    pub(crate) fn register_child(&self, child: ChildResource) -> Option<JoinTicket> {
+    pub fn register_child(&self, child: ChildResource) -> Option<JoinTicket> {
         self.runtime.register_child(&self.key, child)
     }
 
     /// Adopts a standing service (bridge or bootstrap monitor) under this incarnation so it is
     /// NOT tracked as an attempt child (Delta 1 D3).
-    pub(crate) fn adopt_standing(&self, service: StandingServiceRecord) -> Result<(), String> {
+    pub fn adopt_standing(&self, service: StandingServiceRecord) -> Result<(), String> {
         self.runtime.adopt_standing(&self.key, service)
     }
 
     /// Schedules local non-secret `StagedTempDir` removal on the isolated cleanup lane, returning
     /// a `JoinTicket` that holds `AttemptExited` until cleanup finishes (Delta 1 D8).
-    pub(crate) fn cleanup(&self, stage: StagedTempDir) -> Option<JoinTicket> {
+    // Owner of attempt runtime task/blocking/cleanup spawning.
+    #[allow(clippy::disallowed_methods)]
+    pub fn cleanup(&self, stage: StagedTempDir) -> Option<JoinTicket> {
         self.runtime.cleanup(&self.key, stage)
     }
 
     /// Runs blocking work on Tokio's blocking pool as a registered `ChildResource::Thread` child
     /// of this attempt (D3 + Delta 1). Guarantees the blocking child joins before `AttemptExited`;
     /// a panic inside `f` drops the ticket without proving exit and signals the off-loop reaper.
-    pub(crate) async fn run_blocking<T, F>(
+    // Owner of attempt runtime task/blocking/cleanup spawning.
+    #[allow(clippy::disallowed_methods)]
+    pub async fn run_blocking<T, F>(
         &self,
         label: impl Into<String>,
         f: F,
@@ -739,7 +746,9 @@ impl AttemptHandle {
     /// started child: if `ctx` cancels before execution begins, the job is atomically marked
     /// cancelled, its ticket is released, and `Err(BlockingError::Aborted)` returns immediately.
     /// Once execution begins, the child MUST finish and join before `AttemptExited` fires (D3).
-    pub(crate) async fn run_blocking_cancellable<T, F>(
+    // Owner of attempt runtime task/blocking/cleanup spawning.
+    #[allow(clippy::disallowed_methods)]
+    pub(super) async fn run_blocking_cancellable<T, F>(
         &self,
         ctx: &super::exec_ctx::ExecCtx,
         label: impl Into<String>,
@@ -870,7 +879,7 @@ impl AttemptHandle {
     }
 
     /// Returns true iff this attempt runs on the reserved release lane (U5).
-    pub(crate) const fn is_release(&self) -> bool {
+    pub const fn is_release(&self) -> bool {
         self.is_release
     }
 
@@ -880,7 +889,9 @@ impl AttemptHandle {
     /// - revoke first => queued item is void and never starts;
     /// - claim first => child holds responsibility until process group is empty (`ESRCH`) and joined.
     /// Release attempts (`Stop`) execute on the dedicated release worker pool.
-    pub(crate) async fn run_metadata_blocking<T, F>(
+    // Owner of attempt runtime task/blocking/cleanup spawning.
+    #[allow(clippy::disallowed_methods)]
+    pub async fn run_metadata_blocking<T, F>(
         &self,
         ctx: &super::exec_ctx::ExecCtx,
         label: impl Into<String>,
@@ -1031,7 +1042,9 @@ impl AttemptHandle {
 
     /// Adopts a standing service under this incarnation and spawns its long-lived async task
     /// inside `attempt_runtime` so it survives `AttemptExited` and keeps `SC2 == 0` (Delta 1 D3).
-    pub(crate) fn spawn_standing_service<F>(
+    // Owner of attempt runtime task/blocking/cleanup spawning.
+    #[allow(clippy::disallowed_methods)]
+    pub(super) fn spawn_standing_service<F>(
         &self,
         service: StandingServiceRecord,
         fut: F,
@@ -1048,7 +1061,9 @@ impl AttemptHandle {
 /// Spawns an Epoch-standing async service task (for example `docker_ingress` listener/connection
 /// loops, `live_inspection` server, H2 connection driver, or standing bridge tasks) from the
 /// single `attempt_runtime` spawner boundary (`SC2 == 0`, D3).
-pub(crate) fn spawn_epoch_standing_task<F>(
+// Owner of attempt runtime task/blocking/cleanup spawning.
+#[allow(clippy::disallowed_methods)]
+pub fn spawn_epoch_standing_task<F>(
     _label: &'static str,
     fut: F,
 ) -> tokio::task::JoinHandle<F::Output>
@@ -1063,7 +1078,9 @@ where
 /// receipt identity, readiness mount observation, live inspection, or receipt retirement)
 /// on a dedicated Epoch blocking lane isolated from Tokio's attempt blocking pool (`SC2 == 0`,
 /// Class E / D3).
-pub(crate) fn spawn_epoch_blocking<T, F>(
+// Owner of attempt runtime task/blocking/cleanup spawning.
+#[allow(clippy::disallowed_methods)]
+pub fn spawn_epoch_blocking<T, F>(
     _label: &'static str,
     f: F,
 ) -> tokio::sync::oneshot::Receiver<T>
@@ -1106,7 +1123,7 @@ where
 
 /// Runs a short scoped helper thread (for example private mount-namespace unshare) from the
 /// single `attempt_runtime` spawner boundary (`SC2 == 0`).
-pub(crate) fn run_scoped_thread<T, F>(f: F) -> Result<T, Box<dyn std::any::Any + Send>>
+pub fn run_scoped_thread<T, F>(f: F) -> Result<T, Box<dyn std::any::Any + Send>>
 where
     F: FnOnce() -> T + Send,
     T: Send,
@@ -1116,7 +1133,7 @@ where
 
 /// Spawns one connection/exchange task inside an Epoch-owned `tokio::task::JoinSet` from the
 /// single `attempt_runtime` spawner boundary (`SC2 == 0`).
-pub(crate) fn spawn_in_join_set<F>(jobs: &mut tokio::task::JoinSet<F::Output>, fut: F)
+pub fn spawn_in_join_set<F>(jobs: &mut tokio::task::JoinSet<F::Output>, fut: F)
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
@@ -1126,7 +1143,9 @@ where
 
 /// Runs a synchronous startup blocking bridge via `tokio::task::block_in_place` from the single
 /// `attempt_runtime` spawner boundary (`SC2 == 0`).
-pub(crate) fn run_startup_block_in_place<T, F>(f: F) -> T
+// Owner of attempt runtime task/blocking/cleanup spawning.
+#[allow(clippy::disallowed_methods)]
+pub fn run_startup_block_in_place<T, F>(f: F) -> T
 where
     F: FnOnce() -> T,
 {
@@ -1153,6 +1172,8 @@ struct AttemptRuntimeInner {
     standing_services: Mutex<BTreeMap<String, Vec<StandingServiceRecord>>>,
 }
 
+// Owner of attempt runtime task/blocking/cleanup spawning.
+#[allow(clippy::disallowed_methods)]
 fn dispatch_isolated_cleanup<T, F>(
     worker: &OnceLock<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
     f: F,
@@ -1181,13 +1202,13 @@ where
 
 /// Single production spawner owning execution lanes, isolated cleanup lane, and exit guards (D3 / EP2).
 #[derive(Clone)]
-pub(crate) struct AttemptRuntime {
+pub struct AttemptRuntime {
     inner: Arc<AttemptRuntimeInner>,
 }
 
 impl AttemptRuntime {
     /// Creates an `AttemptRuntime` along with its `AttemptExited` and off-loop `ReapSignal` receivers.
-    pub(crate) fn new(
+    pub fn new(
         config: LaneConfig,
     ) -> (
         Self,
@@ -1216,7 +1237,9 @@ impl AttemptRuntime {
 
     /// Spawns the off-loop reaper that kills/reaps orphaned child processes on panic/unwind
     /// signals and confirms exit strictly after child termination (Delta 1 D3).
-    pub(crate) fn spawn_reaper(&self, mut reaper_rx: mpsc::UnboundedReceiver<ReapSignal>) {
+    // Owner of attempt runtime task/blocking/cleanup spawning.
+    #[allow(clippy::disallowed_methods)]
+    pub fn spawn_reaper(&self, mut reaper_rx: mpsc::UnboundedReceiver<ReapSignal>) {
         let runtime = self.clone();
         tokio::spawn(async move {
             while let Some(signal) = reaper_rx.recv().await {
@@ -1265,7 +1288,7 @@ impl AttemptRuntime {
     }
 
     /// Returns standing services currently adopted under `incarnation_id` (Delta 1 D3).
-    pub(crate) fn standing_services_for_incarnation(
+    pub(super) fn standing_services_for_incarnation(
         &self,
         incarnation_id: &str,
     ) -> Vec<StandingServiceRecord> {
@@ -1279,7 +1302,7 @@ impl AttemptRuntime {
     }
 
     /// Retires and returns all standing services bound to `incarnation_id` when the incarnation stops.
-    pub(crate) fn retire_standing_incarnation(
+    pub(super) fn retire_standing_incarnation(
         &self,
         incarnation_id: &str,
     ) -> Vec<StandingServiceRecord> {
@@ -1292,18 +1315,20 @@ impl AttemptRuntime {
     }
 
     /// Returns the lane sizing configuration.
-    pub(crate) fn lane_config(&self) -> LaneConfig {
+    pub(super) fn lane_config(&self) -> LaneConfig {
         self.inner.config
     }
 
     /// Closes admission of new attempts (existing attempts finish and drain normally).
-    pub(crate) fn close_admission(&self) {
+    pub(super) fn close_admission(&self) {
         self.inner.closed.store(true, Ordering::SeqCst);
     }
 
     /// Spawns one attempt on the execution lanes wrapped in `AttemptExitGuard` (Delta 1:
     /// `spawn(Grant, Loans) -> Registered | Failed(Loans)`).
-    pub(crate) fn spawn<F, Fut>(
+    // Owner of attempt runtime task/blocking/cleanup spawning.
+    #[allow(clippy::disallowed_methods)]
+    pub fn spawn<F, Fut>(
         &self,
         grant: AttemptGrant,
         loans: AttemptLoans,
@@ -1407,6 +1432,8 @@ impl AttemptRuntime {
 
     /// Runs one blocking job on the dedicated release worker pool (R10 / B9), never touching
     /// Tokio's shared ordinary blocking pool.
+    // Owner of attempt runtime task/blocking/cleanup spawning.
+    #[allow(clippy::disallowed_methods)]
     fn dispatch_release_blocking<T, F>(&self, f: F) -> tokio::sync::oneshot::Receiver<T>
     where
         F: FnOnce() -> T + Send + 'static,
@@ -1443,7 +1470,7 @@ impl AttemptRuntime {
     }
 
     /// Registers an attempt child (`register_child(Key, Child) -> JoinTicket`).
-    pub(crate) fn register_child(&self, key: &AttemptKey, child: ChildResource) -> Option<JoinTicket> {
+    pub fn register_child(&self, key: &AttemptKey, child: ChildResource) -> Option<JoinTicket> {
         self.register_child_internal(key, child, false)
     }
 
@@ -1483,7 +1510,7 @@ impl AttemptRuntime {
     }
 
     /// Registers a standing service under an incarnation so it is not treated as an attempt child (Delta 1 D3).
-    pub(crate) fn adopt_standing(
+    pub fn adopt_standing(
         &self,
         key: &AttemptKey,
         service: StandingServiceRecord,
@@ -1521,7 +1548,7 @@ impl AttemptRuntime {
 
     /// Completes off-loop reaper verification for a panicked attempt once the reaper has proved
     /// the worker and all of its children have exited (Delta 1 D3).
-    pub(crate) fn confirm_reaped_after_panic(&self, key: &AttemptKey, ticket_id: Option<u64>) {
+    pub fn confirm_reaped_after_panic(&self, key: &AttemptKey, ticket_id: Option<u64>) {
         let entry = {
             let active = self
                 .inner
@@ -1551,7 +1578,9 @@ impl AttemptRuntime {
 
     /// Runs `StagedTempDir::remove_now` on the isolated cleanup lane while holding a `JoinTicket`
     /// so `AttemptExited` cannot fire before staging removal finishes (`cleanup(Stage) -> JoinTicket`).
-    pub(crate) fn cleanup(&self, key: &AttemptKey, stage: StagedTempDir) -> Option<JoinTicket> {
+    // Owner of attempt runtime isolated cleanup task spawning.
+    #[allow(clippy::disallowed_methods)]
+    pub fn cleanup(&self, key: &AttemptKey, stage: StagedTempDir) -> Option<JoinTicket> {
         let label = stage.path().display().to_string();
         // Real (non-auto-reaped) ticket held by the isolated cleanup task: guarantees AttemptExited
         // cannot fire until `stage.remove_now()` completes (and signals reaper if the task panics).
@@ -1592,7 +1621,7 @@ impl AttemptRuntime {
     }
 
     /// Returns the count of currently active (not yet exited) attempts tracked by this runtime.
-    pub(crate) fn active_attempt_count(&self) -> usize {
+    pub fn active_attempt_count(&self) -> usize {
         self.inner
             .active
             .lock()
@@ -1660,7 +1689,7 @@ fn kill_and_wait_pid(pid: libc::pid_t, pgid: Option<libc::pid_t>) -> (bool, Opti
 }
 
 /// Helper mapping a `FailureResidue` into `AttemptResidue`.
-pub(crate) const fn attempt_residue_from_failure(residue: FailureResidue) -> AttemptResidue {
+pub const fn attempt_residue_from_failure(residue: FailureResidue) -> AttemptResidue {
     match residue {
         FailureResidue::None => AttemptResidue::None,
         FailureResidue::Present => AttemptResidue::Present,

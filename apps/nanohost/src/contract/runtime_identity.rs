@@ -1,5 +1,5 @@
 /// Checks the exact protocol grammar of one typed UUIDv7 runtime identity.
-pub(crate) fn canonical_v7(value: &str, prefix: &str) -> bool {
+pub fn canonical_v7(value: &str, prefix: &str) -> bool {
     let Some(uuid) = value.strip_prefix(prefix).map(str::as_bytes) else {
         return false;
     };

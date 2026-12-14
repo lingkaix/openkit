@@ -5,11 +5,14 @@
 //! Collection finishes or is abandoned before SDK deletion, within the lesser of
 //! one second and the existing operation's remaining allowance. This is not C1 carriage.
 
+// Owner of resource summary observation clocks.
+#![allow(clippy::disallowed_methods)]
+
 /// Projects raw Docker inspect JSON and optional cgroup-v2 files into the closed summary.
 ///
 /// Missing files remain unknown. Container identity, read bounds and collection lifetime
 /// belong to the caller; this function performs no I/O and grants no lifecycle authority.
-pub(crate) fn summary_from_observation(
+pub(super) fn summary_from_observation(
     docker_inspect_json: &[u8],
     memory_peak: Option<&str>,
     memory_events: Option<&str>,
@@ -91,7 +94,7 @@ fn keyed_counter(raw: Option<&str>, key: &str) -> Option<u64> {
 /// The lifecycle owner finishes or drops this future before starting SDK deletion,
 /// within the existing operation deadline. Its own one-second cap also bounds direct
 /// collection. Every subprocess spawns through `ExecCtx::spawn_pgid`.
-pub(crate) async fn observe_before_delete(
+pub async fn observe_before_delete(
     handle: &crate::exec_core::AttemptHandle,
     ctx: &crate::exec_core::ExecCtx,
     socket: &std::path::Path,
@@ -111,7 +114,7 @@ pub(crate) async fn observe_before_delete(
     .await
 }
 
-pub(crate) async fn observe_from_sources_with_ctx(
+pub async fn observe_from_sources_with_ctx(
     ctx: &crate::exec_core::ExecCtx,
     socket: &std::path::Path,
     sandbox_id: &str,
@@ -134,7 +137,7 @@ pub(crate) async fn observe_from_sources_with_ctx(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn observe_from_sources_with_handle(
+pub async fn observe_from_sources_with_handle(
     handle: Option<&crate::exec_core::AttemptHandle>,
     ctx: &crate::exec_core::ExecCtx,
     socket: &std::path::Path,
@@ -228,7 +231,7 @@ async fn exact_container_id(
 
 /// Observes only mount facts and the same exact native identity used by deletion.
 /// It excludes environment values and logs even from the private command output.
-pub(crate) async fn observe_credential_mounts(
+pub async fn observe_credential_mounts(
     ctx: &crate::exec_core::ExecCtx,
     socket: &std::path::Path,
     sandbox_id: &str,

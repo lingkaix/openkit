@@ -3,6 +3,9 @@
 //! This module has no durable metadata. Only NanoHost can construct a mount
 //! source, and removal is allowed only after the lifecycle owner proves absence.
 
+// Owner of credential carrier filesystem materialization and local locks.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -22,7 +25,7 @@ const INVALID: &str = "credential carrier proof unavailable";
 /// Classified carrier delivery error distinguishing proved pre-write refusal from
 /// uncertain post-write failure (U5: maybe-sent starts at the first call that can change a file).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CarrierImportError {
+pub enum CarrierImportError {
     /// Refused before any file-mutating call (`set_len`/`write_all`); zero residue proved.
     PreWriteRefused(&'static str),
     /// Failed at or after the first file-mutating call; carrier file state is uncertain.
@@ -30,7 +33,7 @@ pub(crate) enum CarrierImportError {
 }
 
 impl CarrierImportError {
-    pub(crate) const fn message(self) -> &'static str {
+    pub const fn message(self) -> &'static str {
         match self {
             Self::PreWriteRefused(msg) | Self::PostWriteUncertain(msg) => msg,
         }
@@ -46,11 +49,11 @@ use crate::contract::{
 
 /// One NanoHost-derived fixed writable bind mount (retained volume or tmpfs credential mount).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StorageMount {
-    pub(crate) source: PathBuf,
-    pub(crate) target: String,
+pub struct StorageMount {
+    pub source: PathBuf,
+    pub target: String,
     /// Closed memory-backed source proof; absent for retained volumes.
-    pub(crate) credential: Option<CredentialMount>,
+    pub credential: Option<CredentialMount>,
 }
 
 impl From<VolumeMount> for StorageMount {
@@ -275,7 +278,7 @@ impl CredentialCarrier {
     /// Registers a `SecretBuf` under this carrier so withdrawal, teardown, or `Drop`
     /// zeroes its RAM bytes synchronously (D8).
     #[allow(dead_code)]
-    pub(crate) fn stage_secret(&self, secret: SecretBuf) -> RevocableView {
+    pub(super) fn stage_secret(&self, secret: SecretBuf) -> RevocableView {
         let (handle, view) = secret.into_handle_and_view();
         self.staged_secrets
             .lock()
@@ -304,7 +307,7 @@ impl CredentialCarrier {
     /// seals the `SecretBuf` strictly at the final delivery gate, writes the sealed bytes,
     /// scrubs the readback verification buffer, and drops the `SealedSecret` immediately.
     #[allow(dead_code)]
-    pub(crate) fn import_secret(
+    pub fn import_secret(
         &mut self,
         sandbox_id: &str,
         relative: &Path,
@@ -316,7 +319,7 @@ impl CredentialCarrier {
 
     /// Replaces a delivered credential inode using a `RevocableView` after receipt check (D8).
     #[allow(dead_code)]
-    pub(crate) fn replace_secret(
+    pub fn replace_secret(
         &mut self,
         sandbox_id: &str,
         address: &Path,
@@ -578,12 +581,12 @@ impl CredentialCarrier {
     }
 
     /// Remembers the ordinal driver paths for verification against daemon mount metadata.
-    pub(crate) fn record_projection(&mut self, path: PathBuf, first: usize) {
+    pub fn record_projection(&mut self, path: PathBuf, first: usize) {
         self.projection = Some((path, first));
     }
 
     /// Returns an immutable, lock-free snapshot of carrier mount metadata for readiness checks (C7, A11).
-    pub(crate) fn mount_view(&self) -> CredentialMountView {
+    pub(super) fn mount_view(&self) -> CredentialMountView {
         CredentialMountView {
             mounts: self
                 .bindings
@@ -598,7 +601,7 @@ impl CredentialCarrier {
     ///
     /// Synchronously zeroes all staged `SecretBuf` handles in RAM, zeroes each tmpfs inode
     /// in place before truncating, and unlinks each carrier source path (D8).
-    pub(crate) fn withdraw_sources(&self) -> Result<(), &'static str> {
+    pub fn withdraw_sources(&self) -> Result<(), &'static str> {
         self.zero_staged_secrets();
         in_mount_namespace(self.namespace.as_ref(), || {
             let zeros = [0_u8; 4096];
@@ -656,17 +659,17 @@ impl CredentialCarrier {
 
 /// Immutable read-only view of a Sandbox's admitted credential mounts for lock-free readiness checks (C7, A11).
 #[derive(Clone, Default)]
-pub(crate) struct CredentialMountView {
+pub struct CredentialMountView {
     mounts: Vec<CredentialMount>,
     projection: Option<(PathBuf, usize)>,
 }
 
 impl CredentialMountView {
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.mounts.len()
     }
 
-    pub(crate) fn verify_mounts(&self, observations: &Value) -> Result<(), &'static str> {
+    pub fn verify_mounts(&self, observations: &Value) -> Result<(), &'static str> {
         let rows = observations.as_array().ok_or(INVALID)?;
         for (index, mount) in self.mounts.iter().enumerate() {
             let original = mount.source()?;
@@ -702,7 +705,7 @@ impl CredentialMountView {
 
 /// A bounded dedicated thread changes only its own mount view, then exits.
 /// The namespace is an existing pinned backend descriptor, never a caller path.
-pub(crate) fn in_mount_namespace<T: Send>(
+pub(super) fn in_mount_namespace<T: Send>(
     namespace: Option<&Arc<OwnedFd>>,
     run: impl FnOnce() -> Result<T, &'static str> + Send,
 ) -> Result<T, &'static str> {
@@ -782,7 +785,7 @@ fn verify_root_parents(path: &Path) -> Result<(), &'static str> {
 
 /// Removes only generated carrier mounts after the complete prior Epoch fence.
 /// The caller's prior-member absence proof is required; this is never revocation.
-pub(crate) fn remove_fenced_epoch_carriers(run_root: &Path) -> std::io::Result<()> {
+pub fn remove_fenced_epoch_carriers(run_root: &Path) -> std::io::Result<()> {
     for entry in fs::read_dir(run_root)? {
         let entry = entry?;
         let name = entry.file_name();
