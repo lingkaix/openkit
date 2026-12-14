@@ -10,7 +10,10 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { controlStoreFor } from './control-store.js';
-import { getControlStoreWorkerClient } from './control-store-worker-client.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from './control-store-worker-client.js';
 import {
   CONTROL_WORKER_VERSION,
   type CoreWriteTestSeamControlMessage,
@@ -30,18 +33,19 @@ import {
   readDecisionWord,
   tryMainRevoke,
 } from './core-write-decision-word.js';
-import type { CaptureGeneration, OpeningGeneration } from './core-write-lifecycle.js';
+import type { OpeningGeneration } from './core-write-lifecycle.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
 import type {
   CoreWriteWireCommandEnvelope,
   CoreWriteWireReplyEnvelope,
 } from './core-write-ports.js';
+import { observeCoreWriteEntry } from './core-write-test-points.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { host } from './core-write-witness-host.fixture.js';
 import { journal } from './core-write-witness-journal.fixture.js';
 import { openCoreDb, openUserDb } from './db.js';
 import { ensureLayout } from './fs-layout.js';
-import { applyScopedMigrations, applyServerOwnerJournal } from './migrate.js';
+import { applyMigrations, applyScopedMigrations, applyServerOwnerJournal } from './migrate.js';
 import {
   readCurrentHostReadyFactsFromNative,
   type VerifiedReadOpening,
@@ -324,7 +328,7 @@ describe('Lane C2a — Multi-stage Vault tenant & Policy publication gates (D1-W
     const dataRoot = makeTempDir('c2a-vault-stage-');
     ensureLayout(dataRoot);
     const coreDb = openCoreDb(dataRoot);
-    applyScopedMigrations(coreDb);
+    applyMigrations(coreDb);
     const userId = ensureLocalUser(coreDb);
     const userDb = openUserDb(dataRoot, userId);
     applyScopedMigrations(userDb);
@@ -413,7 +417,7 @@ describe('Lane C2a — Multi-stage Vault tenant & Policy publication gates (D1-W
         (m as CoreWriteWireReplyEnvelope)?.kind === 'core-write-reply' &&
         (m as CoreWriteWireReplyEnvelope).id === 101
     );
-    expect(reply1.reply.status).toBe('error');
+    expect(reply1.reply).toMatchObject({ status: 'error' });
     expect(readDecisionWord(plan1.stages[0]!.cell).state).toBe('NOT_COMMITTED');
     expect(
       reply1.ack.stages.some(
@@ -440,7 +444,7 @@ describe('Lane C2a — Multi-stage Vault tenant & Policy publication gates (D1-W
       handleId: 'vault-after-tenant',
       cutpoint: 'after-tenant-commit-before-outer-commit',
       gateBuffer,
-      operation: 'vault',
+      target: { operation: 'vault' },
     } satisfies CoreWriteTestSeamControlMessage);
 
     const plan2 = createMultiStageDecisionPlan(['vault-tenant-sql', 'outer-core-sql']);
@@ -502,7 +506,7 @@ describe('Lane C2a — Multi-stage Vault tenant & Policy publication gates (D1-W
         expect.objectContaining({ stage: 'vault-tenant-sql', disposition: 'committed' }),
       ])
     );
-    expect(reply2.outcome?.kind).not.toBe('not-committed');
+    expect(reply2.outcome?.outcomeClass).toBe('unknown');
 
     const checkUser2 = new Database(userDbPath, { readonly: true });
     expect(
@@ -579,7 +583,7 @@ describe('Lane C2a — W6 bounded off-Main snapshot reads, W5 Ready reader, and 
     const dataRoot = makeTempDir('c2a-reads-');
     ensureLayout(dataRoot);
     const coreDb = openCoreDb(dataRoot);
-    applyScopedMigrations(coreDb);
+    applyMigrations(coreDb);
     const corePath = coreDb.sqlite.name;
     const coreStat = statSync(corePath);
 
@@ -820,17 +824,41 @@ describe('Lane C2a — W12 protocol v101 validation', () => {
       hostIncarnation: 'inc-1',
       barrier: {
         commandClass: 'lifecycle-barrier',
-        barrierKind: 'checkpoint',
+        barrierKind: 'open',
         barrierId: 'b-1',
         databaseKey: 'db',
         openingGeneration: 1 as OpeningGeneration,
         crossPortOrder: { barrierEpoch: 1 },
         deadline: deadlineFromTimeoutMs(5_000),
         decisionCell: createCommandDecisionCell(),
-        mode: 'PASSIVE',
+        hostIndex: 0,
+        openInput: { operation: 'open', database: 'db', path: '/tmp/db.sqlite', create: true },
+        readOnlyProbeOnRefusal: false,
+        forbidSyntheticReplacement: true,
       },
     };
     expect(isCoreWriteWireBarrierMessage(barrierMsg)).toBe(true);
+    // The untyped worker decoder accepts only open, even with a valid envelope.
+    for (const barrierKind of [
+      'backup-pause',
+      'backup-resume',
+      'capture-cut',
+      'capture-cut-action',
+      'capture-cut-release',
+      'close',
+      'policy-publication',
+      'checkpoint',
+      'reclaim',
+      'seal',
+    ]) {
+      expect(
+        isCoreWriteWireBarrierMessage({
+          ...barrierMsg,
+          barrier: { ...barrierMsg.barrier, barrierKind },
+        }),
+        barrierKind
+      ).toBe(false);
+    }
     expect(
       isCoreWriteOriginalSlotWireMessage({
         kind: 'core-write-original-slot',
@@ -913,251 +941,75 @@ describe('Lane C2a — Real control-store-worker thread (v101 envelopes, barrier
     const writeReply = await nextMessage<CoreWriteWireReplyEnvelope>(
       (m) => (m as CoreWriteWireReplyEnvelope)?.kind === 'core-write-reply'
     );
-    expect(writeReply.reply.status).toBe('ok');
+    expect(writeReply.reply).toMatchObject({ status: 'ok' });
     expect(writeReply.ack.decisionState).toBe('COMMITTED');
     expect(writeReply.ack.productWritten).toBe(true);
     expect(writeReply.ack.auditWritten).toBe(false);
     expect(readDecisionWord(writeCell).state).toBe('COMMITTED');
 
-    // 3. backup-pause holds a queued write; wrong pauseTokenId fails generation-mismatch; right token resumes.
-    worker.postMessage({
-      kind: 'core-write-barrier',
-      protocolVersion: CONTROL_WORKER_VERSION,
-      hostIncarnation,
-      barrier: {
-        commandClass: 'lifecycle-barrier',
-        barrierKind: 'backup-pause',
-        barrierId: 'bp-1',
-        databaseKey: 'work',
-        openingGeneration: 1 as OpeningGeneration,
-        crossPortOrder: { barrierEpoch: 1 },
-        deadline: deadlineFromTimeoutMs(5_000),
-        decisionCell: createCommandDecisionCell(),
-        rootScope: dir,
-        pauseTokenId: 'tok-1',
-      },
-    } satisfies CoreWriteWireBarrierMessage);
-    const pauseReply = await nextMessage<CoreWriteWireBarrierReplyMessage>(
-      (m) => (m as CoreWriteWireBarrierReplyMessage)?.reply?.barrierId === 'bp-1'
-    );
-    expect(pauseReply.reply.ok).toBe(true);
-
-    // Enqueue a write behind the pause.
-    const queuedCell = createCommandDecisionCell();
-    worker.postMessage({
-      ...writeEnv,
-      id: 11,
-      originalKey: { kind: 'business-key', scope: 'work', key: 'r2' },
-      decisionCell: queuedCell,
-      command: {
-        database: 'work',
-        operation: 'write',
-        statements: [{ sql: 'INSERT INTO rows VALUES (?)', parameters: ['r2'], mode: 'run' }],
-      },
-    } satisfies CoreWriteWireCommandEnvelope<'write'>);
-
-    // Wrong pauseTokenId -> generation-mismatch.
-    worker.postMessage({
-      kind: 'core-write-barrier',
-      protocolVersion: CONTROL_WORKER_VERSION,
-      hostIncarnation,
-      barrier: {
-        commandClass: 'lifecycle-barrier',
-        barrierKind: 'backup-resume',
-        barrierId: 'br-wrong',
-        databaseKey: 'work',
-        openingGeneration: 1 as OpeningGeneration,
-        crossPortOrder: { barrierEpoch: 2 },
-        deadline: deadlineFromTimeoutMs(5_000),
-        decisionCell: createCommandDecisionCell(),
-        rootScope: dir,
-        pauseTokenId: 'tok-wrong',
-        reason: 'completed',
-      },
-    } satisfies CoreWriteWireBarrierMessage);
-    const wrongResume = await nextMessage<CoreWriteWireBarrierReplyMessage>(
-      (m) => (m as CoreWriteWireBarrierReplyMessage)?.reply?.barrierId === 'br-wrong'
-    );
-    expect(wrongResume.reply.ok).toBe(false);
-    if (!wrongResume.reply.ok) {
-      expect(wrongResume.reply.code).toBe('generation-mismatch');
+    // The raw worker has committed r1. The public client now owns the same file.
+    await worker.terminate();
+    const client = getControlStoreWorkerClient();
+    const database = 'work';
+    const posts: string[] = [];
+    const stop = observeCoreWriteEntry((event) => {
+      if (event.kind === 'post' && event.databaseKey === database) posts.push(event.operation);
+    });
+    try {
+      await client.open({ database, path: dbPath, create: false });
+      const check = new Database(dbPath, { readonly: true });
+      try {
+        const rows = () => check.prepare('SELECT id FROM rows ORDER BY id').pluck().all();
+        expect(rows()).toEqual(['r1']);
+        const write = (id: string) =>
+          client.write(database, [
+            { mode: 'run', sql: 'INSERT INTO rows VALUES (?)', parameters: [id] },
+          ]);
+        // A3/D7/D9: stale release capabilities cannot consume the active hold.
+        // X2 additionally checks capture pin and cleanup against a real Workspace.
+        for (const kind of ['backup', 'capture']) {
+          const acquire = async () => {
+            const pause =
+              kind === 'backup'
+                ? client.pauseForDataRootBackup(database)
+                : client.tryPauseForWorkspaceCapture(database);
+            if (!pause) throw new Error('Expected a capture hold');
+            return pause;
+          };
+          const stale = await acquire();
+          stale();
+          const release = await acquire();
+          const before = rows();
+          const count = posts.length;
+          const queued = write(kind);
+          try {
+            stale();
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(client.tryPauseForWorkspaceCapture(database)).toBeNull();
+            expect(posts).toHaveLength(count);
+            expect(rows()).toEqual(before);
+          } finally {
+            release();
+          }
+          await expect(queued).resolves.toMatchObject({
+            disposition: 'committed',
+            results: [{ mode: 'run', changes: 1 }],
+          });
+          expect(posts.slice(count)).toEqual(['write']);
+        }
+        expect(rows()).toEqual(['backup', 'capture', 'r1']);
+      } finally {
+        check.close();
+      }
+      expect(await client.checkpoint(database)).toBeDefined();
+      expect(await client.reclaim(database)).toBe(true);
+      await client.close(database);
+      expect(client.getOpeningRef(database)).toBeNull();
+      expect(posts.slice(-3)).toEqual(['checkpoint', 'reclaim', 'close']);
+    } finally {
+      stop();
+      await shutdownControlStoreWorkerClient();
     }
-    // Queued write still has not committed while paused.
-    expect(readDecisionWord(queuedCell).state).toBe('OPEN');
-
-    // Exact pauseTokenId resumes and queued write commits.
-    worker.postMessage({
-      kind: 'core-write-barrier',
-      protocolVersion: CONTROL_WORKER_VERSION,
-      hostIncarnation,
-      barrier: {
-        commandClass: 'lifecycle-barrier',
-        barrierKind: 'backup-resume',
-        barrierId: 'br-ok',
-        databaseKey: 'work',
-        openingGeneration: 1 as OpeningGeneration,
-        crossPortOrder: { barrierEpoch: 2 },
-        deadline: deadlineFromTimeoutMs(5_000),
-        decisionCell: createCommandDecisionCell(),
-        rootScope: dir,
-        pauseTokenId: 'tok-1',
-        reason: 'completed',
-      },
-    } satisfies CoreWriteWireBarrierMessage);
-    const okResume = await nextMessage<CoreWriteWireBarrierReplyMessage>(
-      (m) => (m as CoreWriteWireBarrierReplyMessage)?.reply?.barrierId === 'br-ok'
-    );
-    expect(okResume.reply.ok).toBe(true);
-    const queuedReply = await nextMessage<CoreWriteWireReplyEnvelope>(
-      (m) => (m as CoreWriteWireReplyEnvelope)?.id === 11
-    );
-    expect(queuedReply.ack.decisionState).toBe('COMMITTED');
-
-    // 4. capture-cut -> capture-cut-action (bypasses own pause) -> stale release refused -> exact release succeeds.
-    worker.postMessage({
-      kind: 'core-write-barrier',
-      protocolVersion: CONTROL_WORKER_VERSION,
-      hostIncarnation,
-      barrier: {
-        commandClass: 'lifecycle-barrier',
-        barrierKind: 'capture-cut',
-        barrierId: 'cc-1',
-        databaseKey: 'work',
-        openingGeneration: 1 as OpeningGeneration,
-        crossPortOrder: { barrierEpoch: 3 },
-        deadline: deadlineFromTimeoutMs(5_000),
-        decisionCell: createCommandDecisionCell(),
-        cutId: 'cut-1',
-        workspaceId: 'ws_1',
-        captureGeneration: 7 as CaptureGeneration,
-        enrolledChildAppIds: [],
-        rawCaptureExcludesColdOpen: true,
-      },
-    } satisfies CoreWriteWireBarrierMessage);
-    const ccReply = await nextMessage<CoreWriteWireBarrierReplyMessage>(
-      (m) => (m as CoreWriteWireBarrierReplyMessage)?.reply?.barrierId === 'cc-1'
-    );
-    expect(ccReply.reply.ok).toBe(true);
-
-    worker.postMessage({
-      kind: 'core-write-barrier',
-      protocolVersion: CONTROL_WORKER_VERSION,
-      hostIncarnation,
-      barrier: {
-        commandClass: 'lifecycle-barrier',
-        barrierKind: 'capture-cut-action',
-        barrierId: 'cca-1',
-        databaseKey: 'work',
-        openingGeneration: 1 as OpeningGeneration,
-        crossPortOrder: { barrierEpoch: 3 },
-        deadline: deadlineFromTimeoutMs(5_000),
-        decisionCell: createCommandDecisionCell(),
-        cutId: 'cut-1',
-        workspaceId: 'ws_1',
-        captureGeneration: 7 as CaptureGeneration,
-        action: 'pin',
-        bypassesOwnPause: true,
-      },
-    } satisfies CoreWriteWireBarrierMessage);
-    const ccaReply = await nextMessage<CoreWriteWireBarrierReplyMessage>(
-      (m) => (m as CoreWriteWireBarrierReplyMessage)?.reply?.barrierId === 'cca-1'
-    );
-    expect(ccaReply.reply.ok).toBe(true);
-
-    worker.postMessage({
-      kind: 'core-write-barrier',
-      protocolVersion: CONTROL_WORKER_VERSION,
-      hostIncarnation,
-      barrier: {
-        commandClass: 'lifecycle-barrier',
-        barrierKind: 'capture-cut-release',
-        barrierId: 'ccr-stale',
-        databaseKey: 'work',
-        openingGeneration: 1 as OpeningGeneration,
-        crossPortOrder: { barrierEpoch: 4 },
-        deadline: deadlineFromTimeoutMs(5_000),
-        decisionCell: createCommandDecisionCell(),
-        cutId: 'cut-1',
-        workspaceId: 'ws_1',
-        captureGeneration: 6 as CaptureGeneration,
-        reason: 'completed',
-        bypassesOwnPause: true,
-      },
-    } satisfies CoreWriteWireBarrierMessage);
-    const staleRelease = await nextMessage<CoreWriteWireBarrierReplyMessage>(
-      (m) => (m as CoreWriteWireBarrierReplyMessage)?.reply?.barrierId === 'ccr-stale'
-    );
-    expect(staleRelease.reply.ok).toBe(false);
-
-    worker.postMessage({
-      kind: 'core-write-barrier',
-      protocolVersion: CONTROL_WORKER_VERSION,
-      hostIncarnation,
-      barrier: {
-        commandClass: 'lifecycle-barrier',
-        barrierKind: 'capture-cut-release',
-        barrierId: 'ccr-ok',
-        databaseKey: 'work',
-        openingGeneration: 1 as OpeningGeneration,
-        crossPortOrder: { barrierEpoch: 4 },
-        deadline: deadlineFromTimeoutMs(5_000),
-        decisionCell: createCommandDecisionCell(),
-        cutId: 'cut-1',
-        workspaceId: 'ws_1',
-        captureGeneration: 7 as CaptureGeneration,
-        reason: 'completed',
-        bypassesOwnPause: true,
-      },
-    } satisfies CoreWriteWireBarrierMessage);
-    const okRelease = await nextMessage<CoreWriteWireBarrierReplyMessage>(
-      (m) => (m as CoreWriteWireBarrierReplyMessage)?.reply?.barrierId === 'ccr-ok'
-    );
-    expect(okRelease.reply.ok).toBe(true);
-
-    // 5. checkpoint + close barriers.
-    worker.postMessage({
-      kind: 'core-write-barrier',
-      protocolVersion: CONTROL_WORKER_VERSION,
-      hostIncarnation,
-      barrier: {
-        commandClass: 'lifecycle-barrier',
-        barrierKind: 'checkpoint',
-        barrierId: 'ck-1',
-        databaseKey: 'work',
-        openingGeneration: 1 as OpeningGeneration,
-        crossPortOrder: { barrierEpoch: 5 },
-        deadline: deadlineFromTimeoutMs(5_000),
-        decisionCell: createCommandDecisionCell(),
-        mode: 'PASSIVE',
-      },
-    } satisfies CoreWriteWireBarrierMessage);
-    const ckReply = await nextMessage<CoreWriteWireBarrierReplyMessage>(
-      (m) => (m as CoreWriteWireBarrierReplyMessage)?.reply?.barrierId === 'ck-1'
-    );
-    expect(ckReply.reply.ok).toBe(true);
-
-    worker.postMessage({
-      kind: 'core-write-barrier',
-      protocolVersion: CONTROL_WORKER_VERSION,
-      hostIncarnation,
-      barrier: {
-        commandClass: 'lifecycle-barrier',
-        barrierKind: 'close',
-        barrierId: 'cl-1',
-        databaseKey: 'work',
-        openingGeneration: 1 as OpeningGeneration,
-        crossPortOrder: { barrierEpoch: 6 },
-        deadline: deadlineFromTimeoutMs(5_000),
-        decisionCell: createCommandDecisionCell(),
-        expectedReaderGeneration: 0 as never,
-        drainReadersBeforeClose: true,
-        childAppDatabaseKeys: [],
-      },
-    } satisfies CoreWriteWireBarrierMessage);
-    const clReply = await nextMessage<CoreWriteWireBarrierReplyMessage>(
-      (m) => (m as CoreWriteWireBarrierReplyMessage)?.reply?.barrierId === 'cl-1'
-    );
-    expect(clReply.reply.ok).toBe(true);
   });
 
   it('supports armDropReplyKeepWorkerAlive + deliverLateReply and armKillAfterCommitBeforeReply seams', async () => {
@@ -1426,7 +1278,7 @@ describe('Lane C2a — Real control-store-worker thread (v101 envelopes, barrier
       const busyReply = await nextMessage<CoreWriteWireReplyEnvelope>(
         (m) => (m as CoreWriteWireReplyEnvelope)?.id === 33
       );
-      expect(busyReply.reply.status).toBe('error');
+      expect(busyReply.reply).toMatchObject({ status: 'error' });
       expect(busyReply.ack.decisionState).toBe('NOT_COMMITTED');
       expect(busyReply.ack.productWritten).toBe(false);
       expect(busyReply.outcome).toBeDefined();

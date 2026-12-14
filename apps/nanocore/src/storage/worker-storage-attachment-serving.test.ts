@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { prepareNanoHostOwner } from '../app.js';
+import { createSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   type AdmittedWorkerStorageAttachment,
@@ -12,18 +13,23 @@ import {
   getWorkerStorageBinding,
   reserveWorkerStorageAttachment,
 } from '../runtime/worker-storage-bindings.js';
+import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
+import { DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { ensureLocalUser } from '../test-support/local-user.js';
+import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import { openCoreDb } from './db.js';
-import { readDataRootLayoutMarker } from './fs-layout.js';
-import { applyMigrations } from './migrate.js';
+import { openCoreDb, openWorkspaceDb } from './db.js';
+import { ensureWorkspaceLayout, readDataRootLayoutMarker } from './fs-layout.js';
+import { applyMigrations, applyScopedMigrations } from './migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
 import { beginSandboxStopInTransaction } from './sandbox-stop-atomic.js';
 
@@ -38,16 +44,38 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
     rmSync(root, { recursive: true, force: true });
   });
   applyMigrations(core);
+  const ownerUserId = ensureLocalUser(core);
+  const workspaceId = DEMO_WORKSPACE_ID;
+  const threadId = DEMO_THREAD_ID;
+  const turnId = testEntityId('tu', 'serving-storage');
+  recordWorkspaceOwnerMembership({ coreDb: core, workspaceId, ownerUserId });
+  ensureWorkspaceLayout(root, workspaceId);
+  const workspace = openWorkspaceDb(root, workspaceId);
+  try {
+    applyScopedMigrations(workspace);
+  } finally {
+    workspace.sqlite.close();
+  }
+  const entry = createSchedulerAdmissionEntry(core, {
+    queueEntryId: 'serving-storage',
+    backendId: 'nanohost',
+    triggerActor: { kind: 'user', id: ownerUserId },
+    workspaceId,
+    threadId,
+    turnId,
+    inputRef: schedulerFixtureInput(workspaceId, turnId, 'Storage attachment.'),
+    requestedAgentId: 'agent_worker',
+  });
+  const { attemptId } = createSchedulerExecutionAttempt(core, {
+    entry,
+    preparationInput: { admission: entry },
+  });
   const first = await openAdmittedTestNanoHost(core);
   const read = await getControlStoreWorkerClient().openServerOwnerReadDb(root, 'nanohost');
   closeReader = () => {
     if (read.open) read.close();
   };
-  let verify: ((handle: typeof read) => boolean) | undefined;
-  const storage = await prepareNanoHostOwner(core, {
-    enabled: () => true,
-    verifyStorageBinding: (input) => input.kind === 'release' || verify?.(read) === true,
-  });
+  const storage = await prepareNanoHostOwner(core, { enabled: () => true });
   expect(storage.state).toBe('ready');
   if (storage.state !== 'ready') throw new Error('Native storage fixture is unavailable.');
   const { deploymentId } = readDataRootLayoutMarker(root);
@@ -78,20 +106,15 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
   let revokeBeforePost = false;
   const authorized = vi.fn(() => contributorAllowed);
   const admitted: AdmittedWorkerStorageAttachment = {
-    attemptId: 'fixture-attempt',
+    attemptId,
     target,
     read: storage.value.owner.read,
     authorizeContributor: authorized,
     isCurrentAttempt: () => true,
     async write(command, authority) {
-      expect(authority.attemptId).toBe('fixture-attempt');
+      expect(authority.attemptId).toBe(attemptId);
       if (revokeBeforePost) contributorAllowed = false;
-      verify = authority.verifyBeforePost;
-      try {
-        return await storage.value.owner.workerStorageBinding(command);
-      } finally {
-        verify = undefined;
-      }
+      return storage.value.owner.writeStorageAttachment(command, authority);
     },
   };
   const layout = {
@@ -107,9 +130,9 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
     authorizeContributor: authorized,
     layout,
     purpose: 'work' as const,
-    responsibleUserId: 'fixture-user',
-    threadId: 'fixture-thread',
-    workspaceId: 'fixture-workspace',
+    responsibleUserId: ownerUserId,
+    threadId,
+    workspaceId,
   };
   const reservation = {
     ...selection,
@@ -184,21 +207,21 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
     lifecycle_state: 'open',
     idle_expires_at: expect.any(String),
   });
+  const siblingThreadId = testEntityId('th', 'serving-sibling');
   const shared = await admitWorkerStorageContributor(
     core,
     {
       ...selection,
-      adjudicatedThreadIds: ['fixture-thread', 'sibling-thread'],
-      threadId: 'sibling-thread',
+      adjudicatedThreadIds: [threadId, siblingThreadId],
+      threadId: siblingThreadId,
       storageRef: attached.storageRef,
       expectedRevision: attached.revision,
     },
     admitted
   );
-  expect(shared.contributors.map((contributor) => contributor.threadId).sort()).toEqual([
-    'fixture-thread',
-    'sibling-thread',
-  ]);
+  expect(shared.contributors.map((contributor) => contributor.threadId).sort()).toEqual(
+    [threadId, siblingThreadId].sort()
+  );
   // Setup: the stop owner has closed the empty Sandbox's ingress. The storage mutation below applies exact cleanup proof.
   const sandboxRow = read
     .prepare(
@@ -229,7 +252,7 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
     core,
     {
       ...reservation,
-      adjudicatedThreadIds: ['fixture-thread', 'sibling-thread'],
+      adjudicatedThreadIds: [threadId, siblingThreadId],
       storageRef: released.storageRef,
       expectedRevision: released.revision,
       sandboxBindingRef: 'fixture-sandbox-2',

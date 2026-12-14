@@ -147,7 +147,8 @@ const writeOwners = new Map([
 const sqlModules = new Set([...sqlOwners.values(), ...writeOwners.values()].flat());
 const w1Owners = new Set([
   ...ownerExports.keys(),
-  ...sqlModules,
+  // Rev3 (19:23Z): SELECT-only receipt readers are Main I/O debt, outside b1.
+  ...[...sqlModules].filter((path) => !receiptReaders.has(path)),
   'runtime/nanohost-object-exchange.ts',
   'runtime/nanohost-session-dispatch.ts',
   'storage/nanohost-transport-owner.ts',
@@ -582,11 +583,15 @@ function check(input, mainModules = []) {
   for (const [path, position, detail] of wireAccess) {
     if (!workerOnly(path)) add('c', path, position, detail);
   }
+  // A reader with a write becomes a write owner again for both b1 and b2.
+  const activeOwners = new Set(w1Owners);
+  for (const [path, , , writes] of accesses)
+    if (writes && receiptReaders.has(path)) activeOwners.add(path);
   for (const [path, position, target] of openerEdges) {
-    if (w1Owners.has(path)) add('b', path, position, `b1 imports opener ${target}`);
+    if (activeOwners.has(path)) add('b', path, position, `b1 imports opener ${target}`);
   }
   for (const { path, line, spec } of imports) {
-    if (w1Owners.has(path)) add('b', path, line, `b1 imports driver ${spec}`);
+    if (activeOwners.has(path)) add('b', path, line, `b1 imports driver ${spec}`);
   }
   // b2 counts modules. Pure worker modules may own SQL. The sealed
   // owners must never become runtime dependencies of Main.
@@ -606,7 +611,7 @@ function check(input, mainModules = []) {
       continue;
     }
     if (workerOnly(path)) continue;
-    if (writes || w1Owners.has(path) || (fromMain.has(path) && fromWorker.has(path))) {
+    if (writes || activeOwners.has(path) || (fromMain.has(path) && fromWorker.has(path))) {
       if (!blocked.has(path)) blocked.set(path, position);
     } else if (fromMain.has(path)) {
       add('b', path, position, `b3 Main reads ${table}`);
@@ -784,8 +789,8 @@ function examples() {
     [
       'b',
       'storage/command-request-records.ts',
-      "db.exec('UPDATE idempotency_requests SET expires_at = NULL');",
-      "db.prepare('SELECT * FROM idempotency_requests');",
+      "import './db.js'; db.exec('UPDATE idempotency_requests SET expires_at = NULL');",
+      "import './db.js'; db.prepare('SELECT * FROM idempotency_requests');",
     ],
     [
       'b',
@@ -880,6 +885,10 @@ function examples() {
       check(new Map([...green, [path, `${drop ? '' : green.get(path)}\n${text}`]]));
     assert.deepEqual(run(control, false), [], `${rule} rejected its control`);
     const hits = run(red, omit);
+    if (path === 'storage/command-request-records.ts' && red.includes("import './db.js'")) {
+      assert(hits.some((hit) => hit.detail.startsWith('b1 ')));
+      assert(hits.some((hit) => hit.detail.startsWith('b2 ')));
+    }
     assert.deepEqual(
       [...new Set(hits.map((hit) => hit.rule))],
       [rule],

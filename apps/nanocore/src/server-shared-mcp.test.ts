@@ -718,7 +718,6 @@ describe('Server-shared MCP through governed Worker routes', () => {
     await shutdownControlStoreWorkerClient();
     const storage = await prepareNanoHostOwner(f.coreDb, {
       enabled: () => true,
-      journalResults: false,
     });
     expect(storage.state).toBe('ready');
     if (storage.state !== 'ready') throw new Error('NanoHost owner did not reopen.');
@@ -753,35 +752,37 @@ describe('Server-shared MCP through governed Worker routes', () => {
       code: 'worker_observation_storage_unavailable',
       status: 503,
     });
-    // r37: the admitted Gateway's acknowledgement hook refuses asynchronously.
-    await expect(
-      gateway.recordHeartbeat({
-        ...request,
-        body: { status: 'starting', processKeyHash: 'a'.repeat(43) },
-        operation: 'heartbeat',
-        schemaVersion: 2,
-      })
-    ).rejects.toThrow(held);
-    await expect(
-      gateway.recordArtifactNotice({
-        ...request,
-        artifact: { title: 'Held artifact', path: 'artifact.txt' },
-      })
-    ).rejects.toThrow(held);
-    await expect(
-      gateway.recordFinalStatus({ ...request, status: 'completed', stopReason: 'completed' })
-    ).rejects.toThrow(held);
-    expect(gateway.getSessionSnapshot(snapshotId)).toMatchObject({
-      artifacts: [],
-      events: [],
-      heartbeat: null,
-    });
-
-    // A process-local token and the live Core grant cannot replace the admitted route tuple.
-    const native = new Database(serverStoragePath(f.dataRoot, 'nanohost'), {
-      fileMustExist: true,
-    });
+    // Reject publication in the real writer after the route has passed its live read.
+    const native = new Database(serverStoragePath(f.dataRoot, 'nanohost'), { fileMustExist: true });
     try {
+      native.exec(
+        "CREATE TRIGGER refuse_sequence BEFORE INSERT ON worker_control_sequence_fingerprints BEGIN SELECT RAISE(ABORT,'held'); END"
+      );
+      await expect(
+        gateway.recordHeartbeat({
+          ...request,
+          body: { status: 'starting', processKeyHash: 'a'.repeat(43) },
+          operation: 'heartbeat',
+          schemaVersion: 2,
+        })
+      ).rejects.toThrow(held);
+      await expect(
+        gateway.recordArtifactNotice({
+          ...request,
+          artifact: { title: 'Held artifact', path: 'artifact.txt' },
+        })
+      ).rejects.toThrow(held);
+      await expect(
+        gateway.recordFinalStatus({ ...request, status: 'completed', stopReason: 'completed' })
+      ).rejects.toThrow(held);
+      expect(gateway.getSessionSnapshot(snapshotId)).toMatchObject({
+        artifacts: [],
+        events: [],
+        heartbeat: null,
+      });
+
+      native.exec('DROP TRIGGER refuse_sequence');
+      // A process-local token and the live Core grant cannot replace the admitted route tuple.
       const previous = native
         .prepare(
           'SELECT worker_route_binding_json FROM worker_backend_sessions WHERE attempt_id = ?'
