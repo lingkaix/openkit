@@ -2390,11 +2390,12 @@ describe('WorkerGovernanceTurnExecutor', () => {
       createLaunchId: () => fixture.launchId,
       now: () => '2026-07-15T00:00:03.000Z',
     });
-    const failedPublication = vi
-      .spyOn(snapshotLedger, 'recordAgentEnvironmentPackageSnapshot')
-      .mockImplementation(() => {
-        throw new Error('Controlled snapshot preparation refusal before publication.');
-      });
+    const client = getControlStoreWorkerClient();
+    const journal = client.journal.bind(client);
+    const failedPublication = vi.spyOn(client, 'journal').mockImplementation(async (db, input) => {
+      if (input.kind !== 'aep-snapshot-record') return journal(db, input);
+      throw new Error('Controlled snapshot preparation refusal before publication.');
+    });
     try {
       const failure = await executor
         .startTurn(fixture.store, fixture.turn.id, fixture.workerRequest, {
@@ -2407,7 +2408,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
           workspaceRoots: [],
         })
         .catch((error: unknown) => error);
-      expect(failedPublication).toHaveBeenCalledOnce();
+      expect(
+        failedPublication.mock.calls.filter(([, input]) => input.kind === 'aep-snapshot-record')
+      ).toHaveLength(1);
       expect(failure).toBeInstanceOf(Error);
       expect(backend.calls).not.toContain('materialize');
       expect(backend.calls).not.toContain('submit');
@@ -16342,15 +16345,15 @@ describe('retained-record failure publication', () => {
     expect(fixture.store.getTurnLineage(fixture.turn)?.launchId).toBeNull();
     expect(originalRun(fixture.coreDb, fixture.turn)).toBeNull();
     const backend = new FakeWorkerGovernanceBackend();
-    const original = snapshotLedger.recordAgentEnvironmentPackageSnapshot;
-    const recording = vi
-      .spyOn(snapshotLedger, 'recordAgentEnvironmentPackageSnapshot')
-      .mockImplementation((db, input) =>
-        original(db, {
-          ...input,
-          environmentPackage: { ...input.environmentPackage, schemaVersion: marker } as never,
-        })
-      );
+    const client = getControlStoreWorkerClient();
+    const journal = client.journal.bind(client);
+    const recording = vi.spyOn(client, 'journal').mockImplementation((db, input) => {
+      if (input.kind !== 'aep-snapshot-record') return journal(db, input);
+      return journal(db, {
+        ...input,
+        environmentPackage: { ...input.environmentPackage, schemaVersion: marker } as never,
+      });
+    });
     const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
     const executor = new WorkerGovernanceTurnExecutor({
       fileAdmission: new FileStorageAdmission(fixture.coreDb.dataRoot, () => 0n),
@@ -16372,7 +16375,9 @@ describe('retained-record failure publication', () => {
           workspaceRoots: [],
         })
         .catch((error: unknown) => error);
-      expect(recording).toHaveBeenCalledOnce();
+      expect(
+        recording.mock.calls.filter(([, input]) => input.kind === 'aep-snapshot-record')
+      ).toHaveLength(1);
       expect((caught as Error).constructor.name, (caught as Error).message).toBe(
         'AgentEnvironmentSnapshotPreparationError'
       );

@@ -3120,7 +3120,7 @@ describe('public network AEP admission', () => {
       previewAgentEnvironmentPackage: (
         id: string,
         input: PrepareLaunchForTurnInput
-      ) => ReturnType<typeof resolveAgentEnvironmentPackageMetadata>;
+      ) => Promise<ReturnType<typeof resolveAgentEnvironmentPackageMetadata>>;
     };
     const input: PrepareLaunchForTurnInput = {
       agentSetup,
@@ -3143,9 +3143,8 @@ describe('public network AEP admission', () => {
         workerLifecycleRuntime: runtime,
         turnExecutor: runtime.turnExecutor,
       });
-      expect(
-        preview.previewAgentEnvironmentPackage(input.freshLaunchId, input).policy.network?.rules
-      ).toContainEqual({ ...network[0], action: 'allow' });
+      const admitted = await preview.previewAgentEnvironmentPackage(input.freshLaunchId, input);
+      expect(admitted.policy.network?.rules).toContainEqual({ ...network[0], action: 'allow' });
       mkdirSync(join(dataRoot, 'config', 'agents'), { recursive: true });
       mkdirSync(join(dataRoot, 'config', 'providers'), { recursive: true });
       writeFileSync(
@@ -3163,9 +3162,9 @@ describe('public network AEP admission', () => {
       const version = manager.current().version;
       expect((await manager.reload({ dryRun: false, mode: 'safe' })).status).toBe('applied');
       expect(manager.current().version).toBeGreaterThan(version);
-      expect(() => preview.previewAgentEnvironmentPackage(input.freshLaunchId, input)).toThrow(
-        /removed or changed/i
-      );
+      await expect(
+        preview.previewAgentEnvironmentPackage(input.freshLaunchId, input)
+      ).rejects.toThrow(/removed or changed/i);
     } finally {
       await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
