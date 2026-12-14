@@ -298,14 +298,11 @@ async fn stale_generation_receives_no_standing_bindings() {
     assert_eq!(admitted, Some(0));
 }
 
-#[tokio::test]
-async fn standing_monitor_owned_until_proved_stop() {
-    if run_in_child() {
-        return;
-    }
-    let dir = root("monitor-stop");
-    let (_host, mut s) = session(&dir.0);
-    seed_stop(&s.shared_receipts, ID);
+fn monitor_fixture() -> (
+    crate::sandbox_bridge::OpenSandboxBridge,
+    crate::openshell_client::WorkerBootstrapMonitor,
+    tokio::task::AbortHandle,
+) {
     let bridge = crate::sandbox_bridge::OpenSandboxBridge::new(
         tokio::spawn(std::future::pending()),
         String::new(),
@@ -316,6 +313,18 @@ async fn standing_monitor_owned_until_proved_stop() {
     let probe = task.abort_handle();
     let monitor =
         crate::openshell_client::WorkerBootstrapMonitor::from_test_task(task, bridge.task_handle());
+    (bridge, monitor, probe)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standing_monitor_owned_until_proved_stop() {
+    if run_in_child() {
+        return;
+    }
+    let dir = root("monitor-stop");
+    let (_host, mut s) = session(&dir.0);
+    seed_stop(&s.shared_receipts, ID);
+    let (_bridge, monitor, probe) = monitor_fixture();
     seed_resident(&mut s, Some(monitor), false, None);
     assert!(points::observe_standing_monitor_alive(&s.control, ID));
     let (_guard, pause) = points::arm_standing_monitor_custody();
@@ -338,10 +347,39 @@ async fn standing_monitor_owned_until_proved_stop() {
     })
     .await
     .expect("monitor ended");
+    drop(_guard);
+
+    // Also exercise T22 on an outstanding Stop. The reply handoff is gone.
+    let dir = root("monitor-deadline");
+    let (_bridge, monitor, probe) = monitor_fixture();
+    let (_host, mut s, _peer, _gate) = metadata_session(&dir.0, Some(monitor)).await;
+    let (_guard, pause) = points::arm_worker_metadata_dispatch();
+    send(&mut s, 2, vec![sandbox(ID, Absent)]).await;
+    timeout(LIMIT, pause.wait_arrived())
+        .await
+        .expect("active Stop");
+    let before = status(&mut s, ID);
+    assert_eq!(before["phase"], "releasing");
+    assert!(points::observe_standing_monitor_alive(&s.control, ID));
+    let due = s.clock.now()
+        + Duration::from_millis(crate::object_contract::DEADLINE_SANDBOX_RELEASE_MS + 1);
+    let actions = s.control.step(ControlEvent::Tick, due);
+    s.apply_control_actions(actions, None, None).unwrap();
+    let after = status(&mut s, ID);
+    assert_eq!(after["phase"], "releasing");
+    assert!(after["deadlineMs"].as_u64().unwrap() > before["deadlineMs"].as_u64().unwrap());
+    let owned = points::observe_standing_monitor_alive(&s.control, ID);
+    pause.release();
+    assert!(owned || probe.is_finished(), "T22 lost a live monitor");
+    timeout(LIMIT, fixture::next_exit(&mut s))
+        .await
+        .expect("cancelled Stop joined");
+    probe.abort();
 }
 
 pub(super) async fn metadata_session(
     dir: &Path,
+    monitor: Option<crate::openshell_client::WorkerBootstrapMonitor>,
 ) -> (
     EpochCoordinator,
     SessionControlLoop,
@@ -353,7 +391,22 @@ pub(super) async fn metadata_session(
     host.fixture_empty_stop_daemon(dir);
     let peer = crate::host_u3_cases_b_tests::gateway(&mut host, false).await;
     let mut s = fixture::open_session(dir, &dir.join("receipts"), &host);
-    fixture::resident(&mut s, "native-id".into());
+    if let Some(monitor) = monitor {
+        let (grant, _) = fixture::admit(&mut s, sandbox(ID, Run));
+        assert_eq!(
+            s.control
+                .attach_standing_bootstrap(&grant.key, ID, monitor, s.clock.now()),
+            crate::exec_core::PublicationDecision::Accepted,
+        );
+        fixture::join_fixture_create(
+            &mut s,
+            grant.key,
+            json!({"state":"created"}),
+            Some(fixture::collection_facts("native-id".into())),
+        );
+    } else {
+        fixture::resident(&mut s, "native-id".into());
+    }
     let gate =
         crate::docker_ingress::DockerIngress::start(&dir.join("admitted"), &dir.join("d.sock"))
             .unwrap();
@@ -370,7 +423,7 @@ async fn metadata_cannot_start_after_deadline() {
         return;
     }
     let dir = root("metadata");
-    let (_host, mut s, _peer, _gate) = metadata_session(&dir.0).await;
+    let (_host, mut s, _peer, _gate) = metadata_session(&dir.0, None).await;
     points::reset_worker_metadata_started();
     let (_guard, pause) = points::arm_worker_metadata_dispatch();
     send(&mut s, 2, vec![sandbox(ID, Absent)]).await;

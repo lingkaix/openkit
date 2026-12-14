@@ -89,8 +89,18 @@ fn work(s: &mut Scenario, event: Observation, at: u64) -> Vec<Dispatch> {
                 key(&id,attempt), outcome, Default::default(), residue, None,
             ))
         }
-        Observation::ExecutorRunning { id, attempt, facts } =>
-            ControlEvent::AttemptRunning { key: key(&id,attempt), facts, sandbox_facts: None, carrier: None },
+        Observation::ExecutorRunning { id, attempt, facts } => {
+            let key = key(&id, attempt);
+            let attached = s.control.step(ControlEvent::AttemptRunning {
+                key: key.clone(), facts, sandbox_facts: None, carrier: None,
+            }, s.clock.now());
+            assert!(attached.is_empty());
+            assert_eq!(s.control.kernel_exec_id_for(&key), Some(attempt));
+            ControlEvent::AttemptExited(AttemptExitNotice::for_unit_test(
+                key, ExecutorOutcome::Succeeded { result: Value::Null },
+                Default::default(), AttemptResidue::None, None,
+            ))
+        }
         Observation::StandingHealthLost { id, attempt, what, inspection, detail } =>
             ControlEvent::StandingHealthLost { key: key(&id,attempt), what, inspection, detail },
         Observation::Tick => ControlEvent::Tick,
@@ -98,7 +108,9 @@ fn work(s: &mut Scenario, event: Observation, at: u64) -> Vec<Dispatch> {
     let actions = s.control.step(event, s.clock.now());
     let mut observations = Vec::new();
     for (_, grant, observed) in &mut s.grants {
-        if !*observed && grant.ctx.attempt_material_revoked_flag().load(std::sync::atomic::Ordering::Acquire) {
+        // Joining an attempt also clears its material. Only live grants can receive cancellation.
+        if !*observed && s.control.kernel_exec_id_for(&grant.key).is_some()
+            && grant.ctx.attempt_material_revoked_flag().load(std::sync::atomic::Ordering::Acquire) {
             *observed = true;
             observations.push(Dispatch::CancelAttempt {id: grant.key.object_id.clone(), kind: grant.kind});
         }
@@ -221,14 +233,6 @@ fn finished(id: &str, attempt: u64, outcome: ExecutorOutcome) -> Observation {
         id: id.into(),
         attempt,
         outcome,
-    }
-}
-
-fn failure(residue: FailureResidue) -> ExecutorOutcome {
-    ExecutorOutcome::Failed {
-        cause: "effect_failed".into(),
-        residue,
-        detail: None,
     }
 }
 

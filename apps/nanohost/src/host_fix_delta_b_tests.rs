@@ -86,9 +86,9 @@ mod transfers {
         let (_host, mut s, _peer) = boundary::gateway_session(&dir.0,false,true).await;
         start_import(&mut s,true,false).await;
         let exit = timeout(LIMIT, f::next_exit(&mut s)).await.unwrap();
-        assert!(matches!(exit.outcome(), ExecutorOutcome::Succeeded { .. }));
+        assert!(matches!(exit.outcome(), ExecutorOutcome::Succeeded { .. }), "import outcome: {:?}", exit.outcome());
         assert_eq!(exit.key().object_id, boundary::import(HostObjectWant::Run,true).id);
-        let _ = s.handle_attempt_exit(exit, None, None);
+        s.handle_attempt_exit(exit, None, None).unwrap();
         let view = s.control.provider_secret_views(ID).pop().unwrap();
         let (ready, entered) = std::sync::mpsc::channel();
         let (release, wait) = std::sync::mpsc::channel::<()>();
