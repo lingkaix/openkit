@@ -57,7 +57,6 @@ import type { ControlExecutionJournalInput } from '../runtime/execution-journal.
 import type { ExecutionStepRef } from '../runtime/execution-step-journal.js';
 import type { ControlGoalCommandResult, ControlGoalInput } from '../runtime/goal-codecs.js';
 import type { IdempotentCommandReceipt } from '../runtime/idempotent-command.js';
-import type { AdmittedNanoHostAttemptRecovery } from '../runtime/nanohost-attempt-recovery.js';
 import type { ControlPendingCommandResult } from '../runtime/pending-requests.js';
 import type { ProjectWorkerBackendCleanupCommand } from '../runtime/worker-backend-cleanup-codecs.js';
 import type { WorkerBackendCleanupProjectionResult } from '../runtime/worker-backend-cleanup-projection.js';
@@ -104,10 +103,12 @@ import type {
   ControlCapabilityWireInput,
   ControlMcpItemCall,
 } from './control-store-capability.js';
+import { CONTROL_WORKER_LIMITS } from './control-store-config.js';
 import {
   type ControlScalarText,
   ControlScalarTextSchema,
   commandInputHash,
+  hashNanoHostRecoveryObservation,
   readControlScalarText,
 } from './control-store-input.js';
 import {
@@ -179,6 +180,36 @@ import {
   type CoreWriteWireReplyEnvelope,
   isCoreWriteWireCommandEnvelope,
 } from './core-write-ports.js';
+import type { NanoHostCaptureGateInput } from './core-write-reads.js';
+import type {
+  ControlInitializationScope,
+  ControlPhysicalForecastFiles,
+  ControlProvenanceInput,
+  ControlSqlResult,
+  ControlSqlRow,
+  ControlSqlStatement,
+  ControlSqlValue,
+  ControlWorkerFailureCode,
+  ServerOwnerDescriptor,
+  UnscopedOpenFile,
+} from './core-write-types.js';
+
+export {
+  CONTROL_WORKER_LIMITS,
+  type ControlInitializationScope,
+  type ControlPhysicalForecastFiles,
+  type ControlProvenanceInput,
+  type ControlSqlResult,
+  type ControlSqlRow,
+  type ControlSqlStatement,
+  type ControlSqlValue,
+  type ControlWorkerFailureCode,
+  hashNanoHostRecoveryObservation,
+  type NanoHostCaptureGateInput,
+  type ServerOwnerDescriptor,
+  type UnscopedOpenFile,
+};
+
 import type {
   LostReplyLiveWorkerObservation,
   PostCommitKillObservation,
@@ -199,7 +230,7 @@ import {
   type ControlHarnessLifecycleResult,
   ControlHarnessLifecycleResultSchema,
 } from './harness-lifecycle-codecs.js';
-import { SPLIT_STORAGE_JOURNALS, type SplitStorageOwner } from './migrate.js';
+import { SPLIT_STORAGE_JOURNALS } from './migrate.js';
 import type { NanoHostEpochPlacement } from './nanohost-epoch-invalidation.js';
 import type { NanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-codecs.js';
 import type {
@@ -516,8 +547,6 @@ export const ControlPhysicalForecastDecisionSchema = z
   .strict();
 
 /** Exact post-predecessor publication forecast on each affected filesystem. */
-export type ControlPhysicalForecastFiles = z.infer<typeof ControlPhysicalForecastSchema>['files'];
-
 /** Exact admitted provenance sources; bytes stay on the affected filesystem, never in the message. */
 export const ControlProvenanceInputSchema = z
   .object({
@@ -551,7 +580,6 @@ export const ControlProvenanceInputSchema = z
   })
   .strict();
 /** Closed private preparation input for the existing native FIFO. */
-export type ControlProvenanceInput = z.infer<typeof ControlProvenanceInputSchema>;
 /** Metadata acknowledgement is emitted only after its covering FULL commit. */
 export const ControlProvenanceResultSchema = z.union([
   z.strictObject({
@@ -562,61 +590,6 @@ export const ControlProvenanceResultSchema = z.union([
   }),
   ObservationOmissionResultSchema,
 ]);
-
-/** Fixed writer placement and per-database pending admission bounds. */
-export const CONTROL_WORKER_LIMITS = {
-  /** Additional Workspace databases share these hosts; the server has its own host. */
-  workspaceWorkers: 4,
-  pendingTransitions: 1024,
-  /** Includes the active publication; one Turn cannot reserve the whole database budget. */
-  pendingTurnTransitions: 8,
-  /** Per-database envelopes and ordinary cloned backing, separate from binary/echo. */
-  pendingBytes: 64 * 1024 * 1024,
-  /** Per-database binary input plus echoed range-text capacity remains independently bounded. */
-  materialPendingBytes: 64 * 1024 * 1024,
-} as const;
-
-/** SQLite bind values that survive structured cloning without executable content. */
-export type ControlSqlValue = string | number | bigint | Uint8Array | null;
-
-/** One fully materialized SQLite row; no cursor crosses the worker boundary. */
-export type ControlSqlRow = Record<string, ControlSqlValue>;
-
-/**
- * One trusted, bounded SQLite statement in a local transition.
- *
- * SQL and statement order come from Core code, never a public request. Conditions belong in SQL predicates and these in-worker assertions, not a main-thread read/decision round trip. Bind caller data; synchronize immutable inputs first. There are no callbacks, result references, external effects or transaction SQL.
- */
-export type ControlSqlStatement =
-  | {
-      readonly mode: 'run';
-      readonly sql: string;
-      readonly parameters: readonly ControlSqlValue[];
-      /** A conditional mutation must affect this many rows or roll back its transition. */
-      readonly expectChanges?: number;
-    }
-  | {
-      readonly mode: 'get';
-      readonly sql: string;
-      readonly parameters: readonly ControlSqlValue[];
-      /** Check existence inside the same savepoint as all dependent mutations. */
-      readonly expectRow?: 'present' | 'absent';
-    };
-
-/** A statement result, available to the caller only after durable outer COMMIT. */
-export type ControlSqlResult =
-  | { readonly mode: 'run'; readonly changes: number; readonly lastInsertRowid: number | bigint }
-  | { readonly mode: 'get'; readonly row: ControlSqlRow | null };
-
-/** Existing journals that require no app-specific recovery-copy callback. */
-export type ControlInitializationScope = 'core' | 'user' | 'workspace';
-
-/** Trusted composition data sent to the fixed journal/file for a split Server owner. */
-export interface ServerOwnerDescriptor<
-  Owner extends Exclude<SplitStorageOwner, 'discord'> = Exclude<SplitStorageOwner, 'discord'>,
-> {
-  readonly owner: Owner;
-}
 
 /** Build results and defaults whose writes complete in the NanoHost file. */
 export type NanoHostLocalWorkerImageInput =
@@ -799,7 +772,7 @@ const nanoHostIdleSandboxAuthority = z.strictObject({
 });
 
 /** Capture gate scope: one attempt and its required boundary, or every anchor on one Sandbox. */
-const nanoHostCaptureGateInput = z.union([
+const _nanoHostCaptureGateInput = z.union([
   z.strictObject({
     attemptId: z.string().min(1),
     requiredBoundary: z.enum(['turn-end', 'release', 'successor']),
@@ -807,9 +780,6 @@ const nanoHostCaptureGateInput = z.union([
   }),
   z.strictObject({ sandboxBindingRef: z.string().min(1) }),
 ]);
-/** Scope of one storage-worker capture gate read. */
-export type NanoHostCaptureGateInput = z.infer<typeof nanoHostCaptureGateInput>;
-
 /** Original local tuples posted only on a specific acknowledged NanoHost opening. */
 export type NanoHostOwnerMutation =
   | {
@@ -1052,25 +1022,6 @@ const nanoHostFinalCoreResult = z.discriminatedUnion('kind', [
  */
 export function hashNanoHostFinalDecision(decision: unknown): string {
   return commandInputHash(decision);
-}
-
-/** A close replay compares the original placement and Native observation across Core phase changes. */
-export function hashNanoHostRecoveryObservation({
-  lease,
-  session,
-  proof,
-}: Pick<Parameters<AdmittedNanoHostAttemptRecovery['close']>[0], 'lease' | 'session' | 'proof'>) {
-  const { queueEntryId, workspaceId, threadId, launchId, createdAt } = lease.attempt;
-  return commandInputHash({
-    grant: lease.grant,
-    queueEntryId,
-    workspaceId,
-    threadId,
-    launchId,
-    createdAt,
-    session,
-    proof,
-  });
 }
 
 const nanoHostOwnerOperation = { operation: z.literal('nanohost-owner') };
@@ -1318,12 +1269,23 @@ const serverWorkOwnerResultSchema = z.discriminatedUnion('kind', [
 /** One result from the original Server work mutation's covering FULL commit. */
 export type ServerWorkOwnerMutationResult = z.infer<typeof serverWorkOwnerResultSchema>;
 
-/** The canonical destination and its physical identity selected by an unscoped OPEN. */
-export interface UnscopedOpenFile {
-  readonly path: string;
-  readonly parent: string;
-  readonly leaf: string | null;
-}
+/** Typed map from real `ControlWorkerCommand['operation']` to its wire command shape. */
+export type CoreWriteOperationCommand<
+  Op extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
+> = Extract<ControlWorkerCommand, { readonly operation: Op }>;
+
+type OkControlWorkerReplyMember = Extract<ControlWorkerReply, { readonly status: 'ok' }>;
+
+/** Distributes across `ControlWorkerReply` ok members so every operation maps to a non-never ok reply. */
+export type CoreWriteOperationOkReply<
+  Op extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
+> = OkControlWorkerReplyMember extends infer Member
+  ? Member extends { readonly operation: infer MemberOp }
+    ? Op extends MemberOp
+      ? Omit<Member, 'operation'> & { readonly operation: Op }
+      : never
+    : never
+  : never;
 
 /**
  * Trusted internal database-worker requests.
@@ -1754,7 +1716,12 @@ export const CONTROL_WORKER_FAILURE_CODES = [
 ] as const;
 
 /** Closed native failure code, with no SQL text or bound values. */
-export type ControlWorkerFailureCode = (typeof CONTROL_WORKER_FAILURE_CODES)[number];
+const _assertFailureCodeMatch: (typeof CONTROL_WORKER_FAILURE_CODES)[number] extends ControlWorkerFailureCode
+  ? ControlWorkerFailureCode extends (typeof CONTROL_WORKER_FAILURE_CODES)[number]
+    ? true
+    : never
+  : never = true;
+void _assertFailureCodeMatch;
 
 /** Trusted domain refusals preserve the existing public contract; native SQL diagnostics never enter this projection. */
 interface OrdinaryControlWorkerDomainRefusal {

@@ -31,7 +31,7 @@ import { recordWorkspaceEvidenceBundle } from '../evidence-bundles.js';
 import { OperationError } from '../operation-error.js';
 import { recordObservationBodyGrowth } from '../storage/control-store-pressure-telemetry.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import type { ControlProvenanceInput } from '../storage/control-store-worker-protocol.js';
+import type { ControlProvenanceInput } from '../storage/core-write-types.js';
 import type { WorkspaceDb } from '../storage/db.js';
 import {
   assertEvidenceBundleDirectoryId,

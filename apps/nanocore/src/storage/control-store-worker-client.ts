@@ -219,10 +219,15 @@ import {
   controlCapabilityText,
   prepareControlCapabilityTransfer,
 } from './control-store-capability.js';
-import { CONTROL_STORE_BUDGET, type ControlCheckpoint } from './control-store-config.js';
+import {
+  CONTROL_STORE_BUDGET,
+  CONTROL_WORKER_LIMITS,
+  type ControlCheckpoint,
+} from './control-store-config.js';
 import {
   commandInputHash,
   frameControlScalarText,
+  hashNanoHostRecoveryObservation,
   readWorkerCollectionLoss,
 } from './control-store-input.js';
 import type { ControlPendingTransition } from './control-store-pending.js';
@@ -277,7 +282,6 @@ import {
   type CoreWriteEntry,
   type CoreWriteEntryOpening,
   type CoreWriteHostIndex,
-  type CoreWriteSqlOutcome,
   createCoreWriteEntry,
 } from './core-write-entry.js';
 import type {
@@ -286,9 +290,16 @@ import type {
   ReaderGeneration,
 } from './core-write-lifecycle.js';
 import type { CoreWriteClientPort } from './core-write-ports.js';
-import type { BoundedSnapshotReader } from './core-write-reads.js';
+import type { BoundedSnapshotReader, NanoHostCaptureGateInput } from './core-write-reads.js';
 import type { CoreHostPlacementRule } from './core-write-tenure.js';
 import { deadlineFromTimeoutMs, hasRemainingTime, nowMonotonicMs } from './core-write-time.js';
+import type {
+  ControlProvenanceInput,
+  ControlSqlStatement,
+  CoreWriteSqlOutcome,
+  ServerOwnerDescriptor,
+  UnscopedOpenFile,
+} from './core-write-types.js';
 import {
   readTaskIngressProof,
   readTaskRetirementAddressesForHarnessClose,
@@ -298,46 +309,55 @@ import {
 import { postTaskTerminalWake } from './task-terminal-wake.js';
 
 export { ControlStoreWorkerError } from './control-store-worker-error.js';
-export type {
-  ControlStorePublicationGuard,
-  CoreWriteCallOptions,
-  CoreWriteSqlOutcome,
-} from './core-write-entry.js';
+export type { ControlStorePublicationGuard, CoreWriteCallOptions } from './core-write-entry.js';
+export type { CoreWriteSqlOutcome } from './core-write-types.js';
 
-import {
-  CONTROL_WORKER_LIMITS,
-  CONTROL_WORKER_VERSION,
-  type CommunicationKernelInput,
-  type CommunicationKernelReply,
-  type ControlBootAuditInput,
-  type ControlProvenanceInput,
-  type ControlSchemaApplicationFacts,
-  ControlSchemaApplicationFactsSchema,
-  type ControlSchemaApplicationInput,
-  ControlSchemaApplicationInputSchema,
-  ControlSchemaApplicationRefusalSchema,
-  type ControlSqlStatement,
-  type ControlWorkerCommand,
-  type ControlWorkerReply,
-  type ControlWorkerRequest,
-  ControlWorkspaceQueueInputWireSchema,
-  controlWorkerInputBytes,
-  hashNanoHostRecoveryObservation,
-  isControlWorkerRequest,
-  type NanoHostCaptureGateInput,
-  type NanoHostFinalGuard,
-  type NanoHostLocalBackendSessionInput,
-  type NanoHostLocalWorkerImageInput,
-  type NanoHostLocalWorkerStorageInput,
-  type NanoHostOwnerMutation,
-  type NanoHostOwnerMutationResult,
-  type NanoHostProofPeers,
-  type ServerOwnerDescriptor,
-  type ServerWorkKernelInput,
-  type ServerWorkOwnerMutation,
-  type ServerWorkOwnerMutationResult,
-  type UnscopedOpenFile,
-} from './control-store-worker-protocol.js';
+type ControlWorkerCommand = Parameters<CoreWriteEntry['execute']>[0];
+type Success = Awaited<ReturnType<CoreWriteEntry['execute']>>;
+type CommunicationKernelInput = Extract<
+  ControlWorkerCommand,
+  { operation: 'communication-kernel' }
+>['input'];
+type CommunicationKernelReply = Extract<Success, { operation: 'communication-kernel' }>['result'];
+type ControlBootAuditInput = Extract<ControlWorkerCommand, { operation: 'boot-audit' }>['input'];
+type ControlSchemaApplicationFacts = ReturnType<CoreWriteEntry['parseSchemaApplicationFacts']>;
+type ControlSchemaApplicationInput = ReturnType<CoreWriteEntry['parseSchemaApplicationInput']>;
+type ControlWorkspaceRestorePublication = NonNullable<
+  Extract<ControlWorkerCommand, { operation: 'write' }>['workspaceRestore']
+>;
+type NanoHostOwnerMutation = Extract<
+  ControlWorkerCommand,
+  { operation: 'nanohost-owner' }
+>['mutation'];
+type NanoHostOwnerMutationResult = Extract<Success, { operation: 'nanohost-owner' }>['result'];
+type NanoHostLocalWorkerImageInput = Extract<
+  NanoHostOwnerMutation,
+  { kind: 'worker-image' }
+>['input'];
+type NanoHostLocalBackendSessionInput = Extract<
+  NanoHostOwnerMutation,
+  { kind: 'backend-session' }
+>['input'];
+type NanoHostLocalWorkerStorageInput = Extract<
+  NanoHostOwnerMutation,
+  { kind: 'worker-storage-binding' }
+>['input'];
+type NanoHostProofPeers = NonNullable<
+  Extract<ControlWorkerCommand, { operation: 'workspace-capture' }>['nanoHostPeers']
+>;
+type NanoHostFinalGuard = NonNullable<
+  Extract<ControlWorkerCommand, { operation: 'workspace-capture' }>['nanoHostFinalGuard']
+>;
+type ServerWorkKernelInput = Extract<
+  ControlWorkerCommand,
+  { operation: 'server-work-kernel' }
+>['input'];
+type ServerWorkOwnerMutation = Extract<
+  ControlWorkerCommand,
+  { operation: 'server-work-owner' }
+>['mutation'];
+type ServerWorkOwnerMutationResult = Extract<Success, { operation: 'server-work-owner' }>['result'];
+
 import {
   ControlAttemptWorkspaceFileSchema,
   type ControlCoreImageResult,
@@ -567,7 +587,6 @@ export class ControlStoreWorkerShutdownError extends ControlStoreWorkerError {
   }
 }
 
-type Success = Extract<ControlWorkerReply, { status: 'ok' }>;
 type OpenCommand = Omit<Extract<ControlWorkerCommand, { operation: 'open' }>, 'unscopedFile'>;
 type WorkerControlFinalStage = NonNullable<
   Extract<ControlWorkerCommand, { operation: 'worker-control-final-status' }>['nanoHostFinal']
@@ -612,9 +631,7 @@ interface ControlWorkspaceLifecycleCall {
   readonly workspaceId: string;
   readonly freeze: WorkspaceFrozenAdmission;
   readonly assertCurrent: () => void;
-  readonly workspaceRestore:
-    | import('./control-store-worker-protocol.js').ControlWorkspaceRestorePublication
-    | undefined;
+  readonly workspaceRestore: ControlWorkspaceRestorePublication | undefined;
   readonly workspaceInitialization:
     | Extract<ControlPrivateWorkspaceInput, { action: 'activate' | 'bind' }>
     | undefined;
@@ -2404,21 +2421,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       // These are the two real serial native frames. Reserve their larger copy now, so
       // a later durable offer cannot make accepted progress fail after installing its tail.
       const copyBytes = progressPublication
-        ? Math.max(
-            controlWorkerInputBytes({
-              operation: 'item',
-              database,
-              input: progressPublication,
-              version: CONTROL_WORKER_VERSION,
-              id: Number.MAX_SAFE_INTEGER,
-            }),
-            controlWorkerInputBytes({
-              ...target,
-              operation: 'open',
-              version: CONTROL_WORKER_VERSION,
-              id: Number.MAX_SAFE_INTEGER,
-            })
-          ) + 64
+        ? this.entry.estimateProgressCopyBytes(database, progressPublication, target)
         : 0;
       const progressCopy: ProgressCopyCredit | undefined = progressPublication && {
         database,
@@ -2723,12 +2726,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       const capture = recovery.capture;
       const physical = command.operation === 'open' ? command.physicalScope : undefined;
       // Actual posting adds transport identity to the same admitted business binding.
-      const {
-        operation: _operation,
-        version: _version,
-        id: _id,
-        ...admitted
-      } = command as ControlWorkerRequest;
+      const { operation: _operation, ...admitted } = command;
       if (
         recovery[captureReadCall] !== true ||
         !capture.active ||
@@ -2909,12 +2907,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       let admitted = physical?.command;
       if (command.operation === 'open') {
         // Request framing is assigned after admission; it is not part of the physical open binding.
-        const {
-          operation: _operation,
-          version: _version,
-          id: _id,
-          ...input
-        } = command as Extract<ControlWorkerRequest, { operation: 'open' }>;
+        const { operation: _operation, ...input } = command;
         admitted = input;
       }
       const current = statSync(binding.path);
@@ -6511,14 +6504,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     options?: CoreWriteCallOptions
   ): Promise<void> {
     this.assertAccepting();
-    if (
-      !isControlWorkerRequest({
-        ...command,
-        operation: 'open',
-        version: CONTROL_WORKER_VERSION,
-        id: 0,
-      })
-    )
+    if (!this.entry.isValidOpenCommand(command))
       throw new ControlStoreWorkerError('invalid-request', 'not-committed');
     const serverFile = command.serverOwner
       ? await inspectServerOwnerFile(command.dataRoot!, command.serverOwner.owner)
@@ -6980,13 +6966,15 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               if (error.domain.kind === 'decoder') throw new SyntaxError(error.domain.message);
               if (error.domain.kind === 'transition')
                 throw new SchedulerAdmissionTransitionError(
-                  error.domain.message,
-                  error.domain.code
+                  error.domain.message ?? error.domain.code,
+                  error.domain.code as ConstructorParameters<
+                    typeof SchedulerAdmissionTransitionError
+                  >[1]
                 );
               throw new OperationError(
                 error.domain.code,
-                error.domain.message,
-                error.domain.status
+                error.domain.message ?? error.domain.code,
+                error.domain.status ?? 409
               );
             }
             if (error.domain.code === 'idempotency_key_conflict')
@@ -8293,7 +8281,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             error.commit === 'not-committed' &&
             error.domain?.operation === 'security-trigger'
           )
-            throw new SecurityTriggerRefusal(error.domain.code);
+            throw new SecurityTriggerRefusal(
+              error.domain.code as ConstructorParameters<typeof SecurityTriggerRefusal>[0]
+            );
           throw error;
         }
       },
@@ -8365,7 +8355,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<WorkInputRef> {
     draft = freezeEntry(draft);
     const { text, ...scope } = draft;
-    const wire = ControlWorkspaceQueueInputWireSchema.safeParse({
+    const wire = this.entry.parseWorkspaceQueueInputWire({
       ...scope,
       ...frameControlScalarText(text),
     });
@@ -8978,10 +8968,10 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               );
             if (error.domain.kind)
               throw restoreControlCapabilityFailure({
-                kind: error.domain.kind,
+                kind: error.domain.kind as 'mcp' | 'operation' | 'turn',
                 code: error.domain.code,
-                message: error.domain.message,
-                status: error.domain.status,
+                message: error.domain.message ?? error.domain.code,
+                status: error.domain.status ?? 409,
               });
             if (error.domain.code === 'unsupported_retained_format')
               throw new TypeError('Unsupported retained record format.');
@@ -9116,11 +9106,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           // A hold may retain this exact bounded frame, but changed facts refuse before posting.
           let captured: ControlSchemaApplicationFacts;
           try {
-            captured = ControlSchemaApplicationFactsSchema.parse(input.captureFacts());
+            captured = this.entry.parseSchemaApplicationFacts(input.captureFacts());
           } catch {
             throw new ControlStoreWorkerError('precondition', 'not-committed');
           }
-          const owned = ControlSchemaApplicationInputSchema.parse({
+          const owned = this.entry.parseSchemaApplicationInput({
             request: input.request,
             requestActor: input.requestActor,
             producer: input.producer,
@@ -9149,7 +9139,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               error instanceof ControlStoreWorkerError &&
               error.domain?.operation === 'schema-application'
             ) {
-              const refusal = ControlSchemaApplicationRefusalSchema.parse(error.domain);
+              const refusal = this.entry.parseSchemaApplicationRefusal(error.domain);
               if (refusal.code === 'schema_readset_changed' && error.commit === 'not-committed')
                 continue;
               if (refusal.code === 'idempotency_key_conflict')
@@ -9598,8 +9588,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         if (input.kind === 'host-desired-objects' && error.domain.reasonCode) {
           throw new NanoHostDesiredObjectsRefusal(
             error.domain.reasonCode as NanoHostDesiredObjectsRefusal['code'],
-            error.domain.message,
-            error.domain.status
+            error.domain.message ?? error.domain.code,
+            (error.domain.status ?? 409) as 400 | 409
           );
         }
         if (input.kind === 'image-result' && error.domain.reasonCode === 'image_result_conflict')
@@ -10317,7 +10307,10 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         error.domain?.operation === 'execution-attempt'
       )
         throw error.domain.reason
-          ? new ExecutionAttemptRefusal(error.domain.message, error.domain.reason)
+          ? new ExecutionAttemptRefusal(
+              error.domain.message,
+              error.domain.reason as 'placement-held'
+            )
           : new ExecutionAttemptRefusal(error.domain.message);
       throw error;
     }

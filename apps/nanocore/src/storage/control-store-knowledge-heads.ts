@@ -10,7 +10,7 @@ import {
 import { STORAGE_LIMITS, type StorageContent } from '@openkit/storage';
 import { z } from 'zod';
 import type { KnowledgeProposalReviewRecord } from '../lib/store.js';
-import type { ControlSqlStatement } from './control-store-worker-protocol.js';
+import type { ControlSqlStatement } from './core-write-types.js';
 import type { WorkspaceDb } from './db.js';
 import { KnowledgeProposalReviewFileSchema } from './knowledge-proposal-codecs.js';
 

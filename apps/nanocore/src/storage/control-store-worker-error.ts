@@ -1,7 +1,3 @@
-import type {
-  ControlWorkerDomainRefusal,
-  ControlWorkerFailureCode,
-} from './control-store-worker-protocol.js';
 import type { CommandFinalAck } from './core-write-decision-word.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
 import {
@@ -9,6 +5,7 @@ import {
   classifyOutcomeFromAckEvidence,
   type ProvedTemporaryCause,
 } from './core-write-outcomes.js';
+import type { ControlWorkerDomainRefusal, ControlWorkerFailureCode } from './core-write-types.js';
 
 /** A refusal or uncertain result, never a substitute for the original SQL command receipt. */
 export class ControlStoreWorkerError extends Error {

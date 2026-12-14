@@ -1,10 +1,6 @@
 import { createHash } from 'node:crypto';
 import { types } from 'node:util';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import type {
-  ControlPhysicalForecastFiles,
-  ControlWorkerCommand,
-} from './control-store-worker-protocol.js';
 import {
   type CoreWriteCommitStageKind,
   createCommandDecisionCell,
@@ -26,6 +22,7 @@ import {
   narrowDeadline,
   nowMonotonicMs,
 } from './core-write-time.js';
+import type { ControlPhysicalForecastFiles, CoreWriteOperationName } from './core-write-types.js';
 
 // Built-in unforgeable intrinsic prototype getters captured once at module load (A8, A18).
 const arrayBufferByteLengthGetter = Object.getOwnPropertyDescriptor(
@@ -217,7 +214,7 @@ export type FrozenPublicPayload<T> = T extends ArrayBuffer | Uint8Array
 export interface FrozenCoreWriteCommand<
   Family extends CoreWriteFamily = CoreWriteFamily,
   Payload = unknown,
-  Operation extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
+  Operation extends CoreWriteOperationName = CoreWriteOperationName,
 > {
   readonly commandClass: 'write';
   readonly family: Family;
@@ -242,7 +239,7 @@ export interface FrozenCoreWriteCommand<
 export interface FreezeCoreWriteCommandInput<
   Family extends CoreWriteFamily = CoreWriteFamily,
   Payload = unknown,
-  Operation extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
+  Operation extends CoreWriteOperationName = CoreWriteOperationName,
 > {
   readonly family: Family;
   /** Real `ControlWorkerCommand['operation']` from `control-store-worker-protocol.ts` (A11). */
@@ -726,7 +723,7 @@ function validateHostTenureBinding(tenure: HostTenureBinding): void {
 export function freezeCoreWriteCommand<
   Family extends CoreWriteFamily,
   Payload,
-  Operation extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
+  Operation extends CoreWriteOperationName = CoreWriteOperationName,
 >(
   input: FreezeCoreWriteCommandInput<Family, Payload, Operation>
 ): FrozenCoreWriteCommand<Family, Payload, Operation> {

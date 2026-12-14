@@ -4,11 +4,18 @@ import { performance } from 'node:perf_hooks';
 import { setImmediate as nextEventLoopTurn } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  type ApplyKnowledgeSchemaRequest,
   type ApplyKnowledgeSchemaResponse,
   type PreviewKnowledgeSchemaResponse,
   PreviewKnowledgeSchemaResponseSchema,
 } from '@openkit/app-api-schemas';
-import { canonicalJsonText, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+import {
+  type ActorRef,
+  canonicalJsonText,
+  type PolicyDocumentV1,
+  readRetainedV1,
+  writeRetainedV1,
+} from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
   ensureCanonicalDirectory,
@@ -38,15 +45,58 @@ import {
 } from '../storage/command-request-records.js';
 import { CONTROL_STORE_BUDGET } from '../storage/control-store-config.js';
 import {
+  type ControlKnowledgeHead,
   controlKnowledgeHeadStatements,
   readControlKnowledgeHead,
 } from '../storage/control-store-knowledge-heads.js';
 import { openControlStoreProductReadHandle } from '../storage/control-store-product-records.js';
 import type {
   ControlPhysicalForecastFiles,
-  ControlSchemaApplicationInput,
   ControlSqlStatement,
-} from '../storage/control-store-worker-protocol.js';
+} from '../storage/core-write-types.js';
+
+interface SchemaApplicationActor {
+  kind: 'local' | 'session' | 'token';
+  userId: string;
+  sessionId?: string;
+  tokenId?: string;
+  tokenScope?: 'server-admin' | 'workspace' | 'workspace-readonly';
+  tokenWorkspaceIds?: string[];
+  adminTokenId?: string;
+}
+
+interface SchemaApplicationScopeRefusal {
+  readonly scope: 'workspace' | 'user';
+  readonly id: string;
+  readonly check: 'layout' | 'database' | 'records' | 'recovery' | 'index' | 'retired';
+  readonly requiredFeature?: string;
+}
+
+interface SchemaApplicationReceipt {
+  readonly key: string;
+  readonly command: 'knowledge.schema.apply';
+  readonly requestId: string;
+  readonly scope: Readonly<Record<string, string>>;
+  readonly inputHash: string;
+  readonly responseKind: 'knowledge_schema_report';
+  readonly createdAt: string;
+  readonly expiresAt: string;
+}
+
+interface ControlSchemaApplicationInput {
+  readonly request: ApplyKnowledgeSchemaRequest;
+  readonly requestActor: SchemaApplicationActor;
+  readonly producer: Extract<ActorRef, { readonly kind: 'user' }>;
+  readonly receipt: SchemaApplicationReceipt;
+  readonly candidateHead: ControlKnowledgeHead;
+  readonly facts: {
+    readonly presentedActor: SchemaApplicationActor;
+    readonly effectivePolicy: PolicyDocumentV1;
+    readonly reviewRequiredPageIds: readonly string[];
+    readonly scopeRefusals: readonly SchemaApplicationScopeRefusal[];
+  };
+}
+
 import { bindCoreSqlite, type WorkspaceDb } from '../storage/db.js';
 import { coreDbPath, workspaceDbPath } from '../storage/fs-layout.js';
 import { readImmutableContentBytes } from '../storage/immutable-content-read.js';

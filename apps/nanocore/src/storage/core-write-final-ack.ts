@@ -1,4 +1,3 @@
-import type { ControlWorkerCommand } from './control-store-worker-protocol.js';
 import type {
   CommandFinalAck,
   CoreWriteCommitStageKind,
@@ -9,6 +8,7 @@ import type { CoreWriteOriginalKey } from './core-write-original-key.js';
 import type { CoreWriteClassifiedOutcome, UnknownOutcomeReason } from './core-write-outcomes.js';
 import type { CoreWriteSubmitResult } from './core-write-ports.js';
 import type { AbsoluteMonotonicDeadline, MonotonicMs } from './core-write-time.js';
+import type { CoreWriteOperationName } from './core-write-types.js';
 
 /**
  * Unique settlement identity of one posted write attempt (A-P4).
@@ -16,7 +16,7 @@ import type { AbsoluteMonotonicDeadline, MonotonicMs } from './core-write-time.j
  * never collapsed into a single slot per business key.
  */
 export interface CoreWriteAttemptIdentity<
-  Op extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
+  Op extends CoreWriteOperationName = CoreWriteOperationName,
 > {
   readonly hostIndex: 0 | 1 | 2 | 3 | 4;
   readonly hostIncarnation: string;
@@ -41,7 +41,7 @@ export type CoreWriteFinalAckKind =
 
 interface CoreWriteFinalAckBase<
   Kind extends CoreWriteFinalAckKind,
-  Op extends ControlWorkerCommand['operation'],
+  Op extends CoreWriteOperationName,
 > {
   readonly ackKind: Kind;
   readonly attempt: CoreWriteAttemptIdentity<Op>;
@@ -54,9 +54,7 @@ interface CoreWriteFinalAckBase<
  * Eliminates unsafe `as CommandFinalAck` casts and separates product writes, Audit-only commits,
  * refusal-with-Audit, verified no-change Syncs, exact replays, clean refusals, and unknown outcomes.
  */
-export type CoreWriteFinalAck<
-  Op extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
-> =
+export type CoreWriteFinalAck<Op extends CoreWriteOperationName = CoreWriteOperationName> =
   | (CoreWriteFinalAckBase<'product-committed', Op> & {
       readonly decisionState: 'COMMITTED';
       readonly productWritten: true;
@@ -113,7 +111,7 @@ export type CoreWriteFinalAck<
  */
 export type CoreWriteSettlementResult<
   Value,
-  Op extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
+  Op extends CoreWriteOperationName = CoreWriteOperationName,
 > =
   | {
       readonly ok: true;
@@ -238,7 +236,7 @@ function isNoWriteVerifiedCommandAck(ack: CommandFinalAck): ack is CommandFinalA
  */
 export function settleAttemptFromFinalAck<
   Value,
-  Op extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
+  Op extends CoreWriteOperationName = CoreWriteOperationName,
 >(ack: CoreWriteFinalAck<Op>, value?: Value): CoreWriteSettlementResult<Value, Op>;
 export function settleAttemptFromFinalAck<Value>(
   ack: { readonly kind: 'command-final-ack'; readonly ack: CommandFinalAck },
@@ -246,7 +244,7 @@ export function settleAttemptFromFinalAck<Value>(
 ): Extract<CoreWriteSubmitResult<Value>, { readonly ok: true }> | null;
 export function settleAttemptFromFinalAck<
   Value,
-  Op extends ControlWorkerCommand['operation'] = ControlWorkerCommand['operation'],
+  Op extends CoreWriteOperationName = CoreWriteOperationName,
 >(
   ack:
     | CoreWriteFinalAck<Op>

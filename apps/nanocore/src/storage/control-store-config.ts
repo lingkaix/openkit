@@ -11,6 +11,19 @@ export interface ControlStoreBudget {
   readonly maxReadMs: number;
 }
 
+/** Fixed writer placement and per-database pending admission bounds. */
+export const CONTROL_WORKER_LIMITS = {
+  /** Additional Workspace databases share these hosts; the server has its own host. */
+  workspaceWorkers: 4,
+  pendingTransitions: 1024,
+  /** Includes the active publication; one Turn cannot reserve the whole database budget. */
+  pendingTurnTransitions: 8,
+  /** Per-database envelopes and ordinary cloned backing, separate from binary/echo. */
+  pendingBytes: 64 * 1024 * 1024,
+  /** Per-database binary input plus echoed range-text capacity remains independently bounded. */
+  materialPendingBytes: 64 * 1024 * 1024,
+} as const;
+
 /** Initial qualification profile; final limits require the concurrent-load evidence. */
 export const CONTROL_STORE_BUDGET: ControlStoreBudget = {
   checkpointBytes: 8 * 1024 * 1024,

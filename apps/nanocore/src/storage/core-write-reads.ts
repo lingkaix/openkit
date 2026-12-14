@@ -17,7 +17,6 @@ import type { VerifiedWorkspaceCapture } from '../runtime/workspace-reconciliati
 import type {
   AbsoluteMonotonicDeadline,
   CoreWriteOriginalKey,
-  NanoHostCaptureGateInput,
   OpeningGeneration,
   ReaderGeneration,
 } from './core-write-ports.js';
@@ -225,6 +224,15 @@ export interface BoundedSnapshotReadRequest<
   readonly params: Readonly<CoreWriteReadQueryMap[QueryName]['params']>;
   readonly deadline: AbsoluteMonotonicDeadline;
 }
+
+/** Scope of one storage-worker capture gate read. */
+export type NanoHostCaptureGateInput =
+  | {
+      readonly attemptId: string;
+      readonly requiredBoundary: 'turn-end' | 'release' | 'successor';
+      readonly successorAttemptId?: string | undefined;
+    }
+  | { readonly sandboxBindingRef: string };
 
 /**
  * Capture-gate read request directly reusing `NanoHostCaptureGateInput` (`attemptId + requiredBoundary + optional successorAttemptId`

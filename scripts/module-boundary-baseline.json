@@ -537,7 +537,6 @@
     },
     "apps/nanocore/src/audit-events.ts": {
       "apps/nanocore/src/policy/retained-records-v1.ts|readAuditEventRowV1": 1,
-      "apps/nanocore/src/storage/control-store-worker-protocol.ts|ControlSqlStatement": 1,
       "apps/nanocore/src/storage/db.ts|UserDb": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1
     },
@@ -1759,9 +1758,6 @@
       "apps/nanocore/src/storage/canonical-write-capacity.ts|writeFileAtomic": 1,
       "apps/nanocore/src/storage/command-request-records.ts|getCommandRequestRecordFromDb": 1,
       "apps/nanocore/src/storage/command-request-records.ts|prepareControlCommandRequestStatement": 1,
-      "apps/nanocore/src/storage/control-store-worker-protocol.ts|ControlPhysicalForecastFiles": 1,
-      "apps/nanocore/src/storage/control-store-worker-protocol.ts|ControlSchemaApplicationInput": 1,
-      "apps/nanocore/src/storage/control-store-worker-protocol.ts|ControlSqlStatement": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/db.ts|bindCoreSqlite": 1,
       "apps/nanocore/src/storage/fs-layout.ts|coreDbPath": 1,
@@ -3840,7 +3836,6 @@
       "apps/nanocore/src/runtime/runtime-evidence.ts|createWorkerRuntimeProvenanceEvidenceId": 1,
       "apps/nanocore/src/runtime/runtime-evidence.ts|recordWorkerRuntimeProvenanceEvidence": 1,
       "apps/nanocore/src/storage/control-store-pressure-telemetry.ts|recordObservationBodyGrowth": 1,
-      "apps/nanocore/src/storage/control-store-worker-protocol.ts|ControlProvenanceInput": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/evidence-bundle-records.ts|EvidenceBundleRow": 1,
       "apps/nanocore/src/storage/evidence-bundle-records.ts|assertEvidenceBundleDirectoryId": 1,
@@ -3895,7 +3890,6 @@
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1
     },
     "apps/nanocore/src/runtime/workspace-capture-publication.ts": {
-      "apps/nanocore/src/storage/control-store-worker-protocol.ts|hashNanoHostFinalDecision": 1,
       "apps/nanocore/src/storage/core-journal-native.ts|NanoHostAcceptedFinalCommitment": 1,
       "apps/nanocore/src/storage/core-journal-native.ts|NanoHostFinalCloseDecision": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1
@@ -4287,7 +4281,6 @@
     },
     "apps/nanocore/src/storage/control-store-knowledge-heads.ts": {
       "apps/nanocore/src/lib/store.ts|KnowledgeProposalReviewRecord": 1,
-      "apps/nanocore/src/storage/control-store-worker-protocol.ts|ControlSqlStatement": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1
     },
     "apps/nanocore/src/storage/control-store-knowledge.ts": {
@@ -7072,7 +7065,6 @@
       "apps/nanocore/src/storage/workspace-file-records.ts": 1
     },
     "apps/nanocore/src/audit-events.ts": {
-      "apps/nanocore/src/storage/control-store-worker-protocol.ts": 1,
       "apps/nanocore/src/storage/db.ts": 1
     },
     "apps/nanocore/src/auth/access-token-lifecycle-codecs.ts": {
@@ -9106,7 +9098,6 @@
       "apps/nanocore/src/storage/control-store-product-records.ts": 1,
       "apps/nanocore/src/storage/control-store-products.ts": 1,
       "apps/nanocore/src/storage/control-store-recovery.ts": 1,
-      "apps/nanocore/src/storage/core-journal-codecs.ts": 1,
       "apps/nanocore/src/storage/evaluation-candidate-codecs.ts": 1,
       "apps/nanocore/src/storage/execution-attempt-codecs.ts": 1,
       "apps/nanocore/src/storage/harness-lifecycle-codecs.ts": 1,

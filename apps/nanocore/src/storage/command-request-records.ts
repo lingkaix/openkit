@@ -58,8 +58,8 @@ import {
   hasActiveWorkspaceMainReadHandle,
   openControlStoreProductReadHandle,
 } from './control-store-product-records.js';
-import type { ControlSqlStatement } from './control-store-worker-protocol.js';
 import { pruneSettledDecidingReceiptsInTx } from './core-write-receipts.js';
+import type { ControlSqlStatement } from './core-write-types.js';
 import {
   bindCoreSqlite,
   bindWorkspaceSqlite,
