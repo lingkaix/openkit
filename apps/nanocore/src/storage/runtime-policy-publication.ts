@@ -121,7 +121,7 @@ export function runtimePolicyIdentityForSnapshot(
  * The caller must serialize this action with the real owner's earlier and later effects.
  * Its acknowledgement proves publication readiness, never a durable Policy commit.
  */
-export function applyRuntimePolicyPublication(
+function applyRuntimePolicyPublication(
   state: NativeRuntimePolicyPublication,
   value: RuntimePolicyPublicationInput
 ): RuntimePolicyPublicationResult {

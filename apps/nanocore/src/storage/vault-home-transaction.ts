@@ -4,7 +4,6 @@ import {
   ControlProductPreconditionError,
 } from './control-product-writer.js';
 import {
-  createCommandDecisionCell,
   type DecisionCellRef,
   readDecisionWord,
   type StageCommitOutcome,
@@ -42,6 +41,7 @@ export class VaultTenantStagePreCommitAbortError extends Error {
 /** Synchronous worker-scoped multi-stage context bound to `core.sqlite` while a Vault command executes (D1-W4, A6, A19). */
 export interface ActiveVaultTenantStageContext {
   readonly cell: DecisionCellRef;
+  readonly tenantCells?: readonly DecisionCellRef[] | undefined;
   readonly outerCell?: DecisionCellRef | undefined;
   readonly deadline: AbsoluteMonotonicDeadline;
   readonly originalKey: CoreWriteOriginalKey;
@@ -88,24 +88,26 @@ export function writeVaultHome<T>(
   if (!isScopeAdmitted(core.dataRoot, origin.scope, origin.id))
     throw new ControlProductPreconditionError();
   const stageContext = activeTenantStageContexts.get(core.sqlite);
-  // Class 3 / A19: Every tenant commit point gets its OWN decision cell and independent clock/revoke checks.
-  // Never reuse an earlier COMMITTED tenant cell to skip expiry or revocation on a second transaction.
-  const hasPriorTenantCommit =
-    stageContext !== undefined &&
-    (readDecisionWord(stageContext.cell).state === 'COMMITTED' ||
-      stageContext.stages.some(
-        (stage) => stage.stage === 'vault-tenant-sql' && stage.disposition === 'committed'
-      ));
-  const txCell =
-    stageContext === undefined
-      ? undefined
-      : hasPriorTenantCommit
-        ? createCommandDecisionCell()
-        : stageContext.cell;
+  if (!stageContext) {
+    throw new VaultTenantStagePreCommitAbortError(
+      'revoked',
+      'Vault tenant write requires an active v101 stage permit.'
+    );
+  }
+  // Class 3 / A19 / A-P3: Every tenant commit point uses a Main-shared decision cell (never a local unshared cell).
+  const priorTenantCommitCount = stageContext.stages.filter(
+    (stage) => stage.stage === 'vault-tenant-sql' && stage.disposition === 'committed'
+  ).length;
+  const sharedCells =
+    stageContext.tenantCells && stageContext.tenantCells.length > 0
+      ? stageContext.tenantCells
+      : [stageContext.cell];
+  const txCell = sharedCells[priorTenantCommitCount];
   const isCommandRevoked = (): boolean => {
-    if (!stageContext || !txCell) return false;
-    const txWord = readDecisionWord(txCell);
-    if (txWord.generation !== txCell.generation || txWord.state === 'REVOKED') return true;
+    if (txCell) {
+      const txWord = readDecisionWord(txCell);
+      if (txWord.generation !== txCell.generation || txWord.state === 'REVOKED') return true;
+    }
     if (stageContext.outerCell) {
       const outerWord = readDecisionWord(stageContext.outerCell);
       if (
@@ -116,31 +118,40 @@ export function writeVaultHome<T>(
     }
     return false;
   };
-  if (stageContext && txCell) {
-    if (isCommandRevoked()) {
-      finalizeTenantCellNotCommitted(txCell);
-      stageContext.stages.push({
-        stage: 'vault-tenant-sql',
-        disposition: 'proved-not-committed',
-        originalKey: stageContext.originalKey,
-      });
-      throw new VaultTenantStagePreCommitAbortError(
-        'revoked',
-        'Vault tenant stage was revoked before opening tenant transaction.'
-      );
-    }
-    if (!hasRemainingTime(stageContext.deadline)) {
-      finalizeTenantCellNotCommitted(txCell);
-      stageContext.stages.push({
-        stage: 'vault-tenant-sql',
-        disposition: 'proved-not-committed',
-        originalKey: stageContext.originalKey,
-      });
-      throw new VaultTenantStagePreCommitAbortError(
-        'expired',
-        'Vault tenant stage deadline expired before opening tenant transaction.'
-      );
-    }
+  if (isCommandRevoked()) {
+    if (txCell) finalizeTenantCellNotCommitted(txCell);
+    stageContext.stages.push({
+      stage: 'vault-tenant-sql',
+      disposition: 'proved-not-committed',
+      originalKey: stageContext.originalKey,
+    });
+    throw new VaultTenantStagePreCommitAbortError(
+      'revoked',
+      'Vault tenant stage was revoked before opening tenant transaction.'
+    );
+  }
+  if (!hasRemainingTime(stageContext.deadline)) {
+    if (txCell) finalizeTenantCellNotCommitted(txCell);
+    stageContext.stages.push({
+      stage: 'vault-tenant-sql',
+      disposition: 'proved-not-committed',
+      originalKey: stageContext.originalKey,
+    });
+    throw new VaultTenantStagePreCommitAbortError(
+      'expired',
+      'Vault tenant stage deadline expired before opening tenant transaction.'
+    );
+  }
+  if (!txCell) {
+    stageContext.stages.push({
+      stage: 'vault-tenant-sql',
+      disposition: 'proved-not-committed',
+      originalKey: stageContext.originalKey,
+    });
+    throw new VaultTenantStagePreCommitAbortError(
+      'revoked',
+      'Vault tenant stage exhausted its shared stage permits.'
+    );
   }
   const path = tenantPath(core, origin);
   const present = vaultHomeReader(path, origin.scope, openSupportedScopeReadOnlySqlite);
@@ -148,10 +159,32 @@ export function writeVaultHome<T>(
   const user = origin.scope === 'user' ? openUserDb(core.dataRoot, origin.id) : undefined;
   const sqlite = user?.sqlite ?? openWorkspaceGenerationSqliteForWorker(path, { readonly: false });
   try {
-    if (user && !present) applyScopedMigrations(user);
-    if (!stageContext || !txCell) {
-      const result = sqlite.transaction(() => write(sqlite)).immediate();
-      return result;
+    if (user && !present) {
+      if (isCommandRevoked()) {
+        finalizeTenantCellNotCommitted(txCell);
+        stageContext.stages.push({
+          stage: 'vault-tenant-sql',
+          disposition: 'proved-not-committed',
+          originalKey: stageContext.originalKey,
+        });
+        throw new VaultTenantStagePreCommitAbortError(
+          'revoked',
+          'Vault tenant migration stage was revoked before DDL.'
+        );
+      }
+      if (!hasRemainingTime(stageContext.deadline)) {
+        finalizeTenantCellNotCommitted(txCell);
+        stageContext.stages.push({
+          stage: 'vault-tenant-sql',
+          disposition: 'proved-not-committed',
+          originalKey: stageContext.originalKey,
+        });
+        throw new VaultTenantStagePreCommitAbortError(
+          'expired',
+          'Vault tenant migration stage deadline expired before DDL.'
+        );
+      }
+      applyScopedMigrations(user);
     }
     const { deadline, originalKey } = stageContext;
     const remainingMs = clampRemainingMs(deadline, 1_000);

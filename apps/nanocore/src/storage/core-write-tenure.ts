@@ -30,17 +30,21 @@ export interface CurrentHostReadyFacts {
 }
 
 /**
- * Check discipline per real Host-authority write operation (A11):
+ * Check discipline per real Host-authority write operation (A11, A-P3):
  * - `'current-ready-and-connection'`: requires live authenticated `HostTenureBinding` (including `connectionId` and first empty Sync) checked against current Ready facts + Main connection liveness.
+ * - `'worker-control'`: worker-shim writes authenticated by Worker lineage, admitted binding, tokenHash, lease, and sequence; never requires a Host connection binding (D12).
+ * - `'original-connection-close'`: exact close of an original connection generation; carries original connection identity as evidence rather than a live-connection grant, so synchronous session revocation does not block it (D1).
  * - `'original-record-or-allocation'`: checked in-transaction against durable original record / allocation / Epoch fencing facts.
  */
 export type HostTenureCheckDiscipline =
   | 'current-ready-and-connection'
+  | 'worker-control'
+  | 'original-connection-close'
   | 'original-record-or-allocation';
 
 /**
  * Exhaustive map of real Host-authority storage write operations (`ControlCoreJournalInput['kind']`,
- * `NanoHostOwnerMutation['kind']`, `ControlWorkerCommand['operation']`) to their tenure check discipline (W5, D1-W5, A11).
+ * `NanoHostOwnerMutation['kind']`, `ControlWorkerCommand['operation']`) to their tenure check discipline (W5, D1-W5, A11, A-P3).
  * Distinguishes `core-journal.idle-delete-result` from `core-journal.idle-settle` and covers first empty Sync.
  */
 export const HOST_AUTHORITY_OPERATION_DISCIPLINE = Object.freeze({
@@ -48,6 +52,9 @@ export const HOST_AUTHORITY_OPERATION_DISCIPLINE = Object.freeze({
   'core-journal.host-desired-objects.upsert': 'current-ready-and-connection',
   'core-journal.host-desired-objects.advance-want': 'original-record-or-allocation',
   'core-journal.host-desired-objects.admit-sandbox-allocation': 'original-record-or-allocation',
+  'core-journal.host-desired-objects.withdraw-core-sandbox-allocation':
+    'original-record-or-allocation',
+  'core-journal.host-desired-objects.complete-handoff': 'original-record-or-allocation',
   'core-journal.image-intent': 'current-ready-and-connection',
   'core-journal.image-result': 'original-record-or-allocation',
   'core-journal.image-abandon': 'original-record-or-allocation',
@@ -63,6 +70,7 @@ export const HOST_AUTHORITY_OPERATION_DISCIPLINE = Object.freeze({
   'core-journal.sandbox-release-refusal': 'current-ready-and-connection',
   'core-journal.sandbox-release-refusal-handoff': 'original-record-or-allocation',
   'nanohost-owner.runtime-target': 'original-record-or-allocation',
+  'nanohost-owner.runtime-target.close': 'original-connection-close',
   'nanohost-owner.transport': 'original-record-or-allocation',
   'nanohost-owner.stage-invalidation': 'original-record-or-allocation',
   'nanohost-owner.settle-invalidation': 'original-record-or-allocation',
@@ -79,10 +87,13 @@ export const HOST_AUTHORITY_OPERATION_DISCIPLINE = Object.freeze({
   'nanohost-owner.task-ingress-close': 'original-record-or-allocation',
   'nanohost-owner.recovery-classification': 'original-record-or-allocation',
   'nanohost-owner.cleanup-only-classification': 'original-record-or-allocation',
+  'nanohost-owner.sandbox-release-refusal-drain': 'original-record-or-allocation',
+  'nanohost-owner.sandbox-release-refusal-detach': 'original-record-or-allocation',
+  'nanohost-owner.undelivered-refusal-successor': 'original-record-or-allocation',
   'nanohost-epoch-kernel.transition': 'original-record-or-allocation',
-  'worker-control-heartbeat': 'current-ready-and-connection',
-  'worker-control-record': 'current-ready-and-connection',
-  'worker-control-final-status': 'current-ready-and-connection',
+  'worker-control-heartbeat': 'worker-control',
+  'worker-control-record': 'worker-control',
+  'worker-control-final-status': 'worker-control',
 } as const satisfies Record<string, HostTenureCheckDiscipline>);
 
 export type HostAuthorityWriteFamily = keyof typeof HOST_AUTHORITY_OPERATION_DISCIPLINE;
@@ -121,7 +132,18 @@ export function resolveHostAuthorityWriteFamily(command: {
   if (op === 'worker-control-record') return 'worker-control-record';
   if (op === 'worker-control-final-status') return 'worker-control-final-status';
   if (op === 'nanohost-epoch-kernel') return 'nanohost-epoch-kernel.transition';
-  if (op === 'runtime-target') return 'nanohost-owner.runtime-target';
+  if (op === 'runtime-target') {
+    const input =
+      command.input !== null && typeof command.input === 'object'
+        ? (command.input as Record<string, unknown>)
+        : null;
+    const inner =
+      input?.input !== null && typeof input?.input === 'object'
+        ? (input.input as Record<string, unknown>)
+        : input;
+    if (inner?.kind === 'close') return 'nanohost-owner.runtime-target.close';
+    return 'nanohost-owner.runtime-target';
+  }
   if (op === 'nanohost-transport') return 'nanohost-owner.transport';
   if (op === 'harness-lifecycle') return 'nanohost-owner.harness-lifecycle';
   if (op === 'worker-storage-binding') return 'nanohost-owner.worker-storage-binding';
@@ -145,6 +167,10 @@ export function resolveHostAuthorityWriteFamily(command: {
       if (mutKind === 'advance-want') return 'core-journal.host-desired-objects.advance-want';
       if (mutKind === 'admit-sandbox-allocation')
         return 'core-journal.host-desired-objects.admit-sandbox-allocation';
+      if (mutKind === 'withdraw-core-sandbox-allocation')
+        return 'core-journal.host-desired-objects.withdraw-core-sandbox-allocation';
+      if (mutKind === 'complete-handoff')
+        return 'core-journal.host-desired-objects.complete-handoff';
       return null;
     }
     if (kind !== null) {
@@ -160,6 +186,18 @@ export function resolveHostAuthorityWriteFamily(command: {
         ? (command.mutation as Record<string, unknown>)
         : null;
     const kind = typeof mutation?.kind === 'string' ? mutation.kind : null;
+    if (kind === 'runtime-target') {
+      const mutInput =
+        mutation?.input !== null && typeof mutation?.input === 'object'
+          ? (mutation.input as Record<string, unknown>)
+          : null;
+      const inner =
+        mutInput?.input !== null && typeof mutInput?.input === 'object'
+          ? (mutInput.input as Record<string, unknown>)
+          : mutInput;
+      if (inner?.kind === 'close') return 'nanohost-owner.runtime-target.close';
+      return 'nanohost-owner.runtime-target';
+    }
     if (kind !== null) {
       const candidate = `nanohost-owner.${kind}`;
       if (isHostAuthorityWriteFamily(candidate)) return candidate;

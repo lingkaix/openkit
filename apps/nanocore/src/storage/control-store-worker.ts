@@ -1198,6 +1198,12 @@ function enforceHostTenureInTx(
       );
     }
   }
+  if (discipline === 'current-ready-and-connection' && actualTargetId === undefined) {
+    throw new HostTenureCheckRefusalError(
+      'tenure_mismatch',
+      `Host-authority operation ${family} did not declare an actual targetId in its payload.`
+    );
+  }
   const lookupTargetId = actualTargetId ?? expected?.targetId;
   const current = readHost0CurrentReadyFactsInTx(owner, sqlite, lookupTargetId);
   const verdict = invokeHostTenurePredicate(
@@ -5839,12 +5845,18 @@ const transactionHandlers: {
             )
           : applyControlVault(db, request.input);
     const v101 = request.v101;
+    const tenantCells = v101?.stagePlan
+      ? v101.stagePlan.stages
+          .filter((entry) => entry.stage === 'vault-tenant-sql')
+          .map((entry) => entry.cell)
+      : [];
     const result =
       v101 && db.scope === 'core'
         ? runWithActiveVaultStageContext(
             db.sqlite,
             {
-              cell: stageCellFor(v101, 'vault-tenant-sql'),
+              cell: tenantCells[0] ?? stageCellFor(v101, 'vault-tenant-sql'),
+              tenantCells,
               outerCell: stageCellFor(v101, 'outer-core-sql'),
               deadline: v101.deadline,
               originalKey: v101.originalKey,
@@ -6958,29 +6970,32 @@ function maintainDatabase(
           throw new ControlProductPreconditionError();
         appDatabase(owner);
         if (v101) {
+          const candidateCell = stageCellFor(v101, 'app-candidate-commit');
           const replaceCell = stageCellFor(v101, 'app-final-file-replace');
-          const replaceAlreadyDecided =
-            replaceCell === stageCellFor(v101, 'app-candidate-commit') &&
-            readDecisionWord(replaceCell).state === 'COMMITTED';
-          if (!replaceAlreadyDecided) {
-            const replaceDecision = tryWorkerDecide(replaceCell);
-            if (!replaceDecision.won || !hasRemainingTime(v101.deadline)) {
-              if (replaceDecision.won) {
-                sealDecisionFinal(replaceCell, 'DECIDING', 'NOT_COMMITTED');
-              } else {
-                finalizeCellPreDecidingNotCommitted(replaceCell);
-              }
-              v101.stages.push({
-                stage: 'app-final-file-replace',
-                disposition: 'proved-not-committed',
-                originalKey: v101.originalKey,
-              });
-              throw new StagePreCommitAbortedError(
-                'app-final-file-replace',
-                replaceDecision.won ? 'expired' : 'revoked',
-                'App final file replacement stage aborted before rename.'
-              );
+          if (replaceCell === candidateCell && v101.stagePlan === null) {
+            throw new StagePreCommitAbortedError(
+              'app-final-file-replace',
+              'revoked',
+              'App rollback file replacement requires an explicit distinct stage cell.'
+            );
+          }
+          const replaceDecision = tryWorkerDecide(replaceCell);
+          if (!replaceDecision.won || !hasRemainingTime(v101.deadline)) {
+            if (replaceDecision.won) {
+              sealDecisionFinal(replaceCell, 'DECIDING', 'NOT_COMMITTED');
+            } else {
+              finalizeCellPreDecidingNotCommitted(replaceCell);
             }
+            v101.stages.push({
+              stage: 'app-final-file-replace',
+              disposition: 'proved-not-committed',
+              originalKey: v101.originalKey,
+            });
+            throw new StagePreCommitAbortedError(
+              'app-final-file-replace',
+              replaceDecision.won ? 'expired' : 'revoked',
+              'App final file replacement stage aborted before rename.'
+            );
           }
         }
         // Keep the original reservation and closing boundary until replacement and bounded reopen finish.
@@ -7647,12 +7662,18 @@ async function openDatabase(request: OpenRequest): Promise<void> {
       );
     }
     let migrate = false;
-    const closeMigrationRevokeWindow = (): DecisionCellRef | null => {
+    const closeMigrationRevokeWindow = (): DecisionCellRef => {
       const migrationCell = request.v101
         ? stageCellFor(request.v101, 'migration')
         : request.barrierContext?.barrier.decisionCell;
       const migrationDeadline = request.v101?.deadline ?? request.barrierContext?.barrier.deadline;
-      if (!migrationCell || !migrationDeadline) return null;
+      if (!migrationCell || !migrationDeadline) {
+        throw new StagePreCommitAbortedError(
+          'migration',
+          'revoked',
+          'Migration/provisioning requires an explicit framed migration stage permit.'
+        );
+      }
       const decision = tryWorkerDecide(migrationCell);
       if (!decision.won || !hasRemainingTime(migrationDeadline)) {
         if (decision.won) {
@@ -8072,14 +8093,10 @@ function receive(value: unknown, privateResultPort = false): void {
       reply(failure(id, 'invalid-request'));
       return;
     }
-    // W12 / A16: Refuse any mutating operation outside the v101 decision protocol at the worker receiver.
+    // W12 / A16 / A-P3 / D10: Refuse every open/close/checkpoint/reclaim/mutating operation outside the v101 decision protocol.
     if (
-      value.operation !== 'shutdown' &&
       value.operation !== 'shutdown-readers' &&
-      value.operation !== 'open' &&
-      value.operation !== 'close' &&
-      value.operation !== 'checkpoint' &&
-      value.operation !== 'reclaim'
+      !(value.operation === 'shutdown' && !value.coldUsers?.length)
     ) {
       reply(failure(value.id, 'invalid-request', 'not-committed'));
       return;

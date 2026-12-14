@@ -326,6 +326,8 @@ import {
   CORE_HOST_PLACEMENT_RULE,
   type CoreHostPlacementRule,
   type HostTenureBinding,
+  requiresCurrentReadyTenure,
+  resolveHostAuthorityWriteFamily,
 } from './core-write-tenure.js';
 import { bindCoreWriteTestSeams } from './core-write-test-seams.js';
 import {
@@ -1964,15 +1966,22 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     return true;
   }
 
-  /** Validates frozen command opening generation, owner, database, and connection currency (Class 1: A1, A13). */
+  /** Validates frozen command opening generation, owner, database, and connection currency (Class 1: A1, A13, A-P3/D1). */
   private validateFrozenCommandBinding(
+    command: ControlWorkerCommand,
     frozen: FrozenCoreWriteCommand | undefined,
     expectedTenure: HostTenureBinding | null | undefined,
     opening: Opening | undefined,
     cell: DecisionCellRef | MultiStageDecisionPlan
   ): ControlStoreWorkerError | null {
     const tenure = expectedTenure ?? frozen?.expectedTenure ?? null;
-    if (tenure?.connectionId && this.connectionRegistry.isRevoked(tenure.connectionId)) {
+    const family = resolveHostAuthorityWriteFamily(command);
+    const requiresLiveConn = family === null || requiresCurrentReadyTenure(family);
+    if (
+      requiresLiveConn &&
+      tenure?.connectionId &&
+      this.connectionRegistry.isRevoked(tenure.connectionId)
+    ) {
       if ('stages' in cell) tryMainRevokeStagePlan(cell);
       else tryMainRevoke(cell);
       return new ControlStoreWorkerError('precondition', 'not-committed');
@@ -2500,7 +2509,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           readonly entry: 'session-close' | 'close-disconnected';
           readonly originalOccurrenceKey: string;
           readonly closedGeneration: number;
-          readonly observedAuthorityGeneration: number;
+          readonly observedAuthorityGeneration: number | null;
         };
         let frozenExpectedTenure: HostTenureBinding | null;
         let frozenDeadline: AbsoluteMonotonicDeadline;
@@ -2534,7 +2543,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             typeof copiedClose.originalOccurrenceKey !== 'string' ||
             copiedClose.originalOccurrenceKey.length === 0 ||
             typeof copiedClose.closedGeneration !== 'number' ||
-            typeof copiedClose.observedAuthorityGeneration !== 'number'
+            (copiedClose.observedAuthorityGeneration !== null &&
+              typeof copiedClose.observedAuthorityGeneration !== 'number')
           ) {
             throw new CoreWriteEntryError('forbidden_value', 'Invalid closeIdentity payload.');
           }
@@ -8780,7 +8790,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           const stagePlan =
             options?.stagePlan ??
             (db.scope === 'core'
-              ? createMultiStageDecisionPlan(['vault-tenant-sql', 'outer-core-sql'])
+              ? createMultiStageDecisionPlan([
+                  'vault-tenant-sql',
+                  'vault-tenant-sql',
+                  'outer-core-sql',
+                ])
               : null);
           const ownerRef = this.getOpeningRef(database);
           const frozenCommand =
@@ -13043,6 +13057,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     const context = this.operationContext.getStore();
     const opening = database === undefined ? undefined : this.openings.get(database);
     const bindingError = this.validateFrozenCommandBinding(
+      command,
       callOptions?.frozenCommand,
       callOptions?.expectedTenure,
       opening,
@@ -13513,7 +13528,11 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             () => settleCallerOnRevokeOrExpiry('aborted')
           );
         }
-        if (callOptions?.expectedTenure?.connectionId) {
+        const commandFamily = resolveHostAuthorityWriteFamily(command);
+        if (
+          callOptions?.expectedTenure?.connectionId &&
+          (commandFamily === null || requiresCurrentReadyTenure(commandFamily))
+        ) {
           entry.detachConnection = this.connectionRegistry.register(
             callOptions.expectedTenure.connectionId,
             stagePlan ?? decisionCell
@@ -13700,6 +13719,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     const currentOpening =
       'database' in entry.command ? this.openings.get(entry.command.database) : undefined;
     const postBindingError = this.validateFrozenCommandBinding(
+      entry.command,
       entry.frozenCommand,
       entry.expectedTenure,
       currentOpening,
@@ -13809,7 +13829,8 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         command: innerCommand,
       };
       const wireMessage: ControlWorkerRequest | CoreWriteWireCommandEnvelope =
-        request.operation === 'shutdown' || request.operation === 'shutdown-readers'
+        request.operation === 'shutdown-readers' ||
+        (request.operation === 'shutdown' && !request.coldUsers?.length)
           ? request
           : ({
               ...('database' in request ? { database: request.database } : {}),

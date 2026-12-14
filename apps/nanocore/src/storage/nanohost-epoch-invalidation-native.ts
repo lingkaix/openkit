@@ -773,13 +773,25 @@ export function applyNanoHostRuntimeTargetMutation(
  * copy of the discipline choice in `HOST_TENURE_PREDICATE_REGISTRY` (`04:30Z SUP-ANSWER`).
  */
 function evaluateHostTenureByDiscipline(input: {
-  readonly discipline: 'current-ready-and-connection' | 'original-record-or-allocation';
+  readonly discipline:
+    | 'current-ready-and-connection'
+    | 'worker-control'
+    | 'original-connection-close'
+    | 'original-record-or-allocation';
   readonly expected: Parameters<typeof evaluateCurrentReadyHostTenure>[0];
   readonly current: Parameters<typeof evaluateCurrentReadyHostTenure>[1];
 }) {
-  return input.discipline === 'current-ready-and-connection'
-    ? evaluateCurrentReadyHostTenure(input.expected, input.current)
-    : evaluateOriginalRecordHostTenure(input.expected, input.current);
+  if (input.discipline === 'current-ready-and-connection') {
+    return evaluateCurrentReadyHostTenure(input.expected, input.current);
+  }
+  if (input.discipline === 'worker-control') {
+    // Worker-control writes are authenticated by Worker lineage, admitted binding, tokenHash, lease, and sequence
+    // inside the worker transaction; they never require a live Host connection binding (A-P3, D12).
+    return input.expected === null
+      ? { ok: true as const }
+      : evaluateOriginalRecordHostTenure(input.expected, input.current);
+  }
+  return evaluateOriginalRecordHostTenure(input.expected, input.current);
 }
 
 /**
@@ -794,6 +806,9 @@ export const HOST_TENURE_PREDICATE_REGISTRY: HostTenurePredicateRegistry =
     'core-journal.host-desired-objects.upsert': evaluateHostTenureByDiscipline,
     'core-journal.host-desired-objects.advance-want': evaluateHostTenureByDiscipline,
     'core-journal.host-desired-objects.admit-sandbox-allocation': evaluateHostTenureByDiscipline,
+    'core-journal.host-desired-objects.withdraw-core-sandbox-allocation':
+      evaluateHostTenureByDiscipline,
+    'core-journal.host-desired-objects.complete-handoff': evaluateHostTenureByDiscipline,
     'core-journal.image-intent': evaluateHostTenureByDiscipline,
     'core-journal.image-result': evaluateHostTenureByDiscipline,
     'core-journal.image-abandon': evaluateHostTenureByDiscipline,
@@ -847,6 +862,7 @@ export const HOST_TENURE_PREDICATE_REGISTRY: HostTenurePredicateRegistry =
     'core-journal.sandbox-release-refusal': evaluateHostTenureByDiscipline,
     'core-journal.sandbox-release-refusal-handoff': evaluateHostTenureByDiscipline,
     'nanohost-owner.runtime-target': evaluateHostTenureByDiscipline,
+    'nanohost-owner.runtime-target.close': evaluateHostTenureByDiscipline,
     'nanohost-owner.transport': evaluateHostTenureByDiscipline,
     'nanohost-owner.stage-invalidation': evaluateHostTenureByDiscipline,
     'nanohost-owner.settle-invalidation': evaluateHostTenureByDiscipline,
@@ -863,6 +879,9 @@ export const HOST_TENURE_PREDICATE_REGISTRY: HostTenurePredicateRegistry =
     'nanohost-owner.task-ingress-close': evaluateHostTenureByDiscipline,
     'nanohost-owner.recovery-classification': evaluateHostTenureByDiscipline,
     'nanohost-owner.cleanup-only-classification': evaluateHostTenureByDiscipline,
+    'nanohost-owner.sandbox-release-refusal-drain': evaluateHostTenureByDiscipline,
+    'nanohost-owner.sandbox-release-refusal-detach': evaluateHostTenureByDiscipline,
+    'nanohost-owner.undelivered-refusal-successor': evaluateHostTenureByDiscipline,
     'nanohost-epoch-kernel.transition': evaluateHostTenureByDiscipline,
     'worker-control-heartbeat': evaluateHostTenureByDiscipline,
     'worker-control-record': evaluateHostTenureByDiscipline,
