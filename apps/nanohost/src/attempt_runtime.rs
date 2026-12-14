@@ -134,6 +134,7 @@ struct AttemptCompletionSlot {
     worker_panicked: bool,
     pending_children: BTreeMap<u64, ChildResource>,
     unreaped_panicked_children: BTreeMap<u64, ChildResource>,
+    failed_cleanups: Vec<String>,
     result: Option<AttemptWorkResult>,
     emitted: bool,
     adopted_standing: Vec<StandingServiceRecord>,
@@ -147,6 +148,7 @@ impl AttemptCompletionSlot {
             worker_panicked: false,
             pending_children: BTreeMap::new(),
             unreaped_panicked_children: BTreeMap::new(),
+            failed_cleanups: Vec::new(),
             result: None,
             emitted: false,
             adopted_standing: Vec::new(),
@@ -165,7 +167,7 @@ impl AttemptCompletionSlot {
             return None;
         }
         self.emitted = true;
-        let work = self.result.take().unwrap_or_else(|| AttemptWorkResult {
+        let mut work = self.result.take().unwrap_or_else(|| AttemptWorkResult {
             outcome: ExecutorOutcome::Unknown {
                 what: "attempt_exited_without_result".to_owned(),
                 inspection: "reaper_completed".to_owned(),
@@ -175,6 +177,27 @@ impl AttemptCompletionSlot {
             residue: AttemptResidue::Unknown,
             proof: None,
         });
+        // H-P3: cleanup failure enters the exit record; failed cleanup NEVER reports clean success.
+        if !self.failed_cleanups.is_empty() {
+            let failed_stages = std::mem::take(&mut self.failed_cleanups);
+            if matches!(
+                work.outcome,
+                ExecutorOutcome::Succeeded { .. }
+                    | ExecutorOutcome::Failed {
+                        residue: FailureResidue::None,
+                        ..
+                    }
+            ) {
+                work.outcome = ExecutorOutcome::Unknown {
+                    what: "staging_cleanup_unproved".to_owned(),
+                    inspection: "staging_cleanup_failed".to_owned(),
+                    detail: Some(serde_json::json!({ "failedCleanups": failed_stages })),
+                };
+            }
+            if work.residue == AttemptResidue::None {
+                work.residue = AttemptResidue::Unknown;
+            }
+        }
         Some(AttemptExitNotice {
             key: self.key.clone(),
             outcome: work.outcome,
@@ -236,7 +259,8 @@ impl JoinTicket {
         &self.child
     }
 
-    /// Proves that this child has physically exited; emits `AttemptExited` if it was the last barrier.
+    /// Proves that this child has physically exited; records failed cleanup/reap evidence
+    /// into the exit record and emits `AttemptExited` if it was the last barrier (H-P3).
     pub(crate) fn mark_joined(self, clean_exit: bool, exit_code: Option<i32>) -> ExitEvidence {
         self.joined.store(true, Ordering::SeqCst);
         {
@@ -247,6 +271,13 @@ impl JoinTicket {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.pending_children.remove(&self.ticket_id);
             guard.unreaped_panicked_children.remove(&self.ticket_id);
+            if !clean_exit {
+                let label = match &self.child {
+                    ChildResource::CleanupStage { label } => label.clone(),
+                    other => format!("{other:?}"),
+                };
+                guard.failed_cleanups.push(label);
+            }
         }
         self.entry.maybe_emit_exit();
         ExitEvidence {
@@ -1058,8 +1089,8 @@ impl AttemptRuntime {
     }
 }
 
-/// Kills a registered child process (and its process group when set) with SIGKILL and reaps it
-/// via `waitpid`, retrying on `EINTR` so exit evidence is proved strictly after OS termination.
+/// Kills a registered child process (and its process group when set) with SIGKILL, reaps
+/// the leader via `waitpid`, and waits until the entire process group reaches `ESRCH` (H-P3).
 fn kill_and_wait_pid(pid: libc::pid_t, pgid: Option<libc::pid_t>) -> (bool, Option<i32>) {
     if let Some(g) = pgid
         && g > 1
@@ -1067,7 +1098,7 @@ fn kill_and_wait_pid(pid: libc::pid_t, pgid: Option<libc::pid_t>) -> (bool, Opti
         // SAFETY: killing recorded child process group owned by this attempt.
         let _ = unsafe { libc::kill(-g, libc::SIGKILL) };
     }
-    if pid > 1 {
+    let (leader_reaped, code) = if pid > 1 {
         // SAFETY: killing recorded child PID owned by this attempt.
         let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
         let mut status: libc::c_int = 0;
@@ -1075,17 +1106,20 @@ fn kill_and_wait_pid(pid: libc::pid_t, pgid: Option<libc::pid_t>) -> (bool, Opti
             // SAFETY: reaping recorded child PID after SIGKILL.
             let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
             if waited >= 0 {
-                return (true, Some(status));
+                break (true, Some(status));
             }
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
             // ECHILD means already reaped by another owner (child is gone).
-            return (err.raw_os_error() == Some(libc::ECHILD), None);
+            break (err.raw_os_error() == Some(libc::ECHILD), None);
         }
-    }
-    (true, None)
+    } else {
+        (true, None)
+    };
+    let group_empty = pgid.is_none_or(crate::exec_ctx::reap_process_group_until_empty);
+    (leader_reaped && group_empty, code)
 }
 
 /// Helper mapping a `FailureResidue` into `AttemptResidue`.

@@ -494,6 +494,11 @@ impl HostKernel {
         self.objects.get(id).map(|obj| &obj.spec)
     }
 
+    /// Returns the object kind stored by the kernel for `id` (H-P3).
+    pub(crate) fn object_kind(&self, id: &str) -> Option<HostObjectKind> {
+        self.objects.get(id).map(|obj| obj.kind)
+    }
+
     /// Returns the earliest pending admission or release deadline across tracked objects (H-P1).
     pub(crate) fn next_deadline_ms(&self) -> Option<u64> {
         self.objects

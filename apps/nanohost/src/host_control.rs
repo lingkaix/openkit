@@ -404,6 +404,7 @@ struct ObjectControlMeta {
     active_op: Option<AttemptOp>,
     kernel_exec_id: Option<u64>,
     running_attempt: Option<(AttemptId, u64)>,
+    running_facts: Option<Value>,
 }
 
 /// Sole control-plane owner uniting `HostKernel`, standing Sandbox facts, provider material,
@@ -683,6 +684,44 @@ impl HostControl {
         }
     }
 
+    /// Attaches worker-reported running facts/carrier to the H-P2 target record behind D7.
+    ///
+    /// Per H-P3 / Ruling (C): Running is a fact, not a transition. This method NEVER mutates
+    /// kernel state, NEVER clears active attempt tracking, and NEVER releases claims.
+    /// T08 / T19 transitions occur exclusively in `AttemptExited` after physical join.
+    pub(crate) fn attach_running_facts(
+        &mut self,
+        key: AttemptKey,
+        facts: Value,
+        sandbox_facts: Option<SandboxFacts>,
+        carrier: Option<CredentialCarrier>,
+        now: Instant,
+    ) -> PublicationDecision {
+        if let Some(sbx_facts) = sandbox_facts {
+            let sbx_id = sbx_facts.sandbox_id.clone();
+            let decision = self.publish(
+                key.clone(),
+                PublicationProposal::NewSandboxFacts {
+                    sandbox_id: sbx_id,
+                    facts: sbx_facts,
+                    carrier,
+                },
+                now,
+            );
+            if decision != PublicationDecision::Accepted {
+                return decision;
+            }
+        } else if let Err(refusal) = self.check_publication_gate(&key, now) {
+            return PublicationDecision::Revoked(refusal);
+        }
+        if let Some(meta) = self.objects.get_mut(&key.object_id)
+            && meta.active_attempt == Some(key.attempt_id)
+        {
+            meta.running_facts = Some(facts);
+        }
+        PublicationDecision::Accepted
+    }
+
     /// Registers a `SecretBuf` under `key` in `HostControl`'s synchronous revocation registry (D8).
     pub(crate) fn register_secret(&mut self, key: AttemptKey, buf: SecretBuf) -> RevocableView {
         self.secret_registry.register_secret(key, buf)
@@ -792,49 +831,8 @@ impl HostControl {
                 sandbox_facts,
                 carrier,
             } => {
-                if let Some(sbx_facts) = sandbox_facts {
-                    let sbx_id = sbx_facts.sandbox_id.clone();
-                    let _ = self.publish(
-                        key.clone(),
-                        PublicationProposal::NewSandboxFacts {
-                            sandbox_id: sbx_id,
-                            facts: sbx_facts,
-                            carrier,
-                        },
-                        now,
-                    );
-                }
-                if let Some(exec_id) = self.matching_kernel_exec_id(&key) {
-                    let will_run = self
-                        .kernel
-                        .object_gate_state(&key.object_id)
-                        .is_some_and(|(want, is_cancelling, _)| {
-                            want == HostObjectWant::Run && !is_cancelling
-                        });
-                    if let Some(meta) = self.objects.get_mut(&key.object_id) {
-                        meta.active_attempt = None;
-                        meta.active_op = None;
-                        meta.kernel_exec_id = None;
-                        meta.running_attempt = if will_run {
-                            Some((key.attempt_id, exec_id))
-                        } else {
-                            None
-                        };
-                    }
-                    if let Some(handle) = self.active_cancels.remove(&key.attempt_id) {
-                        handle.close();
-                    }
-                    self.attempt_to_object.remove(&key.attempt_id);
-                    let kernel_actions = self.kernel.decide(
-                        KernelEvent::ExecutorRunning {
-                            id: key.object_id,
-                            attempt: exec_id,
-                            facts,
-                        },
-                        now_ms,
-                    );
-                    self.translate_kernel_actions(kernel_actions, now, &mut actions);
-                }
+                // H-P3 / Ruling (C): Running is a fact attach, NEVER a kernel transition or claim release.
+                let _ = self.attach_running_facts(key, facts, sandbox_facts, carrier, now);
             }
             ControlEvent::AttemptExited {
                 key,
@@ -849,10 +847,13 @@ impl HostControl {
                 let Some(exec_id) = self.matching_kernel_exec_id(&key) else {
                     return actions;
                 };
-                let active_op = self
+                let (active_op, staged_running_facts) = self
                     .objects
-                    .get(&key.object_id)
-                    .and_then(|meta| meta.active_op);
+                    .get_mut(&key.object_id)
+                    .map(|meta| (meta.active_op, meta.running_facts.take()))
+                    .unwrap_or((None, None));
+                let is_sandbox = self.kernel.object_kind(&key.object_id)
+                    == Some(HostObjectKind::Sandbox);
                 self.reclaim_returns(&key, active_op, returns);
                 if let Some(handle) = self.active_cancels.remove(&key.attempt_id) {
                     handle.close();
@@ -881,14 +882,48 @@ impl HostControl {
                     if self.expire_queued_deadlines(now) > 0 {
                         actions.push(ControlAction::SendExchange);
                     }
-                    let kernel_actions = self.kernel.decide(
-                        KernelEvent::ExecutorFinished {
-                            id: key.object_id,
-                            attempt: exec_id,
-                            outcome,
-                        },
-                        now_ms,
-                    );
+                    // H-P3 / Ruling (C): T08/T19 (`ExecutorRunning` / `release_transient_pools`)
+                    // is reached EXCLUSIVELY here on the joined exit of Sandbox StartObject.
+                    let kernel_actions = if is_sandbox
+                        && active_op == Some(AttemptOp::StartObject)
+                        && let ExecutorOutcome::Succeeded { result } = outcome
+                    {
+                        let will_run = self
+                            .kernel
+                            .object_gate_state(&key.object_id)
+                            .is_some_and(|(want, is_cancelling, _)| {
+                                want == HostObjectWant::Run && !is_cancelling
+                            });
+                        if let Some(meta) = self.objects.get_mut(&key.object_id) {
+                            meta.running_attempt = if will_run {
+                                Some((key.attempt_id, exec_id))
+                            } else {
+                                None
+                            };
+                        }
+                        let facts = if result.is_null() {
+                            staged_running_facts.unwrap_or(result)
+                        } else {
+                            result
+                        };
+                        self.kernel.decide(
+                            KernelEvent::ExecutorRunning {
+                                id: key.object_id,
+                                attempt: exec_id,
+                                facts,
+                            },
+                            now_ms,
+                        )
+                    } else {
+                        self.kernel.decide(
+                            KernelEvent::ExecutorFinished {
+                                id: key.object_id,
+                                attempt: exec_id,
+                                outcome,
+                            },
+                            now_ms,
+                        )
+                    };
                     self.translate_kernel_actions(kernel_actions, now, &mut actions);
                 }
             }
@@ -2232,11 +2267,21 @@ mod tests {
             .expect("sandbox spawned");
         ctrl.step(
             ControlEvent::AttemptRunning {
-                key: create_key,
+                key: create_key.clone(),
                 facts: json!({ "sandboxId": "sbx-o3" }),
                 sandbox_facts: None,
                 carrier: None,
             },
+            clock.now(),
+        );
+        ctrl.exited(
+            create_key,
+            ExecutorOutcome::Succeeded {
+                result: json!({ "sandboxId": "sbx-o3" }),
+            },
+            AttemptReturns::default(),
+            AttemptResidue::None,
+            None,
             clock.now(),
         );
         // Withdraw -> Stop spawns.

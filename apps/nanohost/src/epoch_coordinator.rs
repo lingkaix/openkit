@@ -1289,16 +1289,12 @@ fn run_image_command_with_ctx(
     command
         .stdin(Stdio::null())
         .stdout(Stdio::from(OwnedFd::from(writer)))
-        .stderr(Stdio::inherit())
-        .process_group(0);
-    let child = command.spawn().map_err(|_| ImageImportError::Inspect)?;
-    if let Some(flag) = mutated {
-        flag.store(true, Ordering::SeqCst);
-    }
-    drop(command);
+        .stderr(Stdio::inherit());
     let mut registered = ctx
-        .register_child(child, true)
+        .spawn_pgid_notifying(&mut command, mutated)
+        .map_err(|_| ImageImportError::Inspect)?
         .map_err(|_| ImageImportError::Inspect)?;
+    drop(command);
     let mut output = Vec::new();
     let mut buffer = [0_u8; 1024];
     let mut eof = false;
@@ -1331,7 +1327,7 @@ fn run_image_command_with_ctx(
         if eof {
             break;
         }
-        thread::sleep(Duration::from_millis(5));
+        ctx.sleep_blocking_bounded(Duration::from_millis(5));
     }
     let status = registered
         .wait_blocking()
@@ -1353,11 +1349,10 @@ fn run_bounded_probe_with_ctx(
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .process_group(0);
-    let child = command.spawn().map_err(|_| ImageImportError::Probe)?;
+        .stderr(Stdio::inherit());
     let registered = ctx
-        .register_child(child, true)
+        .spawn_pgid(&mut command)
+        .map_err(|_| ImageImportError::Probe)?
         .map_err(|_| ImageImportError::Probe)?;
     let status = registered
         .wait_blocking()
@@ -1470,15 +1465,10 @@ impl DockerImageBackend {
             .args(["image", "load"])
             .stdin(Stdio::from(content))
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .process_group(0);
-        let child = command
-            .spawn()
+            .stderr(Stdio::inherit());
+        let registered = ctx
+            .spawn_pgid_notifying(&mut command, backend_contacted)?
             .map_err(|_| crate::exec_ctx::ExecAbortReason::DeadlineExceeded)?;
-        if let Some(contacted) = backend_contacted {
-            contacted.store(true, Ordering::SeqCst);
-        }
-        let registered = ctx.register_child(child, true)?;
         let status = registered.wait_blocking()?;
         if status.success() {
             Ok(())

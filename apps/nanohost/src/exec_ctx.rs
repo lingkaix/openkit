@@ -202,6 +202,46 @@ impl fmt::Display for ExecAbortReason {
 
 impl std::error::Error for ExecAbortReason {}
 
+/// Unconditionally SIGKILLs `-pgid`, reaps any direct children in the group, and waits
+/// until `kill(-pgid, 0)` returns `ESRCH` (H-P3). Returns `true` iff the entire process
+/// group is proved empty; `false` if emptiness could not be proved within the bounded wait.
+pub(crate) fn reap_process_group_until_empty(pgid: libc::pid_t) -> bool {
+    if pgid <= 1 {
+        return true;
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        // SAFETY: sending SIGKILL to a recorded child process group owned by this attempt.
+        let rc = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        if rc == -1 {
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ESRCH) => return true,
+                Some(libc::EPERM) => return false,
+                _ => {}
+            }
+        }
+        // Reap any direct zombie children that belonged to this process group.
+        loop {
+            let mut status: libc::c_int = 0;
+            // SAFETY: non-blocking waitpid for any direct child in owned process group `pgid`.
+            let waited = unsafe { libc::waitpid(-pgid, &mut status, libc::WNOHANG) };
+            if waited <= 0 {
+                break;
+            }
+        }
+        // SAFETY: signal 0 probes whether any process remains in process group `pgid`.
+        if unsafe { libc::kill(-pgid, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RegisteredPid {
     pid: libc::pid_t,
@@ -572,6 +612,9 @@ impl ExecDeadline {
         if let Err(reason) = self.check() {
             entry.kill();
             let _ = child.wait();
+            if let Some(pgid) = entry.pgid {
+                let _ = reap_process_group_until_empty(pgid);
+            }
             return Err(reason);
         }
         {
@@ -585,9 +628,12 @@ impl ExecDeadline {
         }
         // Re-check after registration to close any cancel race between check and push.
         if let Err(reason) = self.check() {
-            self.unregister_pid(entry);
             entry.kill();
             let _ = child.wait();
+            if let Some(pgid) = entry.pgid {
+                let _ = reap_process_group_until_empty(pgid);
+            }
+            self.unregister_pid(entry);
             return Err(reason);
         }
         Ok(RegisteredChild {
@@ -704,6 +750,43 @@ impl ExecCtx {
     ) -> Result<RegisteredChild, ExecAbortReason> {
         self.deadline.register_child(child, own_process_group)
     }
+
+    /// Spawns `command` in its own process group (`process_group(0)`) and registers it with this
+    /// context (H-P3 / SC7). Refuses before spawn if already aborted; sets `on_spawned` only after
+    /// OS spawn succeeds; on abort during/after spawn, kills and reaps the whole process group.
+    pub(crate) fn spawn_pgid(
+        &self,
+        command: &mut std::process::Command,
+    ) -> Result<std::io::Result<RegisteredChild>, ExecAbortReason> {
+        self.spawn_pgid_notifying(command, None)
+    }
+
+    pub(crate) fn spawn_pgid_notifying(
+        &self,
+        command: &mut std::process::Command,
+        on_spawned: Option<&AtomicBool>,
+    ) -> Result<std::io::Result<RegisteredChild>, ExecAbortReason> {
+        use std::os::unix::process::CommandExt;
+        self.check()?;
+        command.process_group(0);
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => return Ok(Err(err)),
+        };
+        if let Some(flag) = on_spawned {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.register_child(child, true).map(Ok)
+    }
+
+    /// Sleeps synchronously on a blocking worker thread for at most `max_wait`, bounded by
+    /// `self.remaining()` so blocking poll loops never bypass `exec_ctx` timers (SC3).
+    pub(crate) fn sleep_blocking_bounded(&self, max_wait: Duration) {
+        let bound = max_wait.min(self.remaining());
+        if !bound.is_zero() {
+            std::thread::sleep(bound);
+        }
+    }
 }
 
 impl fmt::Debug for ExecCtx {
@@ -729,7 +812,9 @@ impl RegisteredChild {
         self.entry.pid
     }
 
-    /// Waits for the child process to exit while polling `ctx.check()`; kills and reaps on abort.
+    /// Waits for the child process to exit while polling `ctx.check()`; on normal exit, error,
+    /// or abort, unconditionally kills any remaining members of an owned process group and waits
+    /// until the group is proved empty (`ESRCH`) before unregistering and returning (H-P3).
     pub(crate) fn wait_blocking(mut self) -> Result<ExitStatus, ExecAbortReason> {
         let poll_interval = Duration::from_millis(10);
         loop {
@@ -737,12 +822,21 @@ impl RegisteredChild {
                 match child.try_wait() {
                     Ok(Some(status)) => {
                         self.child = None;
+                        let group_empty = match self.entry.pgid {
+                            Some(pgid) => reap_process_group_until_empty(pgid),
+                            None => true,
+                        };
                         self.deadline.unregister_pid(self.entry);
+                        if !group_empty {
+                            return Err(self
+                                .deadline
+                                .check()
+                                .err()
+                                .unwrap_or(ExecAbortReason::Cancelled));
+                        }
                         if !status.success()
                             && let Err(reason) = self.deadline.check()
                         {
-                            // Ensure any remaining process-group descendants are terminated too.
-                            self.entry.kill();
                             return Err(reason);
                         }
                         return Ok(status);
@@ -771,12 +865,17 @@ impl RegisteredChild {
         }
     }
 
-    /// Sends SIGKILL (to process group if owned, else PID) and synchronously reaps via `wait()`.
+    /// Sends SIGKILL (to process group if owned, else PID), synchronously reaps the leader via
+    /// `wait()`, and waits until the entire process group reaches `ESRCH` (H-P3).
     pub(crate) fn kill_and_reap(&mut self) -> Option<ExitStatus> {
-        self.deadline.unregister_pid(self.entry);
         let mut child = self.child.take()?;
         self.entry.kill();
-        child.wait().ok()
+        let status = child.wait().ok();
+        if let Some(pgid) = self.entry.pgid {
+            let _ = reap_process_group_until_empty(pgid);
+        }
+        self.deadline.unregister_pid(self.entry);
+        status
     }
 }
 

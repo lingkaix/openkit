@@ -211,21 +211,11 @@ pub(crate) fn handle_owner_control_msg(
             carrier,
             reply,
         } => {
-            if let Err(refusal) = control.check_publication_gate(&key, now) {
-                let _ = reply.send(PublicationDecision::Revoked(refusal));
-                return Vec::new();
-            }
-            let actions = control.step(
-                ControlEvent::AttemptRunning {
-                    key,
-                    facts,
-                    sandbox_facts,
-                    carrier,
-                },
-                now,
-            );
-            let _ = reply.send(PublicationDecision::Accepted);
-            actions
+            // H-P3 / Ruling (C): attach facts to the H-P2 target record behind D7;
+            // NEVER transition kernel state or release claims until AttemptExited.
+            let decision = control.attach_running_facts(key, facts, sandbox_facts, carrier, now);
+            let _ = reply.send(decision);
+            Vec::new()
         }
         OwnerControlMsg::InvalidateEpoch { reason } => {
             control.step(ControlEvent::InvalidateEpoch { reason }, now)
