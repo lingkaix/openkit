@@ -582,3 +582,64 @@ async fn r1_h05_omission_releases_target() {
         "T26 retained the T04 record"
     );
 }
+
+#[test]
+fn r1_h07_withdrawn_unclaimed_job_exits_before_capacity_returns() {
+    if run_in_child() {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = root("h07-returns");
+        let (_host, mut s) = session(&dir.0);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (ready, wait) = tokio::sync::oneshot::channel();
+        let holder = tokio::task::spawn_blocking(move || {
+            ready.send(()).unwrap();
+            let _ = rx.recv_timeout(Duration::from_secs(30));
+        });
+        timeout(LIMIT, wait).await.unwrap().unwrap();
+        let mut obj = HostDesiredObject {
+            id: "inspect-review".into(),
+            kind: crate::contract::HostObjectKind::Image,
+            want: Run,
+            spec: json!({"operation":"inspect","imageDigest":format!("sha256:{}", "a".repeat(64))}),
+        };
+        let queued = points::blocking_jobs_queued();
+        send(&mut s, 1, vec![obj.clone()]).await;
+        timeout(LIMIT, async {
+            while points::blocking_jobs_queued() == queued {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("ordinary job was never queued");
+        assert_eq!(status(&mut s, &obj.id)["phase"], "attempting");
+        obj.want = Absent;
+        send(&mut s, 2, vec![obj.clone()]).await;
+        // U5. Sample the inventory while the only blocking thread is still busy.
+        let joined = tokio::select! {
+            exit = fixture::next_exit(&mut s) => {
+                s.handle_attempt_exit(exit, None, None).unwrap();
+                true
+            }
+            _ = tokio::time::sleep(Duration::from_millis(400)) => false,
+        };
+        s.handle_tick(None, None).unwrap();
+        let observed = status(&mut s, &obj.id);
+        let active = s.attempt_runtime.active_attempt_count();
+        tx.send(()).unwrap();
+        holder.await.unwrap();
+        if !joined {
+            join(&mut s).await;
+        }
+        assert_eq!(s.attempt_runtime.active_attempt_count(), 0);
+        assert_eq!(status(&mut s, &obj.id)["phase"], "absent");
+        assert_eq!(active, 0, "unclaimed job retained the attempt: {observed}");
+        assert_eq!(observed["phase"], "absent");
+    });
+}
