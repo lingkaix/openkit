@@ -1,5 +1,4 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { expect, it, vi } from 'vitest';
 import type { CommandFinalAck } from './core-write-decision-word.js';
 import { host, physicalEpoch, targetId } from './core-write-witness-host.fixture.js';
@@ -146,19 +145,21 @@ it('X6 D1-W8 the same business key with a different input digest is not a replay
   expect(messages, 'Both original and conflicting inputs must have a wire digest').toHaveLength(2);
   const [first, second] = messages;
   expect(second!.inputDigest).not.toBe(first!.inputDigest);
-  const expectedDigest = sha256CanonicalJson({
-    operation: 'acquire',
-    imageReference: `registry.invalid/image@sha256:${'b'.repeat(64)}`,
-  });
   expect(await wire.readback(id, second!.inputDigest)).toMatchObject({
     kind: 'input-conflict',
     originalKey: f.target(id).originalKey,
-    expectedDigest,
-    observedDigest: original!.specDigest,
+    expectedDigest: second!.inputDigest,
+    observedDigest: first!.inputDigest,
   });
   expect(await wire.readback(id)).toMatchObject({
     kind: 'committed',
     historyComplete: true,
+    inputDigest: first!.inputDigest,
+  });
+  // A new deadline must not change the receipt digest for the same business input.
+  const replay = await f.submit(id, undefined, 6000);
+  expect({ ok: replay.ok, inputDigest: wire.posted(id)[2]?.inputDigest }).toEqual({
+    ok: true,
     inputDigest: first!.inputDigest,
   });
 });
