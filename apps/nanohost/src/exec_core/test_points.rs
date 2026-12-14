@@ -1,0 +1,531 @@
+//! Test-only pause points and read-only observers inside the sealed `exec_core` boundary.
+//!
+//! These hooks NEVER change production state and NEVER replace a production step.
+//! Each pause point uses an RAII `PauseGuard` so dropping the guard clears the hook and
+//! releases any waiting worker thread or async task.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
+
+use tokio::sync::Notify;
+
+use super::host_control::{AttemptOp, HostControl, SandboxStorageTuple};
+use super::receipt_store::SharedReceiptStore;
+use super::staging::{SecretBuf, SecretWipeObserver};
+use crate::object_contract::HostObjectKind;
+use crate::openshell_client::WorkerBootstrapMonitor;
+use crate::openshell_provider_delivery::StaticProviderBinding;
+
+/// Shared pause barrier usable from both async tasks and blocking OS threads.
+#[derive(Clone)]
+pub(crate) struct PauseController {
+    inner: Arc<PauseInner>,
+}
+
+struct PauseInner {
+    arrived: AtomicUsize,
+    released: AtomicBool,
+    async_arrived: Notify,
+    async_released: Notify,
+    sync_lock: Mutex<bool>,
+    sync_cv: Condvar,
+    sync_arrived_lock: Mutex<usize>,
+    sync_arrived_cv: Condvar,
+}
+
+impl PauseInner {
+    fn new() -> Self {
+        Self {
+            arrived: AtomicUsize::new(0),
+            released: AtomicBool::new(false),
+            async_arrived: Notify::new(),
+            async_released: Notify::new(),
+            sync_lock: Mutex::new(false),
+            sync_cv: Condvar::new(),
+            sync_arrived_lock: Mutex::new(0),
+            sync_arrived_cv: Condvar::new(),
+        }
+    }
+
+    fn arrive_and_wait_blocking(&self) {
+        self.arrived.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut count = self
+                .sync_arrived_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *count += 1;
+            self.sync_arrived_cv.notify_all();
+        }
+        self.async_arrived.notify_waiters();
+
+        let mut released = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*released && !self.released.load(Ordering::SeqCst) {
+            released = self
+                .sync_cv
+                .wait(released)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    async fn arrive_and_wait_async(&self) {
+        let notified = self.async_released.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        self.arrived.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut count = self
+                .sync_arrived_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *count += 1;
+            self.sync_arrived_cv.notify_all();
+        }
+        self.async_arrived.notify_waiters();
+
+        if self.released.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+
+    fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+        {
+            let mut released = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+            *released = true;
+            self.sync_cv.notify_all();
+        }
+        self.async_released.notify_waiters();
+    }
+}
+
+impl PauseController {
+    /// Returns how many times production code has reached this pause point.
+    pub(crate) fn arrived_count(&self) -> usize {
+        self.inner.arrived.load(Ordering::SeqCst)
+    }
+
+    /// Waits asynchronously until at least one caller arrives at this pause point.
+    pub(crate) async fn wait_arrived(&self) {
+        loop {
+            let notified = self.inner.async_arrived.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.inner.arrived.load(Ordering::SeqCst) > 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Waits synchronously up to `timeout` until at least one caller arrives.
+    pub(crate) fn wait_arrived_blocking(&self, timeout: Duration) -> bool {
+        let mut count = self
+            .inner
+            .sync_arrived_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *count > 0 {
+            return true;
+        }
+        let (guard, _) = self
+            .inner
+            .sync_arrived_cv
+            .wait_timeout_while(count, timeout, |c| *c == 0)
+            .unwrap_or_else(|e| e.into_inner());
+        count = guard;
+        *count > 0
+    }
+
+    /// Releases all callers blocked at this pause point.
+    pub(crate) fn release(&self) {
+        self.inner.release();
+    }
+}
+
+/// RAII guard that disarms a pause point and releases any parked waiters on drop.
+pub(crate) struct PauseGuard {
+    slot: &'static Mutex<Option<Arc<PauseInner>>>,
+    inner: Arc<PauseInner>,
+}
+
+impl Drop for PauseGuard {
+    fn drop(&mut self) {
+        self.inner.release();
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.inner))
+        {
+            *guard = None;
+        }
+    }
+}
+
+fn arm_slot(slot: &'static Mutex<Option<Arc<PauseInner>>>) -> (PauseGuard, PauseController) {
+    let inner = Arc::new(PauseInner::new());
+    {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.take() {
+            prev.release();
+        }
+        *guard = Some(Arc::clone(&inner));
+    }
+    let controller = PauseController {
+        inner: Arc::clone(&inner),
+    };
+    let guard = PauseGuard { slot, inner };
+    (guard, controller)
+}
+
+fn current_slot(slot: &'static Mutex<Option<Arc<PauseInner>>>) -> Option<Arc<PauseInner>> {
+    slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+// --- Static pause slots (one per boundary point) ---
+
+static WORKER_METADATA_DISPATCH_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static MATERIAL_FIRST_CHUNK_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static MATERIAL_CONVERSION_OUTPUT_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static MATERIAL_QUEUED_PUBLICATION_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> =
+    OnceLock::new();
+static MATERIAL_REGISTRATION_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static STANDING_MONITOR_CUSTODY_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static WRITER_INDEX_BEFORE_DRIVER_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static EPOCH_CLOSE_NOTIFICATION_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+static INGRESS_BEFORE_CONNECT_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
+
+fn slot(cell: &'static OnceLock<Mutex<Option<Arc<PauseInner>>>>) -> &'static Mutex<Option<Arc<PauseInner>>> {
+    cell.get_or_init(|| Mutex::new(None))
+}
+
+// --- Read-only observer logs ---
+
+/// Kind of revocable material unit observed by `observe_material_units()` (12:14Z SUP-ANSWER).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MaterialUnitKind {
+    ReceivedChunk,
+    ConversionOutput,
+    QueuedPublication,
+}
+
+/// Live read-only snapshot of one tracked revocable material unit (12:14Z SUP-ANSWER).
+/// No staged bytes are exposed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MaterialUnitSnapshot {
+    pub id: u64,
+    pub label: String,
+    pub kind: MaterialUnitKind,
+    pub revoked: bool,
+    pub scrubbed: bool,
+}
+
+struct LiveMaterialUnitEntry {
+    id: u64,
+    label: String,
+    kind: MaterialUnitKind,
+    observer: SecretWipeObserver,
+}
+
+/// Snapshot of one Epoch close notification observation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EpochCloseObservation {
+    pub cause: String,
+    pub permit_closed_before_notify: bool,
+    pub material_revoked_before_notify: bool,
+}
+
+/// Snapshot of Tokio task IDs observed on driver vs session I/O tasks (U8).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DriverTaskIdSnapshot {
+    pub driver_task_id: Option<String>,
+    pub connect_task_id: Option<String>,
+    pub handshake_task_id: Option<String>,
+    pub exchange_task_id: Option<String>,
+}
+
+static WORKER_METADATA_STARTED: AtomicUsize = AtomicUsize::new(0);
+static NEXT_MATERIAL_UNIT_ID: AtomicU64 = AtomicU64::new(1);
+static LIVE_MATERIAL_UNITS: OnceLock<Mutex<Vec<LiveMaterialUnitEntry>>> = OnceLock::new();
+static EPOCH_CLOSE_OBSERVATIONS: OnceLock<Mutex<Vec<EpochCloseObservation>>> = OnceLock::new();
+static FIRST_PASS_DISPATCHES: OnceLock<Mutex<Vec<(String, HostObjectKind, AttemptOp)>>> =
+    OnceLock::new();
+static DRIVER_TASK_IDS: OnceLock<Mutex<DriverTaskIdSnapshot>> = OnceLock::new();
+
+// === 1. Worker metadata dispatch (after enqueue, before start) ===
+
+pub(crate) fn arm_worker_metadata_dispatch() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&WORKER_METADATA_DISPATCH_SLOT))
+}
+
+pub(crate) fn hit_worker_metadata_dispatch_blocking() {
+    if let Some(p) = current_slot(slot(&WORKER_METADATA_DISPATCH_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+pub(crate) fn record_worker_metadata_started() {
+    WORKER_METADATA_STARTED.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn observe_worker_metadata_started() -> usize {
+    WORKER_METADATA_STARTED.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reset_worker_metadata_started() {
+    WORKER_METADATA_STARTED.store(0, Ordering::SeqCst);
+}
+
+// === 2. Material unit (first chunk, conversion output, queued publication, registration) ===
+
+pub(crate) fn arm_material_first_chunk() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&MATERIAL_FIRST_CHUNK_SLOT))
+}
+
+pub(crate) async fn hit_material_first_chunk_async() {
+    if let Some(p) = current_slot(slot(&MATERIAL_FIRST_CHUNK_SLOT)) {
+        p.arrive_and_wait_async().await;
+    }
+}
+
+pub(crate) fn arm_material_conversion_output() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&MATERIAL_CONVERSION_OUTPUT_SLOT))
+}
+
+pub(crate) async fn hit_material_conversion_output_async() {
+    if let Some(p) = current_slot(slot(&MATERIAL_CONVERSION_OUTPUT_SLOT)) {
+        p.arrive_and_wait_async().await;
+    }
+}
+
+pub(crate) fn arm_material_queued_publication() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&MATERIAL_QUEUED_PUBLICATION_SLOT))
+}
+
+pub(crate) async fn hit_material_queued_publication_async() {
+    if let Some(p) = current_slot(slot(&MATERIAL_QUEUED_PUBLICATION_SLOT)) {
+        p.arrive_and_wait_async().await;
+    }
+}
+
+pub(crate) fn arm_material_registration() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&MATERIAL_REGISTRATION_SLOT))
+}
+
+pub(crate) fn hit_material_registration_blocking() {
+    if let Some(p) = current_slot(slot(&MATERIAL_REGISTRATION_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+pub(crate) fn register_live_material_unit(
+    label: String,
+    kind: MaterialUnitKind,
+    observer: SecretWipeObserver,
+) -> u64 {
+    let id = NEXT_MATERIAL_UNIT_ID.fetch_add(1, Ordering::SeqCst);
+    let lock = LIVE_MATERIAL_UNITS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.push(LiveMaterialUnitEntry {
+        id,
+        label,
+        kind,
+        observer,
+    });
+    id
+}
+
+/// Live read-only observer of all tracked material units (12:14Z SUP-ANSWER): queries current
+/// `revoked` and `scrubbed` flags live even while a worker is paused, and after join.
+pub(crate) fn observe_material_units() -> Vec<MaterialUnitSnapshot> {
+    let lock = LIVE_MATERIAL_UNITS.get_or_init(|| Mutex::new(Vec::new()));
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .map(|entry| MaterialUnitSnapshot {
+            id: entry.id,
+            label: entry.label.clone(),
+            kind: entry.kind,
+            revoked: entry.observer.is_revoked(),
+            scrubbed: entry.observer.is_wiped(),
+        })
+        .collect()
+}
+
+pub(crate) fn clear_material_unit_observations() {
+    let lock = LIVE_MATERIAL_UNITS.get_or_init(|| Mutex::new(Vec::new()));
+    lock.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+// === 10. Before-scenario standing resident seed helper (12:07Z + 12:08Z SUP-ANSWER) ===
+
+/// Seeds one initial standing resident Sandbox BEFORE a scenario starts (cases 2, 12, 14):
+/// optionally attaches a standing `WorkerBootstrapMonitor`, one static provider binding, and/or
+/// an initial empty `CredentialCarrier`. Never runs inside a scenario under test.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn seed_standing_resident_for_test(
+    control: &mut HostControl,
+    object_id: &str,
+    sandbox_id: &str,
+    incarnation_id: &str,
+    origin_physical_epoch: &str,
+    storage: SandboxStorageTuple,
+    monitor: Option<WorkerBootstrapMonitor>,
+    binding: Option<(StaticProviderBinding, SecretBuf)>,
+    empty_carrier_root: Option<&Path>,
+) {
+    control.seed_standing_resident_for_test(
+        object_id,
+        sandbox_id,
+        incarnation_id,
+        origin_physical_epoch,
+        storage,
+        monitor,
+        binding,
+        empty_carrier_root,
+    );
+}
+
+// === 3. Standing monitor custody ===
+
+pub(crate) fn arm_standing_monitor_custody() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&STANDING_MONITOR_CUSTODY_SLOT))
+}
+
+pub(crate) fn hit_standing_monitor_custody_blocking() {
+    if let Some(p) = current_slot(slot(&STANDING_MONITOR_CUSTODY_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+pub(crate) fn observe_standing_monitor_count(control: &HostControl) -> usize {
+    control.standing_bootstrap_count_for_test()
+}
+
+pub(crate) fn observe_standing_monitor_alive(control: &HostControl, sandbox_id: &str) -> bool {
+    control.has_standing_bootstrap_for_test(sandbox_id)
+}
+
+// === 4. Writer index (after durable commit, before driver copy) ===
+
+pub(crate) fn arm_writer_index_before_driver_copy() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&WRITER_INDEX_BEFORE_DRIVER_SLOT))
+}
+
+pub(crate) fn hit_writer_index_before_driver_copy_blocking() {
+    if let Some(p) = current_slot(slot(&WRITER_INDEX_BEFORE_DRIVER_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+pub(crate) fn observe_writer_commit_version(store: &SharedReceiptStore) -> u64 {
+    store.committed_version_for_test()
+}
+
+pub(crate) fn observe_driver_index_version(control: &HostControl) -> u64 {
+    control.driver_index_version_for_test()
+}
+
+// === 5. Standing bindings at admission & first-pass dispatch ===
+
+pub(crate) fn observe_admitted_bindings_for_object(
+    control: &HostControl,
+    object_id: &str,
+) -> Option<usize> {
+    control.last_admitted_binding_count_for_test(object_id)
+}
+
+pub(crate) fn record_first_pass_dispatches(items: &[(String, HostObjectKind, AttemptOp)]) {
+    let lock = FIRST_PASS_DISPATCHES.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.extend_from_slice(items);
+}
+
+pub(crate) fn observe_first_pass_dispatches() -> Vec<(String, HostObjectKind, AttemptOp)> {
+    let lock = FIRST_PASS_DISPATCHES.get_or_init(|| Mutex::new(Vec::new()));
+    lock.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(crate) fn clear_first_pass_dispatches() {
+    let lock = FIRST_PASS_DISPATCHES.get_or_init(|| Mutex::new(Vec::new()));
+    lock.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+// === 6. Epoch close notification ===
+
+pub(crate) fn arm_epoch_close_notification() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&EPOCH_CLOSE_NOTIFICATION_SLOT))
+}
+
+pub(crate) fn hit_epoch_close_notification_blocking() {
+    if let Some(p) = current_slot(slot(&EPOCH_CLOSE_NOTIFICATION_SLOT)) {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+pub(crate) fn record_epoch_close_observation(obs: EpochCloseObservation) {
+    let lock = EPOCH_CLOSE_OBSERVATIONS.get_or_init(|| Mutex::new(Vec::new()));
+    lock.lock().unwrap_or_else(|e| e.into_inner()).push(obs);
+}
+
+pub(crate) fn observe_epoch_close_events() -> Vec<EpochCloseObservation> {
+    let lock = EPOCH_CLOSE_OBSERVATIONS.get_or_init(|| Mutex::new(Vec::new()));
+    lock.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(crate) fn clear_epoch_close_observations() {
+    let lock = EPOCH_CLOSE_OBSERVATIONS.get_or_init(|| Mutex::new(Vec::new()));
+    lock.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+// === 7. Driver vs session I/O task IDs (U8, case 25) ===
+
+fn current_task_id_string() -> Option<String> {
+    tokio::task::try_id().map(|id| id.to_string())
+}
+
+pub(crate) fn record_driver_task_id() {
+    let lock = DRIVER_TASK_IDS.get_or_init(|| Mutex::new(DriverTaskIdSnapshot::default()));
+    lock.lock().unwrap_or_else(|e| e.into_inner()).driver_task_id = current_task_id_string();
+}
+
+pub(crate) fn record_connect_task_id() {
+    let lock = DRIVER_TASK_IDS.get_or_init(|| Mutex::new(DriverTaskIdSnapshot::default()));
+    lock.lock().unwrap_or_else(|e| e.into_inner()).connect_task_id = current_task_id_string();
+}
+
+pub(crate) fn record_handshake_task_id() {
+    let lock = DRIVER_TASK_IDS.get_or_init(|| Mutex::new(DriverTaskIdSnapshot::default()));
+    lock.lock().unwrap_or_else(|e| e.into_inner()).handshake_task_id = current_task_id_string();
+}
+
+pub(crate) fn record_exchange_task_id() {
+    let lock = DRIVER_TASK_IDS.get_or_init(|| Mutex::new(DriverTaskIdSnapshot::default()));
+    lock.lock().unwrap_or_else(|e| e.into_inner()).exchange_task_id = current_task_id_string();
+}
+
+pub(crate) fn observe_driver_and_io_task_ids() -> DriverTaskIdSnapshot {
+    let lock = DRIVER_TASK_IDS.get_or_init(|| Mutex::new(DriverTaskIdSnapshot::default()));
+    lock.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(crate) fn clear_driver_task_ids() {
+    let lock = DRIVER_TASK_IDS.get_or_init(|| Mutex::new(DriverTaskIdSnapshot::default()));
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = DriverTaskIdSnapshot::default();
+}
+
+// === 8. Docker ingress before upstream connect (U5, R1 B overlapping refusals) ===
+
+pub(crate) fn arm_ingress_before_connect() -> (PauseGuard, PauseController) {
+    arm_slot(slot(&INGRESS_BEFORE_CONNECT_SLOT))
+}
+
+pub(crate) async fn hit_ingress_before_connect_async() {
+    if let Some(p) = current_slot(slot(&INGRESS_BEFORE_CONNECT_SLOT)) {
+        p.arrive_and_wait_async().await;
+    }
+}

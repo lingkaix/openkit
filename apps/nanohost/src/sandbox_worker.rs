@@ -21,25 +21,25 @@ use opentelemetry::{Context as OtelContext, KeyValue};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::attempt_runtime::{
+use crate::exec_core::{
     AttemptHandle, AttemptWorkResult, attempt_residue_from_failure,
 };
 use crate::credential_carrier::{self, CredentialCarrier};
 use crate::docker_ingress::DockerIngressHandle;
 use crate::epoch_coordinator::WriterAbsenceProof;
-use crate::exec_ctx::{ExecAbortReason, ExecCtx};
+use crate::exec_core::{ExecAbortReason, ExecCtx};
 use crate::nanocore_session::OuterRouteProjection;
-use crate::guarded_mutation::{
+use crate::exec_core::{
     DispositionKind, GuardedMutation, GuardedReceiptSettlement, IssueResult, ReadbackEvidence,
     ReceiptKey, SettledReceiptEvidence, ValidateDecision,
 };
-use crate::host_control::{
+use crate::exec_core::{
     AttemptGrant, AttemptKey, AttemptLoans, AttemptProof, AttemptResidue, AttemptReturns,
     ControlAction, ControlEvent, HostControl, PublicationDecision, PublicationProposal,
     PublicationRefusal, RetainedCleanupFacts, SandboxFacts, SandboxStorageTuple,
     StandingServiceKind, StandingServiceRecord,
 };
-use crate::host_kernel::ExecutorOutcome;
+use crate::exec_core::ExecutorOutcome;
 use crate::object_contract::{
     FailureResidue, HostObjectAbsenceProof, HostSandboxObjectSpec, parse_sandbox_spec,
 };
@@ -54,16 +54,18 @@ use crate::openshell_provider_delivery::StaticProviderBinding;
 use crate::persistent_volume::{
     PersistentVolumeStore, StorageAttachmentRequest, StorageMount, StorageTargetBinding,
 };
-use crate::receipt_store::{
+use crate::exec_core::{
     CreateOutcome, SharedReceiptStore, StorageEvidence, create_request_id, outcome_digest,
     stop_outcome_digest,
 };
 use crate::sandbox_bridge::OpenSandboxBridge;
 use crate::sandbox_stop::{SourceProjection, StopContainers};
-use crate::staging::{RevocableView, SecretBuf, SharedSecretRegistry};
 use crate::telemetry::Observation;
 
-/// Non-blocking messages sent from off-loop workers to the sole `HostControl` owner loop (D1, D7, D8).
+/// Non-blocking messages sent from off-loop workers to the sole `HostControl` owner loop (U4).
+///
+/// Only gated publication, non-terminal progress, and running facts attachment cross this channel.
+/// Zero mid-attempt setters, zero re-queries by ID, zero one-shot hand-overs, zero Epoch forwarding.
 #[allow(dead_code)]
 pub(crate) enum OwnerControlMsg {
     Publish {
@@ -77,28 +79,6 @@ pub(crate) enum OwnerControlMsg {
         monitor: WorkerBootstrapMonitor,
         reply: oneshot::Sender<PublicationDecision>,
     },
-    TakeStandingBootstrap {
-        key: AttemptKey,
-        reply: oneshot::Sender<Option<WorkerBootstrapMonitor>>,
-    },
-    StaticProviderBindings {
-        key: AttemptKey,
-        reply: oneshot::Sender<Vec<StaticProviderBinding>>,
-    },
-    ClearStaticProviders {
-        key: AttemptKey,
-        reply: oneshot::Sender<()>,
-    },
-    SetSandboxCreateRequest {
-        key: AttemptKey,
-        create_request_id: String,
-        reply: oneshot::Sender<()>,
-    },
-    HasLiveSandboxNamed {
-        key: AttemptKey,
-        sandbox_name: String,
-        reply: oneshot::Sender<bool>,
-    },
     AttemptProgress {
         key: AttemptKey,
         step: Option<String>,
@@ -111,9 +91,6 @@ pub(crate) enum OwnerControlMsg {
         sandbox_facts: Option<SandboxFacts>,
         carrier: Option<CredentialCarrier>,
         reply: oneshot::Sender<PublicationDecision>,
-    },
-    InvalidateEpoch {
-        reason: String,
     },
 }
 
@@ -144,43 +121,6 @@ pub(crate) fn handle_owner_control_msg(
             let _ = reply.send(decision);
             Vec::new()
         }
-        OwnerControlMsg::TakeStandingBootstrap { key, reply } => {
-            let monitor = control.take_standing_bootstrap_for_attempt(&key);
-            // R4 / A04: if the Stop caller was already cancelled by T22 before receiving the
-            // monitor, return custody to HostControl (or abort it if target is gone) — never drop live.
-            if let Err(Some(returned)) = reply.send(monitor) {
-                control.restore_standing_bootstrap_for_attempt(&key, returned);
-            }
-            Vec::new()
-        }
-        OwnerControlMsg::StaticProviderBindings { key, reply } => {
-            let bindings = control.static_provider_bindings_for_attempt(&key);
-            let _ = reply.send(bindings);
-            Vec::new()
-        }
-        OwnerControlMsg::ClearStaticProviders { key, reply } => {
-            control.clear_static_providers_for_attempt(&key);
-            let _ = reply.send(());
-            Vec::new()
-        }
-        OwnerControlMsg::SetSandboxCreateRequest {
-            key,
-            create_request_id,
-            reply,
-        } => {
-            control.set_sandbox_create_request_for_attempt(&key, create_request_id);
-            let _ = reply.send(());
-            Vec::new()
-        }
-        OwnerControlMsg::HasLiveSandboxNamed {
-            key,
-            sandbox_name,
-            reply,
-        } => {
-            let live = control.has_live_sandbox_named_for_attempt(&key, &sandbox_name);
-            let _ = reply.send(live);
-            Vec::new()
-        }
         OwnerControlMsg::AttemptProgress {
             key,
             step,
@@ -208,37 +148,22 @@ pub(crate) fn handle_owner_control_msg(
             let _ = reply.send(decision);
             Vec::new()
         }
-        OwnerControlMsg::InvalidateEpoch { reason } => {
-            control.step(ControlEvent::InvalidateEpoch { reason }, now)
-        }
     }
 }
 
-/// Cloneable worker-side channel into `HostControl` on the owner loop (D1, D7, D8, H-P5).
+/// Cloneable worker-side channel into `HostControl` on the owner loop (U4).
 #[derive(Clone)]
 #[allow(dead_code)]
 pub(crate) struct OwnerControlBridge {
     tx: mpsc::UnboundedSender<OwnerControlMsg>,
-    secret_registry: SharedSecretRegistry,
 }
 
 #[allow(dead_code)]
 impl OwnerControlBridge {
-    /// Creates a new `(bridge, owner_rx)` pair sharing a synchronous `SharedSecretRegistry`.
+    /// Creates a new `(bridge, owner_rx)` pair (lock-free; zero shared secret registry).
     pub(crate) fn channel() -> (Self, mpsc::UnboundedReceiver<OwnerControlMsg>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (
-            Self {
-                tx,
-                secret_registry: SharedSecretRegistry::new(),
-            },
-            rx,
-        )
-    }
-
-    /// Returns the shared synchronous `SharedSecretRegistry` bound into `HostControl` (H-P5).
-    pub(crate) fn secret_registry(&self) -> SharedSecretRegistry {
-        self.secret_registry.clone()
+        (Self { tx }, rx)
     }
 
     /// Submits a D7 publication proposal to `HostControl::publish` bounded by `&ExecCtx`.
@@ -333,109 +258,6 @@ impl OwnerControlBridge {
         }
     }
 
-    /// Takes any standing `WorkerBootstrapMonitor` for `key`'s T04 target during Stop, bounded by `ctx` (R1).
-    pub(crate) async fn take_standing_bootstrap(
-        &self,
-        key: AttemptKey,
-        ctx: &ExecCtx,
-    ) -> Option<WorkerBootstrapMonitor> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(OwnerControlMsg::TakeStandingBootstrap {
-                key,
-                reply: reply_tx,
-            })
-            .ok()?;
-        ctx.run_cancellable(reply_rx).await.ok()?.ok().flatten()
-    }
-
-    /// Snapshots active static provider bindings for `key`'s T04 target during Stop cleanup,
-    /// observing cancellation/deadline on `ctx` (D3 / R1).
-    pub(crate) async fn static_provider_bindings(
-        &self,
-        key: AttemptKey,
-        ctx: &ExecCtx,
-    ) -> Result<Vec<StaticProviderBinding>, ExecAbortReason> {
-        ctx.check()?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .tx
-            .send(OwnerControlMsg::StaticProviderBindings {
-                key,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            return Ok(Vec::new());
-        }
-        match ctx.run_cancellable(reply_rx).await {
-            Ok(Ok(bindings)) => Ok(bindings),
-            Ok(Err(_)) => Ok(Vec::new()),
-            Err(abort) => Err(abort),
-        }
-    }
-
-    /// Clears static provider bindings in `HostControl` for `key`'s T04 target after proved Stop removal (R1).
-    pub(crate) async fn clear_static_providers(&self, key: AttemptKey, ctx: &ExecCtx) {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .tx
-            .send(OwnerControlMsg::ClearStaticProviders {
-                key,
-                reply: reply_tx,
-            })
-            .is_ok()
-        {
-            let _ = ctx.run_cancellable(reply_rx).await;
-        }
-    }
-
-    /// Records the `create_request_id` on `key`'s T04 target record for readiness confirmation (R1).
-    pub(crate) async fn set_sandbox_create_request(
-        &self,
-        key: AttemptKey,
-        create_request_id: String,
-        ctx: &ExecCtx,
-    ) {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .tx
-            .send(OwnerControlMsg::SetSandboxCreateRequest {
-                key,
-                create_request_id,
-                reply: reply_tx,
-            })
-            .is_ok()
-        {
-            let _ = ctx.run_cancellable(reply_rx).await;
-        }
-    }
-
-    /// Checks whether `HostControl` currently owns a live Sandbox with `sandbox_name` (R1).
-    /// H-P4 / B3: once an admitted Create has failed pre-dispatch and is settling its original
-    /// receipt key, always await the owner's read-only reply even if attempt cancellation arrives
-    /// mid-query so settlement writes truthful storage evidence deterministically.
-    pub(crate) async fn has_live_sandbox_named(
-        &self,
-        key: AttemptKey,
-        sandbox_name: String,
-        _ctx: &ExecCtx,
-    ) -> Result<bool, ExecAbortReason> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .tx
-            .send(OwnerControlMsg::HasLiveSandboxNamed {
-                key,
-                sandbox_name,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            return Ok(true);
-        }
-        Ok(reply_rx.await.unwrap_or(true))
-    }
-
     /// Reports non-terminal progress facts for an active attempt to `HostControl`.
     pub(crate) fn report_progress(
         &self,
@@ -480,13 +302,6 @@ impl OwnerControlBridge {
             _ => PublicationDecision::Revoked(PublicationRefusal::EpochInvalidated),
         }
     }
-
-    /// Latches monotonic Epoch invalidation on `HostControl` (I8, O2, O3).
-    pub(crate) fn invalidate_epoch(&self, reason: impl Into<String>) {
-        let _ = self.tx.send(OwnerControlMsg::InvalidateEpoch {
-            reason: reason.into(),
-        });
-    }
 }
 
 impl crate::file_transfer::ProviderPublisher for OwnerControlBridge {
@@ -512,17 +327,6 @@ impl crate::file_transfer::ProviderPublisher for OwnerControlBridge {
                 .await
                 .unwrap_or(PublicationDecision::Revoked(PublicationRefusal::EpochInvalidated))
         })
-    }
-
-    fn invalidate_epoch(&self, reason: String) {
-        OwnerControlBridge::invalidate_epoch(self, reason);
-    }
-}
-
-impl crate::file_transfer::SecretRegistrar for OwnerControlBridge {
-    fn register_secret(&self, key: AttemptKey, buf: SecretBuf) -> RevocableView {
-        // H-P5 / B11: register synchronously on the shared revocation unit (zero queue window).
-        self.secret_registry.register_secret(key, buf)
     }
 }
 
@@ -985,11 +789,12 @@ struct LiveCreatedSandbox {
 pub(crate) async fn run_sandbox_start_attempt(
     deps: SandboxWorkerDeps,
     grant: AttemptGrant,
-    _loans: AttemptLoans,
+    loans: AttemptLoans,
     handle: AttemptHandle,
 ) -> AttemptWorkResult {
     let mut observation = start_effect_observation("sandbox.run", &deps.startup_context);
-    let result = run_sandbox_start_inner(&deps, &grant, &handle).await;
+    let result =
+        run_sandbox_start_inner(&deps, &grant, loans.has_live_sandbox_named, &handle).await;
     finish_effect_observation(&mut observation, &result.outcome);
     result
 }
@@ -997,6 +802,7 @@ pub(crate) async fn run_sandbox_start_attempt(
 async fn run_sandbox_start_inner(
     deps: &SandboxWorkerDeps,
     grant: &AttemptGrant,
+    has_live_sandbox_named: bool,
     handle: &AttemptHandle,
 ) -> AttemptWorkResult {
     let spec = match parse_sandbox_spec(&grant.spec) {
@@ -1051,10 +857,10 @@ async fn run_sandbox_start_inner(
         attachment_generation: spec.storage.attachment_generation,
     };
 
-    let disposition = GuardedMutation::guarded_async(
+    let disposition = GuardedMutation::guarded_with_receipt(
         &grant.ctx,
-        Some(&deps.receipts),
-        Some(receipt_key.clone()),
+        &deps.receipts,
+        receipt_key.clone(),
         |ctx| {
             let ctx = ctx.clone();
             let spec_ref = &spec;
@@ -1151,7 +957,10 @@ async fn run_sandbox_start_inner(
         |ctx, prepared| {
             let ctx = ctx.clone();
             let spec_ref = &spec;
-            async move { issue_sandbox_create(deps, grant, handle, spec_ref, prepared, &ctx).await }
+            async move {
+                issue_sandbox_create(deps, handle, spec_ref, prepared, has_live_sandbox_named, &ctx)
+                    .await
+            }
         },
     )
     .await;
@@ -1277,11 +1086,10 @@ async fn run_sandbox_start_inner(
             );
         }
         DispositionKind::EpochFault { reason } => {
-            // R7 / B3: close the single shared Epoch permit FIRST, then trigger fence & notify owner.
+            // U6: single EpochOwner::close closes permits, revokes material, and wakes monitor directly.
             grant.ctx.invalidate_epoch(reason.clone());
             deps.trigger_epoch_fence(crate::epoch_coordinator::EpochFault::TerminalSession)
                 .await;
-            deps.owner.invalidate_epoch(reason.clone());
             return AttemptWorkResult::simple(
                 ExecutorOutcome::Unknown {
                     what: reason,
@@ -1416,13 +1224,6 @@ async fn run_sandbox_start_inner(
                 proof: Some(AttemptProof::CreateReceipt { outcome_digest }),
             };
         }
-        deps.owner
-            .set_sandbox_create_request(
-                grant.key.clone(),
-                spec.create_request_id.clone(),
-                &grant.ctx,
-            )
-            .await;
         (Some(native_id), sandbox_name)
     } else {
         let name = openshell_address::sandbox_name(&spec.incarnation_id)
@@ -1675,10 +1476,10 @@ async fn run_sandbox_start_inner(
 
 async fn issue_sandbox_create(
     deps: &SandboxWorkerDeps,
-    _grant: &AttemptGrant,
     handle: &AttemptHandle,
     spec: &HostSandboxObjectSpec,
     prepared: ValidatedCreateInput,
+    has_live_sandbox_named: bool,
     ctx: &ExecCtx,
 ) -> IssueResult<LiveCreatedSandbox> {
     let name = prepared.name;
@@ -1874,7 +1675,7 @@ async fn issue_sandbox_create(
         | Ok(LocalPrepResult::CredsFailed {
             unsubmitted_release_failed: false,
         }) => {
-            return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage, ctx).await;
+            return classify_pre_dispatch_storage_failure(deps, handle, has_live_sandbox_named, &storage).await;
         }
         Ok(LocalPrepResult::CredsFailed {
             unsubmitted_release_failed: true,
@@ -1892,7 +1693,7 @@ async fn issue_sandbox_create(
             };
         }
         Ok(LocalPrepResult::AbortedAfterAttach { unwind_ok: true }) => {
-            return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage, ctx).await;
+            return classify_pre_dispatch_storage_failure(deps, handle, has_live_sandbox_named, &storage).await;
         }
         Ok(LocalPrepResult::AbortedAfterAttach { unwind_ok: false }) => {
             cleanup_facts.storage_attached = true;
@@ -1936,7 +1737,7 @@ async fn issue_sandbox_create(
                 )
                 .await;
                 if unwound {
-                    return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage, ctx)
+                    return classify_pre_dispatch_storage_failure(deps, handle, has_live_sandbox_named, &storage)
                         .await;
                 }
                 return IssueResult::PartialWork {
@@ -1969,7 +1770,7 @@ async fn issue_sandbox_create(
         )
         .await;
         if unwound {
-            return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage, ctx).await;
+            return classify_pre_dispatch_storage_failure(deps, handle, has_live_sandbox_named, &storage).await;
         }
         return IssueResult::PartialWork {
             cause: "sandbox_create_aborted_before_gateway".to_owned(),
@@ -2002,7 +1803,7 @@ async fn issue_sandbox_create(
                 )
                 .await;
                 if unwound {
-                    return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage, ctx)
+                    return classify_pre_dispatch_storage_failure(deps, handle, has_live_sandbox_named, &storage)
                         .await;
                 }
                 return IssueResult::PartialWork {
@@ -2027,7 +1828,7 @@ async fn issue_sandbox_create(
         )
         .await;
         if unwound {
-            return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage, ctx).await;
+            return classify_pre_dispatch_storage_failure(deps, handle, has_live_sandbox_named, &storage).await;
         }
         return IssueResult::PartialWork {
             cause: "sandbox_create_aborted_before_gateway".to_owned(),
@@ -2063,7 +1864,7 @@ async fn issue_sandbox_create(
         )
         .await;
         if unwound {
-            return classify_pre_dispatch_storage_failure(deps, handle, &name, &storage, ctx).await;
+            return classify_pre_dispatch_storage_failure(deps, handle, has_live_sandbox_named, &storage).await;
         }
         return IssueResult::PartialWork {
             cause: "sandbox Create original address conflicts".to_owned(),
@@ -2171,7 +1972,7 @@ async fn issue_sandbox_create(
             .await;
             match stopped {
                 PhysicalStopStep::Deleted { .. } => {
-                    classify_pre_dispatch_storage_failure(deps, handle, &name, &storage, ctx).await
+                    classify_pre_dispatch_storage_failure(deps, handle, has_live_sandbox_named, &storage).await
                 }
                 PhysicalStopStep::Pending {
                     shared_host_dead: true,
@@ -2203,23 +2004,10 @@ async fn issue_sandbox_create(
 async fn classify_pre_dispatch_storage_failure<T>(
     deps: &SandboxWorkerDeps,
     handle: &AttemptHandle,
-    sandbox_name: &str,
+    has_live_sandbox_named: bool,
     storage: &StorageAttachmentRequest,
-    ctx: &ExecCtx,
 ) -> IssueResult<T> {
-    let has_no_live = match deps
-        .owner
-        .has_live_sandbox_named(handle.key().clone(), sandbox_name.to_owned(), ctx)
-        .await
-    {
-        Ok(live) => !live,
-        Err(_) => {
-            return IssueResult::Uncertain {
-                what: "sandbox create failure classification aborted".to_owned(),
-                inspection: "required".to_owned(),
-            };
-        }
-    };
+    let has_no_live = !has_live_sandbox_named;
     let volumes = deps.persistent_volumes.clone();
     let storage_clone = storage.clone();
     match handle
@@ -2408,11 +2196,12 @@ async fn execute_physical_stop_once(
                 if cap.is_zero() {
                     None
                 } else {
-                    let obs_deadline = crate::exec_ctx::ExecDeadline::from_std_deadline(
+                    let obs_deadline = crate::exec_core::ExecDeadline::from_std_deadline(
                         Instant::now() + cap,
                     );
                     ctx.run_cancellable(obs_deadline.run_cancellable(
                         crate::resource_summary::observe_before_delete(
+                            handle,
                             ctx,
                             &deps.docker_socket,
                             native_id,
@@ -2808,6 +2597,8 @@ async fn run_sandbox_stop_inner(
     };
     let mut carrier = loans.carrier.take();
     let mut bridge = loans.bridge.take();
+    let providers_ref: &[StaticProviderBinding] = &loans.static_provider_bindings;
+    let returned_sandbox_id = loans.sandbox_id.take();
     let native_id = grant
         .sandbox_facts
         .as_ref()
@@ -2830,7 +2621,6 @@ async fn run_sandbox_stop_inner(
                     async move {
                         issue_sandbox_stop(
                             deps,
-                            grant,
                             handle,
                             spec_ref,
                             locator_ref,
@@ -2838,6 +2628,7 @@ async fn run_sandbox_stop_inner(
                             native_ref,
                             carrier_ref,
                             bridge_ref,
+                            providers_ref,
                             &ctx,
                         )
                         .await
@@ -2853,10 +2644,10 @@ async fn run_sandbox_stop_inner(
             let locator_ref = &locator;
             let storage_ref_req = &storage_req;
             let native_ref = native_id.as_deref();
-            GuardedMutation::guarded_async(
+            GuardedMutation::guarded_with_receipt(
                 &grant.ctx,
-                Some(&deps.receipts),
-                Some(stop_key),
+                &deps.receipts,
+                stop_key,
                 |ctx| {
                     let ctx = ctx.clone();
                     async move {
@@ -2873,7 +2664,6 @@ async fn run_sandbox_stop_inner(
                     async move {
                         issue_sandbox_stop(
                             deps,
-                            grant,
                             handle,
                             spec_ref,
                             locator_ref,
@@ -2881,6 +2671,7 @@ async fn run_sandbox_stop_inner(
                             native_ref,
                             carrier_ref,
                             bridge_ref,
+                            providers_ref,
                             &ctx,
                         )
                         .await
@@ -2892,7 +2683,7 @@ async fn run_sandbox_stop_inner(
     };
 
     let returns = AttemptReturns {
-        sandbox_id: loans.sandbox_id.take().or_else(|| Some(spec.sandbox_id.clone())),
+        sandbox_id: returned_sandbox_id.or_else(|| Some(spec.sandbox_id.clone())),
         carrier,
         bridge,
         late_native_id: None,
@@ -2955,11 +2746,10 @@ async fn run_sandbox_stop_inner(
             }
         }
         DispositionKind::EpochFault { reason } => {
-            // R7 / B3: close the single shared Epoch permit FIRST, then trigger fence & notify owner.
+            // U6: single EpochOwner::close closes permits, revokes material, and wakes monitor directly.
             grant.ctx.invalidate_epoch(reason.clone());
             deps.trigger_epoch_fence(crate::epoch_coordinator::EpochFault::DeleteOutcomeUncertain)
                 .await;
-            deps.owner.invalidate_epoch(reason.clone());
             AttemptWorkResult {
                 outcome: ExecutorOutcome::Unknown {
                     what: reason,
@@ -3013,7 +2803,6 @@ async fn run_sandbox_stop_inner(
 #[allow(clippy::too_many_arguments)]
 async fn issue_sandbox_stop(
     deps: &SandboxWorkerDeps,
-    grant: &AttemptGrant,
     handle: &AttemptHandle,
     spec: &HostSandboxObjectSpec,
     locator: &str,
@@ -3021,6 +2810,7 @@ async fn issue_sandbox_stop(
     native_id: Option<&str>,
     carrier_slot: &mut Option<CredentialCarrier>,
     bridge_slot: &mut Option<crate::sandbox_bridge::OpenSandboxBridge>,
+    providers: &[StaticProviderBinding],
     ctx: &ExecCtx,
 ) -> IssueResult<HostObjectAbsenceProof> {
     if ctx.check().is_err() {
@@ -3046,12 +2836,7 @@ async fn issue_sandbox_stop(
             .execute_lifecycle_effect_with_ctx(ctx, &request, Some(bridge), None, None)
             .await;
     }
-    if grant
-        .sandbox_facts
-        .as_ref()
-        .and_then(|f| f.native_id.as_deref())
-        .is_none()
-    {
+    if native_id.is_none() {
         let settled_evidence = deps.receipts.settled_unmaterialized_create_evidence(
             &spec.create_request_id,
             &spec.origin_physical_epoch,
@@ -3201,25 +2986,6 @@ async fn issue_sandbox_stop(
         }
     }
 
-    let providers = match deps
-        .owner
-        .static_provider_bindings(grant.key.clone(), ctx)
-        .await
-    {
-        Ok(providers) => providers,
-        Err(abort) => {
-            return IssueResult::Uncertain {
-                what: match abort {
-                    ExecAbortReason::Cancelled => "sandbox_stop_cancelled",
-                    ExecAbortReason::DeadlineExceeded => "sandbox_stop_pending_deadline",
-                    ExecAbortReason::EpochFailed => "sandbox_stop_epoch_fault",
-                }
-                .to_owned(),
-                inspection: "epoch_replacement_required".to_owned(),
-            };
-        }
-    };
-
     loop {
         if let Err(abort) = ctx.check() {
             return IssueResult::Uncertain {
@@ -3239,25 +3005,15 @@ async fn issue_sandbox_stop(
             native_id,
             storage_req,
             carrier_slot,
-            &providers,
+            providers,
             false,
             ctx,
         )
         .await;
         match step {
             PhysicalStopStep::Deleted { resource_summary } => {
-                if let Some(monitor) = deps
-                    .owner
-                    .take_standing_bootstrap(grant.key.clone(), ctx)
-                    .await
-                {
-                    monitor.discard_after_sandbox_deletion();
-                }
-                if !providers.is_empty() {
-                    deps.owner
-                        .clear_static_providers(grant.key.clone(), ctx)
-                        .await;
-                }
+                // U4: standing bootstrap monitor & static providers stay with HostControl and are
+                // discarded/cleared on the owner when T20 Absent settles (T22 can never lose them).
                 return build_exact_stop_issue_result(
                     deps,
                     spec,

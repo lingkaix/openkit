@@ -41,9 +41,9 @@ use crate::epoch_coordinator::{
     CreateCertaintyLossPoint, EpochFault, MemberFailureSubject, WatchedTask,
     record_task_abort, record_task_return,
 };
-use crate::exec_ctx::{ExecCtx, ExecDeadline};
+use crate::exec_core::{ExecCtx, ExecDeadline};
 #[cfg(test)]
-use crate::exec_ctx::{EpochCancelToken, OwnerBudget, SystemClock};
+use crate::exec_core::{EpochCancelToken, OwnerBudget, SystemClock};
 #[cfg(test)]
 use crate::epoch_coordinator::CreateUncertainty;
 use crate::nanocore_session::OuterRouteProjection;
@@ -661,7 +661,7 @@ impl NanoHostOpenShellClient {
                     .port_u16()
                     .filter(|port| *port == 17670)
                     .ok_or_else(|| io::Error::other("Gateway connector port rejected"))?;
-                let worker = crate::attempt_runtime::spawn_epoch_thread(
+                let worker = crate::exec_core::spawn_epoch_thread(
                     "gateway-netns-connect",
                     move || {
                         // SAFETY: this dedicated connector thread changes only its
@@ -726,7 +726,7 @@ impl NanoHostOpenShellClient {
         sandbox: &SandboxRef,
         prior: &[crate::openshell_provider_delivery::StaticProviderBinding],
         binding: &crate::openshell_provider_delivery::StaticProviderBinding,
-        material: &crate::staging::RevocableView,
+        material: &crate::exec_core::RevocableView,
     ) -> Result<serde_json::Value, StaticProviderActivationError> {
         let write_started = AtomicBool::new(false);
         match ctx
@@ -765,7 +765,7 @@ impl NanoHostOpenShellClient {
         sandbox: &SandboxRef,
         prior: &[crate::openshell_provider_delivery::StaticProviderBinding],
         binding: &crate::openshell_provider_delivery::StaticProviderBinding,
-        material: &crate::staging::RevocableView,
+        material: &crate::exec_core::RevocableView,
         write_started: &AtomicBool,
     ) -> Result<serde_json::Value, crate::openshell_provider::ProviderRefusal> {
         use crate::openshell_provider::{
@@ -1504,7 +1504,7 @@ impl NanoHostOpenShellClient {
             let route_sandbox_integration_binding_ref = sandbox_integration_binding_ref.clone();
             let route_sandbox_binding_ref = sandbox_binding_ref.clone();
             let mut route_server = AbortOnDropJoin::new(
-                crate::attempt_runtime::spawn_epoch_standing_task(
+                crate::exec_core::spawn_epoch_standing_task(
                     "sandbox-bridge-route-server",
                     async move {
                 let admission_binding_ref = route_sandbox_integration_binding_ref.clone();
@@ -2097,7 +2097,7 @@ fn spawn_bootstrap_monitor<S>(
 where
     S: Stream<Item = Result<ExecSandboxEvent, tonic::Status>> + Unpin + Send + 'static,
 {
-    crate::attempt_runtime::spawn_epoch_standing_task(
+    crate::exec_core::spawn_epoch_standing_task(
         "worker-bootstrap-monitor",
         async move {
         let result = monitor_worker_bootstrap(events, marker_ready).await;

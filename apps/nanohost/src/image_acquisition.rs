@@ -27,17 +27,17 @@ use oci_client::{Client, Reference, RegistryOperation};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
 
-use crate::attempt_runtime::{AttemptHandle, AttemptWorkResult};
-use crate::exec_ctx::{ExecAbortReason, ExecCtx, ExecDeadline};
+use crate::exec_core::{AttemptHandle, AttemptWorkResult};
+use crate::exec_core::{ExecAbortReason, ExecCtx, ExecDeadline};
 #[cfg(test)]
-use crate::exec_ctx::{EpochCancelToken, OwnerBudget, SystemClock};
-use crate::guarded_mutation::{DispositionKind, GuardedMutation, IssueResult, ValidateDecision};
-use crate::host_control::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
-use crate::host_kernel::ExecutorOutcome;
+use crate::exec_core::{EpochCancelToken, OwnerBudget, SystemClock};
+use crate::exec_core::{DispositionKind, GuardedMutation, IssueResult, ValidateDecision};
+use crate::exec_core::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
+use crate::exec_core::ExecutorOutcome;
 use crate::image_store::{IMAGE_ARCHIVE_MAX_BYTES, ImageStore, StoreError, StoreLineage};
 use crate::object_contract::{FailureResidue, HostImageObjectSpec, parse_image_spec};
 use crate::persistent_volume::PersistentVolumeStore;
-use crate::staging::StagedTempDir;
+use crate::exec_core::StagedTempDir;
 
 /// Hard build wall-clock ceiling.
 pub const BUILD_MAX_TIME: Duration = Duration::from_secs(30 * 60);
@@ -1462,7 +1462,7 @@ impl BuildCapabilities {
         deadline: &ExecDeadline,
     ) -> Result<Self, AcquisitionError> {
         validate_owned_path(docker_socket)?;
-        let mut buildx = crate::exec_ctx::command_pgid("/usr/bin/docker");
+        let mut buildx = crate::exec_core::command_pgid("/usr/bin/docker");
         buildx
             .args(["buildx", "version"])
             .env("DOCKER_HOST", format!("unix://{}", docker_socket.display()))
@@ -1475,7 +1475,7 @@ impl BuildCapabilities {
         let buildx_version =
             first_semver(&buildx_output).ok_or(AcquisitionError::UnsupportedBuildCapability)?;
 
-        let mut inspect = crate::exec_ctx::command_pgid("/usr/bin/docker");
+        let mut inspect = crate::exec_core::command_pgid("/usr/bin/docker");
         inspect
             .args(["buildx", "inspect", "--bootstrap"])
             .env("DOCKER_HOST", format!("unix://{}", docker_socket.display()))
@@ -1681,7 +1681,7 @@ impl BuildPlan {
                 self.policy_contents.as_bytes(),
             )?;
             ctx.check().map_err(|_| AcquisitionError::Backend)?;
-            let mut cmd = crate::exec_ctx::command_pgid(&self.program);
+            let mut cmd = crate::exec_core::command_pgid(&self.program);
             cmd.args(&args)
                 .envs(self.env.iter().cloned())
                 .env_remove("BUILDX_BUILDER")
@@ -3354,18 +3354,8 @@ pub(crate) async fn run_image_acquire_attempt(
     let backend = Arc::clone(&deps.image_backend);
     let digest_for_import = digest.clone();
     let handle_for_import = handle.clone();
-    let disposition = GuardedMutation::guarded_async::<
-        crate::receipt_store::SharedReceiptStore,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-    >(
+    let disposition = GuardedMutation::guarded_without_receipt(
         &grant.ctx,
-        None,
-        None,
         |_ctx| async { ValidateDecision::Proceed(()) },
         move |ctx, ()| {
             let ctx = ctx.clone();
@@ -3799,18 +3789,8 @@ pub(crate) async fn run_image_build_attempt(
     let backend = Arc::clone(&deps.image_backend);
     let request_id_for_evidence = request_id.clone();
     let handle_for_build = handle.clone();
-    let disposition_res: Result<_, ()> = Ok(GuardedMutation::guarded_async::<
-        crate::receipt_store::SharedReceiptStore,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-    >(
+    let disposition_res: Result<_, ()> = Ok(GuardedMutation::guarded_without_receipt(
         &grant.ctx,
-        None,
-        None,
         |_ctx| async { ValidateDecision::Proceed(()) },
         move |ctx, ()| {
             let ctx = ctx.clone();

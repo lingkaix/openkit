@@ -20,13 +20,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::host_control::{
+use super::host_control::{
     AttemptGrant, AttemptKey, AttemptLoans, AttemptProof, AttemptResidue, AttemptReturns,
     StandingServiceRecord,
 };
-use crate::host_kernel::ExecutorOutcome;
+use super::host_kernel::ExecutorOutcome;
 use crate::object_contract::FailureResidue;
-use crate::staging::StagedTempDir;
+use super::staging::StagedTempDir;
 
 static CHILD_TICKET_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -90,13 +90,14 @@ pub(crate) struct ReapSignal {
 
 /// Completion notice emitted strictly after the worker and all attempt children have proved exit.
 ///
-/// R4 / A14: private `_sealed` field prevents construction outside `attempt_runtime`.
+/// U1: non-`Clone`, non-`Default`, non-`Deserialize`, private fields; built ONLY by
+/// `AttemptCompletionSlot::take_exit_notice` inside `attempt_runtime`.
 pub(crate) struct AttemptExitNotice {
-    pub key: AttemptKey,
-    pub outcome: ExecutorOutcome,
-    pub returns: AttemptReturns,
-    pub residue: AttemptResidue,
-    pub proof: Option<AttemptProof>,
+    key: AttemptKey,
+    outcome: ExecutorOutcome,
+    returns: AttemptReturns,
+    residue: AttemptResidue,
+    proof: Option<AttemptProof>,
     _sealed: (),
 }
 
@@ -118,7 +119,41 @@ impl AttemptExitNotice {
         }
     }
 
-    /// Test-double constructor for pure `HostControl` unit tests (09:56Z SUP-ANSWER).
+    pub(crate) fn key(&self) -> &AttemptKey {
+        &self.key
+    }
+
+    pub(crate) fn outcome(&self) -> &ExecutorOutcome {
+        &self.outcome
+    }
+
+    pub(crate) fn residue(&self) -> AttemptResidue {
+        self.residue
+    }
+
+    pub(crate) fn proof(&self) -> Option<&AttemptProof> {
+        self.proof.as_ref()
+    }
+
+    pub(super) fn into_parts(
+        self,
+    ) -> (
+        AttemptKey,
+        ExecutorOutcome,
+        AttemptReturns,
+        AttemptResidue,
+        Option<AttemptProof>,
+    ) {
+        (
+            self.key,
+            self.outcome,
+            self.returns,
+            self.residue,
+            self.proof,
+        )
+    }
+
+    /// Test-double constructor for pure `HostControl` unit tests (SUP-HOST-CFGTEST-BOUNDARY-1214).
     #[cfg(test)]
     pub(crate) fn for_unit_test(
         key: AttemptKey,
@@ -131,12 +166,13 @@ impl AttemptExitNotice {
     }
 }
 
-/// Result of `AttemptRuntime::spawn(grant, loans, work)` (Delta 1).
+/// Result of `AttemptRuntime::spawn(grant, loans, work)` (U4: returns original unstarted grant+loans on failure).
 pub(crate) enum SpawnOutcome {
     Registered {
         key: AttemptKey,
     },
     Failed {
+        grant: AttemptGrant,
         loans: AttemptLoans,
         reason: String,
     },
@@ -244,7 +280,7 @@ impl AttemptCompletionSlot {
 
 struct SharedAttemptEntry {
     slot: Mutex<AttemptCompletionSlot>,
-    ctx: crate::exec_ctx::ExecCtx,
+    ctx: super::exec_ctx::ExecCtx,
     done_tx: mpsc::UnboundedSender<AttemptExitNotice>,
     reaper_tx: mpsc::UnboundedSender<ReapSignal>,
 }
@@ -295,8 +331,8 @@ impl JoinTicket {
     }
 
     /// Proves that this child has physically exited; records failed cleanup/reap evidence
-    /// into the exit record and emits `AttemptExited` if it was the last barrier (H-P3).
-    pub(crate) fn mark_joined(self, clean_exit: bool, exit_code: Option<i32>) -> ExitEvidence {
+    /// into the exit record and emits `AttemptExited` if it was the last barrier (U1: private).
+    fn mark_joined(self, clean_exit: bool, exit_code: Option<i32>) -> ExitEvidence {
         self.joined.store(true, Ordering::SeqCst);
         {
             let mut guard = self
@@ -371,7 +407,7 @@ impl Drop for JoinTicket {
 /// Calling `finish(result)` marks the worker frame finished and emits `AttemptExited` once all
 /// attempt children have joined. If dropped without `finish` (panic unwind), it NEVER emits
 /// `AttemptExited` directly — it signals the off-loop reaper instead (Delta 1 D3).
-pub(crate) struct AttemptExitGuard {
+pub(super) struct AttemptExitGuard {
     entry: Arc<SharedAttemptEntry>,
     finished: bool,
 }
@@ -386,7 +422,7 @@ impl AttemptExitGuard {
 
     /// Marks the worker frame cleanly finished with `result`. Emits `AttemptExited` immediately
     /// only if zero attempt children remain pending; otherwise waits for the last child join.
-    pub(crate) fn finish(mut self, result: AttemptWorkResult) {
+    pub(super) fn finish(mut self, result: AttemptWorkResult) {
         self.finished = true;
         {
             let mut guard = self
@@ -450,7 +486,7 @@ pub(crate) struct AttemptHandle {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BlockingError {
     /// Context aborted before the queued blocking job started (not a started child; D3).
-    Aborted(crate::exec_ctx::ExecAbortReason),
+    Aborted(super::exec_ctx::ExecAbortReason),
     /// Blocking child failed to register, panicked, or dropped without result.
     Failed(String),
 }
@@ -535,7 +571,7 @@ impl AttemptHandle {
     /// Once execution begins, the child MUST finish and join before `AttemptExited` fires (D3).
     pub(crate) async fn run_blocking_cancellable<T, F>(
         &self,
-        ctx: &crate::exec_ctx::ExecCtx,
+        ctx: &super::exec_ctx::ExecCtx,
         label: impl Into<String>,
         abort_on_epoch: bool,
         f: F,
@@ -550,7 +586,7 @@ impl AttemptHandle {
 
         if let Err(abort) = ctx.check()
             && (abort_on_epoch
-                || !matches!(abort, crate::exec_ctx::ExecAbortReason::EpochFailed))
+                || !matches!(abort, super::exec_ctx::ExecAbortReason::EpochFailed))
         {
             return Err(BlockingError::Aborted(abort));
         }
@@ -615,7 +651,7 @@ impl AttemptHandle {
         };
 
         if !abort_on_epoch
-            && matches!(ctx.check(), Err(crate::exec_ctx::ExecAbortReason::EpochFailed))
+            && matches!(ctx.check(), Err(super::exec_ctx::ExecAbortReason::EpochFailed))
         {
             return wait_started(done_rx, label).await;
         }
@@ -638,7 +674,7 @@ impl AttemptHandle {
         };
 
         if !abort_on_epoch
-            && matches!(aborted, crate::exec_ctx::ExecAbortReason::EpochFailed)
+            && matches!(aborted, super::exec_ctx::ExecAbortReason::EpochFailed)
         {
             return wait_started(done_rx, label).await;
         }
@@ -661,6 +697,166 @@ impl AttemptHandle {
 
         // Already started on a blocking thread: D3 requires waiting for the child to join.
         wait_started(done_rx, label).await
+    }
+
+    /// Returns true iff this attempt runs on the reserved release lane (U5).
+    pub(crate) const fn is_release(&self) -> bool {
+        self.is_release
+    }
+
+    /// Runs a metadata probe blocking job registered in this attempt slot BEFORE enqueue (U5).
+    ///
+    /// Races revoke vs claim atomically before starting the OS command:
+    /// - revoke first => queued item is void and never starts;
+    /// - claim first => child holds responsibility until process group is empty (`ESRCH`) and joined.
+    /// Release attempts (`Stop`) execute on the dedicated release worker pool.
+    pub(crate) async fn run_metadata_blocking<T, F>(
+        &self,
+        ctx: &super::exec_ctx::ExecCtx,
+        label: impl Into<String>,
+        f: F,
+    ) -> Result<T, BlockingError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        const QUEUED: u8 = 0;
+        const CLAIMED: u8 = 1;
+        const REVOKED: u8 = 2;
+
+        if let Err(abort) = ctx.check() {
+            return Err(BlockingError::Aborted(abort));
+        }
+        let label = label.into();
+        let ticket = self
+            .register_child(ChildResource::Thread {
+                label: label.clone(),
+            })
+            .ok_or_else(|| {
+                BlockingError::Failed(format!("attempt {:?} is not active", self.key.attempt_id))
+            })?;
+        let ticket_slot = Arc::new(Mutex::new(Some(ticket)));
+        let ticket_slot_worker = Arc::clone(&ticket_slot);
+        let state = Arc::new(AtomicU8::new(QUEUED));
+        let state_worker = Arc::clone(&state);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<T, ()>>();
+
+        // RAII drop guard revokes the queued slot if caller drops the future before claim (U5 / D12).
+        struct PreEnqueueRevokeGuard {
+            state: Arc<AtomicU8>,
+            ticket_slot: Arc<Mutex<Option<JoinTicket>>>,
+        }
+        impl Drop for PreEnqueueRevokeGuard {
+            fn drop(&mut self) {
+                if self
+                    .state
+                    .compare_exchange(QUEUED, REVOKED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                    && let Some(ticket) = self
+                        .ticket_slot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                {
+                    let _ = ticket.mark_joined(true, None);
+                }
+            }
+        }
+        let _drop_guard = PreEnqueueRevokeGuard {
+            state: Arc::clone(&state),
+            ticket_slot: Arc::clone(&ticket_slot),
+        };
+
+        let ctx_worker = ctx.clone();
+        let job = move || {
+            #[cfg(test)]
+            super::test_points::hit_worker_metadata_dispatch_blocking();
+            if ctx_worker.check().is_err() {
+                if state_worker
+                    .compare_exchange(QUEUED, REVOKED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                    && let Some(ticket) = ticket_slot_worker
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                {
+                    let _ = ticket.mark_joined(true, None);
+                }
+                return;
+            }
+            if state_worker
+                .compare_exchange(QUEUED, CLAIMED, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            #[cfg(test)]
+            super::test_points::record_worker_metadata_started();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let ticket = ticket_slot_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            match outcome {
+                Ok(value) => {
+                    if let Some(ticket) = ticket {
+                        let _ = ticket.mark_joined(true, None);
+                    }
+                    let _ = done_tx.send(Ok(value));
+                }
+                Err(_panic) => {
+                    drop(ticket);
+                    let _ = done_tx.send(Err(()));
+                }
+            }
+        };
+        if self.is_release {
+            let _ = self.runtime.dispatch_release_blocking(job);
+        } else {
+            let _ = tokio::task::spawn_blocking(job);
+        }
+
+        let mut done_rx = done_rx;
+        let aborted = tokio::select! {
+            biased;
+            res = &mut done_rx => {
+                return match res {
+                    Ok(Ok(value)) => Ok(value),
+                    Ok(Err(())) => Err(BlockingError::Failed(format!(
+                        "attempt metadata child '{label}' panicked"
+                    ))),
+                    Err(_) => Err(BlockingError::Failed(format!(
+                        "attempt metadata child '{label}' channel dropped"
+                    ))),
+                };
+            }
+            reason = ctx.wait_until_aborted() => reason,
+        };
+
+        if state
+            .compare_exchange(QUEUED, REVOKED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            if let Some(ticket) = ticket_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                let _ = ticket.mark_joined(true, None);
+            }
+            return Err(BlockingError::Aborted(aborted));
+        }
+
+        // Claimed first: wait until the child completes and joins its process group.
+        match done_rx.await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(())) => Err(BlockingError::Failed(format!(
+                "attempt metadata child '{label}' panicked"
+            ))),
+            Err(_) => Err(BlockingError::Failed(format!(
+                "attempt metadata child '{label}' channel dropped"
+            ))),
+        }
     }
 
     /// Adopts a standing service under this incarnation and spawns its long-lived async task
@@ -878,7 +1074,7 @@ impl AttemptRuntime {
                         if proved {
                             break;
                         }
-                        crate::exec_ctx::sleep_async_step(std::time::Duration::from_millis(50))
+                        super::exec_ctx::sleep_async_step(std::time::Duration::from_millis(50))
                             .await;
                     }
                 }
@@ -902,7 +1098,7 @@ impl AttemptRuntime {
                         if proved {
                             break;
                         }
-                        crate::exec_ctx::sleep_async_step(std::time::Duration::from_millis(50))
+                        super::exec_ctx::sleep_async_step(std::time::Duration::from_millis(50))
                             .await;
                     }
                 }
@@ -962,17 +1158,19 @@ impl AttemptRuntime {
     {
         if self.inner.closed.load(Ordering::SeqCst) {
             return SpawnOutcome::Failed {
+                grant,
                 loans,
                 reason: "attempt runtime admission is closed".to_owned(),
             };
         }
-        let lane_pool = if grant.op == crate::host_control::AttemptOp::StopObject {
+        let lane_pool = if grant.op == super::host_control::AttemptOp::StopObject {
             &self.inner.release_lanes
         } else {
             &self.inner.exec_lanes
         };
         let Ok(permit) = Arc::clone(lane_pool).try_acquire_owned() else {
             return SpawnOutcome::Failed {
+                grant,
                 loans,
                 reason: "exec:aggregate lane capacity exhausted".to_owned(),
             };
@@ -993,6 +1191,7 @@ impl AttemptRuntime {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if active.contains_key(&key) {
                 return SpawnOutcome::Failed {
+                    grant,
                     loans,
                     reason: "duplicate AttemptKey registration refused".to_owned(),
                 };
@@ -1001,7 +1200,7 @@ impl AttemptRuntime {
         }
 
         let guard = AttemptExitGuard::new(Arc::clone(&entry));
-        let is_release = grant.op == crate::host_control::AttemptOp::StopObject;
+        let is_release = grant.op == super::host_control::AttemptOp::StopObject;
         let handle = AttemptHandle {
             key: key.clone(),
             runtime: self.clone(),
@@ -1011,9 +1210,7 @@ impl AttemptRuntime {
         let key_cleanup = key.clone();
         let entry_reap = Arc::clone(&entry);
         tokio::spawn(async move {
-            let result = crate::exec_ctx::CURRENT_ATTEMPT_CTX
-                .scope(ctx_for_attempt.clone(), work(grant, loans, handle))
-                .await;
+            let result = work(grant, loans, handle).await;
             // R4 / A15: if any registered child process group has not proved ESRCH, keep
             // attempt registration and responsibility until ESRCH is proved; record cleanup fault
             // so the attempt cannot report clean success.
@@ -1037,7 +1234,7 @@ impl AttemptRuntime {
                     if proved {
                         break;
                     }
-                    crate::exec_ctx::sleep_async_step(std::time::Duration::from_millis(50)).await;
+                    super::exec_ctx::sleep_async_step(std::time::Duration::from_millis(50)).await;
                 }
             }
             // Release the exec:aggregate lane permit strictly BEFORE emitting AttemptExited so
@@ -1048,21 +1245,6 @@ impl AttemptRuntime {
         });
 
         SpawnOutcome::Registered { key }
-    }
-
-    /// Emits an already-completed settled Stop replay notice onto `done_tx` without registering
-    /// or spawning an active attempt worker (R10 / B10).
-    pub(crate) fn emit_completed_replay_notice(
-        &self,
-        key: AttemptKey,
-        outcome: ExecutorOutcome,
-        returns: AttemptReturns,
-        residue: AttemptResidue,
-        proof: Option<AttemptProof>,
-    ) {
-        let _ = self.inner.done_tx.send(AttemptExitNotice::new(
-            key, outcome, returns, residue, proof,
-        ));
     }
 
     /// Runs one blocking job on the dedicated release worker pool (R10 / B9), never touching
@@ -1179,19 +1361,6 @@ impl AttemptRuntime {
         Ok(())
     }
 
-    /// Reaps one `JoinTicket` (killing/reaping any OS process child if needed) and returns `ExitEvidence`
-    /// (`reap(Ticket) -> ExitEvidence`).
-    pub(crate) fn reap(&self, ticket: JoinTicket) -> ExitEvidence {
-        let (clean, code) = match ticket.child {
-            ChildResource::Process { pid, pgid } => kill_and_wait_pid(pid, pgid),
-            _ => (true, None),
-        };
-        let key = ticket.key.clone();
-        let evidence = ticket.mark_joined(clean, code);
-        self.prune_if_emitted(&key);
-        evidence
-    }
-
     /// Completes off-loop reaper verification for a panicked attempt once the reaper has proved
     /// the worker and all of its children have exited (Delta 1 D3).
     pub(crate) fn confirm_reaped_after_panic(&self, key: &AttemptKey, ticket_id: Option<u64>) {
@@ -1249,7 +1418,8 @@ impl AttemptRuntime {
         let key_clone = key.clone();
         tokio::spawn(async move {
             let Ok(_permit) = lane.acquire_owned().await else {
-                let _ = runtime.reap(task_ticket);
+                let _ = task_ticket.mark_joined(false, None);
+                runtime.prune_if_emitted(&key_clone);
                 return;
             };
             let removed = dispatch_isolated_cleanup(&runtime.inner.cleanup_worker, move || {
@@ -1327,7 +1497,7 @@ fn kill_and_wait_pid(pid: libc::pid_t, pgid: Option<libc::pid_t>) -> (bool, Opti
     } else {
         (true, None)
     };
-    let group_empty = pgid.is_none_or(crate::exec_ctx::reap_process_group_until_empty);
+    let group_empty = pgid.is_none_or(super::exec_ctx::reap_process_group_until_empty);
     (leader_reaped && group_empty, code)
 }
 
@@ -1343,10 +1513,10 @@ pub(crate) const fn attempt_residue_from_failure(residue: FailureResidue) -> Att
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec_ctx::{
+    use super::super::exec_ctx::{
         AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget,
     };
-    use crate::host_control::{AttemptId, AttemptOp, StandingServiceKind};
+    use super::super::host_control::{AttemptId, AttemptOp, StandingServiceKind};
     use crate::object_contract::HostObjectKind;
     use serde_json::json;
 

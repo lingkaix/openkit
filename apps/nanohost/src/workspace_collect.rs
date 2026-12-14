@@ -21,18 +21,18 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::attempt_runtime::{AttemptHandle, AttemptWorkResult};
-use crate::exec_ctx::{ExecAbortReason, ExecCtx, ExecDeadline, RegisteredChild};
+use crate::exec_core::{AttemptHandle, AttemptWorkResult};
+use crate::exec_core::{ExecAbortReason, ExecCtx, ExecDeadline, RegisteredChild};
 #[cfg(test)]
-use crate::exec_ctx::{EpochCancelToken, OwnerBudget, SystemClock};
+use crate::exec_core::{EpochCancelToken, OwnerBudget, SystemClock};
 use crate::file_transfer::SandboxTransferClient;
-use crate::host_control::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
-use crate::host_kernel::ExecutorOutcome;
+use crate::exec_core::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
+use crate::exec_core::ExecutorOutcome;
 use crate::object_contract::{
     FailureResidue, HostTransferCollectMode, HostTransferObjectSpec, parse_transfer_spec,
 };
 use crate::persistent_volume::PersistentVolumeStore;
-use crate::staging::{RevocableView, scrub_slice};
+use crate::exec_core::{RevocableView, scrub_slice};
 
 /// Host root for private scan repositories, outside the bind-mounted worktree.
 pub const WORKSPACE_SCAN_ROOT: &str = "/var/lib/openkit/nanohost-workspace-scan";
@@ -127,7 +127,7 @@ pub struct CollectCommand {
     /// Native-only raw-frame Provider evidence. Never included by `input()` or any wire schema.
     native_provider_values: Vec<String>,
     /// Revocable Provider views checked directly without copying secret bytes (SC6).
-    native_provider_views: Vec<crate::staging::RevocableView>,
+    native_provider_views: Vec<crate::exec_core::RevocableView>,
 }
 
 impl CollectCommand {
@@ -677,8 +677,6 @@ pub(crate) struct TransferCollectWorkerDeps {
     pub sandbox_client: Arc<dyn SandboxTransferClient>,
     pub persistent_volumes: PersistentVolumeStore,
     pub collection_scan_root: PathBuf,
-    /// Revocable views of native provider secrets registered under `grant.key` by `HostControl` (D8).
-    pub native_provider_views: Vec<RevocableView>,
     pub checks_fetcher: Option<Arc<dyn CollectChecksFetcher>>,
     pub candidate_uploader: Option<Arc<dyn CollectCandidateUploader>>,
 }
@@ -718,9 +716,10 @@ fn collect_abort_result(reason: ExecAbortReason, returns: AttemptReturns) -> Att
 pub(crate) async fn run_transfer_collect_attempt(
     deps: TransferCollectWorkerDeps,
     grant: AttemptGrant,
-    loans: AttemptLoans,
+    mut loans: AttemptLoans,
     handle: AttemptHandle,
 ) -> AttemptWorkResult {
+    let provider_views = std::mem::take(&mut loans.provider_secret_views);
     let returns = collect_returns(loans);
     let (
         sandbox_id,
@@ -941,7 +940,6 @@ pub(crate) async fn run_transfer_collect_attempt(
 
     let volumes = deps.persistent_volumes;
     let scan_root = deps.collection_scan_root;
-    let provider_views = deps.native_provider_views;
     let obj_id_for_collect = object_id.clone();
     let ctx_for_collect = grant.ctx.clone();
     let delivery = match handle
@@ -1137,7 +1135,7 @@ fn verify_git_capability_with_deadline(
         None => ExecDeadline::from_std_deadline(Instant::now() + Duration::from_secs(timeout)),
     };
     let cancel_ctx = CollectCancelCtx::Exec(exec_deadline.clone());
-    let mut command = crate::exec_ctx::command_pgid(path);
+    let mut command = crate::exec_core::command_pgid(path);
     command.arg("--version").env_clear();
     let observed = capture_with_ctx(
         &mut command,
@@ -2922,7 +2920,7 @@ fn git_bare_init(git: &GitStore, deadline: Instant) -> Result<(), ScanFault> {
 }
 
 fn scrubbed_git(bin: &Path, home: &Path, config: &Path) -> Command {
-    let mut command = crate::exec_ctx::command_pgid(bin);
+    let mut command = crate::exec_core::command_pgid(bin);
     command.env_clear();
     command.env("HOME", home);
     command.env("GIT_CONFIG_GLOBAL", config);
@@ -3370,15 +3368,6 @@ fn poll_timeout_for(deadline: Instant, ctx: Option<&CollectCancelCtx>) -> Option
     }
     let millis = deadline.saturating_duration_since(now).as_millis();
     Some(i32::try_from(millis).unwrap_or(i32::MAX).max(1))
-}
-
-fn kill_group(pid: u32) {
-    if pid == 0 {
-        return;
-    }
-    unsafe {
-        libc::kill(-i32::try_from(pid).unwrap_or(i32::MAX), libc::SIGKILL);
-    }
 }
 
 fn set_nonblocking(fd: i32) -> std::io::Result<()> {
@@ -3833,7 +3822,7 @@ fn snapshot_differs(left: Option<&TreeObject>, right: Option<&TreeObject>) -> bo
 
 struct SecretChecker {
     needles: Vec<Vec<u8>>,
-    revocable_needles: Vec<crate::staging::RevocableView>,
+    revocable_needles: Vec<crate::exec_core::RevocableView>,
     digests: [[u8; 32]; 2],
     overlap: usize,
     tail: Vec<u8>,
@@ -3870,7 +3859,7 @@ impl SecretChecker {
     }
 
     /// Extends the native substring checker with revocable views without copying secret bytes (SC6).
-    fn include_private_views(&mut self, views: &[crate::staging::RevocableView]) {
+    fn include_private_views(&mut self, views: &[crate::exec_core::RevocableView]) {
         for view in views {
             if let Ok(len) = view.with_unsealed_bytes(|bytes| bytes.len())
                 && len > 0

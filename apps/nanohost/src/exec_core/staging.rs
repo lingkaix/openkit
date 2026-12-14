@@ -6,7 +6,6 @@
 //! only at the final delivery gate. Non-secret staged files live in `StagedTempDir` and
 //! are removed on the isolated cleanup lane before `AttemptExited`.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
@@ -14,8 +13,6 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, compiler_fence};
 use std::sync::{Arc, Mutex, MutexGuard};
-
-use crate::host_control::AttemptKey;
 
 static STAGED_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -39,19 +36,80 @@ impl fmt::Display for SecretBufError {
 
 impl std::error::Error for SecretBufError {}
 
+/// Lock-free atomic revocation scope bound to a material unit before its first byte (U7).
+///
+/// Control-thread revocation (attempt cancel, object withdrawal, or Epoch close) flips only
+/// an `AtomicBool` — zero mutexes shared with workers, zero syscalls on the control thread.
+#[derive(Clone, Debug)]
+pub(crate) struct MaterialRevocationScope {
+    epoch_revoked: Arc<AtomicBool>,
+    attempt_revoked: Arc<AtomicBool>,
+    object_revoked: Arc<AtomicBool>,
+}
+
+impl MaterialRevocationScope {
+    /// Creates a scope backed by explicit lock-free atomic flags from Epoch, attempt, and object.
+    pub(crate) fn from_flags(
+        epoch_revoked: Arc<AtomicBool>,
+        attempt_revoked: Arc<AtomicBool>,
+        object_revoked: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            epoch_revoked,
+            attempt_revoked,
+            object_revoked,
+        }
+    }
+
+    /// Creates a standalone unarmed scope (for non-attempt local uses).
+    pub(crate) fn standalone() -> Self {
+        Self {
+            epoch_revoked: Arc::new(AtomicBool::new(false)),
+            attempt_revoked: Arc::new(AtomicBool::new(false)),
+            object_revoked: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Returns true if any transient-governing flag (Epoch, object, or attempt) is revoked.
+    pub(crate) fn is_revoked_transient(&self) -> bool {
+        self.epoch_revoked.load(Ordering::SeqCst)
+            || self.object_revoked.load(Ordering::SeqCst)
+            || self.attempt_revoked.load(Ordering::SeqCst)
+    }
+
+    /// Returns true if any standing-governing flag (Epoch or object) is revoked.
+    pub(crate) fn is_revoked_standing(&self) -> bool {
+        self.epoch_revoked.load(Ordering::SeqCst) || self.object_revoked.load(Ordering::SeqCst)
+    }
+
+    /// Marks the attempt flag revoked lock-free.
+    pub(crate) fn revoke_attempt(&self) {
+        self.attempt_revoked.store(true, Ordering::SeqCst);
+    }
+
+    /// Marks the object flag revoked lock-free.
+    pub(crate) fn revoke_object(&self) {
+        self.object_revoked.store(true, Ordering::SeqCst);
+    }
+}
+
 const SLOT_ACTIVE: u8 = 0;
 const SLOT_PROMOTED_STANDING: u8 = 1;
 const SLOT_ZEROED: u8 = 2;
 
 struct SecretSlot {
     bytes: Mutex<Vec<u8>>,
-    /// Atomic lifecycle state: `ACTIVE -> PROMOTED_STANDING -> ZEROED` or `ACTIVE -> ZEROED` (R9/B6/B8).
+    /// Atomic lifecycle state: `ACTIVE -> PROMOTED_STANDING -> ZEROED` or `ACTIVE -> ZEROED` (U7).
     state: AtomicU8,
+    /// Lock-free scope flags (Epoch, attempt, object) checked on every read with zero shared lock.
+    scope: Option<MaterialRevocationScope>,
+    /// True ONLY after physical bytes in `bytes` have been overwritten with zeros and cleared.
+    scrubbed: AtomicBool,
     sealed: AtomicBool,
     handed_off: AtomicBool,
 }
 
-/// RAII guard that scrubs the backing secret allocation on drop if invalidated while borrowed (R9/B8).
+/// RAII guard that scrubs the backing secret allocation on drop if revoked while borrowed (U7).
 struct WipeOnRelease<'a> {
     slot: &'a SecretSlot,
     guard: Option<MutexGuard<'a, Vec<u8>>>,
@@ -60,42 +118,86 @@ struct WipeOnRelease<'a> {
 impl Drop for WipeOnRelease<'_> {
     fn drop(&mut self) {
         if let Some(mut guard) = self.guard.take() {
-            if self.slot.is_zeroed() {
+            if self.slot.is_revoked() {
                 scrub_vec(&mut guard);
+                self.slot.scrubbed.store(true, Ordering::SeqCst);
             }
             drop(guard);
         }
-        // Linearize against a concurrent `zero_now()` that set `SLOT_ZEROED` while we held
-        // `bytes` and saw `try_lock()` fail before our unlock above.
-        if self.slot.is_zeroed()
+        if self.slot.is_revoked()
             && let Ok(mut guard) = self.slot.bytes.try_lock()
         {
             scrub_vec(&mut guard);
+            self.slot.scrubbed.store(true, Ordering::SeqCst);
         }
     }
 }
 
 impl SecretSlot {
-    fn new(bytes: Vec<u8>) -> Self {
+    fn new(bytes: Vec<u8>, scope: Option<MaterialRevocationScope>) -> Self {
+        let already_revoked = scope
+            .as_ref()
+            .is_some_and(MaterialRevocationScope::is_revoked_transient);
+        let mut bytes = bytes;
+        let (initial_state, initially_scrubbed) = if already_revoked {
+            scrub_vec(&mut bytes);
+            (SLOT_ZEROED, true)
+        } else {
+            (SLOT_ACTIVE, bytes.is_empty())
+        };
         Self {
             bytes: Mutex::new(bytes),
-            state: AtomicU8::new(SLOT_ACTIVE),
+            state: AtomicU8::new(initial_state),
+            scope,
+            scrubbed: AtomicBool::new(initially_scrubbed),
             sealed: AtomicBool::new(false),
             handed_off: AtomicBool::new(false),
         }
     }
 
-    /// Synchronously invalidates this slot without waiting on any reader lock (R9 / B8).
-    /// If uncontended, scrubs immediately; if a reader holds `bytes`, `WipeOnRelease` scrubs on drop.
+    /// Returns true if this slot is logically revoked (explicit zero, Epoch close, object withdraw,
+    /// or attempt cancel before promotion). Lock-free atomic read.
+    fn is_revoked(&self) -> bool {
+        let st = self.state.load(Ordering::SeqCst);
+        if st == SLOT_ZEROED {
+            return true;
+        }
+        let Some(scope) = &self.scope else {
+            return false;
+        };
+        if st == SLOT_PROMOTED_STANDING {
+            scope.is_revoked_standing()
+        } else {
+            scope.is_revoked_transient()
+        }
+    }
+
+    /// Returns true ONLY after physical RAM bytes have been zeroed (never true for flag-only revoke).
+    fn is_scrubbed(&self) -> bool {
+        self.scrubbed.load(Ordering::SeqCst)
+    }
+
+    /// Marks revoked and physically scrubs RAM bytes if uncontended (or on reader release).
     fn zero_now(&self) {
         self.state.store(SLOT_ZEROED, Ordering::SeqCst);
         if let Ok(mut guard) = self.bytes.try_lock() {
             scrub_vec(&mut guard);
+            self.scrubbed.store(true, Ordering::SeqCst);
         }
     }
 
-    /// Synchronously zeroes an attempt-scoped secret unless it was already promoted into
-    /// accepted standing custody by `HostControl::publish` (R9 / B6).
+    /// Physically scrubs RAM bytes blocking only on this slot's own buffer (run in worker/scrub task).
+    fn scrub_blocking(&self) {
+        self.state.store(SLOT_ZEROED, Ordering::SeqCst);
+        let mut guard = self
+            .bytes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        scrub_vec(&mut guard);
+        self.scrubbed.store(true, Ordering::SeqCst);
+    }
+
+    /// Zeroes an attempt-scoped secret unless already promoted into standing custody.
     fn zero_transient_now(&self) {
         if self
             .state
@@ -109,24 +211,40 @@ impl SecretSlot {
             && let Ok(mut guard) = self.bytes.try_lock()
         {
             scrub_vec(&mut guard);
+            self.scrubbed.store(true, Ordering::SeqCst);
         }
     }
 
     /// Atomically promotes this slot from attempt-scoped custody into standing custody.
-    /// Returns `false` if withdrawal or invalidation already zeroed the slot (R9 / B6).
+    /// Returns `false` if withdrawal, attempt cancel, or Epoch close already revoked it (U7).
     fn promote_to_standing(&self) -> bool {
-        self.state
+        if self.is_revoked() {
+            self.zero_now();
+            return false;
+        }
+        let promoted = self
+            .state
             .compare_exchange(
                 SLOT_ACTIVE,
                 SLOT_PROMOTED_STANDING,
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             )
-            .is_ok()
+            .is_ok();
+        if promoted
+            && self
+                .scope
+                .as_ref()
+                .is_some_and(MaterialRevocationScope::is_revoked_standing)
+        {
+            self.zero_now();
+            return false;
+        }
+        promoted
     }
 
     fn is_zeroed(&self) -> bool {
-        self.state.load(Ordering::SeqCst) == SLOT_ZEROED
+        self.is_revoked()
     }
 
     fn is_sealed(&self) -> bool {
@@ -134,7 +252,7 @@ impl SecretSlot {
     }
 
     fn len(&self) -> usize {
-        if self.is_zeroed() {
+        if self.is_revoked() {
             return 0;
         }
         self.bytes
@@ -146,8 +264,9 @@ impl SecretSlot {
     fn has_any_nonzero_byte(&self) -> bool {
         match self.bytes.try_lock() {
             Ok(mut guard) => {
-                if self.is_zeroed() {
+                if self.is_revoked() {
                     scrub_vec(&mut guard);
+                    self.scrubbed.store(true, Ordering::SeqCst);
                     return false;
                 }
                 guard.iter().any(|&b| b != 0)
@@ -160,12 +279,20 @@ impl SecretSlot {
         &self,
         f: impl FnOnce(&[u8]) -> R,
     ) -> Result<R, SecretBufError> {
+        if self.is_revoked() {
+            if let Ok(mut guard) = self.bytes.try_lock() {
+                scrub_vec(&mut guard);
+                self.scrubbed.store(true, Ordering::SeqCst);
+            }
+            return Err(SecretBufError::Zeroed);
+        }
         let mut guard = self
             .bytes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.is_zeroed() {
+        if self.is_revoked() {
             scrub_vec(&mut guard);
+            self.scrubbed.store(true, Ordering::SeqCst);
             return Err(SecretBufError::Zeroed);
         }
         if self.sealed.load(Ordering::SeqCst) {
@@ -184,12 +311,20 @@ impl SecretSlot {
     }
 
     fn seal_for_delivery(&self) -> Result<SealedSecret, SecretBufError> {
+        if self.is_revoked() {
+            if let Ok(mut guard) = self.bytes.try_lock() {
+                scrub_vec(&mut guard);
+                self.scrubbed.store(true, Ordering::SeqCst);
+            }
+            return Err(SecretBufError::Zeroed);
+        }
         let mut guard = self
             .bytes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.is_zeroed() {
+        if self.is_revoked() {
             scrub_vec(&mut guard);
+            self.scrubbed.store(true, Ordering::SeqCst);
             return Err(SecretBufError::Zeroed);
         }
         if self.sealed.swap(true, Ordering::SeqCst) {
@@ -197,25 +332,41 @@ impl SecretSlot {
         }
         let delivered = std::mem::take(&mut *guard);
         self.state.store(SLOT_ZEROED, Ordering::SeqCst);
+        self.scrubbed.store(true, Ordering::SeqCst);
         Ok(SealedSecret { bytes: delivered })
     }
 
     /// Hands off the SAME revocable `SecretSlot` into a standing-commit `SecretBuf` without
-    /// detaching it from the attempt's `SharedSecretRegistry` until `HostControl::publish`
-    /// promotes it (R9 / B6).
+    /// detaching it from its lock-free `MaterialRevocationScope` (U7).
     fn take_for_standing_commit(slot: &Arc<Self>) -> Result<SecretBuf, SecretBufError> {
+        if slot.is_revoked() {
+            if let Ok(mut guard) = slot.bytes.try_lock() {
+                scrub_vec(&mut guard);
+                slot.scrubbed.store(true, Ordering::SeqCst);
+            }
+            return Err(SecretBufError::Zeroed);
+        }
         let mut guard = slot
             .bytes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if slot.is_zeroed() {
+        if slot.is_revoked() {
             scrub_vec(&mut guard);
+            slot.scrubbed.store(true, Ordering::SeqCst);
             return Err(SecretBufError::Zeroed);
         }
         if slot.sealed.load(Ordering::SeqCst) || slot.handed_off.swap(true, Ordering::SeqCst) {
             return Err(SecretBufError::AlreadySealed);
         }
         drop(guard);
+        #[cfg(test)]
+        super::test_points::register_live_material_unit(
+            "queued-publication".to_owned(),
+            super::test_points::MaterialUnitKind::QueuedPublication,
+            SecretWipeObserver {
+                slot: Arc::clone(slot),
+            },
+        );
         Ok(SecretBuf {
             slot: Arc::clone(slot),
             disarmed: AtomicBool::new(false),
@@ -228,8 +379,9 @@ impl Drop for SecretSlot {
         self.state.store(SLOT_ZEROED, Ordering::SeqCst);
         if let Ok(bytes) = self.bytes.get_mut() {
             scrub_vec(bytes);
+            self.scrubbed.store(true, Ordering::SeqCst);
         } else {
-            self.zero_now();
+            self.scrub_blocking();
         }
     }
 }
@@ -260,7 +412,26 @@ impl SecretBuf {
     /// Creates a new unsealed `SecretBuf` taking ownership of secret bytes.
     pub(crate) fn new(bytes: Vec<u8>) -> Self {
         Self {
-            slot: Arc::new(SecretSlot::new(bytes)),
+            slot: Arc::new(SecretSlot::new(bytes, None)),
+            disarmed: AtomicBool::new(false),
+        }
+    }
+
+    /// Creates a new unsealed `SecretBuf` bound to a lock-free `MaterialRevocationScope` (U7).
+    pub(crate) fn new_scoped(bytes: Vec<u8>, scope: MaterialRevocationScope) -> Self {
+        #[cfg(test)]
+        super::test_points::hit_material_registration_blocking();
+        let slot = Arc::new(SecretSlot::new(bytes, Some(scope)));
+        #[cfg(test)]
+        super::test_points::register_live_material_unit(
+            "scoped-secret".to_owned(),
+            super::test_points::MaterialUnitKind::ConversionOutput,
+            SecretWipeObserver {
+                slot: Arc::clone(&slot),
+            },
+        );
+        Self {
+            slot,
             disarmed: AtomicBool::new(false),
         }
     }
@@ -268,6 +439,21 @@ impl SecretBuf {
     /// Creates a new unsealed `SecretBuf` taking ownership of a secret `String`.
     pub(crate) fn from_string(secret: String) -> Self {
         Self::new(secret.into_bytes())
+    }
+
+    /// Returns true if the buffer is revoked (flag set or zeroed); lock-free.
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.slot.is_revoked()
+    }
+
+    /// Returns true ONLY after physical RAM bytes have been zeroed (never flag-only).
+    pub(crate) fn is_scrubbed(&self) -> bool {
+        self.slot.is_scrubbed()
+    }
+
+    /// Physically scrubs bytes on the calling worker task.
+    pub(crate) fn scrub_now(&self) {
+        self.slot.scrub_blocking();
     }
 
     /// Synchronously zeroes the underlying bytes without waiting for any worker pool.
@@ -341,9 +527,13 @@ impl SecretBuf {
     }
 
     /// Duplicates an unsealed `SecretBuf` into a second revocable `SecretBuf` inside `staging`
-    /// so callers never copy raw bytes out of `with_unsealed_bytes` (SC6).
+    /// inheriting the SAME lock-free `MaterialRevocationScope` (U7 / SC6).
     pub(crate) fn try_duplicate_revocable(&self) -> Result<SecretBuf, SecretBufError> {
-        self.slot.with_unsealed_bytes(|b| SecretBuf::new(b.to_vec()))
+        let scope = self.slot.scope.clone();
+        self.slot.with_unsealed_bytes(|b| match scope {
+            Some(s) => SecretBuf::new_scoped(b.to_vec(), s),
+            None => SecretBuf::new(b.to_vec()),
+        })
     }
 
     /// Returns an independent observer for witnesses to check wipe status without exposing bytes.
@@ -496,9 +686,23 @@ impl RevocableView {
     }
 
     /// Duplicates an unsealed `SecretBuf` into a second revocable `SecretBuf` inside `staging`
-    /// so callers never copy raw bytes out of `with_unsealed_bytes` (SC6).
+    /// inheriting the SAME lock-free `MaterialRevocationScope` (U7 / SC6).
     pub(crate) fn try_duplicate_revocable(&self) -> Result<SecretBuf, SecretBufError> {
-        self.slot.with_unsealed_bytes(|b| SecretBuf::new(b.to_vec()))
+        let scope = self.slot.scope.clone();
+        self.slot.with_unsealed_bytes(|b| match scope {
+            Some(s) => SecretBuf::new_scoped(b.to_vec(), s),
+            None => SecretBuf::new(b.to_vec()),
+        })
+    }
+
+    /// Returns true if revoked via flag or zeroing (lock-free).
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.slot.is_revoked()
+    }
+
+    /// Returns true ONLY after physical RAM bytes have been zeroed.
+    pub(crate) fn is_scrubbed(&self) -> bool {
+        self.slot.is_scrubbed()
     }
 
     /// Returns an independent wipe observer for witness verification.
@@ -560,9 +764,14 @@ pub(crate) struct SecretWipeObserver {
 }
 
 impl SecretWipeObserver {
-    /// Returns true iff the buffer is marked zeroed and contains zero non-zero bytes.
+    /// Returns true iff the buffer has been physically scrubbed (never true for flag-only revoke, U7).
     pub(crate) fn is_wiped(&self) -> bool {
-        self.slot.is_zeroed() && !self.slot.has_any_nonzero_byte()
+        self.slot.is_scrubbed() && !self.slot.has_any_nonzero_byte()
+    }
+
+    /// Returns true if the buffer's lock-free revocation flag is set (reads already fail).
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.slot.is_revoked()
     }
 }
 
@@ -570,206 +779,127 @@ impl fmt::Debug for SecretWipeObserver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SecretWipeObserver")
             .field("wiped", &self.is_wiped())
+            .field("revoked", &self.is_revoked())
             .finish()
     }
 }
 
-/// Owner-side registry of live secrets indexed by `AttemptKey` for synchronous revocation on withdrawal.
-#[derive(Default)]
-pub(crate) struct SecretRegistry {
-    by_key: BTreeMap<AttemptKey, Vec<SecretZeroHandle>>,
-}
-
-impl SecretRegistry {
-    /// Creates an empty `SecretRegistry`.
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    /// Registers a `SecretBuf` under `key`, retaining the synchronous revocation handle
-    /// and returning the worker-facing `RevocableView` (Delta 1: `register_secret(Key, Buf) -> RevocableView`).
-    pub(crate) fn register_secret(&mut self, key: AttemptKey, buf: SecretBuf) -> RevocableView {
-        let (handle, view) = buf.into_handle_and_view();
-        self.by_key.entry(key).or_default().push(handle);
-        view
-    }
-
-    /// Synchronously zeroes and removes all secrets registered under an exact `AttemptKey`.
-    pub(crate) fn revoke_key(&mut self, key: &AttemptKey) -> usize {
-        let Some(handles) = self.by_key.remove(key) else {
-            return 0;
-        };
-        let count = handles.len();
-        for handle in handles {
-            handle.zero_transient_now();
-        }
-        count
-    }
-
-    /// Synchronously zeroes and removes all secrets registered for any attempt of `object_id`.
-    pub(crate) fn revoke_object(&mut self, object_id: &str) -> usize {
-        let keys: Vec<AttemptKey> = self
-            .by_key
-            .keys()
-            .filter(|k| k.object_id == object_id)
-            .cloned()
-            .collect();
-        let mut total = 0;
-        for key in keys {
-            total += self.revoke_key(&key);
-        }
-        total
-    }
-
-    /// Synchronously zeroes and removes every registered secret (for example on Epoch invalidation).
-    pub(crate) fn revoke_all(&mut self) -> usize {
-        let drained = std::mem::take(&mut self.by_key);
-        let mut total = 0;
-        for (_, handles) in drained {
-            total += handles.len();
-            for handle in handles {
-                handle.zero_now();
-            }
-        }
-        total
-    }
-
-    /// Returns the count of currently registered secret handles across all attempts.
-    pub(crate) fn active_count(&self) -> usize {
-        self.by_key.values().map(Vec::len).sum()
-    }
-}
-
-impl Drop for SecretRegistry {
-    fn drop(&mut self) {
-        self.revoke_all();
-    }
-}
-
-#[derive(Default)]
-struct SharedSecretRegistryInner {
-    by_key: BTreeMap<AttemptKey, Vec<SecretZeroHandle>>,
-    revoked_keys: BTreeSet<AttemptKey>,
-    revoked_objects: BTreeSet<String>,
-    all_revoked: bool,
-}
-
-/// Thread-safe synchronous secret revocation registry shared between `HostControl` and
-/// attempt workers (H-P5 / B11 / SC6).
+/// Lock-free revocable streaming RAM material unit created BEFORE the first byte (U7).
 ///
-/// Revocation units are armed at T04 before material exists; `register_secret` (put) and
-/// `revoke_*` serialize on the same short RAM mutex:
-/// - revoke first => put refuses and zeroes immediately;
-/// - put first => revoke zeroes synchronously in RAM without waiting for any queue or pool.
-#[derive(Clone, Default)]
-pub(crate) struct SharedSecretRegistry {
-    inner: Arc<Mutex<SharedSecretRegistryInner>>,
+/// Covers H2 streaming body chunks and conversion outputs uniformly:
+/// - Revoke = atomic flag flip on `scope` (zero shared lock, zero syscall on control thread).
+/// - Reads and writes fail at once once revoked.
+/// - Physical scrub runs on drop or `scrub_now()` on the owning worker task; `is_scrubbed()`
+///   becomes true ONLY after bytes are physically overwritten with zeros.
+pub(crate) struct MaterialUnit {
+    slot: Arc<SecretSlot>,
+    max_bytes: usize,
 }
 
-impl SharedSecretRegistry {
-    /// Creates an empty `SharedSecretRegistry`.
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    /// Arms a fresh revocation unit for `key` at T04 admission before material exists (H-P5).
-    pub(crate) fn arm_attempt(&self, key: &AttemptKey) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.all_revoked {
-            return;
-        }
-        guard.revoked_objects.remove(&key.object_id);
-        guard.by_key.entry(key.clone()).or_default();
-    }
-
-    /// Synchronously registers `buf` under `key`, or immediately wipes and refuses it if the
-    /// key, object, or Epoch was already revoked (H-P5).
-    pub(crate) fn register_secret(&self, key: AttemptKey, buf: SecretBuf) -> RevocableView {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.all_revoked
-            || guard.revoked_keys.contains(&key)
-            || guard.revoked_objects.contains(&key.object_id)
+impl MaterialUnit {
+    /// Allocates an empty revocable material unit bound to `scope` BEFORE the first byte.
+    pub(crate) fn new(
+        scope: MaterialRevocationScope,
+        max_bytes: usize,
+        #[cfg_attr(not(test), allow(unused_variables))] label: impl Into<String>,
+    ) -> Self {
+        #[cfg(test)]
+        super::test_points::hit_material_registration_blocking();
+        let slot = Arc::new(SecretSlot::new(Vec::new(), Some(scope)));
+        #[cfg(test)]
         {
-            buf.zero_now();
-            return buf.revocable_view();
+            let label = label.into();
+            let kind = if label.contains("chunk") || label.contains("h2") {
+                super::test_points::MaterialUnitKind::ReceivedChunk
+            } else {
+                super::test_points::MaterialUnitKind::ConversionOutput
+            };
+            super::test_points::register_live_material_unit(
+                label,
+                kind,
+                SecretWipeObserver {
+                    slot: Arc::clone(&slot),
+                },
+            );
         }
-        let (handle, view) = buf.into_handle_and_view();
-        guard.by_key.entry(key).or_default().push(handle);
-        view
+        Self { slot, max_bytes }
     }
 
-    /// Synchronously zeroes and revokes all secrets registered under an exact `AttemptKey`.
-    pub(crate) fn revoke_key(&self, key: &AttemptKey) -> usize {
-        let handles = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.revoked_keys.insert(key.clone());
-            guard.by_key.remove(key).unwrap_or_default()
-        };
-        let count = handles.len();
-        for handle in handles {
-            handle.zero_transient_now();
+    /// Appends one chunk while checking the lock-free revocation flag BEFORE and AFTER copy.
+    pub(crate) fn write_chunk(&self, chunk: &[u8]) -> Result<(), SecretBufError> {
+        if self.slot.is_revoked() {
+            self.slot.scrub_blocking();
+            return Err(SecretBufError::Zeroed);
         }
-        count
+        let mut guard = self
+            .slot
+            .bytes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.slot.is_revoked() {
+            scrub_vec(&mut guard);
+            self.slot.scrubbed.store(true, Ordering::SeqCst);
+            return Err(SecretBufError::Zeroed);
+        }
+        if guard.len().saturating_add(chunk.len()) > self.max_bytes {
+            scrub_vec(&mut guard);
+            self.slot.state.store(SLOT_ZEROED, Ordering::SeqCst);
+            self.slot.scrubbed.store(true, Ordering::SeqCst);
+            return Err(SecretBufError::Zeroed);
+        }
+        guard.extend_from_slice(chunk);
+        if !guard.is_empty() {
+            self.slot.scrubbed.store(false, Ordering::SeqCst);
+        }
+        if self.slot.is_revoked() {
+            scrub_vec(&mut guard);
+            self.slot.scrubbed.store(true, Ordering::SeqCst);
+            return Err(SecretBufError::Zeroed);
+        }
+        Ok(())
     }
 
-    /// Synchronously zeroes and revokes all secrets registered for any attempt of `object_id`,
-    /// and blocks any racing future `register_secret` for this `object_id`.
-    pub(crate) fn revoke_object(&self, object_id: &str) -> usize {
-        let handles: Vec<SecretZeroHandle> = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.revoked_objects.insert(object_id.to_owned());
-            let keys: Vec<AttemptKey> = guard
-                .by_key
-                .keys()
-                .filter(|k| k.object_id == object_id)
-                .cloned()
-                .collect();
-            let mut collected = Vec::new();
-            for key in keys {
-                guard.revoked_keys.insert(key.clone());
-                if let Some(list) = guard.by_key.remove(&key) {
-                    collected.extend(list);
-                }
-            }
-            collected
-        };
-        let count = handles.len();
-        for handle in handles {
-            handle.zero_transient_now();
-        }
-        count
+    /// Returns true if this unit is logically revoked (lock-free).
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.slot.is_revoked()
     }
 
-    /// Synchronously zeroes every registered secret and closes the registry (Epoch invalidation).
-    pub(crate) fn revoke_all(&self) -> usize {
-        let drained = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.all_revoked = true;
-            std::mem::take(&mut guard.by_key)
-        };
-        let mut total = 0;
-        for (_, handles) in drained {
-            total += handles.len();
-            for handle in handles {
-                handle.zero_now();
-            }
+    /// Returns true ONLY after physical RAM bytes have been scrubbed.
+    pub(crate) fn is_scrubbed(&self) -> bool {
+        self.slot.is_scrubbed()
+    }
+
+    /// Returns an independent observer for wipe/revocation status.
+    pub(crate) fn wipe_observer(&self) -> SecretWipeObserver {
+        SecretWipeObserver {
+            slot: Arc::clone(&self.slot),
         }
-        total
+    }
+
+    /// Physically scrubs this unit's RAM bytes on the owning worker task.
+    pub(crate) fn scrub_now(&self) {
+        self.slot.scrub_blocking();
+    }
+
+    /// Transfers this populated unit into a `SecretBuf` sharing the SAME `SecretSlot` (zero copy).
+    pub(crate) fn into_secret_buf(self) -> Result<SecretBuf, SecretBufError> {
+        if self.slot.is_revoked() {
+            self.slot.scrub_blocking();
+            return Err(SecretBufError::Zeroed);
+        }
+        let slot = Arc::clone(&self.slot);
+        // Prevent Drop from scrubbing the handed-off slot; `SecretBuf` now owns its lifecycle.
+        std::mem::forget(self);
+        Ok(SecretBuf {
+            slot,
+            disarmed: AtomicBool::new(false),
+        })
+    }
+}
+
+impl Drop for MaterialUnit {
+    fn drop(&mut self) {
+        self.slot.scrub_blocking();
     }
 }
 
@@ -902,7 +1032,7 @@ impl Drop for StagedTempDir {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host_control::AttemptId;
+    use super::super::host_control::AttemptId;
 
     #[test]
     fn secret_buf_zeroes_on_withdrawal_seal_and_drop() {
@@ -1011,12 +1141,12 @@ mod tests {
 
     #[tokio::test]
     async fn staged_temp_dir_cleaned_off_loop_via_attempt_runtime_before_attempt_exited() {
-        use crate::attempt_runtime::{AttemptRuntime, AttemptWorkResult, LaneConfig, SpawnOutcome};
-        use crate::exec_ctx::{
+        use super::super::attempt_runtime::{AttemptRuntime, AttemptWorkResult, LaneConfig, SpawnOutcome};
+        use super::super::exec_ctx::{
             AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget,
         };
-        use crate::host_control::{AttemptGrant, AttemptOp, AttemptResidue};
-        use crate::host_kernel::ExecutorOutcome;
+        use super::super::host_control::{AttemptGrant, AttemptOp, AttemptResidue};
+        use super::super::host_kernel::ExecutorOutcome;
         use crate::object_contract::HostObjectKind;
 
         let root = std::env::temp_dir().join(format!(

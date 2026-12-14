@@ -7,14 +7,16 @@
 //! zero `.await`, zero disk or network I/O, zero spawns, zero joins, and zero locks.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::{Value, json};
 
 use crate::credential_carrier::{CredentialCarrier, CredentialMountView};
-use crate::exec_ctx::{AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, OwnerBudget};
-use crate::host_kernel::{ExecutorOutcome, HostKernel, KernelAction, KernelEvent};
+use super::attempt_runtime::AttemptExitNotice;
+use super::exec_ctx::{AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, OwnerBudget};
+use super::host_kernel::{ExecutorOutcome, HostKernel, KernelAction, KernelEvent};
 use crate::object_contract::{
     FailureResidue, HostDesiredSet, HostObjectAbsenceProof, HostObjectInventory, HostObjectKind,
     HostObjectStatus, HostObjectWant, HostTransferObjectSpec, class_deadline_ms, parse_image_spec,
@@ -23,9 +25,9 @@ use crate::object_contract::{
 use crate::openshell_client::WorkerBootstrapMonitor;
 use crate::openshell_provider_delivery::StaticProviderBinding;
 use crate::persistent_volume::StorageTargetBinding;
-use crate::receipt_store::StorageEvidence;
+use super::receipt_store::{ReceiptIndexSnapshot, StorageEvidence};
 use crate::sandbox_bridge::OpenSandboxBridge;
-use crate::staging::{RevocableView, SecretBuf, SharedSecretRegistry};
+use super::staging::{MaterialRevocationScope, RevocableView, SecretBuf};
 
 /// Canonical `phase == "failed"` cause emitted by `T24` (`queued -> failed` on deadline expiry).
 ///
@@ -427,12 +429,35 @@ mod target_table {
             &mut self,
             key: &AttemptKey,
         ) -> (Option<SandboxFacts>, AttemptLoans) {
-            let Some((binding, owned)) = self.resolve_attempt_target_mut(key) else {
+            let Some(binding) = self.attempt_targets.get(&key.attempt_id).cloned() else {
                 return (None, AttemptLoans::default());
             };
-            if binding.is_sandbox_owner {
+            if binding.object_id != key.object_id {
                 return (None, AttemptLoans::default());
             }
+            if binding.is_sandbox_owner {
+                let sandbox_name = self
+                    .sandbox_state
+                    .get(&binding.target_sandbox_id)
+                    .map(|owned| owned.sandbox_name.clone())
+                    .unwrap_or_default();
+                let has_live_sandbox_named = !sandbox_name.is_empty()
+                    && self.sandbox_state.values().any(|owned| {
+                        owned.published
+                            && owned.sandbox_name == sandbox_name
+                            && !owned.stop_in_progress
+                    });
+                return (
+                    None,
+                    AttemptLoans {
+                        has_live_sandbox_named,
+                        ..AttemptLoans::default()
+                    },
+                );
+            }
+            let Some(owned) = self.sandbox_state.get_mut(&binding.target_sandbox_id) else {
+                return (None, AttemptLoans::default());
+            };
             let identity_matches = owned.published
                 && !owned.stop_in_progress
                 && owned.facts.sandbox_id == binding.target_sandbox_id
@@ -454,14 +479,33 @@ mod target_table {
             let target_id = binding.target_sandbox_id.clone();
             let needs_carrier = binding.needs_carrier;
             let facts = Some(owned.facts.clone());
-            let loans = if needs_carrier {
-                AttemptLoans {
-                    sandbox_id: Some(target_id),
-                    carrier: owned.carrier.take(),
-                    bridge: None,
-                }
+            let carrier = if needs_carrier {
+                owned.carrier.take()
             } else {
-                AttemptLoans::default()
+                None
+            };
+            let static_provider_bindings = self
+                .provider_material
+                .get(&target_id)
+                .map(|entries| entries.iter().map(|entry| entry.binding.clone()).collect())
+                .unwrap_or_default();
+            let provider_secret_views = self
+                .provider_material
+                .get(&target_id)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .map(|entry| entry.secret.revocable_view())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let loans = AttemptLoans {
+                sandbox_id: Some(target_id),
+                carrier,
+                bridge: None,
+                static_provider_bindings,
+                provider_secret_views,
+                has_live_sandbox_named: false,
             };
             (facts, loans)
         }
@@ -470,12 +514,19 @@ mod target_table {
             &mut self,
             key: &AttemptKey,
         ) -> (Option<SandboxFacts>, AttemptLoans) {
-            let Some((binding, owned)) = self.resolve_attempt_target_mut(key) else {
+            let Some(binding) = self.attempt_targets.get(&key.attempt_id).cloned() else {
                 return (None, AttemptLoans::default());
             };
-            if !binding.is_sandbox_owner
+            if binding.object_id != key.object_id
+                || !binding.is_sandbox_owner
                 || binding.op != AttemptOp::StopObject
-                || owned.facts.sandbox_id != binding.target_sandbox_id
+            {
+                return (None, AttemptLoans::default());
+            }
+            let Some(owned) = self.sandbox_state.get_mut(&binding.target_sandbox_id) else {
+                return (None, AttemptLoans::default());
+            };
+            if owned.facts.sandbox_id != binding.target_sandbox_id
                 || owned.facts.incarnation_id != binding.expected_incarnation_id
             {
                 return (None, AttemptLoans::default());
@@ -483,10 +534,20 @@ mod target_table {
             owned.stop_in_progress = true;
             let target_id = binding.target_sandbox_id.clone();
             let facts = owned.facts.clone();
+            let carrier = owned.carrier.take();
+            let bridge = owned.bridge.take();
+            let static_provider_bindings = self
+                .provider_material
+                .get(&target_id)
+                .map(|entries| entries.iter().map(|entry| entry.binding.clone()).collect())
+                .unwrap_or_default();
             let loans = AttemptLoans {
                 sandbox_id: Some(target_id),
-                carrier: owned.carrier.take(),
-                bridge: owned.bridge.take(),
+                carrier,
+                bridge,
+                static_provider_bindings,
+                provider_secret_views: Vec::new(),
+                has_live_sandbox_named: false,
             };
             (Some(facts), loans)
         }
@@ -671,21 +732,6 @@ mod target_table {
             }
         }
 
-        pub(super) fn set_sandbox_create_request_for_attempt(
-            &mut self,
-            key: &AttemptKey,
-            create_request_id: String,
-        ) -> bool {
-            let Some((binding, owned)) = self.resolve_attempt_target_mut(key) else {
-                return false;
-            };
-            if !binding.is_sandbox_owner || binding.op != AttemptOp::StartObject {
-                return false;
-            }
-            owned.original_request = create_request_id;
-            true
-        }
-
         pub(super) fn attach_standing_bootstrap(
             &mut self,
             key: &AttemptKey,
@@ -709,84 +755,23 @@ mod target_table {
             PublicationDecision::Accepted
         }
 
-        pub(super) fn take_standing_bootstrap_for_attempt(
-            &mut self,
-            key: &AttemptKey,
-        ) -> Option<WorkerBootstrapMonitor> {
-            let (binding, owned) = self.resolve_attempt_target_mut(key)?;
-            if !binding.is_sandbox_owner || binding.op != AttemptOp::StopObject {
-                return None;
-            }
-            owned.bootstrap.take()
-        }
-
-        pub(super) fn restore_standing_bootstrap_for_attempt(
-            &mut self,
-            key: &AttemptKey,
-            monitor: WorkerBootstrapMonitor,
-        ) {
-            if let Some((binding, owned)) = self.resolve_attempt_target_mut(key)
-                && binding.is_sandbox_owner
-            {
-                if let Some(prev) = owned.bootstrap.replace(monitor) {
-                    prev.discard_after_sandbox_deletion();
-                }
-            } else {
-                monitor.discard_after_sandbox_deletion();
-            }
-        }
-
-        pub(super) fn static_provider_bindings_for_attempt(
+        /// Verifies that `candidate` matches the full T04 admitted identity of `key` before
+        /// allowing any late physical evidence attachment (U4 / D05).
+        pub(super) fn matches_admitted_for_attempt(
             &self,
             key: &AttemptKey,
-        ) -> Vec<StaticProviderBinding> {
-            let Some((binding, _)) = self.resolve_attempt_target(key) else {
-                return Vec::new();
+            candidate: &SandboxFacts,
+        ) -> bool {
+            let Some((binding, owned)) = self.resolve_attempt_target(key) else {
+                return false;
             };
-            self.provider_material
-                .get(&binding.target_sandbox_id)
-                .map(|entries| entries.iter().map(|entry| entry.binding.clone()).collect())
-                .unwrap_or_default()
+            binding.is_sandbox_owner
+                && binding.op == AttemptOp::StartObject
+                && candidate.matches_admitted_identity(&owned.facts)
         }
 
-        pub(super) fn clear_static_providers_for_attempt(&mut self, key: &AttemptKey) {
-            let target_id = {
-                let Some((binding, owned)) = self.resolve_attempt_target_mut(key) else {
-                    return;
-                };
-                if !binding.is_sandbox_owner || binding.op != AttemptOp::StopObject {
-                    return;
-                }
-                owned.facts.static_provider_names.clear();
-                binding.target_sandbox_id.clone()
-            };
-            if let Some(entries) = self.provider_material.remove(&target_id) {
-                for entry in entries {
-                    entry.secret.zero_now();
-                }
-            }
-        }
-
-        pub(super) fn provider_secret_views_for_attempt(
-            &self,
-            key: &AttemptKey,
-        ) -> Vec<RevocableView> {
-            let Some((binding, _)) = self.resolve_attempt_target(key) else {
-                return Vec::new();
-            };
-            self.provider_material
-                .get(&binding.target_sandbox_id)
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .map(|entry| entry.secret.revocable_view())
-                        .collect()
-                })
-                .unwrap_or_default()
-        }
-
-        /// R1 / A05: T03 Forget retires ONLY the target record owned by `object_id`, never
-        /// treating an unrelated `object_id` as a `sandbox_id`.
+        /// U2 / U4: retires standing state (bootstrap monitor, static provider material, target row)
+        /// strictly for the target owned by `object_id` once Stop proves Absent or T18 forgets it.
         pub(super) fn retire_owned_by_object(&mut self, object_id: &str) {
             let Some(sandbox_key) = self
                 .sandbox_state
@@ -796,6 +781,8 @@ mod target_table {
             else {
                 return;
             };
+            #[cfg(test)]
+            super::test_points::hit_standing_monitor_custody_blocking();
             if let Some(owned) = self.sandbox_state.remove(&sandbox_key)
                 && let Some(monitor) = owned.bootstrap
             {
@@ -806,6 +793,106 @@ mod target_table {
                     entry.secret.zero_now();
                 }
             }
+        }
+
+        /// Discards the standing bootstrap monitor and clears static provider material for `object_id`
+        /// when Stop proves Absent (T20), while keeping the target record intact until T18 Forget (U4).
+        pub(super) fn finish_proved_stop_for_object(&mut self, object_id: &str) {
+            let Some(sandbox_key) = self
+                .sandbox_state
+                .iter()
+                .find(|(_, owned)| owned.object_id == object_id)
+                .map(|(k, _)| k.clone())
+            else {
+                return;
+            };
+            #[cfg(test)]
+            super::test_points::hit_standing_monitor_custody_blocking();
+            if let Some(owned) = self.sandbox_state.get_mut(&sandbox_key) {
+                if let Some(monitor) = owned.bootstrap.take() {
+                    monitor.discard_after_sandbox_deletion();
+                }
+                owned.facts.static_provider_names.clear();
+                owned.published = false;
+            }
+            if let Some(entries) = self.provider_material.remove(&sandbox_key) {
+                for entry in entries {
+                    entry.secret.zero_now();
+                }
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn test_standing_bootstrap_count(&self) -> usize {
+            self.sandbox_state
+                .values()
+                .filter(|owned| owned.bootstrap.is_some())
+                .count()
+        }
+
+        #[cfg(test)]
+        pub(super) fn test_has_standing_bootstrap(&self, sandbox_id: &str) -> bool {
+            self.sandbox_state
+                .get(sandbox_id)
+                .is_some_and(|owned| owned.bootstrap.is_some())
+        }
+
+        #[cfg(test)]
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn test_seed_standing_resident(
+            &mut self,
+            object_id: &str,
+            sandbox_id: &str,
+            incarnation_id: &str,
+            origin_physical_epoch: &str,
+            storage: SandboxStorageTuple,
+            monitor: Option<WorkerBootstrapMonitor>,
+            binding: Option<(StaticProviderBinding, SecretBuf)>,
+            empty_carrier_root: Option<&std::path::Path>,
+        ) {
+            let sandbox_name = crate::openshell_address::sandbox_name(incarnation_id)
+                .unwrap_or_else(|_| incarnation_id.to_owned());
+            let mut static_provider_names = Vec::new();
+            if let Some((b, secret)) = binding {
+                let _ = secret.promote_to_standing();
+                static_provider_names.push(b.provider_name.clone());
+                self.provider_material
+                    .entry(sandbox_id.to_owned())
+                    .or_default()
+                    .push(ProviderMaterialEntry { binding: b, secret });
+            }
+            let carrier = empty_carrier_root
+                .map(|root| CredentialCarrier::empty_for_test(root, sandbox_id));
+            let facts = SandboxFacts {
+                incarnation_id: incarnation_id.to_owned(),
+                sandbox_id: sandbox_id.to_owned(),
+                sandbox_binding_ref: format!("sbind:{sandbox_id}"),
+                sandbox_integration_binding_ref: format!("sibind:{sandbox_id}"),
+                origin_physical_epoch: origin_physical_epoch.to_owned(),
+                native_id: None,
+                storage,
+                credential_view: carrier.as_ref().map(CredentialCarrier::mount_view),
+                bridge_open: false,
+                static_provider_names,
+                standing_services: Vec::new(),
+                cleanup_facts: None,
+            };
+            self.sandbox_state.insert(
+                sandbox_id.to_owned(),
+                OwnedSandboxState {
+                    object_id: object_id.to_owned(),
+                    sandbox_name,
+                    original_request: String::new(),
+                    lease_id: String::new(),
+                    storage_targets: Vec::new(),
+                    published: true,
+                    facts,
+                    carrier,
+                    bridge: None,
+                    bootstrap: monitor,
+                    stop_in_progress: false,
+                },
+            );
         }
 
         pub(super) fn wipe_all_provider_material(&mut self) {
@@ -941,8 +1028,11 @@ pub(crate) enum AttemptOp {
     StopObject,
 }
 
-/// Immutable per-attempt grant passed by value into `AttemptRuntime::spawn` (D2).
-#[derive(Clone, Debug)]
+/// Immutable per-attempt grant passed by value into `AttemptRuntime::spawn` (U1 / U4).
+///
+/// Non-`Clone`, non-`Default`, non-`Deserialize`, private `_sealed` field; constructed ONLY
+/// inside `HostControl` at T04 admission.
+#[derive(Debug)]
 pub(crate) struct AttemptGrant {
     pub key: AttemptKey,
     pub kind: HostObjectKind,
@@ -953,17 +1043,22 @@ pub(crate) struct AttemptGrant {
     pub deadline_at: Instant,
     pub ctx: ExecCtx,
     pub sandbox_facts: Option<SandboxFacts>,
+    pub material_scope: MaterialRevocationScope,
+    _sealed: (),
 }
 
-/// Resources lent by `HostControl` to one registered attempt (D2, Delta 1).
+/// Complete set of admission-bound loans matched once at T04 against full identity (U4).
 ///
-/// If `AttemptRuntime::spawn` fails before registration, `Failed(AttemptLoans)` returns them
-/// synchronously so custody is never lost.
+/// If `AttemptRuntime::spawn` fails before registration, `Failed { grant, loans, reason }` returns
+/// the original unstarted grant and loans synchronously so custody is never lost.
 #[derive(Default)]
 pub(crate) struct AttemptLoans {
     pub sandbox_id: Option<String>,
     pub carrier: Option<CredentialCarrier>,
     pub bridge: Option<OpenSandboxBridge>,
+    pub static_provider_bindings: Vec<StaticProviderBinding>,
+    pub provider_secret_views: Vec<RevocableView>,
+    pub has_live_sandbox_named: bool,
 }
 
 /// Handles and late physical evidence returned by an attempt on exit (Delta 1 D2, D7, O2).
@@ -1083,19 +1178,7 @@ pub(crate) enum ControlEvent {
         sandbox_facts: Option<SandboxFacts>,
         carrier: Option<CredentialCarrier>,
     },
-    AttemptExited {
-        key: AttemptKey,
-        outcome: ExecutorOutcome,
-        returns: AttemptReturns,
-        residue: AttemptResidue,
-        proof: Option<AttemptProof>,
-    },
-    /// Synchronous loan return when `AttemptRuntime::spawn` refuses registration (Delta 1).
-    SpawnFailed {
-        key: AttemptKey,
-        loans: AttemptLoans,
-        cause: String,
-    },
+    AttemptExited(AttemptExitNotice),
     /// Standing service handoff (bridge or bootstrap monitor) before `Running` (Delta 1 D3).
     StandingServiceAdopted {
         key: AttemptKey,
@@ -1116,10 +1199,6 @@ pub(crate) enum ControlEvent {
         kind: HostObjectKind,
         detail: Value,
     },
-    /// Monotonic Epoch invalidation fault (I8, O2, O3).
-    InvalidateEpoch {
-        reason: String,
-    },
 }
 
 /// Pure commands returned by `HostControl::step(event, now)` for the imperative shell (D1, O3).
@@ -1129,13 +1208,15 @@ pub(crate) enum ControlAction {
         grant: AttemptGrant,
         loans: AttemptLoans,
     },
-    /// O3: an expired queued Stop has no worker; standing claims stay and bounded escalation starts.
+    /// O3 / U6: an expired queued Stop has no worker; Epoch is already closed before this action.
     EscalateExpiredQueuedStop {
         object_id: String,
         deadline_at: Instant,
     },
     RetireSandboxReceipts {
         object_id: String,
+        sandbox_id: String,
+        origin_physical_epoch: String,
         create_request_id: String,
         delete_request_id: String,
     },
@@ -1155,7 +1236,7 @@ struct ObjectControlMeta {
 }
 
 /// Sole control-plane owner uniting `HostKernel`, standing Sandbox facts, provider material,
-/// and the Epoch invalidation latch on the owner loop (D1 / EP1).
+/// lock-free per-object revocation flags, and the driver-owned receipt index (U1..U8).
 pub(crate) struct HostControl {
     kernel: HostKernel,
     next_attempt_id: u64,
@@ -1167,10 +1248,13 @@ pub(crate) struct HostControl {
     origin_ms: u64,
     readiness_ready: bool,
     active_cancels: BTreeMap<AttemptId, AttemptCancelHandle>,
-    secret_registry: SharedSecretRegistry,
+    object_revoked: BTreeMap<String, Arc<AtomicBool>>,
+    driver_index: Arc<ReceiptIndexSnapshot>,
     objects: BTreeMap<String, ObjectControlMeta>,
     attempt_to_object: BTreeMap<AttemptId, String>,
     untracked_census: BTreeMap<String, HostObjectStatus>,
+    #[cfg(test)]
+    last_admitted_binding_counts: BTreeMap<String, usize>,
 }
 
 impl HostControl {
@@ -1180,20 +1264,20 @@ impl HostControl {
         clock: Arc<dyn Clock>,
         epoch_cancel: EpochCancelToken,
     ) -> Self {
-        Self::with_secret_registry(
+        Self::with_receipt_index(
             configured_slots,
             clock,
             epoch_cancel,
-            SharedSecretRegistry::new(),
+            ReceiptIndexSnapshot::empty(),
         )
     }
 
-    /// Creates a `HostControl` owner bound to a shared synchronous `SharedSecretRegistry` (H-P5).
-    pub(crate) fn with_secret_registry(
+    /// Creates a `HostControl` owner initialized with the driver-owned `ReceiptIndexSnapshot` (U8).
+    pub(crate) fn with_receipt_index(
         configured_slots: usize,
         clock: Arc<dyn Clock>,
         epoch_cancel: EpochCancelToken,
-        secret_registry: SharedSecretRegistry,
+        driver_index: Arc<ReceiptIndexSnapshot>,
     ) -> Self {
         let origin_instant = clock.now();
         let origin_ms = clock.now_ms();
@@ -1208,10 +1292,46 @@ impl HostControl {
             origin_ms,
             readiness_ready: false,
             active_cancels: BTreeMap::new(),
-            secret_registry,
+            object_revoked: BTreeMap::new(),
+            driver_index,
             objects: BTreeMap::new(),
             attempt_to_object: BTreeMap::new(),
             untracked_census: BTreeMap::new(),
+            #[cfg(test)]
+            last_admitted_binding_counts: BTreeMap::new(),
+        }
+    }
+
+    /// Replaces the driver-owned immutable receipt index snapshot from the writer channel (U8).
+    /// Zero locks shared with workers or the receipt writer.
+    pub(crate) fn update_receipt_index(&mut self, snapshot: Arc<ReceiptIndexSnapshot>) {
+        if snapshot.version() >= self.driver_index.version() {
+            self.driver_index = snapshot;
+        }
+    }
+
+    /// Closes the single Epoch owner atomically (U6): closes permits, revokes all Epoch material,
+    /// records the first cause, and wakes the monitor before returning `EpochInvalidated`.
+    pub(crate) fn close_epoch(&mut self, reason: impl Into<String>) -> Vec<ControlAction> {
+        let reason = reason.into();
+        self.epoch_cancel.invalidate(reason.clone());
+        let first_reason = self.epoch_cancel.reason().unwrap_or(reason);
+        if matches!(self.epoch_health, EpochHealth::Healthy) {
+            self.epoch_health = EpochHealth::Invalidated {
+                reason: first_reason.clone(),
+            };
+            self.targets.wipe_all_provider_material();
+            vec![ControlAction::EpochInvalidated {
+                reason: first_reason,
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn revoke_object_material_flag(&mut self, object_id: &str) {
+        if let Some(flag) = self.object_revoked.get(object_id) {
+            flag.store(true, Ordering::SeqCst);
         }
     }
 
@@ -1388,6 +1508,9 @@ impl HostControl {
         now: Instant,
     ) -> PublicationDecision {
         if let Some(sbx_facts) = sandbox_facts {
+            // U4 / D05: verify full admitted identity (including incarnation_id) BEFORE any
+            // publication or late cleanup attachment; never strip identity on withdrawal.
+            let full_identity_matches = self.targets.matches_admitted_for_attempt(&key, &sbx_facts);
             let sbx_id = sbx_facts.sandbox_id.clone();
             let late_native = sbx_facts.native_id.clone();
             let late_cleanup = sbx_facts.cleanup_facts.clone();
@@ -1401,14 +1524,16 @@ impl HostControl {
                 now,
             );
             if decision != PublicationDecision::Accepted {
-                if matches!(
-                    decision,
-                    PublicationDecision::Revoked(
-                        PublicationRefusal::ObjectCancelling
-                            | PublicationRefusal::WantNotRun
-                            | PublicationRefusal::DeadlineExceeded
+                if full_identity_matches
+                    && matches!(
+                        decision,
+                        PublicationDecision::Revoked(
+                            PublicationRefusal::ObjectCancelling
+                                | PublicationRefusal::WantNotRun
+                                | PublicationRefusal::DeadlineExceeded
+                        )
                     )
-                ) && (late_native.is_some() || late_cleanup.is_some())
+                    && (late_native.is_some() || late_cleanup.is_some())
                 {
                     let _ = self.targets.attach_late_evidence(
                         &key,
@@ -1430,31 +1555,48 @@ impl HostControl {
         PublicationDecision::Accepted
     }
 
-    /// Registers a `SecretBuf` under `key` in `HostControl`'s synchronous revocation registry (D8).
-    pub(crate) fn register_secret(&mut self, key: AttemptKey, buf: SecretBuf) -> RevocableView {
-        self.secret_registry.register_secret(key, buf)
-    }
-
-    /// Convenience wrapper for `step(ControlEvent::AttemptExited { .. }, now)` (Delta 1).
-    pub(crate) fn exited(
+    /// Handles spawn failure by consuming the original unstarted `(AttemptGrant, AttemptLoans)`
+    /// returned by `AttemptRuntime::spawn` (U4 / D02: checks full `AttemptKey` before any mutation).
+    pub(crate) fn handle_spawn_failure(
         &mut self,
-        key: AttemptKey,
-        outcome: ExecutorOutcome,
-        returns: AttemptReturns,
-        residue: AttemptResidue,
-        proof: Option<AttemptProof>,
+        grant: AttemptGrant,
+        loans: AttemptLoans,
+        cause: String,
         now: Instant,
     ) -> Vec<ControlAction> {
-        self.step(
-            ControlEvent::AttemptExited {
-                key,
-                outcome,
-                returns,
-                residue,
-                proof,
+        let key = grant.key;
+        let now_ms = self.clock_ms_for(now);
+        let mut actions = Vec::new();
+        let Some(exec_id) = self.matching_kernel_exec_id(&key) else {
+            return actions;
+        };
+        self.targets.reclaim_loans(&key, loans);
+        self.targets.release_attempt(key.attempt_id);
+        if let Some(handle) = self.active_cancels.remove(&key.attempt_id) {
+            handle.close();
+        }
+        self.attempt_to_object.remove(&key.attempt_id);
+        if let Some(meta) = self.objects.get_mut(&key.object_id) {
+            meta.active_attempt = None;
+            meta.active_op = None;
+            meta.kernel_exec_id = None;
+            meta.late_release_proof = None;
+        }
+        let kernel_actions = self.kernel.decide_with_index(
+            KernelEvent::ExecutorFinished {
+                id: key.object_id,
+                attempt: exec_id,
+                outcome: ExecutorOutcome::Failed {
+                    cause,
+                    residue: FailureResidue::None,
+                    detail: Some(json!({ "neverStarted": true })),
+                },
             },
-            now,
-        )
+            now_ms,
+            &self.driver_index,
+        );
+        self.translate_kernel_actions(kernel_actions, now, &mut actions);
+        actions
     }
 
     /// Pure single-step state machine transition (`step(Event, Now) -> Actions`) (D1 / EP1).
@@ -1468,19 +1610,24 @@ impl HostControl {
                 connection_generation,
                 receipt_store_id,
             } => {
-                let kernel_actions = self.kernel.decide(
+                let kernel_actions = self.kernel.decide_with_index(
                     KernelEvent::SessionConnected {
                         physical_epoch,
                         connection_generation,
                         receipt_store_id,
                     },
                     now_ms,
+                    &self.driver_index,
                 );
                 self.translate_kernel_actions(kernel_actions, now, &mut actions);
             }
             ControlEvent::SessionDisconnected => {
                 self.readiness_ready = false;
-                let kernel_actions = self.kernel.decide(KernelEvent::SessionDisconnected, now_ms);
+                let kernel_actions = self.kernel.decide_with_index(
+                    KernelEvent::SessionDisconnected,
+                    now_ms,
+                    &self.driver_index,
+                );
                 self.translate_kernel_actions(kernel_actions, now, &mut actions);
             }
             ControlEvent::ReadinessUpdated { ready } => {
@@ -1488,29 +1635,37 @@ impl HostControl {
             }
             ControlEvent::DesiredReceived {
                 desired,
-                canonical_bytes,
+                canonical_bytes: _,
                 core_remaining_ms,
             } => {
-                // H-P1: HostKernel validates session, connection_generation, revision,
+                // H-P1 / U2: HostKernel validates session, connection_generation, revision,
                 // immutability, and wants FIRST. A refused snapshot has ZERO side effects.
                 let (kernel_actions, withdrawn_ids) = self.kernel.decide_desired_with_budgets(
                     desired,
-                    canonical_bytes,
                     &core_remaining_ms,
                     now_ms,
+                    &self.driver_index,
                 );
                 for id in withdrawn_ids {
-                    // D8: synchronous secret zeroing ONLY on kernel-accepted withdrawal.
-                    self.secret_registry.revoke_object(&id);
+                    // U7: lock-free atomic revocation flag on kernel-accepted withdrawal (zero mutex/I/O).
+                    self.revoke_object_material_flag(&id);
                 }
                 self.translate_kernel_actions(kernel_actions, now, &mut actions);
             }
             ControlEvent::ExchangeFailed => {
-                let kernel_actions = self.kernel.decide(KernelEvent::ExchangeFailed, now_ms);
+                let kernel_actions = self.kernel.decide_with_index(
+                    KernelEvent::ExchangeFailed,
+                    now_ms,
+                    &self.driver_index,
+                );
                 self.translate_kernel_actions(kernel_actions, now, &mut actions);
             }
             ControlEvent::Tick => {
-                let kernel_actions = self.kernel.decide(KernelEvent::Tick, now_ms);
+                let kernel_actions = self.kernel.decide_with_index(
+                    KernelEvent::Tick,
+                    now_ms,
+                    &self.driver_index,
+                );
                 self.translate_kernel_actions(kernel_actions, now, &mut actions);
             }
             ControlEvent::AttemptProgress {
@@ -1520,7 +1675,7 @@ impl HostControl {
                 facts,
             } => {
                 if let Some(exec_id) = self.matching_kernel_exec_id(&key) {
-                    let kernel_actions = self.kernel.decide(
+                    let kernel_actions = self.kernel.decide_with_index(
                         KernelEvent::ExecutorProgress {
                             id: key.object_id,
                             attempt: exec_id,
@@ -1529,6 +1684,7 @@ impl HostControl {
                             facts,
                         },
                         now_ms,
+                        &self.driver_index,
                     );
                     self.translate_kernel_actions(kernel_actions, now, &mut actions);
                 }
@@ -1542,16 +1698,10 @@ impl HostControl {
                 // H-P3 / Ruling (C): Running is a fact attach, NEVER a kernel transition or claim release.
                 let _ = self.attach_running_facts(key, facts, sandbox_facts, carrier, now);
             }
-            ControlEvent::AttemptExited {
-                key,
-                mut outcome,
-                returns,
-                residue: _,
-                mut proof,
-            } => {
+            ControlEvent::AttemptExited(notice) => {
+                let (key, mut outcome, returns, _residue, mut proof) = notice.into_parts();
                 // D4 / W3: fence returns, late physical evidence, and transitions by the exact
                 // active attempt key so a stale or duplicate exit cannot overwrite live state.
-                self.secret_registry.revoke_key(&key);
                 let Some(exec_id) = self.matching_kernel_exec_id(&key) else {
                     return actions;
                 };
@@ -1602,6 +1752,14 @@ impl HostControl {
                     meta.kernel_exec_id = None;
                 }
                 if !suppress_unproved_stop {
+                    // U4: when a Sandbox Stop proves Absent (verified by kernel), discard the
+                    // standing bootstrap monitor and clear static providers on the owner.
+                    let stop_proved_absent = is_sandbox
+                        && active_op == Some(AttemptOp::StopObject)
+                        && matches!(&outcome, ExecutorOutcome::Absent { proof } if self.kernel.verify_stop_absence_proof_for_id(&key.object_id, proof));
+                    if stop_proved_absent {
+                        self.targets.finish_proved_stop_for_object(&key.object_id);
+                    }
                     // Delta 1 D12: check queued expiry before freed slot can promote a queued object.
                     if self.expire_queued_deadlines(now) > 0 {
                         actions.push(ControlAction::SendExchange);
@@ -1619,13 +1777,14 @@ impl HostControl {
                             result
                         };
                         let obj_id = key.object_id.clone();
-                        let decided = self.kernel.decide(
+                        let decided = self.kernel.decide_with_index(
                             KernelEvent::ExecutorRunning {
                                 id: key.object_id,
                                 attempt: exec_id,
                                 facts,
                             },
                             now_ms,
+                            &self.driver_index,
                         );
                         let is_running = self.kernel.is_object_running(&obj_id);
                         if let Some(meta) = self.objects.get_mut(&obj_id) {
@@ -1637,46 +1796,16 @@ impl HostControl {
                         }
                         decided
                     } else {
-                        self.kernel.decide(
+                        self.kernel.decide_with_index(
                             KernelEvent::ExecutorFinished {
                                 id: key.object_id,
                                 attempt: exec_id,
                                 outcome,
                             },
                             now_ms,
+                            &self.driver_index,
                         )
                     };
-                    self.translate_kernel_actions(kernel_actions, now, &mut actions);
-                }
-            }
-            ControlEvent::SpawnFailed { key, loans, cause } => {
-                // D2 / R1: return loans synchronously via the attempt's T04 binding so custody is never lost.
-                self.targets.reclaim_loans(&key, loans);
-                self.targets.release_attempt(key.attempt_id);
-                self.secret_registry.revoke_key(&key);
-                if let Some(handle) = self.active_cancels.remove(&key.attempt_id) {
-                    handle.close();
-                }
-                self.attempt_to_object.remove(&key.attempt_id);
-                if let Some(exec_id) = self.matching_kernel_exec_id(&key) {
-                    if let Some(meta) = self.objects.get_mut(&key.object_id) {
-                        meta.active_attempt = None;
-                        meta.active_op = None;
-                        meta.kernel_exec_id = None;
-                        meta.late_release_proof = None;
-                    }
-                    let kernel_actions = self.kernel.decide(
-                        KernelEvent::ExecutorFinished {
-                            id: key.object_id,
-                            attempt: exec_id,
-                            outcome: ExecutorOutcome::Failed {
-                                cause,
-                                residue: FailureResidue::None,
-                                detail: Some(json!({ "neverStarted": true })),
-                            },
-                        },
-                        now_ms,
-                    );
                     self.translate_kernel_actions(kernel_actions, now, &mut actions);
                 }
             }
@@ -1711,7 +1840,7 @@ impl HostControl {
                     if let Some(meta) = self.objects.get_mut(&key.object_id) {
                         meta.running_attempt = None;
                     }
-                    let kernel_actions = self.kernel.decide(
+                    let kernel_actions = self.kernel.decide_with_index(
                         KernelEvent::StandingHealthLost {
                             id: key.object_id,
                             attempt: exec_id,
@@ -1720,6 +1849,7 @@ impl HostControl {
                             detail,
                         },
                         now_ms,
+                        &self.driver_index,
                     );
                     self.translate_kernel_actions(kernel_actions, now, &mut actions);
                 }
@@ -1746,38 +1876,8 @@ impl HostControl {
                     actions.push(ControlAction::SendExchange);
                 }
             }
-            ControlEvent::InvalidateEpoch { reason } => {
-                if matches!(self.epoch_health, EpochHealth::Healthy) {
-                    self.epoch_health = EpochHealth::Invalidated {
-                        reason: reason.clone(),
-                    };
-                    self.epoch_cancel.invalidate(reason.clone());
-                    self.secret_registry.revoke_all();
-                    self.targets.wipe_all_provider_material();
-                    actions.push(ControlAction::EpochInvalidated { reason });
-                }
-            }
         }
 
-        actions
-    }
-
-    /// Returns `(object_id, spec)` for every Sandbox currently in `StopQueued` (H-P6).
-    pub(crate) fn queued_sandbox_stops(&self) -> Vec<(String, Value)> {
-        self.kernel.queued_sandbox_stops()
-    }
-
-    /// Admits an already-settled Stop replay from `StopQueued` directly into `StopRunning`
-    /// without waiting for ordinary `exec:aggregate` capacity (H-P6).
-    pub(crate) fn admit_settled_stop_replay(
-        &mut self,
-        id: &str,
-        now: Instant,
-    ) -> Vec<ControlAction> {
-        let now_ms = self.clock_ms_for(now);
-        let kernel_actions = self.kernel.admit_settled_stop_replay(id, now_ms);
-        let mut actions = Vec::new();
-        self.translate_kernel_actions(kernel_actions, now, &mut actions);
         actions
     }
 
@@ -1794,9 +1894,14 @@ impl HostControl {
         out: &mut Vec<ControlAction>,
     ) {
         let now_ms = self.clock_ms_for(now);
+        #[cfg(test)]
+        let mut dispatched_this_pass: Vec<(String, HostObjectKind, AttemptOp)> = Vec::new();
         for action in kernel_actions {
             match action {
                 KernelAction::SendExchange => out.push(ControlAction::SendExchange),
+                KernelAction::SettledStopRetired { id } => {
+                    self.targets.finish_proved_stop_for_object(&id);
+                }
                 KernelAction::StartObject {
                     id,
                     kind,
@@ -1806,7 +1911,7 @@ impl HostControl {
                 } => {
                     // D1/I8 + D12: refuse new starts if Epoch is invalidated or deadline already elapsed.
                     if !self.is_epoch_healthy() {
-                        let _ = self.kernel.decide(
+                        let _ = self.kernel.decide_with_index(
                             KernelEvent::ExecutorFinished {
                                 id,
                                 attempt: kernel_exec_id,
@@ -1817,11 +1922,12 @@ impl HostControl {
                                 },
                             },
                             now_ms,
+                            &self.driver_index,
                         );
                         continue;
                     }
                     if now_ms >= deadline_ms {
-                        let _ = self.kernel.decide(
+                        let _ = self.kernel.decide_with_index(
                             KernelEvent::ExecutorFinished {
                                 id,
                                 attempt: kernel_exec_id,
@@ -1832,14 +1938,16 @@ impl HostControl {
                                 },
                             },
                             now_ms,
+                            &self.driver_index,
                         );
                         out.push(ControlAction::SendExchange);
                         continue;
                     }
                     let attempt_id = self.mint_attempt_id();
                     let key = AttemptKey::new(id.clone(), attempt_id);
-                    // H-P5: arm the synchronous revocation unit at T04 BEFORE material exists.
-                    self.secret_registry.arm_attempt(&key);
+                    let obj_revoked = Arc::new(AtomicBool::new(false));
+                    self.object_revoked
+                        .insert(id.clone(), Arc::clone(&obj_revoked));
                     let admitted_at_ms = self.kernel.object_admitted_at_ms(&id).unwrap_or(now_ms);
                     let admitted_at = self.instant_for_ms(admitted_at_ms);
                     let deadline_at = self.instant_for_ms(deadline_ms);
@@ -1853,6 +1961,11 @@ impl HostControl {
                     meta.late_release_proof = None;
                     self.attempt_to_object.insert(attempt_id, id.clone());
                     let cancel = AttemptCancelHandle::new();
+                    let material_scope = MaterialRevocationScope::from_flags(
+                        self.epoch_cancel.material_revoked_flag(),
+                        cancel.material_revoked_flag(),
+                        obj_revoked,
+                    );
                     self.active_cancels.insert(attempt_id, cancel.clone());
                     let ctx = ExecCtx::bind_deadline(
                         attempt_id,
@@ -1861,10 +1974,16 @@ impl HostControl {
                         cancel,
                         self.epoch_cancel.clone(),
                     );
-                    // R1 / H-P2: T04 creates the target record (for Sandbox) and binds `key` to its admitted target.
+                    // U4: T04 creates the immutable target record and ONE complete set of loans.
                     self.targets
                         .admit_attempt(&key, kind, AttemptOp::StartObject, &spec);
                     let (sandbox_facts, loans) = self.targets.prepare_start_loans(&key);
+                    #[cfg(test)]
+                    {
+                        self.last_admitted_binding_counts
+                            .insert(id.clone(), loans.static_provider_bindings.len());
+                        dispatched_this_pass.push((id.clone(), kind, AttemptOp::StartObject));
+                    }
                     out.push(ControlAction::SpawnAttempt {
                         grant: AttemptGrant {
                             key,
@@ -1876,6 +1995,8 @@ impl HostControl {
                             deadline_at,
                             ctx,
                             sandbox_facts,
+                            material_scope,
+                            _sealed: (),
                         },
                         loans,
                     });
@@ -1889,8 +2010,9 @@ impl HostControl {
                 } => {
                     let attempt_id = self.mint_attempt_id();
                     let key = AttemptKey::new(id.clone(), attempt_id);
-                    // H-P5: arm the synchronous revocation unit at T04 BEFORE material exists.
-                    self.secret_registry.arm_attempt(&key);
+                    let obj_revoked = Arc::new(AtomicBool::new(false));
+                    self.object_revoked
+                        .insert(id.clone(), Arc::clone(&obj_revoked));
                     let remaining_ms = deadline_ms.saturating_sub(now_ms);
                     let deadline_at = now + std::time::Duration::from_millis(remaining_ms);
                     let budget = OwnerBudget::new(remaining_ms, None, None);
@@ -1902,6 +2024,11 @@ impl HostControl {
                     meta.late_release_proof = None;
                     self.attempt_to_object.insert(attempt_id, id.clone());
                     let cancel = AttemptCancelHandle::new();
+                    let material_scope = MaterialRevocationScope::from_flags(
+                        self.epoch_cancel.material_revoked_flag(),
+                        cancel.material_revoked_flag(),
+                        obj_revoked,
+                    );
                     self.active_cancels.insert(attempt_id, cancel.clone());
                     let ctx = ExecCtx::bind_deadline(
                         attempt_id,
@@ -1913,6 +2040,12 @@ impl HostControl {
                     self.targets
                         .admit_attempt(&key, kind, AttemptOp::StopObject, &spec);
                     let (sandbox_facts, loans) = self.targets.prepare_stop_loans(&key);
+                    #[cfg(test)]
+                    {
+                        self.last_admitted_binding_counts
+                            .insert(id.clone(), loans.static_provider_bindings.len());
+                        dispatched_this_pass.push((id.clone(), kind, AttemptOp::StopObject));
+                    }
                     out.push(ControlAction::SpawnAttempt {
                         grant: AttemptGrant {
                             key,
@@ -1924,12 +2057,14 @@ impl HostControl {
                             deadline_at,
                             ctx,
                             sandbox_facts,
+                            material_scope,
+                            _sealed: (),
                         },
                         loans,
                     });
                 }
                 KernelAction::CancelAttempt { id, kind: _ } => {
-                    self.secret_registry.revoke_object(&id);
+                    self.revoke_object_material_flag(&id);
                     if let Some(meta) = self.objects.get(&id)
                         && let Some(attempt_id) = meta.active_attempt
                         && let Some(cancel) = self.active_cancels.get(&attempt_id)
@@ -1939,28 +2074,39 @@ impl HostControl {
                 }
                 KernelAction::RetireSandboxReceipts {
                     id,
+                    sandbox_id,
+                    origin_physical_epoch,
                     create_request_id,
                     delete_request_id,
                 } => {
                     self.targets.retire_owned_by_object(&id);
+                    self.object_revoked.remove(&id);
                     out.push(ControlAction::RetireSandboxReceipts {
                         object_id: id,
+                        sandbox_id,
+                        origin_physical_epoch,
                         create_request_id,
                         delete_request_id,
                     });
                 }
                 KernelAction::EndGeneration { reason } => {
-                    let invalidations = self.step(
-                        ControlEvent::InvalidateEpoch {
-                            reason: reason.to_owned(),
-                        },
-                        now,
-                    );
+                    let invalidations = self.close_epoch(reason);
                     out.extend(invalidations);
                 }
             }
         }
+        #[cfg(test)]
+        if !dispatched_this_pass.is_empty() {
+            super::test_points::record_first_pass_dispatches(&dispatched_this_pass);
+        }
         for (id, deadline_ms) in self.kernel.take_expired_queued_stop_escalations() {
+            // U6: close the single Epoch owner BEFORE emitting escalation / waking monitor,
+            // so same-batch work not yet started is refused immediately.
+            let reason = format!(
+                "queued sandbox stop for {id} exceeded release deadline without starting"
+            );
+            let invalidations = self.close_epoch(reason);
+            out.extend(invalidations);
             out.push(ControlAction::EscalateExpiredQueuedStop {
                 object_id: id,
                 deadline_at: self.instant_for_ms(deadline_ms),
@@ -2045,19 +2191,6 @@ impl HostControl {
         Some(AttemptKey::new(object_id, attempt_id))
     }
 
-    /// Records the `create_request_id` on the attempt's T04 target record behind R1 (A10).
-    pub(crate) fn set_sandbox_create_request_for_attempt(
-        &mut self,
-        key: &AttemptKey,
-        create_request_id: String,
-    ) {
-        if self.matching_kernel_exec_id(key).is_some() {
-            let _ = self
-                .targets
-                .set_sandbox_create_request_for_attempt(key, create_request_id);
-        }
-    }
-
     /// Test-only seeding helper for frozen acceptance fixture setup (09:56Z SUP-ANSWER).
     #[cfg(test)]
     pub(crate) fn set_sandbox_create_request(&mut self, sandbox_id: &str, create_request_id: String) {
@@ -2081,26 +2214,6 @@ impl HostControl {
             .attach_standing_bootstrap(key, sandbox_id, monitor)
     }
 
-    /// Takes the standing `WorkerBootstrapMonitor` during Sandbox Stop via R1 (A04).
-    pub(crate) fn take_standing_bootstrap_for_attempt(
-        &mut self,
-        key: &AttemptKey,
-    ) -> Option<WorkerBootstrapMonitor> {
-        self.matching_kernel_exec_id(key)?;
-        self.targets.take_standing_bootstrap_for_attempt(key)
-    }
-
-    /// Restores a taken `WorkerBootstrapMonitor` back to owner custody (or aborts it) when the
-    /// Stop reply channel was already closed by T22 (R4 / A04).
-    pub(crate) fn restore_standing_bootstrap_for_attempt(
-        &mut self,
-        key: &AttemptKey,
-        monitor: WorkerBootstrapMonitor,
-    ) {
-        self.targets
-            .restore_standing_bootstrap_for_attempt(key, monitor);
-    }
-
     /// Pure non-blocking inspection returning `(object_id, incarnation_id)` for any live Sandbox
     /// whose standing bridge or bootstrap monitor has exited unexpectedly (D11 T16).
     pub(crate) fn poll_standing_health_losses(&self) -> Vec<(String, String)> {
@@ -2112,39 +2225,10 @@ impl HostControl {
         self.targets.incarnation_by_sandbox_name()
     }
 
-    /// Pure snapshot of active static provider bindings for `key`'s T04 target (R1).
-    pub(crate) fn static_provider_bindings_for_attempt(
-        &self,
-        key: &AttemptKey,
-    ) -> Vec<StaticProviderBinding> {
-        if self.matching_kernel_exec_id(key).is_none() {
-            return Vec::new();
-        }
-        self.targets.static_provider_bindings_for_attempt(key)
-    }
-
     /// Test-only read-only observer of active static provider bindings (09:56Z SUP-ANSWER).
     #[cfg(test)]
     pub(crate) fn static_provider_bindings(&self, sandbox_id: &str) -> Vec<StaticProviderBinding> {
         self.targets.test_static_provider_bindings(sandbox_id)
-    }
-
-    /// Clears and zeroes all static provider material for `key`'s T04 target after proved Stop (R1 / A06).
-    pub(crate) fn clear_static_providers_for_attempt(&mut self, key: &AttemptKey) {
-        if self.matching_kernel_exec_id(key).is_some() {
-            self.targets.clear_static_providers_for_attempt(key);
-        }
-    }
-
-    /// Returns revocable views of active static provider secrets for `key`'s T04 target (R1).
-    pub(crate) fn provider_secret_views_for_attempt(
-        &self,
-        key: &AttemptKey,
-    ) -> Vec<RevocableView> {
-        if self.matching_kernel_exec_id(key).is_none() {
-            return Vec::new();
-        }
-        self.targets.provider_secret_views_for_attempt(key)
     }
 
     /// Test-only read-only observer of active static provider secret views (09:56Z SUP-ANSWER).
@@ -2153,23 +2237,60 @@ impl HostControl {
         self.targets.test_provider_secret_views(sandbox_id)
     }
 
-    /// Pure check whether `HostControl` currently owns a live Sandbox with `sandbox_name`,
-    /// scoped to an active attempt key (R1).
-    pub(crate) fn has_live_sandbox_named_for_attempt(
-        &self,
-        key: &AttemptKey,
-        sandbox_name: &str,
-    ) -> bool {
-        if self.matching_kernel_exec_id(key).is_none() {
-            return true;
-        }
-        self.targets.has_live_sandbox_named(sandbox_name)
-    }
-
     /// Test-only read-only observer of live Sandbox name presence (09:56Z SUP-ANSWER).
     #[cfg(test)]
     pub(crate) fn has_live_sandbox_named(&self, sandbox_name: &str) -> bool {
         self.targets.has_live_sandbox_named(sandbox_name)
+    }
+
+    /// Read-only observer for `test_points`: count of owned standing bootstrap monitors.
+    #[cfg(test)]
+    pub(super) fn standing_bootstrap_count_for_test(&self) -> usize {
+        self.targets.test_standing_bootstrap_count()
+    }
+
+    /// Read-only observer for `test_points`: whether `sandbox_id` holds a standing bootstrap monitor.
+    #[cfg(test)]
+    pub(super) fn has_standing_bootstrap_for_test(&self, sandbox_id: &str) -> bool {
+        self.targets.test_has_standing_bootstrap(sandbox_id)
+    }
+
+    /// Read-only observer for `test_points`: current driver-owned receipt index version.
+    #[cfg(test)]
+    pub(super) fn driver_index_version_for_test(&self) -> u64 {
+        self.driver_index.version()
+    }
+
+    /// Read-only observer for `test_points`: number of standing bindings admitted for `object_id`.
+    #[cfg(test)]
+    pub(super) fn last_admitted_binding_count_for_test(&self, object_id: &str) -> Option<usize> {
+        self.last_admitted_binding_counts.get(object_id).copied()
+    }
+
+    /// Before-scenario seed helper for `test_points` (12:07Z + 12:08Z SUP-ANSWER).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn seed_standing_resident_for_test(
+        &mut self,
+        object_id: &str,
+        sandbox_id: &str,
+        incarnation_id: &str,
+        origin_physical_epoch: &str,
+        storage: SandboxStorageTuple,
+        monitor: Option<WorkerBootstrapMonitor>,
+        binding: Option<(StaticProviderBinding, SecretBuf)>,
+        empty_carrier_root: Option<&std::path::Path>,
+    ) {
+        self.targets.test_seed_standing_resident(
+            object_id,
+            sandbox_id,
+            incarnation_id,
+            origin_physical_epoch,
+            storage,
+            monitor,
+            binding,
+            empty_carrier_root,
+        );
     }
 
     /// Pure snapshot of tracked Sandboxes from T04 target records for off-loop readiness census (O1, H-P2).
@@ -2219,7 +2340,7 @@ fn status_id_ref(status: &HostObjectStatus) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec_ctx::ManualClock;
+    use super::super::exec_ctx::ManualClock;
     use crate::object_contract::{HostDesiredObject, HostSessionRef, canonical_json_string};
 
     fn make_control() -> (HostControl, Arc<ManualClock>) {

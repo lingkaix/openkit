@@ -29,7 +29,8 @@ function listProductionRustFiles(dir) {
       entry.endsWith('.rs') &&
       !entry.endsWith('_tests.rs') &&
       entry !== 'witness_harness.rs' &&
-      entry !== 'session_test_peer.rs'
+      entry !== 'session_test_peer.rs' &&
+      entry !== 'test_points.rs'
     ) {
       out.push(full);
     }
@@ -139,18 +140,19 @@ function check(pathname, source) {
   const findings = [];
   const text = production(source);
   const aliases = imports(text);
-  const owner = file === 'host_control.rs' || file === 'host_kernel.rs';
-  const runtime = file === 'attempt_runtime.rs';
-  const epoch = file === 'epoch_coordinator.rs';
-  const context = file === 'exec_ctx.rs';
-  const receipt = file === 'guarded_mutation.rs' || file === 'receipt_store.rs';
-  const staging = file === 'staging.rs';
+  const base = file.split('/').at(-1);
+  const owner = base === 'host_control.rs' || base === 'host_kernel.rs';
+  const runtime = base === 'attempt_runtime.rs';
+  const epoch = base === 'epoch_coordinator.rs';
+  const context = base === 'exec_ctx.rs';
+  const receipt = base === 'guarded_mutation.rs' || base === 'receipt_store.rs';
+  const staging = base === 'staging.rs';
   function flag(rule, index, message) {
     findings.push({
       rule,
       file: `apps/nanohost/src/${pathname}`,
       line: text.slice(0, index).split('\n').length,
-      scope: core.has(file) ? 'l0-module' : 'legacy-module',
+      scope: core.has(base) ? 'l0-module' : 'legacy-module',
       message,
     });
   }
@@ -161,7 +163,7 @@ function check(pathname, source) {
   if (owner) {
     reject('SC1', /\basync\s+fn\b|\.\s*await\b/g, 'async work in pure control');
   }
-  if (file === 'host_control.rs') {
+  if (base === 'host_control.rs') {
     for (const m of text.matchAll(/\bstruct\s+HostControl\s*\{/g)) {
       const start = m.index + m[0].length;
       const fields = text.slice(start, closing(text, start - 1));
@@ -209,7 +211,7 @@ function check(pathname, source) {
     if (
       ownerApi.test(args) ||
       ownerBlocks.some(([a, b]) => a < fn.index && fn.index < b) ||
-      ((file === 'host_control.rs' || file === 'sandbox_worker.rs') &&
+      ((base === 'host_control.rs' || base === 'sandbox_worker.rs') &&
         /\b\w*(?:sandbox_id|sbx_id)\s*:/.test(args))
     ) {
       checkTargetArgs(fn[1], fn.index, args);
@@ -223,7 +225,7 @@ function check(pathname, source) {
     }
   }
   reject('SC2', /\bstruct\s+AttemptId\s*\(\s*pub\b/g, 'public AttemptId constructor');
-  if (file !== 'host_control.rs')
+  if (base !== 'host_control.rs')
     reject('SC2', /\bstruct\s+AttemptId\b/g, 'AttemptId belongs to host_control');
   // SC2. Keep the joined exit private even before a caller uses a new constructor.
   const isNotice = (name) =>
@@ -290,8 +292,8 @@ function check(pathname, source) {
   // SC2 follows the two dispatch points. A fact message shares step() with
   // AttemptExited, so checking the enclosing function alone is insufficient.
   const dispatch = [];
-  const kernel = file === 'host_kernel.rs';
-  const control = file === 'host_control.rs';
+  const kernel = base === 'host_kernel.rs';
+  const control = base === 'host_control.rs';
   const inArm = (i, event) =>
     dispatch.some(([kind, start, end]) => kind === event && start < i && i < end);
   const eventEnum = kernel && /\benum\s+KernelEvent\s*\{/.exec(text);
@@ -311,8 +313,9 @@ function check(pathname, source) {
       flag('SC2', i, 'AttemptExitNotice constructor outside attempt_runtime');
     const event =
       /^(?:AttemptRunning|AttemptExited|SpawnFailed|ExecutorRunning|ExecutorFinished)$/.test(name);
-    if (event && /^\s*\{/.test(after) && !/\bstruct\s*$/.test(before)) {
-      const close = closing(text, text.indexOf('{', i));
+    if (event && /^\s*[\{(]/.test(after) && !/\bstruct\s*$/.test(before)) {
+      const openIdx = text.indexOf(after.trimStart()[0], i);
+      const close = closing(text, openIdx);
       const following = text.slice(close + 1);
       const arm = /^\s*=>\s*/.exec(following);
       if (arm && !/\|\s*$/.test(before)) {
@@ -339,7 +342,8 @@ function check(pathname, source) {
       const neverStarted =
         name === 'ExecutorFinished' &&
         control &&
-        (inArm(i, 'SpawnFailed') || inside(i, ['translate_kernel_actions'])) &&
+        (inArm(i, 'SpawnFailed') ||
+          inside(i, ['translate_kernel_actions', 'handle_spawn_failure'])) &&
         /\boutcome\s*:\s*ExecutorOutcome\s*::\s*Failed\b/.test(text.slice(i, close));
       if (!neverStarted && !(control && inArm(i, 'AttemptExited')))
         flag('SC2', i, 'executor transition outside joined exit');
@@ -465,7 +469,7 @@ function check(pathname, source) {
     if (!receipt && /(?:^|::)MutationDisposition$/.test(path) && /^\s*\{/.test(after))
       flag('SC4', i, 'direct mutation disposition');
     if (
-      file !== 'host_kernel.rs' &&
+      base !== 'host_kernel.rs' &&
       name === 'DEADLINE_SANDBOX_RELEASE_MS' &&
       !/\bconst\s*$/.test(before) &&
       !/\buse\s+[^;]*$/.test(before)

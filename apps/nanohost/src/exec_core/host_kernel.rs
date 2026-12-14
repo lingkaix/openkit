@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Outcome reported by an off-loop executor when an object finishes or releases.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ExecutorOutcome {
+pub(crate) enum ExecutorOutcome {
     Succeeded {
         result: Value,
     },
@@ -38,7 +38,7 @@ pub enum ExecutorOutcome {
 
 /// Every input event fed into the pure kernel reducer.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum KernelEvent {
+pub(super) enum KernelEvent {
     SessionConnected {
         physical_epoch: String,
         connection_generation: u64,
@@ -81,7 +81,7 @@ pub enum KernelEvent {
 
 /// Side-effect commands returned by `HostKernel::decide` for the imperative shell to perform.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum KernelAction {
+pub(super) enum KernelAction {
     SendExchange,
     StartObject {
         id: String,
@@ -103,8 +103,13 @@ pub enum KernelAction {
     },
     RetireSandboxReceipts {
         id: String,
+        sandbox_id: String,
+        origin_physical_epoch: String,
         create_request_id: String,
         delete_request_id: String,
+    },
+    SettledStopRetired {
+        id: String,
     },
     #[allow(dead_code)]
     EndGeneration {
@@ -375,7 +380,7 @@ impl ManagedObject {
 
 /// Pure, in-memory NanoHost control kernel surviving across outer-session reconnects.
 #[derive(Clone, Debug)]
-pub struct HostKernel {
+pub(super) struct HostKernel {
     max_sandbox_slots: usize,
     next_admitted_order: u64,
     next_release_order: u64,
@@ -401,7 +406,7 @@ pub struct HostKernel {
 
 impl HostKernel {
     /// Creates a fresh kernel for one physical Epoch.
-    pub fn new(max_sandbox_slots: usize, now_ms: u64) -> Self {
+    pub(super) fn new(max_sandbox_slots: usize, now_ms: u64) -> Self {
         Self {
             max_sandbox_slots: max_sandbox_slots.max(1),
             next_admitted_order: 1,
@@ -427,30 +432,30 @@ impl HostKernel {
 
     /// Returns whether the kernel has at least one active or retained object.
     #[cfg(test)]
-    pub fn has_objects(&self) -> bool {
+    pub(super) fn has_objects(&self) -> bool {
         !self.objects.is_empty()
     }
 
     /// Returns whether an exchange is pending because local state changed.
-    pub fn is_dirty(&self) -> bool {
+    pub(super) fn is_dirty(&self) -> bool {
         self.dirty
     }
 
     /// Returns whether the kernel is waiting for the first Desired snapshot after connect.
     #[cfg(test)]
-    pub fn awaiting_first_desired(&self) -> bool {
+    pub(super) fn awaiting_first_desired(&self) -> bool {
         self.awaiting_first_desired
     }
 
     /// Returns the last accepted Desired revision.
     #[cfg(test)]
-    pub fn applied_revision(&self) -> u64 {
+    pub(super) fn applied_revision(&self) -> u64 {
         self.applied_revision
     }
 
     /// Single-truth publication gate query for `HostControl` (H-P1): returns
     /// `(want, is_cancelling, active_deadline_ms)` directly from kernel state.
-    pub(crate) fn object_gate_state(&self, id: &str) -> Option<(HostObjectWant, bool, Option<u64>)> {
+    pub(super) fn object_gate_state(&self, id: &str) -> Option<(HostObjectWant, bool, Option<u64>)> {
         let obj = self.objects.get(id)?;
         let (is_cancelling, deadline_ms) = match &obj.phase {
             ObjectPhaseState::Queued { deadline_ms, .. } => (false, Some(*deadline_ms)),
@@ -484,99 +489,24 @@ impl HostKernel {
     }
 
     /// Returns the kernel admission timestamp in ms for `id`.
-    pub(crate) fn object_admitted_at_ms(&self, id: &str) -> Option<u64> {
+    pub(super) fn object_admitted_at_ms(&self, id: &str) -> Option<u64> {
         self.objects.get(id).map(|obj| obj.admitted_at_ms)
     }
 
     /// Returns the object kind stored by the kernel for `id` (H-P3).
-    pub(crate) fn object_kind(&self, id: &str) -> Option<HostObjectKind> {
+    pub(super) fn object_kind(&self, id: &str) -> Option<HostObjectKind> {
         self.objects.get(id).map(|obj| obj.kind)
     }
 
     /// Drains newly-entered `StopQueuedExpired` `(id, release_deadline_ms)` escalations
     /// recorded by `HostKernel` so `HostControl` emits `ControlAction::EscalateExpiredQueuedStop`
     /// while preserving pure `HostKernel::decide` action invariants (H-P1).
-    pub(crate) fn take_expired_queued_stop_escalations(&mut self) -> Vec<(String, u64)> {
+    pub(super) fn take_expired_queued_stop_escalations(&mut self) -> Vec<(String, u64)> {
         std::mem::take(&mut self.pending_expired_queued_stops)
     }
 
-    /// Returns `(id, spec)` for every Sandbox currently waiting in `StopQueued` (H-P6).
-    pub(crate) fn queued_sandbox_stops(&self) -> Vec<(String, Value)> {
-        let mut out: Vec<(u64, String, Value)> = self
-            .objects
-            .values()
-            .filter_map(|obj| match &obj.phase {
-                ObjectPhaseState::Releasing {
-                    state: ReleasingState::StopQueued { order, .. },
-                    ..
-                } if obj.kind == HostObjectKind::Sandbox => {
-                    Some((*order, obj.id.clone(), obj.spec.clone()))
-                }
-                _ => None,
-            })
-            .collect();
-        out.sort_by_key(|(order, _, _)| *order);
-        out.into_iter().map(|(_, id, spec)| (id, spec)).collect()
-    }
-
-    /// Admits an already-settled Stop replay from `StopQueued` into `StopRunning` without
-    /// waiting for ordinary `exec:aggregate` capacity (H-P6). Per-Sandbox exclusion pools
-    /// (`obj:{id}` and `sandbox-io:{incarnation}`) are still verified before admission.
-    pub(crate) fn admit_settled_stop_replay(&mut self, id: &str, now_ms: u64) -> Vec<KernelAction> {
-        let mut actions = Vec::new();
-        let release_deadline_ms = match self.objects.get(id).map(|obj| &obj.phase) {
-            Some(ObjectPhaseState::Releasing {
-                state:
-                    ReleasingState::StopQueued {
-                        release_deadline_ms,
-                        ..
-                    },
-                ..
-            }) if now_ms < *release_deadline_ms => *release_deadline_ms,
-            _ => return actions,
-        };
-        let mut stop_pools = vec![format!("obj:{id}")];
-        if let Some(incarnation_id) = self
-            .objects
-            .get(id)
-            .and_then(|obj| obj.spec.get("incarnationId"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            stop_pools.push(format!("sandbox-io:{incarnation_id}"));
-        }
-        if stop_pools
-            .iter()
-            .any(|pool| self.pool_used(pool) >= self.pool_capacity(pool))
-        {
-            return actions;
-        }
-        let exec_id = self.allocate_exec_id(id);
-        if let Some(obj) = self.objects.get_mut(id)
-            && let ObjectPhaseState::Releasing { state, .. } = &mut obj.phase
-        {
-            for pool in stop_pools {
-                *self.pool_usage.entry(pool.clone()).or_insert(0) += 1;
-                obj.transient_pools.push(pool);
-            }
-            *state = ReleasingState::StopRunning {
-                exec_id,
-                release_deadline_ms,
-            };
-            self.dirty = true;
-            actions.push(KernelAction::StopObject {
-                id: obj.id.clone(),
-                kind: obj.kind,
-                spec: obj.spec.clone(),
-                attempt: exec_id,
-                deadline_ms: release_deadline_ms,
-            });
-        }
-        actions
-    }
-
     /// Returns the earliest pending admission or release deadline across tracked objects (H-P1).
-    pub(crate) fn next_deadline_ms(&self) -> Option<u64> {
+    pub(super) fn next_deadline_ms(&self) -> Option<u64> {
         self.objects
             .values()
             .filter_map(|obj| match &obj.phase {
@@ -596,7 +526,7 @@ impl HostKernel {
     }
 
     /// Returns true iff `id` is currently in `ObjectPhaseState::Running` (R4 T12/T16 ownership).
-    pub(crate) fn is_object_running(&self, id: &str) -> bool {
+    pub(super) fn is_object_running(&self, id: &str) -> bool {
         matches!(
             self.objects.get(id).map(|obj| &obj.phase),
             Some(ObjectPhaseState::Running { .. })
@@ -604,7 +534,7 @@ impl HostKernel {
     }
 
     /// Public entry into the single R2 release-proof validator for `id`.
-    pub(crate) fn verify_stop_absence_proof_for_id(
+    pub(super) fn verify_stop_absence_proof_for_id(
         &self,
         id: &str,
         proof: &HostObjectAbsenceProof,
@@ -614,15 +544,14 @@ impl HostKernel {
             .is_some_and(|obj| self.verify_stop_absence_proof(obj, proof))
     }
 
-    /// Applies a `DesiredReceived` snapshot with optional per-object Core remaining budgets,
-    /// returning `(actions, withdrawn_ids)` ONLY if the kernel accepts the snapshot (H-P1 / R3).
-    /// A refused snapshot returns immediately before any T24, clock, exchange, or schedule change.
-    pub(crate) fn decide_desired_with_budgets(
+    /// Applies a `DesiredReceived` snapshot with optional per-object Core remaining budgets and
+    /// driver-owned read-only receipt index (U2 / U8).
+    pub(super) fn decide_desired_with_budgets(
         &mut self,
         desired: HostDesiredSet,
-        _canonical_bytes: String,
         core_remaining_ms: &BTreeMap<String, u64>,
         now_ms: u64,
+        receipt_index: &super::receipt_store::ReceiptIndexSnapshot,
     ) -> (Vec<KernelAction>, Vec<String>) {
         if self.generation_ended {
             return (Vec::new(), Vec::new());
@@ -636,7 +565,7 @@ impl HostKernel {
         self.exchange_in_flight = false;
         self.last_review_at_ms = now_ms;
         let _ = self.expire_queued_deadlines(now_ms);
-        self.schedule(now_ms, &mut actions);
+        self.schedule(now_ms, receipt_index, &mut actions);
         if self.generation_ended {
             return (actions, withdrawn_ids);
         }
@@ -647,7 +576,7 @@ impl HostKernel {
     }
 
     /// Builds a complete bounded `HostObjectInventory` snapshot for `POST /objects/exchange`.
-    pub fn snapshot_inventory(&mut self, now_ms: u64) -> Option<HostObjectInventory> {
+    pub(super) fn snapshot_inventory(&mut self, now_ms: u64) -> Option<HostObjectInventory> {
         let session = self.session.clone()?;
         let lag_ms = now_ms.saturating_sub(self.last_review_at_ms);
         let (status, cause) = if let Some(ending) = self.ending_cause {
@@ -675,14 +604,26 @@ impl HostKernel {
     }
 
     /// Marks that an exchange request has been sent on the wire at `now_ms`.
-    pub fn note_exchange_sent(&mut self, now_ms: u64) {
+    pub(super) fn note_exchange_sent(&mut self, now_ms: u64) {
         self.exchange_in_flight = true;
         self.last_exchange_sent_ms = now_ms;
         self.dirty = false;
     }
 
     /// Pure deterministic transition step implementing rows `T01`..`T25`.
-    pub fn decide(&mut self, event: KernelEvent, now_ms: u64) -> Vec<KernelAction> {
+    #[cfg(test)]
+    pub(super) fn decide(&mut self, event: KernelEvent, now_ms: u64) -> Vec<KernelAction> {
+        let empty = super::receipt_store::ReceiptIndexSnapshot::empty();
+        self.decide_with_index(event, now_ms, &empty)
+    }
+
+    /// Pure deterministic transition step with driver-owned read-only receipt index (U2 / U8).
+    pub(super) fn decide_with_index(
+        &mut self,
+        event: KernelEvent,
+        now_ms: u64,
+        receipt_index: &super::receipt_store::ReceiptIndexSnapshot,
+    ) -> Vec<KernelAction> {
         if self.generation_ended {
             return Vec::new();
         }
@@ -746,7 +687,7 @@ impl HostKernel {
                 self.exchange_in_flight = false;
                 self.last_review_at_ms = now_ms;
                 let _ = self.expire_queued_deadlines(now_ms);
-                self.schedule(now_ms, &mut actions);
+                self.schedule(now_ms, receipt_index, &mut actions);
                 if self.generation_ended {
                     return actions;
                 }
@@ -759,7 +700,7 @@ impl HostKernel {
                 self.last_review_at_ms = now_ms;
                 // G6: T12/T14/T22/T23 deadline sweeps run exclusively on Tick.
                 self.check_deadlines(now_ms, &mut actions);
-                self.schedule(now_ms, &mut actions);
+                self.schedule(now_ms, receipt_index, &mut actions);
                 if self.connected
                     && !self.exchange_in_flight
                     && (self.dirty
@@ -817,7 +758,7 @@ impl HostKernel {
             KernelEvent::ExecutorRunning { id, attempt, facts } => {
                 self.handle_executor_running(&id, attempt, facts, now_ms, &mut actions);
                 // T08/T19 + G6: release transient executor concurrency and schedule queued work without deadline sweeps.
-                self.schedule(now_ms, &mut actions);
+                self.schedule(now_ms, receipt_index, &mut actions);
                 if self.dirty && self.connected && !self.exchange_in_flight {
                     actions.push(KernelAction::SendExchange);
                 }
@@ -829,7 +770,7 @@ impl HostKernel {
             } => {
                 self.handle_executor_finished(&id, attempt, outcome, now_ms, &mut actions);
                 // G6: schedule queued work on matched completion without running Tick-only deadline sweeps.
-                self.schedule(now_ms, &mut actions);
+                self.schedule(now_ms, receipt_index, &mut actions);
                 if self.dirty && self.connected && !self.exchange_in_flight {
                     actions.push(KernelAction::SendExchange);
                 }
@@ -939,7 +880,7 @@ impl HostKernel {
 
     /// Expires any `Queued` object (`want == Run`, `start_allowed`) whose admission deadline has
     /// elapsed (`T24`, Delta 1 D12), acquiring zero resource pools and emitting no `StartObject`.
-    pub(crate) fn expire_queued_deadlines(&mut self, now_ms: u64) -> usize {
+    pub(super) fn expire_queued_deadlines(&mut self, now_ms: u64) -> usize {
         let expired_ids: Vec<String> = self
             .objects
             .iter()
@@ -958,7 +899,7 @@ impl HostKernel {
             if let Some(obj) = self.objects.get_mut(&id) {
                 obj.phase = ObjectPhaseState::Failed {
                     attempt: exec_id,
-                    cause: crate::host_control::T24_DEADLINE_BEFORE_START_CAUSE.to_owned(),
+                    cause: super::host_control::T24_DEADLINE_BEFORE_START_CAUSE.to_owned(),
                     residue: FailureResidue::None,
                     detail: Some(serde_json::json!({ "neverStarted": true })),
                 };
@@ -1310,16 +1251,7 @@ impl HostKernel {
                         self.dirty = true;
                     }
                     HostObjectWant::Forget => {
-                        // T03: already absent from Host state; still retire retained receipts if Sandbox.
-                        if entry.kind == HostObjectKind::Sandbox
-                            && let Ok(spec) = parse_sandbox_spec(&entry.spec)
-                        {
-                            actions.push(KernelAction::RetireSandboxReceipts {
-                                id: entry.id,
-                                create_request_id: spec.create_request_id,
-                                delete_request_id: spec.delete_request_id,
-                            });
-                        }
+                        // U2: T03 has zero actions; only T18 retires receipts for known objects.
                     }
                 },
                 Some(existing) => {
@@ -1589,6 +1521,8 @@ impl HostKernel {
         {
             actions.push(KernelAction::RetireSandboxReceipts {
                 id: removed.id,
+                sandbox_id: spec.sandbox_id,
+                origin_physical_epoch: spec.origin_physical_epoch,
                 create_request_id: spec.create_request_id,
                 delete_request_id: spec.delete_request_id,
             });
@@ -2064,8 +1998,107 @@ impl HostKernel {
         }
     }
 
+    /// Resolves already-settled Stop replays directly from the driver-owned read-only receipt
+    /// index BEFORE `exec:aggregate` capacity is counted (U2 / U8). Zero workers, zero slots.
+    fn resolve_settled_stops_from_index(
+        &mut self,
+        now_ms: u64,
+        receipt_index: &super::receipt_store::ReceiptIndexSnapshot,
+        actions: &mut Vec<KernelAction>,
+    ) {
+        let Some(current_epoch) = self.session.as_ref().map(|s| s.physical_epoch.clone()) else {
+            return;
+        };
+        let mut queued_stops: Vec<(u64, String)> = self
+            .objects
+            .values()
+            .filter_map(|obj| match &obj.phase {
+                ObjectPhaseState::Releasing {
+                    state:
+                        ReleasingState::StopQueued {
+                            order,
+                            release_deadline_ms,
+                        },
+                    ..
+                } if obj.kind == HostObjectKind::Sandbox && now_ms < *release_deadline_ms => {
+                    Some((*order, obj.id.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        queued_stops.sort_by_key(|(order, _)| *order);
+        for (_, id) in queued_stops {
+            let Some(obj) = self.objects.get(&id) else {
+                continue;
+            };
+            let Ok(spec) = parse_sandbox_spec(&obj.spec) else {
+                continue;
+            };
+            if spec.origin_physical_epoch != current_epoch {
+                continue;
+            }
+            // Per-Sandbox exclusion pools must be free before concluding absence.
+            let mut stop_pools = vec![format!("obj:{id}")];
+            if !spec.incarnation_id.is_empty() {
+                stop_pools.push(format!("sandbox-io:{}", spec.incarnation_id));
+            }
+            if stop_pools
+                .iter()
+                .any(|pool| self.pool_used(pool) >= self.pool_capacity(pool))
+            {
+                continue;
+            }
+            let stop_key = super::guarded_mutation::ReceiptKey::Stop {
+                delete_request_id: spec.delete_request_id.clone(),
+                sandbox_id: spec.sandbox_id.clone(),
+                incarnation_id: spec.incarnation_id.clone(),
+            };
+            let Some((storage_ref, scope_digest, attachment_generation)) =
+                receipt_index.settled_stop_evidence(&stop_key)
+            else {
+                continue;
+            };
+            let proof = HostObjectAbsenceProof::ExactStop {
+                incarnation_id: spec.incarnation_id.clone(),
+                sandbox_id: spec.sandbox_id.clone(),
+                origin_physical_epoch: spec.origin_physical_epoch.clone(),
+                observing_physical_epoch: current_epoch.clone(),
+                writer_observation: serde_json::json!({
+                    "state": "detached",
+                    "storageRef": storage_ref,
+                    "scopeDigest": scope_digest,
+                    "attachmentGeneration": attachment_generation,
+                }),
+                resource_summary: None,
+            };
+            if !self.verify_stop_absence_proof(obj, &proof) {
+                continue;
+            }
+            self.release_standing_pools(&id, &proof);
+            let want_forget = if let Some(obj) = self.objects.get_mut(&id) {
+                obj.phase = ObjectPhaseState::Absent { proof };
+                obj.want == HostObjectWant::Forget
+            } else {
+                false
+            };
+            self.dirty = true;
+            actions.push(KernelAction::SettledStopRetired { id: id.clone() });
+            if want_forget {
+                self.forget_object(&id, actions);
+            }
+        }
+    }
+
     /// Stop-first, then FIFO scheduling with atomic all-or-nothing pool acquisition (I4, I5, I7).
-    fn schedule(&mut self, now_ms: u64, actions: &mut Vec<KernelAction>) {
+    fn schedule(
+        &mut self,
+        now_ms: u64,
+        receipt_index: &super::receipt_store::ReceiptIndexSnapshot,
+        actions: &mut Vec<KernelAction>,
+    ) {
+        // U2: decide settled Stop from the read-only receipt index BEFORE counting exec:aggregate.
+        self.resolve_settled_stops_from_index(now_ms, receipt_index, actions);
+
         let aggregate_limit = self.max_concurrent_executors();
         let mut active_executors = self.active_executor_count();
 
@@ -4235,7 +4268,7 @@ mod tests {
                 detail: Some(detail),
                 ..
             } if *attempt >= 1
-                && cause == crate::host_control::T24_DEADLINE_BEFORE_START_CAUSE
+                && cause == super::super::host_control::T24_DEADLINE_BEFORE_START_CAUSE
                 && detail.get("neverStarted").and_then(Value::as_bool) == Some(true)
         ));
         // Now img-a finishes at t=5000 (past img-c's 4100 deadline, WITHOUT an intervening Tick).
@@ -4267,7 +4300,7 @@ mod tests {
                 detail: Some(detail),
                 ..
             } if *attempt >= 1
-                && cause == crate::host_control::T24_DEADLINE_BEFORE_START_CAUSE
+                && cause == super::super::host_control::T24_DEADLINE_BEFORE_START_CAUSE
                 && detail.get("neverStarted").and_then(Value::as_bool) == Some(true)
         ));
     }
@@ -4328,7 +4361,7 @@ mod tests {
         assert!(matches!(
             inv.objects.iter().find(|s| status_id(s) == "sbx-2"),
             Some(HostObjectStatus::Failed { cause, residue: FailureResidue::None, .. })
-                if cause == crate::host_control::T24_DEADLINE_BEFORE_START_CAUSE
+                if cause == super::super::host_control::T24_DEADLINE_BEFORE_START_CAUSE
         ));
         // Now withdraw sbx-2 (want: Absent): T17 consumes the never-started proof directly -> Absent with ZERO Stop!
         let withdraw_actions = kernel.decide(
