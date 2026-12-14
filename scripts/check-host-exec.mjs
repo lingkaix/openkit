@@ -649,11 +649,160 @@ for (const [rule, file, bad, good] of samples) {
 }
 for (const rule of ['MG1', 'MG2', 'MG3', 'MG4', 'SC3', 'SC4', 'SC6'])
   if (!rules.has(rule)) throw new Error(`no samples for ${rule}`);
+// Check the live driver as well as the pure modules. Resolve local helpers and
+// unique method names across files. For ambiguous method names, use the receiver
+// type or the named ports on the session loop. Dynamic dispatch needs review.
+function checkSessionLoop(sources, fixtures) {
+  const functions = new Map();
+  const roots = [];
+  for (const [file, source] of sources) {
+    if (fixtures.has(file)) continue;
+    const text = production(source);
+    const aliases = imports(text);
+    const impls = [...text.matchAll(/\bimpl(?:\s*<[^{};]*?>)?\s+(\w+)(?:\s*<[^{};]*?>)?\s*\{/g)].map(
+      (m) => ({ type: m[1], begin: m.index, end: closing(text, m.index + m[0].length - 1) })
+    );
+    for (const m of text.matchAll(/\bfn\s+(\w+)\b[^;{}]*\{/g)) {
+      const start = m.index + m[0].length - 1;
+      const type = impls.find((i) => i.begin < start && start < i.end)?.type;
+      const name = m[1];
+      const fn = {
+        file,
+        source,
+        aliases,
+        type,
+        name,
+        start,
+        signature: m[0],
+        body: text.slice(start, closing(text, start) + 1),
+      };
+      if (!functions.has(name)) functions.set(name, []);
+      functions.get(name).push(fn);
+      if (file === 'main.rs' && (type === 'SessionControlLoop' || name === 'run_sessions'))
+        roots.push(fn);
+    }
+  }
+  const ports = {
+    control: 'HostControl',
+    attempt_runtime: 'AttemptRuntime',
+    route_projection: 'OuterRouteProjection',
+    vault: 'StandingResourceVault',
+    cancel: 'AttemptCancelHandle',
+    epoch_cancel: 'EpochCancelToken',
+  };
+  const findings = [];
+  const seen = new Set();
+  const queue = roots.map((fn) => [fn, []]);
+  for (const [fn, callers] of queue) {
+    if (seen.has(fn)) continue;
+    seen.add(fn);
+    const { file, source, aliases, start } = fn;
+    let body = fn.body;
+    // run_sessions opens the stores and constructs the session before dispatch begins.
+    if (fn.name === 'run_sessions' && body.includes('SessionControlLoop::new(')) {
+      const begin = body.indexOf('SessionControlLoop::new(');
+      body = ' '.repeat(begin) + body.slice(begin);
+    }
+    // Only deferred work leaves the loop. Eager argument evaluation and the
+    // synchronous admission code in AttemptRuntime::spawn remain in scope.
+    for (const m of body.matchAll(
+      /\b(?:spawn(?:_blocking|_epoch_blocking|_epoch_standing_task)?|dispatch_release_blocking)\s*\(/g
+    )) {
+      const from = m.index + m[0].length;
+      // An enclosing dispatch may already have hidden this nested callback.
+      if (body[from - 1] !== '(') continue;
+      const end = closing(body, from - 1);
+      const callback = /(?:async\s+(?:move\s*)?(?=\{)|(?:move\s+)?\|[^|;{}]*\|\s*)/.exec(
+        body.slice(from, end)
+      );
+      if (!callback) continue;
+      const open = from + callback.index;
+      body = body.slice(0, open) + ' '.repeat(end - open) + body.slice(end);
+    }
+    const types = new Map();
+    for (const m of fn.signature.matchAll(/\b(\w+)\s*:\s*(?:&\s*(?:mut\s+)?)?(?:\w+::)*(\w+)/g))
+      types.set(m[1], m[2]);
+    for (const m of fn.body.matchAll(/\blet\s+(?:mut\s+)?(\w+)\s*=\s*(?:\w+::)*([A-Z]\w*)::\w+\s*\(/g))
+      types.set(m[1], m[2]);
+    for (const call of body.matchAll(/(\.\s*)?((?:\w+\s*::\s*)*\w+)\s*(?:\(|!\s*[({\[])/g)) {
+      const index = call.index;
+      const receiver = call[1] ? /(\w+)\s*$/.exec(body.slice(0, index))?.[1] : undefined;
+      const parts = call[2].replace(/\s/g, '').split('::');
+      const path = [aliases.get(parts[0]) ?? parts[0], ...parts.slice(1)].join('::');
+      const name = path.split('::').at(-1);
+      const owner =
+        receiver === 'self' || parts[0] === 'Self'
+          ? fn.type
+          : call[1]
+            ? (types.get(receiver) ?? ports[receiver])
+            : path.split('::').at(-2);
+      // The coordinator is moved into run_sessions and never shared with a worker.
+      if (
+        name === 'lock' &&
+        owner === 'SharedEpochCoordinator' &&
+        file === 'main.rs' &&
+        receiver === 'coordinator' &&
+        ['run_sessions', 'run_object_exchange'].includes(fn.name) &&
+        !/\bcoordinator\s*\.\s*clone\s*\(/.test(source)
+      )
+        continue;
+      const forbidden =
+        /^(?:(?:std|tokio)::)?(?:fs::|io::(?:stderr|stdout|stdin|Write::|Read::))/.test(path) ||
+        /^(?:libc::(?:kill|waitpid|open|write|read|fsync)|(?:std::)?thread::(?:sleep|park|park_timeout)|(?:std::)?process::Command::new)$/.test(
+          path
+        ) ||
+        /^(?:lock|try_lock|blocking_lock|blocking_read|blocking_write|blocking_recv|blocking_send|block_in_place|block_on|recv_timeout|park)$/.test(
+          name
+        ) ||
+        /^(?:kill|kill_and_reap|wait_with_output|read_to_end|read_to_string|read_exact|write_all|write_fmt|sync_all|sync_data|eprint|eprintln|println|print|dbg)$/.test(
+          name
+        ) ||
+        (call[1] && /^(?:write|read|try_read|try_write|flush)$/.test(name)) ||
+        (call[1] &&
+          /^(?:wait|recv)$/.test(name) &&
+          /^\s*\)\s*(?:\?|;)/.test(body.slice(index + call[0].length))) ||
+        ((name === 'writeln' || name === 'write') &&
+          call[0].includes('!') &&
+          types.get(/^\s*(\w+)/.exec(body.slice(index + call[0].length))?.[1]) !== 'String');
+      const line = source.slice(0, start + index).split('\n').length;
+      const via = [...callers, fn.name + '@' + file + ':' + line];
+      if (forbidden) {
+        if (findings.at(-1)?.file === 'apps/nanohost/src/' + file && findings.at(-1)?.line === line)
+          continue;
+        findings.push({
+          rule: 'MG4',
+          file: 'apps/nanohost/src/' + file,
+          line,
+          scope: groupOf(file) === 'exec_core' ? 'l0-module' : 'legacy-module',
+          message: 'session loop calls ' + path + ' via ' + via.join(' -> '),
+        });
+        continue;
+      }
+      const candidates = (functions.get(name) ?? []).filter((f) =>
+        call[1] ? !!f.type : !f.type || !!owner
+      );
+      const exact = candidates.filter((f) =>
+        owner ? f.type === owner : !call[1] && f.file === file && !f.type
+      );
+      if (!call[1] && path === 'drop') continue;
+      // Unqualified collection calls are not evidence of a same-named Host method.
+      const ambiguous = call[1] && ['clear', 'remove', 'collect'].includes(name);
+      const targets = exact.length
+        ? exact
+        : !ambiguous && candidates.length === 1 && (!owner || call[1] || !candidates[0].type)
+          ? candidates
+          : [];
+      for (const target of targets) if (!seen.has(target)) queue.push([target, via]);
+    }
+  }
+  return findings;
+}
+
 function inspectTree(sources) {
   const graph = new Map(groups.map((g) => [g, new Set()]));
   const units = new Map();
   const fixtures = moduleFiles(sources, units);
-  const findings = [];
+  const findings = checkSessionLoop(sources, fixtures);
   for (const [file, source] of sources) {
     if (!fixtures.has(file)) {
       findings.push(...check(file, source, graph));
@@ -801,6 +950,79 @@ checkTreePair(
   facadeExample(160),
   (r) => r.facade.size === 160 && r.methods.size === 1
 );
+// Exercise the whole call chain. A worker may perform the same operation that
+// its caller cannot perform on the session loop.
+function loopPair(redLoop, greenLoop, helpers = {}) {
+  const tree = (body) => ({ 'main.rs': body, ...helpers });
+  checkTreePair('MG4', tree(redLoop), tree(greenLoop), () => true);
+}
+loopPair(
+  'impl SessionControlLoop { fn handle_tick(&self) { self.vault.sync_health_flags(); } }',
+  'impl SessionControlLoop { fn handle_tick(&self) { self.health.load(Ordering::Acquire); } }',
+  {
+    'epoch_runtime/standing_vault.rs':
+      'impl StandingResourceVault { fn sync_health_flags(&self) { self.inner.lock(); } }',
+  }
+);
+loopPair(
+  'async fn run_sessions() { route_projection.bind().await; }',
+  'async fn run_sessions() { spawn_epoch_standing_task("bind", async move { route_projection.bind().await; }); }',
+  {
+    'epoch_runtime/route_projection.rs':
+      'impl OuterRouteProjection { async fn bind(&self) { self.target.write().await; } }',
+  }
+);
+loopPair(
+  'impl SessionControlLoop { fn apply(&self) { self.attempt_runtime.spawn(move || {}); } }',
+  'impl SessionControlLoop { fn apply(&self) { self.active.load(Ordering::Acquire); } }',
+  {
+    'exec_core/attempt_runtime.rs':
+      'impl AttemptRuntime { fn spawn(&self, task: Task) { self.active.lock(); } }',
+  }
+);
+loopPair(
+  'async fn run_sessions() { control.step(); }',
+  'async fn run_sessions() { tx.try_send(event); }',
+  {
+    'exec_core/host_control.rs': 'impl HostControl { fn step(&self) { self.cancel.cancel(); } }',
+    'exec_core/exec_ctx.rs':
+      'impl AttemptCancelHandle { fn cancel(&self) { self.stop_children(); } fn stop_children(&self) { self.pids.lock(); } }',
+  }
+);
+for (const operation of [
+  'writeln!(std::io::stderr().lock(), "error");',
+  'log.write_all(bytes);',
+  'std::fs::read(path);',
+  'std::thread::park();',
+  'rx.blocking_recv();',
+  'unsafe { libc::kill(pid, signal); }',
+]) {
+  loopPair(
+    'async fn run_sessions() { on_result(); } fn on_result() { ' + operation + ' }',
+    'async fn run_sessions() { spawn_epoch_blocking("worker", move || { ' + operation + ' }); }'
+  );
+}
+loopPair(
+  'use std::fs as disk; async fn run_sessions() { disk::metadata(path); }',
+  'use std::fs as disk; async fn run_sessions() { let _ = "disk::metadata(path)"; }'
+);
+loopPair(
+  'async fn run_sessions() { spawn_epoch_blocking(read_label(), move || {}); } fn read_label() { log.lock(); }',
+  'async fn run_sessions() { spawn_epoch_blocking("log", move || log.lock()); }'
+);
+loopPair(
+  'async fn run_sessions() { observe().await; } async fn observe() { shared.lock().await; }',
+  'async fn run_sessions() { await_io_result().await; } async fn observe() { shared.lock().await; }'
+);
+loopPair(
+  'impl SessionControlLoop { fn tick(&self) { self.review(); } fn review(&self) { out.write_all(bytes); } }',
+  'impl SessionControlLoop { fn tick(&self) { let mut out = String::new(); write!(out, "status"); } }'
+);
+loopPair(
+  'async fn run_sessions() { logger.lock(); spawn_epoch_blocking("a", move || {}); }',
+  'async fn run_sessions() { spawn_epoch_standing_task("a", async move { spawn_epoch_blocking("b", move || logger.lock()); }); }'
+);
+
 const sampleTotal = red;
 const sources = new Map();
 walk(srcDir, sources);
