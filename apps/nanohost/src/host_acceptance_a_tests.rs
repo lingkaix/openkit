@@ -170,15 +170,22 @@ async fn running_does_not_release_claims_before_attempt_exit() {
     let (release, hold) = tokio::sync::oneshot::channel();
     let running = json!({"state":"created"});
     let spawn = s.attempt_runtime.spawn(grant, loans, move |g, _, _| async move {
-        let decision = owner.mark_running(g.key, running.clone(),
-            Some(collection_facts("native-a".into())), None, &g.ctx).await;
+        let proposal = PublicationProposal::NewSandboxFacts {
+            sandbox_id: ID.into(), facts: collection_facts("native-a".into()), carrier: None,
+        };
+        assert_eq!(owner.publish(g.key.clone(), proposal, &g.ctx).await, PublicationDecision::Accepted);
+        let decision = owner.publish(g.key, PublicationProposal::TransitionRunning {
+            facts: running.clone(),
+        }, &g.ctx).await;
         assert_eq!(decision, PublicationDecision::Accepted);
         let _ = hold.await;
         AttemptWorkResult::simple(ExecutorOutcome::Succeeded { result: running }, AttemptResidue::None)
     });
     assert!(matches!(spawn, SpawnOutcome::Registered { .. }));
-    let message = s.owner_rx.recv().await.unwrap();
-    assert!(s.handle_owner_msg(message, None, None).is_ok());
+    for _ in 0..2 {
+        let message = s.owner_rx.recv().await.unwrap();
+        assert!(s.handle_owner_msg(message, None, None).is_ok());
+    }
     assert_eq!(s.attempt_runtime.active_attempt_count(), 1);
     let now = s.clock.now();
     let actions = desired(&mut s, transfer("after-running", ID), now);
@@ -498,7 +505,7 @@ exit 0
 "#).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
     host.fixture_image_probe(program);
-    let backend = host.worker_env().image_backend;
+    let backend = host.image_backend_handle();
     let digest = format!("sha256:{}", "a".repeat(64));
     let object = crate::contract::HostDesiredObject {
         id: "probe".into(), kind: crate::contract::HostObjectKind::Image, want: Run,
@@ -531,9 +538,12 @@ async fn refuse_provider_for_wrong_sandbox_and_wipe_it() {
     facts.sandbox_binding_ref = format!("binding-{other}");
     facts.sandbox_integration_binding_ref = other.into();
     facts.storage.storage_ref = "storage-two".into();
-    s.control.step(ControlEvent::AttemptRunning {
-        key: create.key, facts: json!({"state":"created"}), sandbox_facts: Some(facts), carrier: None,
-    }, s.clock.now());
+    assert_eq!(s.control.publish(create.key.clone(), PublicationProposal::NewSandboxFacts {
+        sandbox_id: other.into(), facts, carrier: None,
+    }, s.clock.now()), PublicationDecision::Accepted);
+    assert_eq!(s.control.publish(create.key, PublicationProposal::TransitionRunning {
+        facts: json!({"state":"created"}),
+    }, s.clock.now()), PublicationDecision::Accepted);
     assert!(s.control.sandbox_facts(other).is_some());
     let mut object = transfer("import", ID);
     object.spec = json!({"operation":"import","incarnationId":ID,"sandboxId":ID,

@@ -1809,7 +1809,7 @@ use crate::exec_core::AttemptExitNotice;
 use crate::exec_core::{Clock, SystemClock};
 use crate::exec_core::{
     AttemptGrant, AttemptLoans, AttemptOp, AttemptResidue, AttemptReturns, ControlAction,
-    ControlEvent, SandboxFacts, SandboxStorageTuple,
+    ControlEvent, PublicationDecision, PublicationProposal, SandboxFacts, SandboxStorageTuple,
 };
 use crate::exec_core::ExecutorOutcome;
 use crate::release_recut_tests::{Dispatch, Observation};
@@ -1828,7 +1828,7 @@ pub(crate) fn session_with_store(host: &EpochCoordinator, receipts: SharedReceip
     let (bridge, rx) = OwnerControlBridge::channel();
     let deps = crate::workers::build_sandbox_worker_deps(&host, receipts.clone(), bridge.clone(), crate::epoch_runtime::StandingResourceVault::new());
     let mut session = SessionControlLoop::new(
-        2, bridge, rx, deps, host.worker_env(), receipts, Arc::new(SystemClock::new()),
+        2, bridge, rx, deps, crate::RootWorkerPorts::from_coordinator(host), receipts, Arc::new(SystemClock::new()),
     );
     session.control.step(ControlEvent::SessionConnected {
         physical_epoch: host.physical_epoch().to_owned(),
@@ -1911,10 +1911,16 @@ pub(crate) fn join_fixture_create(
     facts: Value, sandbox_facts: Option<SandboxFacts>,
 ) {
     let exec = session.control.kernel_exec_id_for(&key).unwrap();
-    let attached = session.control.step(ControlEvent::AttemptRunning {
-        key: key.clone(), facts, sandbox_facts, carrier: None,
-    }, session.clock.now());
-    assert!(attached.is_empty(), "facts must not schedule work");
+    if let Some(facts) = sandbox_facts {
+        let proposal = PublicationProposal::NewSandboxFacts {
+            sandbox_id: facts.sandbox_id.clone(), facts, carrier: None,
+        };
+        assert_eq!(session.control.publish(key.clone(), proposal, session.clock.now()),
+            PublicationDecision::Accepted);
+    }
+    let attached = session.control.publish(key.clone(),
+        PublicationProposal::TransitionRunning { facts }, session.clock.now());
+    assert_eq!(attached, PublicationDecision::Accepted, "facts must not schedule work");
     assert_eq!(session.control.kernel_exec_id_for(&key), Some(exec));
     assert_eq!(session.control.running_attempt_key(&key.object_id), None);
     session.control.step(crate::exec_core::ControlEvent::AttemptExited(crate::exec_core::AttemptExitNotice::for_unit_test(key.clone(), ExecutorOutcome::Succeeded { result: Value::Null },
@@ -2070,9 +2076,7 @@ fn b6_r7_cancelled_acquire_joins_blocking_import_before_executor_finished() {
             let digest = crate::durable_store::oci_manifest_digest(&archive).unwrap();
             let tar = run.join("image.tar");
             fs::write(&tar, archive).unwrap();
-            coordinator
-                .worker_env()
-                .image_store
+            coordinator.image_store_handle()
                 .admit_local_archive(&digest, fs::File::open(tar).unwrap(), 1)
                 .unwrap();
 

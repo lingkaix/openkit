@@ -321,12 +321,13 @@ impl Driver {
         let before = self.status(&id);
         assert!(matches!(before, Some(Status::Attempting { .. })));
         let exec = self.h.control_mut().kernel_exec_id_for(key).unwrap();
-        self.step(ControlEvent::AttemptRunning {
-            key: key.clone(),
+        let now = self.h.clock().now();
+        assert_eq!(self.h.control_mut().publish(key.clone(), PublicationProposal::NewSandboxFacts {
+            sandbox_id: id.clone(), facts, carrier: None,
+        }, now), PublicationDecision::Accepted);
+        assert_eq!(self.h.control_mut().publish(key.clone(), PublicationProposal::TransitionRunning {
             facts: json!({"bridgeOpen": true}),
-            sandbox_facts: Some(facts),
-            carrier: None,
-        });
+        }, now), PublicationDecision::Accepted);
         assert_eq!(self.status(&id), before, "facts alone triggered T08");
         assert_eq!(self.h.control_mut().kernel_exec_id_for(key), Some(exec));
         assert_eq!(self.h.control_mut().running_attempt_key(&id), None);

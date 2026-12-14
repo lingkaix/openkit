@@ -91,7 +91,7 @@ async fn write_credential_slot_secret_seals_at_delivery_and_cleans_staged_dirs_o
     let view = secret.revocable_view();
     let outcome = runtime.spawn(
         grant,
-        Default::default(),
+        crate::exec_core::test_points::empty_loans_for_test(),
         move |_grant, _loans, handle| async move {
             let tickets = write_credential_slot_secret(
                 &paths,

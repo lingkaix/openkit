@@ -191,16 +191,20 @@ async fn first_absent_does_not_invent_a_fence() {
     assert_ne!(obj["proof"]["kind"], "epoch_replacement", "no fence supplied: {obj}");
 }
 
-async fn stop_with_observation(tag: &str, observation: Value) {
+async fn stop_with_observation(tag: &str, expected: &str, observation: Value) {
     let (_root, _host, mut s) = setup(tag);
     resident(&mut s, "native-a".into());
     let grant = stop(&mut s);
     let spec = crate::contract::parse_sandbox_spec(&grant.spec).unwrap();
-    let proof = crate::epoch_runtime::StopContainers::mint_exact_stop_proof(
+    let refusal = crate::epoch_runtime::StopContainers::mint_exact_stop_proof(
         &spec, EPOCH, observation, None,
-    ).expect("pass the original observation through the Stop verifier");
-    let spawn = s.attempt_runtime.spawn(grant, Default::default(), |_, _, _| async move {
-        AttemptWorkResult::simple(ExecutorOutcome::Absent { proof }, AttemptResidue::None)
+    ).expect_err("invalid writer observation minted an ExactStop proof");
+    assert_eq!(refusal, expected);
+    let loans = crate::exec_core::test_points::empty_loans_for_test();
+    let spawn = s.attempt_runtime.spawn(grant, loans, move |_, _, _| async move {
+        AttemptWorkResult::simple(ExecutorOutcome::Unknown {
+            what: refusal.into(), inspection: "required".into(), detail: None,
+        }, AttemptResidue::Unknown)
     });
     assert!(matches!(spawn, SpawnOutcome::Registered { .. }));
     let notice = s.attempt_done_rx.recv().await.unwrap();
@@ -216,7 +220,7 @@ async fn stop_with_observation(tag: &str, observation: Value) {
 
 #[tokio::test]
 async fn t20_requires_generation() {
-    stop_with_observation("writer-gen", json!({
+    stop_with_observation("writer-gen", "exact_stop_attachment_generation_missing_or_mismatch", json!({
         "state":"detached", "storageRef":"storage-one",
         "scopeDigest":format!("sha256:{}", "b".repeat(64))
     })).await;
@@ -224,7 +228,7 @@ async fn t20_requires_generation() {
 
 #[tokio::test]
 async fn t20_requires_detached_writer() {
-    stop_with_observation("writer-state", json!({
+    stop_with_observation("writer-state", "exact_stop_writer_not_detached", json!({
         "state":"attached", "storageRef":"storage-one", "attachmentGeneration":1,
         "scopeDigest":format!("sha256:{}", "b".repeat(64))
     })).await;
@@ -238,11 +242,18 @@ async fn queued_mark_running_preserves_native_for_cleanup() {
     let (grant, loans) = admit(&mut s, sandbox(ID, Run));
     let owner = s.owner_bridge.clone();
     let spawn = s.attempt_runtime.spawn(grant, loans, move |g, _, _| async move {
-        let _ = owner.mark_running(g.key, json!({"state":"open"}),
-            Some(collection_facts("late-a".into())), None, &g.ctx).await;
-        AttemptWorkResult::simple(ExecutorOutcome::Unknown {
+        let facts = collection_facts("late-a".into());
+        let decision = owner.publish(g.key, PublicationProposal::TransitionRunning {
+            facts: json!({"state":"open"}),
+        }, &g.ctx).await;
+        assert!(matches!(decision, PublicationDecision::Revoked(_)));
+        let mut result = AttemptWorkResult::simple(ExecutorOutcome::Unknown {
             what: "cancelled".into(), inspection: "required".into(), detail: None,
-        }, AttemptResidue::Unknown)
+        }, AttemptResidue::Unknown);
+        // The worker returns late native identity at join after publication is refused.
+        result.returns.sandbox_id = Some(facts.sandbox_id);
+        result.returns.late_native_id = facts.native_id;
+        result
     });
     assert!(matches!(spawn, SpawnOutcome::Registered { .. }));
     let pending = s.owner_rx.recv().await.unwrap();
@@ -380,9 +391,9 @@ async fn t12_before_join_cannot_disable_t16() {
     }, s.clock.now()), PublicationDecision::Accepted);
     assert_eq!(s.control.attach_standing_bootstrap(&key, ID, s.sandbox_deps.vault.store_bootstrap(monitor), s.clock.now()),
         PublicationDecision::Accepted);
-    s.control.step(ControlEvent::AttemptRunning {
-        key, facts: facts.clone(), sandbox_facts: None, carrier: None,
-    }, s.clock.now());
+    assert_eq!(s.control.publish(key, PublicationProposal::TransitionRunning {
+        facts: facts.clone(),
+    }, s.clock.now()), PublicationDecision::Accepted);
     assert!(s.control.poll_standing_health_losses().is_empty());
     let spawn = s.attempt_runtime.spawn(grant, loans, move |_, _, _| async move {
         AttemptWorkResult::simple(ExecutorOutcome::Succeeded { result: facts }, AttemptResidue::None)
@@ -440,7 +451,7 @@ async fn accepted_late_proof_reaches_join() {
         &spec, EPOCH, writer, None,
     ).unwrap();
     let owner = s.owner_bridge.clone();
-    let spawn = s.attempt_runtime.spawn(grant, Default::default(), move |g, _, _| async move {
+    let spawn = s.attempt_runtime.spawn(grant, crate::exec_core::test_points::empty_loans_for_test(), move |g, _, _| async move {
         let accepted = owner.publish_late_evidence(g.key, ID.into(), None, None, Some(proof)).await;
         assert_eq!(accepted, PublicationDecision::Accepted);
         AttemptWorkResult::simple(ExecutorOutcome::Unknown {
