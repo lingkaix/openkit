@@ -996,7 +996,7 @@ pub enum ControlAction {
     },
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct ObjectControlMeta {
     active_attempt: Option<AttemptId>,
     active_op: Option<AttemptOp>,
@@ -1447,7 +1447,7 @@ impl HostControl {
                 }
             }
             ControlEvent::AttemptExited(notice) => {
-                let (key, mut outcome, returns, _residue, mut proof) = notice.into_parts();
+                let (key, mut outcome, returns, _residue, proof) = notice.into_parts();
                 // D4 / W3: fence returns, late physical evidence, and transitions by the exact
                 // active attempt key so a stale or duplicate exit cannot overwrite live state.
                 let Some(exec_id) = self.matching_kernel_exec_id(&key) else {

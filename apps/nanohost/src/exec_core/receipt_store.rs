@@ -2040,7 +2040,7 @@ impl SharedReceiptStore {
         let _ = super::exec_ctx::spawn_epoch_thread("nanohost-receipt-writer", move || {
             let mut driver_subs: Vec<tokio::sync::mpsc::UnboundedSender<Arc<ReceiptIndexSnapshot>>> =
                 Vec::new();
-            let mut live_owners: HashMap<String, u64> = HashMap::new();
+            let mut live_owners: BTreeMap<String, u64> = BTreeMap::new();
             let mut next_owner_id: u64 = 1;
             let publish_snapshot = |current: &mut ReceiptIndexSnapshot,
                                     watch_tx: &tokio::sync::watch::Sender<Arc<ReceiptIndexSnapshot>>,
