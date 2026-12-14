@@ -2512,16 +2512,43 @@ fn bounded_outcome_handles_32_max_escaped_targets_across_created_and_detached_fa
 /// An exact forget must not remove any of the other 128 unacknowledged receipts.
 #[test]
 fn exact_recovery_and_forget_reach_only_the_129th_retained_receipt() {
-    check_retained_receipts(false);
+    check_retained_receipts(Recovery::SameEpoch);
 }
 
 /// A successor can read the retained result, but cannot infer local absence from it.
 #[test]
 fn successor_epoch_forget_keeps_all_129_retained_receipts() {
-    check_retained_receipts(true);
+    check_retained_receipts(Recovery::Successor);
 }
 
-fn check_retained_receipts(successor_epoch: bool) {
+/// After Core reconciles the old object, the next full snapshot needs both slots.
+#[test]
+fn successor_omission_returns_the_prior_slot_and_volume() {
+    check_retained_receipts(Recovery::Reconciled);
+}
+
+enum Recovery {
+    SameEpoch,
+    Successor,
+    Reconciled,
+}
+
+fn retained_command(attempt: u64, volume: u64) -> (String, Value) {
+    // D6 requires an admitted request, so let the layout check refuse the operation.
+    let mut input = create_input(
+        attempt,
+        layout_refused_storage(&format!("storage-bulk-{volume}")),
+    );
+    let id = format!("sbxi_00000000-0000-7000-8000-{attempt:012}");
+    for field in ["incarnationId", "sandboxId", "backendSessionId"] {
+        input[field] = json!(id);
+    }
+    command(&input)
+}
+
+fn check_retained_receipts(recovery: Recovery) {
+    let successor_epoch = !matches!(recovery, Recovery::SameEpoch);
+    let reconcile = matches!(recovery, Recovery::Reconciled);
     witness(move || {
         Box::pin(async move {
             let root = WitnessRoot::new("retained");
@@ -2533,16 +2560,7 @@ fn check_retained_receipts(successor_epoch: bool) {
             let mut qs = Vec::new();
             let mut object = Value::Null;
             for attempt in 1..=129 {
-                let mut input = create_input(
-                    attempt,
-                    // D6: a retained record needs an admitted request, not a policy refusal.
-                    layout_refused_storage(&format!("storage-bulk-{attempt}")),
-                );
-                let id = format!("sbxi_00000000-0000-7000-8000-{attempt:012}");
-                for field in ["incarnationId", "sandboxId", "backendSessionId"] {
-                    input[field] = json!(id);
-                }
-                let (q, body) = command(&input);
+                let (q, body) = retained_command(attempt, attempt);
                 object = sandbox_object(body, EPOCH);
                 let mut runtime = session_with_store(&coordinator, store.clone());
                 let outcome = execute(&mut runtime, &object, false).await;
@@ -2575,10 +2593,20 @@ fn check_retained_receipts(successor_epoch: bool) {
                 coordinator.fixture_empty_stop_daemon(&second);
                 Some(gateway)
             };
+            // One replacement reuses the exact storage reference held by object 129.
+            let replacements = [(130, 130), (131, 129)].map(|(attempt, volume)| {
+                sandbox_object(retained_command(attempt, volume).1, coordinator.physical_epoch())
+            });
+            let send_replacements = shared(false);
             let mut peer = CorePeer::start({
+                let send_replacements = send_replacements.clone();
                 let id = id.clone();
+                let replacements = replacements.clone();
                 let mut revision = 1;
                 move |s, _| {
+                    if *send_replacements.lock().unwrap() {
+                        return exchange(s, 3, &replacements);
+                    }
                     if settled(s, &id).is_some() {
                         object["want"] = json!("forget");
                         revision = 2;
@@ -2623,6 +2651,27 @@ fn check_retained_receipts(successor_epoch: bool) {
                     receipts.join(format!("{q}.json")).is_file(),
                     "an un-ACKed receipt was deleted"
                 );
+            }
+            if reconcile || !successor_epoch {
+                *send_replacements.lock().unwrap() = true;
+                // Each layout refusal occurs after admission and produces a distinct receipt.
+                let inventory = drive(&mut host, &mut peer, |s| {
+                    s.body["appliedRevision"] == 3
+                        && replacements.iter().all(|next| {
+                            settled(s, next["id"].as_str().unwrap()).is_some()
+                        })
+                })
+                .await;
+                assert!(status(&inventory, &id).is_none(), "prior object still held");
+                for next in &replacements {
+                    let entry = status(&inventory, next["id"].as_str().unwrap()).unwrap();
+                    let q = next["spec"]["createRequestId"].as_str().unwrap();
+                    assert_eq!(entry["phase"], "failed");
+                    assert_eq!(entry["cause"], "effect_failed");
+                    assert_eq!(entry["detail"]["createRequestId"], q);
+                    assert_eq!(entry["detail"]["storageEvidence"]["kind"], "not_touched");
+                    assert!(receipts.join(format!("{q}.json")).is_file());
+                }
             }
             host.kill();
         })
