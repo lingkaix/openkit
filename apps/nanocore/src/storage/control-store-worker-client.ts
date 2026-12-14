@@ -292,7 +292,7 @@ import type {
 import type { CoreWriteClientPort } from './core-write-ports.js';
 import type { BoundedSnapshotReader, NanoHostCaptureGateInput } from './core-write-reads.js';
 import type { CoreHostPlacementRule } from './core-write-tenure.js';
-import { deadlineFromTimeoutMs, hasRemainingTime, nowMonotonicMs } from './core-write-time.js';
+import { deadlineFromTimeoutMs } from './core-write-time.js';
 import type {
   ControlProvenanceInput,
   ControlSqlStatement,
@@ -3237,10 +3237,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     options = freezeEntry(options);
     command = freezeEntry(command);
     recovery = freezeEntry(recovery);
-    if (options?.signal?.aborted)
-      throw new ControlStoreWorkerError('precondition', 'not-committed');
-    if (options?.deadline && !hasRemainingTime(options.deadline, nowMonotonicMs()))
-      throw new ControlStoreWorkerError('busy', 'not-committed');
+    this.entry.assertAdmitted(options);
     const snapshot = structuredClone(command);
     if (snapshot.migrateServerOwner)
       throw new ControlStoreWorkerError('precondition', 'not-committed');
@@ -6816,10 +6813,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<'native' | 'capture-worker'> {
     options = freezeEntry(options);
     input = freezeEntry(input);
-    if (options?.signal?.aborted)
-      throw new ControlStoreWorkerError('precondition', 'not-committed');
-    if (options?.deadline && !hasRemainingTime(options.deadline, nowMonotonicMs()))
-      throw new ControlStoreWorkerError('busy', 'not-committed');
+    this.entry.assertAdmitted(options);
     const { command } = recovery.binding;
     const hold = this.entry.activeDatabaseHold(command.database);
     if (
@@ -7215,10 +7209,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     return this.runOperation(
       async () => {
         if (!db.sqlite.open) throw new ControlStoreWorkerError('precondition', 'not-committed');
-        if (options?.signal?.aborted)
-          throw new ControlStoreWorkerError('precondition', 'not-committed');
-        if (options?.deadline && !hasRemainingTime(options.deadline, nowMonotonicMs()))
-          throw new ControlStoreWorkerError('busy', 'not-committed');
+        this.entry.assertAdmitted(options);
         const { now, ...facts } = record as typeof record & { readonly now?: () => string };
         // Original public record helpers ignore additional row fields on replay; the private wire stays closed.
         const recordSchema = ControlVaultInputSchema.options.find(
@@ -7427,10 +7418,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<ControlAppResult> {
     options = freezeEntry(options);
     input = freezeEntry(input);
-    if (options?.signal?.aborted)
-      throw new ControlStoreWorkerError('precondition', 'not-committed');
-    if (options?.deadline && !hasRemainingTime(options.deadline, nowMonotonicMs()))
-      throw new ControlStoreWorkerError('busy', 'not-committed');
+    this.entry.assertAdmitted(options);
     const opening = this.openings.get(database);
     try {
       return await this.runOperation(
@@ -9480,10 +9468,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       throw error;
     }
     const input = this.entry.copyPublicInput(database, rawInput);
-    if (options?.signal?.aborted)
-      throw new ControlStoreWorkerError('precondition', 'not-committed');
-    if (options?.deadline && !hasRemainingTime(options.deadline, nowMonotonicMs()))
-      throw new ControlStoreWorkerError('busy', 'not-committed');
+    this.entry.assertAdmitted(options);
     if (
       input.kind === 'read-original-stop-workspace' ||
       input.kind === 'read-original-create-workspace'
@@ -10884,12 +10869,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     callOptions?: CoreWriteCallOptions
   ): Promise<void> {
     callOptions = freezeCallOptions(callOptions);
-    if (callOptions?.signal?.aborted) {
-      throw new ControlStoreWorkerError('precondition', 'not-committed');
-    }
-    if (callOptions?.deadline && !hasRemainingTime(callOptions.deadline, nowMonotonicMs())) {
-      throw new ControlStoreWorkerError('busy', 'not-committed');
-    }
+    this.entry.assertAdmitted(callOptions);
     this.assertFrozenCall({ operation: 'close', database }, recovery);
     const opening = this.openings.get(database);
     if (retiredWorkspacePath) {
@@ -10904,58 +10884,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         throw new ControlStoreWorkerError('busy', 'not-committed');
       return opening.retirement.promise;
     }
-    const assertPreCommitLive = () => {
-      if (callOptions?.signal?.aborted) {
-        throw new ControlStoreWorkerError('precondition', 'not-committed');
-      }
-      if (callOptions?.deadline && !hasRemainingTime(callOptions.deadline, nowMonotonicMs())) {
-        throw new ControlStoreWorkerError('busy', 'not-committed');
-      }
-    };
-    const awaitPreCommit = async <T>(work: Promise<T>): Promise<T> => {
-      assertPreCommitLive();
-      if (!callOptions?.signal && !callOptions?.deadline) return work;
-      return await new Promise<T>((resolvePromise, rejectPromise) => {
-        let settled = false;
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        let onAbort: (() => void) | undefined;
-        const cleanup = () => {
-          if (timer !== undefined) {
-            clearTimeout(timer);
-            timer = undefined;
-          }
-          if (onAbort && callOptions?.signal) {
-            callOptions.signal.removeEventListener('abort', onAbort);
-            onAbort = undefined;
-          }
-        };
-        const doneResolve = (val: T) => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          resolvePromise(val);
-        };
-        const doneReject = (err: unknown) => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          rejectPromise(err);
-        };
-        if (callOptions?.signal) {
-          onAbort = () => doneReject(new ControlStoreWorkerError('precondition', 'not-committed'));
-          callOptions.signal.addEventListener('abort', onAbort, { once: true });
-        }
-        if (callOptions?.deadline) {
-          const waitMs = Math.max(0, Math.ceil(callOptions.deadline.deadlineMs - nowMonotonicMs()));
-          timer = setTimeout(
-            () => doneReject(new ControlStoreWorkerError('busy', 'not-committed')),
-            waitMs
-          );
-          timer.unref?.();
-        }
-        work.then(doneResolve, doneReject);
-      });
-    };
+    const assertPreCommitLive = () => this.entry.assertAdmitted(callOptions);
+    const awaitPreCommit = <T>(work: Promise<T>): Promise<T> =>
+      this.entry.awaitSupervised(work, callOptions);
     this.invalidateSchemaHandoff(opening);
     if (opening) opening.closing = true;
     const pending = (async () => {
@@ -11135,8 +11066,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     options?: CoreWriteCallOptions
   ): Promise<() => void> | null {
     options = freezeEntry(options);
-    if (options?.signal?.aborted) return null;
-    if (options?.deadline && !hasRemainingTime(options.deadline, nowMonotonicMs())) return null;
+    if (!this.entry.isAdmitted(options)) return null;
     const root = this.openings.get(database);
     const parent = root?.command;
     const owner = parent?.productOwner;
