@@ -2585,6 +2585,14 @@ function withinWorkerByteLimits(request: ControlWorkerRequest): boolean {
       }
       return bytes(request.input) <= max;
     }
+    case 'journal': {
+      if (request.input.kind === 'aep-snapshot-record') {
+        // AEP build packages can exceed payloadBytes while remaining bounded by pendingBytes.
+        const { environmentPackage: _environmentPackage, ...metadata } = request.input;
+        return bytes(metadata) <= max;
+      }
+      return bytes(request.input) <= max;
+    }
     case 'server-work-owner': {
       if (request.mutation.kind === 'stage') {
         const { payload, ...metadata } = request.mutation;

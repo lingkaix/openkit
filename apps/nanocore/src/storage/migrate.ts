@@ -48,7 +48,7 @@ type SetupDb = {
 
 const NATIVE_LEDGER_TABLE = '__drizzle_migrations';
 const shippedLedgerCache = new Map<
-  NativeMigrationScope,
+  string,
   {
     readonly folder: string;
     readonly journal: ReturnType<typeof readJournal>;
@@ -60,7 +60,8 @@ const shippedLedgerCache = new Map<
 >();
 
 function readShippedNativeLedgerMetadata(scope: NativeMigrationScope) {
-  const cached = shippedLedgerCache.get(scope);
+  const key = `${scope}\0${process.cwd()}`;
+  const cached = shippedLedgerCache.get(key);
   if (cached) return cached;
   const folder = findMigrationsFolder(scope);
   const journal = readJournal(folder);
@@ -73,7 +74,7 @@ function readShippedNativeLedgerMetadata(scope: NativeMigrationScope) {
     baselineTag: baseline?.tag,
     baselineHash: baseline ? readMigrationFiles({ migrationsFolder: folder })[0]?.hash : undefined,
   };
-  shippedLedgerCache.set(scope, entry);
+  shippedLedgerCache.set(key, entry);
   return entry;
 }
 /**
