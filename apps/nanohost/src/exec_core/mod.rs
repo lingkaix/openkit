@@ -18,7 +18,53 @@ mod staging;
 pub(crate) mod test_points;
 
 // --- Kernel outcome vocabulary (HostKernel / KernelEvent / KernelAction stay sealed) ---
-pub(crate) use kernel::{ExecutorOutcome, T24_DEADLINE_BEFORE_START_CAUSE};
+pub(crate) use kernel::{ExactStopProof, ExecutorOutcome, StopVerifierMintKey};
+#[allow(unused_imports)]
+pub(crate) use kernel::T24_DEADLINE_BEFORE_START_CAUSE;
+
+/// Hands one non-forgeable `StopVerifierMintKey` from `exec_core` to `epoch_runtime::stop_verifier` (U3 / U10 R5).
+pub(crate) const fn init_stop_verifier_key() -> StopVerifierMintKey {
+    StopVerifierMintKey::new()
+}
+
+/// Mints an `ExactStopProof` inside `exec_core` ONLY from a verified `SettledReceiptEvidence::StopDeleted`
+/// matching the Sandbox spec and current physical Epoch (U3).
+pub(crate) fn exact_stop_proof_from_settled(
+    spec: &crate::contract::HostSandboxObjectSpec,
+    observing_physical_epoch: &str,
+    evidence: &SettledReceiptEvidence,
+) -> Result<ExactStopProof, &'static str> {
+    let SettledReceiptEvidence::StopDeleted {
+        storage_ref,
+        scope_digest,
+        attachment_generation,
+        ..
+    } = evidence
+    else {
+        return Err("sandbox_stop_receipt_kind_mismatch");
+    };
+    if spec.origin_physical_epoch != observing_physical_epoch
+        || storage_ref != &spec.storage.storage_ref
+        || scope_digest != &spec.storage.scope_digest
+        || *attachment_generation != spec.storage.attachment_generation
+    {
+        return Err("sandbox_stop_receipt_target_mismatch");
+    }
+    let proof = crate::contract::HostObjectAbsenceProof::ExactStop {
+        incarnation_id: spec.incarnation_id.clone(),
+        sandbox_id: spec.sandbox_id.clone(),
+        origin_physical_epoch: spec.origin_physical_epoch.clone(),
+        observing_physical_epoch: observing_physical_epoch.to_owned(),
+        writer_observation: serde_json::json!({
+            "state": "detached",
+            "storageRef": storage_ref,
+            "scopeDigest": scope_digest,
+            "attachmentGeneration": attachment_generation,
+        }),
+        resource_summary: None,
+    };
+    ExactStopProof::from_settled_exact_stop(proof)
+}
 
 // --- Base identity & custody handles ---
 #[allow(unused_imports)]

@@ -235,7 +235,7 @@ pub(crate) struct CredentialBinding {
 }
 
 /// Keeps the accepted home namespace and rejects normalization and traversal.
-pub(crate) fn validate_target(target: &str) -> Result<(), &'static str> {
+pub(crate) fn validate_credential_target(target: &str) -> Result<(), &'static str> {
     if !target.starts_with("/sandbox/")
         || target == "/sandbox/openkit"
         || target.starts_with("/sandbox/openkit/")
@@ -344,7 +344,7 @@ pub(crate) fn parse_bindings(value: Option<&Value>) -> Result<Vec<CredentialBind
                 .ok_or(CREDENTIAL_INVALID)?
                 .to_string(),
         };
-        validate_target(&binding.target_path)?;
+        validate_credential_target(&binding.target_path)?;
         if !identities.insert(binding.declaration_id.clone())
             || !plans.insert(binding.plan_id.clone())
             || !receipts.insert(binding.receipt_id.clone())
