@@ -51,10 +51,10 @@ use crate::observe::Observation;
 
 /// Non-blocking messages sent from off-loop workers to the sole `HostControl` owner loop (U4).
 ///
-/// Only gated publication, non-terminal progress, and running facts attachment cross this channel.
+/// Only gated publication and non-terminal progress cross this channel.
 /// Zero mid-attempt setters, zero re-queries by ID, zero one-shot hand-overs, zero Epoch forwarding.
 #[allow(dead_code)]
-pub(crate) enum OwnerControlMsg {
+pub(crate) enum ControlPublicationMsg {
     Publish {
         key: AttemptKey,
         proposal: PublicationProposal,
@@ -72,24 +72,17 @@ pub(crate) enum OwnerControlMsg {
         progress: Option<Value>,
         facts: Option<Value>,
     },
-    MarkRunning {
-        key: AttemptKey,
-        facts: Value,
-        sandbox_facts: Option<SandboxFacts>,
-        carrier: Option<StandingCustodyHandle>,
-        reply: oneshot::Sender<PublicationDecision>,
-    },
 }
 
-/// Pure, synchronous owner-loop handler for `OwnerControlMsg` (zero async, zero I/O, zero locks).
+/// Pure, synchronous owner-loop handler for `ControlPublicationMsg` (zero async, zero I/O, zero locks).
 #[allow(dead_code)]
 pub(crate) fn handle_owner_control_msg(
     control: &mut HostControl,
-    msg: OwnerControlMsg,
+    msg: ControlPublicationMsg,
     now: Instant,
 ) -> Vec<ControlAction> {
     match msg {
-        OwnerControlMsg::Publish {
+        ControlPublicationMsg::Publish {
             key,
             proposal,
             reply,
@@ -98,7 +91,7 @@ pub(crate) fn handle_owner_control_msg(
             let _ = reply.send(decision);
             Vec::new()
         }
-        OwnerControlMsg::AttachStandingBootstrap {
+        ControlPublicationMsg::AttachStandingBootstrap {
             key,
             sandbox_id,
             monitor,
@@ -108,7 +101,7 @@ pub(crate) fn handle_owner_control_msg(
             let _ = reply.send(decision);
             Vec::new()
         }
-        OwnerControlMsg::AttemptProgress {
+        ControlPublicationMsg::AttemptProgress {
             key,
             step,
             progress,
@@ -122,19 +115,6 @@ pub(crate) fn handle_owner_control_msg(
             },
             now,
         ),
-        OwnerControlMsg::MarkRunning {
-            key,
-            facts,
-            sandbox_facts,
-            carrier,
-            reply,
-        } => {
-            // H-P3 / Ruling (C): attach facts to the H-P2 target record behind D7;
-            // NEVER transition kernel state or release claims until AttemptExited.
-            let decision = control.attach_running_facts(key, facts, sandbox_facts, carrier, now);
-            let _ = reply.send(decision);
-            Vec::new()
-        }
     }
 }
 
@@ -142,13 +122,13 @@ pub(crate) fn handle_owner_control_msg(
 #[derive(Clone)]
 #[allow(dead_code)]
 pub(crate) struct OwnerControlBridge {
-    tx: mpsc::UnboundedSender<OwnerControlMsg>,
+    tx: mpsc::UnboundedSender<ControlPublicationMsg>,
 }
 
 #[allow(dead_code)]
 impl OwnerControlBridge {
     /// Creates a new `(bridge, owner_rx)` pair (lock-free; zero shared secret registry).
-    pub(crate) fn channel() -> (Self, mpsc::UnboundedReceiver<OwnerControlMsg>) {
+    pub(crate) fn channel() -> (Self, mpsc::UnboundedReceiver<ControlPublicationMsg>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (Self { tx }, rx)
     }
@@ -163,7 +143,7 @@ impl OwnerControlBridge {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .tx
-            .send(OwnerControlMsg::Publish {
+            .send(ControlPublicationMsg::Publish {
                 key,
                 proposal,
                 reply: reply_tx,
@@ -199,7 +179,7 @@ impl OwnerControlBridge {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .tx
-            .send(OwnerControlMsg::Publish {
+            .send(ControlPublicationMsg::Publish {
                 key,
                 proposal: PublicationProposal::LatePhysicalEvidence {
                     sandbox_id,
@@ -229,7 +209,7 @@ impl OwnerControlBridge {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .tx
-            .send(OwnerControlMsg::AttachStandingBootstrap {
+            .send(ControlPublicationMsg::AttachStandingBootstrap {
                 key,
                 sandbox_id,
                 monitor,
@@ -253,41 +233,12 @@ impl OwnerControlBridge {
         progress: Option<Value>,
         facts: Option<Value>,
     ) {
-        let _ = self.tx.send(OwnerControlMsg::AttemptProgress {
+        let _ = self.tx.send(ControlPublicationMsg::AttemptProgress {
             key,
             step,
             progress,
             facts,
         });
-    }
-
-    /// Transitions a Sandbox attempt to `Running` under the D7 publication gate before attempt exit.
-    pub(crate) async fn mark_running(
-        &self,
-        key: AttemptKey,
-        facts: Value,
-        sandbox_facts: Option<SandboxFacts>,
-        carrier: Option<StandingCustodyHandle>,
-        ctx: &ExecCtx,
-    ) -> PublicationDecision {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .tx
-            .send(OwnerControlMsg::MarkRunning {
-                key,
-                facts,
-                sandbox_facts,
-                carrier,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            return PublicationDecision::Revoked(PublicationRefusal::EpochInvalidated);
-        }
-        match ctx.run_cancellable(reply_rx).await {
-            Ok(Ok(decision)) => decision,
-            _ => PublicationDecision::Revoked(PublicationRefusal::EpochInvalidated),
-        }
     }
 }
 
@@ -301,7 +252,7 @@ impl super::file_transfer::ProviderPublisher for OwnerControlBridge {
         Box::pin(async move {
             let (reply_tx, reply_rx) = oneshot::channel();
             if tx
-                .send(OwnerControlMsg::Publish {
+                .send(ControlPublicationMsg::Publish {
                     key,
                     proposal,
                     reply: reply_tx,
@@ -1477,7 +1428,13 @@ async fn run_sandbox_start_inner(
 
     let marked = deps
         .owner
-        .mark_running(grant.key.clone(), running_facts.clone(), None, None, &grant.ctx)
+        .publish(
+            grant.key.clone(),
+            PublicationProposal::TransitionRunning {
+                facts: running_facts.clone(),
+            },
+            &grant.ctx,
+        )
         .await;
     if marked != PublicationDecision::Accepted {
         return cancelled_after_create(&outcome_digest);
@@ -3129,7 +3086,7 @@ mod tests {
         epoch: &str,
     ) -> (
         SandboxWorkerDeps,
-        mpsc::UnboundedReceiver<OwnerControlMsg>,
+        mpsc::UnboundedReceiver<ControlPublicationMsg>,
     ) {
         let context = CredentialSelectionContext {
             identity_id: "id-1".to_owned(),
@@ -3332,7 +3289,7 @@ mod tests {
         );
         let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
         assert!(matches!(
-            runtime.spawn(grant, AttemptLoans::default(), move |g, l, h| {
+            runtime.spawn(grant, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
                 run_sandbox_stop_attempt(deps, g, l, h)
             }),
             SpawnOutcome::Registered { .. }
@@ -3381,7 +3338,7 @@ mod tests {
         );
         let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
         assert!(matches!(
-            runtime.spawn(grant, AttemptLoans::default(), move |g, l, h| {
+            runtime.spawn(grant, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
                 run_sandbox_start_attempt(deps, g, l, h)
             }),
             SpawnOutcome::Registered { .. }

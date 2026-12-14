@@ -43,7 +43,7 @@ pub(crate) use environment_provider::{KeepAbsent, KeepPresent, LifecycleEffectEr
 #[allow(unused_imports)]
 pub(crate) use epoch_coordinator::{
     EpochCoordinator, EpochMemberSpec, EpochNetworkNamespaceMode, EpochPlan, EpochProcessRole,
-    ReadinessCheckInput, ReadinessCheckOutput, RuntimeBackend, WorkerEnv, configured_backend,
+    ReadinessCheckInput, ReadinessCheckOutput, RuntimeBackend, configured_backend,
     dockerd_dns_arguments, physical_epoch_for_plan, resolve_epoch_nameservers,
 };
 

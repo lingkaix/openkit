@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 
+use super::attempt_runtime::AttemptLoans;
 use super::capabilities::{
     AttemptOp, SandboxStorageTuple, StandingCustodyHandle, StandingCustodyId,
 };
@@ -578,4 +579,10 @@ pub(crate) async fn scope_poll_sends<F: std::future::Future>(f: F) -> F::Output 
 
 pub(crate) fn read_poll_sends() -> Option<(tokio::time::Instant, std::time::Duration)> {
     POLL_SENDS.try_with(std::cell::Cell::get).ok().flatten()
+}
+
+// === 11. Test-only empty AttemptLoans constructor (U4: rights types have no Default) ===
+
+pub(crate) fn empty_loans_for_test() -> AttemptLoans {
+    AttemptLoans::empty()
 }

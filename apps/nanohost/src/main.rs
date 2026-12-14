@@ -634,6 +634,47 @@ fn commit_acknowledged_readiness(
     }
 }
 
+/// Root-owned narrow worker ports assembled directly from `EpochCoordinator` getters (U10 Ruling 7).
+/// Never exported from `epoch_runtime` as a cross-group facility bundle.
+#[derive(Clone)]
+pub(crate) struct RootWorkerPorts {
+    pub(crate) physical_epoch: String,
+    pub(crate) client: NanoHostOpenShellClient,
+    pub(crate) image_store: ImageStore,
+    pub(crate) image_backend: Arc<DockerImageBackend>,
+    pub(crate) persistent_volumes: PersistentVolumeStore,
+    pub(crate) docker_socket: PathBuf,
+    pub(crate) epoch_root: PathBuf,
+    pub(crate) run_root: PathBuf,
+    pub(crate) file_staging_root: PathBuf,
+    pub(crate) collection_scan_root: PathBuf,
+    pub(crate) startup_context: opentelemetry::trace::SpanContext,
+    pub(crate) epoch_cancel: exec_core::EpochCancelToken,
+    #[cfg(test)]
+    pub(crate) fixture_incarnation_names: BTreeMap<String, String>,
+}
+
+impl RootWorkerPorts {
+    pub(crate) fn from_coordinator(coordinator: &EpochCoordinator) -> Self {
+        Self {
+            physical_epoch: coordinator.physical_epoch().to_owned(),
+            client: coordinator.openshell_client_handle(),
+            image_store: coordinator.image_store_handle(),
+            image_backend: coordinator.image_backend_handle(),
+            persistent_volumes: coordinator.persistent_volumes_handle(),
+            docker_socket: coordinator.docker_socket_path().to_path_buf(),
+            epoch_root: coordinator.epoch_root().to_path_buf(),
+            run_root: coordinator.run_root().to_path_buf(),
+            file_staging_root: coordinator.file_staging_root().to_path_buf(),
+            collection_scan_root: coordinator.collection_scan_root().to_path_buf(),
+            startup_context: coordinator.startup_context().clone(),
+            epoch_cancel: coordinator.epoch_cancel_token(),
+            #[cfg(test)]
+            fixture_incarnation_names: coordinator.fixture_incarnation_names(),
+        }
+    }
+}
+
 /// Owner-loop state uniting the pure `HostControl` owner, `AttemptRuntime`, and the persistent
 /// O1 review tick timer so connect, readiness, exchange, and reconnect waits never suspend ticks or exits.
 struct SessionControlLoop {
@@ -641,10 +682,10 @@ struct SessionControlLoop {
     control: HostControl,
     attempt_runtime: AttemptRuntime,
     attempt_done_rx: mpsc::UnboundedReceiver<AttemptExitNotice>,
-    owner_rx: mpsc::UnboundedReceiver<workers::OwnerControlMsg>,
+    owner_rx: mpsc::UnboundedReceiver<workers::ControlPublicationMsg>,
     owner_bridge: workers::OwnerControlBridge,
     sandbox_deps: workers::SandboxWorkerDeps,
-    worker_env: epoch_runtime::WorkerEnv,
+    worker_env: RootWorkerPorts,
     shared_receipts: SharedReceiptStore,
     driver_index_rx: mpsc::UnboundedReceiver<Arc<ReceiptIndexSnapshot>>,
     review_tick: tokio::time::Interval,
@@ -657,9 +698,9 @@ impl SessionControlLoop {
     fn new(
         configured_slots: usize,
         owner_bridge: workers::OwnerControlBridge,
-        owner_rx: mpsc::UnboundedReceiver<workers::OwnerControlMsg>,
+        owner_rx: mpsc::UnboundedReceiver<workers::ControlPublicationMsg>,
         sandbox_deps: workers::SandboxWorkerDeps,
-        worker_env: epoch_runtime::WorkerEnv,
+        worker_env: RootWorkerPorts,
         shared_receipts: SharedReceiptStore,
         clock: Arc<SystemClock>,
     ) -> Self {
@@ -1031,7 +1072,7 @@ impl SessionControlLoop {
 
     fn handle_owner_msg(
         &mut self,
-        msg: workers::OwnerControlMsg,
+        msg: workers::ControlPublicationMsg,
         authority: Option<&str>,
         sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
     ) -> Result<bool, OuterSessionFailure> {
@@ -1258,7 +1299,7 @@ async fn run_sessions(
     let route_projection = coordinator.outer_route_projection();
     let member_failure = coordinator.member_failure_signal();
     let inspection_state = coordinator.inspection_state();
-    let worker_env = coordinator.worker_env();
+    let worker_env = RootWorkerPorts::from_coordinator(&coordinator);
     #[cfg(test)]
     let reconnect_gate = receipt_store.reconnect_gate.clone();
     // H-P6 / R10 (B11): in-memory receipt index + single dedicated writer thread; refuse start

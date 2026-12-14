@@ -3687,7 +3687,9 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
         use std::time::{SystemTime, UNIX_EPOCH};
-        let env = coordinator.worker_env();
+        let epoch_root = coordinator.epoch_root().to_path_buf();
+        let image_store = coordinator.image_store_handle();
+        let image_backend = coordinator.image_backend_handle();
         let ctx = crate::exec_core::ExecCtx::bind(
             crate::exec_core::AttemptId::for_test(1),
             crate::exec_core::OwnerBudget::new(900_000, None, None),
@@ -3706,7 +3708,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "image.acquire clock unavailable")?
             .as_secs();
-        let staging = env.epoch_root.join("acquisitions").join(format!(
+        let staging = epoch_root.join("acquisitions").join(format!(
             "acquire-{}-{}",
             request_id,
             SystemTime::now()
@@ -3721,14 +3723,14 @@ mod tests {
         let digest = tokio::task::block_in_place(|| {
             handle.block_on(async {
                 acquisition
-                    .acquire_with_ctx(&ctx, &staging, &env.image_store, acquired_at)
+                    .acquire_with_ctx(&ctx, &staging, &image_store, acquired_at)
                     .await
                     .map_err(|error| error.report_effect_failure(&mut io::stderr().lock()))
             })
         })?;
         let contacted = AtomicBool::new(false);
-        env.image_backend
-            .import_attempt_image_with_ctx(&env.image_store, &digest, &ctx, &contacted)
+        image_backend
+            .import_attempt_image_with_ctx(&image_store, &digest, &ctx, &contacted)
             .map_err(|_| "image.acquire import failed")?;
         let evidence = ImageEffectEvidence::new(request_id, &digest);
         evidence
@@ -6514,7 +6516,7 @@ mod tests {
             }),
         );
         assert!(matches!(
-            runtime.spawn(grant_ok, AttemptLoans::default(), move |g, l, h| {
+            runtime.spawn(grant_ok, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
                 super::run_image_acquire_attempt(deps_ok, g, l, h)
             }),
             SpawnOutcome::Registered { .. }
@@ -6553,7 +6555,7 @@ mod tests {
             }),
         );
         assert!(matches!(
-            runtime.spawn(grant_unk, AttemptLoans::default(), move |g, l, h| {
+            runtime.spawn(grant_unk, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
                 super::run_image_acquire_attempt(deps_unknown, g, l, h)
             }),
             SpawnOutcome::Registered { .. }
@@ -6614,7 +6616,7 @@ mod tests {
             }),
         );
         assert!(matches!(
-            runtime.spawn(grant_build, AttemptLoans::default(), move |g, l, h| {
+            runtime.spawn(grant_build, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
                 super::run_image_build_attempt(deps_build, g, l, h)
             }),
             SpawnOutcome::Registered { .. }
@@ -6655,7 +6657,7 @@ mod tests {
         );
         cancel_inspect.cancel();
         assert!(matches!(
-            runtime.spawn(grant_inspect, AttemptLoans::default(), move |g, l, h| {
+            runtime.spawn(grant_inspect, crate::exec_core::test_points::empty_loans_for_test(), move |g, l, h| {
                 super::run_image_inspect_attempt(deps_inspect, g, l, h)
             }),
             SpawnOutcome::Registered { .. }

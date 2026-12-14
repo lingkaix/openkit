@@ -311,10 +311,10 @@ mod target_table {
             key: &AttemptKey,
         ) -> (Option<SandboxFacts>, AttemptLoans) {
             let Some(binding) = self.attempt_targets.get(&key.attempt_id).cloned() else {
-                return (None, AttemptLoans::default());
+                return (None, AttemptLoans::empty());
             };
             if binding.object_id != key.object_id {
-                return (None, AttemptLoans::default());
+                return (None, AttemptLoans::empty());
             }
             if binding.is_sandbox_owner {
                 let sandbox_name = self
@@ -332,12 +332,12 @@ mod target_table {
                     None,
                     AttemptLoans {
                         has_live_sandbox_named,
-                        ..AttemptLoans::default()
+                        ..AttemptLoans::empty()
                     },
                 );
             }
             let Some(owned) = self.sandbox_state.get_mut(&binding.target_sandbox_id) else {
-                return (None, AttemptLoans::default());
+                return (None, AttemptLoans::empty());
             };
             let identity_matches = owned.published
                 && !owned.stop_in_progress
@@ -355,7 +355,7 @@ mod target_table {
                     .as_deref()
                     .is_none_or(|s| owned.facts.storage.scope_digest == s);
             if !identity_matches {
-                return (None, AttemptLoans::default());
+                return (None, AttemptLoans::empty());
             }
             let target_id = binding.target_sandbox_id.clone();
             let needs_carrier = binding.needs_carrier;
@@ -396,21 +396,21 @@ mod target_table {
             key: &AttemptKey,
         ) -> (Option<SandboxFacts>, AttemptLoans) {
             let Some(binding) = self.attempt_targets.get(&key.attempt_id).cloned() else {
-                return (None, AttemptLoans::default());
+                return (None, AttemptLoans::empty());
             };
             if binding.object_id != key.object_id
                 || !binding.is_sandbox_owner
                 || binding.op != AttemptOp::StopObject
             {
-                return (None, AttemptLoans::default());
+                return (None, AttemptLoans::empty());
             }
             let Some(owned) = self.sandbox_state.get_mut(&binding.target_sandbox_id) else {
-                return (None, AttemptLoans::default());
+                return (None, AttemptLoans::empty());
             };
             if owned.facts.sandbox_id != binding.target_sandbox_id
                 || owned.facts.incarnation_id != binding.expected_incarnation_id
             {
-                return (None, AttemptLoans::default());
+                return (None, AttemptLoans::empty());
             }
             owned.stop_in_progress = true;
             let target_id = binding.target_sandbox_id.clone();
@@ -948,6 +948,10 @@ pub(crate) enum PublicationProposal {
         cleanup_facts: Option<RetainedCleanupFacts>,
         release_proof: Option<ExactStopProof>,
     },
+    /// Records running facts for an active Create attempt behind D7 (U4: accepts ONLY `facts: Value`).
+    TransitionRunning {
+        facts: Value,
+    },
 }
 
 /// Result of `HostControl::publish(Key, Proposal)` (Delta 1).
@@ -993,12 +997,6 @@ pub(crate) enum ControlEvent {
         step: Option<String>,
         progress: Option<Value>,
         facts: Option<Value>,
-    },
-    AttemptRunning {
-        key: AttemptKey,
-        facts: Value,
-        sandbox_facts: Option<SandboxFacts>,
-        carrier: Option<StandingCustodyHandle>,
     },
     AttemptExited(AttemptExitNotice),
     /// Standing service handoff (bridge or bootstrap monitor) before `Running` (Delta 1 D3).
@@ -1315,70 +1313,20 @@ impl HostControl {
                     Err(refusal) => PublicationDecision::Revoked(refusal),
                 }
             }
-        }
-    }
-
-    /// Attaches worker-reported running facts/carrier to the H-P2 target record behind D7.
-    ///
-    /// Per H-P3 / Ruling (C) & R1 (A11): Running is a fact, not a transition. This method NEVER
-    /// mutates kernel state, NEVER clears active attempt tracking, and NEVER releases claims.
-    /// If T13 withdrawal already arrived before this queued message is processed, no new standing
-    /// access is published (`Revoked`), while matching cleanup-only `native_id`/`cleanup_facts`
-    /// are preserved on the T04 target record through the same attach path.
-    pub(crate) fn attach_running_facts(
-        &mut self,
-        key: AttemptKey,
-        facts: Value,
-        sandbox_facts: Option<SandboxFacts>,
-        carrier: Option<StandingCustodyHandle>,
-        now: Instant,
-    ) -> PublicationDecision {
-        if let Some(sbx_facts) = sandbox_facts {
-            // U4 / D05: verify full admitted identity (including incarnation_id) BEFORE any
-            // publication or late cleanup attachment; never strip identity on withdrawal.
-            let full_identity_matches = self.targets.matches_admitted_for_attempt(&key, &sbx_facts);
-            let sbx_id = sbx_facts.sandbox_id.clone();
-            let late_native = sbx_facts.native_id.clone();
-            let late_cleanup = sbx_facts.cleanup_facts.clone();
-            let decision = self.publish(
-                key.clone(),
-                PublicationProposal::NewSandboxFacts {
-                    sandbox_id: sbx_id.clone(),
-                    facts: sbx_facts,
-                    carrier,
-                },
-                now,
-            );
-            if decision != PublicationDecision::Accepted {
-                if full_identity_matches
-                    && matches!(
-                        decision,
-                        PublicationDecision::Revoked(
-                            PublicationRefusal::ObjectCancelling
-                                | PublicationRefusal::WantNotRun
-                                | PublicationRefusal::DeadlineExceeded
-                        )
-                    )
-                    && (late_native.is_some() || late_cleanup.is_some())
-                {
-                    let _ = self.targets.attach_late_evidence(
-                        &key,
-                        &sbx_id,
-                        late_native,
-                        late_cleanup,
-                    );
+            PublicationProposal::TransitionRunning { facts } => {
+                if let Err(refusal) = self.check_publication_gate(&key, now) {
+                    return PublicationDecision::Revoked(refusal);
                 }
-                return decision;
+                if let Some(meta) = self.objects.get_mut(&key.object_id)
+                    && meta.active_attempt == Some(key.attempt_id)
+                {
+                    meta.running_facts = Some(facts);
+                    PublicationDecision::Accepted
+                } else {
+                    PublicationDecision::Revoked(PublicationRefusal::AttemptMismatch)
+                }
             }
-        } else if let Err(refusal) = self.check_publication_gate(&key, now) {
-            return PublicationDecision::Revoked(refusal);
         }
-        if let Some(meta) = self.objects.get_mut(&key.object_id)
-            && meta.active_attempt == Some(key.attempt_id)
-        {
-            meta.running_facts = Some(facts);
-        }
-        PublicationDecision::Accepted
     }
 
     /// Handles spawn failure by consuming the original unstarted `(AttemptGrant, AttemptLoans)`
@@ -1514,15 +1462,6 @@ impl HostControl {
                     );
                     self.translate_kernel_actions(kernel_actions, now, &mut actions);
                 }
-            }
-            ControlEvent::AttemptRunning {
-                key,
-                facts,
-                sandbox_facts,
-                carrier,
-            } => {
-                // H-P3 / Ruling (C): Running is a fact attach, NEVER a kernel transition or claim release.
-                let _ = self.attach_running_facts(key, facts, sandbox_facts, carrier, now);
             }
             ControlEvent::AttemptExited(notice) => {
                 let (key, mut outcome, returns, _residue, mut proof) = notice.into_parts();
@@ -2678,14 +2617,15 @@ mod tests {
                 _ => None,
             })
             .expect("sandbox spawned");
-        ctrl.step(
-            ControlEvent::AttemptRunning {
-                key: key.clone(),
-                facts: json!({ "sandboxId": "sbx-1" }),
-                sandbox_facts: None,
-                carrier: None,
-            },
-            clock.now(),
+        assert_eq!(
+            ctrl.publish(
+                key.clone(),
+                PublicationProposal::TransitionRunning {
+                    facts: json!({ "sandboxId": "sbx-1" }),
+                },
+                clock.now(),
+            ),
+            PublicationDecision::Accepted
         );
         // Simulate the Create attempt worker exiting cleanly after transitioning Sandbox to Running.
         let _ = ctrl.step(
@@ -2776,14 +2716,15 @@ mod tests {
                 _ => None,
             })
             .expect("sandbox spawned");
-        ctrl.step(
-            ControlEvent::AttemptRunning {
-                key: create_key.clone(),
-                facts: json!({ "sandboxId": "sbx-o3" }),
-                sandbox_facts: None,
-                carrier: None,
-            },
-            clock.now(),
+        assert_eq!(
+            ctrl.publish(
+                create_key.clone(),
+                PublicationProposal::TransitionRunning {
+                    facts: json!({ "sandboxId": "sbx-o3" }),
+                },
+                clock.now(),
+            ),
+            PublicationDecision::Accepted
         );
         let _ = ctrl.step(
             ControlEvent::AttemptExited(super::super::attempt_runtime::AttemptExitNotice::for_unit_test(

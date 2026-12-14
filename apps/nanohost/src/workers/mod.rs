@@ -26,7 +26,7 @@ pub(crate) use image_acquisition::{
 #[cfg(test)]
 pub(crate) use image_acquisition::session_registry;
 pub(crate) use sandbox_worker::{
-    OwnerControlBridge, OwnerControlMsg, SandboxWorkerDeps, build_sandbox_worker_deps,
+    ControlPublicationMsg, OwnerControlBridge, SandboxWorkerDeps, build_sandbox_worker_deps,
     canonical_create_input, finish_effect_observation,
     handle_owner_control_msg, parse_sandbox_environment, parse_storage_attachment,
     run_sandbox_start_attempt, run_sandbox_stop_attempt, start_effect_observation,
