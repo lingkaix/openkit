@@ -33,7 +33,9 @@ fn store(root: &FixtureRoot) -> SharedReceiptStore {
 fn create_key() -> ReceiptKey {
     ReceiptKey::Create {
         request_id: "ab".repeat(32), attempt_id: "collection-fixture".into(),
-        sandbox_id: ID.into(), storage_ref: "storage-one".into(), attachment_generation: 1,
+        sandbox_id: ID.into(),
+        incarnation_id: ID.into(),
+        storage_ref: "storage-one".into(), attachment_generation: 1,
     }
 }
 

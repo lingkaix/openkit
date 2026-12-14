@@ -210,7 +210,9 @@ async fn cancellation_waiting_for_store_writes_no_create_receipt() {
         }, EPOCH).unwrap()).unwrap();
     let key = ReceiptKey::Create {
         request_id: "ab".repeat(32), attempt_id: "collection-fixture".into(),
-        sandbox_id: ID.into(), storage_ref: "storage-one".into(), attachment_generation: 1,
+        sandbox_id: ID.into(),
+        incarnation_id: ID.into(),
+        storage_ref: "storage-one".into(), attachment_generation: 1,
     };
     if crate::boundary_tests::host_u3_cases_a_tests::run_in_child() { return; }
     let (_guard, pause) = crate::exec_core::test_points::arm_writer_before_admission();
@@ -328,7 +330,9 @@ async fn stale_epoch_cannot_admit_after_monitor_fence() {
     let (grant, _) = admit(&mut s, sandbox(ID, Run));
     let key = ReceiptKey::Create {
         request_id: "ab".repeat(32), attempt_id: "collection-fixture".into(),
-        sandbox_id: ID.into(), storage_ref: "storage-one".into(), attachment_generation: 1,
+        sandbox_id: ID.into(),
+        incarnation_id: ID.into(),
+        storage_ref: "storage-one".into(), attachment_generation: 1,
     };
     host.invalidate_terminal_session();
     assert!(host.member_failure_signal().is_failed());
@@ -354,7 +358,9 @@ async fn receipt_wait_does_not_stall_owner_timing() {
         }, EPOCH).unwrap()).unwrap());
     let key = ReceiptKey::Create {
         request_id: "ab".repeat(32), attempt_id: "collection-fixture".into(),
-        sandbox_id: ID.into(), storage_ref: "storage-one".into(), attachment_generation: 1,
+        sandbox_id: ID.into(),
+        incarnation_id: ID.into(),
+        storage_ref: "storage-one".into(), attachment_generation: 1,
     };
     if crate::boundary_tests::host_u3_cases_a_tests::run_in_child() { return; }
     let (_guard, pause) = crate::exec_core::test_points::arm_writer_before_admission();
@@ -443,7 +449,9 @@ use crate::durable_store::{tests::stored_association};
     }]).unwrap();
     let key = ReceiptKey::Create {
         request_id: "ab".repeat(32), attempt_id: "collection-fixture".into(),
-        sandbox_id: ID.into(), storage_ref: "storage-one".into(), attachment_generation: 1,
+        sandbox_id: ID.into(),
+        incarnation_id: ID.into(),
+        storage_ref: "storage-one".into(), attachment_generation: 1,
     };
     s.shared_receipts.seed_admitted_for_test(&key).unwrap();
     s.shared_receipts.seed_settled_for_test(&key, GuardedReceiptSettlement::CreateCreated {

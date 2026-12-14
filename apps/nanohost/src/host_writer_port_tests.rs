@@ -22,6 +22,7 @@ fn create() -> ReceiptKey {
         request_id: "a".repeat(64),
         attempt_id: "lease-7".into(),
         sandbox_id: ID.into(),
+        incarnation_id: ID.into(),
         storage_ref: "storage-one".into(),
         attachment_generation: 1,
     }
