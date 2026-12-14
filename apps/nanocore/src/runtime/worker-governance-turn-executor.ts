@@ -158,7 +158,6 @@ import {
 import {
   AgentEnvironmentSnapshotReadError,
   findNamedAgentEnvironmentPackageSnapshotAtDataRoot,
-  recordAgentEnvironmentPackageSnapshot,
   requireAgentEnvironmentPackageSnapshot,
   sessionCompatibilityKeyFromPackage,
 } from './aep-snapshot-ledger.js';
@@ -1465,28 +1464,29 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           'Login predecessor package is unavailable.',
           409
         );
-      const db = openAdmittedWorkspaceReadDb(
-        this.coreDb.dataRoot,
-        workspaceIdForOwner(input.turn.owner)
-      );
-      try {
-        predecessor = requireAgentEnvironmentPackageSnapshot(
-          db,
-          workspaceIdForOwner(input.turn.owner),
-          current.environmentPackageSnapshotId
-        ).snapshot;
-        if (
-          predecessor.scope.launchId !== current.id ||
-          predecessor.scope.threadId !== input.turn.threadId
-        )
-          throw new TurnStartValidationError(
-            'recovery_required',
-            'Login predecessor identity is inconsistent.',
-            409
-          );
-      } finally {
-        db.sqlite.close();
-      }
+      const workspaceId = workspaceIdForOwner(input.turn.owner);
+      const db = borrowAdmittedWorkspaceReadDb(this.coreDb.dataRoot, workspaceId);
+      predecessor = (
+        JSON.parse(
+          await getControlStoreWorkerClient().journal(
+            { dataRoot: db.dataRoot },
+            {
+              kind: 'aep-snapshot-require-by-id',
+              workspaceId,
+              snapshotId: current.environmentPackageSnapshotId,
+            }
+          )
+        ) as { readonly snapshot: AgentEnvironmentPackage }
+      ).snapshot;
+      if (
+        predecessor.scope.launchId !== current.id ||
+        predecessor.scope.threadId !== input.turn.threadId
+      )
+        throw new TurnStartValidationError(
+          'recovery_required',
+          'Login predecessor identity is inconsistent.',
+          409
+        );
     }
     if (hasLogin && !this.coreDb) throw new Error('Login preparation requires Core storage.');
     const harnessLoginSelection = hasLogin
@@ -2415,7 +2415,21 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             input.turn.threadId,
             sessionSelectionTargetFromSetup(input.agentSetup),
             workspaceDb,
-            liveResident
+            liveResident,
+            {
+              readNamedSnapshot: async (wsId, launchId, snapshotId) =>
+                JSON.parse(
+                  await getControlStoreWorkerClient().journal(
+                    { dataRoot: workspaceDb.dataRoot },
+                    {
+                      kind: 'aep-snapshot-read-named',
+                      workspaceId: wsId,
+                      launchId,
+                      snapshotId,
+                    }
+                  )
+                ),
+            }
           )
         )
       : undefined;
@@ -3942,7 +3956,21 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
               turn.threadId,
               selectedTarget,
               workspaceDb,
-              existingResident ? bindResidentFromReleased(existingResident) : null
+              existingResident ? bindResidentFromReleased(existingResident) : null,
+              {
+                readNamedSnapshot: async (wsId, lId, snapshotId) =>
+                  JSON.parse(
+                    await getControlStoreWorkerClient().journal(
+                      { dataRoot: workspaceDb!.dataRoot },
+                      {
+                        kind: 'aep-snapshot-read-named',
+                        workspaceId: wsId,
+                        launchId: lId,
+                        snapshotId,
+                      }
+                    )
+                  ),
+              }
             )
           );
         }
@@ -4202,10 +4230,15 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         }
         await yieldToMain();
         if (workspaceDb) {
-          recordAgentEnvironmentPackageSnapshot(workspaceDb, {
-            createdAt: preparedWorkerContext ? timestamp : this.currentTime(),
-            environmentPackage: launchPackage,
-          });
+          await getControlStoreWorkerClient().journal(
+            { dataRoot: workspaceDb.dataRoot },
+            {
+              kind: 'aep-snapshot-record',
+              workspaceId: workspaceDb.workspaceId,
+              createdAt: preparedWorkerContext ? timestamp : this.currentTime(),
+              environmentPackage: launchPackage,
+            }
+          );
         }
         await yieldToMain();
         if (workspaceDb)
@@ -4507,7 +4540,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         workspaceDb,
         deliverRuntimeFiles,
         this.usesSandboxTurnAdmission
-          ? async (reservation) => {
+          ? async (reservation, expectedContinuityBasis) => {
               if (!workspaceDb || reservation.attemptId !== executionAttempt.attemptId)
                 throw new Error('Sandbox reservation does not belong to this Worker attempt.');
               const admissionWorkspace = workspaceDb;
@@ -4535,7 +4568,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
               try {
                 await getControlStoreWorkerClient().journal(
                   { dataRoot: admissionWorkspace.dataRoot, attempt: executionAttempt },
-                  { kind: 'admit-sandbox-turn', reservation }
+                  {
+                    kind: 'admit-sandbox-turn',
+                    reservation,
+                    ...(expectedContinuityBasis ? { expectedContinuityBasis } : {}),
+                  }
                 );
               } catch (error) {
                 if (!(error instanceof ControlStoreWorkerError) || error.commit !== 'unknown')
@@ -4812,6 +4849,19 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         beforeFailure.deadline === null
       )
         return;
+      if (primaryFailed && recycle && !journalAdmitted) {
+        // Release-refusal successor failed before establishing its own Workspace journal obligations.
+        // Keep one explicit durable closing owner for scheduler recovery instead of closing without
+        // obligations and stranding the already-Running original Turn.
+        if (beforeFailure.phase === 'open') {
+          await markSchedulerExecutionAttemptClosing(this.coreDb!, {
+            attemptId: context.attemptId!,
+            cause: 'turn-start-failed',
+            ...(this.now ? { now: this.now } : {}),
+          });
+        }
+        throw primaryError;
+      }
       failedAttempt = primaryFailed
         ? await requireWorkerFailureClose(
             this.coreDb!,
@@ -7047,7 +7097,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     requestId: string | null,
     error: unknown,
     primaryError: unknown = error,
-    _attemptId?: string,
+    attemptId?: string,
     message = describeWorkerTurnFailure(error)
   ): Promise<void> {
     const attempts =
@@ -7068,6 +7118,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         : undefined
     );
     await terminalizeGovernedWorkerTurn({
+      ...(attemptId ? { attemptId } : {}),
       launchId,
       completedAt: this.currentTime(),
       errorCode: observationStopped

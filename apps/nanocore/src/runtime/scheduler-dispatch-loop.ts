@@ -56,6 +56,7 @@ import {
   closeSchedulerExecutionAttemptWithoutEffects,
   createSchedulerExecutionAttempt,
   ExecutionAttemptRefusal,
+  markSchedulerExecutionAttemptClosing,
   requireSchedulerExecutionAttempt,
   type SchedulerExecutionAttemptRecord,
 } from './execution-attempts.js';
@@ -702,7 +703,29 @@ async function dispatchSchedulerAdmission(
         });
       },
       attemptId: attempt.attemptId,
-      ...(predecessor ? { continueRunningWorkerTurn: true } : {}),
+      ...(predecessor && predecessor.launchId && predecessor.fenceRef
+        ? {
+            continueRunningWorkerTurn: true as const,
+            releaseRefusalContinuation: {
+              predecessorAttemptId: predecessor.attemptId,
+              predecessorLaunchId: predecessor.launchId,
+              fenceRef: predecessor.fenceRef,
+              verifyOriginalT1: () => {
+                const ws = borrowAdmittedWorkspaceReadDb(input.coreDb.dataRoot, entry.workspaceId);
+                const run = readTurnSandboxRun(ws.sqlite, {
+                  workspaceId: entry.workspaceId,
+                  threadId: entry.threadId,
+                  turnId: entry.turnId,
+                });
+                return (
+                  run !== null &&
+                  run.reservation.attemptId === predecessor.attemptId &&
+                  run.launch.launchId === predecessor.launchId
+                );
+              },
+            },
+          }
+        : {}),
       launchId: prepared.launchId,
       agentId: entry.requestedAgentId,
       agentManifests: input.agentManifests,
@@ -804,6 +827,17 @@ async function dispatchSchedulerAdmission(
           reason: error.scope === 'placement' ? 'recovery-required' : 'backend-busy',
         },
       };
+    }
+    if (predecessor && !materializationPublished) {
+      // Successor failed before establishing its own Workspace journal obligations on the Running Turn.
+      // Never terminalize with an unestablished successor attempt; hand durable closing ownership to recovery.
+      if (current.phase === 'open') {
+        await markSchedulerExecutionAttemptClosing(input.coreDb, {
+          attemptId: attempt.attemptId,
+          cause: 'turn-start-failed',
+        });
+      }
+      throw error;
     }
     await requireWorkerFailureClose(
       input.coreDb,

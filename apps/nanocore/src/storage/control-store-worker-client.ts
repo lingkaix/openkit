@@ -784,6 +784,8 @@ interface NanoHostServingGate {
   readonly journalResults?: boolean;
   verifyImagePublication?(input: NanoHostLocalWorkerImageInput): boolean;
   verifyWorkspaceHandoff?(session: ControlBackendSessionResult): boolean;
+  /** Runs the full AEP snapshot + handle handoff verification inside the worker thread (off Main). */
+  readonly verifyWorkspaceHandoffInWorker?: boolean;
   verifyStorageBinding?(input: NanoHostLocalWorkerStorageInput): boolean;
 }
 
@@ -4809,7 +4811,17 @@ class ControlStoreWorkerClient {
         }
         if (original.kind === 'handoff') {
           return withCoreHold(
-            async () => (await write({ kind: 'backend-session', input: original })).value
+            async (coreIdentity) =>
+              (
+                await write({
+                  kind: 'backend-session',
+                  input: original,
+                  coreIdentity,
+                  ...(gate.verifyWorkspaceHandoffInWorker
+                    ? { verifyWorkspaceHandoff: true as const }
+                    : {}),
+                })
+              ).value
           );
         }
         if (original.kind === 'transition') {
@@ -5257,6 +5269,18 @@ class ControlStoreWorkerClient {
             await write({ kind: 'prepared-image-result', input });
           },
           backendSession: async (input) => {
+            if (input.kind === 'handoff' && gate.verifyWorkspaceHandoffInWorker)
+              return withCoreHold(
+                async (coreIdentity) =>
+                  (
+                    await write({
+                      kind: 'backend-session',
+                      input,
+                      coreIdentity,
+                      verifyWorkspaceHandoff: true,
+                    })
+                  ).value
+              );
             if (input.kind === 'transition' && input.toState === 'cleaned')
               return withCoreHold(
                 async (coreIdentity) =>
@@ -8060,6 +8084,32 @@ class ControlStoreWorkerClient {
         } finally {
           release();
         }
+      }
+      if (
+        input.kind === 'aep-snapshot-record' ||
+        input.kind === 'aep-snapshot-read-named' ||
+        input.kind === 'aep-snapshot-require-by-id'
+      ) {
+        const scope = nativeProductScope(database.dataRoot, {
+          kind: 'workspace',
+          workspaceId: input.workspaceId,
+        });
+        const workspaceDatabase = `workspace:${scope.path}`;
+        await this.open({
+          database: workspaceDatabase,
+          path: scope.path,
+          dataRoot: database.dataRoot,
+          create: false,
+          initialize: 'workspace',
+          productOwner: scope.owner,
+          contentMount: scope.contentMount,
+        });
+        const reply = await this.request({
+          operation: 'journal',
+          database: workspaceDatabase,
+          input,
+        });
+        return (reply as Extract<Success, { operation: 'journal' }>).resultJson;
       }
       if (
         (input.kind !== 'retain-original-create' &&

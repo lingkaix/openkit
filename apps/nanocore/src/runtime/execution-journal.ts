@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread } from 'node:worker_threads';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
+import { AgentEnvironmentPackageSchema } from '@openkit/config-schema';
 import {
   ActorRefSchema,
   canonicalIdentifierName,
@@ -56,6 +57,7 @@ import {
   storageRequestId,
 } from '../storage/storage-owner.js';
 import { readMaterializationLaunch, readTurnSandboxRun } from '../storage/turn-launch-records.js';
+import { FrozenThreadContinuityBasisSchema } from '../storage/work-turn-admission-read.js';
 import type { SchedulerExecutionAttemptRecord } from './execution-attempts.js';
 import {
   CoreIdleDeleteReceiptSchema,
@@ -550,8 +552,26 @@ export function decodeExecutionJournalSpan(value: unknown): ExecutionJournalSpan
 /** Closed native transport for the existing journal owner; decimal JSON preserves exact typed integers. */
 export const ControlExecutionJournalInputSchema = z.discriminatedUnion('kind', [
   z.strictObject({
+    kind: z.literal('aep-snapshot-record'),
+    workspaceId: z.string().min(1),
+    createdAt: z.string().min(1),
+    environmentPackage: AgentEnvironmentPackageSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('aep-snapshot-read-named'),
+    workspaceId: z.string().min(1),
+    launchId: z.string().min(1),
+    snapshotId: z.string().min(1),
+  }),
+  z.strictObject({
+    kind: z.literal('aep-snapshot-require-by-id'),
+    workspaceId: z.string().min(1),
+    snapshotId: z.string().min(1),
+  }),
+  z.strictObject({
     kind: z.literal('admit-sandbox-turn'),
     reservation: SandboxTurnAdmissionSchema,
+    expectedContinuityBasis: FrozenThreadContinuityBasisSchema.optional(),
     readback: z.literal(true).optional(),
   }),
   z.strictObject({
@@ -703,6 +723,9 @@ export function applyControlExecutionJournal(
     throw new Error('Workspace execution mutations require the native writer transaction.');
   const command = ControlExecutionJournalInputSchema.parse(value);
   if (
+    command.kind === 'aep-snapshot-record' ||
+    command.kind === 'aep-snapshot-read-named' ||
+    command.kind === 'aep-snapshot-require-by-id' ||
     command.kind === 'retain-original-stop' ||
     command.kind === 'retain-original-create' ||
     command.kind === 'admit-sandbox-turn' ||

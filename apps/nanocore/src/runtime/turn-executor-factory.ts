@@ -123,6 +123,7 @@ import type { SandboxTurnAdmission } from '../storage/sandbox-turn-admission-cod
 import type { StorageResult } from '../storage/storage-owner.js';
 import { readWorkObservations } from '../storage/work-observations.js';
 import {
+  type FrozenThreadContinuityBasis,
   readQueuedSandboxTurn,
   readThreadResumeProof,
   reconstructDurableHarnessSessionSelection,
@@ -7166,7 +7167,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     materialization: WorkerGovernanceMaterializationRecord,
     workspaceDb: WorkspaceDb,
     deliverRuntimeFiles?: () => Promise<void>,
-    admitSandboxTurn?: (reservation: SandboxTurnAdmission) => Promise<SandboxTurnWorkspaceAdmission>
+    admitSandboxTurn?: (
+      reservation: SandboxTurnAdmission,
+      expectedContinuityBasis?: FrozenThreadContinuityBasis
+    ) => Promise<SandboxTurnWorkspaceAdmission>
   ): Promise<void> {
     const session = this.requireSession(materialization.packageSnapshotId);
     const beforeRun = admitSandboxTurn ? { workspaceDb, admit: admitSandboxTurn } : undefined;
@@ -7285,7 +7289,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 preflightSelected,
                 beforeRun.workspaceDb,
                 preflightSnapshot.observed,
-                null
+                null,
+                async (wsId, lId, snapshotId) =>
+                  JSON.parse(
+                    await getControlStoreWorkerClient().journal(
+                      { dataRoot: beforeRun.workspaceDb.dataRoot },
+                      {
+                        kind: 'aep-snapshot-read-named',
+                        workspaceId: wsId,
+                        launchId: lId,
+                        snapshotId,
+                      }
+                    )
+                  )
               )
             : null;
           if (!preflightPlan) {
@@ -11619,7 +11635,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     steer?: { readonly target: TaskSteerTarget; readonly control: TaskSteerControl },
     beforeRun?: {
       readonly workspaceDb: WorkspaceDb;
-      readonly admit: (reservation: SandboxTurnAdmission) => Promise<SandboxTurnWorkspaceAdmission>;
+      readonly admit: (
+        reservation: SandboxTurnAdmission,
+        expectedContinuityBasis?: FrozenThreadContinuityBasis
+      ) => Promise<SandboxTurnWorkspaceAdmission>;
     }
   ): Promise<Readonly<Record<string, unknown>>> {
     const harnessTurnLifecycle = this.harnessTurnLifecycle();
@@ -11945,6 +11964,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         };
         await yieldToMain();
         let original: SandboxTurnAdmission | undefined;
+        let expectedContinuityBasis: FrozenThreadContinuityBasis | undefined;
+        const freezeContinuityBasis = (
+          basis: import('./native-resume-selection.js').ThreadContinuityBasis
+        ): FrozenThreadContinuityBasis => ({
+          harnessKind: basis.harnessKind,
+          currentRun: basis.currentRun,
+          reportingRunId: basis.reportingRunId,
+          sourceLaunchId: basis.sourceLaunchId,
+          packageSnapshotId: basis.packageSnapshotId,
+          sessionRef: basis.sessionRef,
+          nativeHandleDigest: basis.nativeHandleDigest,
+          retainedStorage: basis.retainedStorage,
+        });
         if (beforeRun) {
           const durableReservation = this.readNanoHost(({ sqlite }) =>
             readParticipantRunReservation(sqlite, attempt.attemptId)
@@ -11971,6 +12003,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               );
             }
             original = durableAdmission;
+            if (session.sessionPlan) {
+              expectedContinuityBasis = freezeContinuityBasis(session.sessionPlan.observedBasis);
+            }
           } else {
             const selectedTarget = {
               agentId: session.environmentPackage.agent.agentId,
@@ -12017,7 +12052,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                   selectedTarget,
                   beforeRun.workspaceDb,
                   capturedContinuity,
-                  liveResident
+                  liveResident,
+                  async (wsId, lId, snapshotId) =>
+                    JSON.parse(
+                      await getControlStoreWorkerClient().journal(
+                        { dataRoot: beforeRun.workspaceDb.dataRoot },
+                        {
+                          kind: 'aep-snapshot-read-named',
+                          workspaceId: wsId,
+                          launchId: lId,
+                          snapshotId,
+                        }
+                      )
+                    )
                 )
               : null;
             if (!currentPlan) {
@@ -12057,6 +12104,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 'Sandbox run reservation resume selection changed after preparation.'
               );
             }
+            expectedContinuityBasis = freezeContinuityBasis(
+              session.sessionPlan?.observedBasis ?? currentPlan.observedBasis
+            );
             original = {
               requestedSession: currentPlan.requestedSession,
               sourceReportRunId: currentPlan.sourceReportRunId,
@@ -12096,7 +12146,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             )
               throw error;
           }
-          const workspaceAdmission = await beforeRun.admit(original);
+          const workspaceAdmission = await beforeRun.admit(original, expectedContinuityBasis);
           session.runAdmission = { original, ...workspaceAdmission };
           pending.requiresTurnAdmission = true;
           workspaceAdmission.assertRunning();

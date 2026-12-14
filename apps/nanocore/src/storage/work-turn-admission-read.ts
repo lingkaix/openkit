@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
 import { and, eq } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { z } from 'zod';
 import { readGoalState } from '../runtime/goal-native.js';
 import { getWorkspaceProductReadHandle } from './control-store-product-records.js';
 import type { WorkspaceDb } from './lifecycle-commit-p03.js';
@@ -26,6 +27,56 @@ function resumeProofSqlite(
     return source.sqlite;
   }
   return source;
+}
+
+/** SQLite-verifiable slice of the frozen Thread continuity basis passed by value to T1 (J3). */
+export const FrozenThreadContinuityBasisSchema = z.strictObject({
+  harnessKind: z.string().min(1).nullable(),
+  currentRun: z.string().min(1).nullable(),
+  reportingRunId: z.string().min(1).nullable(),
+  sourceLaunchId: z.string().min(1).nullable(),
+  packageSnapshotId: z.string().min(1).nullable(),
+  sessionRef: z.string().min(1).nullable(),
+  nativeHandleDigest: z.string().min(1).nullable(),
+  retainedStorage: z
+    .strictObject({
+      storageRef: z.string().min(1),
+      workSlotRef: z.string().min(1),
+      attachmentGeneration: z.number().int().positive(),
+    })
+    .nullable(),
+});
+
+export type FrozenThreadContinuityBasis = z.infer<typeof FrozenThreadContinuityBasisSchema>;
+
+/** Validates required mutable binding fields and refuses missing pointers when currentRun has a committed report. */
+export function assertThreadBindingConsistency(
+  sqlite: Database.Database,
+  binding: ThreadBindingFact
+): void {
+  if (typeof binding.harnessKind !== 'string' || !binding.harnessKind) {
+    throw new Error('The Thread binding has an invalid harnessKind.');
+  }
+  if (binding.sessionRef === null) {
+    if (binding.priorRunReport != null) {
+      throw new Error('The Thread binding has a priorRunReport without a sessionRef.');
+    }
+    if (typeof binding.currentRun === 'string' && binding.currentRun.length > 0) {
+      const committed = readDurableOriginalCommitByKey(
+        sqlite,
+        `turn-session-report:${binding.currentRun}`
+      );
+      if (
+        committed?.ownerModule === 'History' &&
+        committed.objectName === 'Turn' &&
+        committed.committedState === 'SessionReported'
+      ) {
+        throw new Error(
+          'The Thread binding lost its sessionRef and priorRunReport for a committed session report.'
+        );
+      }
+    }
+  }
 }
 
 /** Reads the reference selection and revisions to reserve for the existing Queued Turn. */
@@ -62,9 +113,7 @@ export function readQueuedSandboxTurn<T = undefined>(
     const binding = parseRecordObject(thread.recordJson).threadBinding as
       | ThreadBindingFact
       | undefined;
-    if (binding && binding.sessionRef === null && binding.priorRunReport != null) {
-      throw new Error('The Thread binding has a priorRunReport without a sessionRef.');
-    }
+    if (binding) assertThreadBindingConsistency(sqlite, binding);
     return {
       requestedSession: binding?.sessionRef ?? null,
       sourceReportRunId: binding?.priorRunReport?.runId ?? null,
@@ -161,13 +210,8 @@ export function readThreadResumeProof(
     | ThreadBindingFact
     | undefined;
   if (!binding) return null;
-  if (typeof binding.harnessKind !== 'string' || !binding.harnessKind) {
-    throw new Error('The Thread binding has an invalid harnessKind.');
-  }
+  assertThreadBindingConsistency(sqlite, binding);
   if (binding.sessionRef === null) {
-    if (binding.priorRunReport != null) {
-      throw new Error('The Thread binding has a priorRunReport without a sessionRef.');
-    }
     return null;
   }
   const runId = binding.priorRunReport?.runId;
@@ -204,6 +248,29 @@ export function readThreadContinuitySnapshot(
       proof,
     };
   });
+}
+
+/** Verifies the frozen Thread continuity basis by value inside the T1 transaction without re-selecting mode. */
+export function assertFrozenThreadContinuityBasisInTransaction(
+  sqlite: Database.Database,
+  workspaceId: string,
+  threadId: string,
+  expected: FrozenThreadContinuityBasis
+): void {
+  const { binding, proof } = readThreadContinuitySnapshot(sqlite, workspaceId, threadId);
+  const current: FrozenThreadContinuityBasis = {
+    harnessKind: proof?.harnessKind ?? binding?.harnessKind ?? null,
+    currentRun: binding?.currentRun ?? null,
+    reportingRunId: proof?.runId ?? null,
+    sourceLaunchId: proof?.launchId ?? null,
+    packageSnapshotId: proof?.packageSnapshotId ?? null,
+    sessionRef: proof?.sessionRef ?? null,
+    nativeHandleDigest: proof?.nativeHandleDigest ?? null,
+    retainedStorage: proof?.retainedStorage ?? null,
+  };
+  if (!isDeepStrictEqual(current, expected)) {
+    throw new Error('G1: frozen Thread continuity basis changed before T1 admission.');
+  }
 }
 
 /** Rebuilds the exact session.open/session.inspect selection strictly from durable facts, never mutable Thread pointers. */

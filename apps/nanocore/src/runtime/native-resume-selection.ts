@@ -283,7 +283,12 @@ export async function resolveThreadSessionPlanFromContinuityAsync(
   selected: ThreadSessionSelectionTarget,
   workspaceDb: WorkspaceSnapshotRootRef,
   captured: CapturedThreadContinuity,
-  liveResident?: ThreadBindResident | null
+  liveResident?: ThreadBindResident | null,
+  readNamedSnapshot?: (
+    workspaceId: string,
+    launchId: string,
+    snapshotId: string
+  ) => Promise<AgentEnvironmentPackageSnapshotReadRecord | null>
 ): Promise<ThreadSessionPlan> {
   if (!captured.ok) return refuseContinuityError(captured.error);
   const { continuity } = captured;
@@ -299,12 +304,18 @@ export async function resolveThreadSessionPlanFromContinuityAsync(
   }
   let snapshot: AgentEnvironmentPackageSnapshotReadRecord | null;
   try {
-    snapshot = await findNamedAgentEnvironmentPackageSnapshotAsync(
-      workspaceDb,
-      workspaceDb.workspaceId,
-      continuity.proof.launchId,
-      continuity.proof.packageSnapshotId
-    );
+    snapshot = readNamedSnapshot
+      ? await readNamedSnapshot(
+          workspaceDb.workspaceId,
+          continuity.proof.launchId,
+          continuity.proof.packageSnapshotId
+        )
+      : await findNamedAgentEnvironmentPackageSnapshotAsync(
+          workspaceDb,
+          workspaceDb.workspaceId,
+          continuity.proof.launchId,
+          continuity.proof.packageSnapshotId
+        );
   } catch {
     return {
       mode: 'refuse',
@@ -385,7 +396,14 @@ export async function selectThreadSessionPlanAsync(
   selected: ThreadSessionSelectionTarget,
   workspaceDb: WorkspaceDb | null,
   liveResident?: ThreadBindResident | null,
-  options?: { readonly closeAfterSnapshot?: boolean }
+  options?: {
+    readonly closeAfterSnapshot?: boolean;
+    readonly readNamedSnapshot?: (
+      workspaceId: string,
+      launchId: string,
+      snapshotId: string
+    ) => Promise<AgentEnvironmentPackageSnapshotReadRecord | null>;
+  }
 ): Promise<ThreadSessionPlan> {
   if (!workspaceDb) {
     return {
@@ -408,7 +426,8 @@ export async function selectThreadSessionPlanAsync(
     selected,
     rootRef,
     captured,
-    liveResident
+    liveResident,
+    options?.readNamedSnapshot
   );
 }
 

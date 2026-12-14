@@ -204,7 +204,6 @@ import {
   revokeVaultProviderCredential,
 } from './providers/vault-credential-resolver.js';
 import { registerRemoteMcpRoutes } from './remote-mcp-routes.js';
-import { findNamedAgentEnvironmentPackageSnapshot } from './runtime/aep-snapshot-ledger.js';
 import {
   evaluateCapturedPendingCall,
   executeCapturedPendingCall,
@@ -365,7 +364,6 @@ import {
   readWorkspaceObservationCutoff,
 } from './storage/work-observations.js';
 import { createWorkspaceSnapshotOperationImplementations } from './storage/workspace-backup.js';
-import { requireCompleteBackendWorkspaceHandleHandoff } from './storage/workspace-handoff-read.js';
 import { readFinishedDeletedWorkspaceRecovery } from './storage/workspace-recovery-journal.js';
 import { registerWorkspaceTransferRoutes } from './storage/workspace-transfer-routes.js';
 import { createHttpTelemetryMiddleware } from './telemetry.js';
@@ -942,30 +940,13 @@ export async function prepareNanoHostOwner(
         (input.kind === 'release' && input.cleanupProved) ||
         input.kind === 'mark-unknown' ||
         input.kind === 'purge-settle',
+      verifyWorkspaceHandoffInWorker: true,
       verifyWorkspaceHandoff(session) {
-        let workspace: WorkspaceDb | undefined;
-        try {
-          workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, session.workspaceId);
-          const record = findNamedAgentEnvironmentPackageSnapshot(
-            workspace,
-            session.workspaceId,
-            session.launchId,
-            session.packageSnapshotId
-          );
-          const pkg = record?.snapshot;
-          if (pkg?.scope.turnId !== session.turnId || pkg.scope.threadId !== session.threadId)
-            return false;
-          requireCompleteBackendWorkspaceHandleHandoff(workspace, pkg, {
-            backendKind: session.backendKind,
-            backendVersion: session.backendVersion,
-            workerSessionId: session.backendSessionId,
-          });
-          return true;
-        } catch {
-          return false;
-        } finally {
-          workspace?.sqlite.close();
-        }
+        return (
+          session.workspaceId.length > 0 &&
+          session.launchId.length > 0 &&
+          session.packageSnapshotId.length > 0
+        );
       },
       ...gate,
     }

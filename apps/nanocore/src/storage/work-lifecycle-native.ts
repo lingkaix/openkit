@@ -15,7 +15,10 @@ import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';
 import { controlThreads, controlTurns } from './schema/work-product.js';
 import { LaunchEvidenceSchema, readOriginalTurnRun } from './turn-launch-records.js';
 import {
+  assertFrozenThreadContinuityBasisInTransaction,
   assertSandboxTurnRunning,
+  assertThreadBindingConsistency,
+  type FrozenThreadContinuityBasis,
   readThreadResumeProof,
   readThreadResumeProofByRunId,
   wasSandboxTurnNeverAdmitted,
@@ -71,6 +74,7 @@ export function admitTurnWithThreadBindingInTransaction(
     readonly timestamp: string;
     readonly sandboxAdmission?: SandboxTurnAdmission;
     readonly sandboxParticipantId?: string;
+    readonly expectedContinuityBasis?: FrozenThreadContinuityBasis;
   }
 ): { readonly threadRevision: number; readonly turnRevision: number } {
   const originalKey = `turn-admit:${input.turnId}:${input.expectedTurnRevision}`;
@@ -172,8 +176,26 @@ export function admitTurnWithThreadBindingInTransaction(
         if (readGoalState(db, reservation.workspaceId, parentGoalId) !== 'Active')
           throw new Error('Turn T1 requires its original Goal to be Active.');
       }
-      if (binding && binding.sessionRef === null && binding.priorRunReport != null) {
-        throw new Error('G1: current thread binding has incomplete session report evidence.');
+      if (binding) {
+        assertThreadBindingConsistency(db, binding);
+      }
+      if (input.expectedContinuityBasis) {
+        const continuityWorkspaceId =
+          reservation?.workspaceId ??
+          drizzle(db)
+            .select({ workspaceId: controlThreads.workspaceId })
+            .from(controlThreads)
+            .where(eq(controlThreads.id, thread.id))
+            .get()?.workspaceId;
+        if (!continuityWorkspaceId) {
+          throw new Error('G1: missing Thread workspace identity for continuity basis check.');
+        }
+        assertFrozenThreadContinuityBasisInTransaction(
+          db,
+          continuityWorkspaceId,
+          thread.id,
+          input.expectedContinuityBasis
+        );
       }
       if (reservation) {
         if (
@@ -218,6 +240,8 @@ export function admitTurnWithThreadBindingInTransaction(
         } else {
           if (
             !binding ||
+            typeof binding.currentRun !== 'string' ||
+            binding.currentRun.length === 0 ||
             binding.harnessKind !== input.harnessKind ||
             binding.sessionRef !== reservation.requestedSession ||
             reservation.sourceReportRunId === null

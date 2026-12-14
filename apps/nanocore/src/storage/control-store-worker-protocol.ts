@@ -858,6 +858,7 @@ export type NanoHostOwnerMutation =
       readonly kind: 'backend-session';
       readonly input: NanoHostLocalBackendSessionInput;
       readonly coreIdentity?: string;
+      readonly verifyWorkspaceHandoff?: true;
     }
   | {
       readonly kind: 'backend-session-materialize';

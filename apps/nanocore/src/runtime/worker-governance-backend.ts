@@ -1291,7 +1291,8 @@ export interface WorkerGovernanceBackend extends ExecutionBackend {
     workspaceDb: WorkspaceDb,
     deliverRuntimeFiles?: () => Promise<void>,
     admitSandboxTurn?: (
-      reservation: import('../storage/sandbox-turn-admission-codecs.js').SandboxTurnAdmission
+      reservation: import('../storage/sandbox-turn-admission-codecs.js').SandboxTurnAdmission,
+      expectedContinuityBasis?: import('../storage/work-turn-admission-read.js').FrozenThreadContinuityBasis
     ) => Promise<SandboxTurnWorkspaceAdmission>
   ): Promise<void>;
 

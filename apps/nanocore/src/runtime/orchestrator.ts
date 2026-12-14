@@ -64,7 +64,18 @@ export interface StartTurnInput
   /** Exact durable execution attempt for the accepted pending Turn. */
   attemptId?: string;
   /** Continues the exact Scheduler-owned Turn after acknowledged predecessor release. */
+  /** Allows continuation of an already-running worker Turn when continuing its admitted lineage. */
   continueRunningWorkerTurn?: true;
+  /**
+   * Verified handoff for a release-refusal successor continuing an already-Running Turn with a new launch ID.
+   * Requires matching original T1 launch, predecessor attempt/launch, release fence, and a distinct new launch ID.
+   */
+  releaseRefusalContinuation?: {
+    readonly predecessorAttemptId: string;
+    readonly predecessorLaunchId: string;
+    readonly fenceRef: string;
+    readonly verifyOriginalT1: () => boolean;
+  };
   /** Scheduler-owned launch ID used when a lease already reserved lineage. */
   launchId?: string;
   /** Optional dependencies for tests and future orchestration expansion. */
@@ -373,12 +384,26 @@ export async function startTurn(input: StartTurnInput): Promise<TurnHandle> {
         .listThreadTurns(input.workspaceId, input.threadId)
         .find((candidate) => candidate.id === input.turnId)
     : undefined;
+  const existingLineageLaunchId = existing
+    ? (input.store.getTurnLineage(existing)?.launchId ?? null)
+    : null;
+  const validReleaseRefusalContinuation =
+    input.releaseRefusalContinuation !== undefined &&
+    input.attemptId !== undefined &&
+    !!input.launchId &&
+    input.releaseRefusalContinuation.fenceRef.startsWith('sandbox-release-refusal:') &&
+    input.releaseRefusalContinuation.predecessorAttemptId !== input.attemptId &&
+    input.launchId !== input.releaseRefusalContinuation.predecessorLaunchId &&
+    existingLineageLaunchId === input.releaseRefusalContinuation.predecessorLaunchId &&
+    input.releaseRefusalContinuation.verifyOriginalT1();
   const continuing =
     input.continueRunningWorkerTurn === true &&
     existing?.status === 'running' &&
     input.attemptId !== undefined &&
     !!input.launchId &&
-    (input.store.getTurnLineage(existing)?.launchId ?? null) === input.launchId;
+    (input.releaseRefusalContinuation !== undefined
+      ? validReleaseRefusalContinuation
+      : existingLineageLaunchId === input.launchId);
   if (
     existing &&
     ((!continuing && existing.status !== 'pending') || existing.agentId !== selectedAgent.id)
