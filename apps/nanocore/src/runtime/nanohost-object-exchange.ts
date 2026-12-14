@@ -1827,7 +1827,7 @@ export function createNanoHostObjectExchange(
       if (inventory.seq < existingCursor.lastAcceptedSeq) {
         throw new NanoHostObjectExchangeError(
           409,
-          'nanohost_object_sync_invalid',
+          'nanohost_object_sync_rejected',
           `Host inventory seq ${inventory.seq} regressed behind accepted cursor ${existingCursor.lastAcceptedSeq}.`
         );
       }
@@ -1835,7 +1835,7 @@ export function createNanoHostObjectExchange(
         if (syncBodyDigest !== existingCursor.lastSyncDigest) {
           throw new NanoHostObjectExchangeError(
             409,
-            'nanohost_object_sync_invalid',
+            'nanohost_object_sync_rejected',
             `Host inventory seq ${inventory.seq} replay body conflicts with previously accepted Sync.`
           );
         }
