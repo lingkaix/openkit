@@ -205,39 +205,22 @@ impl fmt::Display for ExecAbortReason {
 impl std::error::Error for ExecAbortReason {}
 
 /// Constructs a `Command` placed in its own process group (`process_group(0)`) via the single
-/// `exec_ctx` process boundary (SC7 / H-P3).
+/// `exec_ctx` process boundary (SC7 / H-P3 / R5).
 pub(crate) fn command_pgid(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = Command::new(program);
     cmd.process_group(0);
     cmd
 }
 
-/// Spawns a `Command` in its own process group (`process_group(0)`) via the single `exec_ctx`
-/// process boundary (SC7 / H-P3).
-pub(crate) fn spawn_command_pgid(cmd: &mut Command) -> std::io::Result<Child> {
-    cmd.process_group(0);
-    cmd.spawn()
+tokio::task_local! {
+    /// Active attempt `ExecCtx` scoped by `AttemptRuntime::spawn` so internal observation helpers
+    /// always spawn managed child process groups through `ExecCtx::spawn_pgid` (R5).
+    pub(crate) static CURRENT_ATTEMPT_CTX: ExecCtx;
 }
 
-/// Spawns an async `tokio::process::Command` with scrubbed Docker env and `kill_on_drop(true)`
-/// via the single `exec_ctx` process boundary (SC7).
-pub(crate) fn spawn_docker_metadata_command(
-    binary: impl AsRef<OsStr>,
-    host: &str,
-    args: &[&str],
-) -> std::io::Result<tokio::process::Child> {
-    tokio::process::Command::new(binary)
-        .args(["--host", host])
-        .args(args)
-        .env_remove("DOCKER_CONTEXT")
-        .env_remove("DOCKER_TLS_VERIFY")
-        .env_remove("DOCKER_CERT_PATH")
-        .env_remove("DOCKER_TLS")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
+/// Returns the active attempt's `ExecCtx` when executing inside `AttemptRuntime::spawn`.
+pub(crate) fn current_attempt_ctx() -> Option<ExecCtx> {
+    CURRENT_ATTEMPT_CTX.try_with(Clone::clone).ok()
 }
 
 /// Sleeps a blocking caller for a bounded poll step via `exec_ctx` (SC3).
@@ -648,8 +631,36 @@ impl ExecDeadline {
         }
     }
 
+    /// Spawns `command` in its own process group (`process_group(0)`) and registers it with this
+    /// deadline scope (R5 / H-P3 / SC7). This is the single managed child-process primitive.
+    pub(crate) fn spawn_pgid(
+        &self,
+        command: &mut std::process::Command,
+    ) -> Result<std::io::Result<RegisteredChild>, ExecAbortReason> {
+        self.spawn_pgid_notifying(command, None)
+    }
+
+    pub(crate) fn spawn_pgid_notifying(
+        &self,
+        command: &mut std::process::Command,
+        on_spawned: Option<&AtomicBool>,
+    ) -> Result<std::io::Result<RegisteredChild>, ExecAbortReason> {
+        self.check()?;
+        command.process_group(0);
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => return Ok(Err(err)),
+        };
+        if let Some(flag) = on_spawned {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.register_child(child, true).map(Ok)
+    }
+
     /// Registers a spawned child process with this deadline scope so cancellation or Epoch invalidation
     /// kills it immediately; if already aborted, kills and reaps the child before returning `Err`.
+    /// R4 / A15: if the process group cannot be proved empty (`ESRCH`), the registration is kept
+    /// so `AttemptRuntime` retains responsibility until `ESRCH`.
     pub(crate) fn register_child(
         &self,
         mut child: Child,
@@ -660,14 +671,6 @@ impl ExecDeadline {
             pid,
             pgid: own_process_group.then_some(pid),
         };
-        if let Err(reason) = self.check() {
-            entry.kill();
-            let _ = child.wait();
-            if let Some(pgid) = entry.pgid {
-                let _ = reap_process_group_until_empty(pgid);
-            }
-            return Err(reason);
-        }
         {
             let mut guard = self
                 .cancel
@@ -677,14 +680,16 @@ impl ExecDeadline {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.push(entry);
         }
-        // Re-check after registration to close any cancel race between check and push.
         if let Err(reason) = self.check() {
             entry.kill();
             let _ = child.wait();
-            if let Some(pgid) = entry.pgid {
-                let _ = reap_process_group_until_empty(pgid);
+            let group_empty = match entry.pgid {
+                Some(pgid) => reap_process_group_until_empty(pgid),
+                None => true,
+            };
+            if group_empty {
+                self.unregister_pid(entry);
             }
-            self.unregister_pid(entry);
             return Err(reason);
         }
         Ok(RegisteredChild {
@@ -692,6 +697,67 @@ impl ExecDeadline {
             entry,
             deadline: self.clone(),
         })
+    }
+
+    /// Returns true iff any registered child PIDs/PGIDs remain unproved/unreaped (R4 / A15).
+    pub(crate) fn has_remaining_children(&self) -> bool {
+        !self
+            .cancel
+            .state
+            .pids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+    }
+
+    /// Reaps any still-registered child PIDs/PGIDs, unregistering ONLY entries proved empty
+    /// (`ESRCH`). Returns `true` iff no unproved child registrations remain (R4 / A15).
+    pub(crate) fn reap_remaining_children_once(&self) -> bool {
+        let entries: Vec<RegisteredPid> = {
+            let guard = self
+                .cancel
+                .state
+                .pids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.clone()
+        };
+        if entries.is_empty() {
+            return true;
+        }
+        let mut all_empty = true;
+        for entry in entries {
+            entry.kill();
+            let group_empty = match entry.pgid {
+                Some(pgid) => reap_process_group_until_empty(pgid),
+                None => {
+                    if entry.pid > 1 {
+                        // SAFETY: signal 0 probes whether PID still exists.
+                        unsafe { libc::kill(entry.pid, 0) == -1 }
+                            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                    } else {
+                        true
+                    }
+                }
+            };
+            if group_empty {
+                self.unregister_pid(entry);
+            } else {
+                all_empty = false;
+            }
+        }
+        all_empty
+    }
+
+    /// Returns a child `ExecDeadline` sharing the same cancel handle, Epoch permit, and clock,
+    /// with its deadline capped to `min(self.deadline_at, cap)`.
+    pub(crate) fn with_capped_deadline(&self, cap: Instant) -> Self {
+        Self {
+            deadline_at: self.deadline_at.min(cap),
+            clock: Arc::clone(&self.clock),
+            cancel: self.cancel.clone(),
+            epoch: self.epoch.clone(),
+        }
     }
 
     fn unregister_pid(&self, entry: RegisteredPid) {
@@ -803,13 +869,12 @@ impl ExecCtx {
     }
 
     /// Spawns `command` in its own process group (`process_group(0)`) and registers it with this
-    /// context (H-P3 / SC7). Refuses before spawn if already aborted; sets `on_spawned` only after
-    /// OS spawn succeeds; on abort during/after spawn, kills and reaps the whole process group.
+    /// context (H-P3 / SC7 / R5). Delegates to the single `ExecDeadline::spawn_pgid_notifying` primitive.
     pub(crate) fn spawn_pgid(
         &self,
         command: &mut std::process::Command,
     ) -> Result<std::io::Result<RegisteredChild>, ExecAbortReason> {
-        self.spawn_pgid_notifying(command, None)
+        self.deadline.spawn_pgid(command)
     }
 
     pub(crate) fn spawn_pgid_notifying(
@@ -817,17 +882,31 @@ impl ExecCtx {
         command: &mut std::process::Command,
         on_spawned: Option<&AtomicBool>,
     ) -> Result<std::io::Result<RegisteredChild>, ExecAbortReason> {
-        use std::os::unix::process::CommandExt;
-        self.check()?;
-        command.process_group(0);
-        let child = match command.spawn() {
-            Ok(child) => child,
-            Err(err) => return Ok(Err(err)),
-        };
-        if let Some(flag) = on_spawned {
-            flag.store(true, Ordering::SeqCst);
+        self.deadline.spawn_pgid_notifying(command, on_spawned)
+    }
+
+    /// Returns a derived `ExecCtx` with the same attempt/cancel/Epoch permit and a capped deadline.
+    pub(crate) fn with_capped_deadline(&self, cap: Instant) -> Self {
+        Self {
+            attempt_id: self.attempt_id,
+            deadline: self.deadline.with_capped_deadline(cap),
         }
-        self.register_child(child, true).map(Ok)
+    }
+
+    /// Returns true iff any registered child PIDs/PGIDs remain unproved/unreaped (R4 / A15).
+    pub(crate) fn has_remaining_children(&self) -> bool {
+        self.deadline.has_remaining_children()
+    }
+
+    /// Reaps any still-registered child PIDs/PGIDs, returning `true` iff every registered group
+    /// has reached `ESRCH` (R4 / A15).
+    pub(crate) fn reap_remaining_children_once(&self) -> bool {
+        self.deadline.reap_remaining_children_once()
+    }
+
+    /// Immediately invalidates the shared Epoch permit bound to this attempt (R7 / B3).
+    pub(crate) fn invalidate_epoch(&self, reason: impl Into<String>) {
+        self.deadline.epoch.invalidate(reason);
     }
 
     /// Sleeps synchronously on a blocking worker thread for at most `max_wait`, bounded by
@@ -863,9 +942,21 @@ impl RegisteredChild {
         self.entry.pid
     }
 
+    /// Takes the child's piped stdin handle, if configured.
+    pub(crate) fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.child.as_mut().and_then(|c| c.stdin.take())
+    }
+
+    /// Takes the child's piped stdout handle, if configured.
+    pub(crate) fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.as_mut().and_then(|c| c.stdout.take())
+    }
+
     /// Waits for the child process to exit while polling `ctx.check()`; on normal exit, error,
     /// or abort, unconditionally kills any remaining members of an owned process group and waits
-    /// until the group is proved empty (`ESRCH`) before unregistering and returning (H-P3).
+    /// until the group is proved empty (`ESRCH`) before unregistering and returning (H-P3 / R4).
+    /// If `ESRCH` cannot be proved, the registration is KEPT so `AttemptRuntime` retains
+    /// responsibility until `ESRCH`.
     pub(crate) fn wait_blocking(mut self) -> Result<ExitStatus, ExecAbortReason> {
         let poll_interval = Duration::from_millis(10);
         loop {
@@ -877,8 +968,9 @@ impl RegisteredChild {
                             Some(pgid) => reap_process_group_until_empty(pgid),
                             None => true,
                         };
-                        self.deadline.unregister_pid(self.entry);
-                        if !group_empty {
+                        if group_empty {
+                            self.deadline.unregister_pid(self.entry);
+                        } else {
                             return Err(self
                                 .deadline
                                 .check()
@@ -917,15 +1009,19 @@ impl RegisteredChild {
     }
 
     /// Sends SIGKILL (to process group if owned, else PID), synchronously reaps the leader via
-    /// `wait()`, and waits until the entire process group reaches `ESRCH` (H-P3).
+    /// `wait()`, and waits until the entire process group reaches `ESRCH` (H-P3 / R4).
+    /// Unregisters ONLY when `ESRCH` is proved.
     pub(crate) fn kill_and_reap(&mut self) -> Option<ExitStatus> {
         let mut child = self.child.take()?;
         self.entry.kill();
         let status = child.wait().ok();
-        if let Some(pgid) = self.entry.pgid {
-            let _ = reap_process_group_until_empty(pgid);
+        let group_empty = match self.entry.pgid {
+            Some(pgid) => reap_process_group_until_empty(pgid),
+            None => true,
+        };
+        if group_empty {
+            self.deadline.unregister_pid(self.entry);
         }
-        self.deadline.unregister_pid(self.entry);
         status
     }
 }

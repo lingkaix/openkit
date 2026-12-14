@@ -994,62 +994,66 @@ fn run_image_metadata_command_cancellable(
         .stdin(Stdio::null())
         .stdout(Stdio::from(OwnedFd::from(writer)))
         .stderr(Stdio::inherit());
-    let mut child =
-        crate::exec_ctx::spawn_command_pgid(&mut command).map_err(|_| ImageImportError::Inspect)?;
+    let bound = crate::exec_ctx::ExecDeadline::from_std_deadline(deadline);
+    let mut registered = bound
+        .spawn_pgid(&mut command)
+        .map_err(|_| ImageImportError::Inspect)?
+        .map_err(|_| ImageImportError::Inspect)?;
     drop(command);
-    let result = (|| {
+    let read_result = (|| {
         let mut output = Vec::new();
         let mut buffer = [0_u8; 1024];
-        let mut eof = false;
         loop {
-            if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-                return Err(ImageImportError::Inspect);
-            }
-            loop {
-                match stdout.read(&mut buffer) {
-                    Ok(0) => {
-                        eof = true;
-                        break;
-                    }
-                    Ok(count) => {
-                        if output.len() + count > 8192 {
-                            return Err(ImageImportError::Inspect);
-                        }
-                        output.extend_from_slice(&buffer[..count]);
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => return Err(ImageImportError::Inspect),
-                }
-            }
             if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst))
                 || Instant::now() >= deadline
             {
                 return Err(ImageImportError::Inspect);
             }
-            match child.try_wait() {
-                Ok(Some(status)) if !status.success() => return Err(ImageImportError::Inspect),
-                Ok(Some(_)) if eof => {
-                    return String::from_utf8(output).map_err(|_| ImageImportError::Inspect);
+            match stdout.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    if output.len() + count > 8192 {
+                        return Err(ImageImportError::Inspect);
+                    }
+                    output.extend_from_slice(&buffer[..count]);
                 }
-                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    crate::exec_ctx::sleep_blocking_step(Duration::from_millis(5));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => return Err(ImageImportError::Inspect),
             }
-            crate::exec_ctx::sleep_blocking_step(Duration::from_millis(5));
         }
+        String::from_utf8(output).map_err(|_| ImageImportError::Inspect)
     })();
-    if result.is_err() {
-        let _ = child.kill();
+    drop(stdout);
+    match read_result {
+        Ok(text) => {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                let _ = registered.kill_and_reap();
+                return Err(ImageImportError::Inspect);
+            }
+            let status = registered
+                .wait_blocking()
+                .map_err(|_| ImageImportError::Inspect)?;
+            if status.success() {
+                Ok(text)
+            } else {
+                Err(ImageImportError::Inspect)
+            }
+        }
+        Err(err) => {
+            let _ = registered.kill_and_reap();
+            Err(err)
+        }
     }
-    let _ = child.wait();
-    result
 }
 
 fn run_bounded_probe(command: Command, deadline: Instant) -> Result<bool, ImageImportError> {
     run_bounded_probe_cancellable(command, deadline, None)
 }
 
-/// Waits for one presence probe, actively killing and reaping the child on cancel or deadline (G8).
+/// Waits for one presence probe through `ExecDeadline::spawn_pgid` (R5 / G8).
 fn run_bounded_probe_cancellable(
     mut command: Command,
     deadline: Instant,
@@ -1062,29 +1066,18 @@ fn run_bounded_probe_cancellable(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
-    let mut child =
-        crate::exec_ctx::spawn_command_pgid(&mut command).map_err(|_| ImageImportError::Probe)?;
-    loop {
-        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(ImageImportError::Probe);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status.success()),
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(ImageImportError::Probe);
-            }
-            Ok(None) => crate::exec_ctx::sleep_blocking_step(Duration::from_millis(5)),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(ImageImportError::Probe);
-            }
-        }
+    let bound = crate::exec_ctx::ExecDeadline::from_std_deadline(deadline);
+    let registered = bound
+        .spawn_pgid(&mut command)
+        .map_err(|_| ImageImportError::Probe)?
+        .map_err(|_| ImageImportError::Probe)?;
+    let status = registered
+        .wait_blocking()
+        .map_err(|_| ImageImportError::Probe)?;
+    if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err(ImageImportError::Probe);
     }
+    Ok(status.success())
 }
 
 /// Direct Docker CLI projection bound to the epoch-private socket.
@@ -1685,15 +1678,15 @@ impl DockerImageBackend {
             .stdin(Stdio::from(content))
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
-        let mut child = crate::exec_ctx::spawn_command_pgid(&mut cmd)
+        let bound = crate::exec_ctx::ExecDeadline::from_std_deadline(deadline);
+        let registered = bound
+            .spawn_pgid_notifying(&mut cmd, backend_contacted)
+            .map_err(|_| GatedLoadError::FailedBeforeContact)?
             .map_err(|_| GatedLoadError::FailedBeforeContact)?;
-        if let Some(contacted) = backend_contacted {
-            contacted.store(true, Ordering::SeqCst);
-        }
-        let ok = match cancelled {
-            Some(flag) => wait_for_child_success_cancellable(&mut child, deadline, flag),
-            None => wait_for_child_success(&mut child, deadline),
-        };
+        let ok = registered
+            .wait_blocking()
+            .is_ok_and(|status| status.success())
+            && !cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst));
         if ok {
             Ok(())
         } else {

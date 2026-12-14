@@ -1491,11 +1491,10 @@ impl PersistentVolumeStore {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
-        let child = crate::exec_ctx::spawn_command_pgid(&mut cmd)
-            .map_err(|_| "private Docker command failed")?;
         let registered = ctx
-            .register_child(child, true)
-            .map_err(|_| "private Docker command aborted")?;
+            .spawn_pgid(&mut cmd)
+            .map_err(|_| "private Docker command aborted")?
+            .map_err(|_| "private Docker command failed")?;
         let status = registered
             .wait_blocking()
             .map_err(|_| "private Docker command aborted")?;
@@ -1518,15 +1517,13 @@ impl PersistentVolumeStore {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        let mut child = crate::exec_ctx::spawn_command_pgid(&mut cmd)
+        let mut registered = ctx
+            .spawn_pgid(&mut cmd)
+            .map_err(|_| "private Docker inspection aborted")?
             .map_err(|_| "private Docker inspection failed")?;
-        let stdout = child
-            .stdout
-            .take()
+        let stdout = registered
+            .take_stdout()
             .ok_or("private Docker inspection failed")?;
-        let registered = ctx
-            .register_child(child, true)
-            .map_err(|_| "private Docker inspection aborted")?;
         let reader = NonBlockingPipeReader::new(stdout, || {
             ctx.check().map_err(|_| ())?;
             Ok(ctx.remaining())
@@ -1560,12 +1557,11 @@ impl PersistentVolumeStore {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        let mut child = crate::exec_ctx::spawn_command_pgid(&mut command)
+        let mut registered = ctx
+            .spawn_pgid(&mut command)
+            .map_err(|_| SeedCopyFailure::CopyFailed)?
             .map_err(|_| SeedCopyFailure::CopyFailed)?;
-        let stdout = child.stdout.take().ok_or(SeedCopyFailure::CopyFailed)?;
-        let registered = ctx
-            .register_child(child, true)
-            .map_err(|_| SeedCopyFailure::CopyFailed)?;
+        let stdout = registered.take_stdout().ok_or(SeedCopyFailure::CopyFailed)?;
         let reader = NonBlockingPipeReader::new(stdout, || {
             ctx.check().map_err(|_| ())?;
             Ok(ctx.remaining())

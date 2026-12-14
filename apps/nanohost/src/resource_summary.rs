@@ -86,17 +86,19 @@ fn keyed_counter(raw: Option<&str>, key: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-/// Observes only the current Sandbox on the Epoch-private Docker connection.
+/// Observes only the current Sandbox on the Epoch-private Docker connection through `ctx` (R5).
 ///
 /// The lifecycle owner finishes or drops this future before starting SDK deletion,
 /// within the existing operation deadline. Its own one-second cap also bounds direct
-/// collection. The pinned SDK already enables Tokio process facilities.
+/// collection. Every subprocess spawns through `ExecCtx::spawn_pgid`.
 pub(crate) async fn observe_before_delete(
+    ctx: &crate::exec_ctx::ExecCtx,
     socket: &std::path::Path,
     sandbox_id: &str,
     sandbox_name: &str,
 ) -> Option<serde_json::Value> {
-    observe_from_sources(
+    observe_from_sources_with_ctx(
+        ctx,
         socket,
         sandbox_id,
         sandbox_name,
@@ -108,6 +110,7 @@ pub(crate) async fn observe_before_delete(
 }
 
 /// Supplies private source paths explicitly so fixtures never contact a real backend.
+/// Requires an active attempt `ExecCtx` (R5: never spawns unmanaged children).
 pub(crate) async fn observe_from_sources(
     socket: &std::path::Path,
     sandbox_id: &str,
@@ -116,16 +119,38 @@ pub(crate) async fn observe_from_sources(
     proc_root: &std::path::Path,
     cgroup_root: &std::path::Path,
 ) -> Option<serde_json::Value> {
+    let ctx = crate::exec_ctx::current_attempt_ctx()?;
+    observe_from_sources_with_ctx(
+        &ctx,
+        socket,
+        sandbox_id,
+        sandbox_name,
+        docker_binary,
+        proc_root,
+        cgroup_root,
+    )
+    .await
+}
+
+pub(crate) async fn observe_from_sources_with_ctx(
+    ctx: &crate::exec_ctx::ExecCtx,
+    socket: &std::path::Path,
+    sandbox_id: &str,
+    sandbox_name: &str,
+    docker_binary: &std::path::Path,
+    proc_root: &std::path::Path,
+    cgroup_root: &std::path::Path,
+) -> Option<serde_json::Value> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
-    let bound = crate::exec_ctx::ExecDeadline::from_std_deadline(deadline.into_std());
-    bound.run_cancellable(async {
-        let id = exact_container_id(docker_binary, socket, sandbox_id, sandbox_name).await?;
+    let bounded_ctx = ctx.with_capped_deadline(deadline.into_std());
+    bounded_ctx.run_cancellable(async {
+        let id = exact_container_id(&bounded_ctx, docker_binary, socket, sandbox_id, sandbox_name).await?;
         let id = id.as_str();
         // Project no environment, logs, arbitrary labels or State.Error into private stdout.
         let args = ["container", "inspect", "--format",
             r#"[{"Id":{{json .Id}},"State":{"Pid":{{json .State.Pid}},"Status":{{json .State.Status}},"OOMKilled":{{json .State.OOMKilled}}},"Config":{"Labels":{"openshell.ai/managed-by":{{json (index .Config.Labels "openshell.ai/managed-by")}},"openshell.ai/sandbox-namespace":{{json (index .Config.Labels "openshell.ai/sandbox-namespace")}},"openshell.ai/sandbox-id":{{json (index .Config.Labels "openshell.ai/sandbox-id")}},"openshell.ai/sandbox-name":{{json (index .Config.Labels "openshell.ai/sandbox-name")}}}}}]"#,
             id];
-        let inspect = docker_metadata(docker_binary, socket, &args).await?;
+        let inspect = docker_metadata(&bounded_ctx, docker_binary, socket, &args).await?;
         let container = exact_container(&inspect, id, sandbox_id, sandbox_name)?;
         let pid = container["State"]["Pid"].as_u64().filter(|pid| *pid > 0);
         let cgroup = pid.and_then(|pid| {
@@ -144,7 +169,7 @@ pub(crate) async fn observe_from_sources(
         let values = ["memory.peak", "memory.events", "cpu.stat", "pids.peak"]
             .map(|file| cgroup.as_ref().and_then(|root| kernel_metadata(&root.join(file), deadline)));
         // A gone or replaced container must not leave a partial stale observation.
-        let final_inspect = docker_metadata(docker_binary, socket, &args).await?;
+        let final_inspect = docker_metadata(&bounded_ctx, docker_binary, socket, &args).await?;
         let final_container = exact_container(&final_inspect, id, sandbox_id, sandbox_name)?;
         let same_pid = final_container["State"]["Pid"].as_u64() == pid;
         let fields = values.each_ref().map(|value| if same_pid { value.as_deref() } else { None });
@@ -156,6 +181,7 @@ pub(crate) async fn observe_from_sources(
 
 /// Resolves one exact workload using the stock identity labels and split runtime role.
 async fn exact_container_id(
+    ctx: &crate::exec_ctx::ExecCtx,
     binary: &std::path::Path,
     socket: &std::path::Path,
     sandbox_id: &str,
@@ -164,6 +190,7 @@ async fn exact_container_id(
     let id_filter = format!("label=openshell.ai/sandbox-id={sandbox_id}");
     let name_filter = format!("label=openshell.ai/sandbox-name={sandbox_name}");
     let ids = docker_metadata(
+        ctx,
         binary,
         socket,
         &[
@@ -197,48 +224,110 @@ async fn exact_container_id(
 /// Observes only mount facts and the same exact native identity used by deletion.
 /// It excludes environment values and logs even from the private command output.
 pub(crate) async fn observe_credential_mounts(
+    ctx: &crate::exec_ctx::ExecCtx,
     socket: &std::path::Path,
     sandbox_id: &str,
     sandbox_name: &str,
 ) -> Option<serde_json::Value> {
     let binary = std::path::Path::new("/usr/bin/docker");
-    crate::exec_ctx::ExecDeadline::from_std_deadline(
+    let bounded_ctx = ctx.with_capped_deadline(
         std::time::Instant::now() + std::time::Duration::from_secs(5),
-    )
-    .run_cancellable(async {
-        let id = exact_container_id(binary, socket, sandbox_id, sandbox_name).await?;
-        let raw = docker_metadata(binary, socket, &["container", "inspect", "--format",
-            r#"[{"Id":{{json .Id}},"Mounts":{{json .Mounts}},"Config":{"Labels":{"openshell.ai/managed-by":{{json (index .Config.Labels "openshell.ai/managed-by")}},"openshell.ai/sandbox-namespace":{{json (index .Config.Labels "openshell.ai/sandbox-namespace")}},"openshell.ai/sandbox-id":{{json (index .Config.Labels "openshell.ai/sandbox-id")}},"openshell.ai/sandbox-name":{{json (index .Config.Labels "openshell.ai/sandbox-name")}}}}}]"#, &id]).await?;
-        let row = exact_container(&raw, &id, sandbox_id, sandbox_name)?;
-        row.get("Mounts").cloned()
-    })
-    .await
-    .ok()
-    .flatten()
+    );
+    bounded_ctx
+        .run_cancellable(async {
+            let id = exact_container_id(&bounded_ctx, binary, socket, sandbox_id, sandbox_name).await?;
+            let raw = docker_metadata(&bounded_ctx, binary, socket, &["container", "inspect", "--format",
+                r#"[{"Id":{{json .Id}},"Mounts":{{json .Mounts}},"Config":{"Labels":{"openshell.ai/managed-by":{{json (index .Config.Labels "openshell.ai/managed-by")}},"openshell.ai/sandbox-namespace":{{json (index .Config.Labels "openshell.ai/sandbox-namespace")}},"openshell.ai/sandbox-id":{{json (index .Config.Labels "openshell.ai/sandbox-id")}},"openshell.ai/sandbox-name":{{json (index .Config.Labels "openshell.ai/sandbox-name")}}}}}]"#, &id]).await?;
+            let row = exact_container(&raw, &id, sandbox_id, sandbox_name)?;
+            row.get("Mounts").cloned()
+        })
+        .await
+        .ok()
+        .flatten()
 }
 
-/// Runs only bounded metadata commands; dropping any wait kills the owned child.
+/// Runs only bounded metadata commands through `ExecCtx::spawn_pgid` (R5 / A02):
+/// kills and reaps the entire process group to `ESRCH` on normal exit, error, timeout, or drop.
 async fn docker_metadata(
+    ctx: &crate::exec_ctx::ExecCtx,
     binary: &std::path::Path,
     socket: &std::path::Path,
     args: &[&str],
 ) -> Option<String> {
-    use tokio::io::AsyncReadExt;
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::process::Stdio;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let binary = binary.to_path_buf();
     let host = format!("unix://{}", socket.display());
-    let mut child =
-        crate::exec_ctx::spawn_docker_metadata_command(binary, &host, args).ok()?;
-    let mut output = Vec::new();
-    child
-        .stdout
-        .take()?
-        .take(8193)
-        .read_to_end(&mut output)
-        .await
-        .ok()?;
-    if output.len() > 8192 || !child.wait().await.ok()?.success() {
-        return None;
+    let owned_args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let ctx_owned = ctx.clone();
+    let dropped = Arc::new(AtomicBool::new(false));
+    struct DropCancel(Arc<AtomicBool>);
+    impl Drop for DropCancel {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
     }
-    String::from_utf8(output).ok()
+    let _drop_guard = DropCancel(Arc::clone(&dropped));
+    let dropped_worker = Arc::clone(&dropped);
+
+    crate::attempt_runtime::spawn_epoch_blocking(move || {
+        let mut cmd = crate::exec_ctx::command_pgid(&binary);
+        cmd.args(["--host", &host])
+            .args(&owned_args)
+            .env_remove("DOCKER_CONTEXT")
+            .env_remove("DOCKER_TLS_VERIFY")
+            .env_remove("DOCKER_CERT_PATH")
+            .env_remove("DOCKER_TLS")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut registered = ctx_owned.spawn_pgid(&mut cmd).ok()?.ok()?;
+        let mut stdout = registered.take_stdout()?;
+        // SAFETY: fcntl acts on our owned pipe fd; O_NONBLOCK avoids blocking past cancel/drop.
+        if unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+            let _ = registered.kill_and_reap();
+            return None;
+        }
+        let mut output = Vec::new();
+        let mut buf = [0_u8; 4096];
+        loop {
+            if dropped_worker.load(Ordering::SeqCst) || ctx_owned.check().is_err() {
+                let _ = registered.kill_and_reap();
+                return None;
+            }
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    output.extend_from_slice(&buf[..n]);
+                    if output.len() > 8192 {
+                        let _ = registered.kill_and_reap();
+                        return None;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    ctx_owned.sleep_blocking_bounded(std::time::Duration::from_millis(5));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    let _ = registered.kill_and_reap();
+                    return None;
+                }
+            }
+        }
+        drop(stdout);
+        let status = registered.wait_blocking().ok()?;
+        if !status.success() || dropped_worker.load(Ordering::SeqCst) {
+            return None;
+        }
+        String::from_utf8(output).ok()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Rejects ambiguous or changed backend identity before reading kernel counters.
@@ -336,15 +425,26 @@ pub(crate) mod collector_tests {
 
         /// Runs the actual bounded collector against this fixture's sources.
         pub(crate) async fn observe(&self) -> Option<serde_json::Value> {
-            observe_from_sources(
-                &self.socket,
-                "sandbox-id",
-                "sandbox-name",
-                &self.binary,
-                &self.proc_root,
-                &self.cgroup_root,
-            )
-            .await
+            let ctx = crate::exec_ctx::ExecCtx::bind_deadline(
+                crate::host_control::AttemptId::for_test(1),
+                std::time::Instant::now() + Duration::from_secs(5),
+                std::sync::Arc::new(crate::exec_ctx::SystemClock::new()),
+                crate::exec_ctx::AttemptCancelHandle::new(),
+                crate::exec_ctx::EpochCancelToken::new(),
+            );
+            crate::exec_ctx::CURRENT_ATTEMPT_CTX
+                .scope(
+                    ctx,
+                    observe_from_sources(
+                        &self.socket,
+                        "sandbox-id",
+                        "sandbox-name",
+                        &self.binary,
+                        &self.proc_root,
+                        &self.cgroup_root,
+                    ),
+                )
+                .await
         }
 
         /// Waits for proof that the fake private command actually started.

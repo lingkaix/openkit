@@ -2088,6 +2088,7 @@ async fn issue_sandbox_create(
             if let Some(carrier_ref) = carrier.as_ref() {
                 let mounts_ok = ctx
                     .run_cancellable(crate::resource_summary::observe_credential_mounts(
+                        ctx,
                         &deps.docker_socket,
                         &sandbox.id,
                         &sandbox.name,
@@ -2410,6 +2411,7 @@ async fn execute_physical_stop_once(
                     );
                     ctx.run_cancellable(obs_deadline.run_cancellable(
                         crate::resource_summary::observe_before_delete(
+                            ctx,
                             &deps.docker_socket,
                             native_id,
                             name,

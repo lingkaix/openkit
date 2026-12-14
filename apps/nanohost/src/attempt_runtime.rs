@@ -89,12 +89,46 @@ pub(crate) struct ReapSignal {
 }
 
 /// Completion notice emitted strictly after the worker and all attempt children have proved exit.
+///
+/// R4 / A14: private `_sealed` field prevents construction outside `attempt_runtime`.
 pub(crate) struct AttemptExitNotice {
     pub key: AttemptKey,
     pub outcome: ExecutorOutcome,
     pub returns: AttemptReturns,
     pub residue: AttemptResidue,
     pub proof: Option<AttemptProof>,
+    _sealed: (),
+}
+
+impl AttemptExitNotice {
+    fn new(
+        key: AttemptKey,
+        outcome: ExecutorOutcome,
+        returns: AttemptReturns,
+        residue: AttemptResidue,
+        proof: Option<AttemptProof>,
+    ) -> Self {
+        Self {
+            key,
+            outcome,
+            returns,
+            residue,
+            proof,
+            _sealed: (),
+        }
+    }
+
+    /// Test-double constructor for pure `HostControl` unit tests (09:56Z SUP-ANSWER).
+    #[cfg(test)]
+    pub(crate) fn for_unit_test(
+        key: AttemptKey,
+        outcome: ExecutorOutcome,
+        returns: AttemptReturns,
+        residue: AttemptResidue,
+        proof: Option<AttemptProof>,
+    ) -> Self {
+        Self::new(key, outcome, returns, residue, proof)
+    }
 }
 
 /// Result of `AttemptRuntime::spawn(grant, loans, work)` (Delta 1).
@@ -198,18 +232,19 @@ impl AttemptCompletionSlot {
                 work.residue = AttemptResidue::Unknown;
             }
         }
-        Some(AttemptExitNotice {
-            key: self.key.clone(),
-            outcome: work.outcome,
-            returns: work.returns,
-            residue: work.residue,
-            proof: work.proof,
-        })
+        Some(AttemptExitNotice::new(
+            self.key.clone(),
+            work.outcome,
+            work.returns,
+            work.residue,
+            work.proof,
+        ))
     }
 }
 
 struct SharedAttemptEntry {
     slot: Mutex<AttemptCompletionSlot>,
+    ctx: crate::exec_ctx::ExecCtx,
     done_tx: mpsc::UnboundedSender<AttemptExitNotice>,
     reaper_tx: mpsc::UnboundedSender<ReapSignal>,
 }
@@ -814,10 +849,43 @@ impl AttemptRuntime {
         tokio::spawn(async move {
             while let Some(signal) = reaper_rx.recv().await {
                 if let Some(ChildResource::Process { pid, pgid }) = signal.child {
-                    let _ = dispatch_isolated_cleanup(&runtime.inner.cleanup_worker, move || {
-                        kill_and_wait_pid(pid, pgid)
-                    })
-                    .await;
+                    loop {
+                        let proved =
+                            dispatch_isolated_cleanup(&runtime.inner.cleanup_worker, move || {
+                                kill_and_wait_pid(pid, pgid).0
+                            })
+                            .await
+                            .unwrap_or(false);
+                        if proved {
+                            break;
+                        }
+                        crate::exec_ctx::sleep_async_step(std::time::Duration::from_millis(50))
+                            .await;
+                    }
+                }
+                let entry_ctx = {
+                    let active = runtime
+                        .inner
+                        .active
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    active.get(&signal.key).map(|entry| entry.ctx.clone())
+                };
+                if let Some(ctx) = entry_ctx {
+                    while ctx.has_remaining_children() {
+                        let ctx_clone = ctx.clone();
+                        let proved =
+                            dispatch_isolated_cleanup(&runtime.inner.cleanup_worker, move || {
+                                ctx_clone.reap_remaining_children_once()
+                            })
+                            .await
+                            .unwrap_or(false);
+                        if proved {
+                            break;
+                        }
+                        crate::exec_ctx::sleep_async_step(std::time::Duration::from_millis(50))
+                            .await;
+                    }
                 }
                 runtime.confirm_reaped_after_panic(&signal.key, signal.ticket_id);
             }
@@ -891,8 +959,10 @@ impl AttemptRuntime {
             };
         };
         let key = grant.key.clone();
+        let ctx_for_attempt = grant.ctx.clone();
         let entry = Arc::new(SharedAttemptEntry {
             slot: Mutex::new(AttemptCompletionSlot::new(key.clone())),
+            ctx: ctx_for_attempt.clone(),
             done_tx: self.inner.done_tx.clone(),
             reaper_tx: self.inner.reaper_tx.clone(),
         });
@@ -918,8 +988,37 @@ impl AttemptRuntime {
         };
         let runtime_cleanup = self.clone();
         let key_cleanup = key.clone();
+        let entry_reap = Arc::clone(&entry);
         tokio::spawn(async move {
-            let result = work(grant, loans, handle).await;
+            let result = crate::exec_ctx::CURRENT_ATTEMPT_CTX
+                .scope(ctx_for_attempt.clone(), work(grant, loans, handle))
+                .await;
+            // R4 / A15: if any registered child process group has not proved ESRCH, keep
+            // attempt registration and responsibility until ESRCH is proved; record cleanup fault
+            // so the attempt cannot report clean success.
+            if ctx_for_attempt.has_remaining_children() {
+                {
+                    let mut slot = entry_reap
+                        .slot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    slot.failed_cleanups
+                        .push("unproved_process_group_reaped".to_owned());
+                }
+                while ctx_for_attempt.has_remaining_children() {
+                    let ctx_clone = ctx_for_attempt.clone();
+                    let proved = dispatch_isolated_cleanup(
+                        &runtime_cleanup.inner.cleanup_worker,
+                        move || ctx_clone.reap_remaining_children_once(),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if proved {
+                        break;
+                    }
+                    crate::exec_ctx::sleep_async_step(std::time::Duration::from_millis(50)).await;
+                }
+            }
             // Release the exec:aggregate lane permit strictly BEFORE emitting AttemptExited so
             // the owner loop can immediately dispatch queued work on the freed lane without racing.
             drop(permit);

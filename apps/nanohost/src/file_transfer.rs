@@ -677,6 +677,7 @@ impl SandboxTransferClient for OpenShellTransferClient {
     ) -> Pin<Box<dyn Future<Output = Result<Option<Value>, ExecAbortReason>> + Send + 'a>> {
         Box::pin(async move {
             ctx.run_cancellable(crate::resource_summary::observe_credential_mounts(
+                ctx,
                 &self.docker_socket,
                 sandbox_id,
                 sandbox_name,

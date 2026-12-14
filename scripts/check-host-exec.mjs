@@ -340,6 +340,9 @@ function check(file, source) {
     ) {
       flag('SC5', i, 'release deadline belongs to host_kernel');
     }
+    if (/(?:^|::)tokio::process::Command\b/.test(path)) {
+      flag('SC7', i, 'tokio::process::Command bypasses ExecCtx::spawn_pgid');
+    }
     const daemon =
       epoch &&
       call &&
@@ -511,6 +514,13 @@ const samples = [
     'use std::process::Command as Cmd; fn run() { Cmd::new(tool); }',
     'epoch_coordinator.rs',
     'fn spawn_member() { command.spawn(); }',
+  ],
+  [
+    'SC7',
+    'exec_ctx.rs',
+    'fn meta() { tokio::process::Command::new("docker"); }',
+    'exec_ctx.rs',
+    'fn spawn_pgid() { std::process::Command::new("docker"); }',
   ],
   [
     'SC8',

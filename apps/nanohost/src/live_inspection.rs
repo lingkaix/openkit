@@ -777,11 +777,20 @@ fn systemd_observation(deadline: Instant) -> Result<String, Failure> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = crate::exec_ctx::spawn_command_pgid(&mut cmd)
+    let bound = crate::exec_ctx::ExecDeadline::from_std_deadline(deadline);
+    let mut registered = bound
+        .spawn_pgid(&mut cmd)
+        .map_err(|_| Failure::UnitUnavailable)?
         .map_err(|_| Failure::UnitUnavailable)?;
-    let result = (|| {
+    let mut output = match registered.take_stdout() {
+        Some(stdout) => stdout,
+        None => {
+            let _ = registered.kill_and_reap();
+            return Err(Failure::UnitUnavailable);
+        }
+    };
+    let read_result = (|| {
         use std::os::fd::AsRawFd;
-        let mut output = child.stdout.take().ok_or(Failure::UnitUnavailable)?;
         // SAFETY: fcntl acts on our owned pipe descriptor; O_NONBLOCK changes no owner.
         if unsafe { libc::fcntl(output.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
             return Err(Failure::UnitUnavailable);
@@ -804,21 +813,25 @@ fn systemd_observation(deadline: Instant) -> Result<String, Failure> {
                 Err(_) => return Err(Failure::UnitUnavailable),
             }
         }
-        loop {
-            check_deadline(deadline).map_err(|_| Failure::UnitUnavailable)?;
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => break,
-                Ok(Some(_)) | Err(_) => return Err(Failure::UnitUnavailable),
-                Ok(None) => crate::exec_ctx::sleep_blocking_step(Duration::from_millis(5)),
-            }
-        }
         String::from_utf8(bytes).map_err(|_| Failure::UnitUnavailable)
     })();
-    if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+    drop(output);
+    match read_result {
+        Ok(text) => {
+            let status = registered
+                .wait_blocking()
+                .map_err(|_| Failure::UnitUnavailable)?;
+            if status.success() {
+                Ok(text)
+            } else {
+                Err(Failure::UnitUnavailable)
+            }
+        }
+        Err(err) => {
+            let _ = registered.kill_and_reap();
+            Err(err)
+        }
     }
-    result
 }
 
 /// Validates binding and hashes only the sorted, string-valued canonical map.

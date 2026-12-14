@@ -1689,11 +1689,9 @@ impl BuildPlan {
                 .stdin(Stdio::null())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit());
-            let child =
-                crate::exec_ctx::spawn_command_pgid(&mut cmd).map_err(|_| AcquisitionError::Backend)?;
-            mutated.store(true, std::sync::atomic::Ordering::SeqCst);
             let registered = ctx
-                .register_child(child, true)
+                .spawn_pgid_notifying(&mut cmd, Some(mutated))
+                .map_err(|_| AcquisitionError::Backend)?
                 .map_err(|_| AcquisitionError::Backend)?;
             let status = registered
                 .wait_blocking()
@@ -2379,10 +2377,9 @@ fn bounded_command_output_with_deadline(
         .stdin(Stdio::null())
         .stdout(Stdio::from(output))
         .stderr(Stdio::null());
-    let child = crate::exec_ctx::spawn_command_pgid(command)
-        .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
     let registered = deadline
-        .register_child(child, true)
+        .spawn_pgid(command)
+        .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?
         .map_err(|_| AcquisitionError::UnsupportedBuildCapability)?;
     let status = registered
         .wait_blocking()
@@ -5676,7 +5673,7 @@ mod tests {
             .find(".current_dir(&self.build_root)")
             .expect("Buildx policy cwd");
         let spawn = execute_source
-            .find("spawn_command_pgid(&mut cmd)")
+            .find("spawn_pgid_notifying(&mut cmd, Some(mutated))")
             .expect("direct Buildx spawn");
         assert!(current_dir < spawn);
         let root_create = execute_source

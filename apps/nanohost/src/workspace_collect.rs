@@ -3070,38 +3070,32 @@ fn capture_with_ctx(
     });
     command.stdout(Stdio::piped());
     command.stderr(Stdio::null());
-    let mut child = crate::exec_ctx::spawn_command_pgid(command).map_err(|_| ScanFault::Failed)?;
+    let mut registered = match ctx {
+        Some(CollectCancelCtx::Exec(exec_deadline)) => exec_deadline
+            .spawn_pgid(command)
+            .map_err(|_| ScanFault::Failed)?
+            .map_err(|_| ScanFault::Failed)?,
+        None => {
+            let exec_deadline = ExecDeadline::from_std_deadline(deadline);
+            exec_deadline
+                .spawn_pgid(command)
+                .map_err(|_| ScanFault::Failed)?
+                .map_err(|_| ScanFault::Failed)?
+        }
+    };
     let child_stdin = if has_stdin {
-        Some(child.stdin.take().ok_or_else(|| {
-            let pid = child.id();
-            kill_group(pid);
-            let _ = child.wait();
+        Some(registered.take_stdin().ok_or_else(|| {
+            let _ = registered.kill_and_reap();
             ScanFault::Failed
         })?)
     } else {
         None
     };
-    let child_stdout = child.stdout.take().ok_or_else(|| {
-        let pid = child.id();
-        kill_group(pid);
-        let _ = child.wait();
+    let child_stdout = registered.take_stdout().ok_or_else(|| {
+        let _ = registered.kill_and_reap();
         ScanFault::Failed
     })?;
-    let mut managed = match ctx {
-        Some(CollectCancelCtx::Exec(exec_deadline)) => ManagedChild::Registered(
-            exec_deadline
-                .register_child(child, true)
-                .map_err(|_| ScanFault::Failed)?,
-        ),
-        None => {
-            let exec_deadline = ExecDeadline::from_std_deadline(deadline);
-            ManagedChild::Registered(
-                exec_deadline
-                    .register_child(child, true)
-                    .map_err(|_| ScanFault::Failed)?,
-            )
-        }
-    };
+    let mut managed = ManagedChild::Registered(registered);
 
     let io_result = pump_child_io(
         child_stdin,
