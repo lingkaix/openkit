@@ -1966,6 +1966,15 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         receiptStoreId: TEST_STORE,
         observedAt: '2026-12-14T00:00:00.000Z',
       });
+      const expectedTenure = {
+        targetId,
+        identityId: targetId,
+        deploymentId,
+        physicalEpoch: TEST_EPOCH,
+        connectionGeneration: 1,
+        receiptStoreId: TEST_STORE,
+        connectionId: `${targetId}:${TEST_EPOCH}:1`,
+      };
 
       const requestId = 'a4'.repeat(32);
       const executionId = 'exec-u3-a4-1';
@@ -2041,18 +2050,22 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         },
         span: span('5'.repeat(16), 'image.acquire.step', '4'.repeat(16)),
       };
-      await publishCoreJournal(coreDb, {
-        kind: 'image-intent',
-        intentJson: encodeExecutionJournalValue(intent),
-        processWitness: executionJournalProcessWitness(),
-        target: {
-          targetId,
-          identityId: targetId,
-          deploymentId,
-          connectionGeneration: 1,
-          physicalEpoch: TEST_EPOCH,
+      await publishCoreJournal(
+        coreDb,
+        {
+          kind: 'image-intent',
+          intentJson: encodeExecutionJournalValue(intent),
+          processWitness: executionJournalProcessWitness(),
+          target: {
+            targetId,
+            identityId: targetId,
+            deploymentId,
+            connectionGeneration: 1,
+            physicalEpoch: TEST_EPOCH,
+          },
         },
-      });
+        { expectedTenure }
+      );
       expect(readNanoHostDesiredObject(coreDb.sqlite, targetId, requestId)?.want).toBe('run');
 
       await publishCoreJournal(coreDb, {
@@ -2096,50 +2109,58 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         },
         span: span('7'.repeat(16), 'image.acquire.step.2', '6'.repeat(16)),
       };
-      await publishCoreJournal(coreDb, {
-        kind: 'image-intent',
-        intentJson: encodeExecutionJournalValue(intent2),
-        processWitness: executionJournalProcessWitness(),
-        target: {
-          targetId,
-          identityId: targetId,
-          deploymentId,
-          connectionGeneration: 1,
-          physicalEpoch: TEST_EPOCH,
+      await publishCoreJournal(
+        coreDb,
+        {
+          kind: 'image-intent',
+          intentJson: encodeExecutionJournalValue(intent2),
+          processWitness: executionJournalProcessWitness(),
+          target: {
+            targetId,
+            identityId: targetId,
+            deploymentId,
+            connectionGeneration: 1,
+            physicalEpoch: TEST_EPOCH,
+          },
         },
-      });
+        { expectedTenure }
+      );
       const revBeforeSync = readNanoHostDesiredSet(coreDb.sqlite, targetId).revision;
-      await publishCoreJournal(coreDb, {
-        kind: 'host-desired-objects',
-        mutation: {
-          kind: 'apply-sync',
-          targetId,
-          inventory: HostObjectInventorySchema.parse({
-            schemaVersion: 1,
-            session: {
-              physicalEpoch: TEST_EPOCH,
-              connectionGeneration: 1,
-              receiptStoreId: TEST_STORE,
-            },
-            seq: 1,
-            appliedRevision: revBeforeSync,
-            health: { status: 'healthy', ownerReviewLagMs: 0 },
-            objects: [
-              { id: requestId, kind: 'image', phase: 'queued', waitsFor: [] },
-              {
-                id: requestId2,
-                kind: 'image',
-                phase: 'attempting',
-                attempt: 1,
-                step: 'pulling',
-                startedAtMs: 1_000,
-                deadlineMs: 60_000,
+      await publishCoreJournal(
+        coreDb,
+        {
+          kind: 'host-desired-objects',
+          mutation: {
+            kind: 'apply-sync',
+            targetId,
+            inventory: HostObjectInventorySchema.parse({
+              schemaVersion: 1,
+              session: {
+                physicalEpoch: TEST_EPOCH,
+                connectionGeneration: 1,
+                receiptStoreId: TEST_STORE,
               },
-            ],
-          }),
-          observedAt: '2026-12-14T00:01:00.000Z',
+              seq: 1,
+              appliedRevision: revBeforeSync,
+              health: { status: 'healthy', ownerReviewLagMs: 0 },
+              objects: [
+                { id: requestId, kind: 'image', phase: 'queued', waitsFor: [] },
+                {
+                  id: requestId2,
+                  kind: 'image',
+                  phase: 'attempting',
+                  attempt: 1,
+                  step: 'pulling',
+                  startedAtMs: 1_000,
+                  deadlineMs: 60_000,
+                },
+              ],
+            }),
+            observedAt: '2026-12-14T00:01:00.000Z',
+          },
         },
-      });
+        { expectedTenure }
+      );
       await publishCoreJournal(coreDb, {
         kind: 'image-abandon',
         ref: {
@@ -2184,18 +2205,22 @@ describe('W1-U3 deciding invariants: discharge only inside owner transaction', (
         span: span('9'.repeat(16), 'image.acquire.step.3', '8'.repeat(16)),
       };
       await expect(
-        publishCoreJournal(coreDb, {
-          kind: 'image-intent',
-          intentJson: encodeExecutionJournalValue(missingRefIntent),
-          processWitness: executionJournalProcessWitness(),
-          target: {
-            targetId,
-            identityId: targetId,
-            deploymentId,
-            connectionGeneration: 1,
-            physicalEpoch: TEST_EPOCH,
+        publishCoreJournal(
+          coreDb,
+          {
+            kind: 'image-intent',
+            intentJson: encodeExecutionJournalValue(missingRefIntent),
+            processWitness: executionJournalProcessWitness(),
+            target: {
+              targetId,
+              identityId: targetId,
+              deploymentId,
+              connectionGeneration: 1,
+              physicalEpoch: TEST_EPOCH,
+            },
           },
-        })
+          { expectedTenure }
+        )
       ).rejects.toThrow();
       expect(
         coreDb.sqlite.prepare('SELECT 1 FROM control_executions WHERE id = ?').get(executionId3)
