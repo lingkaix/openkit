@@ -2019,18 +2019,38 @@ pub(crate) async fn next_exit(session: &mut SessionControlLoop) -> AttemptExitNo
     }
 }
 
+// A second reducer may observe ordinary results. Only the live owner receives a Stop proof.
+pub(crate) fn effect_result(outcome: &ExecutorOutcome) -> ExecutorOutcome {
+    match outcome {
+        ExecutorOutcome::Succeeded { result } => ExecutorOutcome::Succeeded { result: result.clone() },
+        ExecutorOutcome::Failed { cause, residue, detail } => ExecutorOutcome::Failed {
+            cause: cause.clone(), residue: *residue, detail: detail.clone(),
+        },
+        ExecutorOutcome::Unknown { what, inspection, detail } => ExecutorOutcome::Unknown {
+            what: what.clone(), inspection: inspection.clone(), detail: detail.clone(),
+        },
+        ExecutorOutcome::Absent { .. } => panic!("expected a non-Stop effect, got {outcome:?}"),
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum StopObservation {
+    Absent(crate::contract::HostObjectAbsenceProof),
+    Other(ExecutorOutcome),
+}
+
 // Feed the independent reducer only a completion that matches a real owner grant.
 pub(crate) async fn completion(session: &mut SessionControlLoop) -> Observation {
     let exit = next_exit(session).await;
     let attempt = session.control.kernel_exec_id_for(exit.key()).expect("stale worker exit");
     let event = Observation::ExecutorFinished {
-        id: exit.key().object_id.clone(), attempt, outcome: exit.outcome().clone(),
+        id: exit.key().object_id.clone(), attempt, outcome: effect_result(exit.outcome()),
     };
     let _ = session.handle_attempt_exit(exit, None, None);
     event
 }
 
-pub(crate) async fn historical_stop(session: &mut SessionControlLoop, object: &Value) -> ExecutorOutcome {
+pub(crate) async fn historical_stop(session: &mut SessionControlLoop, object: &Value) -> StopObservation {
     let id = object["id"].as_str().unwrap().to_owned();
     let grant = start_stop(session, Dispatch::StopObject {
         id: id.clone(), kind: HostObjectKind::Sandbox, spec: object["spec"].clone(), attempt: 2,
@@ -2038,21 +2058,28 @@ pub(crate) async fn historical_stop(session: &mut SessionControlLoop, object: &V
     });
     let exit = next_exit(session).await;
     assert_eq!(exit.key(), &grant.key);
-    let outcome = exit.outcome().clone();
+    let outcome = match exit.outcome() {
+        ExecutorOutcome::Absent { proof } => StopObservation::Absent(proof.as_wire_proof().clone()),
+        other => StopObservation::Other(effect_result(other)),
+    };
     let _ = session.handle_attempt_exit(exit, None, None);
     outcome
 }
 
-async fn execute(session: &mut SessionControlLoop, object: &Value, stop: bool) -> ExecutorOutcome {
+async fn execute_stop(session: &mut SessionControlLoop, object: &Value) -> StopObservation {
+    tokio::time::timeout(Duration::from_secs(20), historical_stop(session, object))
+        .await.expect("worker did not join")
+}
+
+async fn execute(session: &mut SessionControlLoop, object: &Value) -> ExecutorOutcome {
     tokio::time::timeout(Duration::from_secs(20), async {
-        if stop { return historical_stop(session, object).await; }
         let id = object["id"].as_str().unwrap().to_owned();
         let grant = start(session, Dispatch::StartObject {
             id, kind: HostObjectKind::Sandbox, spec: object["spec"].clone(), attempt: 1, deadline_ms: 300_000,
         }, None, None);
         let exit = next_exit(session).await;
         assert_eq!(exit.key(), &grant.key);
-        let outcome = exit.outcome().clone();
+        let outcome = effect_result(exit.outcome());
         let _ = session.handle_attempt_exit(exit, None, None);
         outcome
     }).await.expect("worker did not join")
@@ -2161,7 +2188,7 @@ else:
 }
 
 async fn rejected(runtime: &mut SessionControlLoop, object: &Value) {
-    let outcome = execute(runtime, object, false).await;
+    let outcome = execute(runtime, object).await;
     let ExecutorOutcome::Failed {
         detail: Some(detail),
         ..
@@ -2174,8 +2201,8 @@ async fn rejected(runtime: &mut SessionControlLoop, object: &Value) {
 }
 
 async fn exact_stop(runtime: &mut SessionControlLoop, object: &Value) -> Value {
-    let outcome = execute(runtime, object, true).await;
-    let ExecutorOutcome::Absent { proof } = outcome else {
+    let outcome = execute_stop(runtime, object).await;
+    let StopObservation::Absent(proof) = outcome else {
         panic!("no exact Stop proof: {outcome:?}");
     };
     serde_json::to_value(proof).unwrap()
@@ -2272,10 +2299,10 @@ fn terminal_rejected_create_stop_requires_epoch_replacement() {
             let object = sandbox_object(command(&input).1, EPOCH);
             let mut runtime = open_session(&run, &receipts, &coordinator);
             rejected(&mut runtime, &object).await;
-            let outcome = execute(&mut runtime, &object, true).await;
-            let ExecutorOutcome::Unknown {
+            let outcome = execute_stop(&mut runtime, &object).await;
+            let StopObservation::Other(ExecutorOutcome::Unknown {
                 what, inspection, ..
-            } = outcome
+            }) = outcome
             else {
                 panic!("conflicting re-proof must fence Stop: {outcome:?}");
             };
@@ -2567,7 +2594,7 @@ fn check_retained_receipts(recovery: Recovery) {
                 let (q, body) = retained_command(attempt, attempt);
                 object = sandbox_object(body, EPOCH);
                 let mut runtime = session_with_store(&coordinator, store.clone());
-                let outcome = execute(&mut runtime, &object, false).await;
+                let outcome = execute(&mut runtime, &object).await;
                 assert!(
                     matches!(outcome, ExecutorOutcome::Failed { .. }),
                     "{outcome:?}"

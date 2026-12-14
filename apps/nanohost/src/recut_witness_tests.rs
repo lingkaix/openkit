@@ -10,7 +10,7 @@ use crate::exec_core::{
     ReadbackEvidence, ReceiptKey, SettledReceiptEvidence, ValidateDecision,
 };
 use crate::exec_core::{
-    AttemptGrant, AttemptKey, AttemptLoans, AttemptOp, AttemptProof, AttemptResidue, AttemptReturns,
+    AttemptGrant, AttemptKey, AttemptLoans, AttemptOp, AttemptResidue, AttemptReturns,
     ControlAction, ControlEvent, EpochHealth, PublicationDecision, PublicationProposal, SandboxFacts,
     SandboxStorageTuple, StandingServiceKind, StandingServiceRecord,
 };
@@ -113,8 +113,8 @@ fn stop_proof(id: &str) -> crate::exec_core::ExactStopProof {
 fn stopped(id: &str) -> AttemptWorkResult {
     let proof = stop_proof(id);
     AttemptWorkResult {
-        outcome: ExecutorOutcome::Absent { proof: proof.clone() }, returns: AttemptReturns::default(),
-        residue: AttemptResidue::None, proof: Some(AttemptProof::PhysicalAbsence(proof)),
+        outcome: ExecutorOutcome::Absent { proof }, returns: AttemptReturns::default(),
+        residue: AttemptResidue::None, proof: None,
     }
 }
 

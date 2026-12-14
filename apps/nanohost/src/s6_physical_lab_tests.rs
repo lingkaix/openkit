@@ -35,6 +35,7 @@ use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 use super::{S6Root, SECOND_SBXI, VECTOR_NH_NAME, VECTOR_SBXI, create_command_for, v1_address_for};
 use crate::epoch_runtime::EpochCoordinator;
 use crate::exec_core::ExecutorOutcome;
+use crate::boundary_tests::create_receipt_witness_tests::StopObservation;
 use crate::epoch_runtime::{
     LifecycleEffectKind, LifecycleEffectRequest, NanoHostOpenShellClient,
 };
@@ -1442,7 +1443,7 @@ impl LabStop {
         }
     }
 
-    async fn stop(&mut self, seconds: u64) -> ExecutorOutcome {
+    async fn stop(&mut self, seconds: u64) -> StopObservation {
         let mut session = crate::boundary_tests::create_receipt_witness_tests::session_with_store(
             &self.host, self.receipts.clone(),
         );
@@ -1486,9 +1487,9 @@ impl LabStop {
     }
 }
 
-fn exact(outcome: &ExecutorOutcome) -> bool {
-    let ExecutorOutcome::Absent { proof } = outcome else { return false };
-    matches!(proof.as_wire_proof(), crate::contract::HostObjectAbsenceProof::ExactStop {
+fn exact(outcome: &StopObservation) -> bool {
+    let StopObservation::Absent(proof) = outcome else { return false };
+    matches!(proof, crate::contract::HostObjectAbsenceProof::ExactStop {
         incarnation_id, origin_physical_epoch, observing_physical_epoch, ..
     } if incarnation_id == VECTOR_SBXI && origin_physical_epoch == observing_physical_epoch)
 }
@@ -1756,7 +1757,7 @@ fn run_w4_delayed_create_case(lab: &mut S0LabEnv, release: W4Release) {
                     stop_elapsed >= Duration::from_secs(90),
                     "S6 W4-bound: the typed Epoch fault must not precede the 90-second Stop allowance (elapsed={stop_elapsed:?}, outcome={outcome:?})"
                 );
-                    assert!(matches!(&outcome, ExecutorOutcome::Unknown { what, inspection, .. }
+                    assert!(matches!(&outcome, StopObservation::Other(ExecutorOutcome::Unknown { what, inspection, .. })
                         if what == "sandbox_stop_epoch_fault" && inspection == "epoch_replacement_required"),
                         "W4-bound: expected a typed Epoch fault, never absence: {outcome:?}");
                 assert!(

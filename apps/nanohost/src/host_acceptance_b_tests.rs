@@ -301,7 +301,7 @@ async fn import_case(case: ImportCase) -> (Vec<String>, ExecutorOutcome, usize, 
         .body(()).unwrap();
     respond.send_response(headers, false).unwrap().send_data(Bytes::from(body), true).unwrap();
     let exit = next_exit(&mut session).await;
-    let outcome = exit.outcome().clone();
+    let outcome = crate::boundary_tests::create_receipt_witness_tests::effect_result(exit.outcome());
     let _ = session.handle_attempt_exit(exit, None, None);
     let mut calls = Vec::new();
     while let Ok(method) = rx.try_recv() { calls.push(method); }

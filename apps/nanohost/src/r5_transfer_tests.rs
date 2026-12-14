@@ -158,7 +158,7 @@ fn r5_stop_cannot_close_a_bridge_after_t22() {
         assert_eq!(exit.key(), &grant.key);
         assert!(extra.is_none(), "new bridge contact after T22: {extra:?}");
         assert!(exit.returned_bridge_ready_for_test());
-        let event = finished(ORIGINAL, session.control.kernel_exec_id_for(exit.key()).unwrap(), exit.outcome().clone());
+        let event = finished(ORIGINAL, session.control.kernel_exec_id_for(exit.key()).unwrap(), crate::boundary_tests::create_receipt_witness_tests::effect_result(exit.outcome()));
         let _ = session.handle_attempt_exit(exit, None, None);
         assert!(matches!(
             event,

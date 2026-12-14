@@ -1235,16 +1235,16 @@ mod sibling_progress {
                 deadline_ms: 120_000,
             },
         );
-        let event = joined(runtime).await;
-        assert!(
-            matches!(&event, Observation::ExecutorFinished {
-                id, attempt: 2, outcome: ExecutorOutcome::Absent { proof }
-            } if id == OTHER && matches!(
-                proof.as_wire_proof(),
-                HostObjectAbsenceProof::ExactStop { incarnation_id, .. } if incarnation_id == OTHER
-            )),
-            "B Stop: {event:?}"
-        );
+        let exit = timeout(Duration::from_secs(3),
+            crate::boundary_tests::create_receipt_witness_tests::next_exit(runtime))
+            .await.expect("B Stop did not finish");
+        assert_eq!(exit.key().object_id, OTHER);
+        assert_eq!(runtime.control.kernel_exec_id_for(exit.key()), Some(2));
+        assert!(matches!(exit.outcome(), ExecutorOutcome::Absent { proof } if matches!(
+            proof.as_wire_proof(),
+            HostObjectAbsenceProof::ExactStop { incarnation_id, .. } if incarnation_id == OTHER
+        )), "B Stop: {:?}", exit.outcome());
+        let _ = runtime.handle_attempt_exit(exit, None, None);
     }
 
     // Only A's first connection is held. The peer continues to accept and
