@@ -3153,3 +3153,45 @@ fn r2_01_forget_keeps_create_for_another_incarnation() {
         })
     });
 }
+
+#[test]
+fn r2_01_second_run_conflicts_at_request_admission() {
+    use crate::boundary_tests::host_u3_cases_a_tests as h;
+    use crate::contract::HostDesiredObject;
+
+    witness(|| {
+        Box::pin(async {
+            for field in ["createRequestId", "deleteRequestId"] {
+                let root = WitnessRoot::new(field);
+                let run = root.run(1);
+                let receipts = receipt_root(&root.0);
+                let host = witness_coordinator(&receipts, &run);
+                let mut s = open_session(&run, &receipts, &host);
+                let (request, body) = retained_command(129, 129);
+                let original: HostDesiredObject =
+                    serde_json::from_value(sandbox_object(body, EPOCH)).unwrap();
+                h::send(&mut s, 1, vec![original.clone()]).await;
+                h::join(&mut s).await;
+                assert_eq!(s.shared_receipts.lookup_receipt(&request).0, "settled");
+                let mut other: HostDesiredObject =
+                    serde_json::from_value(sandbox_object(retained_command(130, 130).1, EPOCH))
+                        .unwrap();
+                assert_ne!(original.spec["incarnationId"], other.spec["incarnationId"]);
+                assert_ne!(original.spec[field], other.spec[field]);
+                other.spec[field] = original.spec[field].clone();
+                h::send(&mut s, 2, vec![original.clone(), other.clone()]).await;
+                let report = h::status(&mut s, &other.id);
+                assert_eq!(report["cause"], "receipt_request_id_conflict", "{field}");
+                assert_eq!(report["phase"], "failed");
+                assert_eq!(report["detail"]["requestId"], original.spec[field]);
+                assert_eq!(report["detail"]["ownerObjectId"], original.id);
+                assert_eq!(
+                    report["detail"]["ownerIncarnationId"],
+                    original.spec["incarnationId"]
+                );
+                assert_eq!(s.attempt_runtime.active_attempt_count(), 0);
+                assert_eq!(s.shared_receipts.lookup_receipt(&request).0, "settled");
+            }
+        })
+    });
+}
