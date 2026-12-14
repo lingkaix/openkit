@@ -1,6 +1,11 @@
 import { existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { MessageChannel, receiveMessageOnPort, type Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
+import { invalidateWorkspaceMembershipSnapshot } from '../auth/workspace-membership-context.js';
 import {
   admitWorkspaceMemberInWorkspaceDb,
   withWorkspaceMembershipWriteTransaction,
@@ -12,10 +17,31 @@ import {
   type RecordWorkspaceOwnerMembershipInput as OwnerReservationInput,
   recordWorkspaceOwnerMembership as reserveWorkspaceOwnerMembership,
 } from '../storage/workspace-owner-records.js';
-import {
-  initialWorkspaceW1,
-  publishWorkspaceW1InDb,
-} from '../storage/workspace-recovery-target-native.js';
+import { initialWorkspaceW1 } from '../storage/workspace-recovery-target-native.js';
+
+let publisher: Worker | undefined;
+function setupPublisher() {
+  // This fixture has its own channel. Product worker fault gates must count only product workers.
+  const { Worker } = process.getBuiltinModule('node:worker_threads');
+  const source = new URL('./workspace-membership-worker.ts', import.meta.url);
+  const worker =
+    process.env.VITEST === 'true'
+      ? new Worker(
+          join(
+            tmpdir(),
+            'nanocore-worker',
+            'dist',
+            'test-support',
+            'workspace-membership-worker.js'
+          )
+        )
+      : new Worker(
+          `import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm/api')).href)}).then(({register})=>{register();return import(${JSON.stringify(source.href)})})`,
+          { eval: true }
+        );
+  worker.unref();
+  return worker;
+}
 
 export { WorkspaceOwnerMembershipRemovedError } from '../storage/workspace-owner-records.js';
 
@@ -65,14 +91,26 @@ export function recordWorkspaceOwnerMembership(input: RecordWorkspaceOwnerMember
       });
     }
   });
-  coreDb.sqlite
-    .transaction(() => {
-      publishWorkspaceW1InDb(
-        coreDb,
-        initialWorkspaceW1(workspaceId, ownerUserId, predecessor.revision, nowIso)
-      );
-    })
-    .immediate();
+  if (coreDb.sqlite.inTransaction)
+    throw new Error('Fixture W1 requires the Main transaction to end before publication.');
+  publisher ??= setupPublisher();
+  const done = new Int32Array(new SharedArrayBuffer(4));
+  const { port1, port2 } = new MessageChannel();
+  try {
+    const publication = initialWorkspaceW1(workspaceId, ownerUserId, predecessor.revision, nowIso);
+    publisher.postMessage({ dataRoot: coreDb.dataRoot, publication, done, port: port2 }, [port2]);
+    if (Atomics.wait(done, 0, 0, 30000) === 'timed-out') {
+      void publisher.terminate();
+      publisher = undefined;
+      throw new Error('Workspace fixture publication timed out.');
+    }
+    const reply = receiveMessageOnPort(port1);
+    if (!reply) throw new Error('Workspace fixture worker did not report its outcome.');
+    if (reply.message !== null) throw reply.message;
+    invalidateWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId);
+  } finally {
+    port1.close();
+  }
 }
 
 /** Returns the revision selected by W1 for test requests that require a registry CAS. */
