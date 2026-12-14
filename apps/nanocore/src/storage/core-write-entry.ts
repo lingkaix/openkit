@@ -115,7 +115,11 @@ import {
   requiresCurrentReadyTenure,
   resolveHostAuthorityWriteFamily,
 } from './core-write-tenure.js';
-import { bindCoreWriteTestSeams, emitCoreWriteEntryObservation } from './core-write-test-seams.js';
+import {
+  bindCoreWriteTestSeams,
+  emitCoreWriteDecisionTransition,
+  emitCoreWriteEntryObservation,
+} from './core-write-test-seams.js';
 import {
   type AbsoluteMonotonicDeadline,
   deadlineFromTimeoutMs,
@@ -1529,8 +1533,31 @@ export function createCoreWriteEntry<
       return;
     }
     const ack: CommandFinalAck = wireAck;
+    const emitAckTransitions = () => {
+      const dbKey = 'database' in entry.command ? entry.command.database : 'control-store';
+      const enteredDeciding =
+        ack.decisionState === 'COMMITTED' ||
+        ack.stages.some((stage) => stage.disposition === 'committed');
+      if (enteredDeciding) {
+        emitCoreWriteDecisionTransition({
+          attemptId: entry.request.id,
+          operation: entry.request.operation,
+          databaseKey: dbKey,
+          originalKey: entry.originalKey,
+          state: 'DECIDING',
+        });
+      }
+      emitCoreWriteDecisionTransition({
+        attemptId: entry.request.id,
+        operation: entry.request.operation,
+        databaseKey: dbKey,
+        originalKey: entry.originalKey,
+        state: ack.decisionState === 'COMMITTED' ? 'COMMITTED' : 'NOT_COMMITTED',
+      });
+    };
     if (entry.callerSettledEarly) {
       if (reconciler.settleLateAckOnce(ack, entry.decisionCell)) {
+        emitAckTransitions();
         testSeamsController.emitAck(ack);
       }
       complete(value.id);
@@ -1546,6 +1573,7 @@ export function createCoreWriteEntry<
       }
       return;
     }
+    emitAckTransitions();
     testSeamsController.emitAck(ack);
     if (
       value.status === 'error' &&
@@ -2603,8 +2631,27 @@ export function createCoreWriteEntry<
         const settleCallerOnRevokeOrExpiry = (reason: 'aborted' | 'expired') => {
           if (pending.get(id) !== entry || entry.callerSettledEarly) return;
           if (!entry.posted) {
-            if (entry.stagePlan) tryMainRevokeStagePlan(entry.stagePlan);
-            else tryMainRevoke(entry.decisionCell);
+            const revokedNow = entry.stagePlan
+              ? tryMainRevokeStagePlan(entry.stagePlan).revokedStages.length > 0
+              : tryMainRevoke(entry.decisionCell).revoked;
+            if (revokedNow) {
+              emitCoreWriteDecisionTransition({
+                attemptId: id,
+                operation: entry.request.operation,
+                databaseKey: database ?? 'control-store',
+                originalKey: entry.originalKey,
+                state: 'REVOKED',
+                reason,
+              });
+            }
+            emitCoreWriteDecisionTransition({
+              attemptId: id,
+              operation: entry.request.operation,
+              databaseKey: database ?? 'control-store',
+              originalKey: entry.originalKey,
+              state: 'NOT_COMMITTED',
+              reason,
+            });
             complete(
               id,
               undefined,
@@ -2616,16 +2663,27 @@ export function createCoreWriteEntry<
             return;
           }
           let provedNotCommitted = false;
+          let revokedNow = false;
           if (entry.stagePlan) {
-            tryMainRevokeStagePlan(entry.stagePlan);
+            revokedNow = tryMainRevokeStagePlan(entry.stagePlan).revokedStages.length > 0;
             provedNotCommitted = entry.stagePlan.stages.every((stage) => {
               const state = readDecisionWord(stage.cell).state;
               return state === 'REVOKED' || state === 'NOT_COMMITTED';
             });
           } else {
-            tryMainRevoke(entry.decisionCell);
+            revokedNow = tryMainRevoke(entry.decisionCell).revoked;
             const state = readDecisionWord(entry.decisionCell).state;
             provedNotCommitted = state === 'REVOKED' || state === 'NOT_COMMITTED';
+          }
+          if (revokedNow) {
+            emitCoreWriteDecisionTransition({
+              attemptId: id,
+              operation: entry.request.operation,
+              databaseKey: database ?? 'control-store',
+              originalKey: entry.originalKey,
+              state: 'REVOKED',
+              reason,
+            });
           }
           entry.callerSettledEarly = true;
           if (reason === 'expired') {
@@ -2658,6 +2716,13 @@ export function createCoreWriteEntry<
           attachClassifiedWriteInputDigest(unknownErr, entry.inputDigest);
           entry.reject(unknownErr);
         };
+        emitCoreWriteDecisionTransition({
+          attemptId: id,
+          operation: entry.request.operation,
+          databaseKey: database ?? 'control-store',
+          originalKey: entry.originalKey,
+          state: 'OPEN',
+        });
         if (callOptions?.signal) {
           entry.detachAbort = attachNonSuppressibleAbortRevoke(
             callOptions.signal,
@@ -2672,7 +2737,17 @@ export function createCoreWriteEntry<
         ) {
           entry.detachConnection = connectionRegistry.register(
             expectedTenure.connectionId,
-            stagePlan ?? decisionCell
+            stagePlan ?? decisionCell,
+            () => {
+              emitCoreWriteDecisionTransition({
+                attemptId: id,
+                operation: entry.request.operation,
+                databaseKey: database ?? 'control-store',
+                originalKey: entry.originalKey,
+                state: 'REVOKED',
+                reason: 'connection-revoked',
+              });
+            }
           );
         }
         if (command.operation !== 'shutdown' && command.operation !== 'shutdown-readers') {
@@ -3019,6 +3094,26 @@ export function createCoreWriteEntry<
           scope: frozenTargetId,
           key: frozenCloseIdentity.originalOccurrenceKey,
         });
+        const occurrenceGenMatch = /^(?:session-close|close-disconnected):[^:]+:(\d+):/.exec(
+          frozenCloseIdentity.originalOccurrenceKey
+        );
+        if (
+          occurrenceGenMatch !== null &&
+          Number(occurrenceGenMatch[1]) !== frozenCloseIdentity.closedGeneration
+        ) {
+          return buildCoreWriteFailureResult({
+            originalKey: frozenOriginalKey,
+            ack: null,
+            candidate: {
+              outcomeClass: 'refused',
+              provedNotCommitted: true,
+              productWritten: false,
+              auditWritten: false,
+              domainCode: 'stale_close_occurrence',
+              message: `Close occurrence generation (${occurrenceGenMatch[1]}) does not match closedGeneration (${frozenCloseIdentity.closedGeneration}).`,
+            },
+          });
+        }
         if (
           frozenExpectedTenure &&
           frozenExpectedTenure.connectionGeneration !== frozenCloseIdentity.closedGeneration
@@ -3033,6 +3128,23 @@ export function createCoreWriteEntry<
               auditWritten: false,
               domainCode: 'tenure_mismatch',
               message: `Close session generation (${frozenExpectedTenure.connectionGeneration}) does not match closedGeneration (${frozenCloseIdentity.closedGeneration}).`,
+            },
+          });
+        }
+        if (
+          frozenExpectedTenure &&
+          !publicationBarrier.isOriginalConnectionCurrent(frozenExpectedTenure)
+        ) {
+          return buildCoreWriteFailureResult({
+            originalKey: frozenOriginalKey,
+            ack: null,
+            candidate: {
+              outcomeClass: 'refused',
+              provedNotCommitted: true,
+              productWritten: false,
+              auditWritten: false,
+              domainCode: 'tenure_mismatch',
+              message: `Connection ${frozenExpectedTenure.connectionId} is not the current active connection for target ${frozenTargetId}.`,
             },
           });
         }

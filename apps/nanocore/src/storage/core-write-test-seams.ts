@@ -336,3 +336,63 @@ export function emitCoreWriteEntryObservation(event: CoreWriteEntryObservation):
     }
   }
 }
+
+export type CoreWriteDecisionTransitionState =
+  | 'OPEN'
+  | 'DECIDING'
+  | 'REVOKED'
+  | 'COMMITTED'
+  | 'NOT_COMMITTED';
+
+/**
+ * Immutable plain-data decision-cell state transition event for S2 test observation (15:38Z SUP-ANSWER).
+ * Serves A4, C1, DA06, DA17, RA13 without exposing decision-cell handles on any public API.
+ */
+export interface CoreWriteDecisionTransitionEvent {
+  readonly attemptId: number;
+  readonly operation: string;
+  readonly databaseKey: string;
+  readonly originalKey: CoreWriteOriginalKey;
+  readonly state: CoreWriteDecisionTransitionState;
+  readonly reason?: string | undefined;
+}
+
+const decisionTransitionListeners = new Set<(event: CoreWriteDecisionTransitionEvent) => void>();
+
+/** Internal subscription backing `core-write-test-points.ts`. */
+export function subscribeCoreWriteDecisionTransitions(
+  listener: (event: CoreWriteDecisionTransitionEvent) => void
+): () => void {
+  decisionTransitionListeners.add(listener);
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    decisionTransitionListeners.delete(listener);
+  };
+}
+
+/** Emits a deeply frozen decision-cell state transition when at least one test observer is attached. */
+export function emitCoreWriteDecisionTransition(event: CoreWriteDecisionTransitionEvent): void {
+  if (decisionTransitionListeners.size === 0) return;
+  const frozenOriginalKey: CoreWriteOriginalKey = Object.freeze({
+    kind: event.originalKey.kind,
+    scope: event.originalKey.scope,
+    key: event.originalKey.key,
+  });
+  const frozenEvent: CoreWriteDecisionTransitionEvent = Object.freeze({
+    attemptId: event.attemptId,
+    operation: event.operation,
+    databaseKey: event.databaseKey,
+    originalKey: frozenOriginalKey,
+    state: event.state,
+    ...(event.reason !== undefined ? { reason: event.reason } : {}),
+  });
+  for (const listener of decisionTransitionListeners) {
+    try {
+      listener(frozenEvent);
+    } catch {
+      // Read-only test observer errors must never alter production behavior.
+    }
+  }
+}
