@@ -326,15 +326,7 @@ function checkSql(path, node, report, access) {
   }
 }
 
-// Resolve a re-export one module at a time. Test imports, comments and calls of
-// unrelated local functions must not supply a missing production call.
-function decisionCalls(files, edges, reexports, add) {
-  const exported = new Map();
-  const calls = new Map();
-  for (const [owner, name] of decisions) {
-    exported.set(owner, new Map([[name, owner]]));
-    calls.set(owner, []);
-  }
+function propagateExports(exported, reexports) {
   let changed = true;
   while (changed) {
     changed = false;
@@ -351,6 +343,82 @@ function decisionCalls(files, edges, reexports, add) {
       }
     }
   }
+}
+
+// SUP-W1-RECEIPT-WRITERS-1214. Existing mixed feature modules invoke the
+// worker writers in their transaction handlers. No allowance on Main alone.
+const mixedWriterLimits = new Map([
+  ['artifact-reviews.ts', 1],
+  ['runtime/goal-owner.ts', 1],
+  ['workspace-materials.ts', 1],
+  ['workspace-sharing-operations.ts', 1],
+  ['storage/workspace-task-native.ts', 2],
+  ['storage/sandbox-participant-native.ts', 4],
+  ['storage/sandbox-turn-admission.ts', 2],
+  ['storage/work-turn-transition-native.ts', 1],
+  ['storage/workspace-agent-transitions.ts', 2],
+  ['storage/control-store-products.ts', 1],
+  ['storage/control-store-admission.ts', 1],
+  ['storage/control-store-pending.ts', 1],
+  ['storage/control-store-checkpoints.ts', 1],
+  ['storage/control-store-server-work-authority.ts', 1],
+]);
+const writerName = (name) =>
+  /^(?:apply\w*InDb|recordControlCommandRequestRecordInDb|recordDurableOriginalCommitInTransaction)$/.test(
+    name
+  )
+    ? name
+    : undefined;
+function checkWriterCalls(files, edges, reexports, fromMain, fromWorker, add) {
+  const names = new Map();
+  for (const { target, from } of reexports) {
+    if (!writerName(from)) continue;
+    if (!names.has(target)) names.set(target, new Map());
+    names.get(target).set(from, from);
+  }
+  propagateExports(names, reexports);
+  for (const path of fromMain) {
+    const text = files.get(path);
+    if (
+      !text ||
+      (!/InDb|recordDurableOriginalCommitInTransaction/.test(text) &&
+        !edges.get(path)?.some((target) => names.has(target)))
+    )
+      continue;
+    const { source, checker } = bindSource(path, text);
+    const origin = bindingOrigin(checker, {
+      moduleKind: (spec) => modulePath(path, spec, files),
+      member: (mod, name) => names.get(mod)?.get(name) ?? writerName(name),
+      global: writerName,
+    });
+    let records = 0;
+    walk(source, (node) => {
+      if (!ts.isCallExpression(node)) return;
+      const name = origin(node.expression);
+      if (!writerName(name)) return;
+      if (!fromWorker.has(path)) {
+        add('b', path, line(source, node), `b3 Main calls ${name}`);
+      } else if (
+        name.startsWith('record') &&
+        !sqlModules.has(path) &&
+        ++records > (mixedWriterLimits.get(path) ?? 0)
+      ) {
+        add('b', path, line(source, node), `b2 mixed writer count exceeded for ${name}`);
+      }
+    });
+  }
+}
+
+// Resolve a re-export one module at a time. Test imports, comments and calls of
+// unrelated local functions must not supply a missing production call.
+function decisionCalls(files, edges, reexports, add) {
+  const exported = new Map();
+  const calls = new Map();
+  for (const [owner, name] of decisions) {
+    exported.set(owner, new Map([[name, owner]]));
+    calls.set(owner, []);
+  }
+  propagateExports(exported, reexports);
   for (const [path, text] of files) {
     if (!decisions.has(path) && !edges.get(path).some((p) => exported.has(p))) continue;
     const { source, checker } = bindSource(path, text);
@@ -536,6 +604,7 @@ function check(input, mainModules = []) {
       `b2 ${fromWorker.has(path) ? 'mixed' : 'non-worker'} SQL owner, imported by ${callers.join(', ') || 'no Main importer'}`
     );
   }
+  checkWriterCalls(files, edges, reexports, fromMain, fromWorker, add);
   decisionCalls(files, edges, reexports, add);
   return findings;
 }
@@ -563,7 +632,7 @@ function examples() {
     ],
     [
       main,
-      "import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';",
+      "import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js'; import './workspace-materials.js';",
     ],
     [
       entry,
@@ -572,7 +641,7 @@ function examples() {
     ],
     [
       worker,
-      "import { lookupDecidingReceiptInTx as decide } from './core-write-receipts.js'; decide(); import './nanohost-desired-objects-native.js'; import '../runtime/mixed.js'; import '../runtime/step-reader.js';",
+      "import { lookupDecidingReceiptInTx as decide } from './core-write-receipts.js'; decide(); import './nanohost-desired-objects-native.js'; import '../runtime/mixed.js'; import '../runtime/step-reader.js'; import '../workspace-materials.js';",
     ],
     [
       receipt,
@@ -588,6 +657,11 @@ function examples() {
     ['runtime/step-reader.ts', "db.prepare('SELECT * FROM control_execution_steps')"],
     ['storage/db.ts', "import Database from 'better-sqlite3';"],
     ['storage/bridge.ts', "export {openCoreReadDb as open} from './db.js';"],
+    ['workspace-materials.ts', 'recordControlCommandRequestRecordInDb();'],
+    [
+      'runtime/record-bridge.ts',
+      "export { recordControlCommandRequestRecordInDb as save } from './writes.js';",
+    ],
     ['runtime/misc.test.ts', "import Database from 'better-sqlite3';"],
   ]);
   const samples = [
@@ -667,6 +741,25 @@ function examples() {
       "db.exec('DELETE FROM host_desired_future');",
       "db.prepare('SELECT * FROM control_execution_steps');",
     ],
+    [
+      'b',
+      main,
+      "import {save as call} from './runtime/record-bridge.js'; call();",
+      "import {save as call} from './runtime/record-bridge.js'; const ref=call;",
+    ],
+    [
+      'b',
+      main,
+      "import * as tx from './writes.js'; tx.applyCommandInDb();",
+      "import * as tx from './writes.js'; tx.readCommandInDb();",
+    ],
+    [
+      'b',
+      main,
+      'recordDurableOriginalCommitInTransaction();',
+      'const statement="recordDurableOriginalCommitInTransaction()";',
+    ],
+    ['b', 'workspace-materials.ts', 'recordControlCommandRequestRecordInDb();', 'const other=1;'],
     ['b', client, "import {open} from './db.js';", "import type {open} from './db.js';"],
     ['b', main, "import './runtime/mixed.js';", "import './runtime/step-reader.js';"],
     ['b', main, "import './runtime/mixed.js';", "import type {X} from './runtime/mixed.js';"],
