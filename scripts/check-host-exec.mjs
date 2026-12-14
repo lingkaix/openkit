@@ -310,6 +310,10 @@ function check(file, source, graph, allows = approvals) {
       flag('MG1', m.index, 'stop_verifier belongs to epoch_runtime/mod.rs');
   }
   if (!groups.includes(group)) flag('MG1', 0, `unknown source group ${group}`);
+  if (group === 'workers') {
+    for (const m of text.matchAll(/\b(?:Shared)?EpochCoordinator\b/g))
+      flag('MG1', m.index, 'workers receive individual ports from the root');
+  }
   function dependency(path, index) {
     const parts = path.split('::');
     if (parts.includes('stop_verifier') && file !== 'epoch_runtime/mod.rs')
@@ -594,6 +598,18 @@ const samples = [
     'fn f() { ctx.check(); }',
   ],
   ['SC3', 'workers/transfer.rs', 'fn f() { client.timeout(d); }', 'fn f() { client.build(); }'],
+  [
+    'MG1',
+    'workers/tool.rs',
+    'use crate::epoch_runtime::{EpochCoordinator as Owner}; fn build(c: &Owner) {}',
+    'use crate::epoch_runtime::{StandingResourceVault as Vault}; fn build(v: &Vault) {}',
+  ],
+  [
+    'MG1',
+    'workers/tool.rs',
+    'fn build(c: &crate::epoch_runtime::EpochCoordinator) {}',
+    '#[cfg(test)] fn sample(c: &crate::epoch_runtime::EpochCoordinator) {}',
+  ],
   [
     'SC4',
     'workers/tool.rs',
