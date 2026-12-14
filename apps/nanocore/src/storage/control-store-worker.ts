@@ -7271,14 +7271,10 @@ function maintainDatabase(
 /** Stops new admission and drains every accepted preparation and SQL body before closing the actual worker. */
 function shutdownWorker(
   request: Extract<ControlWorkerRequest, { operation: 'shutdown-readers' | 'shutdown' }>,
-  v101?: CoreWriteV101Context
+  v101: CoreWriteV101Context
 ): void {
   const { id, operation } = request;
   const sendShutdownReply = (replyMsg: ControlWorkerReply, error?: unknown) => {
-    if (!v101) {
-      reply(replyMsg);
-      return;
-    }
     if (replyMsg.status === 'ok') {
       v101.decisionState = 'COMMITTED';
       v101.productWritten = false;
@@ -8061,35 +8057,7 @@ function receive(value: unknown, privateResultPort = false): void {
     return;
   }
 
-  let v101: CoreWriteV101Context | undefined;
-  let incoming: ControlWorkerRequest;
-  if (isCoreWriteWireCommandRequest(value, privateResultPort)) {
-    const envelope: CoreWriteWireCommandEnvelope = value;
-    v101 = {
-      hostIncarnation: envelope.hostIncarnation || workerHostIncarnation,
-      portKind: envelope.portKind,
-      crossPortOrder: envelope.crossPortOrder,
-      originalKey: envelope.originalKey,
-      ...(envelope.keyless === true ? { keyless: true } : {}),
-      inputDigest: envelope.inputDigest,
-      expectedTenure: envelope.expectedTenure,
-      deadline: envelope.deadline,
-      decisionCell: envelope.decisionCell,
-      stagePlan: envelope.stagePlan,
-      ...(envelope.acknowledgedReceipts
-        ? { acknowledgedReceipts: envelope.acknowledgedReceipts }
-        : {}),
-      stages: [],
-      productWritten: false,
-      auditWritten: false,
-      decisionState: 'NOT_COMMITTED',
-    };
-    incoming = {
-      ...envelope.command,
-      version: CONTROL_WORKER_VERSION,
-      id: envelope.id,
-    } as ControlWorkerRequest;
-  } else {
+  if (!isCoreWriteWireCommandRequest(value, privateResultPort)) {
     const id = value !== null && typeof value === 'object' && 'id' in value ? value.id : undefined;
     // Even a malformed duplicate must not complete an accepted write's correlation id.
     if (typeof id === 'number' && pendingIds.has(id)) {
@@ -8103,16 +8071,36 @@ function receive(value: unknown, privateResultPort = false): void {
       reply(failure(id, 'invalid-request'));
       return;
     }
-    // W12 / A16 / A-P3 / D10: Refuse every open/close/checkpoint/reclaim/mutating operation outside the v101 decision protocol.
-    if (
-      value.operation !== 'shutdown-readers' &&
-      !(value.operation === 'shutdown' && !value.coldUsers?.length)
-    ) {
-      reply(failure(value.id, 'invalid-request', 'not-committed'));
-      return;
-    }
-    incoming = value;
+    // W12 / A16 / A-P3 / D10 / 21:34Z: Refuse every operation outside the v101 decision protocol (including shutdown and shutdown-readers).
+    reply(failure(value.id, 'invalid-request', 'not-committed'));
+    return;
   }
+
+  const envelope: CoreWriteWireCommandEnvelope = value;
+  const v101: CoreWriteV101Context = {
+    hostIncarnation: envelope.hostIncarnation || workerHostIncarnation,
+    portKind: envelope.portKind,
+    crossPortOrder: envelope.crossPortOrder,
+    originalKey: envelope.originalKey,
+    ...(envelope.keyless === true ? { keyless: true } : {}),
+    inputDigest: envelope.inputDigest,
+    expectedTenure: envelope.expectedTenure,
+    deadline: envelope.deadline,
+    decisionCell: envelope.decisionCell,
+    stagePlan: envelope.stagePlan,
+    ...(envelope.acknowledgedReceipts
+      ? { acknowledgedReceipts: envelope.acknowledgedReceipts }
+      : {}),
+    stages: [],
+    productWritten: false,
+    auditWritten: false,
+    decisionState: 'NOT_COMMITTED',
+  };
+  const incoming = {
+    ...envelope.command,
+    version: CONTROL_WORKER_VERSION,
+    id: envelope.id,
+  } as ControlWorkerRequest;
 
   if (pendingIds.has(incoming.id)) {
     throw new Error('Duplicate database writer message identity.');
