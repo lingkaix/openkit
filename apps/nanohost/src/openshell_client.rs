@@ -552,6 +552,16 @@ pub(crate) async fn observed_release_identity_with_ctx(
         .map_err(|_| EpochFault::PartialStart)?
 }
 
+/// Classification of static provider activation failure at the delivery point (H-P4 / H-P5).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StaticProviderActivationError {
+    /// Read-only preflight refused or aborted BEFORE any Gateway provider write RPC was sent.
+    PreWriteRefused(crate::openshell_provider::ProviderRefusal),
+    /// Failed or aborted AT OR AFTER the first Gateway provider write RPC (`ImportProviderProfiles`,
+    /// `CreateProvider`, `AttachSandboxProvider`, or post-write confirmation).
+    PostWriteUnproved(crate::openshell_provider::ProviderRefusal),
+}
+
 impl NanoHostOpenShellClient {
     /// Returns the Gateway endpoint already bound to this Epoch's SDK.
     pub(crate) fn endpoint(&self) -> &str {
@@ -708,24 +718,45 @@ impl NanoHostOpenShellClient {
             .map(|_| ())
     }
 
-    /// Realizes one admitted static Provider under `ExecCtx` (D5).
+    /// Realizes one admitted static Provider under `ExecCtx` (D5, H-P4, H-P5), separating
+    /// read-only preflight refusals (`PreWriteRefused`) from post-write uncertainty (`PostWriteUnproved`).
     pub(crate) async fn activate_static_provider_with_ctx(
         &self,
         ctx: &ExecCtx,
         sandbox: &SandboxRef,
         prior: &[crate::openshell_provider_delivery::StaticProviderBinding],
         binding: &crate::openshell_provider_delivery::StaticProviderBinding,
-        material: String,
-    ) -> Result<serde_json::Value, crate::openshell_provider::ProviderRefusal> {
-        ctx.run_cancellable(self.activate_static_provider_inner(
-            Some(ctx.as_deadline()),
-            sandbox,
-            prior,
-            binding,
-            material,
-        ))
-        .await
-        .map_err(|_| crate::openshell_provider::ProviderRefusal::NativeUnproved)?
+        material: &crate::staging::RevocableView,
+    ) -> Result<serde_json::Value, StaticProviderActivationError> {
+        let write_started = AtomicBool::new(false);
+        match ctx
+            .run_cancellable(self.activate_static_provider_inner(
+                Some(ctx.as_deadline()),
+                sandbox,
+                prior,
+                binding,
+                material,
+                &write_started,
+            ))
+            .await
+        {
+            Ok(Ok(proof)) => Ok(proof),
+            Ok(Err(refusal)) => {
+                if write_started.load(Ordering::SeqCst) {
+                    Err(StaticProviderActivationError::PostWriteUnproved(refusal))
+                } else {
+                    Err(StaticProviderActivationError::PreWriteRefused(refusal))
+                }
+            }
+            Err(_) => {
+                let refusal = crate::openshell_provider::ProviderRefusal::NativeUnproved;
+                if write_started.load(Ordering::SeqCst) {
+                    Err(StaticProviderActivationError::PostWriteUnproved(refusal))
+                } else {
+                    Err(StaticProviderActivationError::PreWriteRefused(refusal))
+                }
+            }
+        }
     }
 
     async fn activate_static_provider_inner(
@@ -734,7 +765,8 @@ impl NanoHostOpenShellClient {
         sandbox: &SandboxRef,
         prior: &[crate::openshell_provider_delivery::StaticProviderBinding],
         binding: &crate::openshell_provider_delivery::StaticProviderBinding,
-        material: String,
+        material: &crate::staging::RevocableView,
+        write_started: &AtomicBool,
     ) -> Result<serde_json::Value, crate::openshell_provider::ProviderRefusal> {
         use crate::openshell_provider::{
             ProviderProjection, ProviderRefusal, profile_digest, project_instance,
@@ -818,6 +850,17 @@ impl NanoHostOpenShellClient {
                 return Err(ProviderRefusal::InvalidProjection);
             }
         } else {
+            if let Some(dl) = deadline
+                && dl.check().is_err()
+            {
+                return Err(ProviderRefusal::NativeUnproved);
+            }
+            if material.is_zeroed() {
+                return Err(ProviderRefusal::NativeUnproved);
+            }
+            // H-P4 / H-P5: first possible Gateway write RPC starts here; any subsequent
+            // unproved failure or abort is classified as PostWriteUnproved and fences Epoch.
+            write_started.store(true, Ordering::SeqCst);
             dormant_provider_import_inner(client, &binding.deployment, binding.profile.clone())
                 .await?;
             let projection = ProviderProjection {
@@ -826,15 +869,20 @@ impl NanoHostOpenShellClient {
             let key = binding.metadata["credentialKey"]
                 .as_str()
                 .ok_or(ProviderRefusal::InvalidProjection)?;
-            let provider = project_instance(
-                &binding.deployment,
-                &binding.workspace,
-                &binding.grant,
-                &projection,
-                key,
-                material.clone(),
-                binding.expires_at_ms,
-            )?;
+            let provider = material
+                .with_unsealed_utf8(|secret| {
+                    project_instance(
+                        &binding.deployment,
+                        &binding.workspace,
+                        &binding.grant,
+                        &projection,
+                        key,
+                        secret,
+                        binding.expires_at_ms,
+                    )
+                })
+                .map_err(|_| ProviderRefusal::NativeUnproved)?
+                .map_err(|_| ProviderRefusal::InvalidProjection)??;
             dormant_provider_create_inner(client, &binding.deployment, provider).await?;
             client
                 .raw_grpc()
@@ -937,8 +985,12 @@ impl NanoHostOpenShellClient {
             .strip_prefix("openshell:resolve:env:v")
             .and_then(|value| value.split_once('_'))
             .ok_or(unproved)?;
+        let leaks_material = material
+            .with_unsealed_utf8(|secret| placeholder == secret)
+            .unwrap_or(Ok(true))
+            .unwrap_or(true);
         if completion.exit_status != 0
-            || placeholder == material
+            || leaks_material
             || after.provider_env_revision == 0
             || revision.parse::<u64>().ok() != Some(after.provider_env_revision)
             || env_key != key
@@ -1765,9 +1817,9 @@ impl NanoHostOpenShellClient {
         &self,
         sandbox_name: &str,
         command: &[String],
-        stdin: &mut dyn Read,
+        stdin: &mut (dyn Read + Send),
         stdin_length: usize,
-        stdout: &mut dyn Write,
+        stdout: &mut (dyn Write + Send),
         output_limit: usize,
     ) -> Result<ExecSandboxInteractiveResult, EpochFault> {
         self.exec_sandbox_interactive_inner(
@@ -1788,9 +1840,9 @@ impl NanoHostOpenShellClient {
         deadline: Option<&ExecDeadline>,
         sandbox_name: &str,
         command: &[String],
-        stdin: &mut dyn Read,
+        stdin: &mut (dyn Read + Send),
         stdin_length: usize,
-        stdout: &mut dyn Write,
+        stdout: &mut (dyn Write + Send),
         output_limit: usize,
     ) -> Result<ExecSandboxInteractiveResult, EpochFault> {
         if sandbox_name.is_empty()
@@ -2279,9 +2331,9 @@ impl NanoHostOpenShellClient {
         ctx: &ExecCtx,
         sandbox_name: &str,
         command: &[String],
-        stdin: &mut dyn Read,
+        stdin: &mut (dyn Read + Send),
         stdin_length: usize,
-        stdout: &mut dyn Write,
+        stdout: &mut (dyn Write + Send),
         output_limit: usize,
     ) -> Result<ExecSandboxInteractiveResult, EpochFault> {
         self.exec_sandbox_interactive_inner(
@@ -3602,7 +3654,17 @@ pub(crate) mod tests {
     #[test]
     fn nhc_imp_5o_connects_only_through_one_namespace_entering_thread() {
         let production = include_str!("openshell_client.rs")
-            .split_once("\n#[cfg(test)]\nimpl NanoHostOpenShellClient {")
+            .split_once("\n#[cfg(test)]\n/// Classification of static provider activation failure at the delivery point (H-P4 / H-P5).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StaticProviderActivationError {
+    /// Read-only preflight refused or aborted BEFORE any Gateway provider write RPC was sent.
+    PreWriteRefused(crate::openshell_provider::ProviderRefusal),
+    /// Failed or aborted AT OR AFTER the first Gateway provider write RPC (`ImportProviderProfiles`,
+    /// `CreateProvider`, `AttachSandboxProvider`, or post-write confirmation).
+    PostWriteUnproved(crate::openshell_provider::ProviderRefusal),
+}
+
+impl NanoHostOpenShellClient {")
             .expect("OpenShell client production section")
             .0;
         let setns_declaration = production
@@ -4050,7 +4112,17 @@ pub(crate) mod tests {
     #[test]
     fn wp4_stock_bridge_orders_session_issue_forward_and_revocation_on_one_client() {
         let source = include_str!("openshell_client.rs")
-            .split_once("\n#[cfg(test)]\nimpl NanoHostOpenShellClient {")
+            .split_once("\n#[cfg(test)]\n/// Classification of static provider activation failure at the delivery point (H-P4 / H-P5).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StaticProviderActivationError {
+    /// Read-only preflight refused or aborted BEFORE any Gateway provider write RPC was sent.
+    PreWriteRefused(crate::openshell_provider::ProviderRefusal),
+    /// Failed or aborted AT OR AFTER the first Gateway provider write RPC (`ImportProviderProfiles`,
+    /// `CreateProvider`, `AttachSandboxProvider`, or post-write confirmation).
+    PostWriteUnproved(crate::openshell_provider::ProviderRefusal),
+}
+
+impl NanoHostOpenShellClient {")
             .expect("OpenShell client production section")
             .0;
         let bridge = source
@@ -4234,7 +4306,17 @@ pub(crate) mod tests {
             .split_once("async fn execute_lifecycle_effect")
             .expect("the additive lifecycle effect handler must exist")
             .1
-            .split_once("\n#[cfg(test)]\nimpl NanoHostOpenShellClient {")
+            .split_once("\n#[cfg(test)]\n/// Classification of static provider activation failure at the delivery point (H-P4 / H-P5).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StaticProviderActivationError {
+    /// Read-only preflight refused or aborted BEFORE any Gateway provider write RPC was sent.
+    PreWriteRefused(crate::openshell_provider::ProviderRefusal),
+    /// Failed or aborted AT OR AFTER the first Gateway provider write RPC (`ImportProviderProfiles`,
+    /// `CreateProvider`, `AttachSandboxProvider`, or post-write confirmation).
+    PostWriteUnproved(crate::openshell_provider::ProviderRefusal),
+}
+
+impl NanoHostOpenShellClient {")
             .expect("the handler remains production code")
             .0;
         for existing_owner in [
@@ -4309,7 +4391,17 @@ pub(crate) mod tests {
         assert_eq!(open_bridge.matches("tokio::select!").count(), 1);
         assert_eq!(open_bridge.matches("exec_monitor.is_live()").count(), 1);
         let production = source
-            .split_once("\n#[cfg(test)]\nimpl NanoHostOpenShellClient {")
+            .split_once("\n#[cfg(test)]\n/// Classification of static provider activation failure at the delivery point (H-P4 / H-P5).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StaticProviderActivationError {
+    /// Read-only preflight refused or aborted BEFORE any Gateway provider write RPC was sent.
+    PreWriteRefused(crate::openshell_provider::ProviderRefusal),
+    /// Failed or aborted AT OR AFTER the first Gateway provider write RPC (`ImportProviderProfiles`,
+    /// `CreateProvider`, `AttachSandboxProvider`, or post-write confirmation).
+    PostWriteUnproved(crate::openshell_provider::ProviderRefusal),
+}
+
+impl NanoHostOpenShellClient {")
             .expect("OpenShell client production section")
             .0;
         let create_owner = production

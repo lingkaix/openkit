@@ -4911,7 +4911,7 @@ impl EpochCoordinator {
             crate::sandbox_bridge::ImportEntry::Directory => None,
         };
         let mut empty_source = std::io::empty();
-        let source: &mut dyn std::io::Read = match source.as_mut() {
+        let source: &mut (dyn std::io::Read + Send) = match source.as_mut() {
             Some(source) => source,
             None => &mut empty_source,
         };

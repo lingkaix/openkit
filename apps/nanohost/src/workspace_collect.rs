@@ -4737,15 +4737,25 @@ mod tests {
             _sandbox: &'a crate::file_transfer::ProvedSandbox,
             _prior: &'a [crate::openshell_provider_delivery::StaticProviderBinding],
             _binding: &'a crate::openshell_provider_delivery::StaticProviderBinding,
-            _material: String,
+            _material: &'a crate::staging::RevocableView,
         ) -> Pin<
             Box<
-                dyn Future<Output = Result<Value, crate::openshell_provider::ProviderRefusal>>
-                    + Send
+                dyn Future<
+                        Output = Result<
+                            Value,
+                            crate::openshell_client::StaticProviderActivationError,
+                        >,
+                    > + Send
                     + 'a,
             >,
         > {
-            Box::pin(async move { Err(crate::openshell_provider::ProviderRefusal::NativeUnproved) })
+            Box::pin(async move {
+                Err(
+                    crate::openshell_client::StaticProviderActivationError::PreWriteRefused(
+                        crate::openshell_provider::ProviderRefusal::NativeUnproved,
+                    ),
+                )
+            })
         }
 
         fn observe_credential_mounts<'a>(

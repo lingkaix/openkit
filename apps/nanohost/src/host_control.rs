@@ -25,7 +25,7 @@ use crate::openshell_provider_delivery::StaticProviderBinding;
 use crate::persistent_volume::StorageTargetBinding;
 use crate::receipt_store::StorageEvidence;
 use crate::sandbox_bridge::OpenSandboxBridge;
-use crate::staging::{RevocableView, SecretBuf, SecretRegistry};
+use crate::staging::{RevocableView, SecretBuf, SharedSecretRegistry};
 
 /// Canonical `phase == "failed"` cause emitted by `T24` (`queued -> failed` on deadline expiry).
 ///
@@ -421,7 +421,7 @@ pub(crate) struct HostControl {
     origin_ms: u64,
     readiness_ready: bool,
     active_cancels: BTreeMap<AttemptId, AttemptCancelHandle>,
-    secret_registry: SecretRegistry,
+    secret_registry: SharedSecretRegistry,
     objects: BTreeMap<String, ObjectControlMeta>,
     attempt_to_object: BTreeMap<AttemptId, String>,
     untracked_census: BTreeMap<String, HostObjectStatus>,
@@ -433,6 +433,21 @@ impl HostControl {
         configured_slots: usize,
         clock: Arc<dyn Clock>,
         epoch_cancel: EpochCancelToken,
+    ) -> Self {
+        Self::with_secret_registry(
+            configured_slots,
+            clock,
+            epoch_cancel,
+            SharedSecretRegistry::new(),
+        )
+    }
+
+    /// Creates a `HostControl` owner bound to a shared synchronous `SharedSecretRegistry` (H-P5).
+    pub(crate) fn with_secret_registry(
+        configured_slots: usize,
+        clock: Arc<dyn Clock>,
+        epoch_cancel: EpochCancelToken,
+        secret_registry: SharedSecretRegistry,
     ) -> Self {
         let origin_instant = clock.now();
         let origin_ms = clock.now_ms();
@@ -448,7 +463,7 @@ impl HostControl {
             origin_ms,
             readiness_ready: false,
             active_cancels: BTreeMap::new(),
-            secret_registry: SecretRegistry::new(),
+            secret_registry,
             objects: BTreeMap::new(),
             attempt_to_object: BTreeMap::new(),
             untracked_census: BTreeMap::new(),
@@ -1100,6 +1115,8 @@ impl HostControl {
                     }
                     let attempt_id = self.mint_attempt_id();
                     let key = AttemptKey::new(id.clone(), attempt_id);
+                    // H-P5: arm the synchronous revocation unit at T04 BEFORE material exists.
+                    self.secret_registry.arm_attempt(&key);
                     let admitted_at_ms = self.kernel.object_admitted_at_ms(&id).unwrap_or(now_ms);
                     let admitted_at = self.instant_for_ms(admitted_at_ms);
                     let deadline_at = self.instant_for_ms(deadline_ms);
@@ -1149,6 +1166,8 @@ impl HostControl {
                 } => {
                     let attempt_id = self.mint_attempt_id();
                     let key = AttemptKey::new(id.clone(), attempt_id);
+                    // H-P5: arm the synchronous revocation unit at T04 BEFORE material exists.
+                    self.secret_registry.arm_attempt(&key);
                     let deadline_at = self.instant_for_ms(deadline_ms);
                     let budget = OwnerBudget::new(deadline_ms.saturating_sub(now_ms), None, None);
                     let meta = self.objects.entry(id.clone()).or_default();

@@ -692,11 +692,13 @@ impl SessionControlLoop {
         clock: Arc<SystemClock>,
     ) -> Self {
         // H-P4 / SC8: share the single Epoch permit owned by EpochMemberMonitor (never allocate a second).
+        // H-P5: share the single synchronous SharedSecretRegistry between OwnerControlBridge and HostControl.
         let epoch_cancel = worker_env.epoch_cancel.clone();
-        let control = HostControl::new(
+        let control = HostControl::with_secret_registry(
             configured_slots,
             Arc::clone(&clock) as Arc<dyn Clock>,
             epoch_cancel,
+            owner_bridge.secret_registry(),
         );
         let (attempt_runtime, attempt_done_rx, reaper_rx) =
             AttemptRuntime::new(LaneConfig::new(configured_slots, 1));
@@ -1058,6 +1060,13 @@ impl SessionControlLoop {
         authority: Option<&str>,
         sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
     ) -> Result<bool, OuterSessionFailure> {
+        if matches!(msg, sandbox_worker::OwnerControlMsg::InvalidateEpoch { .. })
+            && let Some((fence_tx, _)) = &self.sandbox_deps.epoch_fence
+        {
+            let _ = fence_tx.try_send(Some(
+                epoch_coordinator::EpochFault::TerminalSession,
+            ));
+        }
         let actions =
             sandbox_worker::handle_owner_control_msg(&mut self.control, msg, self.clock.now());
         self.apply_control_actions(actions, authority, sender)

@@ -109,9 +109,10 @@ pub(crate) fn project_instance(
     grant: &str,
     projection: &ProviderProjection,
     env: &str,
-    material: String,
+    material: impl Into<String>,
     expires_at_ms: Option<i64>,
 ) -> Result<Provider, ProviderRefusal> {
+    let material = material.into();
     let invalid = ProviderRefusal::InvalidProjection;
     if ![deployment, workspace, grant]
         .iter()

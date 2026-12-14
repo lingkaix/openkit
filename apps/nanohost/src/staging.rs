@@ -6,7 +6,7 @@
 //! only at the final delivery gate. Non-secret staged files live in `StagedTempDir` and
 //! are removed on the isolated cleanup lane before `AttemptExited`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
@@ -121,6 +121,22 @@ impl SecretSlot {
         let delivered = std::mem::take(&mut *guard);
         self.zeroed.store(true, Ordering::SeqCst);
         Ok(SealedSecret { bytes: delivered })
+    }
+
+    fn take_for_standing_commit(&self) -> Result<SecretBuf, SecretBufError> {
+        let mut guard = self
+            .bytes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.zeroed.load(Ordering::SeqCst) {
+            return Err(SecretBufError::Zeroed);
+        }
+        if self.sealed.swap(true, Ordering::SeqCst) {
+            return Err(SecretBufError::AlreadySealed);
+        }
+        let moved = std::mem::take(&mut *guard);
+        self.zeroed.store(true, Ordering::SeqCst);
+        Ok(SecretBuf::new(moved))
     }
 }
 
@@ -338,9 +354,25 @@ impl RevocableView {
         self.slot.with_unsealed_bytes(f)
     }
 
+    /// Borrows unsealed UTF-8 text at the final delivery gate if not zeroed or sealed.
+    pub(crate) fn with_unsealed_utf8<R>(
+        &self,
+        f: impl FnOnce(&str) -> R,
+    ) -> Result<Result<R, std::str::Utf8Error>, SecretBufError> {
+        self.slot
+            .with_unsealed_bytes(|bytes| std::str::from_utf8(bytes).map(f))
+    }
+
     /// Seals the secret once at the final delivery gate.
     pub(crate) fn seal_for_delivery(&self) -> Result<SealedSecret, SecretBufError> {
         self.slot.seal_for_delivery()
+    }
+
+    /// Atomically moves unsealed secret bytes out of this attempt's revocation unit into an
+    /// owned `SecretBuf` for standing `HostControl` publication after activation proof (H-P5).
+    /// Marks the attempt copy sealed and zeroed so no duplicate attempt copy survives.
+    pub(crate) fn take_for_standing_commit(&self) -> Result<SecretBuf, SecretBufError> {
+        self.slot.take_for_standing_commit()
     }
 
     /// Synchronously zeroes the underlying secret buffer.
@@ -465,6 +497,133 @@ impl SecretRegistry {
 impl Drop for SecretRegistry {
     fn drop(&mut self) {
         self.revoke_all();
+    }
+}
+
+#[derive(Default)]
+struct SharedSecretRegistryInner {
+    by_key: BTreeMap<AttemptKey, Vec<SecretZeroHandle>>,
+    revoked_keys: BTreeSet<AttemptKey>,
+    revoked_objects: BTreeSet<String>,
+    all_revoked: bool,
+}
+
+/// Thread-safe synchronous secret revocation registry shared between `HostControl` and
+/// attempt workers (H-P5 / B11 / SC6).
+///
+/// Revocation units are armed at T04 before material exists; `register_secret` (put) and
+/// `revoke_*` serialize on the same short RAM mutex:
+/// - revoke first => put refuses and zeroes immediately;
+/// - put first => revoke zeroes synchronously in RAM without waiting for any queue or pool.
+#[derive(Clone, Default)]
+pub(crate) struct SharedSecretRegistry {
+    inner: Arc<Mutex<SharedSecretRegistryInner>>,
+}
+
+impl SharedSecretRegistry {
+    /// Creates an empty `SharedSecretRegistry`.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Arms a fresh revocation unit for `key` at T04 admission before material exists (H-P5).
+    pub(crate) fn arm_attempt(&self, key: &AttemptKey) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.all_revoked {
+            return;
+        }
+        guard.revoked_objects.remove(&key.object_id);
+        guard.by_key.entry(key.clone()).or_default();
+    }
+
+    /// Synchronously registers `buf` under `key`, or immediately wipes and refuses it if the
+    /// key, object, or Epoch was already revoked (H-P5).
+    pub(crate) fn register_secret(&self, key: AttemptKey, buf: SecretBuf) -> RevocableView {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.all_revoked
+            || guard.revoked_keys.contains(&key)
+            || guard.revoked_objects.contains(&key.object_id)
+        {
+            buf.zero_now();
+            return buf.revocable_view();
+        }
+        let (handle, view) = buf.into_handle_and_view();
+        guard.by_key.entry(key).or_default().push(handle);
+        view
+    }
+
+    /// Synchronously zeroes and revokes all secrets registered under an exact `AttemptKey`.
+    pub(crate) fn revoke_key(&self, key: &AttemptKey) -> usize {
+        let handles = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.revoked_keys.insert(key.clone());
+            guard.by_key.remove(key).unwrap_or_default()
+        };
+        let count = handles.len();
+        for handle in handles {
+            handle.zero_now();
+        }
+        count
+    }
+
+    /// Synchronously zeroes and revokes all secrets registered for any attempt of `object_id`,
+    /// and blocks any racing future `register_secret` for this `object_id`.
+    pub(crate) fn revoke_object(&self, object_id: &str) -> usize {
+        let handles: Vec<SecretZeroHandle> = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.revoked_objects.insert(object_id.to_owned());
+            let keys: Vec<AttemptKey> = guard
+                .by_key
+                .keys()
+                .filter(|k| k.object_id == object_id)
+                .cloned()
+                .collect();
+            let mut collected = Vec::new();
+            for key in keys {
+                guard.revoked_keys.insert(key.clone());
+                if let Some(list) = guard.by_key.remove(&key) {
+                    collected.extend(list);
+                }
+            }
+            collected
+        };
+        let count = handles.len();
+        for handle in handles {
+            handle.zero_now();
+        }
+        count
+    }
+
+    /// Synchronously zeroes every registered secret and closes the registry (Epoch invalidation).
+    pub(crate) fn revoke_all(&self) -> usize {
+        let drained = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.all_revoked = true;
+            std::mem::take(&mut guard.by_key)
+        };
+        let mut total = 0;
+        for (_, handles) in drained {
+            total += handles.len();
+            for handle in handles {
+                handle.zero_now();
+            }
+        }
+        total
     }
 }
 

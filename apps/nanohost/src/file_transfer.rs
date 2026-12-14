@@ -449,6 +449,9 @@ pub(crate) trait ProviderPublisher: Send + Sync {
         key: AttemptKey,
         proposal: PublicationProposal,
     ) -> Pin<Box<dyn Future<Output = PublicationDecision> + Send + 'a>>;
+
+    /// H-P4 / H-P5: fences and invalidates the physical Epoch on unproved shared backend write.
+    fn invalidate_epoch(&self, _reason: String) {}
 }
 
 /// Owner-side secret registration hook binding a worker's `SecretBuf` under `grant.key` (D8 / Ruling 3).
@@ -567,8 +570,14 @@ pub(crate) trait SandboxTransferClient: Send + Sync {
         sandbox: &'a ProvedSandbox,
         prior: &'a [StaticProviderBinding],
         binding: &'a StaticProviderBinding,
-        material: String,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderRefusal>> + Send + 'a>>;
+        material: &'a RevocableView,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Value, crate::openshell_client::StaticProviderActivationError>>
+                + Send
+                + 'a,
+        >,
+    >;
 
     fn observe_credential_mounts<'a>(
         &'a self,
@@ -638,18 +647,25 @@ impl SandboxTransferClient for OpenShellTransferClient {
         sandbox: &'a ProvedSandbox,
         prior: &'a [StaticProviderBinding],
         binding: &'a StaticProviderBinding,
-        material: String,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderRefusal>> + Send + 'a>> {
+        material: &'a RevocableView,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Value, crate::openshell_client::StaticProviderActivationError>>
+                + Send
+                + 'a,
+        >,
+    > {
         Box::pin(async move {
             let Some(raw) = sandbox.raw.as_ref() else {
-                return Err(ProviderRefusal::NativeUnproved);
+                return Err(
+                    crate::openshell_client::StaticProviderActivationError::PreWriteRefused(
+                        ProviderRefusal::NativeUnproved,
+                    ),
+                );
             };
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(
-                    self.client
-                        .activate_static_provider_with_ctx(ctx, raw, prior, binding, material),
-                )
-            })
+            self.client
+                .activate_static_provider_with_ctx(ctx, raw, prior, binding, material)
+                .await
         })
     }
 
@@ -681,19 +697,18 @@ impl SandboxTransferClient for OpenShellTransferClient {
             let len = sealed.len();
             let mut cursor = io::Cursor::new(sealed.as_bytes());
             let mut ack = Vec::new();
-            let res = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(
-                    self.client.exec_sandbox_interactive_with_ctx(
-                        ctx,
-                        sandbox_name,
-                        command,
-                        &mut cursor,
-                        len,
-                        &mut ack,
-                        expected_len,
-                    ),
+            let res = self
+                .client
+                .exec_sandbox_interactive_with_ctx(
+                    ctx,
+                    sandbox_name,
+                    command,
+                    &mut cursor,
+                    len,
+                    &mut ack,
+                    expected_len,
                 )
-            });
+                .await;
             drop(sealed);
             match res {
                 Ok(out) => Ok((out.exit_status, ack)),
@@ -723,24 +738,23 @@ impl SandboxTransferClient for OpenShellTransferClient {
                 ImportEntry::Directory => None,
             };
             let mut empty_source = io::empty();
-            let source: &mut dyn Read = match source_file.as_mut() {
+            let source: &mut (dyn Read + Send) = match source_file.as_mut() {
                 Some(file) => file,
                 None => &mut empty_source,
             };
             let mut ack = Vec::new();
-            let res = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(
-                    self.client.exec_sandbox_interactive_with_ctx(
-                        ctx,
-                        sandbox_name,
-                        command,
-                        source,
-                        request.byte_length as usize,
-                        &mut ack,
-                        expected_len,
-                    ),
+            let res = self
+                .client
+                .exec_sandbox_interactive_with_ctx(
+                    ctx,
+                    sandbox_name,
+                    command,
+                    source,
+                    request.byte_length as usize,
+                    &mut ack,
+                    expected_len,
                 )
-            });
+                .await;
             match res {
                 Ok(out) => Ok((out.exit_status, ack)),
                 Err(_) => match ctx.check() {
@@ -761,19 +775,18 @@ impl SandboxTransferClient for OpenShellTransferClient {
     ) -> Pin<Box<dyn Future<Output = Result<(i32, usize), TransferExecError>> + Send + 'a>> {
         Box::pin(async move {
             let mut empty = io::empty();
-            let res = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(
-                    self.client.exec_sandbox_interactive_with_ctx(
-                        ctx,
-                        sandbox_name,
-                        command,
-                        &mut empty,
-                        0,
-                        stage,
-                        output_limit,
-                    ),
+            let res = self
+                .client
+                .exec_sandbox_interactive_with_ctx(
+                    ctx,
+                    sandbox_name,
+                    command,
+                    &mut empty,
+                    0,
+                    stage,
+                    output_limit,
                 )
-            });
+                .await;
             match res {
                 Ok(out) => Ok((out.exit_status, out.stdout_bytes)),
                 Err(_) => match ctx.check() {
@@ -896,15 +909,39 @@ pub(crate) async fn run_transfer_import_attempt(
     mut loans: AttemptLoans,
     handle: AttemptHandle,
 ) -> AttemptWorkResult {
-    let (incarnation_id, attachment_generation, slot, relative_path) =
-        match parse_transfer_spec(&grant.spec) {
-            Ok(HostTransferObjectSpec::Import {
-                incarnation_id,
-                attachment_generation,
-                slot,
-                relative_path,
-                ..
-            }) => (incarnation_id, attachment_generation, slot, relative_path),
+    let (
+        incarnation_id,
+        attachment_generation,
+        slot,
+        relative_path,
+        expected_entry_kind,
+        expected_executable,
+        expected_byte_length,
+        expected_sha256,
+        expected_has_provider_binding,
+    ) = match parse_transfer_spec(&grant.spec) {
+        Ok(HostTransferObjectSpec::Import {
+            incarnation_id,
+            attachment_generation,
+            slot,
+            relative_path,
+            entry_kind,
+            executable,
+            byte_length,
+            sha256,
+            has_provider_binding,
+            ..
+        }) => (
+            incarnation_id,
+            attachment_generation,
+            slot,
+            relative_path,
+            entry_kind,
+            executable,
+            byte_length,
+            sha256,
+            has_provider_binding,
+        ),
             Ok(_) => {
                 return AttemptWorkResult {
                     outcome: ExecutorOutcome::Failed {
@@ -987,10 +1024,34 @@ pub(crate) async fn run_transfer_import_attempt(
         }
     };
 
+    // H-P5 / B6: verify EVERY admitted constraint (metadata, entry kind, executable flag,
+    // provider binding presence, byte length, and sha256 when specified) BEFORE any Sandbox RPC.
+    let provider_binding_matches = match expected_has_provider_binding {
+        Some(true) => raw_provider_binding.is_some(),
+        Some(false) => raw_provider_binding.is_none(),
+        None => true,
+    };
+    let entry_matches = match &file_data.entry {
+        ImportEntry::File { executable, file } => {
+            expected_entry_kind == crate::object_contract::HostTransferEntryKind::File
+                && expected_executable.is_none_or(|exp| *executable == exp)
+                && expected_byte_length.is_none_or(|exp| file.length() == exp)
+                && expected_sha256
+                    .as_deref()
+                    .is_none_or(|exp| file.digest() == exp)
+        }
+        ImportEntry::Directory => {
+            expected_entry_kind == crate::object_contract::HostTransferEntryKind::Directory
+                && expected_sha256.is_none()
+                && expected_byte_length.is_none_or(|exp| exp == 0)
+        }
+    };
     if file_data.incarnation_id != incarnation_id
         || file_data.attachment_generation != attachment_generation
         || file_data.slot != slot
         || file_data.relative_path != PathBuf::from(&relative_path)
+        || !provider_binding_matches
+        || !entry_matches
     {
         if let Some(meta) = raw_provider_binding.as_mut() {
             scrub_json_value(meta);
@@ -1077,6 +1138,7 @@ pub(crate) async fn run_transfer_import_attempt(
         PreContactAborted(ExecAbortReason),
         PostContactUnproved(&'static str),
         PostContactPresentResidue(&'static str),
+        EpochFault(String),
     }
 
     let started = Arc::new(AtomicBool::new(false));
@@ -1155,6 +1217,7 @@ pub(crate) async fn run_transfer_import_attempt(
                     let view_for_issue = secret_view.clone();
 
                     let view_for_validate = secret_view.clone();
+                    let publisher_for_fault = Arc::clone(&publisher);
                     let disposition = GuardedMutation::guarded_async::<
                         std::sync::Mutex<crate::receipt_store::ReceiptStore>,
                         _,
@@ -1168,44 +1231,21 @@ pub(crate) async fn run_transfer_import_attempt(
                         None,
                         None,
                         move |_ctx| async move {
-                            let cloned_bytes =
-                                match view_for_validate.with_unsealed_bytes(|b| b.to_vec()) {
-                                    Ok(bytes) => SecretBuf::new(bytes),
-                                    Err(_) => {
-                                        return ValidateDecision::Refused {
-                                            cause: "reference.import Provider secret revoked"
-                                                .to_string(),
-                                        };
-                                    }
-                                };
-                            ValidateDecision::Proceed(cloned_bytes)
+                            // Verify the attempt's registered secret has not been revoked/wiped.
+                            match view_for_validate.with_unsealed_bytes(|b| std::str::from_utf8(b).is_ok()) {
+                                Ok(true) => ValidateDecision::Proceed(()),
+                                Ok(false) => ValidateDecision::Refused {
+                                    cause: "reference.import Provider material encoding invalid"
+                                        .to_string(),
+                                },
+                                Err(_) => ValidateDecision::Refused {
+                                    cause: "reference.import Provider secret revoked".to_string(),
+                                },
+                            }
                         },
-                        move |ctx, material_for_pub| {
+                        move |ctx, ()| {
                             let ctx = ctx.clone();
                             async move {
-                                let proposal = PublicationProposal::NewProviderMaterial {
-                                    sandbox_id: sandbox_id_for_pub,
-                                    binding: binding.clone(),
-                                    material: material_for_pub,
-                                };
-                                match publisher.publish(key_for_pub, proposal).await {
-                                    PublicationDecision::Accepted => {}
-                                    PublicationDecision::Revoked(_) => {
-                                        view_for_issue.zero_now();
-                                        if let Err(abort) = ctx.check() {
-                                            return IssueResult::Proved {
-                                                value: ImportWorkOutcome::PreContactAborted(abort),
-                                                settlement: None,
-                                            };
-                                        }
-                                        return IssueResult::Proved {
-                                            value: ImportWorkOutcome::PreContactFailed(
-                                                "reference.import Provider publication revoked",
-                                            ),
-                                            settlement: None,
-                                        };
-                                    }
-                                }
                                 if let Err(abort) = ctx.check() {
                                     view_for_issue.zero_now();
                                     return IssueResult::Proved {
@@ -1213,65 +1253,108 @@ pub(crate) async fn run_transfer_import_attempt(
                                         settlement: None,
                                     };
                                 }
-                                let sealed = match view_for_issue.seal_for_delivery() {
-                                    Ok(sealed) => sealed,
-                                    Err(_) => {
-                                        return IssueResult::Proved {
-                                            value: ImportWorkOutcome::PreContactFailed(
-                                                "reference.import Provider secret revoked",
-                                            ),
-                                            settlement: None,
-                                        };
-                                    }
-                                };
-                                let secret_string = match sealed.as_str() {
-                                    Ok(s) => s.to_owned(),
-                                    Err(_) => {
-                                        drop(sealed);
-                                        return IssueResult::Proved {
-                                            value: ImportWorkOutcome::PreContactFailed(
-                                                "reference.import Provider material encoding invalid",
-                                            ),
-                                            settlement: None,
-                                        };
-                                    }
-                                };
-                                drop(sealed);
-                                started_flag.store(true, Ordering::SeqCst);
+                                // H-P5: pass revocable view directly to Gateway activation;
+                                // DO NOT copy secret or publish to HostControl until activation proves!
                                 let activated = sandbox_client
                                     .activate_static_provider(
                                         &ctx,
                                         &sandbox_for_act,
                                         &prior,
                                         &binding,
-                                        secret_string,
+                                        &view_for_issue,
                                     )
                                     .await;
                                 match activated {
-                                    Ok(proof) => IssueResult::Proved {
-                                        value: ImportWorkOutcome::Succeeded(json!({
-                                            "byteLength": byte_length,
-                                            "reference": format!(
-                                                "sandbox://{}/runtime-credential/{}",
-                                                inc_id,
-                                                rel_path.display()
+                                    Ok(proof) => {
+                                        started_flag.store(true, Ordering::SeqCst);
+                                        if let Err(abort) = ctx.check() {
+                                            view_for_issue.zero_now();
+                                            return IssueResult::Proved {
+                                                value: ImportWorkOutcome::PostContactUnproved(
+                                                    match abort {
+                                                        ExecAbortReason::EpochFailed => {
+                                                            "reference.import Provider epoch invalidated"
+                                                        }
+                                                        _ => "reference.import failed or unknown",
+                                                    },
+                                                ),
+                                                settlement: None,
+                                            };
+                                        }
+                                        // H-P5: move resident material to HostControl ONLY after
+                                        // activation proof and behind a valid final permit.
+                                        let material = match view_for_issue.take_for_standing_commit()
+                                        {
+                                            Ok(buf) => buf,
+                                            Err(_) => {
+                                                return IssueResult::Proved {
+                                                    value: ImportWorkOutcome::PostContactUnproved(
+                                                        "reference.import Provider secret revoked",
+                                                    ),
+                                                    settlement: None,
+                                                };
+                                            }
+                                        };
+                                        let proposal = PublicationProposal::NewProviderMaterial {
+                                            sandbox_id: sandbox_id_for_pub,
+                                            binding: binding.clone(),
+                                            material,
+                                        };
+                                        match publisher.publish(key_for_pub, proposal).await {
+                                            PublicationDecision::Accepted => IssueResult::Proved {
+                                                value: ImportWorkOutcome::Succeeded(json!({
+                                                    "byteLength": byte_length,
+                                                    "reference": format!(
+                                                        "sandbox://{}/runtime-credential/{}",
+                                                        inc_id,
+                                                        rel_path.display()
+                                                    ),
+                                                    "providerProtection": proof,
+                                                })),
+                                                settlement: None,
+                                            },
+                                            PublicationDecision::Revoked(_) => IssueResult::Proved {
+                                                value: ImportWorkOutcome::PostContactUnproved(
+                                                    "reference.import Provider publication revoked",
+                                                ),
+                                                settlement: None,
+                                            },
+                                        }
+                                    }
+                                    Err(
+                                        crate::openshell_client::StaticProviderActivationError::PreWriteRefused(
+                                            _,
+                                        ),
+                                    ) => {
+                                        // H-P5 / B7: preflight refused BEFORE any provider write;
+                                        // wipe this attempt's material, retain nothing, Epoch stays healthy.
+                                        view_for_issue.zero_now();
+                                        if let Err(abort) = ctx.check() {
+                                            return IssueResult::Proved {
+                                                value: ImportWorkOutcome::PreContactAborted(abort),
+                                                settlement: None,
+                                            };
+                                        }
+                                        IssueResult::Proved {
+                                            value: ImportWorkOutcome::PreContactFailed(
+                                                "reference.import Provider preflight refused",
                                             ),
-                                            "providerProtection": proof,
-                                        })),
-                                        settlement: None,
-                                    },
-                                    Err(ProviderRefusal::NativeUnproved) => IssueResult::Proved {
-                                        value: ImportWorkOutcome::PostContactUnproved(
-                                            "reference.import failed or unknown",
+                                            settlement: None,
+                                        }
+                                    }
+                                    Err(
+                                        crate::openshell_client::StaticProviderActivationError::PostWriteUnproved(
+                                            _,
                                         ),
-                                        settlement: None,
-                                    },
-                                    Err(_) => IssueResult::Proved {
-                                        value: ImportWorkOutcome::PostContactPresentResidue(
-                                            "reference.import failed or unknown",
-                                        ),
-                                        settlement: None,
-                                    },
+                                    ) => {
+                                        // H-P4 / H-P5 / B8: Gateway provider write was sent and
+                                        // unproved; wipe attempt material and fence the Epoch.
+                                        started_flag.store(true, Ordering::SeqCst);
+                                        view_for_issue.zero_now();
+                                        IssueResult::EpochFault {
+                                            reason: "provider_write_unproved".to_owned(),
+                                        }
+                                    }
                                 }
                             }
                         },
@@ -1286,8 +1369,11 @@ pub(crate) async fn run_transfer_import_attempt(
                         DispositionKind::NoIssue { .. } => {
                             ImportWorkOutcome::PreContactFailed("reference.import Provider refused")
                         }
+                        DispositionKind::EpochFault { reason } => {
+                            publisher_for_fault.invalidate_epoch(reason.clone());
+                            ImportWorkOutcome::EpochFault(reason)
+                        }
                         DispositionKind::PendingRecovery { .. }
-                        | DispositionKind::EpochFault { .. }
                         | DispositionKind::PartialWork { .. }
                         | DispositionKind::ProvedOutcome { value: None, .. } => {
                             ImportWorkOutcome::PostContactUnproved(
@@ -1751,6 +1837,16 @@ pub(crate) async fn run_transfer_import_attempt(
             },
             returns,
             residue: AttemptResidue::Present,
+            proof: None,
+        },
+        ImportWorkOutcome::EpochFault(reason) => AttemptWorkResult {
+            outcome: ExecutorOutcome::Unknown {
+                what: reason,
+                inspection: "epoch_replacement_required".to_string(),
+                detail: Some(json!({ "failureCode": "effect_failed" })),
+            },
+            returns,
+            residue: AttemptResidue::Unknown,
             proof: None,
         },
     }
@@ -2349,10 +2445,22 @@ mod tests {
             _sandbox: &'a ProvedSandbox,
             _prior: &'a [StaticProviderBinding],
             _binding: &'a StaticProviderBinding,
-            _material: String,
-        ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderRefusal>> + Send + 'a>> {
+            _material: &'a RevocableView,
+        ) -> Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            Value,
+                            crate::openshell_client::StaticProviderActivationError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
             self.activate_calls.fetch_add(1, Ordering::SeqCst);
-            let res = self.activate_result.clone();
+            let res = self.activate_result.clone().map_err(
+                crate::openshell_client::StaticProviderActivationError::PostWriteUnproved,
+            );
             Box::pin(async move { res })
         }
 
@@ -2648,18 +2756,12 @@ mod tests {
             SpawnOutcome::Registered { .. }
         ));
         let notice = exit_rx.recv().await.expect("exit notice");
-        assert!(matches!(
-            notice.outcome,
-            ExecutorOutcome::Failed {
-                residue: FailureResidue::None,
-                ..
-            }
-        ));
-        assert_eq!(notice.residue, AttemptResidue::None);
+        assert!(matches!(notice.outcome, ExecutorOutcome::Unknown { .. }));
+        assert_eq!(notice.residue, AttemptResidue::Unknown);
         assert_eq!(
             activate_calls.load(Ordering::SeqCst),
-            0,
-            "D7 revoked publication must never invoke Gateway activation"
+            1,
+            "H-P5: activation runs before standing publication; revoked publish reports post-contact Unknown"
         );
         assert!(
             registrar.all_wiped(),

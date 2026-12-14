@@ -60,7 +60,7 @@ use crate::receipt_store::{
 };
 use crate::sandbox_bridge::OpenSandboxBridge;
 use crate::sandbox_stop::{SourceProjection, StopContainers};
-use crate::staging::{RevocableView, SecretBuf};
+use crate::staging::{RevocableView, SecretBuf, SharedSecretRegistry};
 use crate::telemetry::Observation;
 
 /// Non-blocking messages sent from off-loop workers to the sole `HostControl` owner loop (D1, D7, D8).
@@ -70,11 +70,6 @@ pub(crate) enum OwnerControlMsg {
         key: AttemptKey,
         proposal: PublicationProposal,
         reply: oneshot::Sender<PublicationDecision>,
-    },
-    RegisterSecret {
-        key: AttemptKey,
-        buf: SecretBuf,
-        reply: oneshot::Sender<RevocableView>,
     },
     AttachStandingBootstrap {
         key: AttemptKey,
@@ -136,16 +131,6 @@ pub(crate) fn handle_owner_control_msg(
         } => {
             let decision = control.publish(key, proposal, now);
             let _ = reply.send(decision);
-            Vec::new()
-        }
-        OwnerControlMsg::RegisterSecret { key, buf, reply } => {
-            let view = if control.check_publication_gate(&key, now).is_ok() {
-                control.register_secret(key, buf)
-            } else {
-                buf.zero_now();
-                buf.revocable_view()
-            };
-            let _ = reply.send(view);
             Vec::new()
         }
         OwnerControlMsg::AttachStandingBootstrap {
@@ -223,19 +208,31 @@ pub(crate) fn handle_owner_control_msg(
     }
 }
 
-/// Cloneable worker-side channel into `HostControl` on the owner loop (D1, D7, D8).
+/// Cloneable worker-side channel into `HostControl` on the owner loop (D1, D7, D8, H-P5).
 #[derive(Clone)]
 #[allow(dead_code)]
 pub(crate) struct OwnerControlBridge {
     tx: mpsc::UnboundedSender<OwnerControlMsg>,
+    secret_registry: SharedSecretRegistry,
 }
 
 #[allow(dead_code)]
 impl OwnerControlBridge {
-    /// Creates a new `(bridge, owner_rx)` pair.
+    /// Creates a new `(bridge, owner_rx)` pair sharing a synchronous `SharedSecretRegistry`.
     pub(crate) fn channel() -> (Self, mpsc::UnboundedReceiver<OwnerControlMsg>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (Self { tx }, rx)
+        (
+            Self {
+                tx,
+                secret_registry: SharedSecretRegistry::new(),
+            },
+            rx,
+        )
+    }
+
+    /// Returns the shared synchronous `SharedSecretRegistry` bound into `HostControl` (H-P5).
+    pub(crate) fn secret_registry(&self) -> SharedSecretRegistry {
+        self.secret_registry.clone()
     }
 
     /// Submits a D7 publication proposal to `HostControl::publish` bounded by `&ExecCtx`.
@@ -301,19 +298,6 @@ impl OwnerControlBridge {
         reply_rx
             .await
             .unwrap_or(PublicationDecision::Revoked(PublicationRefusal::EpochInvalidated))
-    }
-
-    /// Registers a `SecretBuf` under `key` in `HostControl`'s synchronous revocation registry (D8).
-    pub(crate) async fn register_secret(&self, key: AttemptKey, buf: SecretBuf) -> Option<RevocableView> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(OwnerControlMsg::RegisterSecret {
-                key,
-                buf,
-                reply: reply_tx,
-            })
-            .ok()?;
-        reply_rx.await.ok()
     }
 
     /// Attaches a standing `WorkerBootstrapMonitor` under the D7 publication gate (D3, D7).
@@ -521,24 +505,16 @@ impl crate::file_transfer::ProviderPublisher for OwnerControlBridge {
                 .unwrap_or(PublicationDecision::Revoked(PublicationRefusal::EpochInvalidated))
         })
     }
+
+    fn invalidate_epoch(&self, reason: String) {
+        OwnerControlBridge::invalidate_epoch(self, reason);
+    }
 }
 
 impl crate::file_transfer::SecretRegistrar for OwnerControlBridge {
     fn register_secret(&self, key: AttemptKey, buf: SecretBuf) -> RevocableView {
-        let view = buf.revocable_view();
-        let (reply_tx, _reply_rx) = oneshot::channel();
-        if self
-            .tx
-            .send(OwnerControlMsg::RegisterSecret {
-                key,
-                buf,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            view.zero_now();
-        }
-        view
+        // H-P5 / B11: register synchronously on the shared revocation unit (zero queue window).
+        self.secret_registry.register_secret(key, buf)
     }
 }
 
