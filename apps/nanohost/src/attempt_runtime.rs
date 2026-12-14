@@ -401,6 +401,98 @@ impl AttemptHandle {
     pub(crate) fn cleanup(&self, stage: StagedTempDir) -> Option<JoinTicket> {
         self.runtime.cleanup(&self.key, stage)
     }
+
+    /// Runs blocking work on Tokio's blocking pool as a registered `ChildResource::Thread` child
+    /// of this attempt (D3 + Delta 1). Guarantees the blocking child joins before `AttemptExited`;
+    /// a panic inside `f` drops the ticket without proving exit and signals the off-loop reaper.
+    pub(crate) async fn run_blocking<T, F>(
+        &self,
+        label: impl Into<String>,
+        f: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let label = label.into();
+        let ticket = self
+            .register_child(ChildResource::Thread {
+                label: label.clone(),
+            })
+            .ok_or_else(|| format!("attempt {:?} is not active", self.key.attempt_id))?;
+        let joined = tokio::task::spawn_blocking(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            (outcome, ticket)
+        })
+        .await;
+        match joined {
+            Ok((Ok(value), ticket)) => {
+                let _ = ticket.mark_joined(true, None);
+                Ok(value)
+            }
+            Ok((Err(_panic), ticket)) => {
+                // Drop ticket without `mark_joined`: transfers child to unreaped bucket and
+                // signals the off-loop reaper (never proves exit on panic).
+                drop(ticket);
+                Err(format!("attempt blocking child '{label}' panicked"))
+            }
+            Err(join_err) => Err(format!(
+                "attempt blocking child '{label}' join failed: {join_err}"
+            )),
+        }
+    }
+
+    /// Adopts a standing service under this incarnation and spawns its long-lived async task
+    /// inside `attempt_runtime` so it survives `AttemptExited` and keeps `SC2 == 0` (Delta 1 D3).
+    pub(crate) fn spawn_standing_service<F>(
+        &self,
+        service: StandingServiceRecord,
+        fut: F,
+    ) -> Result<tokio::task::JoinHandle<F::Output>, String>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.adopt_standing(service)?;
+        Ok(tokio::spawn(fut))
+    }
+}
+
+/// Spawns an Epoch-standing async service task (for example `docker_ingress` listener/connection
+/// loops, `live_inspection` server, H2 connection driver, or standing bridge tasks) from the
+/// single `attempt_runtime` spawner boundary (`SC2 == 0`, D3).
+pub(crate) fn spawn_epoch_standing_task<F>(
+    _label: &'static str,
+    fut: F,
+) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(fut)
+}
+
+/// Spawns an Epoch-level off-loop blocking job outside an attempt (for example readiness census
+/// mount observation or Epoch teardown) from the single `attempt_runtime` spawner boundary (`SC2 == 0`).
+pub(crate) fn spawn_epoch_blocking<T, F>(_label: &'static str, f: F) -> tokio::task::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+}
+
+/// Spawns a named OS thread for Epoch member supervision or detached fence teardown from the
+/// single `attempt_runtime` spawner boundary (`SC2 == 0`).
+pub(crate) fn spawn_epoch_thread<T, F>(
+    name: &'static str,
+    f: F,
+) -> std::io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    std::thread::Builder::new().name(name.to_owned()).spawn(f)
 }
 
 struct AttemptRuntimeInner {
@@ -1122,5 +1214,101 @@ mod tests {
         let retired = runtime.retire_standing_incarnation("inc-standing");
         assert_eq!(retired.len(), 2);
         assert!(runtime.standing_services_for_incarnation("inc-standing").is_empty());
+    }
+
+    #[tokio::test]
+    async fn l4_run_blocking_joins_child_before_attempt_exit_and_reaps_on_panic() {
+        // Case 1: clean blocking work returns value and joins child before AttemptExited.
+        let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(1, 1));
+        let outcome = runtime.spawn(
+            test_grant(30, "blocking-ok"),
+            AttemptLoans::default(),
+            |_g, _l, handle| async move {
+                let value = handle
+                    .run_blocking("compute", || 42usize)
+                    .await
+                    .expect("blocking succeeded");
+                AttemptWorkResult::simple(
+                    ExecutorOutcome::Succeeded {
+                        result: json!({ "value": value }),
+                    },
+                    AttemptResidue::None,
+                )
+            },
+        );
+        assert!(matches!(outcome, SpawnOutcome::Registered { .. }));
+        let notice = done_rx.recv().await.expect("attempt exited");
+        assert!(matches!(
+            notice.outcome,
+            ExecutorOutcome::Succeeded { ref result } if result["value"] == 42
+        ));
+
+        // Case 2: panicking blocking child MUST NOT prove exit on unwind; signals reaper first.
+        let (runtime2, mut done_rx2, mut reaper_rx2) = AttemptRuntime::new(LaneConfig::new(1, 1));
+        let grant2 = test_grant(31, "blocking-panic");
+        let key2 = grant2.key.clone();
+        let outcome2 = runtime2.spawn(grant2, AttemptLoans::default(), |_g, _l, handle| async move {
+            let res: Result<(), String> = handle
+                .run_blocking("boom", || panic!("simulated blocking child panic"))
+                .await;
+            assert!(res.is_err());
+            AttemptWorkResult::simple(
+                ExecutorOutcome::Unknown {
+                    what: "blocking_child_panicked".to_owned(),
+                    inspection: "reaper".to_owned(),
+                    detail: None,
+                },
+                AttemptResidue::Unknown,
+            )
+        });
+        assert!(matches!(outcome2, SpawnOutcome::Registered { .. }));
+        let signal = reaper_rx2.recv().await.expect("reaper signaled for panicked blocking child");
+        assert_eq!(signal.key, key2);
+        assert!(signal.ticket_id.is_some());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            done_rx2.try_recv().is_err(),
+            "AttemptExited must not fire until reaper confirms panicked blocking child"
+        );
+        runtime2.confirm_reaped_after_panic(&key2, signal.ticket_id);
+        let notice2 = done_rx2.recv().await.expect("AttemptExited after reaper confirm");
+        assert_eq!(notice2.key, key2);
+    }
+
+    #[tokio::test]
+    async fn l4_spawn_standing_service_adopts_under_incarnation_and_survives_attempt_exit() {
+        let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(1, 1));
+        let (tx, rx) = tokio::sync::oneshot::channel::<tokio::task::JoinHandle<&'static str>>();
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let outcome = runtime.spawn(
+            test_grant(32, "sbx-standing-spawn"),
+            AttemptLoans::default(),
+            move |_g, _l, handle| async move {
+                let join = handle
+                    .spawn_standing_service(
+                        StandingServiceRecord {
+                            kind: StandingServiceKind::Bridge,
+                            incarnation_id: "inc-32".to_owned(),
+                            service_id: "bridge-32".to_owned(),
+                        },
+                        async move {
+                            let _ = gate_rx.await;
+                            "alive-after-attempt"
+                        },
+                    )
+                    .expect("spawn standing service");
+                let _ = tx.send(join);
+                AttemptWorkResult::simple(
+                    ExecutorOutcome::Succeeded { result: json!({}) },
+                    AttemptResidue::None,
+                )
+            },
+        );
+        assert!(matches!(outcome, SpawnOutcome::Registered { .. }));
+        let standing_join = rx.await.expect("standing join handle");
+        let _notice = done_rx.recv().await.expect("attempt exited while standing service runs");
+        assert_eq!(runtime.standing_services_for_incarnation("inc-32").len(), 1);
+        let _ = gate_tx.send(());
+        assert_eq!(standing_join.await.unwrap(), "alive-after-attempt");
     }
 }
