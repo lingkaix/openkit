@@ -24,6 +24,7 @@ import { recordWorkspaceOwnerMembership } from '../test-support/workspace-member
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { CONTROL_WORKER_VERSION } from './control-store-worker-protocol.js';
 import type { CommandFinalAck } from './core-write-decision-word.js';
+import { readbackNanoHostNativeByOriginalKey } from './core-write-readback-worker.js';
 import { armFrozenPayloadRetention, isFrozenPayloadRetained } from './core-write-test-points.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { host, targetId } from './core-write-witness-host.fixture.js';
@@ -35,7 +36,6 @@ import {
   within,
 } from './core-write-witness-journal.fixture.js';
 import { openCoreDb, serverStoragePath } from './db.js';
-import { readbackNanoHostNativeByOriginalKey } from './nanohost-epoch-invalidation-native.js';
 import { createTargetPublicationBarrier } from './nanohost-transport-owner.js';
 import { nativeProductScope } from './workspace-file-records.js';
 

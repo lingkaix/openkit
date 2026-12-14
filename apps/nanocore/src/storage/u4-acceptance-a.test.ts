@@ -17,6 +17,7 @@ import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { CONTROL_WORKER_VERSION } from './control-store-worker-protocol.js';
 import { type CommandFinalAck, createCommandDecisionCell } from './core-write-decision-word.js';
 import type { OpeningGeneration } from './core-write-lifecycle.js';
+import { readbackNanoHostNativeByOriginalKey } from './core-write-readback-worker.js';
 import {
   armFrozenPayloadRetention,
   isFrozenPayloadRetained,
@@ -34,7 +35,6 @@ import {
 } from './core-write-witness-journal.fixture.js';
 import { openCoreDb, openWorkspaceReadDb, serverStoragePath } from './db.js';
 import { readNanoHostDesiredObject } from './nanohost-desired-objects-native.js';
-import { readbackNanoHostNativeByOriginalKey } from './nanohost-epoch-invalidation-native.js';
 import { createTargetPublicationBarrier } from './nanohost-transport-owner.js';
 import { nativeProductScope } from './workspace-file-records.js';
 

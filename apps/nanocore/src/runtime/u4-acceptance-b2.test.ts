@@ -16,6 +16,7 @@ import {
 import { ControlCoreJournalInputSchema } from '../storage/core-journal-codecs.js';
 import type { OpeningGeneration } from '../storage/core-write-lifecycle.js';
 import { isCoreWriteWireCommandEnvelope } from '../storage/core-write-ports.js';
+import { executeProductReadback } from '../storage/core-write-readback-worker.js';
 import { readCoreWriteWorkerCounters } from '../storage/core-write-test-points.js';
 import { getCoreWriteTestSeams } from '../storage/core-write-test-seams.js';
 import {
@@ -35,7 +36,6 @@ import {
 import { journal, observe, within } from '../storage/core-write-witness-journal.fixture.js';
 import { transport } from '../storage/core-write-witness-transport.fixture.js';
 import { openCoreDb, openWorkspaceReadDb } from '../storage/db.js';
-import { executeProductReadback } from '../storage/nanohost-core-reads.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import {
   mutateAdmittedTestNanoHost,
