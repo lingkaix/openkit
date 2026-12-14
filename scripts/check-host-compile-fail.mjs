@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Run each probe as an ordinary sibling of exec_core in a scratch copy of the
+// Run each probe at its real caller visibility in a scratch copy of the
 // binary crate. An integration test would have less access than a real caller.
 import { spawnSync } from 'node:child_process';
 import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -11,9 +11,10 @@ const app = fileURLToPath(new URL('../apps/nanohost/', import.meta.url));
 const base = process.argv.includes('--base');
 const tmp = mkdtempSync(join(tmpdir(), 'host-caller-'));
 const cwd = join(tmp, 'apps/nanohost');
-const caller = 'src/host_caller.rs';
+const worker = 'src/workers/host_caller.rs';
+const sibling = 'src/host_caller.rs';
 
-function check(test, source, errors) {
+function check(caller, test, source, errors) {
   writeFileSync(join(cwd, caller), source);
   const result = spawnSync(
     'cargo',
@@ -48,7 +49,7 @@ function check(test, source, errors) {
   }
 }
 
-function probe(file, test) {
+function probe(file, test, caller) {
   const source = readFileSync(join(app, 'compile-fail', file), 'utf8');
   const errors = new Map();
   const ids = new Set();
@@ -65,8 +66,8 @@ function probe(file, test) {
     })
     .join('\n');
   if (!errors.size) throw new Error(`no probes in ${file}`);
-  check(test, legal, new Map());
-  check(test, source, base ? new Map() : errors);
+  check(caller, test, legal, new Map());
+  check(caller, test, source, base ? new Map() : errors);
   console.log(
     `${file} legal OK, ${base ? 'base accepted' : 'rejected'} ${errors.size} (${[...ids].join(', ')})`
   );
@@ -88,16 +89,26 @@ try {
     symlinkSync(resolve(app, path), resolve(cwd, path));
   const main = join(cwd, 'src/main.rs');
   writeFileSync(main, '\n#[allow(dead_code)]\nmod host_caller;\n', { flag: 'a' });
+  if (!base) {
+    writeFileSync(join(cwd, 'src/workers/mod.rs'), '\n#[allow(dead_code)]\nmod host_caller;\n', {
+      flag: 'a',
+    });
+    writeFileSync(join(cwd, worker), '');
+  }
   // Report both build modes while the independent interface changes land.
   const failures = [];
-  for (const [file, test] of [
-    ['caller.rs', false],
-    ['fixture.rs', true],
-  ]) {
+  const cases = [
+    ['caller.rs', false, sibling],
+    ['fixture.rs', true, sibling],
+  ];
+  if (!base) cases.push(['worker.rs', false, worker]);
+  for (const [file, test, caller] of cases) {
     try {
-      probe(file, test);
+      probe(file, test, caller);
     } catch (error) {
       failures.push(new Error(file, { cause: error }));
+    } finally {
+      writeFileSync(join(cwd, caller), '');
     }
   }
   if (failures.length) throw new AggregateError(failures, 'Host caller checks failed');
