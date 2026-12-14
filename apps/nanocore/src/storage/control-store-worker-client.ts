@@ -277,6 +277,7 @@ import {
   type CoreWriteEntry,
   type CoreWriteEntryOpening,
   type CoreWriteHostIndex,
+  type CoreWriteSqlOutcome,
   createCoreWriteEntry,
 } from './core-write-entry.js';
 import type {
@@ -297,7 +298,11 @@ import {
 import { postTaskTerminalWake } from './task-terminal-wake.js';
 
 export { ControlStoreWorkerError } from './control-store-worker-error.js';
-export type { ControlStorePublicationGuard, CoreWriteCallOptions } from './core-write-entry.js';
+export type {
+  ControlStorePublicationGuard,
+  CoreWriteCallOptions,
+  CoreWriteSqlOutcome,
+} from './core-write-entry.js';
 
 import {
   CONTROL_WORKER_LIMITS,
@@ -311,7 +316,6 @@ import {
   type ControlSchemaApplicationInput,
   ControlSchemaApplicationInputSchema,
   ControlSchemaApplicationRefusalSchema,
-  type ControlSqlResult,
   type ControlSqlStatement,
   type ControlWorkerCommand,
   type ControlWorkerReply,
@@ -6706,26 +6710,28 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   async write(
     database: string,
     statements: readonly ControlSqlStatement[],
-    recovery?: ControlRecoveryNativeCall | ControlWorkspaceLifecycleCall
-  ): Promise<readonly ControlSqlResult[]> {
+    recovery?: ControlRecoveryNativeCall | ControlWorkspaceLifecycleCall,
+    callOptions?: CoreWriteCallOptions
+  ): Promise<CoreWriteSqlOutcome> {
     statements = freezeEntry(statements);
     recovery = freezeEntry(recovery);
+    callOptions = freezeCallOptions(callOptions);
     // Class 5 / A10: Copy and validate the entire statement array as plain data through the sole entry constructor,
     // refusing accessors/proxies/functions before executing any caller code.
     const frozenStatements = this.entry.copyPublicInput(database, statements);
     // Existing producers keep their original context/credits; exact recovery keeps its frozen owner.
     if (recovery || this.operationContext.getStore()?.active)
-      return this.writeFrozen(database, frozenStatements, recovery);
+      return this.writeFrozen(database, frozenStatements, recovery, callOptions);
     const opening = this.openings.get(database)?.command;
     const physical = opening?.physicalScope ?? opening?.productOwner;
     if (!opening?.dataRoot || (physical?.kind !== 'workspace' && physical?.kind !== 'app'))
-      return this.writeFrozen(database, frozenStatements, recovery);
+      return this.writeFrozen(database, frozenStatements, recovery, callOptions);
     const owner = this.workspaceMutations(opening.dataRoot);
     const release = this.enterScope(owner, physical.workspaceId, 'capture');
     // Preserve the original typed refusal and its exact binding checks.
-    if (!release) return this.writeFrozen(database, frozenStatements, recovery);
+    if (!release) return this.writeFrozen(database, frozenStatements, recovery, callOptions);
     return this.runOperation(
-      () => this.writeFrozen(database, frozenStatements, recovery),
+      () => this.writeFrozen(database, frozenStatements, recovery, callOptions),
       undefined,
       undefined,
       undefined,
@@ -6738,22 +6744,22 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   private async writeFrozen(
     database: string,
     statements: readonly ControlSqlStatement[],
-    recovery?: ControlFrozenNativeCall
-  ): Promise<readonly ControlSqlResult[]> {
+    recovery?: ControlFrozenNativeCall,
+    callOptions?: CoreWriteCallOptions
+  ): Promise<CoreWriteSqlOutcome> {
     const workspaceRestore =
       recovery && 'kind' in recovery && recovery.kind === 'workspace-lifecycle'
         ? recovery.workspaceRestore
         : undefined;
-    const reply = await this.entry.execute(
+    return this.entry.executeSqlWrite(
       {
         operation: 'write',
         database,
         statements,
         ...(workspaceRestore ? { workspaceRestore } : {}),
       },
-      { recovery: recovery }
+      { recovery, callOptions }
     );
-    return (reply as Extract<Success, { operation: 'write' }>).results;
   }
 
   /** Advances one original captured history unit and acknowledges only its native covering commit. */

@@ -37,6 +37,7 @@ import {
   ControlPhysicalForecastSchema,
   type ControlSchemaApplicationFacts,
   ControlSchemaApplicationFactsSchema,
+  type ControlSqlResult,
   type ControlWorkerCommand,
   type ControlWorkerReply,
   type ControlWorkerRequest,
@@ -161,6 +162,24 @@ export interface CoreWriteCallOptions {
   readonly expectedTenure?: HostTenureBinding | null | undefined;
   readonly originalKey?: CoreWriteOriginalKey | undefined;
 }
+
+/** Typed outcome returned by the public SQL write operation (`client.write`) (Oracle Ruling 4, S1c). */
+export type CoreWriteSqlOutcome =
+  | {
+      readonly disposition: 'committed';
+      readonly results: readonly ControlSqlResult[];
+      readonly replyNotRetained: false;
+    }
+  | {
+      readonly disposition: 'exact-replay';
+      readonly results: readonly ControlSqlResult[];
+      readonly replyNotRetained: false;
+    }
+  | {
+      readonly disposition: 'exact-replay';
+      readonly results: null;
+      readonly replyNotRetained: true;
+    };
 
 /** A caller may stop an unposted publication and observe actual settlement after posting. */
 export interface ControlStorePublicationGuard {
@@ -441,6 +460,10 @@ export interface CoreWriteEntry<
     command: ControlWorkerCommand,
     args?: CoreWriteEntryExecuteArgs<TRecovery>
   ): Promise<SuccessReply>;
+  executeSqlWrite(
+    command: Extract<ControlWorkerCommand, { operation: 'write' }>,
+    args?: CoreWriteEntryExecuteArgs<TRecovery>
+  ): Promise<CoreWriteSqlOutcome>;
   executeClassified<Op extends ControlWorkerCommand['operation']>(
     command: CoreWriteOperationCommand<Op>,
     callOptions?: CoreWriteCallOptions
@@ -2709,6 +2732,38 @@ export function createCoreWriteEntry<
   };
   executeInternalRef = executeInternal;
 
+  const executeSqlWrite = async (
+    command: Extract<ControlWorkerCommand, { operation: 'write' }>,
+    args?: CoreWriteEntryExecuteArgs<TRecovery>
+  ): Promise<CoreWriteSqlOutcome> => {
+    let workerAck: CommandFinalAck | undefined;
+    const reply = await executeInternal(command, args, {
+      onInternalFinalAck: (ack) => {
+        workerAck = ack;
+      },
+    });
+    const writeReply = reply as Extract<SuccessReply, { operation: 'write' }>;
+    if (workerAck?.exactReplay) {
+      if (workerAck.replyNotRetained) {
+        return Object.freeze({
+          disposition: 'exact-replay' as const,
+          results: null,
+          replyNotRetained: true as const,
+        });
+      }
+      return Object.freeze({
+        disposition: 'exact-replay' as const,
+        results: writeReply.results,
+        replyNotRetained: false as const,
+      });
+    }
+    return Object.freeze({
+      disposition: 'committed' as const,
+      results: writeReply.results,
+      replyNotRetained: false as const,
+    });
+  };
+
   const executeClassified = async <Op extends ControlWorkerCommand['operation']>(
     command: CoreWriteOperationCommand<Op>,
     callOptions?: CoreWriteCallOptions
@@ -3521,6 +3576,7 @@ export function createCoreWriteEntry<
     reconciler,
     reader,
     execute: (command, args) => executeInternal(command, args),
+    executeSqlWrite,
     executeClassified,
     coreJournalClassified,
     selectHostIndex,
