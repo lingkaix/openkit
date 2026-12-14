@@ -76,17 +76,15 @@ async fn older_epoch_delete_on_a_successor_body() {
         outcome.is_ok(),
         "wrong-Epoch Delete must not fault the successor: {outcome:?}"
     );
-    assert_ne!(readiness[0]["physicalEpoch"], ORIGIN);
+    assert_ne!(readiness[0]["physicalEpoch"].as_str().unwrap(), ORIGIN);
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0]["phase"], "absent");
-    let proof = &results[0]["proof"];
-    assert_eq!(proof["kind"], "epoch_replacement");
-    assert_eq!(proof["originPhysicalEpoch"], ORIGIN);
-    assert_eq!(
-        proof["observingPhysicalEpoch"],
-        readiness[0]["physicalEpoch"]
-    );
-    assert!(!proof["fenceRef"].as_str().unwrap().is_empty());
+    // Core has not approved the predecessor's close and successor's Ready.
+    // Different Epoch IDs alone cannot prove absence.
+    let result = &results[0];
+    assert_eq!(result["phase"], "unknown");
+    assert_eq!(result["what"], "prior_epoch_absence_unproved");
+    assert_eq!(result["inspection"], "epoch_replacement_required");
+    assert!(result.get("proof").is_none(), "Host supplied a replacement proof");
     // Free-space counters are shared with other processes; compare only owned facts.
     let after = test_store(&root.0.join("volumes")).inspect("storage-one", 1);
     for field in [
