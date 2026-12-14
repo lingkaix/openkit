@@ -167,7 +167,12 @@ fn proof(attempt: u64) -> KernelEvent {
                 sandbox_id: ORIGINAL.into(),
                 origin_physical_epoch: EPOCH.into(),
                 observing_physical_epoch: EPOCH.into(),
-                writer_observation: json!({"state": "detached"}),
+                writer_observation: json!({
+                    "state": "detached",
+                    "storageRef": "storage-one",
+                    "scopeDigest": format!("sha256:{}", "b".repeat(64)),
+                    "attachmentGeneration": 1,
+                }),
                 resource_summary: None,
             },
         },

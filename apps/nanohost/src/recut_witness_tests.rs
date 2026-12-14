@@ -89,8 +89,14 @@ fn failed(cause: String, residue: FailureResidue) -> AttemptWorkResult {
 fn absence(id: &str) -> HostObjectAbsenceProof {
     HostObjectAbsenceProof::ExactStop {
         incarnation_id: id.into(), sandbox_id: id.into(), origin_physical_epoch: EPOCH.into(),
-        observing_physical_epoch: EPOCH.into(), writer_observation: json!({"state": "detached"}),
-            resource_summary: None,
+        observing_physical_epoch: EPOCH.into(),
+        writer_observation: json!({
+            "state": "detached",
+            "storageRef": format!("storage-{id}"),
+            "scopeDigest": DIGEST,
+            "attachmentGeneration": 1,
+        }),
+        resource_summary: None,
     }
 }
 
@@ -274,13 +280,13 @@ impl Driver {
     }
 
     fn finish(&mut self, key: AttemptKey, result: AttemptWorkResult) {
-        self.apply(AttemptExitNotice {
+        self.apply(AttemptExitNotice::for_unit_test(
             key,
-            outcome: result.outcome,
-            returns: result.returns,
-            residue: result.residue,
-            proof: result.proof,
-        });
+            result.outcome,
+            result.returns,
+            result.residue,
+            result.proof,
+        ));
     }
 
     fn succeed(&mut self, key: AttemptKey) {
