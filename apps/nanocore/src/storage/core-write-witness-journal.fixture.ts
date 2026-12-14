@@ -1,0 +1,170 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { Worker } from 'node:worker_threads';
+import Database from 'better-sqlite3';
+import { expect, onTestFinished, vi } from 'vitest';
+import { getControlStoreWorkerClient } from './control-store-worker-client.js';
+import type { ControlCoreJournalInput } from './core-journal-codecs.js';
+import type { CoreWriteOriginalKey } from './core-write-original-key.js';
+import { isCoreWriteWireCommandEnvelope } from './core-write-ports.js';
+import type { HostTenureBinding } from './core-write-tenure.js';
+import {
+  CoreWriteTestSeamNotBoundError,
+  type CoreWriteTestSeams,
+  getCoreWriteTestSeams,
+} from './core-write-test-seams.js';
+import { type AbsoluteMonotonicDeadline, deadlineFromTimeoutMs } from './core-write-time.js';
+import {
+  type host,
+  physicalEpoch,
+  receiptStoreId,
+  targetId,
+} from './core-write-witness-host.fixture.js';
+
+/** A missing C0 cutpoint is a failed entry contract, never evidence about the guarded SQL. */
+export function arm<T>(install: (seams: CoreWriteTestSeams) => T): T {
+  try {
+    return install(getCoreWriteTestSeams());
+  } catch (error) {
+    if (error instanceof CoreWriteTestSeamNotBoundError)
+      expect.fail(`${error.ownerLane}: ${error.seamName} did not arm (${error.code})`);
+    throw error;
+  }
+}
+
+export function observe<T>(work: Promise<T>) {
+  return work.then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error })
+  );
+}
+
+export async function within<T>(work: Promise<T>, ms = 3000): Promise<T> {
+  const controller = new AbortController();
+  try {
+    return await Promise.race([
+      work,
+      delay(ms, undefined, { signal: controller.signal }).then(() => {
+        throw new Error(`No result in ${ms} ms`);
+      }),
+    ]);
+  } finally {
+    controller.abort();
+  }
+}
+
+// C1's optional third argument at the existing production entry. No alternate implementation.
+interface JournalOptions {
+  signal?: AbortSignal | undefined;
+  deadline: AbsoluteMonotonicDeadline;
+  expectedTenure: HostTenureBinding;
+  originalKey: CoreWriteOriginalKey;
+}
+
+export function journal(
+  f: Pick<Awaited<ReturnType<typeof host>>, 'core' | 'deploymentId' | 'object'>,
+  connectionId = 'witness-session-1'
+) {
+  const client = getControlStoreWorkerClient();
+  const coreJournal: (
+    database: string,
+    input: ControlCoreJournalInput,
+    options: JournalOptions
+  ) => Promise<string | null> = client.coreJournal.bind(client);
+  const database = `core:${f.core.sqlite.name}`;
+  const expectedTenure = {
+    deploymentId: f.deploymentId,
+    targetId,
+    identityId: targetId,
+    physicalEpoch,
+    receiptStoreId,
+    connectionGeneration: 1,
+    connectionId,
+  };
+  const key = (id: string): CoreWriteOriginalKey => ({
+    kind: 'host-desired-object',
+    scope: targetId,
+    key: id,
+  });
+  const target = (id: string) => ({
+    databaseKey: database,
+    originalKey: key(id),
+    operation: 'core-journal',
+  });
+  const observedAt = new Date().toISOString();
+  function admission(id: string, signal?: AbortSignal, budget = 5000, digestDigit = 'a') {
+    const input = {
+      kind: 'host-desired-objects',
+      mutation: {
+        kind: 'upsert',
+        targetId,
+        observedAt,
+        object: {
+          id,
+          kind: 'image',
+          want: 'run',
+          spec: {
+            operation: 'acquire',
+            imageReference: `registry.invalid/image@sha256:${digestDigit.repeat(64)}`,
+          },
+        },
+      },
+    } satisfies ControlCoreJournalInput;
+    const options = {
+      signal,
+      deadline: { ...deadlineFromTimeoutMs(budget) },
+      originalKey: { ...key(id) },
+      expectedTenure: { ...expectedTenure },
+    };
+    return { input, options, send: () => observe(coreJournal(database, input, options)) };
+  }
+  function submit(id: string, signal?: AbortSignal, budget = 5000, digestDigit = 'a') {
+    return admission(id, signal, budget, digestDigit).send();
+  }
+  function lock() {
+    const connection = new Database(f.core.sqlite.name, { fileMustExist: true, timeout: 1000 });
+    connection.exec('BEGIN IMMEDIATE');
+    return () => {
+      connection.close();
+    };
+  }
+  function observePosts() {
+    const post = vi.spyOn(Worker.prototype, 'postMessage');
+    onTestFinished(() => {
+      post.mockRestore();
+    });
+    return {
+      journalPosted: () =>
+        post.mock.calls.some(([message]) => message.operation === 'core-journal'),
+      posted(id: string) {
+        const messages = post.mock.calls
+          .map(([message]) => message)
+          .filter(isCoreWriteWireCommandEnvelope);
+        return messages.filter(
+          (message) => message.originalKey.key === id && message.originalKey.scope === targetId
+        );
+      },
+      writer(id: string) {
+        const index = post.mock.calls.findIndex(
+          ([message]) =>
+            isCoreWriteWireCommandEnvelope(message) &&
+            message.originalKey.scope === targetId &&
+            message.originalKey.key === id
+        );
+        const writer = post.mock.contexts[index];
+        if (!(writer instanceof Worker)) throw new Error('No worker received the original command');
+        return writer;
+      },
+      readback(id: string, inputDigest?: string) {
+        const message = this.posted(id)[0];
+        expect(message, 'Readback needs the digest of the original posted command').toBeDefined();
+        return getCoreWriteTestSeams().readbackByOriginalKey({
+          databaseKey: database,
+          originalKey: key(id),
+          inputDigest: inputDigest ?? message!.inputDigest,
+        });
+      },
+    };
+  }
+  const pause = () => client.pauseForDataRootBackup(database);
+  return { pause, database, target, admission, submit, lock, observePosts, object: f.object };
+}
