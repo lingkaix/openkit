@@ -44,3 +44,27 @@ export type OuterPermit = Checkpoint['stagePermit'];
 export type CloseCell = NonNullable<Parameters<Client['close']>[3]>['decisionCell'];
 // @ts-expect-error DA17 cannot migrate a fresh store under a caller-supplied decision.
 export type OpenCell = NonNullable<Parameters<Client['open']>[2]>['decisionCell'];
+
+// SUP-W1-OUTBOX-SEAL-1214. Check every public journal parameter, including
+// nested mutations and the old completion payload.
+type Journal =
+  | Parameters<Client['coreJournal']>[1]
+  | Parameters<Client['coreJournalClassified']>[1]
+  | Parameters<typeof import('../runtime/core-journal-owner.js').publishCoreJournal>[1];
+type Desired = Extract<Journal, { kind: 'host-desired-objects' }>['mutation'];
+type Sync = Extract<Desired, { kind: 'apply-sync' }>;
+type Kind<K extends Journal['kind'] | Desired['kind']> = K;
+type Keys<T> = T extends object ? keyof T : never;
+type Delivery<T> = T extends { outbox: infer O } ? O : never;
+type Field<K extends Keys<Journal | Desired | Delivery<Journal>>> = K;
+
+// @ts-expect-error RB18/RB19 and DB07 cannot supply a handoff completion.
+export type CompleteHandoff = Kind<'complete-handoff'>;
+// @ts-expect-error The outbox cannot be completed through a second journal kind.
+export type CompleteOutbox = Kind<'complete-native-handoff-outbox'>;
+// @ts-expect-error A caller cannot grant an idle-delete settlement.
+export type IdleGrant = Field<'settleCoreIdleDelete'>;
+// @ts-expect-error RB20 a caller cannot withhold or require image delivery.
+export type ImageSwitch = Sync['hasPreparedImageHandoff'];
+// @ts-expect-error RB19 an external stop consumer does not authorize a handoff.
+export type StopSwitch = Sync['hasExternalStopReceiptHandoff'];

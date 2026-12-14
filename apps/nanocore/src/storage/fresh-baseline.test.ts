@@ -30,6 +30,7 @@ const k8Tables = {
     'control_executions',
     'host_desired_objects', // FORMAT-02: backend-neutral desired-object rows (ENG-REFRAME-AS-RECOMMENDED-1213).
     'host_desired_revisions', // FORMAT-01: per-target desired-set revisions (ENG-REFRAME-AS-RECOMMENDED-1213).
+    'host_native_handoff_outbox', // W1-U3 S4a: durable pending Native delivery.
     'host_object_blobs', // FORMAT-03: non-secret build-input bytes (ENG-REFRAME-AS-RECOMMENDED-1213).
     'idempotency_requests',
     'openkit_access_tokens',

@@ -1,14 +1,16 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { settlePreparedNanoHostImage } from '../app.js';
 import { controlStoreFor } from './control-store.js';
+import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import {
   CONTROL_WORKER_VERSION,
   type CoreWriteWireBarrierMessage,
@@ -28,11 +30,25 @@ import {
   type HostTenureBinding,
 } from './core-write-tenure.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
+import { host, inventory, physicalEpoch, targetId } from './core-write-witness-host.fixture.js';
+import {
+  acquire,
+  imageDigest,
+  objectId,
+  openImageSession,
+  success,
+} from './core-write-witness-image.fixture.js';
+import {
+  arm,
+  journal,
+  observe,
+  watchDecision,
+  within,
+} from './core-write-witness-journal.fixture.js';
 import { openCoreDb, serverStoragePath } from './db.js';
 import { ensureLayout } from './fs-layout.js';
 import { evaluateRetainedExactStopForIdleDelete } from './host-desired-obligations.js';
-import { applyScopedMigrations, applyServerOwnerJournal } from './migrate.js';
-import { executeProductReadback, type VerifiedReadOpening } from './nanohost-core-reads.js';
+import { applyMigrations, applyServerOwnerJournal } from './migrate.js';
 import {
   NanoHostDesiredObjectsRefusal,
   readNanoHostDesiredObject,
@@ -122,9 +138,57 @@ const OTHER_EPOCH = 'hepoch_01950000-0000-7000-8000-000000000088';
 const TEST_STORE = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
 const TEST_DIGEST = `sha256:${'a'.repeat(64)}`;
 
-describe('Lane C2b — W5 / A11 / D1-W11-5 exhaustive 39-op HOST_TENURE_PREDICATE_REGISTRY', () => {
+describe('Lane C2b — W5 / A11 / D1-W11-5 exhaustive 44-op HOST_TENURE_PREDICATE_REGISTRY', () => {
   it('registers every HostAuthorityWriteFamily explicitly and enforces current-ready vs original-record disciplines', () => {
-    expect(HOST_AUTHORITY_WRITE_FAMILIES.length).toBe(39);
+    // SUP-W1-FAMILIES-1214: 39 families at a6bb5c530 plus the five approved write paths.
+    const approved = [
+      'core-journal.containment-intent',
+      'core-journal.containment-stop-outcome',
+      'core-journal.host-desired-objects.admit-sandbox-allocation',
+      'core-journal.host-desired-objects.advance-want',
+      'core-journal.host-desired-objects.apply-sync',
+      'core-journal.host-desired-objects.upsert',
+      'core-journal.host-desired-objects.withdraw-core-sandbox-allocation',
+      'core-journal.idle-delete-result',
+      'core-journal.idle-delete-scope',
+      'core-journal.idle-intent',
+      'core-journal.idle-settle',
+      'core-journal.image-abandon',
+      'core-journal.image-intent',
+      'core-journal.image-result',
+      'core-journal.retirement-inspection-intent',
+      'core-journal.retirement-inspection-result',
+      'core-journal.retirement-inspection-scope',
+      'core-journal.sandbox-release-refusal',
+      'core-journal.sandbox-release-refusal-handoff',
+      'nanohost-epoch-kernel.transition',
+      'nanohost-owner.backend-session',
+      'nanohost-owner.backend-session-materialize',
+      'nanohost-owner.begin-retirement',
+      'nanohost-owner.cleanup-only-classification',
+      'nanohost-owner.harness-idle-sandbox',
+      'nanohost-owner.harness-lifecycle',
+      'nanohost-owner.harness-turn-lifecycle',
+      'nanohost-owner.prepared-image-result',
+      'nanohost-owner.recovery-classification',
+      'nanohost-owner.runtime-target',
+      'nanohost-owner.runtime-target.close',
+      'nanohost-owner.sandbox-release-refusal-detach',
+      'nanohost-owner.sandbox-release-refusal-drain',
+      'nanohost-owner.settle-invalidation',
+      'nanohost-owner.stage-invalidation',
+      'nanohost-owner.task-ingress-close',
+      'nanohost-owner.transport',
+      'nanohost-owner.undelivered-refusal-successor',
+      'nanohost-owner.worker-image',
+      'nanohost-owner.worker-storage-binding',
+      'nanohost-owner.worker-storage-purge',
+      'worker-control-final-status',
+      'worker-control-heartbeat',
+      'worker-control-record',
+    ];
+    expect([...HOST_AUTHORITY_WRITE_FAMILIES].sort()).toEqual(approved);
+    expect(Object.keys(HOST_TENURE_PREDICATE_REGISTRY).sort()).toEqual(approved);
     const expected: HostTenureBinding = {
       deploymentId: 'dep-1',
       identityId: 'host-1',
@@ -193,6 +257,30 @@ describe('Lane C2b — W5 / A11 / D1-W11-5 exhaustive 39-op HOST_TENURE_PREDICAT
         expect(
           predicate({ family, discipline, expected: null, current: null } as never)
         ).toMatchObject({ ok: false, code: 'target_not_ready' });
+      } else if (family === 'nanohost-owner.runtime-target.close') {
+        expect(discipline).toBe('original-connection-close');
+        const close = HOST_TENURE_PREDICATE_REGISTRY[family];
+        expect(
+          close({
+            family,
+            discipline: HOST_AUTHORITY_OPERATION_DISCIPLINE[family],
+            expected,
+            current: readyGen1,
+          })
+        ).toEqual({
+          ok: true,
+        });
+        expect(
+          close({
+            family,
+            discipline: HOST_AUTHORITY_OPERATION_DISCIPLINE[family],
+            expected,
+            current: readyGen2,
+          })
+        ).toMatchObject({
+          ok: false,
+          code: 'tenure_mismatch',
+        });
       } else if (discipline === 'current-ready-and-connection') {
         expect(predicate({ family, discipline, expected, current: readyGen1 } as never)).toEqual({
           ok: true,
@@ -257,7 +345,7 @@ describe('Lane C2b — W5 / A11 / D1-W11-5 exhaustive 39-op HOST_TENURE_PREDICAT
     const dataRoot = makeTempDir('c2b-x4-tenure-');
     ensureLayout(dataRoot);
     const coreDb = openCoreDb(dataRoot);
-    applyScopedMigrations(coreDb);
+    applyMigrations(coreDb);
     const corePath = coreDb.sqlite.name;
     coreDb.sqlite.close();
 
@@ -370,7 +458,7 @@ describe('Lane C2b — W5 / A11 / D1-W11-5 exhaustive 39-op HOST_TENURE_PREDICAT
         (m as CoreWriteWireReplyEnvelope)?.kind === 'core-write-reply' &&
         (m as CoreWriteWireReplyEnvelope).id === 201
     );
-    expect(syncReply.reply.status).toBe('error');
+    expect(syncReply.reply).toMatchObject({ status: 'error' });
     expect(syncReply.outcome).toMatchObject({
       outcomeClass: 'refused',
       domainCode: 'tenure_mismatch',
@@ -386,12 +474,12 @@ describe('Lane C2b — W5 / A11 / D1-W11-5 exhaustive 39-op HOST_TENURE_PREDICAT
   });
 });
 
-describe('Lane C2b — S1 FORMAT-02, S4/S5 validators, S6 retained exact_stop, and S8 complete-handoff', () => {
+describe('Lane C2b — S1 FORMAT-02, S4/S5 validators, S6 retained exact_stop, and S8 Native handoff', () => {
   it('enforces FORMAT-02 ever_contacted domain {0, 1, 2} in SQLite CHECK constraint', () => {
     const dir = makeTempDir('c2b-format02-');
     ensureLayout(dir);
     const coreDb = openCoreDb(dir);
-    applyScopedMigrations(coreDb);
+    applyMigrations(coreDb);
     const now = '2026-12-14T00:00:00.000Z';
     const emptySpecDigest = sha256CanonicalJson({});
     const insert = coreDb.sqlite.prepare(
@@ -571,211 +659,52 @@ describe('Lane C2b — S1 FORMAT-02, S4/S5 validators, S6 retained exact_stop, a
     expect(wrongEpoch).toBeNull();
   });
 
-  it('gates S8 cross-store Native handoff with complete-handoff before transitioning want to forget', async () => {
-    const dataRoot = makeTempDir('c2b-s8-handoff-');
-    ensureLayout(dataRoot);
-    const coreDb = openCoreDb(dataRoot);
-    applyScopedMigrations(coreDb);
-    const corePath = coreDb.sqlite.name;
-    coreDb.sqlite.close();
-
-    const now = '2026-12-14T00:00:00.000Z';
-    const nativePath = serverStoragePath(dataRoot, 'nanohost');
-    mkdirSync(join(dataRoot, 'server', 'extensions', 'nanohost'), { recursive: true });
-    const nativeDb = new Database(nativePath);
-    applyServerOwnerJournal(nativeDb, 'nanohost', () => new Database(':memory:'));
-    nativeDb
-      .prepare(
-        `INSERT INTO nanohost_runtime_targets
-         (target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
-          ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count,
-          lifecycle_state, reattach_pending)
-         VALUES ('host-s8', 'host-s8', 'dep-s8', 1, 1, 1, 1, ?, ?, ?, 2, 'Online', 0)`
-      )
-      .run(TEST_EPOCH, TEST_STORE, now);
-    nativeDb.close();
-
-    const scope = nativeProductScope(dataRoot, { kind: 'server' });
-    const dbKey = `core:${scope.path}`;
-    const { worker, hostIncarnation, nextMessage } = spawnWriterWorker();
-    const imgId = '2'.repeat(64);
-
-    worker.postMessage({
-      kind: 'core-write-barrier',
-      protocolVersion: CONTROL_WORKER_VERSION,
-      hostIncarnation,
-      barrier: {
-        commandClass: 'lifecycle-barrier',
-        barrierKind: 'open',
-        barrierId: 's8-open',
-        databaseKey: dbKey,
-        openingGeneration: 1 as OpeningGeneration,
-        crossPortOrder: { barrierEpoch: 0 },
-        deadline: deadlineFromTimeoutMs(5_000),
-        decisionCell: createCommandDecisionCell(),
-        hostIndex: 0,
-        openInput: {
-          database: dbKey,
-          operation: 'open',
-          path: corePath,
-          create: false,
-          initialize: 'core',
-          dataRoot,
-          productOwner: scope.owner,
-          contentMount: scope.contentMount,
-        },
-        readOnlyProbeOnRefusal: false,
-        forbidSyntheticReplacement: true,
-      },
-    } satisfies CoreWriteWireBarrierMessage);
-    await nextMessage(
-      (m) => (m as CoreWriteWireBarrierReplyMessage)?.reply?.barrierId === 's8-open'
-    );
-
-    const postJournal = async (id: number, mutation: Record<string, unknown>) => {
-      const cell = createCommandDecisionCell();
-      worker.postMessage({
-        kind: 'core-write-command',
-        protocolVersion: CONTROL_WORKER_VERSION,
-        hostIncarnation,
-        id,
-        operation: 'core-journal',
-        portKind: 'ordinary',
-        crossPortOrder: { causalLaneKey: 's8-lane', barrierEpoch: 0 },
-        originalKey: { kind: 'host-desired-object', scope: 'host-s8', key: `s8-${id}` },
-        inputDigest: sha256CanonicalJson(mutation),
-        expectedTenure: {
-          deploymentId: 'dep-s8',
-          identityId: 'host-s8',
-          targetId: 'host-s8',
-          physicalEpoch: TEST_EPOCH,
-          connectionGeneration: 1,
-          receiptStoreId: TEST_STORE,
-          connectionId: 'conn-s8-1',
-        },
-        deadline: deadlineFromTimeoutMs(5_000),
-        decisionCell: cell,
-        stagePlan: null,
-        command: {
-          database: dbKey,
-          operation: 'core-journal',
-          input: { kind: 'host-desired-objects', mutation },
-        },
-      } satisfies CoreWriteWireCommandEnvelope);
-      const envelope = await nextMessage<CoreWriteWireReplyEnvelope>(
-        (m) =>
-          (m as CoreWriteWireReplyEnvelope)?.kind === 'core-write-reply' &&
-          (m as CoreWriteWireReplyEnvelope).id === id
-      );
-      return envelope.reply as {
-        id: number;
-        status: string;
-        result?: string;
-        message?: string;
-      };
-    };
-
-    const upserted = await postJournal(1, {
-      kind: 'upsert',
-      targetId: 'host-s8',
-      object: {
-        id: imgId,
-        kind: 'image',
+  it('gates S8 cross-store Native handoff on the committed projection before Forget', async () => {
+    let delivery: Parameters<typeof settlePreparedNanoHostImage>[2] | undefined;
+    const f = await openImageSession(async (input): Promise<void> => {
+      delivery = input;
+      expect(f.object(objectId)).toMatchObject({
+        objectId,
         want: 'run',
-        spec: { operation: 'acquire', imageReference: TEST_DIGEST },
-      },
-      settlementMeta: {
-        operation: 'image.acquire',
-        authoredArtifactId: 'ar_01950000-0000-7000-8000-000000000001',
-        authoredArtifactVersion: 1,
-        authoredContentDigest: TEST_DIGEST,
-        inputDigest: TEST_DIGEST,
-        requiresNativeImageHandoff: true,
-      },
-      observedAt: now,
-    });
-    expect(upserted.status).toBe('ok');
-
-    // apply-sync reports succeeded -> withholds want='forget' and records pendingNativeHandoff!
-    const synced = await postJournal(2, {
-      kind: 'apply-sync',
-      targetId: 'host-s8',
-      inventory: {
-        schemaVersion: 1,
-        session: { physicalEpoch: TEST_EPOCH, connectionGeneration: 1, receiptStoreId: TEST_STORE },
-        seq: 1,
-        appliedRevision: 1,
-        health: { status: 'healthy', ownerReviewLagMs: 0 },
-        objects: [
-          {
-            id: imgId,
-            kind: 'image',
-            phase: 'succeeded',
-            attempt: 1,
-            result: { digest: TEST_DIGEST },
+        settlementMeta: {
+          pendingNativeHandoff: {
+            handoffKind: 'image-prepared',
+            originalKey: objectId,
+            resultDigest: imageDigest,
           },
-        ],
-      },
-      observedAt: now,
+        },
+      });
+      expect(f.receipt()).toBeNull();
+      const bad = await observe(
+        settlePreparedNanoHostImage(
+          f.core,
+          { state: 'ready', value: f.storage },
+          {
+            ...input,
+            settlement: {
+              ...input.settlement,
+              outcome: { kind: 'success', imageDigest: 'sha256:' + 'f'.repeat(64) },
+            },
+          }
+        )
+      );
+      expect(bad.ok).toBe(false);
+      expect(f.receipt()).toBeNull();
+      expect(f.object(objectId)?.want).toBe('run');
     });
-    expect(synced.status).toBe('ok');
-    const syncParsed = JSON.parse(synced.result!) as {
-      pendingNativeHandoffs?: Array<{
-        objectId: string;
-        handoffKind: string;
-        resultDigest: string;
-      }>;
-    };
-    expect(syncParsed.pendingNativeHandoffs).toEqual([
-      {
-        objectId: imgId,
-        handoffKind: 'image-prepared',
-        originalKey: imgId,
-        resultDigest: TEST_DIGEST,
-      },
-    ]);
-    const checkDb1 = new Database(corePath, { readonly: true });
-    expect(readNanoHostDesiredObject(checkDb1, 'host-s8', imgId)?.want).toBe('run');
-    checkDb1.close();
-
-    // Conflicting digest on complete-handoff is refused.
-    const badHandoff = await postJournal(3, {
-      kind: 'complete-handoff',
-      targetId: 'host-s8',
-      objectId: imgId,
-      handoffKind: 'image-prepared',
-      originalKey: imgId,
-      resultDigest: `sha256:${'f'.repeat(64)}`,
-      observedAt: now,
-    });
-    expect(badHandoff.status).toBe('error');
-
-    // Matching complete-handoff transitions want -> forget atomically and replays idempotently.
-    const goodHandoff = await postJournal(4, {
-      kind: 'complete-handoff',
-      targetId: 'host-s8',
-      objectId: imgId,
-      handoffKind: 'image-prepared',
-      originalKey: imgId,
-      resultDigest: TEST_DIGEST,
-      observedAt: now,
-    });
-    expect(goodHandoff.status).toBe('ok');
-    const replayHandoff = await postJournal(5, {
-      kind: 'complete-handoff',
-      targetId: 'host-s8',
-      objectId: imgId,
-      handoffKind: 'image-prepared',
-      originalKey: imgId,
-      resultDigest: TEST_DIGEST,
-      observedAt: now,
-    });
-    expect(replayHandoff.status).toBe('ok');
-
-    const checkDb2 = new Database(corePath, { readonly: true });
-    expect(readNanoHostDesiredObject(checkDb2, 'host-s8', imgId)?.want).toBe('forget');
-    checkDb2.close();
-  });
+    const request = await acquire(f);
+    const admission = await request.send();
+    await f.sync(1, admission.revision, success({ digest: imageDigest }));
+    if (!delivery) throw new Error('Native delivery was never attempted');
+    const expected = f.object(objectId);
+    expect(expected?.want).toBe('forget');
+    const receipt = f.receipt();
+    expect(receipt).toMatchObject({ outcome: { kind: 'success', imageDigest } });
+    // Replay the original delivery. It cannot create a second effect or change the revision.
+    await settlePreparedNanoHostImage(f.core, { state: 'ready', value: f.storage }, delivery);
+    expect(f.receipt()).toEqual(receipt);
+    expect(f.object(objectId)).toEqual(expected);
+  }, 20000);
 });
 
 describe('Lane C2b — S10 Native allocation resume & W8/X6 unified product readback', () => {
@@ -848,115 +777,78 @@ describe('Lane C2b — S10 Native allocation resume & W8/X6 unified product read
     nativeDb.close();
   });
 
-  it('executes unified W8/X6 product readback via frozenCommand specDigest recomputation and incomplete-history detection', () => {
-    const dir = makeTempDir('c2b-w8-readback-');
-    ensureLayout(dir);
-    const coreDb = openCoreDb(dir);
-    applyScopedMigrations(coreDb);
-    const corePath = coreDb.sqlite.name;
-    const now = '2026-12-14T00:00:00.000Z';
-    const specA = { operation: 'acquire', imageReference: TEST_DIGEST };
-    const specB = { operation: 'acquire', imageReference: `sha256:${'b'.repeat(64)}` };
-    const digestA = sha256CanonicalJson(specA);
-    const objId = '4'.repeat(64);
-    coreDb.sqlite
-      .prepare(
-        `INSERT INTO host_desired_revisions (target_id, revision, updated_at, schema_version)
-         VALUES ('host-w8', 1, ?, 1)`
-      )
-      .run(now);
-    coreDb.sqlite
-      .prepare(
-        `INSERT INTO host_desired_objects
-         (target_id, object_id, kind, want, spec_json, spec_digest, desired_revision, ever_contacted, created_at, updated_at, schema_version)
-         VALUES ('host-w8', ?, 'image', 'run', ?, ?, 1, 0, ?, ?, 1)`
-      )
-      .run(objId, JSON.stringify(specA), digestA, now, now);
-    const stat = statSync(corePath);
-    const opening: VerifiedReadOpening = {
-      databaseKey: 'core',
-      path: corePath,
-      identity: `${stat.dev}:${stat.ino}`,
-      openingGeneration: 1 as OpeningGeneration,
-      dataRoot: dir,
+  it('executes unified W8/X6 readback using the posted digest even after the object is gone', async () => {
+    const h = await host();
+    const f = journal(h);
+    const wire = f.observePosts();
+    const id = '4'.repeat(64);
+    expect((await f.submit(id)).ok).toBe(true);
+    expect(h.object(id)?.desiredRevision).toBe(1);
+    expect(wire.posted(id)).toHaveLength(1);
+    const [original] = wire.posted(id);
+    const read = async (digest = original!.inputDigest) =>
+      getControlStoreWorkerClient().reconciler.readbackByOriginalKey({
+        databaseKey: f.database,
+        originalKey: original!.originalKey,
+        inputDigest: digest,
+      });
+    const committed = {
+      kind: 'committed',
+      originalKey: f.target(id).originalKey,
+      inputDigest: original!.inputDigest,
     };
-    const key: CoreWriteOriginalKey = {
-      kind: 'host-desired-object',
-      scope: 'host-w8',
-      key: objId,
-    };
-
-    // 1. Matching frozenCommand spec -> committed (even when transport inputDigest differs from specDigest!).
-    const committed = executeProductReadback(opening, {
-      originalKey: key,
-      inputDigest: 'sha256:transport-envelope-digest-not-spec-digest',
-      frozenCommand: {
-        input: {
-          kind: 'host-desired-objects',
-          mutation: {
-            kind: 'upsert',
-            object: { id: objId, kind: 'image', want: 'run', spec: specA },
-          },
-        },
-      },
-      writerRealEndObserved: true,
-    });
-    expect(committed).toMatchObject({ kind: 'committed', revision: 1 });
-
-    // 2. Conflicting frozenCommand spec -> input-conflict (X6).
-    const conflict = executeProductReadback(opening, {
-      originalKey: key,
-      inputDigest: 'sha256:transport-envelope-digest-2',
-      frozenCommand: {
-        input: {
-          kind: 'host-desired-objects',
-          mutation: {
-            kind: 'upsert',
-            object: { id: objId, kind: 'image', want: 'run', spec: specB },
-          },
-        },
-      },
-      writerRealEndObserved: true,
-    });
-    expect(conflict).toMatchObject({
+    expect(await read()).toMatchObject(committed);
+    const changed = await f.submit(id, undefined, 5000, 'b');
+    expect(changed.ok).toBe(false);
+    const conflict = wire.posted(id)[1]!;
+    expect(conflict.inputDigest).not.toBe(original!.inputDigest);
+    expect(await read(conflict.inputDigest)).toMatchObject({
       kind: 'input-conflict',
-      observedDigest: digestA,
+      observedDigest: original!.inputDigest,
     });
+    expect(
+      h.core.sqlite.prepare('DELETE FROM host_desired_objects WHERE object_id=?').run(id).changes
+    ).toBe(1);
+    expect(h.object(id)).toBeNull();
+    expect(await read()).toMatchObject(committed);
 
-    // 3. Delete row while target revision stays ahead (revision=1, 0 rows) -> still-unknown (incomplete-history, X6 #44!).
-    coreDb.sqlite.prepare('DELETE FROM host_desired_objects WHERE object_id = ?').run(objId);
-    const incomplete = executeProductReadback(opening, {
-      originalKey: key,
-      inputDigest: 'sha256:transport',
-      writerRealEndObserved: true,
-    });
-    expect(incomplete).toEqual({
-      kind: 'still-unknown',
-      originalKey: key,
-      reason: 'incomplete-history',
-    });
-
-    // 4. Missing row while writer is still alive -> still-unknown (worker-alive, W8).
-    const alive = executeProductReadback(opening, {
-      originalKey: { kind: 'host-desired-object', scope: 'host-empty', key: objId },
-      inputDigest: 'sha256:transport',
-      writerRealEndObserved: false,
-    });
-    expect(alive).toEqual({
-      kind: 'still-unknown',
-      originalKey: { kind: 'host-desired-object', scope: 'host-empty', key: objId },
-      reason: 'worker-alive',
-    });
-
-    // 5. Missing row on complete empty history after writer exit -> proved-not-committed!
-    const absent = executeProductReadback(opening, {
-      originalKey: { kind: 'host-desired-object', scope: 'host-empty', key: objId },
-      inputDigest: 'sha256:transport',
-      writerRealEndObserved: true,
-    });
-    expect(absent).toMatchObject({ kind: 'proved-not-committed', historyComplete: true });
-    coreDb.sqlite.close();
-  });
+    // Missing receipt, first while OPEN, then after rollback and actual writer exit.
+    const other = 'empty-history';
+    const controller = new AbortController();
+    const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target(other)));
+    const pending = f.submit(other, controller.signal, 10000);
+    try {
+      await within(pause.reached);
+      expect(await wire.readback(other)).toMatchObject({
+        kind: 'still-unknown',
+        reason: 'attempt-running',
+      });
+    } finally {
+      controller.abort();
+      pause.release();
+      pause.disarm();
+      await within(pending);
+    }
+    expect((await pending).ok).toBe(false);
+    const kill = arm((s) => s.armKillAfterCommitBeforeReply(f.target('writer-exit')));
+    const ending = f.submit('writer-exit');
+    try {
+      const { hostIncarnation } = await within(kill.killed);
+      await within(ending);
+      const client = getControlStoreWorkerClient();
+      await client.reconciler.awaitWorkerExit(hostIncarnation);
+      await vi.waitFor(() => expect(client.reconciler.isHostIsolated(0)).toBe(false), {
+        timeout: 5000,
+      });
+      expect(await wire.readback(other)).toMatchObject({
+        kind: 'proved-not-committed',
+        historyComplete: true,
+      });
+    } finally {
+      kill.disarm();
+      await ending;
+    }
+  }, 20000);
 
   it('rolls back and seals DECIDING -> NOT_COMMITTED when deadline expires at after-deciding-before-commit (D1-W4 Witness #25)', () => {
     const dir = makeTempDir('c2b-w25-clock-');
@@ -991,139 +883,76 @@ describe('Lane C2b — S10 Native allocation resume & W8/X6 unified product read
     sqlite.close();
   });
 
-  it('recovers committed Host Sync by exact revision sync: key and rejects aborted advance-want readback (W8 B10/B11)', () => {
-    const dir = makeTempDir('c2b-b10-b11-readback-');
-    ensureLayout(dir);
-    const coreDb = openCoreDb(dir);
-    applyScopedMigrations(coreDb);
-    const now = '2026-12-14T00:00:00.000Z';
-    const objId = '1'.repeat(64);
-    const spec = { operation: 'acquire' as const, imageReference: TEST_DIGEST };
-    const inventory = {
-      schemaVersion: 1 as const,
-      session: {
-        physicalEpoch: TEST_EPOCH,
-        connectionGeneration: 1,
-        receiptStoreId: TEST_STORE,
-      },
-      seq: 1,
-      appliedRevision: 0,
-      health: { status: 'healthy' as const, ownerReviewLagMs: 0 },
-      objects: [],
+  it('recovers committed Host Sync by exact revision key and rejects aborted advance-want readback (W8 B10/B11)', async () => {
+    const h = await host();
+    const f = journal(h, h.readiness.connectionId);
+    const wire = f.observePosts();
+    const client = getControlStoreWorkerClient();
+    const id = '1'.repeat(64);
+    expect((await f.submit(id)).ok).toBe(true);
+    // A real exposure gives Sync an effect and a deciding receipt.
+    await h.exchange.exchange(h.connection, inventory(1));
+    const syncKey = {
+      kind: 'revision' as const,
+      scope: targetId,
+      key: 'sync:' + physicalEpoch + ':1:1',
     };
-    const corePath = coreDb.sqlite.name;
-    const specDigest = sha256CanonicalJson(spec);
-    const syncDigest = sha256CanonicalJson(inventory);
-    coreDb.sqlite
-      .prepare(
-        `INSERT INTO host_desired_revisions
-         (target_id, revision, last_sync_epoch, last_sync_generation, last_sync_seq, last_sync_digest, updated_at, schema_version)
-         VALUES ('host-1', 1, ?, 1, 1, ?, ?, 1)`
-      )
-      .run(TEST_EPOCH, syncDigest, now);
-    coreDb.sqlite
-      .prepare(
-        `INSERT INTO host_desired_objects
-         (target_id, object_id, kind, want, spec_json, spec_digest, desired_revision, ever_contacted, created_at, updated_at, schema_version)
-         VALUES ('host-1', ?, 'image', 'run', ?, ?, 1, 1, ?, ?, 1)`
-      )
-      .run(objId, JSON.stringify(spec), specDigest, now, now);
-    const stat = statSync(corePath);
-    const opening: VerifiedReadOpening = {
-      databaseKey: `core:${corePath}`,
-      path: corePath,
-      dataRoot: dir,
-      identity: `${stat.dev}:${stat.ino}`,
-      openingGeneration: 1 as OpeningGeneration,
-    };
-
-    // B10: aborted advance-want key MUST NOT read back as committed merely because Run exists.
-    const advanceKey: CoreWriteOriginalKey = {
-      kind: 'host-desired-object',
-      scope: 'host-1',
-      key: `advance-want:${objId}:absent:999`,
-    };
-    const abortedWhileAlive = executeProductReadback(opening, {
-      originalKey: advanceKey,
-      inputDigest: 'sha256:transport-advance',
-      frozenCommand: {
-        input: {
-          kind: 'host-desired-objects',
-          mutation: {
-            kind: 'advance-want',
-            targetId: 'host-1',
-            objectId: objId,
-            want: 'absent',
-            advanceRequestId: advanceKey.key,
-          },
-        },
-      },
-      writerRealEndObserved: false,
-    });
-    expect(abortedWhileAlive.kind).toBe('still-unknown');
-    const abortedAfterExit = executeProductReadback(opening, {
-      originalKey: advanceKey,
-      inputDigest: 'sha256:transport-advance',
-      frozenCommand: {
-        input: {
-          kind: 'host-desired-objects',
-          mutation: {
-            kind: 'advance-want',
-            targetId: 'host-1',
-            objectId: objId,
-            want: 'absent',
-            advanceRequestId: advanceKey.key,
-          },
-        },
-      },
-      writerRealEndObserved: true,
-    });
-    expect(abortedAfterExit.kind).toBe('proved-not-committed');
-
-    // B11: committed first Sync is recoverable via executeProductReadback by its exact revision sync: key.
-    const syncKey: CoreWriteOriginalKey = {
-      kind: 'revision',
-      scope: 'host-1',
-      key: `sync:${TEST_EPOCH}:1:1`,
-    };
-    const recoveredSync = executeProductReadback(opening, {
-      originalKey: syncKey,
-      inputDigest: 'sha256:transport-sync',
-      frozenCommand: {
-        payload: {
-          input: {
-            kind: 'host-desired-objects',
-            mutation: { kind: 'apply-sync', targetId: 'host-1', inventory },
-          },
-        },
-      },
-      writerRealEndObserved: true,
-    });
-    expect(recoveredSync).toMatchObject({
+    expect(wire.posted(syncKey.key)).toHaveLength(1);
+    const [sync] = wire.posted(syncKey.key);
+    const readSync = (inputDigest: string) =>
+      client.reconciler.readbackByOriginalKey({
+        databaseKey: f.database,
+        originalKey: syncKey,
+        inputDigest,
+      });
+    expect(await readSync(sync!.inputDigest)).toMatchObject({
       kind: 'committed',
       originalKey: syncKey,
       historyComplete: true,
     });
+    const different = sync!.inputDigest.replace(/[a-f0-9]$/, (c) => (c === 'a' ? 'b' : 'a'));
+    expect((await readSync(different)).kind).toBe('input-conflict');
 
-    // B11 conflict check: different inventory digest for the same sync coordinates -> input-conflict.
-    const conflictedSync = executeProductReadback(opening, {
-      originalKey: syncKey,
-      inputDigest: 'sha256:transport-sync-other',
-      frozenCommand: {
-        payload: {
-          input: {
-            kind: 'host-desired-objects',
-            mutation: {
-              kind: 'apply-sync',
-              targetId: 'host-1',
-              inventory: { ...inventory, appliedRevision: 1 },
-            },
+    const key = 'advance-want:' + id + ':absent:999';
+    const target = f.target(key);
+    const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', target));
+    const controller = new AbortController();
+    const verify = watchDecision(f.database, 'core-journal');
+    const write = observe(
+      client.coreJournal(
+        f.database,
+        {
+          kind: 'host-desired-objects',
+          mutation: {
+            kind: 'advance-want',
+            targetId,
+            objectId: id,
+            want: 'absent',
+            advanceRequestId: key,
+            observedAt: new Date().toISOString(),
           },
         },
-      },
-      writerRealEndObserved: true,
-    });
-    expect(conflictedSync.kind).toBe('input-conflict');
-    coreDb.sqlite.close();
-  });
+        f.admission(key, controller.signal, 12000).options
+      )
+    );
+    try {
+      const reached = await within(pause.reached);
+      expect(h.object(id)?.want).toBe('run');
+      expect(await wire.readback(key)).toMatchObject({
+        kind: 'still-unknown',
+        reason: 'attempt-running',
+      });
+      controller.abort();
+      pause.release();
+      expect((await within(write)).ok).toBe(false);
+      await verify(reached.commandId);
+      expect((await wire.readback(key)).kind).toBe('proved-not-committed');
+      expect(h.object(id)?.want).toBe('run');
+    } finally {
+      controller.abort();
+      pause.release();
+      pause.disarm();
+      await write;
+    }
+  }, 20000);
 });

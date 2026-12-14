@@ -23,11 +23,11 @@ import {
 } from '../config/runtime-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
-import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
+import { readCoreImageAcquisitionRef } from '../storage/core-journal-native.js';
 import {
   type CoreWriteEntryObservation,
   observeCoreWriteEntry,
@@ -42,12 +42,13 @@ import {
   targetId,
 } from '../storage/core-write-witness-host.fixture.js';
 import { arm, journal, observe, within } from '../storage/core-write-witness-journal.fixture.js';
-import { transport } from '../storage/core-write-witness-transport.fixture.js';
 import { openCoreDb } from '../storage/db.js';
+import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { resolveTargetPublicationBarrier } from '../storage/nanohost-transport-owner.js';
 import {
   currentAdmittedTestNanoHostStorage,
+  mutateAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import {
@@ -80,12 +81,21 @@ import {
   finalizeSchedulerExecutionAttemptInput,
 } from './execution-attempt-records.js';
 import {
+  CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
+  encodeExecutionJournalValue,
+  executionJournalProcessWitness,
+  readExecutionJournalInvocation,
+  writeExecutionJournalIntent,
+} from './execution-journal.js';
+import type { ExecutionJournalIntent } from './execution-step-journal.js';
+import { commandInputHash } from './idempotent-command.js';
+import { createNanoHostObjectExchange } from './nanohost-object-exchange.js';
+import {
   createNanoHostSessionDispatch,
   type NanoHostSessionDispatch,
   registerNanoHostSessionEffectRoutes,
 } from './nanohost-session-dispatch.js';
 import { waitForNanoHostTargetPublicationHelper } from './turn-nanohost-target-read.js';
-import { readWorkerImageSettlement } from './worker-image-settlements.js';
 
 function observeEntries() {
   const events: CoreWriteEntryObservation[] = [];
@@ -101,8 +111,15 @@ function observeEntries() {
   return { events, posted };
 }
 
-const objectId = '1'.repeat(64);
-const imageDigest = `sha256:${'d'.repeat(64)}`;
+import {
+  acquire,
+  build,
+  identity,
+  imageDigest,
+  objectId,
+  openImageSession as open,
+  success,
+} from '../storage/core-write-witness-image.fixture.js';
 
 const sandbox = 'sbxi_01950000-0000-7000-8000-000000000303';
 function makeSandboxSpec(incarnationId: string, deleteRequestId: string): HostSandboxObjectSpec {
@@ -130,53 +147,6 @@ function makeSandboxSpec(incarnationId: string, deleteRequestId: string): HostSa
   };
 }
 
-async function open() {
-  const f = await transport();
-  // app.ts attaches the production publication barrier before binding the physical session.
-  const barrier = f.storage.v2?.publicationBarrier ?? f.storage.publicationBarrier;
-  if (!barrier) throw new Error('Missing publication barrier');
-  f.authority.bindPublicationBarrier!(barrier);
-  const peer = await f.connectPeer();
-  expect(await peer.admit()).toMatchObject({ ok: true, connectionGeneration: 1 });
-  const nativeStorage = { state: 'ready' as const, value: f.storage };
-  const dispatch = createNanoHostSessionDispatch({
-    coreDb: f.core,
-    nativeStorage,
-    sessionAuthority: f.authority,
-    fileAdmission: new FileStorageAdmission(f.core.dataRoot, () => 0n),
-    settlePreparedImage: async (input) => {
-      await settlePreparedNanoHostImage(f.core, nativeStorage, input);
-    },
-  });
-  await dispatch.readiness!(
-    peer.physical,
-    Buffer.from(JSON.stringify(testNanoHostReadiness(physicalEpoch, 1, receiptStoreId))),
-    {
-      coreDb: f.core,
-      nativeStorage: f.storage,
-      deploymentId: f.deploymentId,
-      identityId: targetId,
-      targetId,
-    }
-  );
-  const exchange = dispatch.objectExchange!;
-  const sync = (seq: number, appliedRevision: number, ...objects: unknown[]) =>
-    exchange.exchange(
-      peer.physical,
-      Buffer.from(
-        JSON.stringify(
-          HostObjectInventorySchema.parse({
-            ...JSON.parse(inventory(seq).toString()),
-            appliedRevision,
-            objects,
-          })
-        )
-      )
-    );
-  const receipt = () =>
-    readAdmittedTestNanoHost(f.core, (sqlite) => readWorkerImageSettlement({ sqlite }, objectId));
-  return { ...f, dispatch, peer, exchange, sync, receipt };
-}
 type Fx = Awaited<ReturnType<typeof open>>;
 
 function simpleImage(id = objectId) {
@@ -808,3 +778,589 @@ it('RB23 WB5 an existing Run under a different admission digest cannot prove a T
   const result = await observe(f.dispatch.admitSandboxAllocation!({ spec }));
   expect(result.ok).toBe(false);
 });
+
+function target(f: Fx) {
+  return {
+    targetId,
+    identityId: targetId,
+    deploymentId: f.deploymentId,
+    physicalEpoch,
+    connectionGeneration: 1,
+  };
+}
+
+async function openReceiverIdleDelete(
+  coreDb: ReturnType<typeof openCoreDb>,
+  targetId: string,
+  spec: HostSandboxObjectSpec
+) {
+  const { incarnationId, attemptId, deleteRequestId, sandboxBindingRef } = spec;
+  const { deploymentId } = readDataRootLayoutMarker(coreDb.dataRoot);
+  const ownerUserId = ensureLocalUser(coreDb);
+  const store = createTestStore({ dataRoot: coreDb.dataRoot });
+  const workspace = await store.createWorkspace('S7 idle delete witness');
+  const thread = await store.createThread(workspace.id, 'S7 idle delete thread');
+  recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspace.id, ownerUserId });
+  const turnId = 'tu_01950000-0000-7000-8000-000000000301';
+  const queueEntryId = 'q_01950000-0000-7000-8000-000000000301';
+  const entry = createSchedulerAdmissionEntry(coreDb, {
+    queueEntryId,
+    requestId: 'req_s7_test',
+    workspaceId: workspace.id,
+    threadId: thread.id,
+    turnId,
+    backendId: 'nanohost',
+    requestedAgentId: 'agent_s7_test',
+    inputRef: {
+      owner: { kind: 'workspace', workspaceId: workspace.id },
+      inputId: 'in_s7_test',
+      digest: '1'.repeat(64),
+    },
+    triggerActor: { kind: 'user', id: ownerUserId },
+  });
+  createSchedulerExecutionAttempt(coreDb, {
+    entry,
+    attemptId,
+    preparationInput: { admission: entry },
+  });
+  const nowNs = BigInt(Date.now()) * 1_000_000n;
+  const makeSpan = (spanId: string, name: string, parentSpanId?: string) => ({
+    traceId: '1'.repeat(32),
+    spanId,
+    ...(parentSpanId ? { parentSpanId } : {}),
+    flags: 0,
+    name,
+    kind: 'INTERNAL' as const,
+    startTimeUnixNano: nowNs,
+    endTimeUnixNano: null,
+    status: { code: 'UNSET' as const },
+    attributes: [],
+    droppedAttributesCount: 0,
+    events: [],
+    droppedEventsCount: 0,
+    links: [],
+    droppedLinksCount: 0,
+    instrumentationScope: {
+      name: 'openkit.execution',
+      version: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
+      attributes: [],
+      droppedAttributesCount: 0,
+    },
+    resource: { attributes: [], droppedAttributesCount: 0 },
+  });
+  const fingerprint = commandInputHash({
+    operation: 'sandbox.delete',
+    requestId: deleteRequestId,
+    incarnationId,
+  });
+  const intent: ExecutionJournalIntent = {
+    execution: {
+      ref: { owner: { kind: 'server' }, executionId: `idle-cleanup:${deleteRequestId}` },
+      definitionVersion: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
+      workId: deleteRequestId,
+      fingerprint,
+      exclusionRefs: [],
+      span: makeSpan('2'.repeat(16), 'Core idle cleanup'),
+    },
+    stepId: `effect:${deleteRequestId}`,
+    parentStepId: null,
+    parent: null,
+    inspectedStep: null,
+    carriage: {
+      operation: 'sandbox.delete',
+      requestId: deleteRequestId,
+      sequence: null,
+      bindingRef: sandboxBindingRef,
+    },
+    control: {
+      definitionVersion: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
+      kind: 'release',
+      target: {
+        backendKind: 'nanohost',
+        targetId,
+        allocationRef: sandboxBindingRef,
+      },
+      workId: deleteRequestId,
+      operationId: deleteRequestId,
+      attemptId,
+      invocationId: `inv:${deleteRequestId}`,
+      actor: { kind: 'user', id: ownerUserId },
+      inputRefs: [commandInputHash({ attemptId, sandboxId: incarnationId })],
+      outputRefs: [],
+      fingerprint,
+      permittingDecisionRef: null,
+      authorityRefs: [`nanohost-target/v1:${deploymentId}:${targetId}:1:${physicalEpoch}`],
+      retryDeclarationRef: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
+      retryPermitted: false,
+      deadlineUnixNano: nowNs + 900_000_000_000n,
+      physicalFenceRefs: [physicalEpoch],
+    },
+    span: makeSpan('3'.repeat(16), 'sandbox.delete', '2'.repeat(16)),
+  };
+  coreDb.sqlite.transaction(() => {
+    writeExecutionJournalIntent(coreDb, intent, executionJournalProcessWitness());
+  })();
+  return intent;
+}
+
+it('RB04 WB3 no Native build success when the Core decision is missing entirely', async () => {
+  const f = await open();
+  expect(f.object(objectId)).toBeNull();
+  await observe(
+    settlePreparedNanoHostImage(
+      f.core,
+      { state: 'ready', value: f.storage },
+      {
+        target: target(f),
+        settlement: {
+          ...identity,
+          operation: 'image.build',
+          requestId: objectId,
+          outcome: { kind: 'success', imageDigest },
+        },
+      }
+    )
+  );
+  expect(f.receipt()).toBeNull();
+});
+
+async function pending(f: Fx) {
+  const admitted = await build(f);
+  mutateAdmittedTestNanoHost(f.core, (db) =>
+    db.exec(
+      "CREATE TRIGGER stop_image BEFORE INSERT ON worker_image_settlements BEGIN SELECT RAISE(ABORT,'Native unavailable'); END"
+    )
+  );
+  try {
+    await expect(f.sync(1, admitted.revision, success({ digest: imageDigest }))).rejects.toThrow();
+  } finally {
+    mutateAdmittedTestNanoHost(f.core, (db) => db.exec('DROP TRIGGER stop_image'));
+  }
+  expect(f.object(objectId)?.settlementMeta?.pendingNativeHandoff).toMatchObject({
+    resultDigest: imageDigest,
+  });
+  expect(f.receipt()).toBeNull();
+}
+
+it('RB05 WB3 the right digest cannot bind a different prepared build input', async () => {
+  const f = await open();
+  await pending(f);
+  await observe(
+    settlePreparedNanoHostImage(
+      f.core,
+      { state: 'ready', value: f.storage },
+      {
+        target: target(f),
+        settlement: {
+          ...identity,
+          inputDigest: `sha256:${'f'.repeat(64)}`,
+          operation: 'image.build',
+          requestId: objectId,
+          outcome: { kind: 'success', imageDigest },
+        },
+      }
+    )
+  );
+  expect(f.receipt()).toBeNull();
+});
+
+it('RB18 WB3 complete-handoff must match the pending build input as well as the output', async () => {
+  let before: ReturnType<Fx['object']> | undefined;
+  let attempts = 0;
+  const f = await open(async (input): Promise<void> => {
+    attempts++;
+    if (attempts > 1) return;
+    before = f.object(objectId);
+    expect(before?.settlementMeta?.pendingNativeHandoff).toMatchObject({
+      originalKey: objectId,
+      resultDigest: imageDigest,
+    });
+    // At the real delivery boundary substitute only the prepared input.
+    await settlePreparedNanoHostImage(
+      f.core,
+      { state: 'ready', value: f.storage },
+      {
+        ...input,
+        settlement: { ...input.settlement, inputDigest: 'sha256:' + 'f'.repeat(64) },
+      }
+    );
+    expect.fail('Native accepted a different prepared input');
+  });
+  const admitted = await build(f);
+  const status = success({ digest: imageDigest });
+  const done = await observe(f.sync(1, admitted.revision, status));
+  expect(attempts).toBe(1);
+  expect(before).toBeDefined();
+  expect.soft(done.ok).toBe(false);
+  expect(f.receipt()).toBeNull();
+  expect.soft(f.object(objectId)?.want).not.toBe('forget');
+  expect(f.object(objectId)).toEqual(before);
+  await f.sync(2, admitted.revision, status);
+  expect(attempts).toBeGreaterThan(1);
+  expect(f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
+  expect(f.object(objectId)?.want).toBe('forget');
+}, 15000);
+
+async function refusedStop() {
+  const f = await host();
+  const receiver = vi.fn(async () => false);
+  const exchange = createNanoHostObjectExchange({
+    requireExchangeReadiness: () => f.readiness,
+    readCurrentReadiness: () => f.readiness,
+    readFallbackTargetId: () => targetId,
+    readNativeStorage: () => f.storage,
+    readCoreDb: () => f.core,
+    onHealthySync: f.renew,
+    readSettledPreparedImage: async () => null,
+    settlePreparedImage: async () => {},
+    createNotEnqueuedError: (_op, _id, msg) => new Error(msg),
+    settleSandboxStopReceipt: receiver,
+  });
+  const deleteRequestId = 'a'.repeat(64);
+  const attemptId = 'attempt_01950000-0000-7000-8000-000000000301';
+  const spec = { ...makeSandboxSpec(sandbox, deleteRequestId), attemptId, leaseId: attemptId };
+  const intent = await openReceiverIdleDelete(f.core, targetId, spec);
+  const rev = await exchange.upsertDesiredObject(targetId, {
+    kind: 'sandbox',
+    id: sandbox,
+    want: 'absent',
+    spec,
+  });
+  const proof = {
+    kind: 'exact_stop',
+    incarnationId: sandbox,
+    sandboxId: sandbox,
+    originPhysicalEpoch: physicalEpoch,
+    observingPhysicalEpoch: physicalEpoch,
+    writerObservation: {},
+  };
+  const frame = (seq: number) =>
+    Buffer.from(
+      JSON.stringify({
+        ...JSON.parse(inventory(seq).toString()),
+        appliedRevision: rev,
+        objects: [{ kind: 'sandbox', id: sandbox, phase: 'absent', proof }],
+      })
+    );
+  await exchange.exchange(f.connection, frame(1));
+  expect(receiver).toHaveBeenCalledOnce();
+  expect(await receiver.mock.results[0]!.value).toBe(false);
+  const before = f.object(sandbox);
+  expect(before?.settlementMeta?.pendingNativeHandoff).toMatchObject({
+    handoffKind: 'sandbox-runtime',
+    originalKey: deleteRequestId,
+  });
+  const outbox = () =>
+    f.core.sqlite
+      .prepare(
+        "SELECT state,completed_at FROM host_native_handoff_outbox WHERE target_id=? AND object_id=? AND handoff_kind='sandbox-runtime' AND original_key=?"
+      )
+      .get(targetId, sandbox, deleteRequestId);
+  expect(outbox()).toEqual({ state: 'pending', completed_at: null });
+  return { f, intent, exchange, frame, before, outbox, receiver, deleteRequestId };
+}
+
+it('RB19 WB3 a refused external stop receipt cannot be completed by replaying the pending tuple', async () => {
+  const { f, exchange, frame, before, outbox, receiver } = await refusedStop();
+  await observe(exchange.exchange(f.connection, frame(1)));
+  expect.soft(f.object(sandbox)?.settlementMeta?.completedNativeHandoff).toBeUndefined();
+  expect(f.object(sandbox)).toEqual(before);
+  await observe(exchange.exchange(f.connection, frame(2)));
+  expect(receiver.mock.results.every((r) => r.type === 'return')).toBe(true);
+  expect(await Promise.all(receiver.mock.results.map((r) => r.value))).not.toContain(true);
+  expect(outbox()).toEqual({ state: 'pending', completed_at: null });
+  expect(f.object(sandbox)?.settlementMeta?.completedNativeHandoff).toBeUndefined();
+});
+
+it('a pending sandbox handoff without Native evidence or an open idle delete stays pending on Sync', async () => {
+  const { f, frame, intent, outbox, deleteRequestId } = await refusedStop();
+  // Mirror the Turn failure path, which ends the intent without a Native delete result.
+  await publishCoreJournal(f.core, {
+    kind: 'idle-settle',
+    intentJson: encodeExecutionJournalValue(intent),
+    state: 'failed',
+    processWitness: executionJournalProcessWitness(),
+  });
+  const stopped = () =>
+    readAdmittedTestNanoHost(f.core, (sqlite) =>
+      sqlite
+        .prepare(
+          "SELECT count(*) FROM sandbox_runtime_records WHERE sandbox_runtime_id=? AND lifecycle_state='stopped'"
+        )
+        .pluck()
+        .get(sandbox)
+    );
+  expect(stopped()).toBe(0);
+  const open = () =>
+    f.core.sqlite
+      .prepare(
+        "SELECT count(*) FROM control_execution_steps WHERE execution_id=? AND state='intent'"
+      )
+      .pluck()
+      .get('idle-cleanup:' + deleteRequestId);
+  expect(open()).toBe(0);
+  expect(outbox()).toEqual({ state: 'pending', completed_at: null });
+  // Another public receiver has the same Ready but no external receipt consumer.
+  const wire = observeEntries();
+  for (const seq of [2, 3]) {
+    await observe(f.exchange.exchange(f.connection, frame(seq)));
+    expect.soft(outbox()).toEqual({ state: 'pending', completed_at: null });
+    expect.soft(f.object(sandbox)?.settlementMeta?.completedNativeHandoff).toBeUndefined();
+  }
+  expect(stopped()).toBe(0);
+  expect(wire.events.some((e) => e.kind === 'post' && e.operation === 'core-journal')).toBe(true);
+  expect(open()).toBe(0);
+});
+
+it('RB20 WB3 a missing Sync option cannot erase the Native handoff for an admitted build', async () => {
+  const f = await open();
+  const wire = journal(f).observePosts();
+  const admitted = await build(f);
+  const [admission] = wire.posted(objectId);
+  expect(admission?.expectedTenure).toBeDefined();
+  const payload = HostObjectInventorySchema.parse({
+    ...JSON.parse(inventory().toString()),
+    appliedRevision: admitted.revision,
+    objects: [success({ digest: imageDigest })],
+  });
+  await observe(
+    publishCoreJournal(
+      f.core,
+      {
+        kind: 'host-desired-objects',
+        mutation: {
+          kind: 'apply-sync',
+          targetId,
+          inventory: payload,
+          observer: { identityId: targetId, deploymentId: f.deploymentId, receiptStoreId },
+          observedAt: new Date().toISOString(),
+        },
+      },
+      {
+        originalKey: { kind: 'revision', scope: targetId, key: `sync:${physicalEpoch}:1:1` },
+        expectedTenure: admission!.expectedTenure,
+      }
+    )
+  );
+  expect(f.receipt()).toBeNull();
+  expect(f.object(objectId)?.want).not.toBe('forget');
+});
+
+it('RB02 WB1 storage withdrawal at mark zero cancels just like image withdrawal', async () => {
+  const f = await host();
+  await f.exchange.admitStorageObject(inspection);
+  expect(f.object(objectId)).toMatchObject({ want: 'run', contactLevel: 0 });
+  await f.exchange.withdrawStorageObject(objectId, targetId);
+  expect(f.object(objectId)).toMatchObject({ want: 'forget', settledAt: expect.any(String) });
+});
+
+it('RB03 WB2 a mark-zero sibling cannot cancel an exposed Sandbox idle-delete step', async () => {
+  const f = await open();
+  const deleteRequestId = 'a'.repeat(64);
+  const attemptId = 'attempt_01950000-0000-7000-8000-000000000301';
+  const spec = { ...makeSandboxSpec(sandbox, deleteRequestId), attemptId, leaseId: attemptId };
+  await openReceiverIdleDelete(f.core, targetId, spec);
+  await f.exchange.upsertDesiredObject(targetId, {
+    kind: 'sandbox',
+    id: sandbox,
+    want: 'absent',
+    spec,
+  });
+  await f.sync(1, 0);
+  expect(f.object(sandbox)?.contactLevel).toBe(1);
+  const original = () =>
+    readExecutionJournalInvocation(f.core, {
+      execution: { owner: { kind: 'server' }, executionId: `idle-cleanup:${deleteRequestId}` },
+      stepId: `effect:${deleteRequestId}`,
+    }).state;
+  expect(original()).toBe('intent');
+  const sibling = allocateEntityId('sbxi');
+  const claimed = await observe(
+    f.exchange.admitSandboxObject({
+      spec: { ...makeSandboxSpec(sibling, deleteRequestId), createRequestId: '3'.repeat(64) },
+    })
+  );
+  if (claimed.ok) {
+    expect(f.object(sibling)?.contactLevel).toBe(0);
+    await observe(f.exchange.advanceDesiredWant(targetId, sibling, 'absent'));
+  }
+  expect(original()).toBe('intent');
+});
+
+it('RB06 WB4 caller metadata cannot exempt a real Turn allocation from journal duty', async () => {
+  const { f, spec, sandboxId, step } = await allocationRequest();
+  const result = await observe(
+    f.exchange.upsertDesiredObject(
+      targetId,
+      { id: sandboxId, kind: 'sandbox', want: 'run', spec },
+      { originalExecutionRef: { executionId: 'other', stepId: 'unrelated' } }
+    )
+  );
+  if (!result.ok) {
+    expect(f.object(sandboxId)).toBeNull();
+    return;
+  }
+  expect(f.object(sandboxId)?.want).toBe('run');
+  expect(step()).toEqual({ phase: 'open', state: 'intent' });
+});
+
+it('RB14 WB1 WB6 exact stop after a locked creation failure still satisfies a late Delete', async () => {
+  const f = await open();
+  const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
+  const { revision } = await f.exchange.admitSandboxObject({ spec });
+  const first = await f.sync(1, revision, {
+    id: sandbox,
+    kind: 'sandbox',
+    phase: 'failed',
+    cause: 'create_failed',
+    residue: 'present',
+    attempt: 1,
+  });
+  expect(f.object(sandbox)?.lastStatus?.phase).toBe('failed');
+  await f.sync(2, first.revision, {
+    id: sandbox,
+    kind: 'sandbox',
+    phase: 'absent',
+    proof: {
+      kind: 'exact_stop',
+      incarnationId: sandbox,
+      sandboxId: sandbox,
+      originPhysicalEpoch: physicalEpoch,
+      observingPhysicalEpoch: physicalEpoch,
+      writerObservation: {},
+    },
+  });
+  expect(f.object(sandbox)?.want).toBe('forget');
+  const late = await observe(
+    f.exchange.stopSandboxObject({
+      incarnationId: sandbox,
+      sandboxId: sandbox,
+      deleteRequestId: spec.deleteRequestId,
+      originPhysicalEpoch: physicalEpoch,
+    })
+  );
+  expect(late).toMatchObject({ ok: true, value: { state: 'deleted', proofKind: 'exact' } });
+});
+
+it('RB15 WB4 mismatched Sandbox delete occurrence may not withdraw a live Sandbox', async () => {
+  const f = await open();
+  const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
+  await f.exchange.admitSandboxObject({ spec });
+  await f.sync(1, 0);
+  const before = f.object(sandbox);
+  expect(before).toMatchObject({ want: 'run', contactLevel: 1 });
+  const wrongSpec = { ...spec, deleteRequestId: '9'.repeat(64) };
+  await observe(
+    f.exchange.withdrawSandboxObject({
+      incarnationId: sandbox,
+      spec: wrongSpec,
+      sandboxId: sandbox,
+      deleteRequestId: wrongSpec.deleteRequestId,
+      originPhysicalEpoch: physicalEpoch,
+    })
+  );
+  expect.soft(f.object(sandbox)?.want).toBe('run');
+  expect(f.object(sandbox)).toEqual(before);
+});
+
+it('RB31 WB1 image-abandon cannot settle an exposed acquisition on local withdrawal alone', async () => {
+  const f = await open();
+  const a = await acquire(f);
+  await a.send();
+  await f.sync(1, 0);
+  expect(f.object(objectId)?.contactLevel).toBe(1);
+  expect(a.steps()).toMatchObject([{ state: 'intent' }]);
+  const ref = readCoreImageAcquisitionRef(f.core, objectId)!;
+  await observe(
+    publishCoreJournal(
+      f.core,
+      { kind: 'image-abandon', ref, accepted: false },
+      {
+        originalKey: {
+          kind: 'execution-step',
+          scope: ref.execution.executionId,
+          key: `${ref.execution.executionId}:${ref.stepId}:abandon`,
+        },
+      }
+    )
+  );
+  expect(f.object(objectId)?.settledAt).toBeNull();
+  expect(a.steps()).toMatchObject([{ state: 'intent' }]);
+});
+
+it.each([0, 1, 2])(
+  'a key-only pump completes exactly once after %i triggers without Native evidence',
+  async (early) => {
+    const f = await open();
+    await pending(f);
+    const client = getControlStoreWorkerClient();
+    const databaseKey = journal(f).database;
+    const trigger = (handoffKind: 'image-prepared' | 'sandbox-runtime') =>
+      client.pumpNativeHandoffOutbox({ databaseKey, targetId, objectId, handoffKind });
+    const snapshot = () => ({
+      record: f.object(objectId),
+      row: f.core.sqlite
+        .prepare(
+          "SELECT * FROM host_native_handoff_outbox WHERE target_id=? AND object_id=? AND handoff_kind='image-prepared'"
+        )
+        .get(targetId, objectId),
+    });
+    const counters = growthCounters(f);
+    const initial = counters();
+    const before = snapshot();
+    expect(before.row).toMatchObject({ state: 'pending', completed_at: null });
+    for (let i = 0; i < early; i++) {
+      await expect(trigger('image-prepared')).resolves.toBeNull();
+      expect(snapshot()).toEqual(before);
+    }
+    expect
+      .soft(counters())
+      .toMatchObject({ coreWrites: initial.coreWrites, receiptInserts: initial.receiptInserts });
+    expect(snapshot()).toEqual(before);
+    expect(f.receipt()).toBeNull();
+
+    await settlePreparedNanoHostImage(
+      f.core,
+      { state: 'ready', value: f.storage },
+      {
+        target: target(f),
+        settlement: {
+          ...identity,
+          operation: 'image.build',
+          requestId: objectId,
+          outcome: { kind: 'success', imageDigest },
+        },
+      }
+    );
+    const native = f.receipt();
+    expect(native).toMatchObject({ outcome: { kind: 'success', imageDigest } });
+    expect(snapshot()).toEqual(before);
+    const written = counters();
+    await expect(trigger('sandbox-runtime')).resolves.toBeNull();
+    expect(snapshot()).toEqual(before);
+    expect
+      .soft(counters())
+      .toMatchObject({ coreWrites: written.coreWrites, receiptInserts: written.receiptInserts });
+    await trigger('image-prepared');
+    const first = snapshot();
+    expect(first.row).toMatchObject({ state: 'completed', completed_at: expect.any(String) });
+    expect(first.record).toMatchObject({
+      want: 'forget',
+      settlementMeta: {
+        completedNativeHandoff: { handoffKind: 'image-prepared', originalKey: objectId },
+      },
+    });
+    expect(first.record?.settlementMeta?.pendingNativeHandoff).toBeUndefined();
+    const completedCounts = counters();
+    expect.soft(completedCounts.coreWrites).toBeGreaterThan(written.coreWrites);
+    expect.soft(completedCounts.receiptInserts).toBe(written.receiptInserts);
+    await trigger('image-prepared');
+    expect(counters()).toMatchObject({
+      coreWrites: completedCounts.coreWrites,
+      receiptInserts: completedCounts.receiptInserts,
+    });
+    expect(snapshot()).toEqual(first);
+    expect(f.receipt()).toEqual(native);
+  },
+  15000
+);
