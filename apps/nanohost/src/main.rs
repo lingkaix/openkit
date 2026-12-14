@@ -1511,15 +1511,24 @@ async fn run_sessions(
                     Ok(None) => Ok(()),
                     Ok(Some(input)) => {
                         let receipts_for_check = shared_receipts.clone();
+                        let coord_for_check = coordinator.clone();
                         let (rc_tx, rc_rx) = tokio::sync::oneshot::channel();
                         let _readiness_task = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
                             "session.readiness_census",
                             async move {
-                                let res = EpochCoordinator::execute_readiness_check_shared(
+                                let res = match EpochCoordinator::execute_readiness_check_shared(
                                     input,
                                     receipts_for_check,
                                 )
-                                .await;
+                                .await
+                                {
+                                    Ok(output) => coord_for_check
+                                        .lock()
+                                        .await
+                                        .commit_readiness_check(output)
+                                        .map_err(|reason| (reason, Vec::new())),
+                                    Err(err) => Err(err),
+                                };
                                 let _ = rc_tx.send(res);
                             },
                         );
@@ -1539,7 +1548,7 @@ async fn run_sessions(
                             }
                         };
                         match checked {
-                            Ok(output) => coordinator.lock().await.commit_readiness_check(output),
+                            Ok(()) => Ok(()),
                             Err((reason, untracked)) => {
                                 // D11 T25: surface untracked labeled physical containers via HostControl.
                                 for (name, native_id) in untracked {
@@ -1706,90 +1715,118 @@ async fn run_sessions(
                     }
                 }
 
-                // H-P6: readiness commit (marker removal + writer renewal + commit boundary) runs
-                // off the resident driver without holding the coordinator lock across blocking I/O.
-                let (renewed_proof, mut persistent_volumes) = {
-                    let mut coord_guard = coordinator.lock().await;
-                    if coord_guard.member_failure_signal().is_failed() {
-                        return Err(
-                            readiness_member_failure().with_reconnect_after(Some(generation))
-                        );
-                    }
-                    if let Err(fault) = coord_guard.check_member_liveness() {
-                        return Err(attach_member_failure(
-                            readiness_member_failure().with_reconnect_after(Some(generation)),
-                            fault,
-                        ));
-                    }
-                    coord_guard.take_renewed_writer_commit()
-                };
+                // H-P6 / U8: liveness check + readiness commit (marker removal + writer renewal +
+                // commit boundary) run entirely off the resident driver while ticks/exits continue.
+                let coord_for_commit = coordinator.clone();
                 let signal_for_commit = member_failure.clone();
                 let fence_snapshot = fence_started;
                 let rebuild_marker = session_inputs.rebuild_marker.clone();
-                let commit_rx = crate::exec_core::AttemptRuntime::spawn_epoch_blocking("commit-readiness", move || {
-                    note_readiness_commit_boundary();
-                    if signal_for_commit.begin_consumption().is_err() {
-                        return Err((readiness_member_failure(), renewed_proof));
-                    }
-                    let removed = if let Some(started) = fence_snapshot {
-                        match EpochCoordinator::clear_fence_started_at(&rebuild_marker) {
-                            Ok(()) => Some(started),
-                            Err(_) => {
-                                let err = if signal_for_commit.observed_failed() {
-                                    readiness_member_failure()
+                let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
+                let _commit_task = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
+                    "session.commit_readiness",
+                    async move {
+                        let prepared = {
+                            let mut coord_guard = coord_for_commit.lock().await;
+                            if coord_guard.member_failure_signal().is_failed() {
+                                Err(readiness_member_failure())
+                            } else if let Err(fault) = coord_guard.check_member_liveness() {
+                                Err(attach_member_failure(readiness_member_failure(), fault))
+                            } else {
+                                Ok(coord_guard.take_renewed_writer_commit())
+                            }
+                        };
+                        let (renewed_proof, mut persistent_volumes) = match prepared {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                let _ = commit_tx.send(Err(err));
+                                return;
+                            }
+                        };
+                        let block_rx = crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
+                            "commit-readiness",
+                            move || {
+                                note_readiness_commit_boundary();
+                                if signal_for_commit.begin_consumption().is_err() {
+                                    return Err((readiness_member_failure(), renewed_proof));
+                                }
+                                let removed = if let Some(started) = fence_snapshot {
+                                    match EpochCoordinator::clear_fence_started_at(&rebuild_marker) {
+                                        Ok(()) => Some(started),
+                                        Err(_) => {
+                                            let err = if signal_for_commit.observed_failed() {
+                                                readiness_member_failure()
+                                            } else {
+                                                OuterSessionFailure::terminal(
+                                                    OuterSessionStage::Readiness,
+                                                    OuterSessionOperation::None,
+                                                    None,
+                                                    "epoch rebuild marker could not be consumed",
+                                                )
+                                            };
+                                            return Err((err, renewed_proof));
+                                        }
+                                    }
                                 } else {
-                                    OuterSessionFailure::terminal(
-                                        OuterSessionStage::Readiness,
-                                        OuterSessionOperation::None,
-                                        None,
-                                        "epoch rebuild marker could not be consumed",
-                                    )
+                                    None
                                 };
-                                return Err((err, renewed_proof));
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    match signal_for_commit.finish_consumption(|| {}) {
-                        Ok(()) => {
-                            if let Some(proof) = renewed_proof {
-                                if signal_for_commit.is_failed() {
-                                    return Err((
-                                        OuterSessionFailure::terminal(
-                                            OuterSessionStage::Readiness,
-                                            OuterSessionOperation::None,
-                                            None,
-                                            "epoch writer renewal readiness unproved",
-                                        ),
-                                        Some(proof),
-                                    ));
+                                match signal_for_commit.finish_consumption(|| {}) {
+                                    Ok(()) => {
+                                        if let Some(proof) = renewed_proof {
+                                            if signal_for_commit.is_failed() {
+                                                return Err((
+                                                    OuterSessionFailure::terminal(
+                                                        OuterSessionStage::Readiness,
+                                                        OuterSessionOperation::None,
+                                                        None,
+                                                        "epoch writer renewal readiness unproved",
+                                                    ),
+                                                    Some(proof),
+                                                ));
+                                            }
+                                            if let Err(reason) =
+                                                persistent_volumes.release_writer(&proof)
+                                            {
+                                                return Err((
+                                                    OuterSessionFailure::terminal(
+                                                        OuterSessionStage::Readiness,
+                                                        OuterSessionOperation::None,
+                                                        None,
+                                                        reason,
+                                                    ),
+                                                    Some(proof),
+                                                ));
+                                            }
+                                        }
+                                        Ok(())
+                                    }
+                                    Err(()) => {
+                                        if let Some(started) = removed {
+                                            let _ = EpochCoordinator::record_fence_started_at(
+                                                &rebuild_marker,
+                                                started,
+                                            );
+                                        }
+                                        Err((readiness_member_failure(), renewed_proof))
+                                    }
                                 }
-                                if let Err(reason) = persistent_volumes.release_writer(&proof) {
-                                    return Err((
-                                        OuterSessionFailure::terminal(
-                                            OuterSessionStage::Readiness,
-                                            OuterSessionOperation::None,
-                                            None,
-                                            reason,
-                                        ),
-                                        Some(proof),
-                                    ));
+                            },
+                        );
+                        let outcome = match block_rx.await {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err((err, maybe_proof))) => {
+                                if let Some(proof) = maybe_proof {
+                                    coord_for_commit
+                                        .lock()
+                                        .await
+                                        .restore_renewed_writer_proof(proof);
                                 }
+                                Err(err)
                             }
-                            Ok(())
-                        }
-                        Err(()) => {
-                            if let Some(started) = removed {
-                                let _ = EpochCoordinator::record_fence_started_at(
-                                    &rebuild_marker,
-                                    started,
-                                );
-                            }
-                            Err((readiness_member_failure(), renewed_proof))
-                        }
-                    }
-                });
+                            Err(_) => Err(readiness_member_failure()),
+                        };
+                        let _ = commit_tx.send(outcome);
+                    },
+                );
                 match session_loop
                     .await_io_result(&member_failure, None, None, None, commit_rx)
                     .await
@@ -1798,10 +1835,7 @@ async fn run_sessions(
                         fence_started = None;
                         initial_startup_deadline = None;
                     }
-                    Ok((Err((err, maybe_proof)), _)) => {
-                        if let Some(proof) = maybe_proof {
-                            coordinator.lock().await.restore_renewed_writer_proof(proof);
-                        }
+                    Ok((Err(err), _)) => {
                         return Err(err.with_reconnect_after(Some(generation)));
                     }
                     Err(DriveInterrupt::MemberFailed) => {
