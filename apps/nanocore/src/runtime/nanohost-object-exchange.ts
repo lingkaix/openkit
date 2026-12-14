@@ -1057,6 +1057,7 @@ export function createNanoHostObjectExchange(
       readonly deadline?: AbsoluteMonotonicDeadline | undefined;
       readonly signal?: AbortSignal | undefined;
       readonly originalKey?: CoreWriteOriginalKey | undefined;
+      readonly observedAt?: string | undefined;
     }
   ): Promise<ControlNanoHostDesiredObjectsResult> {
     const effectiveReadiness = options?.readinessFrozen
@@ -1112,7 +1113,8 @@ export function createNanoHostObjectExchange(
             expectedTenure: tenure,
             deadline,
             ...(options?.signal ? { signal: options.signal } : {}),
-          }
+          },
+          options?.observedAt ? { observedAt: options.observedAt } : undefined
         );
         if (submitted.ok) {
           const rawValue = submitted.value.result;
@@ -1205,7 +1207,8 @@ export function createNanoHostObjectExchange(
             expectedTenure: tenure,
             deadline,
             ...(options?.signal ? { signal: options.signal } : {}),
-          }
+          },
+          options?.observedAt ? { observedAt: options.observedAt } : undefined
         )
       ).result;
     });
@@ -1440,13 +1443,13 @@ export function createNanoHostObjectExchange(
             : {}),
           settlementMeta,
           ...(blob ? { blob } : {}),
-          observedAt: now(),
         },
         {
           readiness: effectiveReadiness,
           readinessFrozen: true,
           deadline: writeOptions?.deadline ?? entry?.deadline,
           signal: writeOptions?.signal,
+          observedAt: now(),
         }
       );
       return result.revision;
@@ -1510,13 +1513,13 @@ export function createNanoHostObjectExchange(
           want,
           ...(normalizedPatch !== undefined ? { settlementMetaPatch: normalizedPatch } : {}),
           advanceRequestId,
-          observedAt: now(),
         },
         {
           readiness: effectiveReadiness,
           readinessFrozen: true,
           deadline: writeOptions?.deadline ?? entry?.deadline,
           signal: writeOptions?.signal,
+          observedAt: now(),
           originalKey: {
             kind: 'host-desired-object',
             scope: targetId,
@@ -1879,9 +1882,8 @@ export function createNanoHostObjectExchange(
             deploymentId: readiness.deploymentId,
             receiptStoreId: readiness.receiptStoreId,
           },
-          observedAt,
         },
-        { readiness, readinessFrozen: true, deadline: exchangeDeadline }
+        { readiness, readinessFrozen: true, deadline: exchangeDeadline, observedAt }
       );
       if (reply.kind !== 'apply-sync') {
         throw new NanoHostObjectExchangeError(
@@ -2860,13 +2862,13 @@ export function createNanoHostObjectExchange(
           kind: 'admit-sandbox-allocation',
           targetId,
           spec,
-          observedAt: now(),
         },
         {
           readiness: entry.readiness,
           readinessFrozen: true,
           deadline: entry.deadline,
           signal: entry.signal,
+          observedAt: now(),
         }
       ).catch((error) => translateRefusal(error));
       if (reply.kind !== 'admit-sandbox-allocation') {

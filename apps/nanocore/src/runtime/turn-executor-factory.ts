@@ -74,7 +74,10 @@ import {
   getControlStoreWorkerClient,
   type NanoHostOwnerBinding,
 } from '../storage/control-store-worker-client.js';
-import type { ControlCoreJournalInput } from '../storage/core-journal-codecs.js';
+import {
+  type ControlCoreJournalInput,
+  formatIdleDeleteScopeRef,
+} from '../storage/core-journal-codecs.js';
 import {
   readOriginalWorkerRetirementCoverOnRoot,
   verifyNanoHostCleanupSubmitPlacement,
@@ -6928,7 +6931,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 kind: 'withdraw-core-sandbox-allocation',
                 targetId: target.targetId,
                 createRequestId: submittedAllocationSpec.createRequestId,
-                observedAt: new Date().toISOString(),
               },
             },
             {
@@ -6978,7 +6980,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 kind: 'withdraw-core-sandbox-allocation',
                 targetId: target.targetId,
                 createRequestId: submittedAllocationSpec.createRequestId,
-                observedAt: new Date().toISOString(),
               },
             },
             {
@@ -10162,7 +10163,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           anchor.sandboxBindingRef,
           resident.sandboxBindingRef,
           originPhysicalEpoch,
-          commandInputHash(input),
+          operation === NANOHOST_SANDBOX_DELETE_OPERATION
+            ? formatIdleDeleteScopeRef(input)
+            : commandInputHash(input),
         ],
         outputRefs: [],
         fingerprint,

@@ -1009,7 +1009,7 @@ export function createCoreWriteEntry<
           objectId,
           handoffKind,
         },
-        ...(nanoHostOwnerIdentity ? { nanoHostOwnerIdentity } : {}),
+        ...(nanoHostOwnerIdentity ? { context: { nanoHostOwnerIdentity } } : {}),
       },
       (reply) => reply.result,
       {
@@ -2699,13 +2699,17 @@ export function createCoreWriteEntry<
             scope: database ?? 'control-store',
             key: `${posted.operation}:${clientIncarnationId}:${id}`,
           };
-      // Compute canonical digest BEFORE structuredClone transfer (which detaches ArrayBuffer content)
-      // and BEFORE reserving capacity/leases so any throw leaks nothing.
+      // Compute canonical digest over ONLY the caller request (excluding the separate per-call
+      // `context` part: owner identity token, observedAt, processWitness, generated spans/ids)
+      // BEFORE structuredClone transfer and BEFORE reserving capacity/leases so any throw leaks nothing.
+      const { context: _perCallContext, ...requestPayload } = posted as ControlWorkerCommand & {
+        readonly context?: unknown;
+      };
       const inputDigest = computeCanonicalOperationDigest({
         operation: posted.operation,
         databaseKey: database ?? 'control-store',
         originalKey,
-        payload: posted,
+        payload: requestPayload,
       });
       let admittedRequest = request;
       if (
@@ -3966,13 +3970,15 @@ export function createCoreWriteEntry<
   const coreJournalClassified: CoreWriteClientPort['coreJournalClassified'] = (
     database,
     input,
-    options
+    options,
+    context
   ) =>
     executeClassified<'core-journal'>(
       {
         operation: 'core-journal',
         database,
         input,
+        ...(context ? { context } : {}),
       },
       options
     );

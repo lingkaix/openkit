@@ -467,11 +467,15 @@
             "ControlSqlValue",
             "ControlWorkerDomainRefusal",
             "ControlWorkerFailureCode",
+            "CoreImageIntentAdmissionResult",
+            "CoreWriteImageIntentContext",
             "CoreWriteOpenCommand",
             "CoreWriteOperationDisposition",
             "CoreWriteOperationName",
             "CoreWriteOperationOutcome",
+            "CoreWritePerCallContext",
             "CoreWriteSqlOutcome",
+            "parseCoreImageIntentAdmissionResult",
             "ServerOwnerDescriptor",
             "UnscopedOpenFile"
           ]

@@ -850,15 +850,13 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
           const params =
             request.params as CoreWriteReadQueryMap['core.execution-step-raw']['params'];
           const row = drizzle(sqlite).get<{
-            readonly state: string;
             readonly schemaVersion: number;
             readonly parentStepId: string | null;
             readonly controlJson: string;
             readonly invocationJson: string;
             readonly spanJson: string;
           }>(sql`
-            SELECT state,
-              schema_version AS schemaVersion,
+            SELECT schema_version AS schemaVersion,
               parent_step_id AS parentStepId,
               control_json AS controlJson,
               invocation_json AS invocationJson,

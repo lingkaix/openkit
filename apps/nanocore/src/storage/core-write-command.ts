@@ -894,125 +894,9 @@ export function projectFrozenCommandPayloadCopy<Payload>(
 }
 
 /**
- * Strips per-call generated IDs, random trace/span IDs, and wall-clock timestamps from an
- * `image-intent` journal JSON payload so two identical caller requests hash identically (R1, R2,
- * ruling 4a step 1). Returns the raw string unchanged if it is not valid JSON.
- */
-function normalizeImageIntentJsonForDigest(intentJson: unknown): unknown {
-  if (typeof intentJson !== 'string') return intentJson;
-  try {
-    const parsed = JSON.parse(intentJson) as unknown;
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return intentJson;
-    }
-    const intent = parsed as Record<string, unknown>;
-    const execution =
-      intent.execution !== null &&
-      typeof intent.execution === 'object' &&
-      !Array.isArray(intent.execution)
-        ? (intent.execution as Record<string, unknown>)
-        : null;
-    const executionRef =
-      execution &&
-      execution.ref !== null &&
-      typeof execution.ref === 'object' &&
-      !Array.isArray(execution.ref)
-        ? (execution.ref as Record<string, unknown>)
-        : null;
-    const control =
-      intent.control !== null &&
-      typeof intent.control === 'object' &&
-      !Array.isArray(intent.control)
-        ? (intent.control as Record<string, unknown>)
-        : null;
-    const normalizedExecution = execution
-      ? (() => {
-          const { exclusionRefs: _ex, span: _es, ref: _ref, ...restExecution } = execution;
-          return {
-            ...restExecution,
-            ...(executionRef
-              ? {
-                  ref: (() => {
-                    const { executionId: _eid, ...restRef } = executionRef;
-                    return restRef;
-                  })(),
-                }
-              : {}),
-          };
-        })()
-      : intent.execution;
-    const normalizedControl = control
-      ? (() => {
-          const { invocationId: _iid, deadlineUnixNano: _dl, ...restControl } = control;
-          return restControl;
-        })()
-      : intent.control;
-    const { stepId: _sid, span: _sp, ...restIntent } = intent;
-    return {
-      ...restIntent,
-      execution: normalizedExecution,
-      control: normalizedControl,
-    };
-  } catch {
-    return intentJson;
-  }
-}
-
-/**
- * Normalizes a frozen command payload for the single canonical semantic input digest (R2):
- * excludes non-semantic per-call/per-open values (`nanoHostOwnerIdentity`, `observedAt`,
- * `processWitness`, and generated `image-intent` execution/step/invocation/span/deadline fields)
- * so identical logical repeats produce the exact same deciding digest (RA14, RA15, RB09, RB10, RB26).
- */
-function normalizePayloadForSemanticDigest(operation: string, payload: unknown): unknown {
-  if (
-    operation === 'core-journal' &&
-    payload !== null &&
-    typeof payload === 'object' &&
-    !Array.isArray(payload)
-  ) {
-    const { nanoHostOwnerIdentity: _ownerIdentity, ...baseRecord } = payload as Record<
-      string,
-      unknown
-    >;
-    const input = baseRecord.input;
-    if (input !== null && typeof input === 'object' && !Array.isArray(input)) {
-      const inputRec = input as Record<string, unknown>;
-      if (inputRec.kind === 'host-desired-objects') {
-        const mutation = inputRec.mutation;
-        if (mutation !== null && typeof mutation === 'object' && !Array.isArray(mutation)) {
-          const mutRec = mutation as Record<string, unknown>;
-          if ('observedAt' in mutRec) {
-            const { observedAt: _wallTime, ...semanticMutation } = mutRec;
-            return {
-              ...baseRecord,
-              input: {
-                ...inputRec,
-                mutation: semanticMutation,
-              },
-            };
-          }
-        }
-      } else if (inputRec.kind === 'image-intent') {
-        const { processWitness: _witness, intentJson, ...restInput } = inputRec;
-        return {
-          ...baseRecord,
-          input: {
-            ...restInput,
-            intent: normalizeImageIntentJsonForDigest(intentJson),
-          },
-        };
-      }
-    }
-    return 'nanoHostOwnerIdentity' in (payload as Record<string, unknown>) ? baseRecord : payload;
-  }
-  return payload;
-}
-
-/**
  * Single canonical semantic input digester shared across all write entries, replays, and W8
- * readback (R2, RA14, RA15, RB09, RB10, RB26). Never hashes wall-clock send time, retry count,
- * deadline, connection occurrence, or attempt ID.
+ * readback (R1, R2, RA14, RA15, RB09, RB10, RB26). Callers separate per-call runtime/diagnostic
+ * context from the frozen request before posting; this function digests the caller request only.
  */
 export function computeCanonicalOperationDigest(input: {
   readonly operation: string;
@@ -1025,7 +909,7 @@ export function computeCanonicalOperationDigest(input: {
       operation: input.operation,
       databaseKey: input.databaseKey,
       originalKey: input.originalKey,
-      payload: normalizePayloadForSemanticDigest(input.operation, input.payload),
+      payload: input.payload,
     })
   );
 }

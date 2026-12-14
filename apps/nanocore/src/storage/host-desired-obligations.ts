@@ -38,6 +38,7 @@ import { commandInputHash } from './control-store-input.js';
 import {
   type ControlCoreImageResult,
   CoreJournalRefusal,
+  matchesIdleDeleteScopeRefs,
   RetirementInspectionIntentSchema,
   RetirementInspectionReceiptSchema,
 } from './core-journal-codecs.js';
@@ -321,9 +322,9 @@ export function withdrawCancelledImageDesiredObject(
       targetId,
       objectId: requestId,
       want: 'absent',
-      observedAt: new Date().toISOString(),
     },
-    obligationHooks
+    obligationHooks,
+    new Date().toISOString()
   );
 }
 
@@ -354,12 +355,11 @@ function idleDeleteOccurrenceMatchesScope(
   }
   if (
     occurrence.original.control.attemptId &&
-    occurrence.original.control.inputRefs.length > 0 &&
-    occurrence.original.control.inputRefs[0] !==
-      commandInputHash({
-        attemptId: occurrence.original.control.attemptId,
-        sandboxId: scope.incarnationId,
-      })
+    !matchesIdleDeleteScopeRefs(
+      occurrence.original.control.inputRefs,
+      occurrence.original.control.attemptId,
+      scope.incarnationId
+    )
   ) {
     return false;
   }
@@ -1044,9 +1044,9 @@ export function withdrawCoreOnlySandboxAllocationInDb(
       targetId: record.targetId,
       objectId: record.incarnationId,
       want: 'absent',
-      observedAt: input.observedAt,
     },
-    obligationHooks
+    obligationHooks,
+    input.observedAt
   );
   return {
     withdrawn: true,

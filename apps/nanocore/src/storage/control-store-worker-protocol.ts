@@ -191,6 +191,7 @@ import type {
   ControlSqlStatement,
   ControlSqlValue,
   ControlWorkerFailureCode,
+  CoreWritePerCallContext,
   ServerOwnerDescriptor,
   UnscopedOpenFile,
 } from './core-write-types.js';
@@ -1567,7 +1568,7 @@ export type ControlWorkerCommand =
                 readonly objectId: string;
                 readonly handoffKind: 'image-prepared' | 'sandbox-runtime';
               };
-          readonly nanoHostOwnerIdentity?: string;
+          readonly context?: CoreWritePerCallContext;
           readonly workspaceOwnerIdentity?: string;
         }
       | { readonly operation: 'worker-image'; readonly input: ControlWorkerImageInput }
@@ -1606,7 +1607,7 @@ export type ControlWorkerCommand =
           readonly operation: 'standalone-audit';
           readonly input: ControlScalarText;
           readonly content: ArrayBuffer;
-          readonly nanoHostOwnerIdentity?: string;
+          readonly context?: CoreWritePerCallContext;
         }
       | {
           readonly operation: 'resolved-agent-setup';

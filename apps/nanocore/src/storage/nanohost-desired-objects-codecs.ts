@@ -76,7 +76,6 @@ export const ControlNanoHostDesiredObjectsInputSchema = z.discriminatedUnion('ki
       originEpochId: z.string().min(1).nullable().optional(),
       settlementMeta: z.record(z.string(), z.unknown()).nullable().optional(),
       blob: ControlHostObjectBlobSchema.optional(),
-      observedAt: z.string().min(1),
     })
     .strict(),
   z
@@ -87,7 +86,6 @@ export const ControlNanoHostDesiredObjectsInputSchema = z.discriminatedUnion('ki
       want: HostExternalDesiredWantSchema,
       settlementMetaPatch: z.record(z.string(), z.unknown()).nullable().optional(),
       advanceRequestId: z.string().min(1).optional(),
-      observedAt: z.string().min(1),
     })
     .strict(),
   z
@@ -95,7 +93,6 @@ export const ControlNanoHostDesiredObjectsInputSchema = z.discriminatedUnion('ki
       kind: z.literal('admit-sandbox-allocation'),
       targetId: z.string().min(1),
       spec: HostSandboxObjectSpecSchema,
-      observedAt: z.string().min(1),
     })
     .strict(),
   z
@@ -104,7 +101,6 @@ export const ControlNanoHostDesiredObjectsInputSchema = z.discriminatedUnion('ki
       targetId: z.string().min(1),
       inventory: HostObjectInventorySchema,
       observer: ControlHostSyncObserverSchema.optional(),
-      observedAt: z.string().min(1),
     })
     .strict(),
   z
@@ -112,7 +108,6 @@ export const ControlNanoHostDesiredObjectsInputSchema = z.discriminatedUnion('ki
       kind: z.literal('withdraw-core-sandbox-allocation'),
       targetId: z.string().min(1),
       createRequestId: z.string().min(1),
-      observedAt: z.string().min(1),
     })
     .strict(),
 ]);
