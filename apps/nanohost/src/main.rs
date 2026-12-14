@@ -28,7 +28,6 @@ use contract::render_sandbox_policy;
 
 use std::collections::BTreeMap;
 use std::fs::read_to_string;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -1957,7 +1956,7 @@ async fn run_sessions(
                         .control
                         .step(ControlEvent::SessionDisconnected, session_loop.clock.now());
                     let _ = drain_object_events(&mut session_loop, None, None);
-                    let _ = writeln!(std::io::stderr().lock(), "{failure}");
+                    failure.emit_reconnect_diagnostic_off_loop();
                     reconnect_after = failure.reconnect_after();
                     note_outer_session_reconnect_delay();
                     // H-P6 / SC3: bound reconnect backoff via ExecDeadline while resident driver
