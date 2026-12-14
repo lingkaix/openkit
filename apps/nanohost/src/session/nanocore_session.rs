@@ -1407,6 +1407,9 @@ where
     let _inspection_lifetime = inspection
         .as_ref()
         .map(|state| crate::observe::ConnectionObservation::new(Arc::clone(state)));
+    let clear_lost_inspection = _inspection_lifetime
+        .as_ref()
+        .map(crate::observe::ConnectionObservation::clear_handle);
     if !crate::contract::Contract::is_physical_epoch(physical_epoch) || !crate::contract::Contract::hex_id(receipt_store_id) {
         return Err(OuterSessionFailure::terminal(
             OuterSessionStage::Readiness,
@@ -1913,7 +1916,6 @@ where
             _inspection_lifetime,
         ))
     };
-    let lost_inspection = inspection.clone();
     let mut connection = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
         "nanocore-h2-driver",
         async move {
@@ -1923,8 +1925,8 @@ where
                 "{}",
                 format_h2_driver_close(&result)
             );
-            if let Some(inspection) = lost_inspection {
-                inspection.clear();
+            if let Some(clear) = clear_lost_inspection {
+                clear();
             }
             result
         },

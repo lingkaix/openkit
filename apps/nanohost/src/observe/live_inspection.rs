@@ -16,6 +16,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{SocketAddr, UnixListener as StdListener};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -130,6 +131,7 @@ struct Current {
     alive: bool,
     version: u64,
     binding: Option<Binding>,
+    active: Option<Arc<AtomicBool>>,
 }
 
 /// Read-only projection retained by the real coordinator and its fence monitor.
@@ -166,6 +168,7 @@ impl InspectionState {
                 alive: true,
                 version: 0,
                 binding: None,
+                active: None,
             }),
             readiness_inventory,
         }))
@@ -194,8 +197,22 @@ impl InspectionState {
     }
 
     /// Clears availability before reconnect; the Epoch itself stays unchanged.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear(&self) {
         if let Ok(mut current) = self.current.lock() {
+            Self::advance(&mut current);
+        }
+    }
+
+    /// Clears availability only if `expected` is still the active observation token, so a delayed
+    /// off-loop cleanup from an ended generation can never clear a live successor (U8 / R2-6).
+    fn clear_if_active(&self, expected: &Arc<AtomicBool>) {
+        if let Ok(mut current) = self.current.lock()
+            && current
+                .active
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, expected))
+        {
             Self::advance(&mut current);
         }
     }
@@ -211,6 +228,7 @@ impl InspectionState {
     /// Prevents ABA and refuses a theoretical observation-version overflow.
     fn advance(current: &mut Current) {
         current.binding = None;
+        current.active = None;
         match current.version.checked_add(1) {
             Some(version) => current.version = version,
             None => current.alive = false,
@@ -223,7 +241,12 @@ impl InspectionState {
             .current
             .lock()
             .map_err(|_| Failure::ConnectionUnavailable)?;
-        if !current.alive {
+        if !current.alive
+            || current
+                .active
+                .as_ref()
+                .is_some_and(|active| !active.load(Ordering::Acquire))
+        {
             return Err(Failure::ConnectionUnavailable);
         }
         Ok((
@@ -245,27 +268,50 @@ impl InspectionState {
     }
 }
 
-/// Clears observation on every native-session return or future cancellation.
+/// Clears observation on every native-session return or future cancellation without locking on
+/// the session loop (U8 / R2-6).
 pub struct ConnectionObservation {
     state: Arc<InspectionState>,
     version: Option<u64>,
+    active: Arc<AtomicBool>,
 }
 
 impl ConnectionObservation {
     /// Starts a non-ready attempt; only the native readiness ACK can admit it.
     pub fn new(state: Arc<InspectionState>) -> Self {
+        let active = Arc::new(AtomicBool::new(true));
         let version = state.current.lock().ok().map(|mut current| {
             InspectionState::advance(&mut current);
+            current.active = Some(Arc::clone(&active));
             current.version
         });
-        Self { state, version }
+        Self {
+            state,
+            version,
+            active,
+        }
+    }
+
+    /// Returns a generation-scoped off-loop clear closure for the physical H2 driver task so a
+    /// delayed predecessor driver exit can never clear a live successor admission (U8 / R2-6).
+    pub fn clear_handle(&self) -> Box<dyn FnOnce() + Send> {
+        let state = Arc::clone(&self.state);
+        let expected = Arc::clone(&self.active);
+        Box::new(move || {
+            expected.store(false, Ordering::Release);
+            state.clear_if_active(&expected);
+        })
     }
 
     /// A transport that ended before readiness cannot republish a stale binding.
     pub fn record_admission(&self, identity: &str, deployment: &str, generation: u64) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
         if let Ok(mut current) = self.state.current.lock()
             && current.alive
             && self.version == Some(current.version)
+            && self.active.load(Ordering::Acquire)
             && !identity.is_empty()
             && !deployment.is_empty()
             && generation > 0
@@ -278,15 +324,23 @@ impl ConnectionObservation {
                     deployment: deployment.into(),
                     generation,
                 });
+                current.active = Some(Arc::clone(&self.active));
             }
         }
     }
 }
 
 impl Drop for ConnectionObservation {
-    /// Does not leave stale readiness when the outer future is dropped.
+    /// Invalidates observation lock-free on the session loop and hands state cleanup to its owner
+    /// off the loop (U8 / R2-6).
     fn drop(&mut self) {
-        self.state.clear();
+        self.active.store(false, Ordering::Release);
+        let state = Arc::clone(&self.state);
+        let expected = Arc::clone(&self.active);
+        drop(crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
+            "inspection.clear",
+            move || state.clear_if_active(&expected),
+        ));
     }
 }
 
@@ -477,7 +531,14 @@ async fn write_reply(
                     .current
                     .lock()
                     .map_err(|_| Failure::ConnectionUnavailable)?;
-                if !guard.alive || guard.binding.is_none() || guard.version != version {
+                if !guard.alive
+                    || guard.binding.is_none()
+                    || guard.version != version
+                    || guard
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| !active.load(Ordering::Acquire))
+                {
                     return Err(Failure::ConnectionUnavailable);
                 }
                 Some(guard)
