@@ -488,11 +488,6 @@ impl HostKernel {
         self.objects.get(id).map(|obj| obj.admitted_at_ms)
     }
 
-    /// Returns the validated immutable spec stored by the kernel for `id` (H-P2).
-    pub(crate) fn object_spec(&self, id: &str) -> Option<&Value> {
-        self.objects.get(id).map(|obj| &obj.spec)
-    }
-
     /// Returns the object kind stored by the kernel for `id` (H-P3).
     pub(crate) fn object_kind(&self, id: &str) -> Option<HostObjectKind> {
         self.objects.get(id).map(|obj| obj.kind)
@@ -600,8 +595,28 @@ impl HostKernel {
             .min()
     }
 
+    /// Returns true iff `id` is currently in `ObjectPhaseState::Running` (R4 T12/T16 ownership).
+    pub(crate) fn is_object_running(&self, id: &str) -> bool {
+        matches!(
+            self.objects.get(id).map(|obj| &obj.phase),
+            Some(ObjectPhaseState::Running { .. })
+        )
+    }
+
+    /// Public entry into the single R2 release-proof validator for `id`.
+    pub(crate) fn verify_stop_absence_proof_for_id(
+        &self,
+        id: &str,
+        proof: &HostObjectAbsenceProof,
+    ) -> bool {
+        self.objects
+            .get(id)
+            .is_some_and(|obj| self.verify_stop_absence_proof(obj, proof))
+    }
+
     /// Applies a `DesiredReceived` snapshot with optional per-object Core remaining budgets,
-    /// returning `(actions, withdrawn_ids)` ONLY if the kernel accepts the snapshot (H-P1).
+    /// returning `(actions, withdrawn_ids)` ONLY if the kernel accepts the snapshot (H-P1 / R3).
+    /// A refused snapshot returns immediately before any T24, clock, exchange, or schedule change.
     pub(crate) fn decide_desired_with_budgets(
         &mut self,
         desired: HostDesiredSet,
@@ -613,9 +628,13 @@ impl HostKernel {
             return (Vec::new(), Vec::new());
         }
         let mut actions = Vec::new();
+        let Some(withdrawn_ids) =
+            self.handle_desired(desired, core_remaining_ms, now_ms, &mut actions)
+        else {
+            return (Vec::new(), Vec::new());
+        };
         self.exchange_in_flight = false;
         self.last_review_at_ms = now_ms;
-        let withdrawn_ids = self.handle_desired(desired, core_remaining_ms, now_ms, &mut actions);
         let _ = self.expire_queued_deadlines(now_ms);
         self.schedule(now_ms, &mut actions);
         if self.generation_ended {
@@ -719,10 +738,13 @@ impl HostKernel {
                 desired,
                 canonical_bytes: _,
             } => {
+                let empty_budgets = BTreeMap::new();
+                let Some(_) = self.handle_desired(desired, &empty_budgets, now_ms, &mut actions)
+                else {
+                    return Vec::new();
+                };
                 self.exchange_in_flight = false;
                 self.last_review_at_ms = now_ms;
-                let empty_budgets = BTreeMap::new();
-                let _ = self.handle_desired(desired, &empty_budgets, now_ms, &mut actions);
                 let _ = self.expire_queued_deadlines(now_ms);
                 self.schedule(now_ms, &mut actions);
                 if self.generation_ended {
@@ -959,9 +981,10 @@ impl HostKernel {
             )
     }
 
-    /// Single enforcement point for H-P2 T20 target verification: verifies that a Sandbox
-    /// Stop absence proof matches the admitted original target, both Epochs, writer, and
-    /// storage generation before standing claims may be released.
+    /// Single enforcement point for R2 / H-P2 T20 target verification: verifies that a Sandbox
+    /// Stop absence proof carries all required fields (original target, both Epochs, detached
+    /// writer state, storageRef, scopeDigest, attachmentGeneration, and matching layoutDigest when
+    /// carried, with no unknown extra keys) before standing claims may be released.
     fn verify_stop_absence_proof(&self, obj: &ManagedObject, proof: &HostObjectAbsenceProof) -> bool {
         if obj.kind != HostObjectKind::Sandbox {
             return false;
@@ -994,18 +1017,39 @@ impl HostKernel {
                 let Some(obs) = writer_observation.as_object() else {
                     return false;
                 };
-                if let Some(sref) = obs.get("storageRef").and_then(Value::as_str)
-                    && sref != spec.storage.storage_ref
+                const ALLOWED_WRITER_KEYS: [&str; 5] = [
+                    "state",
+                    "storageRef",
+                    "scopeDigest",
+                    "attachmentGeneration",
+                    "layoutDigest",
+                ];
+                if obs
+                    .keys()
+                    .any(|key| !ALLOWED_WRITER_KEYS.contains(&key.as_str()))
                 {
                     return false;
                 }
-                if let Some(scope) = obs.get("scopeDigest").and_then(Value::as_str)
-                    && scope != spec.storage.scope_digest
+                if obs.get("state").and_then(Value::as_str) != Some("detached") {
+                    return false;
+                }
+                if obs.get("storageRef").and_then(Value::as_str)
+                    != Some(spec.storage.storage_ref.as_str())
                 {
                     return false;
                 }
-                if let Some(gen_val) = obs.get("attachmentGeneration").and_then(Value::as_u64)
-                    && gen_val != spec.storage.attachment_generation
+                if obs.get("scopeDigest").and_then(Value::as_str)
+                    != Some(spec.storage.scope_digest.as_str())
+                {
+                    return false;
+                }
+                if obs.get("attachmentGeneration").and_then(Value::as_u64)
+                    != Some(spec.storage.attachment_generation)
+                {
+                    return false;
+                }
+                if let Some(layout) = obs.get("layoutDigest")
+                    && layout.as_str() != Some(spec.storage.layout_digest.as_str())
                 {
                     return false;
                 }
@@ -1014,9 +1058,10 @@ impl HostKernel {
             HostObjectAbsenceProof::EpochReplacement {
                 origin_physical_epoch,
                 observing_physical_epoch,
-                ..
+                fence_ref,
             } => {
-                origin_physical_epoch == &spec.origin_physical_epoch
+                !fence_ref.is_empty()
+                    && origin_physical_epoch == &spec.origin_physical_epoch
                     && origin_physical_epoch != observing_physical_epoch
                     && session_epoch.is_none_or(|e| observing_physical_epoch == e)
             }
@@ -1103,20 +1148,21 @@ impl HostKernel {
         core_remaining_ms: &BTreeMap<String, u64>,
         now_ms: u64,
         actions: &mut Vec<KernelAction>,
-    ) -> Vec<String> {
-        let Some(session) = &self.session else {
-            return Vec::new();
-        };
+    ) -> Option<Vec<String>> {
+        if !self.connected {
+            return None;
+        }
+        let session = self.session.as_ref()?;
         if desired.schema_version != OBJECT_SCHEMA_VERSION
             || desired.session.physical_epoch != session.physical_epoch
             || desired.session.connection_generation != session.connection_generation
             || desired.objects.len() > MAX_OBJECTS
         {
-            return Vec::new();
+            return None;
         }
-        // Stale revision is ignored (R2).
+        // Stale revision is ignored (R2 / R3: refused with zero side effects).
         if desired.revision < self.applied_revision {
-            return Vec::new();
+            return None;
         }
         let content_canonical = Self::canonical_desired_content(&desired);
         // Equal revision must match desired content byte-for-byte independent of session generation (R2).
@@ -1127,21 +1173,21 @@ impl HostKernel {
                         self.ending_cause = Some("desired_revision_conflict");
                         self.dirty = true;
                     }
-                    return Vec::new();
+                    return Some(Vec::new());
                 }
             } else {
                 self.last_desired_canonical = Some(content_canonical);
             }
             self.awaiting_first_desired = false;
-            return Vec::new();
+            return Some(Vec::new());
         }
 
-        // Pre-validate duplicate IDs, spec immutability, and monotonic wants before mutating (I10, R2).
+        // Pre-validate duplicate IDs, spec immutability, and monotonic wants before mutating (I10, R2, R3).
         let mut seen_ids = BTreeSet::new();
         let mut validated = Vec::with_capacity(desired.objects.len());
         for entry in desired.objects {
             if entry.id.is_empty() || entry.id.len() > 256 || !seen_ids.insert(entry.id.clone()) {
-                return Vec::new();
+                return None;
             }
             let spec_canonical = canonical_json_string(&entry.spec);
             if let Some(existing) = self.objects.get(&entry.id) {
@@ -1149,7 +1195,7 @@ impl HostKernel {
                     || existing.spec_canonical != spec_canonical
                     || !existing.want.allows_transition_to(entry.want)
                 {
-                    return Vec::new();
+                    return None;
                 }
             } else if (entry.kind == HostObjectKind::Image
                 && parse_image_spec(&entry.spec).is_err())
@@ -1160,7 +1206,7 @@ impl HostKernel {
                 || (entry.kind == HostObjectKind::Transfer
                     && parse_transfer_spec(&entry.spec).is_err())
             {
-                return Vec::new();
+                return None;
             }
             validated.push((entry, spec_canonical));
         }
@@ -1221,19 +1267,27 @@ impl HostKernel {
                         self.dirty = true;
                     }
                     HostObjectWant::Absent => {
-                        // T02: never started in this Epoch -> NeverStarted (or EpochReplacement for prior-Epoch Sandbox).
-                        let proof = if entry.kind == HostObjectKind::Sandbox
-                            && let Ok(spec) = parse_sandbox_spec(&entry.spec)
-                            && let Some(session) = &self.session
-                            && spec.origin_physical_epoch != session.physical_epoch
-                        {
-                            HostObjectAbsenceProof::EpochReplacement {
-                                origin_physical_epoch: spec.origin_physical_epoch,
-                                observing_physical_epoch: session.physical_epoch.clone(),
-                                fence_ref: session.physical_epoch.clone(),
+                        // T02 / R2: same-Epoch unknown object -> NeverStarted.
+                        // A prior-Epoch Sandbox cannot be declared NeverStarted by this Epoch and
+                        // Host never invents an EpochReplacement fence_ref from unequal Epoch strings;
+                        // its outcome stays unproved (`unknown`) until Core approves replacement.
+                        let prior_epoch_sandbox = entry.kind == HostObjectKind::Sandbox
+                            && parse_sandbox_spec(&entry.spec).ok().is_some_and(|spec| {
+                                self.session
+                                    .as_ref()
+                                    .is_some_and(|s| spec.origin_physical_epoch != s.physical_epoch)
+                            });
+                        let phase = if prior_epoch_sandbox {
+                            ObjectPhaseState::UnknownPreRelease {
+                                attempt: 1,
+                                what: "prior_epoch_absence_unproved".to_string(),
+                                inspection: "epoch_replacement_required".to_string(),
+                                detail: None,
                             }
                         } else {
-                            HostObjectAbsenceProof::NeverStarted
+                            ObjectPhaseState::Absent {
+                                proof: HostObjectAbsenceProof::NeverStarted,
+                            }
                         };
                         let order = self.next_admitted_order;
                         self.next_admitted_order += 1;
@@ -1248,7 +1302,7 @@ impl HostKernel {
                                 admitted_order: order,
                                 admitted_at_ms: now_ms,
                                 release_deadline_ms: None,
-                                phase: ObjectPhaseState::Absent { proof },
+                                phase,
                                 standing_pools: Vec::new(),
                                 transient_pools: Vec::new(),
                             },
@@ -1317,7 +1371,7 @@ impl HostKernel {
                 }
             }
         }
-        withdrawn_ids
+        Some(withdrawn_ids)
     }
 
     /// Single withdrawal choke point (I1, I2, I3, I7) driving every object with `want >= Absent`.
@@ -2749,7 +2803,13 @@ mod tests {
                     sandbox_id: running.id.clone(),
                     origin_physical_epoch: TEST_EPOCH.into(),
                     observing_physical_epoch: TEST_EPOCH.into(),
-                    writer_observation: serde_json::json!({"state":"detached"}),
+                    writer_observation: serde_json::json!({
+                        "state": "detached",
+                        "storageRef": "busy",
+                        "scopeDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                        "attachmentGeneration": 1,
+                        "layoutDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    }),
                     resource_summary: None,
                 },
             },
@@ -3417,7 +3477,13 @@ mod tests {
                     sandbox_id: "old".into(),
                     origin_physical_epoch: TEST_EPOCH.into(),
                     observing_physical_epoch: TEST_EPOCH.into(),
-                    writer_observation: serde_json::json!({"state":"detached"}),
+                    writer_observation: serde_json::json!({
+                        "state": "detached",
+                        "storageRef": "volume",
+                        "scopeDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                        "attachmentGeneration": 1,
+                        "layoutDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    }),
                     resource_summary: None,
                 },
             },

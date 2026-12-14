@@ -855,18 +855,6 @@ impl SessionControlLoop {
                                 .and_then(serde_json::Value::as_str)
                                 .unwrap_or_default()
                                 .to_owned();
-                            let target_sandbox_id = grant
-                                .sandbox_facts
-                                .as_ref()
-                                .map(|f| f.sandbox_id.clone())
-                                .or_else(|| {
-                                    grant
-                                        .spec
-                                        .get("sandboxId")
-                                        .and_then(serde_json::Value::as_str)
-                                        .map(str::to_owned)
-                                })
-                                .unwrap_or_default();
                             let sandbox_client =
                                 Arc::new(file_transfer::OpenShellTransferClient {
                                     client: self.worker_env.client.clone(),
@@ -894,7 +882,7 @@ impl SessionControlLoop {
                                         ),
                                         prior_static_providers: self
                                             .control
-                                            .static_provider_bindings(&target_sandbox_id),
+                                            .static_provider_bindings_for_attempt(&grant.key),
                                         file_staging_root: self.worker_env.file_staging_root.clone(),
                                     };
                                     self.attempt_runtime.spawn(
@@ -976,7 +964,7 @@ impl SessionControlLoop {
                                             .clone(),
                                         native_provider_views: self
                                             .control
-                                            .provider_secret_views(&target_sandbox_id),
+                                            .provider_secret_views_for_attempt(&grant.key),
                                         checks_fetcher,
                                         candidate_uploader,
                                     };

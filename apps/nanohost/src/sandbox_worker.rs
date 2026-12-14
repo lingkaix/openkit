@@ -78,23 +78,24 @@ pub(crate) enum OwnerControlMsg {
         reply: oneshot::Sender<PublicationDecision>,
     },
     TakeStandingBootstrap {
-        sandbox_id: String,
+        key: AttemptKey,
         reply: oneshot::Sender<Option<WorkerBootstrapMonitor>>,
     },
     StaticProviderBindings {
-        sandbox_id: String,
+        key: AttemptKey,
         reply: oneshot::Sender<Vec<StaticProviderBinding>>,
     },
     ClearStaticProviders {
-        sandbox_id: String,
+        key: AttemptKey,
         reply: oneshot::Sender<()>,
     },
     SetSandboxCreateRequest {
-        sandbox_id: String,
+        key: AttemptKey,
         create_request_id: String,
         reply: oneshot::Sender<()>,
     },
     HasLiveSandboxNamed {
+        key: AttemptKey,
         sandbox_name: String,
         reply: oneshot::Sender<bool>,
     },
@@ -143,35 +144,40 @@ pub(crate) fn handle_owner_control_msg(
             let _ = reply.send(decision);
             Vec::new()
         }
-        OwnerControlMsg::TakeStandingBootstrap { sandbox_id, reply } => {
-            let monitor = control.take_standing_bootstrap(&sandbox_id);
-            let _ = reply.send(monitor);
+        OwnerControlMsg::TakeStandingBootstrap { key, reply } => {
+            let monitor = control.take_standing_bootstrap_for_attempt(&key);
+            // R4 / A04: if the Stop caller was already cancelled by T22 before receiving the
+            // monitor, return custody to HostControl (or abort it if target is gone) — never drop live.
+            if let Err(Some(returned)) = reply.send(monitor) {
+                control.restore_standing_bootstrap_for_attempt(&key, returned);
+            }
             Vec::new()
         }
-        OwnerControlMsg::StaticProviderBindings { sandbox_id, reply } => {
-            let bindings = control.static_provider_bindings(&sandbox_id);
+        OwnerControlMsg::StaticProviderBindings { key, reply } => {
+            let bindings = control.static_provider_bindings_for_attempt(&key);
             let _ = reply.send(bindings);
             Vec::new()
         }
-        OwnerControlMsg::ClearStaticProviders { sandbox_id, reply } => {
-            control.clear_static_providers(&sandbox_id);
+        OwnerControlMsg::ClearStaticProviders { key, reply } => {
+            control.clear_static_providers_for_attempt(&key);
             let _ = reply.send(());
             Vec::new()
         }
         OwnerControlMsg::SetSandboxCreateRequest {
-            sandbox_id,
+            key,
             create_request_id,
             reply,
         } => {
-            control.set_sandbox_create_request(&sandbox_id, create_request_id);
+            control.set_sandbox_create_request_for_attempt(&key, create_request_id);
             let _ = reply.send(());
             Vec::new()
         }
         OwnerControlMsg::HasLiveSandboxNamed {
+            key,
             sandbox_name,
             reply,
         } => {
-            let live = control.has_live_sandbox_named(&sandbox_name);
+            let live = control.has_live_sandbox_named_for_attempt(&key, &sandbox_name);
             let _ = reply.send(live);
             Vec::new()
         }
@@ -327,27 +333,27 @@ impl OwnerControlBridge {
         }
     }
 
-    /// Takes any standing `WorkerBootstrapMonitor` for `sandbox_id` during Stop, bounded by `ctx`.
+    /// Takes any standing `WorkerBootstrapMonitor` for `key`'s T04 target during Stop, bounded by `ctx` (R1).
     pub(crate) async fn take_standing_bootstrap(
         &self,
-        sandbox_id: String,
+        key: AttemptKey,
         ctx: &ExecCtx,
     ) -> Option<WorkerBootstrapMonitor> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(OwnerControlMsg::TakeStandingBootstrap {
-                sandbox_id,
+                key,
                 reply: reply_tx,
             })
             .ok()?;
         ctx.run_cancellable(reply_rx).await.ok()?.ok().flatten()
     }
 
-    /// Snapshots active static provider bindings for `sandbox_id` during Stop cleanup,
-    /// observing cancellation/deadline on `ctx` (D3 / Class D).
+    /// Snapshots active static provider bindings for `key`'s T04 target during Stop cleanup,
+    /// observing cancellation/deadline on `ctx` (D3 / R1).
     pub(crate) async fn static_provider_bindings(
         &self,
-        sandbox_id: String,
+        key: AttemptKey,
         ctx: &ExecCtx,
     ) -> Result<Vec<StaticProviderBinding>, ExecAbortReason> {
         ctx.check()?;
@@ -355,7 +361,7 @@ impl OwnerControlBridge {
         if self
             .tx
             .send(OwnerControlMsg::StaticProviderBindings {
-                sandbox_id,
+                key,
                 reply: reply_tx,
             })
             .is_err()
@@ -369,13 +375,13 @@ impl OwnerControlBridge {
         }
     }
 
-    /// Clears static provider bindings in `HostControl` after proved Stop removal, bounded by `ctx`.
-    pub(crate) async fn clear_static_providers(&self, sandbox_id: String, ctx: &ExecCtx) {
+    /// Clears static provider bindings in `HostControl` for `key`'s T04 target after proved Stop removal (R1).
+    pub(crate) async fn clear_static_providers(&self, key: AttemptKey, ctx: &ExecCtx) {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .tx
             .send(OwnerControlMsg::ClearStaticProviders {
-                sandbox_id,
+                key,
                 reply: reply_tx,
             })
             .is_ok()
@@ -384,10 +390,10 @@ impl OwnerControlBridge {
         }
     }
 
-    /// Records the `create_request_id` on the owned Sandbox row for readiness confirmation.
+    /// Records the `create_request_id` on `key`'s T04 target record for readiness confirmation (R1).
     pub(crate) async fn set_sandbox_create_request(
         &self,
-        sandbox_id: String,
+        key: AttemptKey,
         create_request_id: String,
         ctx: &ExecCtx,
     ) {
@@ -395,7 +401,7 @@ impl OwnerControlBridge {
         if self
             .tx
             .send(OwnerControlMsg::SetSandboxCreateRequest {
-                sandbox_id,
+                key,
                 create_request_id,
                 reply: reply_tx,
             })
@@ -405,12 +411,13 @@ impl OwnerControlBridge {
         }
     }
 
-    /// Checks whether `HostControl` currently owns a live Sandbox with `sandbox_name`.
+    /// Checks whether `HostControl` currently owns a live Sandbox with `sandbox_name` (R1).
     /// H-P4 / B3: once an admitted Create has failed pre-dispatch and is settling its original
     /// receipt key, always await the owner's read-only reply even if attempt cancellation arrives
     /// mid-query so settlement writes truthful storage evidence deterministically.
     pub(crate) async fn has_live_sandbox_named(
         &self,
+        key: AttemptKey,
         sandbox_name: String,
         _ctx: &ExecCtx,
     ) -> Result<bool, ExecAbortReason> {
@@ -418,6 +425,7 @@ impl OwnerControlBridge {
         if self
             .tx
             .send(OwnerControlMsg::HasLiveSandboxNamed {
+                key,
                 sandbox_name,
                 reply: reply_tx,
             })
@@ -1408,7 +1416,7 @@ async fn run_sandbox_start_inner(
         }
         deps.owner
             .set_sandbox_create_request(
-                spec.sandbox_id.clone(),
+                grant.key.clone(),
                 spec.create_request_id.clone(),
                 &grant.ctx,
             )
@@ -2198,7 +2206,7 @@ async fn classify_pre_dispatch_storage_failure<T>(
 ) -> IssueResult<T> {
     let has_no_live = match deps
         .owner
-        .has_live_sandbox_named(sandbox_name.to_owned(), ctx)
+        .has_live_sandbox_named(handle.key().clone(), sandbox_name.to_owned(), ctx)
         .await
     {
         Ok(live) => !live,
@@ -3189,7 +3197,7 @@ async fn issue_sandbox_stop(
 
     let providers = match deps
         .owner
-        .static_provider_bindings(spec.sandbox_id.clone(), ctx)
+        .static_provider_bindings(grant.key.clone(), ctx)
         .await
     {
         Ok(providers) => providers,
@@ -3234,14 +3242,14 @@ async fn issue_sandbox_stop(
             PhysicalStopStep::Deleted { resource_summary } => {
                 if let Some(monitor) = deps
                     .owner
-                    .take_standing_bootstrap(spec.sandbox_id.clone(), ctx)
+                    .take_standing_bootstrap(grant.key.clone(), ctx)
                     .await
                 {
                     monitor.discard_after_sandbox_deletion();
                 }
                 if !providers.is_empty() {
                     deps.owner
-                        .clear_static_providers(spec.sandbox_id.clone(), ctx)
+                        .clear_static_providers(grant.key.clone(), ctx)
                         .await;
                 }
                 return build_exact_stop_issue_result(

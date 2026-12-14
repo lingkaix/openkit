@@ -165,9 +165,19 @@ function check(file, source) {
       const start = m.index + m[0].length;
       const fields = text.slice(start, closing(text, start - 1));
       for (const f of fields.matchAll(
-        /\bpub\b(?:\s*\([^)]*\))?\s*(?:kernel|sandbox_state|provider_material|epoch_health|secret_registry)\s*:/g
+        /\bpub\b(?:\s*\([^)]*\))?\s*(?:kernel|targets|sandbox_state|provider_material|epoch_health|secret_registry)\s*:/g
       ))
         flag('SC5', start + f.index, 'public HostControl authority field');
+    }
+    const resolverMod = /\bmod\s+target_table\s*\{/.exec(text);
+    const resolverStart = resolverMod ? resolverMod.index : -1;
+    const resolverEnd = resolverMod
+      ? closing(text, resolverMod.index + resolverMod[0].length - 1)
+      : -1;
+    for (const m of text.matchAll(/\.\s*(?:sandbox_state|provider_material|attempt_targets)\b/g)) {
+      if (!(resolverStart >= 0 && m.index > resolverStart && m.index < resolverEnd)) {
+        flag('SC5', m.index, 'direct target-map access outside target_table resolver');
+      }
     }
   }
   reject('SC2', /\bstruct\s+AttemptId\s*\(\s*pub\b/g, 'public AttemptId constructor');
@@ -466,6 +476,13 @@ const samples = [
     'fn stop() { now.saturating_add(DEADLINE_SANDBOX_RELEASE_MS); }',
     'host_kernel.rs',
     'fn stop() { now.saturating_add(DEADLINE_SANDBOX_RELEASE_MS); }',
+  ],
+  [
+    'SC5',
+    'host_control.rs',
+    'fn lookup(&self, id: &str) { self.sandbox_state.get(id); }',
+    'host_control.rs',
+    'mod target_table { fn resolve(&self, id: &str) { self.sandbox_state.get(id); } }',
   ],
   [
     'SC6',
