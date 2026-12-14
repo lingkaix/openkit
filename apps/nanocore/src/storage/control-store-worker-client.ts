@@ -2726,7 +2726,15 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       const capture = recovery.capture;
       const physical = command.operation === 'open' ? command.physicalScope : undefined;
       // Actual posting adds transport identity to the same admitted business binding.
-      const { operation: _operation, ...admitted } = command;
+      const {
+        operation: _operation,
+        version: _version,
+        id: _id,
+        ...admitted
+      } = command as ControlWorkerCommand & {
+        readonly version?: unknown;
+        readonly id?: unknown;
+      };
       if (
         recovery[captureReadCall] !== true ||
         !capture.active ||
@@ -2907,7 +2915,15 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       let admitted = physical?.command;
       if (command.operation === 'open') {
         // Request framing is assigned after admission; it is not part of the physical open binding.
-        const { operation: _operation, ...input } = command;
+        const {
+          operation: _operation,
+          version: _version,
+          id: _id,
+          ...input
+        } = command as Extract<ControlWorkerCommand, { operation: 'open' }> & {
+          readonly version?: unknown;
+          readonly id?: unknown;
+        };
         admitted = input;
       }
       const current = statSync(binding.path);
@@ -10868,6 +10884,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     callOptions?: CoreWriteCallOptions
   ): Promise<void> {
     callOptions = freezeCallOptions(callOptions);
+    if (callOptions?.signal?.aborted) {
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
+    }
+    if (callOptions?.deadline && !hasRemainingTime(callOptions.deadline, nowMonotonicMs())) {
+      throw new ControlStoreWorkerError('busy', 'not-committed');
+    }
     this.assertFrozenCall({ operation: 'close', database }, recovery);
     const opening = this.openings.get(database);
     if (retiredWorkspacePath) {
@@ -10882,10 +10904,63 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         throw new ControlStoreWorkerError('busy', 'not-committed');
       return opening.retirement.promise;
     }
+    const assertPreCommitLive = () => {
+      if (callOptions?.signal?.aborted) {
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+      }
+      if (callOptions?.deadline && !hasRemainingTime(callOptions.deadline, nowMonotonicMs())) {
+        throw new ControlStoreWorkerError('busy', 'not-committed');
+      }
+    };
+    const awaitPreCommit = async <T>(work: Promise<T>): Promise<T> => {
+      assertPreCommitLive();
+      if (!callOptions?.signal && !callOptions?.deadline) return work;
+      return await new Promise<T>((resolvePromise, rejectPromise) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let onAbort: (() => void) | undefined;
+        const cleanup = () => {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+            timer = undefined;
+          }
+          if (onAbort && callOptions?.signal) {
+            callOptions.signal.removeEventListener('abort', onAbort);
+            onAbort = undefined;
+          }
+        };
+        const doneResolve = (val: T) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolvePromise(val);
+        };
+        const doneReject = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          rejectPromise(err);
+        };
+        if (callOptions?.signal) {
+          onAbort = () => doneReject(new ControlStoreWorkerError('precondition', 'not-committed'));
+          callOptions.signal.addEventListener('abort', onAbort, { once: true });
+        }
+        if (callOptions?.deadline) {
+          const waitMs = Math.max(0, Math.ceil(callOptions.deadline.deadlineMs - nowMonotonicMs()));
+          timer = setTimeout(
+            () => doneReject(new ControlStoreWorkerError('busy', 'not-committed')),
+            waitMs
+          );
+          timer.unref?.();
+        }
+        work.then(doneResolve, doneReject);
+      });
+    };
     this.invalidateSchemaHandoff(opening);
     if (opening) opening.closing = true;
     const pending = (async () => {
       try {
+        assertPreCommitLive();
         // The existing drain/request path already joins accepted OPEN and publication dependencies.
         if (opening?.command.productOwner?.kind === 'workspace') {
           const workspaceId = opening.command.productOwner.workspaceId;
@@ -10897,32 +10972,42 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
               realpathSync(entry.command.dataRoot) === realpathSync(opening.command.dataRoot)
           );
           for (const child of children) {
-            await child.promise;
+            await awaitPreCommit(child.promise);
             const current = this.openings.get(child.command.database);
             if (current !== undefined && current !== child)
               throw new ControlStoreWorkerError('precondition', 'not-committed');
-            if (current === child) await this.close(child.command.database, recovery);
+            if (current === child)
+              await this.close(child.command.database, recovery, undefined, callOptions);
           }
         }
-        await this.drainScopePublications(opening);
+        await awaitPreCommit(this.drainScopePublications(opening));
         if (opening) {
-          await this.entry.drainAndUnregisterOpeningReads(database, opening.openingGeneration);
+          await awaitPreCommit(
+            this.entry.drainAndUnregisterOpeningReads(database, opening.openingGeneration)
+          );
           while (opening.inFlightReads.size > 0) {
-            await Promise.allSettled([...opening.inFlightReads]);
+            await awaitPreCommit(Promise.allSettled([...opening.inFlightReads]));
           }
-          await Promise.resolve();
+          await awaitPreCommit(Promise.resolve());
+          assertPreCommitLive();
           if (opening.communicationReader?.open) opening.communicationReader.close();
-          await this.closeNanoHostReader(opening);
+          await awaitPreCommit(this.closeNanoHostReader(opening));
           closeWorkspaceProductReadHandles(opening.path);
-          await drainMainScopeReadHandles([opening.path]);
+          await awaitPreCommit(drainMainScopeReadHandles([opening.path]));
           // Accepted ACK continuations can create an idle metadata reader before releasing their own.
           closeWorkspaceProductReadHandles(opening.path);
         }
+        assertPreCommitLive();
         await this.entry.execute({ operation: 'close', database }, { recovery, callOptions });
         if (this.openings.get(database) === opening) this.openings.delete(database);
         this.reconciler.releaseDatabase(database);
       } catch (error) {
-        if (opening?.command.initialize === 'core') {
+        const provedNotCommitted =
+          error instanceof ControlStoreWorkerError && error.commit === 'not-committed';
+        if (provedNotCommitted && opening) {
+          // R5 / RA23: Revoking or expiring a close before commit leaves the original opening usable.
+          opening.closing = false;
+        } else if (opening?.command.initialize === 'core') {
           await this.entry.failAndTerminateOpeningHost(opening);
         }
         throw error;
@@ -10934,8 +11019,16 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     try {
       await pending;
     } catch (error) {
-      // Keep late acquisitions excluded. Only an explicit later retirement may inspect the original failure again.
-      if (opening?.retirement?.promise === pending) opening.retirement.settled = true;
+      // Keep late acquisitions excluded only when close did not cleanly roll back before commit.
+      const provedNotCommitted =
+        error instanceof ControlStoreWorkerError && error.commit === 'not-committed';
+      if (opening?.retirement?.promise === pending) {
+        if (provedNotCommitted) {
+          delete opening.retirement;
+        } else {
+          opening.retirement.settled = true;
+        }
+      }
       throw error;
     }
   }

@@ -323,19 +323,29 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
  * synchronously on transport session revocation to race W4 for every undecided command.
  */
 export class CoreWriteC1ConnectionRegistry {
-  private readonly byConnection = new Map<string, Set<DecisionCellRef | MultiStageDecisionPlan>>();
+  private readonly byConnection = new Map<
+    string,
+    Set<{
+      readonly target: DecisionCellRef | MultiStageDecisionPlan;
+      readonly onRevoked?: (() => void) | undefined;
+    }>
+  >();
   private readonly revokedConnections = new Set<string>();
 
   isRevoked(connectionId: string): boolean {
     return this.revokedConnections.has(connectionId);
   }
 
-  register(connectionId: string, cell: DecisionCellRef | MultiStageDecisionPlan): () => void {
+  register(
+    connectionId: string,
+    cell: DecisionCellRef | MultiStageDecisionPlan,
+    onRevoked?: () => void
+  ): () => void {
     if (this.revokedConnections.has(connectionId)) {
       if ('stages' in cell) {
-        tryMainRevokeStagePlan(cell);
+        if (tryMainRevokeStagePlan(cell).revokedStages.length > 0) onRevoked?.();
       } else {
-        tryMainRevoke(cell);
+        if (tryMainRevoke(cell).revoked) onRevoked?.();
       }
       return () => {};
     }
@@ -344,14 +354,15 @@ export class CoreWriteC1ConnectionRegistry {
       set = new Set();
       this.byConnection.set(connectionId, set);
     }
-    set.add(cell);
+    const record = { target: cell, onRevoked };
+    set.add(record);
     let disposed = false;
     return () => {
       if (disposed) return;
       disposed = true;
       const current = this.byConnection.get(connectionId);
       if (!current) return;
-      current.delete(cell);
+      current.delete(record);
       if (current.size === 0) this.byConnection.delete(connectionId);
     };
   }
@@ -361,13 +372,19 @@ export class CoreWriteC1ConnectionRegistry {
     const set = this.byConnection.get(connectionId);
     if (!set || set.size === 0) return 0;
     let revokedCount = 0;
-    for (const target of set) {
-      if ('stages' in target) {
-        const res = tryMainRevokeStagePlan(target);
-        if (res.revokedStages.length > 0) revokedCount += 1;
+    for (const record of set) {
+      if ('stages' in record.target) {
+        const res = tryMainRevokeStagePlan(record.target);
+        if (res.revokedStages.length > 0) {
+          revokedCount += 1;
+          record.onRevoked?.();
+        }
       } else {
-        const res = tryMainRevoke(target);
-        if (res.revoked) revokedCount += 1;
+        const res = tryMainRevoke(record.target);
+        if (res.revoked) {
+          revokedCount += 1;
+          record.onRevoked?.();
+        }
       }
     }
     return revokedCount;
