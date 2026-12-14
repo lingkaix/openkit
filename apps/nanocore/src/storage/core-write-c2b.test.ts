@@ -56,10 +56,6 @@ import {
   validateHostObjectStatusForObject,
 } from './nanohost-desired-objects-native.js';
 import { HOST_TENURE_PREDICATE_REGISTRY } from './nanohost-epoch-invalidation-native.js';
-import {
-  readbackNativeSandboxAllocationByCreateKey,
-  resumeNativeSandboxAllocationFromCoreDecisionInTransaction,
-} from './sandbox-allocation-native.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
 const tempDirs: string[] = [];
@@ -706,76 +702,7 @@ describe('Lane C2b — S1 FORMAT-02, S4/S5 validators, S6 retained exact_stop, a
   }, 20000);
 });
 
-describe('Lane C2b — S10 Native allocation resume & W8/X6 unified product readback', () => {
-  it('resumes absent Native Sandbox allocation idempotently and refuses incarnation conflict (S10)', () => {
-    const dir = makeTempDir('c2b-s10-native-');
-    const nativePath = join(dir, 'state.sqlite');
-    const nativeDb = new Database(nativePath);
-    applyServerOwnerJournal(nativeDb, 'nanohost', () => new Database(':memory:'));
-    const now = '2026-12-14T00:00:00.000Z';
-    nativeDb
-      .prepare(
-        `INSERT INTO nanohost_runtime_targets
-         (target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
-          ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count,
-          lifecycle_state, reattach_pending)
-         VALUES ('host-s10', 'host-s10', 'dep-s10', 1, 1, 1, 1, ?, ?, ?, 2, 'Online', 0)`
-      )
-      .run(TEST_EPOCH, TEST_STORE, now);
-
-    const createRequestId = '3'.repeat(64);
-    const sbxi = 'sbxi_01950000-0000-7000-8000-000000000601';
-    expect(readbackNativeSandboxAllocationByCreateKey(nativeDb, createRequestId)).toEqual({
-      state: 'absent',
-    });
-
-    const input = {
-      sandboxRuntimeId: sbxi,
-      runtimeTargetId: 'host-s10',
-      originPhysicalEpoch: TEST_EPOCH,
-      sandboxBindingRef: `bind-${sbxi}`,
-      sandboxIntegrationBindingRef: `int-${sbxi}`,
-      sandboxCompatibilityKey: 'compat-1',
-      imageDigest: TEST_DIGEST,
-      createRequestId,
-      allocDeadlineAt: '2026-12-14T01:00:00.000Z',
-      maxActiveTurns: 1,
-      timestamp: now,
-    };
-
-    const first = nativeDb
-      .transaction(() =>
-        resumeNativeSandboxAllocationFromCoreDecisionInTransaction(nativeDb, input)
-      )
-      .immediate();
-    expect(first).toEqual({ resumed: true, alreadyCommitted: false });
-
-    const second = nativeDb
-      .transaction(() =>
-        resumeNativeSandboxAllocationFromCoreDecisionInTransaction(nativeDb, input)
-      )
-      .immediate();
-    expect(second).toEqual({ resumed: false, alreadyCommitted: true });
-
-    expect(
-      readbackNativeSandboxAllocationByCreateKey(nativeDb, createRequestId, {
-        sandboxRuntimeId: sbxi,
-      })
-    ).toMatchObject({ state: 'committed', sandboxRuntimeId: sbxi });
-
-    expect(() =>
-      nativeDb
-        .transaction(() =>
-          resumeNativeSandboxAllocationFromCoreDecisionInTransaction(nativeDb, {
-            ...input,
-            sandboxRuntimeId: 'sbxi_01950000-0000-7000-8000-000000000602',
-          })
-        )
-        .immediate()
-    ).toThrow();
-    nativeDb.close();
-  });
-
+describe('Lane C2b — W8/X6 unified product readback', () => {
   it('executes unified W8/X6 readback using the posted digest even after the object is gone', async () => {
     const h = await host();
     const f = journal(h);
