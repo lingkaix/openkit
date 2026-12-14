@@ -48,6 +48,7 @@ import { resolveTargetPublicationBarrier } from '../storage/nanohost-transport-o
 import {
   currentAdmittedTestNanoHostStorage,
   mutateAdmittedTestNanoHost,
+  readAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
@@ -80,6 +81,7 @@ import {
 } from './execution-attempt-records.js';
 import {
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
+  encodeExecutionJournalValue,
   executionJournalProcessWitness,
   writeExecutionJournalIntent,
 } from './execution-journal.js';
@@ -895,6 +897,7 @@ async function openReceiverIdleDelete(
   coreDb.sqlite.transaction(() => {
     writeExecutionJournalIntent(coreDb, intent, executionJournalProcessWitness());
   })();
+  return intent;
 }
 
 it('RB04 WB3 no Native build success when the Core decision is missing entirely', async () => {
@@ -959,58 +962,43 @@ it('RB05 WB3 the right digest cannot bind a different prepared build input', asy
 });
 
 it('RB18 WB3 complete-handoff must match the pending build input as well as the output', async () => {
-  const f = await open();
-  const wire = journal(f).observePosts();
-  await pending(f);
-  await observe(
-    settlePreparedNanoHostImage(
+  let before: ReturnType<Fx['object']> | undefined;
+  let attempts = 0;
+  const f = await open(async (input): Promise<void> => {
+    attempts++;
+    if (attempts > 1) return;
+    before = f.object(objectId);
+    expect(before?.settlementMeta?.pendingNativeHandoff).toMatchObject({
+      originalKey: objectId,
+      resultDigest: imageDigest,
+    });
+    // At the real delivery boundary substitute only the prepared input.
+    await settlePreparedNanoHostImage(
       f.core,
       { state: 'ready', value: f.storage },
       {
-        target: target(f),
-        settlement: {
-          ...identity,
-          inputDigest: `sha256:${'f'.repeat(64)}`,
-          operation: 'image.build',
-          requestId: objectId,
-          outcome: { kind: 'success', imageDigest },
-        },
+        ...input,
+        settlement: { ...input.settlement, inputDigest: 'sha256:' + 'f'.repeat(64) },
       }
-    )
-  );
-  const [admission] = wire.posted(objectId);
-  expect(admission?.expectedTenure).toBeDefined();
-  const before = f.object(objectId);
-  const done = await observe(
-    publishCoreJournal(
-      f.core,
-      {
-        kind: 'complete-native-handoff-outbox',
-        outbox: {
-          targetId,
-          objectId,
-          handoffKind: 'image-prepared',
-          originalKey: objectId,
-          resultDigest: imageDigest,
-          observedAt: new Date().toISOString(),
-        },
-      },
-      {
-        expectedTenure: admission!.expectedTenure,
-        originalKey: {
-          kind: 'host-desired-object',
-          scope: targetId,
-          key: `complete-handoff:${objectId}:image-prepared`,
-        },
-      }
-    )
-  );
+    );
+    expect.fail('Native accepted a different prepared input');
+  });
+  const admitted = await build(f);
+  const status = success({ digest: imageDigest });
+  const done = await observe(f.sync(1, admitted.revision, status));
+  expect(attempts).toBe(1);
+  expect(before).toBeDefined();
   expect.soft(done.ok).toBe(false);
+  expect(f.receipt()).toBeNull();
   expect.soft(f.object(objectId)?.want).not.toBe('forget');
   expect(f.object(objectId)).toEqual(before);
-});
+  await f.sync(2, admitted.revision, status);
+  expect(attempts).toBeGreaterThan(1);
+  expect(f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
+  expect(f.object(objectId)?.want).toBe('forget');
+}, 15000);
 
-it('RB19 WB3 a refused external stop receipt cannot be completed by replaying the pending tuple', async () => {
+async function refusedStop() {
   const f = await host();
   const receiver = vi.fn(async () => false);
   const exchange = createNanoHostObjectExchange({
@@ -1028,7 +1016,7 @@ it('RB19 WB3 a refused external stop receipt cannot be completed by replaying th
   const deleteRequestId = 'a'.repeat(64);
   const attemptId = 'attempt_01950000-0000-7000-8000-000000000301';
   const spec = { ...makeSandboxSpec(sandbox, deleteRequestId), attemptId, leaseId: attemptId };
-  await openReceiverIdleDelete(f.core, targetId, spec);
+  const intent = await openReceiverIdleDelete(f.core, targetId, spec);
   const rev = await exchange.upsertDesiredObject(targetId, {
     kind: 'sandbox',
     id: sandbox,
@@ -1043,51 +1031,82 @@ it('RB19 WB3 a refused external stop receipt cannot be completed by replaying th
     observingPhysicalEpoch: physicalEpoch,
     writerObservation: {},
   };
-  await exchange.exchange(
-    f.connection,
+  const frame = (seq: number) =>
     Buffer.from(
       JSON.stringify({
-        ...JSON.parse(inventory().toString()),
+        ...JSON.parse(inventory(seq).toString()),
         appliedRevision: rev,
         objects: [{ kind: 'sandbox', id: sandbox, phase: 'absent', proof }],
       })
-    )
-  );
+    );
+  await exchange.exchange(f.connection, frame(1));
   expect(receiver).toHaveBeenCalledOnce();
+  expect(await receiver.mock.results[0]!.value).toBe(false);
   const before = f.object(sandbox);
-  const h = before?.settlementMeta?.pendingNativeHandoff as {
-    originalKey: string;
-    resultDigest: string;
-  };
-  expect(h).toMatchObject({ handoffKind: 'sandbox-runtime', originalKey: deleteRequestId });
-  const done = await observe(
-    publishCoreJournal(
-      f.core,
-      {
-        kind: 'complete-native-handoff-outbox',
-        outbox: {
-          targetId,
-          objectId: sandbox,
-          handoffKind: 'sandbox-runtime',
-          originalKey: h.originalKey,
-          resultDigest: h.resultDigest,
-          observedAt: new Date().toISOString(),
-        },
-      },
-      {
-        expectedTenure: journal(f, f.readiness.connectionId).admission(sandbox).options
-          .expectedTenure,
-        originalKey: {
-          kind: 'host-desired-object',
-          scope: targetId,
-          key: `complete-handoff:${sandbox}:sandbox-runtime`,
-        },
-      }
-    )
-  );
-  expect.soft(done.ok).toBe(false);
+  expect(before?.settlementMeta?.pendingNativeHandoff).toMatchObject({
+    handoffKind: 'sandbox-runtime',
+    originalKey: deleteRequestId,
+  });
+  const outbox = () =>
+    f.core.sqlite
+      .prepare(
+        "SELECT state,completed_at FROM host_native_handoff_outbox WHERE target_id=? AND object_id=? AND handoff_kind='sandbox-runtime' AND original_key=?"
+      )
+      .get(targetId, sandbox, deleteRequestId);
+  expect(outbox()).toEqual({ state: 'pending', completed_at: null });
+  return { f, intent, exchange, frame, before, outbox, receiver, deleteRequestId };
+}
+
+it('RB19 WB3 a refused external stop receipt cannot be completed by replaying the pending tuple', async () => {
+  const { f, exchange, frame, before, outbox, receiver } = await refusedStop();
+  await observe(exchange.exchange(f.connection, frame(1)));
   expect.soft(f.object(sandbox)?.settlementMeta?.completedNativeHandoff).toBeUndefined();
   expect(f.object(sandbox)).toEqual(before);
+  await observe(exchange.exchange(f.connection, frame(2)));
+  expect(receiver.mock.results.every((r) => r.type === 'return')).toBe(true);
+  expect(await Promise.all(receiver.mock.results.map((r) => r.value))).not.toContain(true);
+  expect(outbox()).toEqual({ state: 'pending', completed_at: null });
+  expect(f.object(sandbox)?.settlementMeta?.completedNativeHandoff).toBeUndefined();
+});
+
+it('a pending sandbox handoff without Native evidence or an open idle delete stays pending on Sync', async () => {
+  const { f, frame, intent, outbox, deleteRequestId } = await refusedStop();
+  // Mirror the Turn failure path, which ends the intent without a Native delete result.
+  await publishCoreJournal(f.core, {
+    kind: 'idle-settle',
+    intentJson: encodeExecutionJournalValue(intent),
+    state: 'failed',
+    processWitness: executionJournalProcessWitness(),
+  });
+  const stopped = () =>
+    readAdmittedTestNanoHost(f.core, (sqlite) =>
+      sqlite
+        .prepare(
+          "SELECT count(*) FROM sandbox_runtime_records WHERE sandbox_runtime_id=? AND lifecycle_state='stopped'"
+        )
+        .pluck()
+        .get(sandbox)
+    );
+  expect(stopped()).toBe(0);
+  const open = () =>
+    f.core.sqlite
+      .prepare(
+        "SELECT count(*) FROM control_execution_steps WHERE execution_id=? AND state='intent'"
+      )
+      .pluck()
+      .get('idle-cleanup:' + deleteRequestId);
+  expect(open()).toBe(0);
+  expect(outbox()).toEqual({ state: 'pending', completed_at: null });
+  // Another public receiver has the same Ready but no external receipt consumer.
+  const wire = observeEntries();
+  for (const seq of [2, 3]) {
+    await observe(f.exchange.exchange(f.connection, frame(seq)));
+    expect.soft(outbox()).toEqual({ state: 'pending', completed_at: null });
+    expect.soft(f.object(sandbox)?.settlementMeta?.completedNativeHandoff).toBeUndefined();
+  }
+  expect(stopped()).toBe(0);
+  expect(wire.events.some((e) => e.kind === 'post' && e.operation === 'core-journal')).toBe(true);
+  expect(open()).toBe(0);
 });
 
 it('RB20 WB3 a missing Sync option cannot erase the Native handoff for an admitted build', async () => {
