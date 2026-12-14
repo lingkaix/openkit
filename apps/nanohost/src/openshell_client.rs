@@ -8,7 +8,6 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
 use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
@@ -651,16 +650,19 @@ impl NanoHostOpenShellClient {
                     .port_u16()
                     .filter(|port| *port == 17670)
                     .ok_or_else(|| io::Error::other("Gateway connector port rejected"))?;
-                let worker = thread::spawn(move || {
-                    // SAFETY: this dedicated connector thread changes only its
-                    // own namespace and terminates after producing one socket.
-                    if unsafe { setns(namespace_descriptor.as_raw_fd(), CLONE_NEWNET) } != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    let stream = TcpStream::connect((host.as_str(), port))?;
-                    stream.set_nonblocking(true)?;
-                    Ok(stream)
-                });
+                let worker = crate::attempt_runtime::spawn_epoch_thread(
+                    "gateway-netns-connect",
+                    move || {
+                        // SAFETY: this dedicated connector thread changes only its
+                        // own namespace and terminates after producing one socket.
+                        if unsafe { setns(namespace_descriptor.as_raw_fd(), CLONE_NEWNET) } != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        let stream = TcpStream::connect((host.as_str(), port))?;
+                        stream.set_nonblocking(true)?;
+                        Ok(stream)
+                    },
+                )?;
                 let stream = worker
                     .join()
                     .map_err(|_| io::Error::other("Gateway connector thread panicked"))??;
@@ -1455,7 +1457,10 @@ impl NanoHostOpenShellClient {
             let projection = route_projection.clone();
             let route_sandbox_integration_binding_ref = sandbox_integration_binding_ref.clone();
             let route_sandbox_binding_ref = sandbox_binding_ref.clone();
-            let mut route_server = AbortOnDropJoin::new(tokio::spawn(async move {
+            let mut route_server = AbortOnDropJoin::new(
+                crate::attempt_runtime::spawn_epoch_standing_task(
+                    "sandbox-bridge-route-server",
+                    async move {
                 let admission_binding_ref = route_sandbox_integration_binding_ref.clone();
                 let result = serve_sandbox_http2(
                     &mut stream,
@@ -2048,7 +2053,9 @@ fn spawn_bootstrap_monitor<S>(
 where
     S: Stream<Item = Result<ExecSandboxEvent, tonic::Status>> + Unpin + Send + 'static,
 {
-    tokio::spawn(async move {
+    crate::attempt_runtime::spawn_epoch_standing_task(
+        "worker-bootstrap-monitor",
+        async move {
         let result = monitor_worker_bootstrap(events, marker_ready).await;
         let error_kind = result.as_ref().err().map(|fault| match fault {
             EpochFault::PartialStart => "partial-start",

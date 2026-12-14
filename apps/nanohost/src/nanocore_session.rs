@@ -2062,18 +2062,21 @@ where
         Ok(connection_generation)
     };
     let lost_inspection = inspection.clone();
-    let mut connection = tokio::spawn(async move {
-        let result = connection.await;
-        let _ = writeln!(
-            std::io::stderr().lock(),
-            "{}",
-            format_h2_driver_close(&result)
-        );
-        if let Some(inspection) = lost_inspection {
-            inspection.clear();
-        }
-        result
-    });
+    let mut connection = crate::attempt_runtime::spawn_epoch_standing_task(
+        "nanocore-h2-driver",
+        async move {
+            let result = connection.await;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "{}",
+                format_h2_driver_close(&result)
+            );
+            if let Some(inspection) = lost_inspection {
+                inspection.clear();
+            }
+            result
+        },
+    );
     tokio::pin!(exchange);
     let startup_timeout = async {
         if matches!(

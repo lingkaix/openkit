@@ -1382,7 +1382,7 @@ where
     if Instant::now() >= deadline {
         return Err("deadline exceeded");
     }
-    let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+    let bound = crate::exec_ctx::ExecDeadline::from_std_deadline(deadline);
     if let Some((flag, notify)) = cancel {
         let notified = notify.notified();
         tokio::pin!(notified);
@@ -1393,15 +1393,14 @@ where
         tokio::select! {
             biased;
             () = &mut notified => Err("cancelled"),
-            () = sleep => Err("deadline exceeded"),
+            _ = bound.wait_until_aborted() => Err("deadline exceeded"),
             value = fut => Ok(value),
         }
     } else {
-        tokio::select! {
-            biased;
-            () = sleep => Err("deadline exceeded"),
-            value = fut => Ok(value),
-        }
+        bound
+            .run_cancellable(fut)
+            .await
+            .map_err(|_| "deadline exceeded")
     }
 }
 
@@ -1850,7 +1849,11 @@ impl ImageExecutorHandle {
                 Ok(res) => res,
                 Err(abort) => {
                     let cleanup = staging.clone();
-                    let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(cleanup)).await;
+                    let _ = crate::attempt_runtime::spawn_epoch_blocking(
+                        "image-staging-cleanup",
+                        move || fs::remove_dir_all(cleanup),
+                    )
+                    .await;
                     return Err(map_pre_abort(abort));
                 }
             };
@@ -1866,15 +1869,18 @@ impl ImageExecutorHandle {
         let ctx_for_import = ctx.clone();
         let backend_contacted = Arc::new(AtomicBool::new(false));
         let contacted_for_import = Arc::clone(&backend_contacted);
-        let import_result = tokio::task::spawn_blocking(move || {
-            import_attempt_image_tracked_ctx(
-                &store,
-                &digest_for_import,
-                &backend,
-                &ctx_for_import,
-                &contacted_for_import,
-            )
-        })
+        let import_result = crate::attempt_runtime::spawn_epoch_blocking(
+            "image-acquire-import",
+            move || {
+                import_attempt_image_tracked_ctx(
+                    &store,
+                    &digest_for_import,
+                    &backend,
+                    &ctx_for_import,
+                    &contacted_for_import,
+                )
+            },
+        )
         .await;
         let contacted = backend_contacted.load(Ordering::SeqCst);
         let import_outcome = match import_result {
@@ -2498,7 +2504,7 @@ impl EpochMemberMonitor {
         let observed_inspection = inspection.clone();
         let member_failure_signal = MemberFailureSignal::new();
         let worker_signal = member_failure_signal.clone();
-        let worker = thread::spawn(move || {
+        let worker = crate::attempt_runtime::spawn_epoch_thread("epoch-supervisor", move || {
             let mut children = OwnedEpochChildren {
                 children,
                 private_namespaces,
@@ -2513,7 +2519,8 @@ impl EpochMemberMonitor {
                 fence_initiated(&mut children.children, &fault, &fence_started_path);
                 let _ = failure_tx.send(fault);
             }
-        });
+        })
+        .expect("spawn epoch-supervisor thread");
         Self {
             mount_namespace,
             fence,
@@ -2753,7 +2760,8 @@ async fn await_gateway_health(
     startup_deadline: tokio::time::Instant,
     health: impl std::future::Future<Output = Result<(), EpochFault>>,
 ) -> Result<(), EpochFault> {
-    tokio::time::timeout_at(startup_deadline, health)
+    crate::exec_ctx::ExecDeadline::from_std_deadline(startup_deadline.into_std())
+        .run_cancellable(health)
         .await
         .unwrap_or(Err(EpochFault::PartialStart))
 }
@@ -2812,7 +2820,8 @@ async fn observe_sandbox_before_stop(
     let now = tokio::time::Instant::now();
     if now < operation_deadline {
         let collection_deadline = operation_deadline.min(now + Duration::from_secs(1));
-        tokio::time::timeout_at(collection_deadline, observation)
+        crate::exec_ctx::ExecDeadline::from_std_deadline(collection_deadline.into_std())
+            .run_cancellable(observation)
             .await
             .ok()
             .flatten()
@@ -3238,7 +3247,7 @@ impl EpochCoordinator {
         let known = input.known;
         let projection = input.projection;
         let persistent_volumes = input.persistent_volumes;
-        let computed = tokio::task::spawn_blocking(move || {
+        let computed = crate::attempt_runtime::spawn_epoch_blocking("readiness-probe", move || {
             let (root, mounted) = projection
                 .readiness_mounts()
                 .map_err(|reason| (reason, Vec::new()))?;
@@ -4554,7 +4563,9 @@ impl EpochCoordinator {
         self.fixture_stop_cgroup_root = Some(cgroups);
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = Arc::clone(&reads);
-        self.fixture_stop_daemon = Some(tokio::spawn(async move {
+        self.fixture_stop_daemon = Some(crate::attempt_runtime::spawn_epoch_standing_task(
+            "fixture-stop-daemon",
+            async move {
             while let Ok((socket, _)) = daemon.accept().await {
                 let service =
                     hyper::service::service_fn(|request: http::Request<hyper::body::Incoming>| {
@@ -4828,8 +4839,10 @@ impl EpochCoordinator {
         if !self.static_provider_bindings.is_empty() {
             let result = tokio::task::block_in_place(|| {
                 self.runtime.block_on(async {
-                    tokio::time::timeout(
-                        Duration::from_secs(90),
+                    crate::exec_ctx::ExecDeadline::from_std_deadline(
+                        Instant::now() + Duration::from_secs(90),
+                    )
+                    .run_cancellable(
                         self.client
                             .remove_static_providers(&self.static_provider_bindings),
                     )
@@ -9247,7 +9260,7 @@ fn wait_for_slirp_ready(
     if ready_reader.read_exact(&mut signal).is_err() || !matches!(child.try_wait(), Ok(None)) {
         return false;
     }
-    thread::spawn(move || {
+    crate::attempt_runtime::spawn_epoch_thread("netns-tap0-probe", move || {
         // SAFETY: the dedicated probe thread changes only its own network
         // namespace and exits immediately after the bounded local inspection.
         if unsafe { setns_network(namespace_descriptor.as_raw_fd()) } != 0 {
@@ -9261,7 +9274,8 @@ fn wait_for_slirp_ready(
         let tap_present = unsafe { libc::if_nametoindex(c"tap0".as_ptr()) } != 0;
         tap_present && route_read && has_up_tap0_default_route(&route)
     })
-    .join()
+    .ok()
+    .and_then(|handle| handle.join().ok())
     .unwrap_or(false)
 }
 

@@ -117,7 +117,8 @@ pub(crate) async fn observe_from_sources(
     cgroup_root: &std::path::Path,
 ) -> Option<serde_json::Value> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
-    tokio::time::timeout_at(deadline, async {
+    let bound = crate::exec_ctx::ExecDeadline::from_std_deadline(deadline.into_std());
+    bound.run_cancellable(async {
         let id = exact_container_id(docker_binary, socket, sandbox_id, sandbox_name).await?;
         let id = id.as_str();
         // Project no environment, logs, arbitrary labels or State.Error into private stdout.
@@ -201,13 +202,19 @@ pub(crate) async fn observe_credential_mounts(
     sandbox_name: &str,
 ) -> Option<serde_json::Value> {
     let binary = std::path::Path::new("/usr/bin/docker");
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    crate::exec_ctx::ExecDeadline::from_std_deadline(
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+    )
+    .run_cancellable(async {
         let id = exact_container_id(binary, socket, sandbox_id, sandbox_name).await?;
         let raw = docker_metadata(binary, socket, &["container", "inspect", "--format",
             r#"[{"Id":{{json .Id}},"Mounts":{{json .Mounts}},"Config":{"Labels":{"openshell.ai/managed-by":{{json (index .Config.Labels "openshell.ai/managed-by")}},"openshell.ai/sandbox-namespace":{{json (index .Config.Labels "openshell.ai/sandbox-namespace")}},"openshell.ai/sandbox-id":{{json (index .Config.Labels "openshell.ai/sandbox-id")}},"openshell.ai/sandbox-name":{{json (index .Config.Labels "openshell.ai/sandbox-name")}}}}}]"#, &id]).await?;
         let row = exact_container(&raw, &id, sandbox_id, sandbox_name)?;
         row.get("Mounts").cloned()
-    }).await.ok().flatten()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Runs only bounded metadata commands; dropping any wait kills the owned child.

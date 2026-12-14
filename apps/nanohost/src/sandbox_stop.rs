@@ -404,7 +404,8 @@ async fn inspect_container(
 pub(crate) async fn observe_readiness_containers(
     socket: &Path,
 ) -> Result<Vec<ReadinessContainer>, &'static str> {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    crate::exec_ctx::ExecDeadline::from_std_deadline(Instant::now() + Duration::from_secs(20))
+        .run_cancellable(async {
         let client = daemon_client(socket)?;
         let listed = daemon_inventory(&client).await?;
         let mut census = Vec::with_capacity(listed.len());
@@ -606,6 +607,7 @@ impl StopContainers {
         Ok(found)
     }
 
+    // L4-DELETE: superseded by `freeze_with_ctx(&ExecCtx)`
     /// Freezes every extant original group and observes frozen state before source withdrawal,
     /// checking `ExecutionContext` before writing any cgroup control file and during wait (C7, A3).
     pub(crate) fn freeze_before(
@@ -625,6 +627,7 @@ impl StopContainers {
         Ok(())
     }
 
+    // L4-DELETE: superseded by `kill_join_with_ctx(&ExecCtx)`
     /// Joins the original tasks and clears the freezer, checking `ExecutionContext` before each control write (C7, A3).
     pub(crate) fn kill_join_before(
         &self,
@@ -650,6 +653,60 @@ impl StopContainers {
                         .map_err(|_| "Sandbox cgroup unfreeze aborted before control write")?;
                     write_control(group, &self.cgroup_root, "cgroup.freeze", b"0")?;
                     wait_state_cancellable(
+                        group,
+                        &self.cgroup_root,
+                        ctx,
+                        |(populated, frozen)| !populated && !frozen,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Freezes every extant original group and observes frozen state before source withdrawal,
+    /// checking `ExecCtx` before each cgroup control write and during wait (D5, A3).
+    #[allow(dead_code)]
+    pub(crate) fn freeze_with_ctx(&self, ctx: &crate::exec_ctx::ExecCtx) -> Result<(), &'static str> {
+        for group in &self.groups {
+            ctx.check()
+                .map_err(|_| "Sandbox cgroup freeze aborted before control write")?;
+            if cgroup_state(group, &self.cgroup_root)?.is_some() {
+                ctx.check()
+                    .map_err(|_| "Sandbox cgroup freeze aborted before control write")?;
+                write_control(group, &self.cgroup_root, "cgroup.freeze", b"1")?;
+                wait_state_with_ctx(group, &self.cgroup_root, ctx, |(_, frozen)| frozen)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Joins the original tasks and clears the freezer, checking `ExecCtx` before each control write (D5, A3).
+    #[allow(dead_code)]
+    pub(crate) fn kill_join_with_ctx(
+        &self,
+        ctx: &crate::exec_ctx::ExecCtx,
+    ) -> Result<(), &'static str> {
+        for group in &self.groups {
+            ctx.check()
+                .map_err(|_| "Sandbox cgroup kill aborted before control write")?;
+            if let Some((populated, frozen)) = cgroup_state(group, &self.cgroup_root)? {
+                if populated && !frozen {
+                    return Err("Sandbox cgroup is no longer frozen");
+                }
+                if populated {
+                    ctx.check()
+                        .map_err(|_| "Sandbox cgroup kill aborted before control write")?;
+                    write_control(group, &self.cgroup_root, "cgroup.kill", b"1")?;
+                    wait_state_with_ctx(group, &self.cgroup_root, ctx, |(populated, _)| {
+                        !populated
+                    })?;
+                }
+                if cgroup_state(group, &self.cgroup_root)?.is_some() {
+                    ctx.check()
+                        .map_err(|_| "Sandbox cgroup unfreeze aborted before control write")?;
+                    write_control(group, &self.cgroup_root, "cgroup.freeze", b"0")?;
+                    wait_state_with_ctx(
                         group,
                         &self.cgroup_root,
                         ctx,
@@ -703,7 +760,25 @@ impl StopContainers {
         &self,
         deadline: Instant,
     ) -> Result<(), Cow<'static, str>> {
-        let live = tokio::time::timeout_at(deadline.into(), self.inventory())
+        let bound = crate::exec_ctx::ExecDeadline::from_std_deadline(deadline);
+        self.remove_and_prove_bound(&bound).await
+    }
+
+    /// Removes exact stopped daemon records and proves absence under an attempt `ExecCtx`.
+    #[allow(dead_code)]
+    pub(crate) async fn remove_and_prove_with_ctx(
+        &self,
+        ctx: &crate::exec_ctx::ExecCtx,
+    ) -> Result<(), Cow<'static, str>> {
+        self.remove_and_prove_bound(ctx.as_deadline()).await
+    }
+
+    async fn remove_and_prove_bound(
+        &self,
+        deadline: &crate::exec_ctx::ExecDeadline,
+    ) -> Result<(), Cow<'static, str>> {
+        let live = deadline
+            .run_cancellable(self.inventory())
             .await
             .map_err(|_| "Sandbox Docker census exceeded the original Stop allowance")??;
         if !live.is_subset(&self.ids) {
@@ -736,7 +811,8 @@ impl StopContainers {
                 .into());
             }
         }
-        tokio::time::timeout_at(deadline.into(), self.prove_absent())
+        deadline
+            .run_cancellable(self.prove_absent())
             .await
             .map_err(|_| "Sandbox Docker absence proof exceeded the original Stop allowance")?
             .map_err(Cow::from)
@@ -746,18 +822,18 @@ impl StopContainers {
     async fn remove_record(
         &self,
         id: &str,
-        deadline: Instant,
+        deadline: &crate::exec_ctx::ExecDeadline,
     ) -> Result<http::StatusCode, Cow<'static, str>> {
         const DELETION_EXPIRED: &str = "Sandbox Docker removal unproved: DELETE exceeded the original Stop allowance; retry the original Sandbox Stop";
-        if Instant::now() >= deadline {
+        if deadline.check().is_err() {
             return Err(DELETION_EXPIRED.into());
         }
-        tokio::time::timeout_at(
-            deadline.into(),
-            self.client
-                .delete(format!("http://localhost/containers/{id}?force=false"))
-                .send(),
-        )
+        deadline
+            .run_cancellable(
+                self.client
+                    .delete(format!("http://localhost/containers/{id}?force=false"))
+                    .send(),
+            )
             .await
             .map_err(|_| DELETION_EXPIRED)?
             .map(|response| response.status())
@@ -775,19 +851,24 @@ impl StopContainers {
     async fn observe_exit_after_conflict(
         &self,
         id: &str,
-        deadline: Instant,
+        deadline: &crate::exec_ctx::ExecDeadline,
     ) -> Result<bool, &'static str> {
-        tokio::time::timeout_at(deadline.into(), async {
-            loop {
-                match self.inspect(id).await? {
-                    None => return Ok(false),
-                    Some(state) if state.inactive() => return Ok(true),
-                    Some(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        deadline
+            .run_cancellable(async {
+                loop {
+                    match self.inspect(id).await? {
+                        None => return Ok(false),
+                        Some(state) if state.inactive() => return Ok(true),
+                        Some(_) => {
+                            if deadline.sleep_bounded(Duration::from_millis(100)).await.is_err() {
+                                return Err("exact Docker exit not observed by the original Stop allowance");
+                            }
+                        }
+                    }
                 }
-            }
-        })
-        .await
-        .map_err(|_| "exact Docker exit not observed by the original Stop allowance")?
+            })
+            .await
+            .map_err(|_| "exact Docker exit not observed by the original Stop allowance")?
     }
 
     /// Rechecks independently observable facts without mutating a stopped or foreign resident.
@@ -927,6 +1008,7 @@ fn write_control(group: &Path, root: &Path, name: &str, value: &[u8]) -> Result<
     })
 }
 
+// L4-DELETE: superseded by `wait_state_with_ctx`
 fn wait_state_cancellable(
     group: &Path,
     root: &Path,
@@ -938,6 +1020,27 @@ fn wait_state_cancellable(
             return Ok(());
         }
         ctx.check_gate()
+            .map_err(|_| "Sandbox cgroup transition aborted before completion")?;
+        let wait = Duration::from_millis(20).min(ctx.remaining());
+        if wait.is_zero() {
+            return Err("Sandbox cgroup transition unproved at deadline");
+        }
+        std::thread::sleep(wait);
+    }
+}
+
+#[allow(dead_code)]
+fn wait_state_with_ctx(
+    group: &Path,
+    root: &Path,
+    ctx: &crate::exec_ctx::ExecCtx,
+    predicate: impl Fn((bool, bool)) -> bool,
+) -> Result<(), &'static str> {
+    loop {
+        if cgroup_state(group, root)?.is_none_or(&predicate) {
+            return Ok(());
+        }
+        ctx.check()
             .map_err(|_| "Sandbox cgroup transition aborted before completion")?;
         let wait = Duration::from_millis(20).min(ctx.remaining());
         if wait.is_zero() {

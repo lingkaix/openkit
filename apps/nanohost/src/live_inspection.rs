@@ -368,7 +368,9 @@ impl InspectionServer {
         let listener =
             UnixListener::from_std(listener).map_err(|_| Failure::MeasurementUnavailable)?;
         let observed = Arc::clone(&state);
-        let task = tokio::spawn(async move {
+        let task = crate::attempt_runtime::spawn_epoch_standing_task(
+            "live-inspection-server",
+            async move {
             let slots = Arc::new(Semaphore::new(4));
             let mut exchanges = JoinSet::new();
             loop {
@@ -379,9 +381,12 @@ impl InspectionServer {
                         let sources = sources.clone();
                         let slots = Arc::clone(&slots);
                         exchanges.spawn(async move {
-                            let deadline = tokio::time::Instant::now() + SERVER_LIMIT;
-                            let _ = tokio::time::timeout_at(deadline,
-                                exchange(stream, state, sources, slots, uid, deadline.into_std())).await;
+                            let deadline = Instant::now() + SERVER_LIMIT;
+                            let _ = crate::exec_ctx::ExecDeadline::from_std_deadline(deadline)
+                                .run_cancellable(
+                                    exchange(stream, state, sources, slots, uid, deadline),
+                                )
+                                .await;
                         });
                     }
                     _ = exchanges.join_next(), if !exchanges.is_empty() => {}
@@ -447,7 +452,7 @@ async fn exchange(
     };
     let producer = Arc::clone(&state);
     let requested = nonce.clone();
-    let measured = tokio::task::spawn_blocking(move || {
+    let measured = crate::attempt_runtime::spawn_epoch_blocking("live-inspection-measure", move || {
         let _occupied = slot;
         measure(&producer, &sources, &requested, deadline)
     })
@@ -1266,12 +1271,10 @@ pub(crate) fn cli() -> Result<(), Failure> {
         .build()
         .map_err(|_| Failure::MeasurementUnavailable)?;
     let result = runtime.block_on(async {
-        tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline),
-            inspect_at(&nonce, ENTRY, 0),
-        )
-        .await
-        .map_err(|_| Failure::MeasurementUnavailable)?
+        crate::exec_ctx::ExecDeadline::from_std_deadline(deadline)
+            .run_cancellable(inspect_at(&nonce, ENTRY, 0))
+            .await
+            .map_err(|_| Failure::MeasurementUnavailable)?
     });
     output_before(
         &result.unwrap_or_else(|failure| failure.envelope(&nonce)),

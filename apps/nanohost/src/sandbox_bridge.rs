@@ -444,10 +444,13 @@ where
             continue;
         };
         let handler = handler.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            handler(family, request, respond).await;
-        });
+        let _ = crate::attempt_runtime::spawn_epoch_standing_task(
+            "sandbox-bridge-stream",
+            async move {
+                let _permit = permit;
+                handler(family, request, respond).await;
+            },
+        );
     }
     Ok(())
 }
