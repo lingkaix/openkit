@@ -15,14 +15,14 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::attempt_runtime::{AttemptHandle, AttemptWorkResult};
-use crate::exec_ctx::{ExecAbortReason, ExecCtx};
-use crate::guarded_mutation::{DispositionKind, GuardedMutation, IssueResult, ValidateDecision};
-use crate::host_control::{
+use crate::exec_core::{AttemptHandle, AttemptWorkResult};
+use crate::exec_core::{ExecAbortReason, ExecCtx};
+use crate::exec_core::{DispositionKind, GuardedMutation, IssueResult, ValidateDecision};
+use crate::exec_core::{
     AttemptGrant, AttemptKey, AttemptLoans, AttemptResidue, AttemptReturns, PublicationDecision,
     PublicationProposal, SandboxFacts,
 };
-use crate::host_kernel::ExecutorOutcome;
+use crate::exec_core::ExecutorOutcome;
 use crate::nanocore_session::RawImportEntry;
 use crate::object_contract::{
     FailureResidue, HostTransferExportPresence, HostTransferExportPurpose, HostTransferObjectSpec,
@@ -38,7 +38,10 @@ use crate::sandbox_bridge::{
     EffectCarriage, FILE_EFFECT_MAX_BYTES, FileEffectKind, FileEffectPresence, FileEffectRequest,
     ImportEntry, RetainedExportResult, read_import_staging, stage_export,
 };
-use crate::staging::{RevocableView, SealedSecret, SecretBuf, StagedTempDir, scrub_slice};
+use crate::exec_core::{
+    MaterialRevocationScope, MaterialUnit, RevocableView, SealedSecret, SecretBuf, StagedTempDir,
+    scrub_slice,
+};
 
 /// All import/export buffers use this bound independently of total file length.
 pub const CHUNK_BYTES: usize = 65_536;
@@ -220,26 +223,6 @@ impl FileStage {
             digest,
             revoked: Arc::new(AtomicBool::new(false)),
         })
-    }
-
-    /// Verifies an unsealed anonymous memory stage and binds synchronous wipe+truncate revocation
-    /// to `ctx` immediately upon receipt so withdrawal wipes received material before publication (R9 / B5).
-    pub(crate) fn complete_unsealed_with_ctx(
-        self,
-        ctx: &ExecCtx,
-        expected: Option<(u64, &str)>,
-    ) -> io::Result<VerifiedFile> {
-        let verified = self.complete_unsealed(expected)?;
-        if verified.stage.directory.is_none() {
-            let mut file_for_wipe = verified.stage.file.try_clone()?;
-            let length = verified.stage.length;
-            let revoked = Arc::clone(&verified.revoked);
-            ctx.register_on_cancel(move || {
-                revoked.store(true, Ordering::SeqCst);
-                scrub_and_truncate_memfd(&mut file_for_wipe, length);
-            });
-        }
-        Ok(verified)
     }
 }
 
@@ -480,7 +463,7 @@ pub(crate) enum TransferExecError {
     BackendFailed,
 }
 
-/// Owner-loop D7 publication bridge for `transfer.import` static provider material (Ruling 3).
+/// Owner-loop D7 publication bridge for `transfer.import` static provider material (U4).
 #[allow(dead_code)]
 pub(crate) trait ProviderPublisher: Send + Sync {
     fn publish<'a>(
@@ -488,15 +471,6 @@ pub(crate) trait ProviderPublisher: Send + Sync {
         key: AttemptKey,
         proposal: PublicationProposal,
     ) -> Pin<Box<dyn Future<Output = PublicationDecision> + Send + 'a>>;
-
-    /// H-P4 / H-P5: fences and invalidates the physical Epoch on unproved shared backend write.
-    fn invalidate_epoch(&self, _reason: String) {}
-}
-
-/// Owner-side secret registration hook binding a worker's `SecretBuf` under `grant.key` (D8 / Ruling 3).
-#[allow(dead_code)]
-pub(crate) trait SecretRegistrar: Send + Sync {
-    fn register_secret(&self, key: AttemptKey, buf: SecretBuf) -> RevocableView;
 }
 
 /// Async transport hook fetching `transfer.import` bytes bounded by `ExecCtx`.
@@ -838,15 +812,13 @@ impl SandboxTransferClient for OpenShellTransferClient {
     }
 }
 
-/// Cloneable dependency bundle for `transfer.import` attempt workers (D2).
+/// Cloneable dependency bundle for `transfer.import` attempt workers (U4 / U7).
 #[allow(dead_code)]
 #[derive(Clone)]
 pub(crate) struct TransferImportWorkerDeps {
     pub sandbox_client: Arc<dyn SandboxTransferClient>,
     pub fetcher: Option<Arc<dyn TransferImportFetcher>>,
     pub provider_publisher: Option<Arc<dyn ProviderPublisher>>,
-    pub secret_registrar: Option<Arc<dyn SecretRegistrar>>,
-    pub prior_static_providers: Vec<StaticProviderBinding>,
     pub file_staging_root: PathBuf,
 }
 
@@ -912,32 +884,47 @@ fn transfer_abort_result(
 }
 
 #[allow(dead_code)]
-fn register_or_local_secret(
-    registrar: &Option<Arc<dyn SecretRegistrar>>,
-    key: &AttemptKey,
-    buf: SecretBuf,
-) -> (Option<SecretBuf>, RevocableView) {
-    if let Some(registrar) = registrar {
-        (None, registrar.register_secret(key.clone(), buf))
-    } else {
-        let view = buf.revocable_view();
-        (Some(buf), view)
-    }
-}
-
-#[allow(dead_code)]
-fn read_verified_file_into_secret(file: &VerifiedFile, max_len: u64) -> Result<SecretBuf, &'static str> {
+fn read_verified_file_into_secret(
+    file: &VerifiedFile,
+    max_len: u64,
+    scope: MaterialRevocationScope,
+) -> Result<SecretBuf, &'static str> {
     if file.length() == 0 || file.length() > max_len {
         return Err("reference.import carriage length invalid");
     }
-    let expected_len = usize::try_from(file.length()).map_err(|_| "reference.import carriage invalid")?;
+    let expected_len =
+        usize::try_from(file.length()).map_err(|_| "reference.import carriage invalid")?;
+    // U7: allocate lock-free revocable MaterialUnit BEFORE reading the first byte.
+    let unit = MaterialUnit::new(scope, expected_len, "transfer-import-conversion");
     let mut reader = file.reader().map_err(|_| "reference.import sealed body invalid")?;
-    let mut raw = vec![0_u8; expected_len];
-    if reader.read_exact(&mut raw).is_err() {
-        scrub_slice(&mut raw);
-        return Err("reference.import body incomplete");
+    let mut chunk = [0_u8; CHUNK_BYTES];
+    let mut read_total = 0usize;
+    while read_total < expected_len {
+        let want = (expected_len - read_total).min(chunk.len());
+        match reader.read(&mut chunk[..want]) {
+            Ok(0) => {
+                scrub_slice(&mut chunk);
+                unit.scrub_now();
+                return Err("reference.import body incomplete");
+            }
+            Ok(n) => {
+                let write_res = unit.write_chunk(&chunk[..n]);
+                scrub_slice(&mut chunk[..n]);
+                if write_res.is_err() {
+                    unit.scrub_now();
+                    return Err("reference.import secret revoked");
+                }
+                read_total += n;
+            }
+            Err(_) => {
+                scrub_slice(&mut chunk);
+                unit.scrub_now();
+                return Err("reference.import body incomplete");
+            }
+        }
     }
-    Ok(SecretBuf::new(raw))
+    unit.into_secret_buf()
+        .map_err(|_| "reference.import secret revoked")
 }
 
 /// Attempt worker for `transfer.import` (static provider, runtime-credential, regular file/dir)
@@ -1213,23 +1200,53 @@ pub(crate) async fn run_transfer_import_attempt(
             };
             req.validate()
                 .map_err(|_| "reference.import Provider address invalid")?;
+            let byte_length = file.length();
+            let expected_len =
+                usize::try_from(byte_length).map_err(|_| "reference.import Provider carriage invalid")?;
+            let unit = MaterialUnit::new(
+                grant.material_scope.clone(),
+                expected_len,
+                "provider-import-conversion",
+            );
             let mut source = read_import_staging(file, &req)
                 .map_err(|_| "reference.import Provider sealed body invalid")?;
-            let mut bytes = vec![0_u8; file.length() as usize];
-            if source.read_exact(&mut bytes).is_err() {
-                scrub_slice(&mut bytes);
-                return Err("reference.import Provider body incomplete");
-            }
-            let text = match String::from_utf8(bytes) {
-                Ok(text) => text,
-                Err(err) => {
-                    let mut raw = err.into_bytes();
-                    scrub_slice(&mut raw);
-                    return Err("reference.import Provider material encoding invalid");
+            let mut chunk = [0_u8; CHUNK_BYTES];
+            let mut read_total = 0usize;
+            while read_total < expected_len {
+                let want = (expected_len - read_total).min(chunk.len());
+                match source.read(&mut chunk[..want]) {
+                    Ok(0) => {
+                        scrub_slice(&mut chunk);
+                        unit.scrub_now();
+                        return Err("reference.import Provider body incomplete");
+                    }
+                    Ok(n) => {
+                        let write_res = unit.write_chunk(&chunk[..n]);
+                        scrub_slice(&mut chunk[..n]);
+                        if write_res.is_err() {
+                            unit.scrub_now();
+                            return Err("reference.import Provider secret revoked");
+                        }
+                        read_total += n;
+                    }
+                    Err(_) => {
+                        scrub_slice(&mut chunk);
+                        unit.scrub_now();
+                        return Err("reference.import Provider body incomplete");
+                    }
                 }
-            };
-            let byte_length = file.length();
-            Ok((binding, SecretBuf::from_string(text), byte_length))
+            }
+            let secret_buf = unit
+                .into_secret_buf()
+                .map_err(|_| "reference.import Provider secret revoked")?;
+            let valid_utf8 = secret_buf
+                .with_unsealed_bytes(|b| std::str::from_utf8(b).is_ok())
+                .map_err(|_| "reference.import Provider secret revoked")?;
+            if !valid_utf8 {
+                secret_buf.scrub_now();
+                return Err("reference.import Provider material encoding invalid");
+            }
+            Ok((binding, secret_buf, byte_length))
         })();
         scrub_json_value(&mut metadata);
         drop(file_data.entry);
@@ -1243,11 +1260,10 @@ pub(crate) async fn run_transfer_import_attempt(
                 }
             }
             Ok((binding, secret_buf, byte_length)) => {
-                let (_owned_guard, secret_view) =
-                    register_or_local_secret(&deps.secret_registrar, &grant.key, secret_buf);
+                let secret_view = secret_buf.revocable_view();
                 if let Some(publisher) = deps.provider_publisher.clone() {
                     let sandbox_client = Arc::clone(&deps.sandbox_client);
-                    let prior = deps.prior_static_providers.clone();
+                    let prior = loans.static_provider_bindings.clone();
                     let sandbox_id_for_pub = facts.sandbox_id.clone();
                     let key_for_pub = grant.key.clone();
                     let started_flag = Arc::clone(&started);
@@ -1257,19 +1273,8 @@ pub(crate) async fn run_transfer_import_attempt(
                     let view_for_issue = secret_view.clone();
 
                     let view_for_validate = secret_view.clone();
-                    let publisher_for_fault = Arc::clone(&publisher);
-                    let disposition = GuardedMutation::guarded_async::<
-                        crate::receipt_store::SharedReceiptStore,
-                        _,
-                        _,
-                        _,
-                        _,
-                        _,
-                        _,
-                    >(
+                    let disposition = GuardedMutation::guarded_without_receipt(
                         &grant.ctx,
-                        None,
-                        None,
                         move |_ctx| async move {
                             // Verify the attempt's registered secret has not been revoked/wiped.
                             match view_for_validate.with_unsealed_bytes(|b| std::str::from_utf8(b).is_ok()) {
@@ -1410,9 +1415,8 @@ pub(crate) async fn run_transfer_import_attempt(
                             ImportWorkOutcome::PreContactFailed("reference.import Provider refused")
                         }
                         DispositionKind::EpochFault { reason } => {
-                            // R7 / B3: close the single shared Epoch permit FIRST, then notify owner.
+                            // U6: single EpochOwner::close closes permits, revokes material, and wakes monitor directly.
                             grant.ctx.invalidate_epoch(reason.clone());
-                            publisher_for_fault.invalidate_epoch(reason.clone());
                             ImportWorkOutcome::EpochFault(reason)
                         }
                         DispositionKind::PendingRecovery { .. }
@@ -1440,12 +1444,13 @@ pub(crate) async fn run_transfer_import_attempt(
             } => {
                 let digest = file.digest().to_string();
                 let len = file.length();
-                read_verified_file_into_secret(file, FILE_BYTES).and_then(|deliver_buf| {
-                    let verify_buf = deliver_buf
-                        .try_duplicate_revocable()
-                        .map_err(|_| "reference.import secret revoked")?;
-                    Ok((deliver_buf, verify_buf, digest, len))
-                })
+                read_verified_file_into_secret(file, FILE_BYTES, grant.material_scope.clone())
+                    .and_then(|deliver_buf| {
+                        let verify_buf = deliver_buf
+                            .try_duplicate_revocable()
+                            .map_err(|_| "reference.import secret revoked")?;
+                        Ok((deliver_buf, verify_buf, digest, len))
+                    })
             }
             _ => Err("reference.import credential carriage invalid"),
         };
@@ -1460,10 +1465,10 @@ pub(crate) async fn run_transfer_import_attempt(
                 }
             }
             Ok((deliver_buf, verify_buf, expected_digest, byte_length)) => {
-                let (_d_guard, deliver_view) =
-                    register_or_local_secret(&deps.secret_registrar, &grant.key, deliver_buf);
-                let (_v_guard, verify_view) =
-                    register_or_local_secret(&deps.secret_registrar, &grant.key, verify_buf);
+                #[cfg(test)]
+                crate::exec_core::test_points::hit_material_conversion_output_async().await;
+                let deliver_view = deliver_buf.revocable_view();
+                let verify_view = verify_buf.revocable_view();
                 if let Some(mut carrier) = loans.carrier.take() {
                     if let Err(abort) = grant.ctx.check() {
                         loans.carrier = Some(carrier);
@@ -1745,18 +1750,8 @@ pub(crate) async fn run_transfer_import_attempt(
             let entry = file_data.entry;
             let inc_id = facts.incarnation_id.clone();
             let sandbox_name = sandbox.name.clone();
-            let disposition = GuardedMutation::guarded_async::<
-                crate::receipt_store::SharedReceiptStore,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-            >(
+            let disposition = GuardedMutation::guarded_without_receipt(
                 &grant.ctx,
-                None,
-                None,
                 |_ctx| async { ValidateDecision::Proceed(()) },
                 move |ctx, ()| {
                     let ctx = ctx.clone();
@@ -1776,7 +1771,7 @@ pub(crate) async fn run_transfer_import_attempt(
                                 // R6 / B2: proved local refusal before any helper RPC left the Host.
                                 IssueResult::ProvedPreDispatchFailure {
                                     cause: "local_import_staging_refused".to_owned(),
-                                    storage_evidence: crate::receipt_store::StorageEvidence::NotTouched,
+                                    storage_evidence: crate::exec_core::StorageEvidence::NotTouched,
                                     outcome_digest: String::new(),
                                 }
                             }

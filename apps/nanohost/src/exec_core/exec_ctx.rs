@@ -10,12 +10,12 @@ use std::future::Future;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
-use crate::host_control::AttemptId;
+use super::host_control::AttemptId;
 
 /// Monotonic clock source bound into `HostControl`, `ExecCtx`, and the witness harness.
 pub(crate) trait Clock: Send + Sync {
@@ -212,17 +212,6 @@ pub(crate) fn command_pgid(program: impl AsRef<OsStr>) -> Command {
     cmd
 }
 
-tokio::task_local! {
-    /// Active attempt `ExecCtx` scoped by `AttemptRuntime::spawn` so internal observation helpers
-    /// always spawn managed child process groups through `ExecCtx::spawn_pgid` (R5).
-    pub(crate) static CURRENT_ATTEMPT_CTX: ExecCtx;
-}
-
-/// Returns the active attempt's `ExecCtx` when executing inside `AttemptRuntime::spawn`.
-pub(crate) fn current_attempt_ctx() -> Option<ExecCtx> {
-    CURRENT_ATTEMPT_CTX.try_with(Clone::clone).ok()
-}
-
 /// Sleeps a blocking caller for a bounded poll step via `exec_ctx` (SC3).
 pub(crate) fn sleep_blocking_step(step: Duration) {
     std::thread::sleep(step);
@@ -236,7 +225,7 @@ pub(crate) async fn sleep_async_step(step: Duration) {
 /// Unconditionally SIGKILLs `-pgid`, reaps any direct children in the group, and waits
 /// until `kill(-pgid, 0)` returns `ESRCH` (H-P3). Returns `true` iff the entire process
 /// group is proved empty; `false` if emptiness could not be proved within the bounded wait.
-pub(crate) fn reap_process_group_until_empty(pgid: libc::pid_t) -> bool {
+pub(super) fn reap_process_group_until_empty(pgid: libc::pid_t) -> bool {
     if pgid <= 1 {
         return true;
     }
@@ -295,16 +284,157 @@ impl RegisteredPid {
     }
 }
 
-#[derive(Default)]
 struct EpochCancelInner {
     invalidated: AtomicBool,
-    reason: Mutex<Option<String>>,
+    /// Shared lock-free Epoch material revocation flag (U6 / U7): set BEFORE notifying waiters.
+    material_revoked: Arc<AtomicBool>,
+    /// First latched cause of Epoch close (U6).
+    first_cause: OnceLock<String>,
     /// Weak/strong child attempt cancel handles notified immediately on Epoch invalidation.
     children: Mutex<Vec<AttemptCancelHandle>>,
+    /// Direct monitor wake hook installed by `EpochCoordinator` so `close(reason)` wakes the
+    /// monitor without forwarding through any owner message queue (U6).
+    monitor_wake: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     notify: Notify,
 }
 
-/// Root Epoch cancellation latch owned by `HostControl`; invalidation cascades to all attempts.
+impl Default for EpochCancelInner {
+    fn default() -> Self {
+        Self {
+            invalidated: AtomicBool::new(false),
+            material_revoked: Arc::new(AtomicBool::new(false)),
+            first_cause: OnceLock::new(),
+            children: Mutex::new(Vec::new()),
+            monitor_wake: Mutex::new(None),
+            notify: Notify::new(),
+        }
+    }
+}
+
+impl EpochCancelInner {
+    /// Single Epoch close sequence (U6):
+    /// 1. Record first cause.
+    /// 2. Mark all Epoch material revoked (lock-free atomic store).
+    /// 3. Close Epoch permits (`invalidated = true`) and signal active attempt handles.
+    /// 4. Wake async waiters and the Epoch monitor directly (no owner-queue forwarding).
+    fn close(&self, reason: String) {
+        let _ = self.first_cause.set(reason.clone());
+        self.material_revoked.store(true, Ordering::SeqCst);
+        let was_already_closed = self.invalidated.swap(true, Ordering::SeqCst);
+        let handles = {
+            let mut guard = self
+                .children
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for handle in handles {
+            handle.signal_epoch_failed();
+        }
+        #[cfg(test)]
+        {
+            super::test_points::record_epoch_close_observation(
+                super::test_points::EpochCloseObservation {
+                    cause: self
+                        .first_cause
+                        .get()
+                        .cloned()
+                        .unwrap_or_else(|| reason.clone()),
+                    permit_closed_before_notify: self.invalidated.load(Ordering::SeqCst),
+                    material_revoked_before_notify: self.material_revoked.load(Ordering::SeqCst),
+                },
+            );
+            super::test_points::hit_epoch_close_notification_blocking();
+        }
+        self.notify.notify_waiters();
+        if !was_already_closed {
+            let wake = self
+                .monitor_wake
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(wake) = wake {
+                let first = self
+                    .first_cause
+                    .get()
+                    .map(String::as_str)
+                    .unwrap_or(reason.as_str());
+                wake(first);
+            }
+        }
+    }
+}
+
+/// Single Epoch close owner (U6, non-`Clone`, non-`Default`, non-`Deserialize`).
+///
+/// One `close(reason)` closes permits, marks all Epoch material revoked, records the first
+/// cause, and wakes the monitor in one atomic step.
+pub(crate) struct EpochOwner {
+    inner: Arc<EpochCancelInner>,
+    _sealed: (),
+}
+
+impl EpochOwner {
+    /// Creates an `EpochOwner` backed by an existing `EpochCancelToken`.
+    pub(crate) fn from_token(token: &EpochCancelToken) -> Self {
+        Self {
+            inner: Arc::clone(&token.inner),
+            _sealed: (),
+        }
+    }
+
+    /// Closes this Epoch atomically (U6): revokes material, closes permits, records first cause,
+    /// and wakes the monitor directly.
+    pub(crate) fn close(&self, reason: impl Into<String>) {
+        self.inner.close(reason.into());
+    }
+
+    /// Returns true once this Epoch has been closed.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.inner.invalidated.load(Ordering::SeqCst)
+    }
+
+    /// Returns the first recorded cause of Epoch close, if closed.
+    pub(crate) fn cause(&self) -> Option<String> {
+        self.inner.first_cause.get().cloned()
+    }
+
+    /// Returns the cloneable read/cancel token view sharing this owner's state.
+    pub(crate) fn cancel_token(&self) -> EpochCancelToken {
+        EpochCancelToken {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// Returns the lock-free Epoch material revocation atomic flag (U7).
+    pub(crate) fn material_revoked_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.inner.material_revoked)
+    }
+
+    /// Installs the direct monitor wake hook invoked synchronously when `close(reason)` runs.
+    pub(crate) fn attach_monitor_wake(&self, wake: Arc<dyn Fn(&str) + Send + Sync>) {
+        let already_closed = {
+            let mut guard = self
+                .inner
+                .monitor_wake
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(Arc::clone(&wake));
+            self.inner.invalidated.load(Ordering::SeqCst)
+        };
+        if already_closed {
+            let reason = self
+                .inner
+                .first_cause
+                .get()
+                .map(String::as_str)
+                .unwrap_or("nanohost epoch invalidated");
+            wake(reason);
+        }
+    }
+}
+
+/// Root Epoch cancellation handle; invalidation cascades via the single `EpochCancelInner::close`.
 #[derive(Clone, Default)]
 pub(crate) struct EpochCancelToken {
     inner: Arc<EpochCancelInner>,
@@ -316,30 +446,19 @@ impl EpochCancelToken {
         Self::default()
     }
 
-    /// Latches Epoch invalidation monotonically, waking every active attempt and killing registered children.
+    /// Latches Epoch close monotonically, revoking material, waking attempts, and waking monitor.
     pub(crate) fn invalidate(&self, reason: impl Into<String>) {
-        let mut r = self
-            .inner
-            .reason
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if r.is_none() {
-            *r = Some(reason.into());
-        }
-        drop(r);
-        self.inner.invalidated.store(true, Ordering::SeqCst);
-        let handles = {
-            let mut guard = self
-                .inner
-                .children
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            std::mem::take(&mut *guard)
-        };
-        for handle in handles {
-            handle.signal_epoch_failed();
-        }
-        self.inner.notify.notify_waiters();
+        self.inner.close(reason.into());
+    }
+
+    /// Installs the direct monitor wake hook invoked synchronously on Epoch close (U6).
+    pub(crate) fn attach_monitor_wake(&self, wake: Arc<dyn Fn(&str) + Send + Sync>) {
+        EpochOwner::from_token(self).attach_monitor_wake(wake);
+    }
+
+    /// Returns the lock-free Epoch material revocation flag (U7).
+    pub(crate) fn material_revoked_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.inner.material_revoked)
     }
 
     /// Awaits until this Epoch permit is invalidated (R7 / B3).
@@ -362,11 +481,7 @@ impl EpochCancelToken {
 
     /// Returns the latched invalidation reason, if any.
     pub(crate) fn reason(&self) -> Option<String> {
-        self.inner
-            .reason
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.inner.first_cause.get().cloned()
     }
 
     fn register_attempt(&self, handle: AttemptCancelHandle) {
@@ -379,7 +494,7 @@ impl EpochCancelToken {
             .children
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Re-check under the lock to linearize with `invalidate()`, which stores `invalidated = true`
+        // Re-check under the lock to linearize with `close()`, which stores `invalidated = true`
         // before locking and draining `children`.
         if self.is_invalidated() {
             drop(guard);
@@ -403,12 +518,13 @@ struct AttemptCancelState {
     cancelled: AtomicBool,
     epoch_failed: AtomicBool,
     closed: AtomicBool,
+    /// Lock-free material revocation flag flipped immediately on cancel or Epoch fail (U7).
+    material_revoked: Arc<AtomicBool>,
     notify: Notify,
     pids: Mutex<Vec<RegisteredPid>>,
-    on_cancel: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
 
-/// Level-triggered per-attempt cancel handle owned by `HostControl` (never blocks).
+/// Level-triggered per-attempt cancel handle owned by `HostControl` (never blocks, zero I/O).
 #[derive(Clone)]
 pub(crate) struct AttemptCancelHandle {
     state: Arc<AttemptCancelState>,
@@ -422,32 +538,31 @@ impl AttemptCancelHandle {
                 cancelled: AtomicBool::new(false),
                 epoch_failed: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
+                material_revoked: Arc::new(AtomicBool::new(false)),
                 notify: Notify::new(),
                 pids: Mutex::new(Vec::new()),
-                on_cancel: Mutex::new(Vec::new()),
             }),
         }
     }
 
-    /// Latches cancellation, runs registered synchronous revocation hooks, SIGKILLs registered
-    /// children, and wakes all waiters on the bound `ExecCtx` (R9 / B5).
+    /// Returns the lock-free attempt material revocation flag (U7).
+    pub(crate) fn material_revoked_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.state.material_revoked)
+    }
+
+    /// Latches cancellation, flips lock-free material revocation flag, SIGKILLs registered
+    /// children, and wakes all waiters on the bound `ExecCtx` (U7: zero cancel hooks / zero I/O).
     pub(crate) fn cancel(&self) {
+        self.state.material_revoked.store(true, Ordering::SeqCst);
         self.state.cancelled.store(true, Ordering::SeqCst);
-        self.run_cancel_hooks();
         self.kill_all_registered();
         self.state.notify.notify_waiters();
     }
 
-    /// Marks this cancel handle closed after attempt exit so the Epoch root can prune it and
-    /// drops any remaining attempt-scoped revocation hooks.
+    /// Marks this cancel handle closed after attempt exit so the Epoch root can prune it.
     pub(crate) fn close(&self) {
+        self.state.material_revoked.store(true, Ordering::SeqCst);
         self.state.closed.store(true, Ordering::SeqCst);
-        let mut guard = self
-            .state
-            .on_cancel
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.clear();
     }
 
     /// Returns true if cancellation has been latched.
@@ -460,24 +575,10 @@ impl AttemptCancelHandle {
     }
 
     fn signal_epoch_failed(&self) {
+        self.state.material_revoked.store(true, Ordering::SeqCst);
         self.state.epoch_failed.store(true, Ordering::SeqCst);
-        self.run_cancel_hooks();
         self.kill_all_registered();
         self.state.notify.notify_waiters();
-    }
-
-    fn run_cancel_hooks(&self) {
-        let hooks = {
-            let mut guard = self
-                .state
-                .on_cancel
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            std::mem::take(&mut *guard)
-        };
-        for hook in hooks {
-            hook();
-        }
     }
 
     fn kill_all_registered(&self) {
@@ -802,26 +903,6 @@ impl ExecDeadline {
         }
     }
 
-    /// Registers a synchronous revocation hook invoked immediately on attempt cancellation or
-    /// Epoch invalidation (or immediately if already aborted) (R9 / B5).
-    pub(crate) fn register_on_cancel(&self, hook: impl FnOnce() + Send + 'static) {
-        let mut guard = self
-            .cancel
-            .state
-            .on_cancel
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.cancel.is_cancelled()
-            || self.cancel.state.epoch_failed.load(Ordering::SeqCst)
-            || self.epoch.as_ref().is_some_and(EpochCancelToken::is_invalidated)
-        {
-            drop(guard);
-            hook();
-            return;
-        }
-        guard.push(Box::new(hook));
-    }
-
     fn unregister_pid(&self, entry: RegisteredPid) {
         let mut guard = self
             .cancel
@@ -955,10 +1036,27 @@ impl ExecCtx {
         }
     }
 
-    /// Registers a synchronous revocation hook invoked immediately on attempt cancellation or
-    /// Epoch invalidation (or immediately if already aborted) (R9 / B5).
-    pub(crate) fn register_on_cancel(&self, hook: impl FnOnce() + Send + 'static) {
-        self.deadline.register_on_cancel(hook);
+    /// Returns the lock-free attempt material revocation flag (U7).
+    pub(crate) fn attempt_material_revoked_flag(&self) -> Arc<AtomicBool> {
+        self.deadline.cancel.material_revoked_flag()
+    }
+
+    /// Returns the lock-free Epoch material revocation flag (U7).
+    pub(crate) fn epoch_material_revoked_flag(&self) -> Arc<AtomicBool> {
+        self.deadline
+            .epoch
+            .as_ref()
+            .map(EpochCancelToken::material_revoked_flag)
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Builds a lock-free `MaterialRevocationScope` bound to this attempt and its Epoch (U7).
+    pub(crate) fn material_revocation_scope(&self) -> super::staging::MaterialRevocationScope {
+        super::staging::MaterialRevocationScope::from_flags(
+            self.epoch_material_revoked_flag(),
+            self.attempt_material_revoked_flag(),
+            Arc::new(AtomicBool::new(false)),
+        )
     }
 
     /// Returns true iff any registered child PIDs/PGIDs remain unproved/unreaped (R4 / A15).

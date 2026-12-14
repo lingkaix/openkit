@@ -21,9 +21,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::epoch_coordinator::MemberFailureSignal;
-use crate::exec_ctx::{ExecCtx, ExecDeadline};
+use crate::exec_core::{ExecCtx, ExecDeadline};
 #[cfg(test)]
-use crate::exec_ctx::{EpochCancelToken, OwnerBudget, SystemClock};
+use crate::exec_core::{EpochCancelToken, OwnerBudget, SystemClock};
 
 tokio::task_local! {
     static MEMBER_FAILURE_WATCH: MemberFailureSignal;
@@ -1600,7 +1600,7 @@ where
     let _inspection_lifetime = inspection
         .as_ref()
         .map(|state| crate::live_inspection::ConnectionObservation::new(Arc::clone(state)));
-    if !is_physical_epoch(physical_epoch) || !crate::receipt_store::hex_id(receipt_store_id) {
+    if !is_physical_epoch(physical_epoch) || !crate::exec_core::hex_id(receipt_store_id) {
         return Err(OuterSessionFailure::terminal(
             OuterSessionStage::Readiness,
             OuterSessionOperation::None,
@@ -2107,7 +2107,7 @@ where
         ))
     };
     let lost_inspection = inspection.clone();
-    let mut connection = crate::attempt_runtime::spawn_epoch_standing_task(
+    let mut connection = crate::exec_core::spawn_epoch_standing_task(
         "nanocore-h2-driver",
         async move {
             let result = connection.await;
@@ -2806,6 +2806,11 @@ async fn fetch_transfer_import_bytes_inner(
     staging_root: &std::path::Path,
     seal_on_complete: bool,
 ) -> Result<(RawImportEntry, Option<serde_json::Value>), &'static str> {
+    if let Some(ctx) = ctx
+        && ctx.check().is_err()
+    {
+        return Err("transfer.import aborted");
+    }
     const OBJECT_ID_HEADER: &str = "x-openkit-object-id";
     let body = serde_json::json!({ "objectId": object_id }).to_string();
     let request = Request::builder()
@@ -2944,7 +2949,7 @@ async fn fetch_transfer_import_bytes_inner(
                 return Err("transfer.import length mismatch");
             }
             let mut provider_metadata =
-                crate::staging::ScrubbedBytes::with_capacity(provider_metadata_length);
+                crate::exec_core::ScrubbedBytes::with_capacity(provider_metadata_length);
             let mut response_body = response.into_body();
             let mut stage = if matches!(
                 slot.as_str(),
@@ -2994,8 +2999,6 @@ async fn fetch_transfer_import_bytes_inner(
             }
             let file = if seal_on_complete {
                 stage.complete(Some((byte_length, &sha256)))
-            } else if let Some(ctx) = ctx {
-                stage.complete_unsealed_with_ctx(ctx, Some((byte_length, &sha256)))
             } else {
                 stage.complete_unsealed(Some((byte_length, &sha256)))
             }

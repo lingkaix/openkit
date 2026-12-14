@@ -994,7 +994,7 @@ fn run_image_metadata_command_cancellable(
         .stdin(Stdio::null())
         .stdout(Stdio::from(OwnedFd::from(writer)))
         .stderr(Stdio::inherit());
-    let bound = crate::exec_ctx::ExecDeadline::from_std_deadline(deadline);
+    let bound = crate::exec_core::ExecDeadline::from_std_deadline(deadline);
     let mut registered = bound
         .spawn_pgid(&mut command)
         .map_err(|_| ImageImportError::Inspect)?
@@ -1018,7 +1018,7 @@ fn run_image_metadata_command_cancellable(
                     output.extend_from_slice(&buffer[..count]);
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    crate::exec_ctx::sleep_blocking_step(Duration::from_millis(5));
+                    crate::exec_core::sleep_blocking_step(Duration::from_millis(5));
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => return Err(ImageImportError::Inspect),
@@ -1066,7 +1066,7 @@ fn run_bounded_probe_cancellable(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
-    let bound = crate::exec_ctx::ExecDeadline::from_std_deadline(deadline);
+    let bound = crate::exec_core::ExecDeadline::from_std_deadline(deadline);
     let registered = bound
         .spawn_pgid(&mut command)
         .map_err(|_| ImageImportError::Probe)?
@@ -1118,9 +1118,9 @@ impl DockerImageBackend {
     /// Builds a direct Docker command bound only to the epoch-private daemon.
     fn command(&self) -> Command {
         #[cfg(test)]
-        let mut command = crate::exec_ctx::command_pgid(&self.program);
+        let mut command = crate::exec_core::command_pgid(&self.program);
         #[cfg(not(test))]
-        let mut command = crate::exec_ctx::command_pgid("/usr/bin/docker");
+        let mut command = crate::exec_core::command_pgid("/usr/bin/docker");
         command.env(
             "DOCKER_HOST",
             format!("unix://{}", self.docker_socket.display()),
@@ -1189,7 +1189,7 @@ where
     if Instant::now() >= deadline {
         return Err("deadline exceeded");
     }
-    let bound = crate::exec_ctx::ExecDeadline::from_std_deadline(deadline);
+    let bound = crate::exec_core::ExecDeadline::from_std_deadline(deadline);
     if let Some((flag, notify)) = cancel {
         let notified = notify.notified();
         tokio::pin!(notified);
@@ -1244,7 +1244,7 @@ impl<R: Seek> Seek for CancellableReadSeek<'_, R> {
 /// Aborts local archive validation promptly when `ExecutionContext` aborts before backend contact (C7, A10).
 struct CancellableReadSeekExecCtx<'a, R> {
     inner: &'a mut R,
-    ctx: &'a crate::exec_ctx::ExecCtx,
+    ctx: &'a crate::exec_core::ExecCtx,
 }
 
 impl<R: Read> Read for CancellableReadSeekExecCtx<'_, R> {
@@ -1268,7 +1268,7 @@ impl<R: Seek> Seek for CancellableReadSeekExecCtx<'_, R> {
 #[allow(dead_code)]
 fn run_image_command_with_ctx(
     mut command: Command,
-    ctx: &crate::exec_ctx::ExecCtx,
+    ctx: &crate::exec_core::ExecCtx,
     mutated: Option<&AtomicBool>,
 ) -> Result<String, ImageImportError> {
     if ctx.check().is_err() {
@@ -1333,7 +1333,7 @@ fn run_image_command_with_ctx(
 #[allow(dead_code)]
 fn run_bounded_probe_with_ctx(
     mut command: Command,
-    ctx: &crate::exec_ctx::ExecCtx,
+    ctx: &crate::exec_core::ExecCtx,
 ) -> Result<bool, ImageImportError> {
     if ctx.check().is_err() {
         return Err(ImageImportError::Probe);
@@ -1357,7 +1357,7 @@ impl DockerImageBackend {
     pub(crate) fn contains_digest_with_ctx(
         &self,
         digest: &str,
-        ctx: &crate::exec_ctx::ExecCtx,
+        ctx: &crate::exec_core::ExecCtx,
     ) -> Result<bool, ImageImportError> {
         let mut command = self.command();
         command.args(["image", "inspect", digest]);
@@ -1367,7 +1367,7 @@ impl DockerImageBackend {
     pub(crate) fn inspect_manifest_with_ctx(
         &self,
         reference: &str,
-        ctx: &crate::exec_ctx::ExecCtx,
+        ctx: &crate::exec_core::ExecCtx,
     ) -> Result<String, ImageImportError> {
         let mut command = self.command();
         command.args([
@@ -1388,7 +1388,7 @@ impl DockerImageBackend {
     pub(crate) fn inspect_digest_with_ctx(
         &self,
         digest: &str,
-        ctx: &crate::exec_ctx::ExecCtx,
+        ctx: &crate::exec_core::ExecCtx,
     ) -> Result<String, ImageImportError> {
         let actual = self.inspect_manifest_with_ctx(digest, ctx)?;
         if actual == digest {
@@ -1401,7 +1401,7 @@ impl DockerImageBackend {
     fn retained_alias_digest_with_ctx(
         &self,
         alias: &str,
-        ctx: &crate::exec_ctx::ExecCtx,
+        ctx: &crate::exec_core::ExecCtx,
     ) -> Result<Option<String>, ImageImportError> {
         let filter = format!("reference={alias}");
         let mut command = self.command();
@@ -1435,9 +1435,9 @@ impl DockerImageBackend {
     pub(crate) fn import_verified_gated_with_ctx(
         &self,
         mut content: File,
-        ctx: &crate::exec_ctx::ExecCtx,
+        ctx: &crate::exec_core::ExecCtx,
         backend_contacted: Option<&AtomicBool>,
-    ) -> Result<(), crate::exec_ctx::ExecAbortReason> {
+    ) -> Result<(), crate::exec_core::ExecAbortReason> {
         ctx.check()?;
         {
             let mut reader = CancellableReadSeekExecCtx {
@@ -1448,7 +1448,7 @@ impl DockerImageBackend {
                 return Err(ctx
                     .check()
                     .err()
-                    .unwrap_or(crate::exec_ctx::ExecAbortReason::DeadlineExceeded));
+                    .unwrap_or(crate::exec_core::ExecAbortReason::DeadlineExceeded));
             }
         }
         ctx.check()?;
@@ -1460,7 +1460,7 @@ impl DockerImageBackend {
             .stderr(Stdio::inherit());
         let registered = ctx
             .spawn_pgid_notifying(&mut command, backend_contacted)?
-            .map_err(|_| crate::exec_ctx::ExecAbortReason::DeadlineExceeded)?;
+            .map_err(|_| crate::exec_core::ExecAbortReason::DeadlineExceeded)?;
         let status = registered.wait_blocking()?;
         if status.success() {
             Ok(())
@@ -1468,7 +1468,7 @@ impl DockerImageBackend {
             Err(ctx
                 .check()
                 .err()
-                .unwrap_or(crate::exec_ctx::ExecAbortReason::DeadlineExceeded))
+                .unwrap_or(crate::exec_core::ExecAbortReason::DeadlineExceeded))
         }
     }
 
@@ -1478,7 +1478,7 @@ impl DockerImageBackend {
         digest: &str,
         alias: &str,
         content: File,
-        ctx: &crate::exec_ctx::ExecCtx,
+        ctx: &crate::exec_core::ExecCtx,
         mutated: &AtomicBool,
     ) -> Result<(), ImageImportError> {
         if !is_canonical_local_digest(digest)
@@ -1518,13 +1518,13 @@ impl DockerImageBackend {
         &self,
         store: &ImageStore,
         digest: &str,
-        ctx: &crate::exec_ctx::ExecCtx,
+        ctx: &crate::exec_core::ExecCtx,
         backend_contacted: &AtomicBool,
     ) -> Result<
         crate::image_acquisition::ImageBackendImportOutcome,
         crate::image_acquisition::ImageBackendImportError,
     > {
-        use crate::exec_ctx::ExecAbortReason;
+        use crate::exec_core::ExecAbortReason;
         use crate::image_acquisition::{ImageBackendImportError, ImageBackendImportOutcome};
 
         let map_abort = |abort: ExecAbortReason| match abort {
@@ -1595,7 +1595,7 @@ impl crate::image_acquisition::ImageBackendOps for DockerImageBackend {
         &self,
         store: &ImageStore,
         digest: &str,
-        ctx: &crate::exec_ctx::ExecCtx,
+        ctx: &crate::exec_core::ExecCtx,
         backend_contacted: &AtomicBool,
     ) -> Result<
         crate::image_acquisition::ImageBackendImportOutcome,
@@ -1615,7 +1615,7 @@ impl crate::image_acquisition::ImageBackendOps for DockerImageBackend {
         digest: &str,
         alias: &str,
         content: File,
-        ctx: &crate::exec_ctx::ExecCtx,
+        ctx: &crate::exec_core::ExecCtx,
         mutated: &AtomicBool,
     ) -> Result<(), crate::image_acquisition::AcquisitionError> {
         DockerImageBackend::bind_retained_parent_with_ctx(self, digest, alias, content, ctx, mutated)
@@ -1678,7 +1678,7 @@ impl DockerImageBackend {
             .stdin(Stdio::from(content))
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
-        let bound = crate::exec_ctx::ExecDeadline::from_std_deadline(deadline);
+        let bound = crate::exec_core::ExecDeadline::from_std_deadline(deadline);
         let registered = bound
             .spawn_pgid_notifying(&mut cmd, backend_contacted)
             .map_err(|_| GatedLoadError::FailedBeforeContact)?
@@ -1921,11 +1921,11 @@ pub(crate) struct MemberFailureSignal {
     commit_gate: Arc<Mutex<()>>,
     /// R7 / H-P4: THE ONE Epoch permit object closed atomically by whoever observes failure first
     /// (monitor thread, worker fault, or HostControl).
-    epoch_cancel: crate::exec_ctx::EpochCancelToken,
+    epoch_cancel: crate::exec_core::EpochCancelToken,
 }
 
 impl MemberFailureSignal {
-    pub(crate) fn with_cancel_token(epoch_cancel: crate::exec_ctx::EpochCancelToken) -> Self {
+    pub(crate) fn with_cancel_token(epoch_cancel: crate::exec_core::EpochCancelToken) -> Self {
         Self {
             commit_gate: Arc::new(Mutex::new(())),
             epoch_cancel,
@@ -1934,10 +1934,10 @@ impl MemberFailureSignal {
 
     #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self::with_cancel_token(crate::exec_ctx::EpochCancelToken::new())
+        Self::with_cancel_token(crate::exec_core::EpochCancelToken::new())
     }
 
-    pub(crate) fn epoch_cancel_token(&self) -> crate::exec_ctx::EpochCancelToken {
+    pub(crate) fn epoch_cancel_token(&self) -> crate::exec_core::EpochCancelToken {
         self.epoch_cancel.clone()
     }
 
@@ -1965,8 +1965,8 @@ impl MemberFailureSignal {
         self.epoch_cancel.is_invalidated()
     }
 
-    /// Permits marker removal only while the single shared Epoch permit is still open (R7).
-    pub(crate) fn begin_consumption(&self) -> Result<u64, ()> {
+    /// Permits marker removal only while the single shared Epoch permit is still open (U6).
+    pub(crate) fn begin_consumption(&self) -> Result<(), ()> {
         let _gate = self
             .commit_gate
             .lock()
@@ -1974,18 +1974,14 @@ impl MemberFailureSignal {
         if self.epoch_cancel.is_invalidated() {
             return Err(());
         }
-        Ok(0)
+        Ok(())
     }
 
-    /// Applies `commit` only while the single shared Epoch permit is still open (R7).
+    /// Applies `commit` only while the single shared Epoch permit is still open (U6).
     ///
     /// `commit` must not perform filesystem or network I/O. `Err(())` means the
     /// Epoch permit was invalidated after `begin_consumption` and `commit` did not run.
-    pub(crate) fn finish_consumption<T>(
-        &self,
-        _epoch: u64,
-        commit: impl FnOnce() -> T,
-    ) -> Result<T, ()> {
+    pub(crate) fn finish_consumption<T>(&self, commit: impl FnOnce() -> T) -> Result<T, ()> {
         let _gate = self
             .commit_gate
             .lock()
@@ -2119,7 +2115,7 @@ impl EpochMemberMonitor {
             private_namespaces,
             fence_started_path,
             inspection,
-            MemberFailureSignal::with_cancel_token(crate::exec_ctx::EpochCancelToken::new()),
+            MemberFailureSignal::with_cancel_token(crate::exec_core::EpochCancelToken::new()),
         )
     }
 
@@ -2134,6 +2130,19 @@ impl EpochMemberMonitor {
             .as_ref()
             .map(|namespaces| Arc::clone(&namespaces.mount));
         let (fence, fence_rx) = mpsc::sync_channel(1);
+        // U6: attach direct monitor wake to the single Epoch owner so ANY close(reason)
+        // wakes the supervisor thread directly without forwarding through owner_rx.
+        let fence_for_wake = fence.clone();
+        member_failure_signal
+            .epoch_cancel_token()
+            .attach_monitor_wake(Arc::new(move |reason| {
+                let fault = if reason.contains("stop") || reason.contains("delete") {
+                    EpochFault::DeleteOutcomeUncertain
+                } else {
+                    EpochFault::TerminalSession
+                };
+                let _ = fence_for_wake.try_send(Some(fault));
+            }));
         let (failure_tx, member_failure) = mpsc::sync_channel(1);
         let harness_tasks = Arc::new(Mutex::new(None));
         let watched_tasks = Arc::clone(&harness_tasks);
@@ -2141,7 +2150,7 @@ impl EpochMemberMonitor {
         let worker_signal = member_failure_signal.clone();
         let fence_completed_signal = FenceCompletionLatch::new();
         let worker_fence_completed = fence_completed_signal.clone();
-        let worker = crate::attempt_runtime::spawn_epoch_thread("epoch-supervisor", move || {
+        let worker = crate::exec_core::spawn_epoch_thread("epoch-supervisor", move || {
             let mut children = OwnedEpochChildren {
                 children,
                 private_namespaces,
@@ -2271,7 +2280,7 @@ impl EpochMemberMonitor {
                     )));
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    crate::exec_ctx::sleep_async_step(Duration::from_millis(50)).await
+                    crate::exec_core::sleep_async_step(Duration::from_millis(50)).await
                 }
             }
         }
@@ -2360,7 +2369,7 @@ async fn await_gateway_health(
     startup_deadline: tokio::time::Instant,
     health: impl std::future::Future<Output = Result<(), EpochFault>>,
 ) -> Result<(), EpochFault> {
-    crate::exec_ctx::ExecDeadline::from_std_deadline(startup_deadline.into_std())
+    crate::exec_core::ExecDeadline::from_std_deadline(startup_deadline.into_std())
         .run_cancellable(health)
         .await
         .unwrap_or(Err(EpochFault::PartialStart))
@@ -2373,7 +2382,7 @@ fn observe_fresh_writer_renewal(
     docker: &DockerImageBackend,
     startup_deadline: tokio::time::Instant,
 ) -> Result<WriterAbsenceProof<'static>, EpochFault> {
-    crate::attempt_runtime::run_startup_block_in_place(|| {
+    crate::exec_core::run_startup_block_in_place(|| {
         runtime.block_on(await_gateway_health(startup_deadline, async {
             if !client.report_inventory().await?.observed.is_empty() {
                 return Err(EpochFault::PartialStart);
@@ -2421,7 +2430,7 @@ async fn observe_sandbox_before_stop(
     let now = tokio::time::Instant::now();
     if now < operation_deadline {
         let collection_deadline = operation_deadline.min(now + Duration::from_secs(1));
-        crate::exec_ctx::ExecDeadline::from_std_deadline(collection_deadline.into_std())
+        crate::exec_core::ExecDeadline::from_std_deadline(collection_deadline.into_std())
             .run_cancellable(observation)
             .await
             .ok()
@@ -2576,11 +2585,11 @@ impl EpochCoordinator {
                 }
             };
             let member_failure_signal =
-                MemberFailureSignal::with_cancel_token(crate::exec_ctx::EpochCancelToken::new());
+                MemberFailureSignal::with_cancel_token(crate::exec_core::EpochCancelToken::new());
             let docker_ingress = match crate::docker_ingress::DockerIngress::start_with_ctx(
                 &plan.run_root().join("gateway-docker.sock"),
                 plan.docker_socket(),
-                Arc::new(crate::exec_ctx::SystemClock::new()),
+                Arc::new(crate::exec_core::SystemClock::new()),
                 member_failure_signal.epoch_cancel_token(),
                 None,
             ) {
@@ -2616,7 +2625,7 @@ impl EpochCoordinator {
                 return Err(EpochFault::PartialStart);
             }
 
-            let health = crate::attempt_runtime::run_startup_block_in_place(|| {
+            let health = crate::exec_core::run_startup_block_in_place(|| {
                 runtime.block_on(async {
                     await_gateway_health(startup_deadline, async {
                         loop {
@@ -2630,7 +2639,7 @@ impl EpochCoordinator {
                                     break Err(EpochFault::IdentityMismatch);
                                 }
                                 Err(EpochFault::PartialStart | EpochFault::MemberExited(_)) => {
-                                    crate::exec_ctx::sleep_async_step(Duration::from_millis(50))
+                                    crate::exec_core::sleep_async_step(Duration::from_millis(50))
                                         .await;
                                 }
                                 Err(fault) => break Err(fault),
@@ -2779,21 +2788,21 @@ pub(crate) struct WorkerEnv {
     pub collection_scan_root: PathBuf,
     pub startup_context: opentelemetry::trace::SpanContext,
     /// H-P4: single shared Epoch permit owned by `EpochMemberMonitor` and shared with `HostControl`.
-    pub epoch_cancel: crate::exec_ctx::EpochCancelToken,
+    pub epoch_cancel: crate::exec_core::EpochCancelToken,
     #[cfg(test)]
     pub fixture_incarnation_names: BTreeMap<String, String>,
 }
 
 impl EpochCoordinator {
     #[cfg(test)]
-    fn test_observe_ctx(&self, budget: Duration) -> crate::exec_ctx::ExecCtx {
-        let clock: Arc<dyn crate::exec_ctx::Clock> = Arc::new(crate::exec_ctx::SystemClock::new());
+    fn test_observe_ctx(&self, budget: Duration) -> crate::exec_core::ExecCtx {
+        let clock: Arc<dyn crate::exec_core::Clock> = Arc::new(crate::exec_core::SystemClock::new());
         let deadline_at = clock.now() + budget;
-        crate::exec_ctx::ExecCtx::bind_deadline(
-            crate::host_control::AttemptId::for_test(0),
+        crate::exec_core::ExecCtx::bind_deadline(
+            crate::exec_core::AttemptId::for_test(0),
             deadline_at,
             clock,
-            crate::exec_ctx::AttemptCancelHandle::new(),
+            crate::exec_core::AttemptCancelHandle::new(),
             self.member_failure_signal().epoch_cancel_token(),
         )
     }
@@ -2837,7 +2846,7 @@ impl EpochCoordinator {
     #[allow(dead_code)]
     pub(crate) fn sandbox_worker_deps(
         &self,
-        receipts: crate::receipt_store::SharedReceiptStore,
+        receipts: crate::exec_core::SharedReceiptStore,
         owner: crate::sandbox_worker::OwnerControlBridge,
     ) -> crate::sandbox_worker::SandboxWorkerDeps {
         crate::sandbox_worker::SandboxWorkerDeps {
@@ -2874,7 +2883,7 @@ impl EpochCoordinator {
     /// Captures pure in-memory readiness inputs from `HostControl` plus the Epoch's mount owner (O1, D1).
     pub(crate) fn prepare_readiness_check_with_control(
         &self,
-        control: &crate::host_control::HostControl,
+        control: &crate::exec_core::HostControl,
     ) -> Result<Option<ReadinessCheckInput>, &'static str> {
         #[cfg(test)]
         if self.docker_ingress.is_none() || self.fixture_stop_daemon.is_some() {
@@ -2925,7 +2934,7 @@ impl EpochCoordinator {
     /// Runs off-loop readiness checks against `SharedReceiptStore` (O1, D6).
     pub(crate) async fn execute_readiness_check_shared(
         input: ReadinessCheckInput,
-        receipts: crate::receipt_store::SharedReceiptStore,
+        receipts: crate::exec_core::SharedReceiptStore,
     ) -> Result<ReadinessCheckOutput, (&'static str, Vec<(String, String)>)> {
         // Run async Docker census before blocking-pool checks so reconnect census never waits
         // behind a saturated blocking worker queued on receipt I/O (R5).
@@ -2933,7 +2942,7 @@ impl EpochCoordinator {
             .await
             .map_err(|reason| (reason, Vec::new()))?;
         let receipts_id = receipts.clone();
-        crate::attempt_runtime::spawn_epoch_blocking("readiness-receipt-identity", move || {
+        crate::exec_core::spawn_epoch_blocking("readiness-receipt-identity", move || {
             receipts_id.check_identity()
         })
         .await
@@ -2943,7 +2952,7 @@ impl EpochCoordinator {
         let known = input.known;
         let projection = input.projection;
         let persistent_volumes = input.persistent_volumes;
-        let computed = crate::attempt_runtime::spawn_epoch_blocking("readiness-probe", move || {
+        let computed = crate::exec_core::spawn_epoch_blocking("readiness-probe", move || {
             let (root, mounted) = projection
                 .readiness_mounts()
                 .map_err(|reason| (reason, Vec::new()))?;
@@ -3070,7 +3079,7 @@ impl EpochCoordinator {
                     && actual_mounts == reported_mounts
                     && carrier_mounts_ok
                 {
-                    candidates.push(crate::receipt_store::LiveCreateCandidate {
+                    candidates.push(crate::exec_core::LiveCreateCandidate {
                         id: entry.id.clone(),
                         original_request: entry.original_request.clone(),
                         attempt: entry.attempt.clone(),
@@ -3091,7 +3100,7 @@ impl EpochCoordinator {
             Vec::new()
         } else {
             let receipts_confirm = receipts.clone();
-            crate::attempt_runtime::spawn_epoch_blocking("readiness-confirm-creates", move || {
+            crate::exec_core::spawn_epoch_blocking("readiness-confirm-creates", move || {
                 receipts_confirm.confirm_live_creates(&candidates)
             })
             .await
@@ -4224,7 +4233,7 @@ impl EpochCoordinator {
         self.fixture_stop_cgroup_root = Some(cgroups);
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = Arc::clone(&reads);
-        self.fixture_stop_daemon = Some(crate::attempt_runtime::spawn_epoch_standing_task(
+        self.fixture_stop_daemon = Some(crate::exec_core::spawn_epoch_standing_task(
             "fixture-stop-daemon",
             async move {
             while let Ok((socket, _)) = daemon.accept().await {
@@ -4480,7 +4489,7 @@ impl EpochCoordinator {
         if !self.static_provider_bindings.is_empty() {
             let result = tokio::task::block_in_place(|| {
                 self.runtime.block_on(async {
-                    crate::exec_ctx::ExecDeadline::from_std_deadline(
+                    crate::exec_core::ExecDeadline::from_std_deadline(
                         Instant::now() + Duration::from_secs(90),
                     )
                     .run_cancellable(
@@ -4836,13 +4845,13 @@ impl EpochCoordinator {
         request_id: &str,
         reference: &str,
     ) -> Result<ImageEffectEvidence, &'static str> {
-        let ctx = crate::exec_ctx::ExecCtx::bind(
-            crate::host_control::AttemptId::for_test(1),
-            crate::exec_ctx::OwnerBudget::new(900_000, None, None),
+        let ctx = crate::exec_core::ExecCtx::bind(
+            crate::exec_core::AttemptId::for_test(1),
+            crate::exec_core::OwnerBudget::new(900_000, None, None),
             Instant::now(),
-            Arc::new(crate::exec_ctx::SystemClock::new()),
-            crate::exec_ctx::AttemptCancelHandle::new(),
-            crate::exec_ctx::EpochCancelToken::new(),
+            Arc::new(crate::exec_core::SystemClock::new()),
+            crate::exec_core::AttemptCancelHandle::new(),
+            crate::exec_core::EpochCancelToken::new(),
         );
         let digest = tokio::task::block_in_place(|| {
             self.runtime.block_on(async {
@@ -5307,7 +5316,7 @@ fn fence_initiated(children: &mut [Child], fault: &EpochFault, fence_started_pat
 /// Writes one diagnostic line on a detached thread, so a blocked stderr never
 /// delays a fence or the fault return that follows it. A failed spawn drops the line.
 fn log_detached(line: String) {
-    let _ = crate::attempt_runtime::spawn_epoch_thread("log-detached", move || {
+    let _ = crate::exec_core::spawn_epoch_thread("log-detached", move || {
         eprintln!("{line}")
     });
 }
@@ -5823,7 +5832,7 @@ fn retain_private_namespaces(child: &mut Child) -> io::Result<PrivateNamespaceDe
                 mount: Arc::new(OwnedFd::from(mount)),
             });
         }
-        crate::exec_ctx::sleep_blocking_step(Duration::from_millis(25));
+        crate::exec_core::sleep_blocking_step(Duration::from_millis(25));
     }
     Err(io::Error::other("private namespace proof timed out"))
 }
@@ -5857,7 +5866,7 @@ fn wait_for_member_namespaces(
         {
             return true;
         }
-        crate::exec_ctx::sleep_blocking_step(Duration::from_millis(25));
+        crate::exec_core::sleep_blocking_step(Duration::from_millis(25));
     }
     false
 }
@@ -5890,7 +5899,7 @@ fn wait_for_slirp_ready(
     if ready_reader.read_exact(&mut signal).is_err() || !matches!(child.try_wait(), Ok(None)) {
         return false;
     }
-    crate::attempt_runtime::spawn_epoch_thread("netns-tap0-probe", move || {
+    crate::exec_core::spawn_epoch_thread("netns-tap0-probe", move || {
         // SAFETY: the dedicated probe thread changes only its own network
         // namespace and exits immediately after the bounded local inspection.
         if unsafe { setns_network(namespace_descriptor.as_raw_fd()) } != 0 {
@@ -5919,7 +5928,7 @@ fn wait_for_socket(child: &mut Child, socket: &Path) -> bool {
         if !matches!(child.try_wait(), Ok(None)) {
             return false;
         }
-        crate::exec_ctx::sleep_blocking_step(Duration::from_millis(25));
+        crate::exec_core::sleep_blocking_step(Duration::from_millis(25));
     }
     false
 }
@@ -5936,7 +5945,7 @@ fn wait_for_success(child: &mut Child) -> Result<(), &'static str> {
             Ok(Some(status)) => {
                 return status.success().then_some(()).ok_or("nonzero");
             }
-            Ok(None) => crate::exec_ctx::sleep_blocking_step(Duration::from_millis(25)),
+            Ok(None) => crate::exec_core::sleep_blocking_step(Duration::from_millis(25)),
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -5954,36 +5963,10 @@ fn wait_for_child_success(child: &mut Child, deadline: Instant) -> bool {
     while std::time::Instant::now() < deadline {
         match child.try_wait() {
             Ok(Some(status)) => return status.success() && Instant::now() < deadline,
-            Ok(None) => crate::exec_ctx::sleep_blocking_step(
+            Ok(None) => crate::exec_core::sleep_blocking_step(
                 deadline
                     .saturating_duration_since(Instant::now())
                     .min(Duration::from_millis(25)),
-            ),
-            Err(_) => break,
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    false
-}
-
-/// Waits for a direct child and actively kills and reaps it on `cancelled` or `deadline` (G8, SUP-STAGE3-G8-B6-1213).
-fn wait_for_child_success_cancellable(
-    child: &mut Child,
-    deadline: Instant,
-    cancelled: &AtomicBool,
-) -> bool {
-    while std::time::Instant::now() < deadline && !cancelled.load(Ordering::SeqCst) {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return status.success()
-                    && Instant::now() < deadline
-                    && !cancelled.load(Ordering::SeqCst);
-            }
-            Ok(None) => crate::exec_ctx::sleep_blocking_step(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(10)),
             ),
             Err(_) => break,
         }

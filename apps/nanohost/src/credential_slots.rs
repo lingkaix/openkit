@@ -19,8 +19,8 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::attempt_runtime::{AttemptHandle, JoinTicket};
-use crate::staging::{SecretBuf, SecretBufError, StagedTempDir};
+use crate::exec_core::{AttemptHandle, JoinTicket};
+use crate::exec_core::{SecretBuf, SecretBufError, StagedTempDir};
 
 /// Declared execution-host credential slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1661,12 +1661,12 @@ mod tests {
 
     #[tokio::test]
     async fn write_credential_slot_secret_seals_at_delivery_and_cleans_staged_dirs_off_loop() {
-        use crate::attempt_runtime::{AttemptRuntime, AttemptWorkResult, LaneConfig, SpawnOutcome};
-        use crate::exec_ctx::{
+        use crate::exec_core::{AttemptRuntime, AttemptWorkResult, LaneConfig, SpawnOutcome};
+        use crate::exec_core::{
             AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, ManualClock, OwnerBudget,
         };
-        use crate::host_control::{AttemptGrant, AttemptId, AttemptKey, AttemptOp, AttemptResidue};
-        use crate::host_kernel::ExecutorOutcome;
+        use crate::exec_core::{AttemptGrant, AttemptId, AttemptKey, AttemptOp, AttemptResidue};
+        use crate::exec_core::ExecutorOutcome;
         use crate::object_contract::HostObjectKind;
 
         let fixture = Fixture::new();

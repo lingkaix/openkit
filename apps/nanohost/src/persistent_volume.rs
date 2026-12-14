@@ -20,13 +20,13 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::attempt_runtime::{AttemptHandle, AttemptWorkResult};
-use crate::exec_ctx::{ExecAbortReason, ExecCtx};
+use crate::exec_core::{AttemptHandle, AttemptWorkResult};
+use crate::exec_core::{ExecAbortReason, ExecCtx};
 #[cfg(test)]
-use crate::exec_ctx::ExecDeadline;
-use crate::guarded_mutation::{DispositionKind, GuardedMutation, IssueResult, ValidateDecision};
-use crate::host_control::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
-use crate::host_kernel::ExecutorOutcome;
+use crate::exec_core::ExecDeadline;
+use crate::exec_core::{DispositionKind, GuardedMutation, IssueResult, ValidateDecision};
+use crate::exec_core::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
+use crate::exec_core::ExecutorOutcome;
 use crate::object_contract::{FailureResidue, HostStorageOperation, parse_storage_spec};
 
 /// Fixed execution-host root retained independently of Runtime Epoch roots.
@@ -771,7 +771,7 @@ impl PersistentVolumeStore {
             let name = entry.file_name();
             let Some(name) = name
                 .to_str()
-                .filter(|name| crate::receipt_store::hex_id(name))
+                .filter(|name| crate::exec_core::hex_id(name))
             else {
                 // Only canonical association paths can own a physical writer. Leave purge tombs alone.
                 continue;
@@ -1633,7 +1633,7 @@ impl PersistentVolumeStore {
     }
 
     fn docker_command(&self) -> Command {
-        let mut command = crate::exec_ctx::command_pgid("/usr/bin/docker");
+        let mut command = crate::exec_core::command_pgid("/usr/bin/docker");
         command.env(
             "DOCKER_HOST",
             format!("unix://{}", self.docker_socket.display()),
@@ -1899,18 +1899,8 @@ pub(crate) async fn run_storage_purge_attempt(
     let storage_ref = spec.storage_ref;
     let attachment_generation = spec.attachment_generation;
     let handle_for_purge = handle.clone();
-    let disposition = GuardedMutation::guarded_async::<
-        crate::receipt_store::SharedReceiptStore,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-    >(
+    let disposition = GuardedMutation::guarded_without_receipt(
         &grant.ctx,
-        None,
-        None,
         |_ctx| async { ValidateDecision::Proceed(()) },
         move |ctx, ()| {
             let ctx = ctx.clone();

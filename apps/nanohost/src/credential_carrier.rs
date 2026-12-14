@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::staging::{RevocableView, SecretBuf, SecretZeroHandle, scrub_slice};
+use crate::exec_core::{RevocableView, SecretBuf, SecretZeroHandle, scrub_slice};
 
 const INVALID: &str = "credential carrier proof unavailable";
 const MAX_BINDINGS: usize = 32;
@@ -343,6 +343,20 @@ impl CredentialCarrier {
             return Err(INVALID);
         }
         Ok(carrier)
+    }
+
+    /// Test-only initial carrier with empty bindings for scenario setup (TW NEEDS-POINT).
+    #[cfg(test)]
+    pub(crate) fn empty_for_test(root: &Path, sandbox_id: &str) -> Self {
+        Self {
+            namespace: None,
+            root: root.to_path_buf(),
+            sandbox_id: sandbox_id.to_owned(),
+            bindings: Vec::new(),
+            mount_points: Vec::new(),
+            projection: None,
+            staged_secrets: Mutex::new(Vec::new()),
+        }
     }
 
     /// Returns only root-derived sources for the pinned OpenShell mount envelope.
@@ -779,7 +793,7 @@ pub(crate) fn in_mount_namespace<T: Send>(
     let Some(namespace) = namespace else {
         return run();
     };
-    crate::attempt_runtime::run_scoped_thread(move || {
+    crate::exec_core::run_scoped_thread(move || {
         // SAFETY: detach this thread's shared fs state before changing its mount
         // namespace. The retained descriptor pins the original backend domain.
         if unsafe { libc::unshare(libc::CLONE_FS) } != 0

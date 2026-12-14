@@ -4,8 +4,6 @@
 //! mark responsibility boundaries inside one binary; they are not separate
 //! crates or public interfaces.
 
-#[allow(dead_code)] // L0 interface cut (SUP-HOST-RECUT-1213); production callers migrate in L1..L4.
-mod attempt_runtime;
 mod credential_carrier;
 mod credential_slots;
 mod docker_ingress;
@@ -13,15 +11,9 @@ mod environment_provider;
 mod epoch_coordinator;
 #[cfg(not(test))]
 mod epoch_evidence;
-#[allow(dead_code)] // L0 interface cut (SUP-HOST-RECUT-1213); production callers migrate in L1..L4.
-mod exec_ctx;
+mod exec_core;
 mod file_transfer;
 mod filesystem_capacity;
-#[allow(dead_code)] // L0 interface cut (SUP-HOST-RECUT-1213); production callers migrate in L1..L4.
-mod guarded_mutation;
-#[allow(dead_code)] // L0 interface cut (SUP-HOST-RECUT-1213); production callers migrate in L1..L4.
-mod host_control;
-mod host_kernel;
 mod image_acquisition;
 mod image_store;
 mod image_store_cli;
@@ -48,16 +40,14 @@ mod openshell_provider_refresh;
 use openshell_policy::render_sandbox_policy;
 mod openshell_release;
 mod persistent_volume;
-mod receipt_store;
 mod resource_summary;
 mod runtime_identity;
 mod sandbox_bridge;
 mod sandbox_worker;
-#[allow(dead_code)] // L0 interface cut (SUP-HOST-RECUT-1213); production callers migrate in L1..L4.
-mod staging;
 mod start_barrier;
 mod telemetry;
-#[allow(dead_code)] // L0 interface cut (SUP-HOST-RECUT-1213); witness harness for W1..W8.
+#[cfg(test)]
+#[allow(dead_code)] // Witness harness for W1..W8 (test-only).
 mod witness_harness;
 #[cfg(test)]
 mod recut_witness_tests;
@@ -70,9 +60,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use attempt_runtime::{
-    AttemptExitNotice, AttemptRuntime, AttemptWorkResult, LaneConfig, SpawnOutcome,
-};
 use credential_slots::{CredentialSelectionContext, SlotPairPaths};
 #[cfg(test)]
 use epoch_coordinator::RuntimeEffectKind;
@@ -81,11 +68,11 @@ use epoch_coordinator::{
     RuntimeBackend, STARTUP_READINESS_HARD_LIMIT, configured_backend, resolve_epoch_nameservers,
 };
 use epoch_evidence::{REBUILD_HARD_LIMIT, measure_fence_to_ready};
-use exec_ctx::{Clock, SystemClock};
-use host_control::{
-    AttemptOp, AttemptResidue, AttemptReturns, ControlAction, ControlEvent, HostControl,
+use exec_core::{
+    AttemptExitNotice, AttemptOp, AttemptResidue, AttemptReturns, AttemptRuntime,
+    AttemptWorkResult, Clock, ControlAction, ControlEvent, ExecutorOutcome, HostControl,
+    LaneConfig, ReceiptIndexSnapshot, ReceiptStore, SharedReceiptStore, SpawnOutcome, SystemClock,
 };
-use host_kernel::ExecutorOutcome;
 use image_store::ImageStore;
 #[cfg(test)]
 use nanocore_session::PolledEffectCommand;
@@ -100,7 +87,6 @@ use sandbox_worker::{
 };
 use openshell_client::NanoHostOpenShellClient;
 use persistent_volume::PersistentVolumeStore;
-use receipt_store::ReceiptStore;
 use tokio::sync::{Mutex, mpsc};
 
 /// The original attachment could not be selected. No resident received the body.
@@ -547,7 +533,7 @@ async fn submit_stop_before_fault(
     tokio::select! {
         biased;
         fault = epoch_fault => {
-            match exec_ctx::ExecDeadline::from_std_deadline(
+            match exec_core::ExecDeadline::from_std_deadline(
                 std::time::Instant::now() + STOP_RESULT_DRAIN_LIMIT,
             )
             .run_cancellable(submit)
@@ -623,7 +609,7 @@ fn commit_acknowledged_readiness(
     }
     note_readiness_commit_boundary();
     let signal = coordinator.member_failure_signal();
-    let epoch = signal
+    let () = signal
         .begin_consumption()
         .map_err(|()| readiness_member_failure())?;
     let removed = if let Some(started) = *fence_started {
@@ -645,7 +631,7 @@ fn commit_acknowledged_readiness(
     } else {
         None
     };
-    match signal.finish_consumption(epoch, || {
+    match signal.finish_consumption(|| {
         *fence_started = None;
         *initial_startup_deadline = None;
     }) {
@@ -677,8 +663,11 @@ struct SessionControlLoop {
     owner_bridge: sandbox_worker::OwnerControlBridge,
     sandbox_deps: sandbox_worker::SandboxWorkerDeps,
     worker_env: epoch_coordinator::WorkerEnv,
-    shared_receipts: receipt_store::SharedReceiptStore,
+    shared_receipts: SharedReceiptStore,
+    driver_index_rx: mpsc::UnboundedReceiver<Arc<ReceiptIndexSnapshot>>,
     review_tick: tokio::time::Interval,
+    #[cfg(test)]
+    test_transfer_client: Option<Arc<dyn file_transfer::SandboxTransferClient>>,
 }
 
 impl SessionControlLoop {
@@ -689,17 +678,17 @@ impl SessionControlLoop {
         owner_rx: mpsc::UnboundedReceiver<sandbox_worker::OwnerControlMsg>,
         sandbox_deps: sandbox_worker::SandboxWorkerDeps,
         worker_env: epoch_coordinator::WorkerEnv,
-        shared_receipts: receipt_store::SharedReceiptStore,
+        shared_receipts: SharedReceiptStore,
         clock: Arc<SystemClock>,
     ) -> Self {
-        // H-P4 / SC8: share the single Epoch permit owned by EpochMemberMonitor (never allocate a second).
-        // H-P5: share the single synchronous SharedSecretRegistry between OwnerControlBridge and HostControl.
+        // U6 / U8: share the single Epoch permit and subscribe driver-owned immutable receipt index.
         let epoch_cancel = worker_env.epoch_cancel.clone();
-        let control = HostControl::with_secret_registry(
+        let (initial_index, driver_index_rx) = shared_receipts.subscribe_driver_index();
+        let control = HostControl::with_receipt_index(
             configured_slots,
             Arc::clone(&clock) as Arc<dyn Clock>,
             epoch_cancel,
-            owner_bridge.secret_registry(),
+            initial_index,
         );
         let (attempt_runtime, attempt_done_rx, reaper_rx) =
             AttemptRuntime::new(LaneConfig::new(configured_slots, 1));
@@ -716,124 +705,25 @@ impl SessionControlLoop {
             sandbox_deps,
             worker_env,
             shared_receipts,
+            driver_index_rx,
             review_tick,
+            #[cfg(test)]
+            test_transfer_client: None,
         }
     }
 
-    /// Checks whether a Sandbox Stop grant already has a durable `StopDeleted` receipt in
-    /// `SharedReceiptStore`'s in-memory index (zero I/O, zero worker, zero aggregate slot).
-    fn settled_stop_from_index(
-        &self,
-        spec: &object_contract::HostSandboxObjectSpec,
-    ) -> Option<(String, String, u64)> {
-        if spec.origin_physical_epoch != self.sandbox_deps.physical_epoch {
-            return None;
-        }
-        let stop_key = guarded_mutation::ReceiptKey::Stop {
-            delete_request_id: spec.delete_request_id.clone(),
-            sandbox_id: spec.sandbox_id.clone(),
-            incarnation_id: spec.incarnation_id.clone(),
-        };
-        self.shared_receipts.settled_stop_evidence(&stop_key)
-    }
-
-    /// Completes an already-settled Stop replay synchronously from the in-memory index without
-    /// spawning an attempt worker or holding `exec:aggregate` capacity (R10 / B10).
-    fn complete_settled_stop_replay(
+    #[cfg(test)]
+    #[allow(dead_code)]
+    fn set_test_transfer_client(
         &mut self,
-        grant: host_control::AttemptGrant,
-        mut loans: host_control::AttemptLoans,
-        spec: &object_contract::HostSandboxObjectSpec,
-        storage_ref: &str,
-        scope_digest: &str,
-        attachment_generation: u64,
-        emit_notice: bool,
-        queue: &mut std::collections::VecDeque<ControlAction>,
+        client: Arc<dyn file_transfer::SandboxTransferClient>,
     ) {
-        let (outcome, residue, proof) = match sandbox_worker::exact_stop_proof_from_settled(
-            spec,
-            &self.sandbox_deps.physical_epoch,
-            storage_ref,
-            scope_digest,
-            attachment_generation,
-        ) {
-            Ok(proof) => (
-                host_kernel::ExecutorOutcome::Absent {
-                    proof: proof.clone(),
-                },
-                host_control::AttemptResidue::None,
-                Some(host_control::AttemptProof::PhysicalAbsence(proof)),
-            ),
-            Err(reason) => (
-                host_kernel::ExecutorOutcome::Unknown {
-                    what: reason.to_owned(),
-                    inspection: "epoch_replacement_required".to_owned(),
-                    detail: None,
-                },
-                host_control::AttemptResidue::Unknown,
-                None,
-            ),
-        };
-        let returns = AttemptReturns {
-            sandbox_id: loans.sandbox_id.take(),
-            carrier: loans.carrier.take(),
-            bridge: loans.bridge.take(),
-            late_native_id: None,
-            cleanup_facts: None,
-        };
-        let more = self.control.exited(
-            grant.key.clone(),
-            outcome.clone(),
-            returns,
-            residue,
-            proof.clone(),
-            self.clock.now(),
-        );
-        queue.extend(more);
-        if emit_notice {
-            self.attempt_runtime.emit_completed_replay_notice(
-                grant.key,
-                outcome,
-                AttemptReturns::default(),
-                residue,
-                proof,
-            );
-        }
+        self.test_transfer_client = Some(client);
     }
 
-    fn enqueue_settled_stop_replays(&mut self, queue: &mut std::collections::VecDeque<ControlAction>) {
-        for (object_id, spec_val) in self.control.queued_sandbox_stops() {
-            let Ok(spec) = object_contract::parse_sandbox_spec(&spec_val) else {
-                continue;
-            };
-            let Some((storage_ref, scope_digest, attachment_generation)) =
-                self.settled_stop_from_index(&spec)
-            else {
-                continue;
-            };
-            let admitted = self
-                .control
-                .admit_settled_stop_replay(&object_id, self.clock.now());
-            for action in admitted {
-                match action {
-                    ControlAction::SpawnAttempt { grant, loans }
-                        if grant.kind == HostObjectKind::Sandbox
-                            && grant.op == AttemptOp::StopObject =>
-                    {
-                        self.complete_settled_stop_replay(
-                            grant,
-                            loans,
-                            &spec,
-                            &storage_ref,
-                            &scope_digest,
-                            attachment_generation,
-                            false,
-                            queue,
-                        );
-                    }
-                    other => queue.push_back(other),
-                }
-            }
+    fn drain_receipt_index_updates(&mut self) {
+        while let Ok(snapshot) = self.driver_index_rx.try_recv() {
+            self.control.update_receipt_index(snapshot);
         }
     }
 
@@ -845,37 +735,16 @@ impl SessionControlLoop {
     ) -> Result<bool, OuterSessionFailure> {
         let mut should_exchange = false;
         let mut queue = std::collections::VecDeque::from(actions);
-        self.enqueue_settled_stop_replays(&mut queue);
         while let Some(action) = queue.pop_front() {
             match action {
                 ControlAction::SendExchange => should_exchange = true,
                 ControlAction::SpawnAttempt { grant, loans } => {
-                    let spawn_key = grant.key.clone();
                     let kind = grant.kind;
                     let op = grant.op;
                     let operation_tag = object_contract::spec_operation_tag(kind, &grant.spec);
                     let startup_context = self.worker_env.startup_context.clone();
                     let outcome = match kind {
                         HostObjectKind::Sandbox => {
-                            // R10 / B10: settled Stop replays answer directly from the in-memory
-                            // receipt index without spawning a worker or consuming exec:aggregate.
-                            if op == AttemptOp::StopObject
-                                && let Ok(spec) = object_contract::parse_sandbox_spec(&grant.spec)
-                                && let Some((storage_ref, scope_digest, attachment_generation)) =
-                                    self.settled_stop_from_index(&spec)
-                            {
-                                self.complete_settled_stop_replay(
-                                    grant,
-                                    loans,
-                                    &spec,
-                                    &storage_ref,
-                                    &scope_digest,
-                                    attachment_generation,
-                                    true,
-                                    &mut queue,
-                                );
-                                continue;
-                            }
                             let deps = self.sandbox_deps.clone();
                             self.attempt_runtime.spawn(
                                 grant,
@@ -960,6 +829,15 @@ impl SessionControlLoop {
                                 .and_then(serde_json::Value::as_str)
                                 .unwrap_or_default()
                                 .to_owned();
+                            #[cfg(test)]
+                            let sandbox_client = self.test_transfer_client.clone().unwrap_or_else(|| {
+                                Arc::new(file_transfer::OpenShellTransferClient {
+                                    client: self.worker_env.client.clone(),
+                                    physical_epoch: self.worker_env.physical_epoch.clone(),
+                                    docker_socket: self.worker_env.docker_socket.clone(),
+                                }) as Arc<dyn file_transfer::SandboxTransferClient>
+                            });
+                            #[cfg(not(test))]
                             let sandbox_client =
                                 Arc::new(file_transfer::OpenShellTransferClient {
                                     client: self.worker_env.client.clone(),
@@ -981,13 +859,6 @@ impl SessionControlLoop {
                                             Arc::new(self.owner_bridge.clone())
                                                 as Arc<dyn file_transfer::ProviderPublisher>,
                                         ),
-                                        secret_registrar: Some(
-                                            Arc::new(self.owner_bridge.clone())
-                                                as Arc<dyn file_transfer::SecretRegistrar>,
-                                        ),
-                                        prior_static_providers: self
-                                            .control
-                                            .static_provider_bindings_for_attempt(&grant.key),
                                         file_staging_root: self.worker_env.file_staging_root.clone(),
                                     };
                                     self.attempt_runtime.spawn(
@@ -1067,9 +938,6 @@ impl SessionControlLoop {
                                             .worker_env
                                             .collection_scan_root
                                             .clone(),
-                                        native_provider_views: self
-                                            .control
-                                            .provider_secret_views_for_attempt(&grant.key),
                                         checks_fetcher,
                                         candidate_uploader,
                                     };
@@ -1121,45 +989,45 @@ impl SessionControlLoop {
                             }
                         }
                     };
-                    if let SpawnOutcome::Failed { loans, reason } = outcome {
-                        let failed_actions = self.control.step(
-                            ControlEvent::SpawnFailed {
-                                key: spawn_key,
-                                loans,
-                                cause: reason,
-                            },
+                    if let SpawnOutcome::Failed {
+                        grant,
+                        loans,
+                        reason,
+                    } = outcome
+                    {
+                        let failed_actions = self.control.handle_spawn_failure(
+                            grant,
+                            loans,
+                            reason,
                             self.clock.now(),
                         );
                         queue.extend(failed_actions);
                     }
                 }
                 ControlAction::EscalateExpiredQueuedStop {
-                    object_id,
+                    object_id: _,
                     deadline_at: _,
                 } => {
-                    // O3 / H-P1: an expired queued Stop has no worker; keep standing claims
-                    // pinned, fence the physical Epoch (non-blocking), and invalidate control.
-                    if let Some((fence_tx, _)) = &self.sandbox_deps.epoch_fence {
-                        let _ = fence_tx.try_send(Some(
-                            epoch_coordinator::EpochFault::DeleteOutcomeUncertain,
-                        ));
-                    }
-                    let reason = format!(
-                        "queued sandbox stop for {object_id} exceeded release deadline without starting"
-                    );
-                    let invalidated = self.control.step(
-                        ControlEvent::InvalidateEpoch { reason },
-                        self.clock.now(),
-                    );
-                    queue.extend(invalidated);
+                    // U6: HostControl::close_epoch ALREADY closed permits, revoked material,
+                    // and woke the monitor directly before emitting this action.
                 }
                 ControlAction::RetireSandboxReceipts {
                     object_id: _,
+                    sandbox_id,
+                    origin_physical_epoch,
                     create_request_id,
                     delete_request_id,
                 } => {
-                    self.shared_receipts.enqueue_ack(create_request_id);
-                    self.shared_receipts.enqueue_ack(delete_request_id);
+                    self.shared_receipts.enqueue_ack_verified(
+                        create_request_id,
+                        sandbox_id.clone(),
+                        origin_physical_epoch.clone(),
+                    );
+                    self.shared_receipts.enqueue_ack_verified(
+                        delete_request_id,
+                        sandbox_id,
+                        origin_physical_epoch,
+                    );
                 }
                 ControlAction::EpochInvalidated { reason: _ } => {
                     return Err(OuterSessionFailure::terminal(
@@ -1169,11 +1037,6 @@ impl SessionControlLoop {
                         "nanohost epoch member failed",
                     ));
                 }
-            }
-            // H-P6: settled Stop replays answer from ReceiptStore's in-memory index before
-            // ordinary exec:aggregate scheduling, with zero pool task.
-            if queue.is_empty() {
-                self.enqueue_settled_stop_replays(&mut queue);
             }
         }
         Ok(should_exchange)
@@ -1185,13 +1048,7 @@ impl SessionControlLoop {
         authority: Option<&str>,
         sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
     ) -> Result<bool, OuterSessionFailure> {
-        if matches!(msg, sandbox_worker::OwnerControlMsg::InvalidateEpoch { .. })
-            && let Some((fence_tx, _)) = &self.sandbox_deps.epoch_fence
-        {
-            let _ = fence_tx.try_send(Some(
-                epoch_coordinator::EpochFault::TerminalSession,
-            ));
-        }
+        self.drain_receipt_index_updates();
         let actions =
             sandbox_worker::handle_owner_control_msg(&mut self.control, msg, self.clock.now());
         self.apply_control_actions(actions, authority, sender)
@@ -1203,14 +1060,10 @@ impl SessionControlLoop {
         authority: Option<&str>,
         sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
     ) -> Result<bool, OuterSessionFailure> {
-        let actions = self.control.exited(
-            notice.key,
-            notice.outcome,
-            notice.returns,
-            notice.residue,
-            notice.proof,
-            self.clock.now(),
-        );
+        self.drain_receipt_index_updates();
+        let actions = self
+            .control
+            .step(ControlEvent::AttemptExited(notice), self.clock.now());
         self.apply_control_actions(actions, authority, sender)
     }
 
@@ -1219,6 +1072,7 @@ impl SessionControlLoop {
         authority: Option<&str>,
         sender: Option<&h2::client::SendRequest<bytes::Bytes>>,
     ) -> Result<bool, OuterSessionFailure> {
+        self.drain_receipt_index_updates();
         let mut should_exchange = false;
         let standing_losses = self.control.poll_standing_health_losses();
         for (object_id, incarnation_id) in standing_losses {
@@ -1271,6 +1125,9 @@ impl SessionControlLoop {
             tokio::select! {
                 biased;
                 () = member_failure.cancelled() => return Err(DriveInterrupt::MemberFailed),
+                Some(snap) = self.driver_index_rx.recv() => {
+                    self.control.update_receipt_index(snap);
+                }
                 Some(msg) = self.owner_rx.recv() => {
                     match self.handle_owner_msg(msg, authority, sender) {
                         Ok(dirty) => should_exchange |= dirty,
@@ -1355,12 +1212,7 @@ async fn run_object_exchange(
         Ok(pair) => pair,
         Err(DriveInterrupt::MemberFailed) => {
             let fault = coordinator.lock().await.wait().await;
-            let _ = session_loop.control.step(
-                ControlEvent::InvalidateEpoch {
-                    reason: "nanohost epoch member failed".to_owned(),
-                },
-                session_loop.clock.now(),
-            );
+            let _ = session_loop.control.close_epoch("nanohost epoch member failed");
             return Err(attach_member_failure(
                 OuterSessionFailure::terminal(
                     OuterSessionStage::Poll,
@@ -1423,7 +1275,7 @@ async fn run_sessions(
     let reconnect_gate = receipt_store.reconnect_gate.clone();
     // H-P6 / R10 (B11): in-memory receipt index + single dedicated writer thread; refuse start
     // if the initial receipt directory index scan fails.
-    let shared_receipts = match receipt_store::SharedReceiptStore::try_new(receipt_store) {
+    let shared_receipts = match SharedReceiptStore::try_new(receipt_store) {
         Ok(store) => store,
         Err(_) => {
             coordinator.invalidate_startup();
@@ -1467,7 +1319,7 @@ async fn run_sessions(
         // performs synchronous file reads on the driver thread.
         let slot_paths = session_inputs.slot_paths.clone();
         let sel_ctx = selection_context.clone();
-        let cred_rx = attempt_runtime::spawn_epoch_blocking("select-credential", move || {
+        let cred_rx = exec_core::spawn_epoch_blocking("select-credential", move || {
             nanocore_session::select_and_present_credential(&slot_paths, &sel_ctx)
         });
         let presentation = match session_loop
@@ -1478,12 +1330,7 @@ async fn run_sessions(
             Ok((Err(_), _)) => nanocore_session::CredentialPresentationOutcome::NonReady,
             Err(DriveInterrupt::MemberFailed) => {
                 let fault = coordinator.lock().await.wait().await;
-                let _ = session_loop.control.step(
-                    ControlEvent::InvalidateEpoch {
-                        reason: "nanohost epoch member failed".to_owned(),
-                    },
-                    session_loop.clock.now(),
-                );
+                let _ = session_loop.control.close_epoch("nanohost epoch member failed");
                 return Err(attach_member_failure(
                     terminal_connect("nanohost epoch member failed"),
                     fault,
@@ -1520,12 +1367,7 @@ async fn run_sessions(
                 Ok(pair) => pair,
                 Err(DriveInterrupt::MemberFailed) => {
                     let fault = coordinator.lock().await.wait().await;
-                    let _ = session_loop.control.step(
-                        ControlEvent::InvalidateEpoch {
-                            reason: "nanohost epoch member failed".to_owned(),
-                        },
-                        session_loop.clock.now(),
-                    );
+                    let _ = session_loop.control.close_epoch("nanohost epoch member failed");
                     return Err(attach_member_failure(
                         terminal_connect("nanohost epoch member failed"),
                         fault,
@@ -1570,7 +1412,7 @@ async fn run_sessions(
                         retry_deadline
                     };
                     let retry_bound =
-                        exec_ctx::ExecDeadline::from_std_deadline(retry_deadline.into_std());
+                        exec_core::ExecDeadline::from_std_deadline(retry_deadline.into_std());
                     match session_loop
                         .drive_while(
                             &member_failure,
@@ -1583,12 +1425,7 @@ async fn run_sessions(
                         Ok(_) => {}
                         Err(DriveInterrupt::MemberFailed) => {
                             let fault = coordinator.lock().await.wait().await;
-                            let _ = session_loop.control.step(
-                                ControlEvent::InvalidateEpoch {
-                                    reason: "nanohost epoch member failed".to_owned(),
-                                },
-                                session_loop.clock.now(),
-                            );
+                            let _ = session_loop.control.close_epoch("nanohost epoch member failed");
                             return Err(attach_member_failure(
                                 terminal_connect("nanohost epoch member failed"),
                                 fault,
@@ -1642,12 +1479,7 @@ async fn run_sessions(
                             Ok((res, _)) => res,
                             Err(DriveInterrupt::MemberFailed) => {
                                 let fault = coordinator.lock().await.wait().await;
-                                let _ = session_loop.control.step(
-                                    ControlEvent::InvalidateEpoch {
-                                        reason: "nanohost epoch member failed".to_owned(),
-                                    },
-                                    session_loop.clock.now(),
-                                );
+                                let _ = session_loop.control.close_epoch("nanohost epoch member failed");
                                 return Err(attach_member_failure(readiness_member_failure(), fault));
                             }
                             Err(DriveInterrupt::ControlFailure(failure)) => {
@@ -1747,12 +1579,7 @@ async fn run_sessions(
                     Ok((res, _)) => res?,
                     Err(DriveInterrupt::MemberFailed) => {
                         let fault = coordinator.lock().await.wait().await;
-                        let _ = session_loop.control.step(
-                            ControlEvent::InvalidateEpoch {
-                                reason: "nanohost epoch member failed".to_owned(),
-                            },
-                            session_loop.clock.now(),
-                        );
+                        let _ = session_loop.control.close_epoch("nanohost epoch member failed");
                         return Err(attach_member_failure(
                             readiness_member_failure().with_reconnect_after(reconnect_after),
                             fault,
@@ -1784,12 +1611,7 @@ async fn run_sessions(
                     }
                     Err(DriveInterrupt::MemberFailed) => {
                         let fault = coordinator.lock().await.wait().await;
-                        let _ = session_loop.control.step(
-                            ControlEvent::InvalidateEpoch {
-                                reason: "nanohost epoch member failed".to_owned(),
-                            },
-                            session_loop.clock.now(),
-                        );
+                        let _ = session_loop.control.close_epoch("nanohost epoch member failed");
                         return Err(attach_member_failure(
                             readiness_member_failure().with_reconnect_after(Some(generation)),
                             fault,
@@ -1820,12 +1642,11 @@ async fn run_sessions(
                 let signal_for_commit = member_failure.clone();
                 let fence_snapshot = fence_started;
                 let rebuild_marker = session_inputs.rebuild_marker.clone();
-                let commit_rx = attempt_runtime::spawn_epoch_blocking("commit-readiness", move || {
+                let commit_rx = exec_core::spawn_epoch_blocking("commit-readiness", move || {
                     note_readiness_commit_boundary();
-                    let epoch = match signal_for_commit.begin_consumption() {
-                        Ok(epoch) => epoch,
-                        Err(()) => return Err((readiness_member_failure(), renewed_proof)),
-                    };
+                    if signal_for_commit.begin_consumption().is_err() {
+                        return Err((readiness_member_failure(), renewed_proof));
+                    }
                     let removed = if let Some(started) = fence_snapshot {
                         match epoch_evidence::clear_fence_started_at(&rebuild_marker) {
                             Ok(()) => Some(started),
@@ -1846,7 +1667,7 @@ async fn run_sessions(
                     } else {
                         None
                     };
-                    match signal_for_commit.finish_consumption(epoch, || {}) {
+                    match signal_for_commit.finish_consumption(|| {}) {
                         Ok(()) => {
                             if let Some(proof) = renewed_proof {
                                 if signal_for_commit.is_failed() {
@@ -1904,12 +1725,7 @@ async fn run_sessions(
                     }
                     Err(DriveInterrupt::MemberFailed) => {
                         let fault = coordinator.lock().await.wait().await;
-                        let _ = session_loop.control.step(
-                            ControlEvent::InvalidateEpoch {
-                                reason: "nanohost epoch member failed".to_owned(),
-                            },
-                            session_loop.clock.now(),
-                        );
+                        let _ = session_loop.control.close_epoch("nanohost epoch member failed");
                         return Err(attach_member_failure(
                             readiness_member_failure().with_reconnect_after(Some(generation)),
                             fault,
@@ -1991,12 +1807,7 @@ async fn run_sessions(
                         biased;
                         () = member_failure.cancelled() => {
                             let fault = coordinator.lock().await.wait().await;
-                            let _ = session_loop.control.step(
-                                ControlEvent::InvalidateEpoch {
-                                    reason: "nanohost epoch member failed".to_owned(),
-                                },
-                                session_loop.clock.now(),
-                            );
+                            let _ = session_loop.control.close_epoch("nanohost epoch member failed");
                             return Err(attach_member_failure(
                                 OuterSessionFailure::terminal(
                                     OuterSessionStage::Poll,
@@ -2009,6 +1820,9 @@ async fn run_sessions(
                         }
                         closed = established.wait_closed() => {
                             return Err(closed);
+                        }
+                        Some(snap) = session_loop.driver_index_rx.recv() => {
+                            session_loop.control.update_receipt_index(snap);
                         }
                         Some(msg) = session_loop.owner_rx.recv() => {
                             if session_loop
@@ -2065,7 +1879,7 @@ async fn run_sessions(
                     note_outer_session_reconnect_delay();
                     // H-P6 / SC3: bound reconnect backoff via ExecDeadline while resident driver
                     // continues servicing ticks, exits, and owner messages.
-                    let reconnect_bound = exec_ctx::ExecDeadline::from_std_deadline(
+                    let reconnect_bound = exec_core::ExecDeadline::from_std_deadline(
                         (tokio::time::Instant::now() + OUTER_SESSION_RECONNECT_DELAY).into_std(),
                     );
                     match session_loop
@@ -2079,12 +1893,7 @@ async fn run_sessions(
                     {
                         Ok(_) => {}
                         Err(DriveInterrupt::MemberFailed) => {
-                            let _ = session_loop.control.step(
-                                ControlEvent::InvalidateEpoch {
-                                    reason: "nanohost epoch member failed".to_owned(),
-                                },
-                                session_loop.clock.now(),
-                            );
+                            let _ = session_loop.control.close_epoch("nanohost epoch member failed");
                             return Err(OuterSessionFailure::terminal(
                                 OuterSessionStage::Connect,
                                 OuterSessionOperation::None,
@@ -2105,12 +1914,7 @@ async fn run_sessions(
                     }
                 }
                 OuterSessionDisposition::Terminal => {
-                    let _ = session_loop.control.step(
-                        ControlEvent::InvalidateEpoch {
-                            reason: "outer_session_terminal".to_owned(),
-                        },
-                        session_loop.clock.now(),
-                    );
+                    let _ = session_loop.control.close_epoch("outer_session_terminal");
                     if initial_startup_deadline.is_some() {
                         coordinator.lock().await.invalidate_startup();
                     } else {
@@ -5035,3 +4839,11 @@ mod live_inspection_tests;
 mod host_acceptance_a_tests;
 #[cfg(test)]
 mod host_acceptance_b_tests;
+#[cfg(test)]
+mod host_fix_delta_a_tests;
+#[cfg(test)]
+mod host_fix_delta_b_tests;
+#[cfg(test)]
+mod host_u3_cases_a_tests;
+#[cfg(test)]
+mod host_u3_cases_b_tests;

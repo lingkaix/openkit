@@ -368,7 +368,7 @@ impl InspectionServer {
         let listener =
             UnixListener::from_std(listener).map_err(|_| Failure::MeasurementUnavailable)?;
         let observed = Arc::clone(&state);
-        let task = crate::attempt_runtime::spawn_epoch_standing_task(
+        let task = crate::exec_core::spawn_epoch_standing_task(
             "live-inspection-server",
             async move {
             let slots = Arc::new(Semaphore::new(4));
@@ -380,9 +380,9 @@ impl InspectionServer {
                         let state = Arc::clone(&observed);
                         let sources = sources.clone();
                         let slots = Arc::clone(&slots);
-                        crate::attempt_runtime::spawn_in_join_set(&mut exchanges, async move {
+                        crate::exec_core::spawn_in_join_set(&mut exchanges, async move {
                             let deadline = Instant::now() + SERVER_LIMIT;
-                            let _ = crate::exec_ctx::ExecDeadline::from_std_deadline(deadline)
+                            let _ = crate::exec_core::ExecDeadline::from_std_deadline(deadline)
                                 .run_cancellable(
                                     exchange(stream, state, sources, slots, uid, deadline),
                                 )
@@ -452,7 +452,7 @@ async fn exchange(
     };
     let producer = Arc::clone(&state);
     let requested = nonce.clone();
-    let measured = crate::attempt_runtime::spawn_epoch_blocking("live-inspection-measure", move || {
+    let measured = crate::exec_core::spawn_epoch_blocking("live-inspection-measure", move || {
         let _occupied = slot;
         measure(&producer, &sources, &requested, deadline)
     })
@@ -761,7 +761,7 @@ const UNIT_ABSENT_WHEN_EMPTY: [&str; 2] = ["ExecStop", "DeviceAllow"];
 /// Invokes only a fixed read, with a bounded nonblocking stdout and killed child on error.
 fn systemd_observation(deadline: Instant) -> Result<String, Failure> {
     check_deadline(deadline).map_err(|_| Failure::UnitUnavailable)?;
-    let mut cmd = crate::exec_ctx::command_pgid("/usr/bin/systemctl");
+    let mut cmd = crate::exec_core::command_pgid("/usr/bin/systemctl");
     cmd.env_clear()
         .env("LC_ALL", "C")
         .args(["--no-pager", "--all", "show"])
@@ -777,7 +777,7 @@ fn systemd_observation(deadline: Instant) -> Result<String, Failure> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let bound = crate::exec_ctx::ExecDeadline::from_std_deadline(deadline);
+    let bound = crate::exec_core::ExecDeadline::from_std_deadline(deadline);
     let mut registered = bound
         .spawn_pgid(&mut cmd)
         .map_err(|_| Failure::UnitUnavailable)?
@@ -808,7 +808,7 @@ fn systemd_observation(deadline: Instant) -> Result<String, Failure> {
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    crate::exec_ctx::sleep_blocking_step(Duration::from_millis(5))
+                    crate::exec_core::sleep_blocking_step(Duration::from_millis(5))
                 }
                 Err(_) => return Err(Failure::UnitUnavailable),
             }
@@ -1284,7 +1284,7 @@ pub(crate) fn cli() -> Result<(), Failure> {
         .build()
         .map_err(|_| Failure::MeasurementUnavailable)?;
     let result = runtime.block_on(async {
-        crate::exec_ctx::ExecDeadline::from_std_deadline(deadline)
+        crate::exec_core::ExecDeadline::from_std_deadline(deadline)
             .run_cancellable(inspect_at(&nonce, ENTRY, 0))
             .await
             .map_err(|_| Failure::MeasurementUnavailable)?

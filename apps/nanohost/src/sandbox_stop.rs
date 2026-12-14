@@ -403,7 +403,7 @@ async fn inspect_container(
 pub(crate) async fn observe_readiness_containers(
     socket: &Path,
 ) -> Result<Vec<ReadinessContainer>, &'static str> {
-    crate::exec_ctx::ExecDeadline::from_std_deadline(Instant::now() + Duration::from_secs(20))
+    crate::exec_core::ExecDeadline::from_std_deadline(Instant::now() + Duration::from_secs(20))
         .run_cancellable(async {
         let client = daemon_client(socket)?;
         let listed = daemon_inventory(&client).await?;
@@ -557,7 +557,7 @@ impl StopContainers {
                 }
             }
             if attempt < 2 {
-                crate::exec_ctx::sleep_async_step(Duration::from_millis(20)).await;
+                crate::exec_core::sleep_async_step(Duration::from_millis(20)).await;
             }
         }
         Err("Live Sandbox container has no proved cgroup")
@@ -608,7 +608,7 @@ impl StopContainers {
 
     /// Freezes every extant original group and observes frozen state before source withdrawal,
     /// checking `ExecCtx` before each cgroup control write and during wait (D5, A3).
-    pub(crate) fn freeze_with_ctx(&self, ctx: &crate::exec_ctx::ExecCtx) -> Result<(), &'static str> {
+    pub(crate) fn freeze_with_ctx(&self, ctx: &crate::exec_core::ExecCtx) -> Result<(), &'static str> {
         for group in &self.groups {
             ctx.check()
                 .map_err(|_| "Sandbox cgroup freeze aborted before control write")?;
@@ -626,7 +626,7 @@ impl StopContainers {
     #[allow(dead_code)]
     pub(crate) fn kill_join_with_ctx(
         &self,
-        ctx: &crate::exec_ctx::ExecCtx,
+        ctx: &crate::exec_core::ExecCtx,
     ) -> Result<(), &'static str> {
         for group in &self.groups {
             ctx.check()
@@ -702,7 +702,7 @@ impl StopContainers {
         &self,
         deadline: Instant,
     ) -> Result<(), Cow<'static, str>> {
-        let bound = crate::exec_ctx::ExecDeadline::from_std_deadline(deadline);
+        let bound = crate::exec_core::ExecDeadline::from_std_deadline(deadline);
         self.remove_and_prove_bound(&bound).await
     }
 
@@ -710,14 +710,14 @@ impl StopContainers {
     #[allow(dead_code)]
     pub(crate) async fn remove_and_prove_with_ctx(
         &self,
-        ctx: &crate::exec_ctx::ExecCtx,
+        ctx: &crate::exec_core::ExecCtx,
     ) -> Result<(), Cow<'static, str>> {
         self.remove_and_prove_bound(ctx.as_deadline()).await
     }
 
     async fn remove_and_prove_bound(
         &self,
-        deadline: &crate::exec_ctx::ExecDeadline,
+        deadline: &crate::exec_core::ExecDeadline,
     ) -> Result<(), Cow<'static, str>> {
         let live = deadline
             .run_cancellable(self.inventory())
@@ -764,7 +764,7 @@ impl StopContainers {
     async fn remove_record(
         &self,
         id: &str,
-        deadline: &crate::exec_ctx::ExecDeadline,
+        deadline: &crate::exec_core::ExecDeadline,
     ) -> Result<http::StatusCode, Cow<'static, str>> {
         const DELETION_EXPIRED: &str = "Sandbox Docker removal unproved: DELETE exceeded the original Stop allowance; retry the original Sandbox Stop";
         if deadline.check().is_err() {
@@ -793,7 +793,7 @@ impl StopContainers {
     async fn observe_exit_after_conflict(
         &self,
         id: &str,
-        deadline: &crate::exec_ctx::ExecDeadline,
+        deadline: &crate::exec_core::ExecDeadline,
     ) -> Result<bool, &'static str> {
         deadline
             .run_cancellable(async {
@@ -953,7 +953,7 @@ fn write_control(group: &Path, root: &Path, name: &str, value: &[u8]) -> Result<
 fn wait_state_with_ctx(
     group: &Path,
     root: &Path,
-    ctx: &crate::exec_ctx::ExecCtx,
+    ctx: &crate::exec_core::ExecCtx,
     predicate: impl Fn((bool, bool)) -> bool,
 ) -> Result<(), &'static str> {
     loop {
@@ -966,7 +966,7 @@ fn wait_state_with_ctx(
         if wait.is_zero() {
             return Err("Sandbox cgroup transition unproved at deadline");
         }
-        crate::exec_ctx::sleep_blocking_step(wait);
+        crate::exec_core::sleep_blocking_step(wait);
     }
 }
 
