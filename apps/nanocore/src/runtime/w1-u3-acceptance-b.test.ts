@@ -1,6 +1,5 @@
 // openkit-test-platform: posix
 
-import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { connect as connectHttp2, createServer as createHttp2Server } from 'node:http2';
@@ -24,7 +23,6 @@ import {
 } from '../config/runtime-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
-import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -43,7 +41,6 @@ import {
   targetId,
 } from '../storage/core-write-witness-host.fixture.js';
 import { arm, journal, observe, within } from '../storage/core-write-witness-journal.fixture.js';
-import { transport } from '../storage/core-write-witness-transport.fixture.js';
 import { openCoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
@@ -51,7 +48,6 @@ import { resolveTargetPublicationBarrier } from '../storage/nanohost-transport-o
 import {
   currentAdmittedTestNanoHostStorage,
   mutateAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
@@ -96,7 +92,6 @@ import {
   registerNanoHostSessionEffectRoutes,
 } from './nanohost-session-dispatch.js';
 import { waitForNanoHostTargetPublicationHelper } from './turn-nanohost-target-read.js';
-import { readWorkerImageSettlement } from './worker-image-settlements.js';
 
 function observeEntries() {
   const events: CoreWriteEntryObservation[] = [];
@@ -112,8 +107,14 @@ function observeEntries() {
   return { events, posted };
 }
 
-const objectId = '1'.repeat(64);
-const imageDigest = `sha256:${'d'.repeat(64)}`;
+import {
+  build,
+  identity,
+  imageDigest,
+  objectId,
+  openImageSession as open,
+  success,
+} from '../storage/core-write-witness-image.fixture.js';
 
 const sandbox = 'sbxi_01950000-0000-7000-8000-000000000303';
 function makeSandboxSpec(incarnationId: string, deleteRequestId: string): HostSandboxObjectSpec {
@@ -141,53 +142,6 @@ function makeSandboxSpec(incarnationId: string, deleteRequestId: string): HostSa
   };
 }
 
-async function open() {
-  const f = await transport();
-  // app.ts attaches the production publication barrier before binding the physical session.
-  const barrier = f.storage.v2?.publicationBarrier ?? f.storage.publicationBarrier;
-  if (!barrier) throw new Error('Missing publication barrier');
-  f.authority.bindPublicationBarrier!(barrier);
-  const peer = await f.connectPeer();
-  expect(await peer.admit()).toMatchObject({ ok: true, connectionGeneration: 1 });
-  const nativeStorage = { state: 'ready' as const, value: f.storage };
-  const dispatch = createNanoHostSessionDispatch({
-    coreDb: f.core,
-    nativeStorage,
-    sessionAuthority: f.authority,
-    fileAdmission: new FileStorageAdmission(f.core.dataRoot, () => 0n),
-    settlePreparedImage: async (input) => {
-      await settlePreparedNanoHostImage(f.core, nativeStorage, input);
-    },
-  });
-  await dispatch.readiness!(
-    peer.physical,
-    Buffer.from(JSON.stringify(testNanoHostReadiness(physicalEpoch, 1, receiptStoreId))),
-    {
-      coreDb: f.core,
-      nativeStorage: f.storage,
-      deploymentId: f.deploymentId,
-      identityId: targetId,
-      targetId,
-    }
-  );
-  const exchange = dispatch.objectExchange!;
-  const sync = (seq: number, appliedRevision: number, ...objects: unknown[]) =>
-    exchange.exchange(
-      peer.physical,
-      Buffer.from(
-        JSON.stringify(
-          HostObjectInventorySchema.parse({
-            ...JSON.parse(inventory(seq).toString()),
-            appliedRevision,
-            objects,
-          })
-        )
-      )
-    );
-  const receipt = () =>
-    readAdmittedTestNanoHost(f.core, (sqlite) => readWorkerImageSettlement({ sqlite }, objectId));
-  return { ...f, dispatch, peer, exchange, sync, receipt };
-}
 type Fx = Awaited<ReturnType<typeof open>>;
 
 function simpleImage(id = objectId) {
@@ -818,45 +772,6 @@ it('RB23 WB5 an existing Run under a different admission digest cannot prove a T
   expect(step()).toMatchObject({ state: 'intent' });
   const result = await observe(f.dispatch.admitSandboxAllocation!({ spec }));
   expect(result.ok).toBe(false);
-});
-
-const identity = {
-  authoredArtifactId: 'ar_00000000-0000-7ce7-b2d8-9d02176fb5b5',
-  authoredArtifactVersion: 1 as const,
-  authoredContentDigest: `sha256:${'a'.repeat(64)}`,
-  inputDigest: `sha256:${'b'.repeat(64)}`,
-};
-
-async function build({ exchange }: Fx) {
-  const dockerfileBody = Buffer.from('FROM scratch\n');
-  const dockerfileDigest = `sha256:${createHash('sha256').update(dockerfileBody).digest('hex')}`;
-  return exchange.admitImageObject({
-    objectId,
-    operation: 'image.build',
-    dockerfileBody,
-    spec: {
-      operation: 'build',
-      contextRef: 'source',
-      contextDigest: imageDigest,
-      dockerfileDigest,
-      dockerfileByteLength: dockerfileBody.length,
-      arguments: {},
-      argumentsDigest: imageDigest,
-      egress: [],
-      layerLimit: 4,
-      outputLimitBytes: 1048576,
-      timeLimitSeconds: 60,
-    },
-    settlementMeta: { ...identity, operation: 'image.build' },
-  });
-}
-
-const success = (result: object) => ({
-  id: objectId,
-  kind: 'image',
-  phase: 'succeeded',
-  attempt: 1,
-  result,
 });
 
 function target(f: Fx) {

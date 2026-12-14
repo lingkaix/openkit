@@ -6,11 +6,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import { HostObjectInventorySchema, type HostSandboxObjectSpec } from '@openkit/worker-protocol';
+import type { HostSandboxObjectSpec } from '@openkit/worker-protocol';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { settlePreparedNanoHostImage } from '../app.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
-import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -25,6 +23,14 @@ import {
   receiptStoreId,
   targetId,
 } from '../storage/core-write-witness-host.fixture.js';
+import {
+  acquire,
+  build,
+  imageDigest,
+  objectId,
+  openImageSession as open,
+  success,
+} from '../storage/core-write-witness-image.fixture.js';
 import { journal, observe, within } from '../storage/core-write-witness-journal.fixture.js';
 import { transport } from '../storage/core-write-witness-transport.fixture.js';
 import { openCoreDb, openWorkspaceReadDb } from '../storage/db.js';
@@ -33,17 +39,12 @@ import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-tra
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
   testNanoHostRecoveryJoins,
 } from '../test-support/admitted-nanohost.js';
 import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environment.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
-import {
-  createTestServerThread,
-  createTestServerWorkStore,
-} from '../test-support/server-work-store.js';
 import { createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { publishCoreJournal } from './core-journal-owner.js';
@@ -52,20 +53,9 @@ import {
   createSchedulerExecutionAttempt,
   finalizeSchedulerExecutionAttemptInput,
 } from './execution-attempt-records.js';
-import { commandInputHash } from './idempotent-command.js';
-import { createNanoHostSessionDispatch } from './nanohost-session-dispatch.js';
 import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
 import type { WorkerGovernanceBackend } from './worker-governance-backend.js';
-import { readWorkerImageSettlement } from './worker-image-settlements.js';
 
-const objectId = '1'.repeat(64);
-const imageDigest = `sha256:${'d'.repeat(64)}`;
-const identity = {
-  authoredArtifactId: 'ar_00000000-0000-7ce7-b2d8-9d02176fb5b5',
-  authoredArtifactVersion: 1 as const,
-  authoredContentDigest: `sha256:${'a'.repeat(64)}`,
-  inputDigest: `sha256:${'b'.repeat(64)}`,
-};
 const sandbox = 'sbxi_01950000-0000-7000-8000-000000000303';
 const prior = 'hepoch_01950000-0000-7000-8000-000000000091';
 const exportSpec = {
@@ -104,115 +94,7 @@ function makeSandboxSpec(incarnationId: string, deleteRequestId: string): HostSa
   };
 }
 
-async function open() {
-  const f = await transport();
-  // app.ts attaches the production publication barrier before binding the physical session.
-  const barrier = f.storage.v2?.publicationBarrier ?? f.storage.publicationBarrier;
-  if (!barrier) throw new Error('Missing publication barrier');
-  f.authority.bindPublicationBarrier!(barrier);
-  const peer = await f.connectPeer();
-  expect(await peer.admit()).toMatchObject({ ok: true, connectionGeneration: 1 });
-  const nativeStorage = { state: 'ready' as const, value: f.storage };
-  const dispatch = createNanoHostSessionDispatch({
-    coreDb: f.core,
-    nativeStorage,
-    sessionAuthority: f.authority,
-    fileAdmission: new FileStorageAdmission(f.core.dataRoot, () => 0n),
-    settlePreparedImage: (input) => settlePreparedNanoHostImage(f.core, nativeStorage, input),
-  });
-  await dispatch.readiness!(
-    peer.physical,
-    Buffer.from(JSON.stringify(testNanoHostReadiness(physicalEpoch, 1, receiptStoreId))),
-    {
-      coreDb: f.core,
-      nativeStorage: f.storage,
-      deploymentId: f.deploymentId,
-      identityId: targetId,
-      targetId,
-    }
-  );
-  const exchange = dispatch.objectExchange!;
-  const sync = (seq: number, appliedRevision: number, ...objects: unknown[]) =>
-    exchange.exchange(
-      peer.physical,
-      Buffer.from(
-        JSON.stringify(
-          HostObjectInventorySchema.parse({
-            ...JSON.parse(inventory(seq).toString()),
-            appliedRevision,
-            objects,
-          })
-        )
-      )
-    );
-  const receipt = () =>
-    readAdmittedTestNanoHost(f.core, (sqlite) => readWorkerImageSettlement({ sqlite }, objectId));
-  return { ...f, dispatch, peer, exchange, sync, receipt };
-}
 type Fx = Awaited<ReturnType<typeof open>>;
-
-async function build({ exchange }: Fx) {
-  const dockerfileBody = Buffer.from('FROM scratch\n');
-  const dockerfileDigest = `sha256:${createHash('sha256').update(dockerfileBody).digest('hex')}`;
-  return exchange.admitImageObject({
-    objectId,
-    operation: 'image.build',
-    dockerfileBody,
-    spec: {
-      operation: 'build',
-      contextRef: 'source',
-      contextDigest: imageDigest,
-      dockerfileDigest,
-      dockerfileByteLength: dockerfileBody.length,
-      arguments: {},
-      argumentsDigest: imageDigest,
-      egress: [],
-      layerLimit: 4,
-      outputLimitBytes: 1048576,
-      timeLimitSeconds: 60,
-    },
-    settlementMeta: { ...identity, operation: 'image.build' },
-  });
-}
-
-async function acquire(f: Fx) {
-  const { exchange } = f;
-  const actor = { kind: 'user' as const, id: ensureLocalUser(f.core) };
-  const store = await createTestServerWorkStore(f.core);
-  const thread = await createTestServerThread(store, f.core, 'U4', 'conversation');
-  const turn = await store.createServerTurn(thread.id, 'Original image', actor);
-  const imageExecution = { actor, workId: turn.id, authorize: () => true };
-  const send = () =>
-    exchange.admitImageObject({
-      objectId,
-      operation: 'image.acquire',
-      spec: { operation: 'acquire', imageReference: imageDigest },
-      settlementMeta: {
-        ...identity,
-        operation: 'image.acquire',
-        inputDigest: commandInputHash({
-          kind: 'reference',
-          pullPolicy: 'never',
-          ref: imageDigest,
-        }),
-      },
-      imageExecution,
-    });
-  const steps = () =>
-    f.core.sqlite
-      .prepare(
-        "SELECT state, work_id AS work FROM control_execution_steps JOIN control_executions ON id=execution_id WHERE json_extract(invocation_json, '$.carriage.operation') = 'image.acquire'"
-      )
-      .all();
-  return { send, steps, imageExecution, turn };
-}
-const success = (result: object) => ({
-  id: objectId,
-  kind: 'image',
-  phase: 'succeeded',
-  attempt: 1,
-  result,
-});
 
 async function allocationRequest() {
   const f = await open();
