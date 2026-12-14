@@ -714,26 +714,23 @@ export function matchesIdleDeleteScopeRefs(
 
 /** Out-of-band worker runtime hooks for Core journal execution (never placed inside frozen commands, D1-W11-3). */
 export interface CoreJournalWorkerHooks {
-  readonly beforeWithdrawDecision?: (() => void) | undefined;
-  readonly withFreshReadOnlyNative?:
-    | (<Value>(path: string, read: (freshNative: Database.Database) => Value) => Value)
-    | undefined;
-  readonly readAuthoritativeTargetEpoch?:
-    | ((dataRoot: string, targetId: string) => string | null | undefined)
-    | undefined;
-  readonly verifyNativeHandoffReceipt?:
-    | ((
-        dataRoot: string,
-        input: {
-          readonly targetId: string;
-          readonly objectId: string;
-          readonly handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
-          readonly originalKey: string;
-          readonly resultDigest: string;
-          readonly meta: Record<string, unknown>;
-        }
-      ) => boolean)
-    | undefined;
+  readonly beforeWithdrawDecision: () => void;
+  readonly withFreshReadOnlyNative: <Value>(
+    path: string,
+    read: (freshNative: Database.Database) => Value
+  ) => Value;
+  readonly readAuthoritativeTargetEpoch: (dataRoot: string, targetId: string) => string | null;
+  readonly verifyNativeHandoffReceipt: (
+    dataRoot: string,
+    input: {
+      readonly targetId: string;
+      readonly objectId: string;
+      readonly handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
+      readonly originalKey: string;
+      readonly resultDigest: string;
+      readonly meta: Record<string, unknown>;
+    }
+  ) => boolean;
 }
 
 /**
@@ -769,8 +766,8 @@ export interface CoreJournalDesiredBridge {
       readonly writeInspectionStep: (...args: never[]) => unknown;
       readonly settleInspectionResult: (...args: never[]) => unknown;
     },
-    nanoHost?: NanoHostCoreReads,
-    hooks?: CoreJournalWorkerHooks
+    hooks: CoreJournalWorkerHooks,
+    nanoHost?: NanoHostCoreReads
   ) => unknown;
   readonly applyCoreImageResult: (
     db: CoreDb,

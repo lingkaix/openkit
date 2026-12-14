@@ -37,10 +37,10 @@ import {
   startProductTurn,
   verifyAcceptedTurnLineage,
 } from './runtime/product-turn-start.js';
+import { admitCoreScheduler } from './runtime/scheduler-admission-operations.js';
 import type { TurnCommandRuntimeContext, TurnExecutor } from './runtime/types.js';
 import { terminalizeGovernedWorkerTurn } from './runtime/worker-turn-failure.js';
 import { listSchedulerAdmissionEntriesForWorkspace } from './scheduler-records.js';
-import { admitCoreScheduler } from './storage/control-store-admission.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import { projectProductTurn } from './turn-error-presentation.js';
 

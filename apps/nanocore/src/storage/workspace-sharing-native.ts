@@ -541,7 +541,9 @@ export function applyControlCoreSharing(
   if (input.command === 'workspace.retire-quarantined')
     return {
       kind: 'retirement',
-      value: applyControlWorkspaceRetirement(db, presentControlFacts(input.actor), input.request),
+      value: applyControlWorkspaceRetirement(db, presentControlFacts(input.actor), input.request, {
+        recordControlCommandRequestRecordInDb,
+      }),
     };
   const { receipt, request, command } = input;
   const actor = presentControlFacts(input.actor);

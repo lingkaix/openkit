@@ -3983,7 +3983,7 @@ export function reserveCoreIdleCleanupInDb(
   input: IdleCleanupIntent,
   native: CoreDb['sqlite'] | undefined,
   desiredBridge: CoreJournalDesiredBridge,
-  hooks?: CoreJournalWorkerHooks
+  hooks: CoreJournalWorkerHooks
 ): string {
   if (!db.sqlite.inTransaction || db.sqlite.readonly || !native?.readonly || !native.inTransaction)
     throw new CoreJournalRefusal('Idle cleanup requires an original Core scope reservation.');
@@ -4187,18 +4187,13 @@ export function reserveCoreIdleCleanupInDb(
   }
 
   // X8 rebind cutpoint: strictly after identifying the old intent and before executing the withdraw decision.
-  hooks?.beforeWithdrawDecision?.();
+  hooks.beforeWithdrawDecision();
 
-  // Re-verify fresh Native drain/residency state right before the withdraw decision so a concurrent rebind
-  // committed before the decision refuses withdrawal without adding any receipt obligation (X8, W11).
+  // Re-verify fresh Native drain/residency state unconditionally before the withdraw decision so a concurrent
+  // Native mutation committed before the decision refuses withdrawal without adding any receipt obligation (X8, W11).
   // `native` holds a deferred WAL snapshot from before `beforeWithdrawDecision`; open a short query-only
-  // handle on the same Native file to observe any competing rebind commit that landed before the decision.
-  if (
-    hooks?.beforeWithdrawDecision &&
-    hooks.withFreshReadOnlyNative &&
-    native.name &&
-    native.name !== ':memory:'
-  ) {
+  // handle on the same Native file to observe any competing Native commit that landed before the decision.
+  if (native.name && native.name !== ':memory:') {
     const stillValid = desiredBridge.verifyFreshNativeIdleResident({
       db,
       nativePath: native.name,
@@ -4307,11 +4302,15 @@ export function reserveCoreIdleCleanupInDb(
             ? { stopMode: 'idle', idleDeleteReceiptRequired: true }
             : { stopMode: 'idle' },
       },
-      desiredBridge.buildObligationHooks(db, {
-        settleIdleDelete: settleCoreIdleDeleteReceipt,
-        writeInspectionStep: writeRetirementInspectionStep,
-        settleInspectionResult: settleRetirementInspectionResult,
-      }),
+      desiredBridge.buildObligationHooks(
+        db,
+        {
+          settleIdleDelete: settleCoreIdleDeleteReceipt,
+          writeInspectionStep: writeRetirementInspectionStep,
+          settleInspectionResult: settleRetirementInspectionResult,
+        },
+        hooks
+      ),
       new Date().toISOString()
     );
     if (withdrawn.kind === 'advance-want' && withdrawn.record === null) {
@@ -5018,10 +5017,10 @@ export function applyControlCoreJournal(
         readonly handoffKind: 'image-prepared' | 'sandbox-runtime';
       },
   desiredBridge: CoreJournalDesiredBridge,
+  hooks: CoreJournalWorkerHooks,
   publication?: NativeRuntimePolicyPublication,
   nanoHost?: NanoHostCoreReads,
   idleCleanupNative?: CoreDb['sqlite'],
-  hooks?: CoreJournalWorkerHooks,
   context?: CoreWritePerCallContext
 ): string | null {
   assertControlProductWriter(db.sqlite);
@@ -5036,8 +5035,8 @@ export function applyControlCoreJournal(
           writeInspectionStep: writeRetirementInspectionStep,
           settleInspectionResult: settleRetirementInspectionResult,
         },
-        nanoHost,
-        hooks
+        hooks,
+        nanoHost
       )
     );
     return reconciled ? JSON.stringify(reconciled) : null;
@@ -5082,8 +5081,8 @@ export function applyControlCoreJournal(
             writeInspectionStep: writeRetirementInspectionStep,
             settleInspectionResult: settleRetirementInspectionResult,
           },
-          nanoHost,
-          hooks
+          hooks,
+          nanoHost
         ),
         context?.observedAt
       )
@@ -5117,6 +5116,7 @@ export function applyControlCoreJournal(
             writeInspectionStep: writeRetirementInspectionStep,
             settleInspectionResult: settleRetirementInspectionResult,
           },
+          hooks,
           nanoHost
         )
       );
@@ -5290,6 +5290,7 @@ export function applyControlCoreJournal(
           writeInspectionStep: writeRetirementInspectionStep,
           settleInspectionResult: settleRetirementInspectionResult,
         },
+        hooks,
         nanoHost
       ),
       context?.observedAt ?? new Date().toISOString()
@@ -6695,7 +6696,8 @@ export function admitRetirementInspectionInDb(
   core: CoreDb,
   native: NativeDb['sqlite'],
   input: ControlCoreRetirementInspectionIntent,
-  desiredBridge: CoreJournalDesiredBridge
+  desiredBridge: CoreJournalDesiredBridge,
+  hooks: CoreJournalWorkerHooks
 ): string | null {
   assertControlProductWriter(core.sqlite);
   if (!native.readonly || !native.inTransaction)
@@ -6814,11 +6816,15 @@ export function admitRetirementInspectionInDb(
       },
       settlementMeta: { retirementInspection: true },
     },
-    desiredBridge.buildObligationHooks(core, {
-      settleIdleDelete: settleCoreIdleDeleteReceipt,
-      writeInspectionStep: writeRetirementInspectionStep,
-      settleInspectionResult: settleRetirementInspectionResult,
-    }),
+    desiredBridge.buildObligationHooks(
+      core,
+      {
+        settleIdleDelete: settleCoreIdleDeleteReceipt,
+        writeInspectionStep: writeRetirementInspectionStep,
+        settleInspectionResult: settleRetirementInspectionResult,
+      },
+      hooks
+    ),
     input.timestamp
   );
   return canonicalJsonText(intent);

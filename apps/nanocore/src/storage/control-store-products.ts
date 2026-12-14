@@ -77,10 +77,6 @@ import {
   NativeThreadLoginSchema,
   nextNativeThreadLogin,
 } from './native-thread-login.js';
-import {
-  recordControlCommandRequestRecordInDb,
-  writeCommandRequestRecordInDb,
-} from './receipt-table-writes.js';
 import { StoredServerEventV1Schema } from './retained-server-work-v1.js';
 import {
   StoredEventV1Schema,
@@ -2920,6 +2916,7 @@ export async function prepareControlTerminal(
 function applyTerminalReceipt(
   db: CoreDb | WorkspaceDb,
   input: ControlTerminalTransition,
+  receiptWriters: import('./control-product-writer.js').ControlReceiptWriters,
   command = input.command
 ): CommandRequestResponse | null {
   if (!command) return null;
@@ -2980,7 +2977,7 @@ function applyTerminalReceipt(
     return prior.response;
   }
   // The existing native receipt owner also owns its disjoint operation/scope maintenance partition.
-  recordControlCommandRequestRecordInDb(db, { ...receipt, response });
+  receiptWriters.recordControlCommandRequestRecordInDb(db, { ...receipt, response });
   const {
     id,
     createdAt,
@@ -3245,6 +3242,7 @@ export function applyControlTerminal(
   db: CoreDb | WorkspaceDb,
   value: ControlTerminalTransition,
   prepared: PreparedControlTerminal,
+  receiptWriters: import('./control-product-writer.js').ControlReceiptWriters,
   requireItemOrder = false,
   workOwner?: WorkLifecycleOwner
 ): ControlTerminalResult {
@@ -3405,13 +3403,18 @@ export function applyControlTerminal(
       receipt.key,
       receipt.createdAt
     );
-    if (!prior) writeCommandRequestRecordInDb(db, receipt);
+    if (!prior) receiptWriters.writeCommandRequestRecordInDb(db, receipt);
     else if (prior.inputHash !== receipt.inputHash || prior.response.id !== commit.artifactId)
       throw new ControlProductPreconditionError();
   }
-  const response = applyTerminalReceipt(db, input);
+  const response = applyTerminalReceipt(db, input, receiptWriters);
   // Both original receipts and Audits share the outer terminal transaction, including refusal.
-  const interruptResponse = applyTerminalReceipt(db, input, input.interruptCommand ?? null);
+  const interruptResponse = applyTerminalReceipt(
+    db,
+    input,
+    receiptWriters,
+    input.interruptCommand ?? null
+  );
   const execution = applyTerminalExecution(db, input);
   if (db.scope === 'workspace' && !replayed) {
     const event = preparation.entries

@@ -41,7 +41,6 @@ import {
   readReceiptResponsesByRequestId,
   readWorkerEnvironmentActivateReceiptArtifactIds,
 } from '../storage/command-request-records.js';
-import { admitCoreScheduler } from '../storage/control-store-admission.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import {
   borrowAdmittedWorkspaceReadDb,
@@ -76,6 +75,7 @@ import {
   workspaceSourceRefsFromAgentManifest,
 } from './orchestrator.js';
 import { recurringTurnPublicationIssue } from './recurring-turn-publication.js';
+import { admitCoreScheduler } from './scheduler-admission-operations.js';
 import { readScheduledAdmissionText } from './scheduler-dispatch-input.js';
 import type { PrepareLaunchForTurnInput, TurnExecutor } from './types.js';
 import {

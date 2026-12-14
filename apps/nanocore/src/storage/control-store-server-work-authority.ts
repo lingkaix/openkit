@@ -17,9 +17,9 @@ import {
   inspectServerWorkReceipt,
   normalizeCommandRequestResponse,
 } from './command-request-records.js';
+import type { ControlReceiptWriters } from './control-product-writer.js';
 import type { decideServerWorkInDb } from './control-store-admission.js';
 import type { CoreDb } from './db.js';
-import { recordControlCommandRequestRecordInDb } from './receipt-table-writes.js';
 import {
   parseServerProductAdmissionDraft,
   readServerTurnAdmission,
@@ -115,7 +115,8 @@ export function verifyServerWorkDecision(
   sqlite: Database.Database,
   intent: ServerWorkIntent,
   payload: string,
-  policyActive: boolean
+  policyActive: boolean,
+  receiptWriters: ControlReceiptWriters
 ): Verdict {
   if (intent.verb === 'settle-turn') {
     const original = readServerTurnAdmission(sqlite, intent.target.turnId);
@@ -189,6 +190,7 @@ export function verifyServerWorkDecision(
   });
   return {
     state: 'applied',
-    apply: () => recordControlCommandRequestRecordInDb(core, { ...original, response }),
+    apply: () =>
+      receiptWriters.recordControlCommandRequestRecordInDb(core, { ...original, response }),
   };
 }

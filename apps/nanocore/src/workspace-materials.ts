@@ -58,12 +58,14 @@ import {
   commandRequestKey,
   getCommandRequestRecordFromDb,
 } from './storage/command-request-records.js';
-import { assertControlProductWriter } from './storage/control-product-writer.js';
+import {
+  assertControlProductWriter,
+  type ControlReceiptWriters,
+} from './storage/control-product-writer.js';
 import { commandInputHash } from './storage/control-store-input.js';
 import { readProduct } from './storage/control-store-product-records.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { WorkspaceDb } from './storage/db.js';
-import { recordControlCommandRequestRecordInDb } from './storage/receipt-table-writes.js';
 import { nativeProductScope } from './storage/workspace-file-records.js';
 
 /** Closed Material failure codes owned by S16. */
@@ -647,7 +649,8 @@ export async function executeControlMaterialCommand<T extends ControlMaterialCom
 /** Applies a complete Material command and its receipt on the worker's existing savepoint and handle. No callback, file effect or await occurs here. */
 export function applyControlMaterialCommand(
   db: WorkspaceDb,
-  value: ControlMaterialCommandInput
+  value: ControlMaterialCommandInput,
+  receiptWriters: ControlReceiptWriters
 ): ControlMaterialCommandResult {
   assertControlProductWriter(db.sqlite);
   const command = ControlMaterialCommandInputSchema.parse(value);
@@ -953,7 +956,7 @@ export function applyControlMaterialCommand(
         ? receipt.requestId
         : (result.value as CreateWorkspaceMaterialResponse).materialId;
   const { responseKind: _, ...originalReceipt } = receipt;
-  recordControlCommandRequestRecordInDb(db, {
+  receiptWriters.recordControlCommandRequestRecordInDb(db, {
     ...originalReceipt,
     response: { kind: expectedKind, id: responseId },
   });

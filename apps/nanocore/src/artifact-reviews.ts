@@ -41,7 +41,10 @@ import {
   commandRequestKey,
   getCommandRequestRecordFromDb,
 } from './storage/command-request-records.js';
-import { assertControlProductWriter } from './storage/control-product-writer.js';
+import {
+  assertControlProductWriter,
+  type ControlReceiptWriters,
+} from './storage/control-product-writer.js';
 import {
   type ControlProductContentMount,
   readProduct,
@@ -56,7 +59,6 @@ import {
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { WorkspaceDb } from './storage/db.js';
 import { isActiveWorkspaceGeneration, resolveDataRootPath } from './storage/fs-layout.js';
-import { recordControlCommandRequestRecordInDb } from './storage/receipt-table-writes.js';
 import { projectTurnEventRequestId } from './storage/retained-work-events-v1.js';
 import type { artifactReviews } from './storage/schema/artifact-reviews.js';
 import { launchForTurn } from './storage/turn-launch-records.js';
@@ -1326,6 +1328,7 @@ export async function prepareControlReviewCommand(
 export function applyControlReviewCommand(
   db: WorkspaceDb,
   value: ControlReviewCommandInput,
+  receiptWriters: ControlReceiptWriters,
   prepared: PreparedControlReviewCommand = { entries: [] }
 ): ControlReviewCommandResult {
   assertControlProductWriter(db.sqlite);
@@ -1525,7 +1528,7 @@ export function applyControlReviewCommand(
       if (prior.response.kind !== receipt.responseKind || prior.response.id !== responseId)
         throw reviewError('recovery_required', 'Review receipt response is contradictory.');
     } else
-      recordControlCommandRequestRecordInDb(db, {
+      receiptWriters.recordControlCommandRequestRecordInDb(db, {
         ...receipt,
         response: { kind: receipt.responseKind, id: responseId },
       });

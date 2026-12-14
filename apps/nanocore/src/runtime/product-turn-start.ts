@@ -32,7 +32,6 @@ import {
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import type { WorkInputRef } from '../storage/control-kernel-port.js';
-import { admitCoreScheduler } from '../storage/control-store-admission.js';
 import {
   type ExternalSourceSchema,
   WorkspaceQueueInputRefSchema,
@@ -48,6 +47,7 @@ import { assertRunSkillSelectionsIncluded } from './agent-environment.js';
 import { listSchedulerExecutionAttemptsForTurn } from './execution-attempt-records.js';
 import { commandInputHash, type IdempotentCommandReceipt } from './idempotent-command.js';
 import { assertAgentManifestSupportsModel, TurnStartValidationError } from './orchestrator.js';
+import { admitCoreScheduler } from './scheduler-admission-operations.js';
 import { readFrozenSchedulerInput } from './scheduler-dispatch-frozen-input.js';
 import {
   getSchedulerPreparationClaims,

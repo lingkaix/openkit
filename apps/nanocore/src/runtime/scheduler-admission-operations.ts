@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import type { SCHEDULER_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { ListSchedulerAdmissionsResponseSchema } from '@openkit/app-api-schemas';
 import { z } from 'zod';
@@ -12,18 +13,73 @@ import type {
   OperationImplementations,
   OperationInvocationContext,
 } from '../operation-contract.js';
-import { OperationError } from '../operation-error.js';
+import { OperationError, TurnStartValidationError } from '../operation-error.js';
 import {
   listQueuedSchedulerAdmissionEntries,
   listSchedulerAdmissionEntriesForWorkspace,
   requireSchedulerAdmissionEntry,
   SchedulerAdmissionTransitionError,
 } from '../scheduler-records.js';
-import { admitCoreScheduler } from '../storage/control-store-admission.js';
+import {
+  type CoreSchedulerDraft,
+  type CoreSchedulerInput,
+  CoreSchedulerInputSchema,
+  type CoreSchedulerResult,
+} from '../storage/control-store-admission-codecs.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
 import { recurringTurnPublicationIssue } from './recurring-turn-publication.js';
 import { terminalizeGovernedWorkerTurn } from './worker-turn-failure.js';
+/** Original complete Core scheduler business admission; preparation still follows native open. */
+export async function admitCoreScheduler<I extends CoreSchedulerDraft>(
+  db: CoreDb,
+  input: I,
+  prepare?: (input: I) => I | CoreSchedulerInput | Promise<I | CoreSchedulerInput>,
+  publicationGuard?: Parameters<ReturnType<typeof getControlStoreWorkerClient>['products']>[2]
+): Promise<CoreSchedulerResult> {
+  const snapshot = structuredClone(input);
+  const serverRoot = join(db.dataRoot, 'server');
+  const scopePath = join(serverRoot, 'db', 'core.sqlite');
+  const database = `core:${scopePath}`;
+  const client = getControlStoreWorkerClient();
+  await client.open({
+    database,
+    path: scopePath,
+    dataRoot: db.dataRoot,
+    create: false,
+    initialize: 'core',
+    productOwner: { kind: 'server' },
+    contentMount: {
+      root: join(serverRoot, 'evidence', 'backend'),
+      mount: 'backend-evidence',
+      knowledgeBaseId: null,
+    },
+  });
+  const prepared = prepare ? await prepare(snapshot) : snapshot;
+  const ready = CoreSchedulerInputSchema.parse(
+    prepared.mode === 'create'
+      ? {
+          ...prepared,
+          entry: {
+            ...prepared.entry,
+            timestamp: prepared.entry.timestamp ?? new Date().toISOString(),
+          },
+        }
+      : prepared
+  );
+  try {
+    return await client.transition(
+      database,
+      { kind: 'scheduler-work', input: ready },
+      ...(publicationGuard ? ([publicationGuard] as const) : [])
+    );
+  } catch (error) {
+    if (input.mode === 'create' && error instanceof OperationError)
+      throw new TurnStartValidationError(error.code, error.message, error.status);
+    throw error;
+  }
+}
+
 /** Joins scheduler views and mutations without changing queue or audit ownership. */
 export function createSchedulerAdmissionOperationImplementations(
   dependencies: Pick<OperationInvocationDependencies, 'coreDb' | 'store' | 'repositoryWorkspaceDb'>

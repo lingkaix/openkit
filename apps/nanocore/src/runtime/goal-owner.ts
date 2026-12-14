@@ -53,6 +53,7 @@ import {
 import {
   assertControlProductWriter,
   ControlProductPreconditionError,
+  type ControlReceiptWriters,
 } from '../storage/control-product-writer.js';
 import { prepareControlPendingCommands } from '../storage/control-store-pending.js';
 import {
@@ -73,7 +74,6 @@ import { getControlStoreWorkerClient } from '../storage/control-store-worker-cli
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { workspaceDbPath } from '../storage/fs-layout.js';
 import { prepareRetainedProductJson } from '../storage/immutable-content.js';
-import { recordControlCommandRequestRecordInDb } from '../storage/receipt-table-writes.js';
 import { readPendingItemAssociations } from '../storage/thread-dashboard-records.js';
 import { agentScopeKey } from '../storage/workspace-agent-native.js';
 import {
@@ -553,7 +553,6 @@ function readGoalDecisionDescriptors(
 
 /** Native-only preparation. SQL rechecks the Item descriptors and the approval decision set. */
 export interface PreparedControlGoalCommand {
-  readonly workOwner?: ScopedAgentTurnOwner;
   readonly pendingAdmission?: PreparedControlPendingCommand;
   readonly entries: readonly PreparedControlEntry[];
   readonly items: readonly {
@@ -659,22 +658,9 @@ export async function prepareControlGoalCommand(
       newDirectories
     );
   }
-  const stopRelated =
-    input.command.operation === 'goal.cancel' ||
-    input.command.operation === 'goal.card.cancel' ||
-    (input.command.operation === 'goal.completion.accept' && Boolean(args.pendingRequestId));
   return {
     entries,
     items,
-    ...(stopRelated
-      ? {
-          workOwner: await import('../storage/work-turn-transition-native.js').then(
-            ({ transitionTurnLifecycleInTransaction }) => ({
-              transitionTurn: transitionTurnLifecycleInTransaction,
-            })
-          ),
-        }
-      : {}),
     ...(decisions ? { decisions } : {}),
     ...(pendingAdmission ? { pendingAdmission } : {}),
   };
@@ -1649,6 +1635,7 @@ function resolveNativeGoalApproval(
 export function applyControlGoalCommand(
   db: WorkspaceDb,
   value: ControlGoalInput,
+  receiptWriters: ControlReceiptWriters,
   prepared: PreparedControlGoalCommand = { entries: [], items: [] },
   workOwner?: ScopedAgentTurnOwner
 ): ControlGoalCommandResult {
@@ -1809,7 +1796,7 @@ export function applyControlGoalCommand(
     ? new Map(readNativeGoalView(db, goalId).cards.map((card) => [card.cardId, card]))
     : new Map<string, GoalCard>();
   try {
-    view = applyNativeGoalMutation(db, input, prepared, workOwner ?? prepared.workOwner);
+    view = applyNativeGoalMutation(db, input, prepared, workOwner);
   } catch (error) {
     if (!(error instanceof GoalCommandError) || error.code !== 'grant_conflict') throw error;
     return {
@@ -1943,7 +1930,7 @@ export function applyControlGoalCommand(
   }
   if (receipt) {
     const { responseKind, ...facts } = receipt;
-    recordControlCommandRequestRecordInDb(db, {
+    receiptWriters.recordControlCommandRequestRecordInDb(db, {
       ...facts,
       response: { kind: responseKind, id: goalId },
     });

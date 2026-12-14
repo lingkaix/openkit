@@ -62,13 +62,15 @@ import {
   runIdempotentCommand,
 } from './runtime/idempotent-command.js';
 import { getCommandRequestRecordFromDb } from './storage/command-request-records.js';
-import { assertControlProductWriter } from './storage/control-product-writer.js';
+import {
+  assertControlProductWriter,
+  type ControlReceiptWriters,
+} from './storage/control-product-writer.js';
 import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
 import type { CoreDb } from './storage/db.js';
-import { recordControlCommandRequestRecordInDb } from './storage/receipt-table-writes.js';
 import { nativeProductScope } from './storage/workspace-file-records.js';
 import {
   ControlCoreSharingSchema,
@@ -766,7 +768,8 @@ export function createWorkspaceSharingOperationImplementations(
 export function applyControlWorkspaceRetirement(
   coreDb: CoreDb,
   actor: Actor,
-  request: RetireQuarantinedWorkspaceRequest
+  request: RetireQuarantinedWorkspaceRequest,
+  receiptWriters: Pick<ControlReceiptWriters, 'recordControlCommandRequestRecordInDb'>
 ): WorkspaceRetirementResponse {
   assertControlProductWriter(coreDb.sqlite);
   requireRetirementAdministrator(coreDb, actor);
@@ -798,7 +801,7 @@ export function applyControlWorkspaceRetirement(
   });
   const scope = { ...CORE_RECEIPT_OWNER, actorId: actor.userId };
   const createdAt = new Date().toISOString();
-  recordControlCommandRequestRecordInDb(coreDb, {
+  receiptWriters.recordControlCommandRequestRecordInDb(coreDb, {
     key: commandRequestKey('workspace.retire-quarantined', request.requestId, scope),
     command: 'workspace.retire-quarantined',
     requestId: request.requestId,

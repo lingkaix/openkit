@@ -356,6 +356,7 @@ import {
   type ControlCoreJournalInput,
   ControlCoreNanoHostFinalInputSchema,
   CoreJournalRefusal,
+  type CoreJournalWorkerHooks,
   isNanoHostResultInput,
 } from './core-journal-codecs.js';
 import {
@@ -555,6 +556,7 @@ import { PrivateWorkspaceMessageSchema } from './private-workspace-codecs.js';
 import { applyControlPrivateWorkspaceInDb } from './private-workspace-native.js';
 import {
   applyControlWriteReceiptActionInTx,
+  CONTROL_RECEIPT_WRITERS,
   insertKernelRequest,
   insertWorkspaceCommandRequestRowInTx,
   recordWorkspaceDeletionReceiptInDb,
@@ -2278,7 +2280,8 @@ function applyServerWorkKernel(
             sqlite,
             intent,
             staged.payload,
-            owner.runtimePolicy?.state === 'active'
+            owner.runtimePolicy?.state === 'active',
+            CONTROL_RECEIPT_WRITERS
           );
         }
       ),
@@ -2466,7 +2469,7 @@ function applyNanoHostOwnerMutation(
     case 'runtime-target':
       return {
         kind: mutation.kind,
-        value: applyNanoHostRuntimeTargetMutation(sqlite, mutation.input),
+        value: applyNanoHostRuntimeTargetMutation(sqlite, mutation.input, CONTROL_RECEIPT_WRITERS),
       };
     case 'begin-retirement':
       beginNanoHostEpochRetirement(sqlite, mutation.input);
@@ -4409,12 +4412,16 @@ const transactionHandlers: {
         ? applyControlPendingPlan(
             owner.scopeDb,
             owner.productOwner!,
-            request.preparedPlan ?? throwPlanUnprepared()
+            request.preparedPlan ?? throwPlanUnprepared(),
+            CONTROL_RECEIPT_WRITERS,
+            applyControlAdmission
           )
         : applyControlPendingTransition(
             owner.scopeDb,
             request.input,
             request.preparedPending ?? { entries: [], dependencies: [] },
+            CONTROL_RECEIPT_WRITERS,
+            applyControlAdmission,
             request.preparedTerminal,
             workLifecycleOwner
           );
@@ -4590,6 +4597,7 @@ const transactionHandlers: {
     const result = applyControlGoalCommand(
       owner.scopeDb,
       request.input,
+      CONTROL_RECEIPT_WRITERS,
       request.preparedGoal,
       workLifecycleOwner
     );
@@ -4608,6 +4616,7 @@ const transactionHandlers: {
       owner.scopeDb,
       request.input,
       request.preparedTerminal,
+      CONTROL_RECEIPT_WRITERS,
       false,
       workLifecycleOwner
     );
@@ -4622,7 +4631,12 @@ const transactionHandlers: {
   review(owner, _sqlite, request) {
     if (owner.scopeDb?.scope !== 'workspace' || !request.preparedReview)
       throw new ControlProductPreconditionError();
-    const result = applyControlReviewCommand(owner.scopeDb, request.input, request.preparedReview);
+    const result = applyControlReviewCommand(
+      owner.scopeDb,
+      request.input,
+      CONTROL_RECEIPT_WRITERS,
+      request.preparedReview
+    );
     return {
       version: CONTROL_WORKER_VERSION,
       id: request.id,
@@ -4829,13 +4843,42 @@ const transactionHandlers: {
                     sqlite,
                     createCoreJournalDesiredBridge()
                   );
-                if (input.kind === 'retirement-inspection-intent')
+                if (input.kind === 'retirement-inspection-intent') {
+                  if (!request.v101) throw new ControlProductPreconditionError();
+                  const v101 = request.v101;
                   return admitRetirementInspectionInDb(
                     db,
                     sqlite,
                     input,
-                    createCoreJournalDesiredBridge()
+                    createCoreJournalDesiredBridge(),
+                    {
+                      ...createCoreJournalHandoffHooks(openCurrentPeerRead, sqlite),
+                      beforeWithdrawDecision: () =>
+                        maybePauseSyncAtCutpoint('before-withdraw-decision', {
+                          hostIncarnation: v101.hostIncarnation,
+                          databaseKey: request.database,
+                          commandId: request.id,
+                          operation: request.operation,
+                          originalKey: v101.originalKey,
+                          decisionCell: stageCellFor(v101, 'outer-core-sql'),
+                        }),
+                      withFreshReadOnlyNative: <Value>(
+                        nativePath: string,
+                        read: (freshNative: Database.Database) => Value
+                      ): Value => {
+                        const freshNative = new Database(nativePath, { readonly: true });
+                        try {
+                          drizzle(freshNative).run(sql`PRAGMA query_only = ON`);
+                          return drizzle(freshNative).transaction(() => read(freshNative), {
+                            behavior: 'deferred',
+                          });
+                        } finally {
+                          freshNative.close();
+                        }
+                      },
+                    }
                   );
+                }
                 return receiveRetirementInspectionInDb(
                   db,
                   input,
@@ -4854,8 +4897,36 @@ const transactionHandlers: {
         result,
       };
     }
-    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    if (owner.scopeDb?.scope !== 'core' || !request.v101)
+      throw new ControlProductPreconditionError();
     const db = owner.scopeDb;
+    const v101 = request.v101;
+    const buildJournalHooks = (boundNativeSqlite?: Database.Database): CoreJournalWorkerHooks => ({
+      ...createCoreJournalHandoffHooks(openCurrentPeerRead, boundNativeSqlite),
+      beforeWithdrawDecision: () =>
+        maybePauseSyncAtCutpoint('before-withdraw-decision', {
+          hostIncarnation: v101.hostIncarnation,
+          databaseKey: request.database,
+          commandId: request.id,
+          operation: request.operation,
+          originalKey: v101.originalKey,
+          decisionCell: stageCellFor(v101, 'outer-core-sql'),
+        }),
+      withFreshReadOnlyNative: <Value>(
+        nativePath: string,
+        read: (freshNative: Database.Database) => Value
+      ): Value => {
+        const freshNative = new Database(nativePath, { readonly: true });
+        try {
+          drizzle(freshNative).run(sql`PRAGMA query_only = ON`);
+          return drizzle(freshNative).transaction(() => read(freshNative), {
+            behavior: 'deferred',
+          });
+        } finally {
+          freshNative.close();
+        }
+      },
+    });
     const journalInput = request.input;
     const nativeIdentity =
       journalInput.kind === 'read-original-allocation'
@@ -4875,6 +4946,7 @@ const transactionHandlers: {
                     db,
                     journalInput,
                     createCoreJournalDesiredBridge(),
+                    buildJournalHooks(sqlite),
                     undefined,
                     undefined,
                     sqlite
@@ -4927,44 +4999,16 @@ const transactionHandlers: {
                   );
                 }
                 if (input.kind === 'idle-intent') {
-                  const v101 = request.v101;
-                  const hooks = v101
-                    ? {
-                        beforeWithdrawDecision: () =>
-                          maybePauseSyncAtCutpoint('before-withdraw-decision', {
-                            hostIncarnation: v101.hostIncarnation,
-                            databaseKey: request.database,
-                            commandId: request.id,
-                            operation: request.operation,
-                            originalKey: v101.originalKey,
-                            decisionCell: stageCellFor(v101, 'outer-core-sql'),
-                          }),
-                        withFreshReadOnlyNative: <Value>(
-                          nativePath: string,
-                          read: (freshNative: Database.Database) => Value
-                        ): Value => {
-                          const freshNative = new Database(nativePath, { readonly: true });
-                          try {
-                            drizzle(freshNative).run(sql`PRAGMA query_only = ON`);
-                            return drizzle(freshNative).transaction(() => read(freshNative), {
-                              behavior: 'deferred',
-                            });
-                          } finally {
-                            freshNative.close();
-                          }
-                        },
-                      }
-                    : undefined;
                   return sqlite
                     .transaction(() =>
                       applyControlCoreJournal(
                         db,
                         input,
                         createCoreJournalDesiredBridge(),
+                        buildJournalHooks(sqlite),
                         owner.runtimePolicy,
                         nanoHostReads,
                         sqlite,
-                        hooks,
                         request.context
                       )
                     )
@@ -4974,10 +5018,10 @@ const transactionHandlers: {
                   db,
                   input,
                   createCoreJournalDesiredBridge(),
+                  buildJournalHooks(sqlite),
                   owner.runtimePolicy,
                   nanoHostReads,
                   sqlite,
-                  createCoreJournalHandoffHooks(openCurrentPeerRead, sqlite),
                   request.context
                 );
               }
@@ -4986,10 +5030,10 @@ const transactionHandlers: {
               db,
               journalInput,
               createCoreJournalDesiredBridge(),
+              buildJournalHooks(),
               owner.runtimePolicy,
               undefined,
               undefined,
-              createCoreJournalHandoffHooks(openCurrentPeerRead),
               request.context
             );
     return {
@@ -5478,7 +5522,11 @@ const transactionHandlers: {
   material(owner, _sqlite, request) {
     if (owner.scopeDb?.scope !== 'workspace' || !request.preparedMaterial)
       throw new ControlProductPreconditionError();
-    const result = applyControlMaterialCommand(owner.scopeDb, request.preparedMaterial);
+    const result = applyControlMaterialCommand(
+      owner.scopeDb,
+      request.preparedMaterial,
+      CONTROL_RECEIPT_WRITERS
+    );
     return {
       version: CONTROL_WORKER_VERSION,
       id: request.id,
@@ -5498,8 +5546,14 @@ const transactionHandlers: {
       : db?.scope === 'core'
         ? applyControlCoreCapabilityCommand(db, request.preparedCapability)
         : db?.scope === 'workspace'
-          ? applyControlCapabilityCommand(db, request.preparedCapability, (goalId) =>
-              advanceGoalRevision(db, goalId)
+          ? applyControlCapabilityCommand(
+              db,
+              request.preparedCapability,
+              (goalId) => advanceGoalRevision(db, goalId),
+              {
+                receiptWriters: CONTROL_RECEIPT_WRITERS,
+                applyControlAdmission,
+              }
             )
           : (() => {
               throw new WorkerRawOutputAuthorityError();
@@ -5518,6 +5572,8 @@ const transactionHandlers: {
     const done = applyControlRecoveryHistory(
       owner.scopeDb,
       request.preparedRecoveryHistory,
+      CONTROL_RECEIPT_WRITERS,
+      applyControlAdmission,
       workLifecycleOwner
     );
     return {
