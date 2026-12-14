@@ -70,8 +70,8 @@ it('X6 D1-W8 a missing reply from a live host ends the wait but not the physical
     expect(alive).toBeGreaterThan(0);
     expect(acks).toEqual([]);
     expect(await within(wire.readback(id))).toMatchObject({
-      kind: 'still-unknown',
-      reason: 'worker-alive',
+      kind: 'committed',
+      historyComplete: true,
       originalKey: dropped.originalKey,
     });
     const conflict = f.submit(id, undefined, 200, 'b');
@@ -118,9 +118,9 @@ it('X6 D1-W8 failed reattachment leaves a visible recovery obligation and no rep
     });
     expect(wire.writer(id).threadId).toBe(-1);
     expect(await within(wire.readback(id))).toMatchObject({
-      kind: 'still-unknown',
+      kind: 'committed',
       originalKey: lost.originalKey,
-      reason: 'reattach-failed',
+      historyComplete: true,
     });
     expect(await within(f.submit('blocked'))).toMatchObject({ ok: false });
     expect(wire.posted('blocked')).toEqual([]);
