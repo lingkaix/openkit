@@ -5046,7 +5046,6 @@ export function applyControlCoreJournal(
         readonly targetId: string;
         readonly objectId: string;
         readonly handoffKind: 'image-prepared' | 'sandbox-runtime';
-        readonly observedAt: string;
       },
   publication?: NativeRuntimePolicyPublication,
   nanoHost?: NanoHostCoreReads,

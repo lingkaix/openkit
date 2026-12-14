@@ -1507,7 +1507,6 @@ export type ControlWorkerCommand =
                 readonly targetId: string;
                 readonly objectId: string;
                 readonly handoffKind: 'image-prepared' | 'sandbox-runtime';
-                readonly observedAt: string;
               };
           readonly nanoHostOwnerIdentity?: string;
           readonly workspaceOwnerIdentity?: string;

@@ -86,12 +86,4 @@ export interface CoreWriteLostAckReconciler {
   }): Promise<CoreWriteReadbackEvidence>;
   /** Settles a late valid ACK at most once; duplicate late ACKs return `false`. */
   settleLateAckOnce(ack: CommandFinalAck): boolean;
-  /** Internal outbox pump trigger carrying only `(targetId, objectId, handoffKind)`; Core verifies all facts in-tx. */
-  pumpNativeHandoffOutbox?(input: {
-    readonly databaseKey: string;
-    readonly targetId: string;
-    readonly objectId: string;
-    readonly handoffKind: 'image-prepared' | 'sandbox-runtime';
-    readonly observedAt: string;
-  }): Promise<string | null>;
 }

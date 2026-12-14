@@ -1933,40 +1933,22 @@ export function createNanoHostObjectExchange(
       readonly targetId: string;
       readonly objectId: string;
       readonly handoffKind: 'image-prepared' | 'sandbox-runtime';
-      readonly observedAt: string;
     }) => {
       const storage = readiness.nativeStorage ?? deps.readNativeStorage();
       const v2 = storage?.v2;
-      const rawValue = v2
-        ? await (v2.client.reconciler.pumpNativeHandoffOutbox?.({
-            databaseKey: v2.coreOpening.databaseKey,
-            targetId: handoffInput.targetId,
-            objectId: handoffInput.objectId,
-            handoffKind: handoffInput.handoffKind,
-            observedAt: handoffInput.observedAt,
-          }) ?? Promise.resolve(null))
-        : await (async () => {
-            const serverRoot = join(coreDb.dataRoot, 'server');
-            const path = join(serverRoot, 'db', 'core.sqlite');
-            const database = `core:${path}`;
-            const client = getControlStoreWorkerClient();
-            return client.runOperation(async () => {
-              await client.open({
-                database,
-                path,
-                create: false,
-                dataRoot: coreDb.dataRoot,
-                productOwner: { kind: 'server' },
-              });
-              return client.reconciler.pumpNativeHandoffOutbox({
-                databaseKey: database,
-                targetId: handoffInput.targetId,
-                objectId: handoffInput.objectId,
-                handoffKind: handoffInput.handoffKind,
-                observedAt: handoffInput.observedAt,
-              });
-            });
-          })();
+      if (!v2) {
+        throw new NanoHostObjectExchangeError(
+          503,
+          'nanohost_object_storage_unavailable',
+          'NanoHost Core V2 storage entry is unavailable for outbox reconciliation.'
+        );
+      }
+      const rawValue = await v2.client.pumpNativeHandoffOutbox({
+        databaseKey: v2.coreOpening.databaseKey,
+        targetId: handoffInput.targetId,
+        objectId: handoffInput.objectId,
+        handoffKind: handoffInput.handoffKind,
+      });
       if (rawValue === null) {
         return;
       }
@@ -1988,8 +1970,9 @@ export function createNanoHostObjectExchange(
       notifiedRecordsById.set(completed.record.objectId, completed.record);
     };
 
-    // B-P5 / R8 / SUP-W1-OUTBOX-SEAL-1214: Drain pending outbox rows strictly via the sealed internal pump
-    // carrying only `(targetId, objectId, handoffKind, observedAt)`; Core verifies all Native/Core facts in-tx.
+    // B-P5 / R8 / SUP-W1-OUTBOX-SEAL-1214 / SUP-W1-PUMP-NO-RECEIPT-1214: Drain pending outbox rows
+    // strictly via the sealed entry key-only pump carrying `(targetId, objectId, handoffKind)`;
+    // Core verifies all Native/Core facts in-tx with zero receipts and zero writes on no-op.
     for (const handoff of syncResult.pendingNativeHandoffs ?? []) {
       const record =
         recordById.get(handoff.objectId) ?? readDesiredObject(readiness.targetId, handoff.objectId);
@@ -2025,7 +2008,6 @@ export function createNanoHostObjectExchange(
           targetId: readiness.targetId,
           objectId: handoff.objectId,
           handoffKind: 'image-prepared',
-          observedAt,
         }).catch((error) => translateRefusal(error));
       } else if (handoff.handoffKind === 'sandbox-runtime' && record.kind === 'sandbox') {
         const parsedSpec = HostSandboxObjectSpecSchema.safeParse(record.spec);
@@ -2065,7 +2047,6 @@ export function createNanoHostObjectExchange(
                 targetId: readiness.targetId,
                 objectId: handoff.objectId,
                 handoffKind: 'sandbox-runtime',
-                observedAt,
               }).catch((error) => translateRefusal(error));
             }
           } else {
@@ -2073,7 +2054,6 @@ export function createNanoHostObjectExchange(
               targetId: readiness.targetId,
               objectId: handoff.objectId,
               handoffKind: 'sandbox-runtime',
-              observedAt,
             }).catch((error) => translateRefusal(error));
           }
         }

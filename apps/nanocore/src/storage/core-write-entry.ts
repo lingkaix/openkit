@@ -533,6 +533,7 @@ export interface CoreWriteEntry<
   revokeConnectionCommands(connectionId: string): number;
   reattachIsolatedHost(hostIndex: CoreWriteHostIndex, databaseKey?: string): Promise<boolean>;
   bindAdmittedNanoHostOwnerV2: CoreWriteClientPort['bindAdmittedNanoHostOwnerV2'];
+  pumpNativeHandoffOutbox: CoreWriteClientPort['pumpNativeHandoffOutbox'];
   hasRootBackupHold(): boolean;
   activeDatabaseHold(database: string): CoreWriteDatabaseHold<TRecovery> | undefined;
   hasDatabaseHold(database: string): boolean;
@@ -972,59 +973,53 @@ export function createCoreWriteEntry<
         deadline: deadlineFromTimeoutMs(5_000),
       });
     },
-    pumpNativeHandoffOutbox: async ({
-      databaseKey,
-      targetId,
-      objectId,
-      handoffKind,
-      observedAt,
-    }) => {
-      const opening = deps.openings.get(databaseKey);
-      let nanoHostOwnerIdentity: string | undefined;
-      if (opening?.command.dataRoot) {
-        for (const candidate of deps.openings.values()) {
-          if (
-            candidate.acknowledged &&
-            candidate.identity &&
-            candidate.command.dataRoot === opening.command.dataRoot &&
-            candidate.command.serverOwner?.owner === 'nanohost' &&
-            !candidate.retirement &&
-            hosts[candidate.hostIndex]?.failed !== true &&
-            !hasRootBackupHold()
-          ) {
-            nanoHostOwnerIdentity = candidate.identity;
-            break;
-          }
+  });
+
+  const pumpNativeHandoffOutbox: CoreWriteClientPort['pumpNativeHandoffOutbox'] = async ({
+    databaseKey,
+    targetId,
+    objectId,
+    handoffKind,
+  }) => {
+    const opening = deps.openings.get(databaseKey);
+    let nanoHostOwnerIdentity: string | undefined;
+    if (opening?.command.dataRoot) {
+      for (const candidate of deps.openings.values()) {
+        if (
+          candidate.acknowledged &&
+          candidate.identity &&
+          candidate.command.dataRoot === opening.command.dataRoot &&
+          candidate.command.serverOwner?.owner === 'nanohost' &&
+          !candidate.retirement &&
+          hosts[candidate.hostIndex]?.failed !== true &&
+          !hasRootBackupHold()
+        ) {
+          nanoHostOwnerIdentity = candidate.identity;
+          break;
         }
       }
-      const outcome = await executeWithOutcome<'core-journal', string | null>(
-        {
-          operation: 'core-journal',
-          database: databaseKey,
-          input: {
-            kind: '__internal-pump-native-handoff-outbox',
-            targetId,
-            objectId,
-            handoffKind,
-            observedAt,
-          },
-          ...(nanoHostOwnerIdentity ? { nanoHostOwnerIdentity } : {}),
+    }
+    const outcome = await executeWithOutcome<'core-journal', string | null>(
+      {
+        operation: 'core-journal',
+        database: databaseKey,
+        input: {
+          kind: '__internal-pump-native-handoff-outbox',
+          targetId,
+          objectId,
+          handoffKind,
         },
-        (reply) => reply.result,
-        {
-          callOptions: {
-            originalKey: {
-              kind: 'host-desired-object',
-              scope: targetId,
-              key: `complete-handoff:${objectId}:${handoffKind}`,
-            },
-            deadline: deadlineFromTimeoutMs(10_000),
-          },
-        }
-      );
-      return outcome.result;
-    },
-  });
+        ...(nanoHostOwnerIdentity ? { nanoHostOwnerIdentity } : {}),
+      },
+      (reply) => reply.result,
+      {
+        callOptions: {
+          deadline: deadlineFromTimeoutMs(10_000),
+        },
+      }
+    );
+    return outcome.result;
+  };
 
   const testSeamsController = new CoreWriteC1TestSeamController(reconciler, {
     postLockRelease: (worker) => {
@@ -4067,6 +4062,7 @@ export function createCoreWriteEntry<
     revokeConnectionCommands,
     reattachIsolatedHost,
     bindAdmittedNanoHostOwnerV2,
+    pumpNativeHandoffOutbox,
     hasRootBackupHold,
     activeDatabaseHold,
     hasDatabaseHold,
