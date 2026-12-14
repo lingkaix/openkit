@@ -6,6 +6,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { readGoalState } from '../runtime/goal-native.js';
 import {
   commitInSingleFileTransaction,
+  hasTurnSettledWithoutAdmitCommit,
   readDurableOriginalCommitByKey,
   recordDurableOriginalCommitInTransaction,
 } from './lifecycle-commit-p03.js';
@@ -779,14 +780,7 @@ export function createWorkLifecycleOwner() {
       const task = readAdmittedTaskForTurn(sqlite, address.workspaceId, turnId);
       if (task?.taskId !== address.taskId || task.dbGeneration !== address.dbGeneration)
         return false;
-      return Boolean(
-        drizzle(sqlite).get(sql`SELECT 1 FROM lifecycle_original_commits
-        WHERE request_id = ${turnId} AND owner_module = 'History' AND object_name = 'Turn'
-          AND edge_id IN ('T2', 'T3') AND NOT EXISTS (
-            SELECT 1 FROM lifecycle_original_commits WHERE request_id = ${turnId} AND owner_module = 'History'
-              AND object_name = 'Turn' AND edge_id = 'T1'
-              AND (${reservedRevision ?? null} IS NULL OR original_key = ${`turn-admit:${turnId}:${reservedRevision}`}))`)
-      );
+      return hasTurnSettledWithoutAdmitCommit(sqlite, turnId, reservedRevision);
     },
     consumeTaskRetirement,
     assertSandboxTurnRunning,

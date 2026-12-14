@@ -2,7 +2,11 @@ import type Database from 'better-sqlite3';
 import { inArray, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
-import { readDurableOriginalCommitByKey, readSingleFileSnapshot } from './lifecycle-commit-p03.js';
+import {
+  readDurableOriginalCommitByKey,
+  readParticipantIdsClosedByCoverKey,
+  readSingleFileSnapshot,
+} from './lifecycle-commit-p03.js';
 import { controlExecutions } from './schema/execution-journal.js';
 
 export { readSandboxTurnAdmission, readSandboxTurnSession } from './sandbox-turn-admission.js';
@@ -181,12 +185,7 @@ export function readTaskRetirementAddressesForHarnessClose(
   result: { harnessInstanceId: string; operationId: string }
 ) {
   const key = `p3-settle:${result.harnessInstanceId}:${result.operationId}`;
-  const members = drizzle(native).all<{ id: string }>(sql`
-    SELECT p.participant_id AS id FROM sandbox_participants p
-    JOIN lifecycle_original_commits c ON c.original_key = 'participant-close:' || p.participant_id || ':J2'
-    WHERE p.harness_instance_id = ${result.harnessInstanceId} AND p.task_id IS NOT NULL
-      AND json_extract(c.intent_json, '$.coverRef.originalKey') = ${key}
-  `);
+  const members = readParticipantIdsClosedByCoverKey(native, result.harnessInstanceId, key);
   return readTaskRetirementAddressesForJ2(
     native,
     members.map(({ id }) => id)

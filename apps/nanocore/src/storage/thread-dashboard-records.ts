@@ -75,23 +75,6 @@ export function readThreadNavigationPositions(sqlite: Database.Database, threadI
   return { latestTurnId: latest?.id ?? null, lastActivityAt: timestamps.sort().at(-1) ?? null };
 }
 
-/** Metadata-only lookahead bounds the unchanged canonical Pending command-receipt decoder. */
-export function readNavigationPendingReceiptSizes(
-  sqlite: Database.Database,
-  requestId: string,
-  maximumRows: number
-) {
-  if (!Number.isSafeInteger(maximumRows) || maximumRows < 0 || maximumRows > 64)
-    throw new TypeError('Invalid navigation Pending receipt allowance.');
-  return sqlite
-    .prepare(`SELECT octet_length(request_key)+octet_length(command_name)+octet_length(request_id)
-    +octet_length(scope_json)+octet_length(input_hash)+octet_length(response_kind)+octet_length(response_id)
-    +coalesce(octet_length(response_json),0)+octet_length(created_at)+octet_length(expires_at) AS bytes
-    FROM idempotency_requests WHERE coalesce(json_extract(scope_json,'$.approvalRequestId'),
-      json_extract(scope_json,'$.userInputRequestId'),json_extract(scope_json,'$.pendingRequestId'))=? LIMIT ?`)
-    .all(requestId, maximumRows + 1) as Array<{ bytes: number }>;
-}
-
 /** Exact retained Thread rank facts; the global immutable admission key remains unchanged. */
 export function readThreadTurnRanks(sqlite: Database.Database, threadId: string, turnId: string) {
   const current = sqlite

@@ -2924,6 +2924,7 @@ function applyTerminalReceipt(
   const {
     mapCommandRequestRow,
     normalizeCommandRequestResponse,
+    readRawCommandRequestRowByKey,
     recordControlCommandRequestRecordInDb,
   } = terminalOwners.requests;
   const { recordServerAuditEvent, recordWorkspaceAuditEvent } = terminalOwners.audit;
@@ -2951,11 +2952,7 @@ function applyTerminalReceipt(
   // This owner admits Turn-producing commands, never a receipt for an unrelated product.
   if (response.kind !== 'turn' || response.id !== input.turn.record.id)
     throw new ControlProductPreconditionError();
-  const row = db.sqlite
-    .prepare(
-      'SELECT schema_version AS schemaVersion,request_key AS key,command_name AS command,request_id AS requestId,scope_json AS scopeJson,input_hash AS inputHash,response_kind AS responseKind,response_id AS responseId,response_json AS responseJson,created_at AS createdAt,expires_at AS expiresAt FROM idempotency_requests WHERE request_key=?'
-    )
-    .get(receipt.key) as Parameters<typeof mapCommandRequestRow>[0] | undefined;
+  const row = readRawCommandRequestRowByKey(db.sqlite, receipt.key);
   if (row) {
     const prior = mapCommandRequestRow(row);
     if (

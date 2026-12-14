@@ -41,6 +41,7 @@ import {
   clampRemainingMs,
   hasRemainingTime,
   readDecidingReceiptAsEvidence,
+  readReceiptPruneHorizon,
 } from './core-write-ports.js';
 import type {
   AsyncReadResult,
@@ -50,7 +51,6 @@ import type {
   CoreWriteReadQueryName,
   SandboxRuntimeSnapshotRow,
 } from './core-write-reads.js';
-import { readReceiptPruneHorizon } from './core-write-receipts.js';
 import { bindWorkspaceSqlite } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
 import {

@@ -36,6 +36,11 @@ import {
   requireSchedulerAdmissionEntry,
 } from '../scheduler-records.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
+import {
+  readArtifactReviewDecisionReceipts,
+  readReceiptResponsesByRequestId,
+  readWorkerEnvironmentActivateReceiptArtifactIds,
+} from '../storage/command-request-records.js';
 import { admitCoreScheduler } from '../storage/control-store-admission.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import {
@@ -403,11 +408,7 @@ function schedulerEntryPublicationComplete(
     }
     return true;
   }
-  const receipts = workspaceDb.sqlite
-    .prepare(
-      'SELECT response_id AS responseId, response_json AS responseJson FROM idempotency_requests WHERE request_id = ?'
-    )
-    .all(entry.requestId) as Array<{ responseId: string; responseJson: string | null }>;
+  const receipts = readReceiptResponsesByRequestId(workspaceDb.sqlite, entry.requestId);
   if (
     receipts.some(
       (receipt) =>
@@ -417,16 +418,13 @@ function schedulerEntryPublicationComplete(
     )
   )
     return true;
-  const reviewReceipts = workspaceDb.sqlite
-    .prepare(`SELECT review.decision_request_id AS decisionRequestId FROM artifact_reviews AS review
-      JOIN idempotency_requests AS receipt ON receipt.request_id = review.decision_request_id
-        AND receipt.command_name = 'artifact.review.decide' AND receipt.response_kind = 'artifact_review'
-        AND receipt.response_id = review.review_id
-      WHERE review.workspace_id = ? AND review.source_thread_id = ? AND review.follow_up_turn_id = ?
-        AND review.source_agent_id = ?`)
-    .all(entry.workspaceId, entry.threadId, entry.turnId, entry.requestedAgentId) as Array<{
-    decisionRequestId: string;
-  }>;
+  const reviewReceipts = readArtifactReviewDecisionReceipts(
+    workspaceDb.sqlite,
+    entry.workspaceId,
+    entry.threadId,
+    entry.turnId,
+    entry.requestedAgentId
+  );
   if (
     reviewReceipts.some(
       (receipt) =>
@@ -462,13 +460,11 @@ function activationPublicationComplete(
   for (const workspace of listExistingWorkspaceDatabaseScopes(input.coreDb.dataRoot)) {
     const db = openWorkspaceReadDb(input.coreDb.dataRoot, workspace.workspaceId);
     try {
-      const receipts = db.sqlite
-        .prepare(`SELECT response_id AS artifactId FROM idempotency_requests
-        WHERE command_name = 'worker_environment.activate' AND request_id = ? AND response_kind = 'artifact'
-        AND json_extract(scope_json, '$.actorId') = ?`)
-        .all(entry.requestId, responsibleUserIdForActor(entry.triggerActor)) as Array<{
-        artifactId: string;
-      }>;
+      const receipts = readWorkerEnvironmentActivateReceiptArtifactIds(
+        db.sqlite,
+        entry.requestId,
+        responsibleUserIdForActor(entry.triggerActor)
+      );
       for (const receipt of receipts) {
         const artifact = input.store.getArtifact(workspace.workspaceId, receipt.artifactId);
         if (

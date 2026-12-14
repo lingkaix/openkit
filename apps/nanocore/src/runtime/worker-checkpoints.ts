@@ -411,9 +411,20 @@ export function upsertWorkerCheckpointInDb(
  * @returns Updated worker checkpoint record.
  * @throws Error when the checkpoint does not exist or the update contradicts its terminal state.
  */
+export type TaskStartTurnReceiptReader = (
+  sqlite: WorkspaceDb['sqlite'],
+  turnId: string
+) => readonly {
+  readonly scopeJson: string;
+  readonly requestId: string;
+  readonly inputHash: string;
+  readonly expiresAt: string;
+}[];
+
 export function updateWorkerCheckpointInDb(
   workspaceDb: WorkspaceDb,
-  input: UpdateWorkerCheckpointInput
+  input: UpdateWorkerCheckpointInput,
+  readTaskStartReceipts?: TaskStartTurnReceiptReader
 ): WorkerCheckpointRecord {
   const existing = getWorkerCheckpoint(
     workspaceDb,
@@ -422,7 +433,11 @@ export function updateWorkerCheckpointInDb(
     input.turnId
   );
   if (!existing) {
-    const collected = acknowledgedCollectedTaskCheckpoint(workspaceDb, input);
+    const collected = acknowledgedCollectedTaskCheckpoint(
+      workspaceDb,
+      input,
+      readTaskStartReceipts
+    );
     if (!collected) {
       throw new Error(
         `Worker checkpoint not found: ${input.workspaceId}/${input.threadId}/${input.turnId}`
@@ -795,7 +810,8 @@ function recordTerminalCheckpointRuntimeUsage(
  */
 function acknowledgedCollectedTaskCheckpoint(
   workspaceDb: WorkspaceDb,
-  input: UpdateWorkerCheckpointInput
+  input: UpdateWorkerCheckpointInput,
+  readTaskStartReceipts?: TaskStartTurnReceiptReader
 ): WorkerCheckpointRecord | null {
   const stage = input.stage;
   const stopReason = input.stopReason ?? null;
@@ -832,21 +848,8 @@ function acknowledgedCollectedTaskCheckpoint(
   const sessionId = launchForTurn(workspaceDb.sqlite, turn);
   if (input.workerSessionId !== undefined && input.workerSessionId !== sessionId) return null;
 
-  const receipts = workspaceDb.sqlite
-    .prepare(
-      `SELECT scope_json AS scopeJson, request_id AS requestId, input_hash AS inputHash,
-        expires_at AS expiresAt
-      FROM idempotency_requests
-      WHERE command_name = 'task.start'
-        AND response_kind = 'turn'
-        AND response_id = ?`
-    )
-    .all(input.turnId) as {
-    scopeJson: string;
-    requestId: string;
-    inputHash: string;
-    expiresAt: string;
-  }[];
+  if (!readTaskStartReceipts) return null;
+  const receipts = readTaskStartReceipts(workspaceDb.sqlite, input.turnId);
   if (receipts.length !== 1) return null;
   const receipt = receipts[0]!;
   const now = input.now?.() ?? new Date().toISOString();

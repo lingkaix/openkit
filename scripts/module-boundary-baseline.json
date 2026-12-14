@@ -24,7 +24,6 @@
       "apps/nanocore/src/scheduler-records.ts|listSchedulerAdmissionEntriesForWorkspace": 1,
       "apps/nanocore/src/storage/command-request-records.ts|readPendingCommandRequestRecords": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
-      "apps/nanocore/src/storage/thread-dashboard-records.ts|readNavigationPendingReceiptSizes": 1,
       "apps/nanocore/src/storage/workspace-review-records.ts|hasWorkspaceReviewArtifact": 1
     },
     "apps/nanocore/src/administration/administration-operations.ts": {

@@ -30,6 +30,8 @@ import {
   commandRequestExpiresAt,
   commandRequestKey,
   getCommandRequestRecordFromDb,
+  hasTurnIdempotencyReceiptEffect,
+  readTaskStartTurnReceipts,
   recordControlCommandRequestRecordInDb,
 } from './command-request-records.js';
 import { applyControlAdmission } from './control-store-admission.js';
@@ -206,7 +208,11 @@ export function applyControlCheckpointCommand(
     });
   }
   if (input.kind === 'update')
-    return updateWorkerCheckpoint(db, presentControlFacts({ ...input, now: () => input.now }));
+    return updateWorkerCheckpoint(
+      db,
+      presentControlFacts({ ...input, now: () => input.now }),
+      readTaskStartTurnReceipts
+    );
   if (input.kind === 'upsert')
     return upsertWorkerCheckpoint(db, presentControlFacts({ ...input, now: () => input.now }));
   if (getWorkerCheckpoint(db, input.workspaceId, input.threadId, input.turnId))
@@ -511,15 +517,15 @@ export function clearCancelledWorkerPreparation(
     checkpoint.stopReason !== null
   )
     return false;
-  const workspaceEffects = db.sqlite
-    .prepare(`
+  const workspaceEffects =
+    db.sqlite
+      .prepare(`
       SELECT 1 FROM runtime_evidence WHERE turn_id = @turn
       UNION ALL SELECT 1 FROM evidence_bundles WHERE turn_id = @turn
-      UNION ALL SELECT 1 FROM idempotency_requests WHERE response_id = @turn OR json_extract(response_json, '$.downstream.turnId') = @turn
       LIMIT 1`)
-    .get({
-      turn: checkpoint.turnId,
-    });
+      .get({
+        turn: checkpoint.turnId,
+      }) ?? (hasTurnIdempotencyReceiptEffect(db.sqlite, checkpoint.turnId) ? 1 : undefined);
   if (
     workspaceEffects ||
     listExportableAgentEnvironmentPackageSnapshots(db, expected.workspaceId).some(

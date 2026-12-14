@@ -8,6 +8,7 @@ import { acquireDataRootLock, type DataRootLock, DataRootLockError } from '../bo
 import {
   type DurableCommandRequestRead,
   inspectServerWorkReceipt,
+  readAdmitTurnStorageReceiptRequestIds,
   readCommandRequestRecordsFromSqlite,
   readDurableCommandRequestRecords,
 } from '../storage/command-request-records.js';
@@ -438,14 +439,11 @@ async function readCleanupHistory(
         const local = sqlite.prepare(`SELECT request_id FROM server_work_intents
           WHERE json_extract(intent_json, '$.verb') = 'admit-turn'
             AND json_extract(intent_json, '$.target.turnId') = ?`);
-        const decided = coreDb.sqlite.prepare(`SELECT request_id FROM idempotency_requests
-          WHERE command_name = 'admit-turn' AND response_kind = 'storage-receipt'
-            AND json_extract(response_json, '$.intent.target.turnId') = ?`);
         const { deploymentId } = readDataRootLayoutMarker(dataRoot);
         for (const turnId of new Set(selectedTurnIds)) {
           for (const requestId of new Set([
             ...(local.pluck().all(turnId) as string[]),
-            ...(decided.pluck().all(turnId) as string[]),
+            ...readAdmitTurnStorageReceiptRequestIds(coreDb.sqlite, turnId),
           ])) {
             const original = readStagedServerWork(sqlite, requestId);
             if (

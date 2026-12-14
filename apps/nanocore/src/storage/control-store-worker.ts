@@ -196,6 +196,7 @@ import {
 } from './app-db.js';
 import { applyAutomationScannerInDb } from './automation-scanner-native.js';
 import {
+  hasActiveCommandRequestRow,
   insertKernelRequest,
   inspectChannelInboundReceipt,
   inspectNanoHostEpochFenceReceipt,
@@ -5868,9 +5869,11 @@ function flush(owner: OwnedDatabase): void {
       retainedReceipt =
         request.operation === 'transition' &&
         'receipt' in request.transition &&
-        owner.sqlite
-          .prepare('SELECT 1 FROM idempotency_requests WHERE request_key=? AND expires_at>?')
-          .get(request.transition.receipt.key, request.transition.receipt.createdAt);
+        hasActiveCommandRequestRow(
+          owner.sqlite,
+          request.transition.receipt.key,
+          request.transition.receipt.createdAt
+        );
     } catch (error) {
       refuse(error);
       return;

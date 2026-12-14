@@ -33,7 +33,10 @@ import {
 } from '../scheduler-records.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { type CoreDb, readWorkspaceLifecycle, type WorkspaceDb } from '../storage/db.js';
-import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
+import {
+  hasCleanedParticipantWholeStopProof,
+  readDurableOriginalCommitByKey,
+} from '../storage/lifecycle-commit-p03.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import type { NanoHostWorkspaceCleanupProof } from '../storage/nanohost-recovery-codecs.js';
 import {
@@ -4761,19 +4764,5 @@ export function hasStoppedParticipantRun(
   anchor: NonNullable<ReturnType<typeof getWorkerBackendSession>>
 ): boolean {
   if (anchor.state !== 'cleaned' || !anchor.physicalCleanedAt) return false;
-  return !!drizzle(owner.sqlite).get(sql`SELECT 1 FROM participant_launches p
- JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation
- JOIN lifecycle_original_commits j ON j.original_key='participant-close:'||p.participant_id||':J2'
- JOIN lifecycle_original_commits c ON c.original_key=json_extract(j.intent_json,'$.wholeStopOriginalKey')
- WHERE p.workspace_id=${anchor.workspaceId} AND p.thread_id=${anchor.threadId}
-   AND p.run_occurrence_id=${anchor.attemptId} AND p.turn_id=${anchor.turnId}
-   AND p.launch_id=${anchor.launchId} AND p.state='disposed' AND p.turn_occupied=0
-   AND s.sandbox_binding_ref=${anchor.sandboxBindingRef} AND s.origin_physical_epoch=${anchor.originPhysicalEpoch}
-   AND s.runtime_target_id=${anchor.runtimeTargetId} AND s.lifecycle_state='stopped'
-   AND j.committed_state='Disposed' AND json_extract(j.intent_json,'$.runOccurrenceId')=p.run_occurrence_id
-   AND json_extract(j.intent_json,'$.sandboxRuntimeId')=p.sandbox_incarnation
-   AND c.object_name='Sandbox' AND c.committed_state='Stopped' AND c.edge_id IN ('S12','S13')
-   AND json_extract(c.intent_json,'$.sandboxRuntimeId')=s.sandbox_runtime_id
-   AND json_extract(c.intent_json,'$.sandboxBindingRef')=s.sandbox_binding_ref
-   AND json_extract(c.intent_json,'$.originPhysicalEpoch')=s.origin_physical_epoch`);
+  return hasCleanedParticipantWholeStopProof(owner.sqlite, anchor);
 }

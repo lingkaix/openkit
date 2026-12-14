@@ -73,7 +73,11 @@ import {
   terminalTurnWriteRejected,
 } from './conversation-write-policy.js';
 
-export { commandRequestExpiresAt, commandRequestKey } from '../storage/command-request-records.js';
+export {
+  commandRequestExpiresAt,
+  commandRequestKey,
+  hasStorageReceiptByKey,
+} from '../storage/command-request-records.js';
 
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
