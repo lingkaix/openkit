@@ -627,11 +627,21 @@ interface ControlWorkspaceDeletionCall {
   readonly path: string;
   readonly identity: string;
 }
-/** Binds one lifecycle write to its original Core opening and current Workspace authority. */
+/** Plain owner-issued recovery reference resolved in the client's private registry (W1 rulings 1 & 3). */
 interface ControlWorkspaceLifecycleCall {
   readonly kind: 'workspace-lifecycle';
-  readonly opening: Opening;
+  readonly database: string;
+  readonly dataRoot: string;
   readonly workspaceId: string;
+  readonly openingGeneration: number;
+  readonly token: string;
+}
+/** Owner-private live binding behind an issued `ControlWorkspaceLifecycleCall` token. */
+interface ControlWorkspaceLifecycleRegistryEntry {
+  readonly database: string;
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly openingGeneration: number;
   readonly freeze: WorkspaceFrozenAdmission;
   readonly assertCurrent: () => void;
   readonly workspaceRestore: ControlWorkspaceRestorePublication | undefined;
@@ -1383,6 +1393,10 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     workspaceLeases: readonly WorkspaceMutationLease[];
   }>();
   private readonly openings = new Map<string, Opening>();
+  private readonly workspaceLifecycleRegistry = new Map<
+    string,
+    ControlWorkspaceLifecycleRegistryEntry
+  >();
   readonly #nanoHostJournalReceivers = new WeakMap<Opening, NanoHostJournalReceiverBinding>();
   private stopping = false;
   private closed = false;
@@ -1722,6 +1736,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       release: () => {
         if (released) return;
         released = true;
+        for (const [token, entry] of this.workspaceLifecycleRegistry) {
+          if (entry.freeze === owner) this.workspaceLifecycleRegistry.delete(token);
+        }
         if (state.captureClosed !== closure) return;
         if (closure.origin) {
           closure.owner = null;
@@ -2669,20 +2686,29 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     const dataRoot = command.operation === 'open' ? command.dataRoot : physical?.command.dataRoot;
     const admission = dataRoot ? this.workspaceMutations(dataRoot) : undefined;
     if (recovery && 'kind' in recovery && recovery.kind === 'workspace-lifecycle') {
-      const matches = recovery.workspaceInitialization
-        ? command.operation === 'private-workspace' &&
-          isDeepStrictEqual(command.input, recovery.workspaceInitialization)
-        : command.operation === 'write' &&
-          isDeepStrictEqual(command.workspaceRestore, recovery.workspaceRestore) &&
-          isDeepStrictEqual(command.receiptAction, recovery.receiptAction);
+      const entry = this.workspaceLifecycleRegistry.get(recovery.token);
       if (
-        !matches ||
-        physical !== recovery.opening ||
+        !entry ||
+        entry.database !== recovery.database ||
+        entry.dataRoot !== recovery.dataRoot ||
+        entry.workspaceId !== recovery.workspaceId ||
+        entry.openingGeneration !== recovery.openingGeneration ||
         !dataRoot ||
-        !this.ownsWorkspaceFreeze(dataRoot, recovery.workspaceId, recovery.freeze)
+        entry.dataRoot !== dataRoot ||
+        !physical ||
+        physical.command.database !== entry.database ||
+        (physical.openingRequestId ?? 0) !== entry.openingGeneration ||
+        !this.ownsWorkspaceFreeze(dataRoot, entry.workspaceId, entry.freeze)
       )
         throw new ControlStoreWorkerError('precondition', 'not-committed');
-      recovery.assertCurrent();
+      const matches = entry.workspaceInitialization
+        ? command.operation === 'private-workspace' &&
+          isDeepStrictEqual(command.input, entry.workspaceInitialization)
+        : command.operation === 'write' &&
+          isDeepStrictEqual(command.workspaceRestore, entry.workspaceRestore) &&
+          isDeepStrictEqual(command.receiptAction, entry.receiptAction);
+      if (!matches) throw new ControlStoreWorkerError('precondition', 'not-committed');
+      entry.assertCurrent();
       return;
     }
     if (recovery === undefined) {
@@ -6676,27 +6702,44 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     workspaceId: string,
     freeze: WorkspaceFrozenAdmission,
     assertCurrent: () => void,
-    workspaceRestore?: ControlWorkspaceLifecycleCall['workspaceRestore'],
-    workspaceInitialization?: ControlWorkspaceLifecycleCall['workspaceInitialization'],
+    workspaceRestore?: ControlWorkspaceLifecycleRegistryEntry['workspaceRestore'],
+    workspaceInitialization?: ControlWorkspaceLifecycleRegistryEntry['workspaceInitialization'],
     receiptAction?: ControlWriteReceiptAction
   ): ControlWorkspaceLifecycleCall {
     const opening = this.openings.get(database);
     if (
       opening?.command.productOwner?.kind !== 'server' ||
       opening.command.initialize !== 'core' ||
-      opening.command.create !== false
+      opening.command.create !== false ||
+      !opening.command.dataRoot
     )
       throw new ControlStoreWorkerError('precondition', 'not-committed');
-    return {
-      kind: 'workspace-lifecycle',
-      opening,
+    const dataRoot = opening.command.dataRoot;
+    if (!this.ownsWorkspaceFreeze(dataRoot, workspaceId, freeze))
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
+    const openingGeneration = opening.openingRequestId ?? 0;
+    const token = randomUUID();
+    this.workspaceLifecycleRegistry.set(token, {
+      database,
+      dataRoot,
       workspaceId,
+      openingGeneration,
       freeze,
       assertCurrent,
-      workspaceRestore,
-      workspaceInitialization,
-      ...(receiptAction ? { receiptAction } : {}),
-    };
+      workspaceRestore: workspaceRestore ? freezeEntry(workspaceRestore) : undefined,
+      workspaceInitialization: workspaceInitialization
+        ? freezeEntry(workspaceInitialization)
+        : undefined,
+      ...(receiptAction ? { receiptAction: freezeEntry(receiptAction) } : {}),
+    });
+    return Object.freeze({
+      kind: 'workspace-lifecycle',
+      database,
+      dataRoot,
+      workspaceId,
+      openingGeneration,
+      token,
+    });
   }
 
   /**
@@ -6710,11 +6753,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   async write(
     database: string,
     statements: readonly ControlSqlStatement[],
-    recovery?: ControlRecoveryNativeCall | ControlWorkspaceLifecycleCall,
+    recovery?: ControlWorkspaceLifecycleCall,
     callOptions?: CoreWriteCallOptions,
     receiptAction?: ControlWriteReceiptAction
   ): Promise<CoreWriteSqlOutcome> {
     statements = freezeEntry(statements);
+    recovery = recovery !== undefined ? freezePlainEntryValue(recovery) : undefined;
     callOptions = freezeCallOptions(callOptions);
     receiptAction = freezeEntry(receiptAction);
     // Class 5 / A10: Copy and validate the entire statement array as plain data through the sole entry constructor,
@@ -6750,15 +6794,12 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     callOptions?: CoreWriteCallOptions,
     receiptAction?: ControlWriteReceiptAction
   ): Promise<CoreWriteSqlOutcome> {
-    const workspaceRestore =
+    const lifecycleEntry =
       recovery && 'kind' in recovery && recovery.kind === 'workspace-lifecycle'
-        ? recovery.workspaceRestore
+        ? this.workspaceLifecycleRegistry.get(recovery.token)
         : undefined;
-    const effectiveReceiptAction =
-      receiptAction ??
-      (recovery && 'kind' in recovery && recovery.kind === 'workspace-lifecycle'
-        ? recovery.receiptAction
-        : undefined);
+    const workspaceRestore = lifecycleEntry?.workspaceRestore;
+    const effectiveReceiptAction = receiptAction ?? lifecycleEntry?.receiptAction;
     return this.entry.executeSqlWrite(
       {
         operation: 'write',

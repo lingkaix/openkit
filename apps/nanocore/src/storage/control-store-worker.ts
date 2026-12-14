@@ -7270,9 +7270,34 @@ function maintainDatabase(
 
 /** Stops new admission and drains every accepted preparation and SQL body before closing the actual worker. */
 function shutdownWorker(
-  request: Extract<ControlWorkerRequest, { operation: 'shutdown-readers' | 'shutdown' }>
+  request: Extract<ControlWorkerRequest, { operation: 'shutdown-readers' | 'shutdown' }>,
+  v101?: CoreWriteV101Context
 ): void {
   const { id, operation } = request;
+  const sendShutdownReply = (replyMsg: ControlWorkerReply, error?: unknown) => {
+    if (!v101) {
+      reply(replyMsg);
+      return;
+    }
+    if (replyMsg.status === 'ok') {
+      v101.decisionState = 'COMMITTED';
+      v101.productWritten = false;
+      v101.auditWritten = false;
+      replyV101('control-store', id, operation, v101, replyMsg);
+      return;
+    }
+    v101.decisionState = 'UNKNOWN';
+    v101.productWritten = 'unknown';
+    v101.auditWritten = false;
+    replyV101(
+      'control-store',
+      id,
+      operation,
+      v101,
+      replyMsg,
+      buildCandidateClassifiedOutcome({ v101, provedNotStarted: false, error, auditWritten: false })
+    );
+  };
   const drained = shutdownPhase === 'readers-closed';
   shutdownPhase = 'draining';
   for (const owner of databases.values()) owner.closing = true;
@@ -7289,7 +7314,7 @@ function shutdownWorker(
       }
       if (operation === 'shutdown-readers') {
         shutdownPhase = 'readers-closed';
-        reply({
+        sendShutdownReply({
           version: CONTROL_WORKER_VERSION,
           id,
           status: 'ok',
@@ -7323,11 +7348,19 @@ function shutdownWorker(
       databases.clear();
       paths.clear();
       identities.clear();
-      reply({ version: CONTROL_WORKER_VERSION, id, status: 'ok', operation: 'shutdown' });
+      sendShutdownReply({
+        version: CONTROL_WORKER_VERSION,
+        id,
+        status: 'ok',
+        operation: 'shutdown',
+      });
       port.close();
     } catch (error) {
       const code = failureCode(error, [id]);
-      reply(failure(id, code === 'sql-failed' ? 'unavailable' : code, 'unknown'));
+      sendShutdownReply(
+        failure(id, code === 'sql-failed' ? 'unavailable' : code, 'unknown'),
+        error
+      );
     }
   };
   void finish();
@@ -8114,7 +8147,7 @@ function receive(value: unknown, privateResultPort = false): void {
         respondEarly(failure(valueReq.id, 'invalid-request'));
         return;
       }
-      shutdownWorker(valueReq);
+      shutdownWorker(valueReq, v101);
       return;
     }
     if (valueReq.operation === 'open') {
