@@ -2,9 +2,11 @@ import { isDeepStrictEqual } from 'node:util';
 import { commandRequestKey } from '../lib/store.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import { getCommandRequestRecordFromDb } from '../storage/command-request-records.js';
+import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from '../storage/control-product-writer.js';
 import { commandInputHash, presentControlFacts } from '../storage/control-store-input.js';
-import { ControlProductPreconditionError } from '../storage/control-store-product-records.js';
-import { assertControlProductWriter } from '../storage/control-store-products.js';
 import type { CoreDb } from '../storage/db.js';
 import { recordControlCommandRequestRecordInDb } from '../storage/receipt-table-writes.js';
 import type {

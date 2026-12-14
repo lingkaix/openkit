@@ -14,7 +14,7 @@ import {
 import { assertCurrentWorkerCredentialAuthority } from '../runtime/worker-credential-authority.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import type { ControlAccessTokenRunSubject } from '../storage/access-token-verification-codecs.js';
-import { assertControlProductWriter } from '../storage/control-store-products.js';
+import { assertControlProductWriter } from '../storage/control-product-writer.js';
 import { SECURITY_OBSERVATION_LIMITS } from '../storage/core-journal-codecs.js';
 import type { CoreDb } from '../storage/db.js';
 import { recordContainmentGapInDb } from '../storage/security-canary-audit-native.js';

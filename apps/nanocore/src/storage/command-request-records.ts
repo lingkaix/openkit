@@ -42,6 +42,10 @@ import type {
   PairingAuditReceipt,
 } from './communication-port.js';
 import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
+import {
   ChannelInboundEnvelopeSchema,
   ChannelInboundKeySchema,
   ChannelInboundOriginSchema,
@@ -53,10 +57,7 @@ import {
 import { commandInputHash } from './control-store-input.js';
 import type { ControlProductOwner } from './control-store-product-records.js';
 import {
-  assertControlProductWriter,
-  ControlProductPreconditionError,
   getWorkspaceProductReadHandle,
-  hasActiveWorkspaceMainReadHandle,
   openControlStoreProductReadHandle,
 } from './control-store-product-records.js';
 import type { ControlSqlStatement } from './core-write-types.js';
@@ -69,6 +70,7 @@ import {
   type WorkspaceDb,
 } from './db.js';
 import { coreDbPath, resolveDataRootPath, userDbPath, workspaceDbPath } from './fs-layout.js';
+import { hasActiveWorkspaceMainReadHandle } from './main-read-handles.js';
 import {
   readNanoHostPhysicalEpochHistory,
   readTarget,

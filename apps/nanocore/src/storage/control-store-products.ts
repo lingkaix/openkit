@@ -40,19 +40,21 @@ import {
   contextInfluenceWasCleared,
   receivedItemInfluences,
 } from '../security/context-influence.js';
+import { CONTROL_PRODUCT_LIMITS } from './control-product-limits.js';
+import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
 import { prepareControlPendingCommands } from './control-store-pending.js';
 import {
   applyArtifactVersionCommit,
   assertControlProductOwner,
-  assertControlProductWriter,
-  CONTROL_PRODUCT_LIMITS,
   type ControlProductContentMount,
   type ControlProductEntry,
   ControlProductEntrySchema,
   type ControlProductKind,
   type ControlProductMutation,
   type ControlProductOwner,
-  ControlProductPreconditionError,
   decode,
   inlineControlContentBytes,
   readActiveTurnId,
@@ -115,7 +117,6 @@ import {
 } from './workspace-file-records.js';
 import { admitWorkspaceTask } from './workspace-task-native.js';
 
-export { assertControlProductWriter } from './control-store-product-records.js';
 export type {
   ControlItemAppend,
   ControlPublicationInput,

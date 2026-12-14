@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { allocateEntityId, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import { hashPassword } from 'better-auth/crypto';
 import { z } from 'zod';
-import { ControlProductPreconditionError } from '../storage/control-store-product-records.js';
+import { ControlProductPreconditionError } from '../storage/control-product-writer.js';
 import type { CoreDb } from '../storage/db.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import {

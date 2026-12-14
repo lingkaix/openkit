@@ -3,13 +3,13 @@ import { z } from 'zod';
 import type { CommandRequestName } from '../lib/store.js';
 import { ControlPendingCommandInputSchema } from '../runtime/pending-request-codecs.js';
 import { StoredRuntimeEvidenceV1Schema } from '../runtime/runtime-evidence-v1.js';
+import { CONTROL_PRODUCT_LIMITS } from './control-product-limits.js';
 import {
   ArtifactCommandReceiptSchema,
   ControlAdmissionSchema,
 } from './control-store-admission-codecs.js';
 import {
   ArtifactVersionCommitSchema,
-  CONTROL_PRODUCT_LIMITS,
   type ControlProductEntry,
   ControlProductEntrySchema,
   ControlProductMutationSchema,

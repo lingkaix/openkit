@@ -8,8 +8,10 @@ import {
 import { commandRequestKey } from '../lib/store.js';
 import { IdempotencyKeyConflictError } from '../operation-error.js';
 import { getCommandRequestRecordFromDb } from './command-request-records.js';
-import { ControlProductPreconditionError } from './control-store-product-records.js';
-import { assertControlProductWriter } from './control-store-products.js';
+import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
 import type { WorkspaceDb } from './db.js';
 import {
   type ControlEvaluationCandidate,

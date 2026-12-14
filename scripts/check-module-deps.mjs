@@ -331,8 +331,8 @@ function validateMap(map) {
     }
     for (const port of module.ports) {
       rejectUnknownKeys(port, ['id', 'path', 'exports'], `port of ${module.id}`, errors);
-      if (!/^P\d\d$/.test(port.id ?? '') || portIds.has(port.id)) {
-        errors.push(`port id ${port.id} must be unique Pnn`);
+      if (!/^P\d{2,3}$/.test(port.id ?? '') || portIds.has(port.id)) {
+        errors.push(`port id ${port.id} must be unique Pnn/Pnnn`);
       }
       portIds.add(port.id);
       if (!isRepoPath(port.path) || !Array.isArray(port.exports) || port.exports.length === 0) {

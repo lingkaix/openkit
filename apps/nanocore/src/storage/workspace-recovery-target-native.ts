@@ -30,9 +30,11 @@ import {
 } from '../workspace-sharing.js';
 import { accessDenied } from '../workspace-sharing-operations.js';
 import { notExistsIdempotencyReceiptSql } from './command-request-records.js';
+import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
 import { commandInputHash, presentControlFacts } from './control-store-input.js';
-import { ControlProductPreconditionError } from './control-store-product-records.js';
-import { assertControlProductWriter } from './control-store-products.js';
 import type { ControlWorkspaceRestorePublication } from './control-store-worker-protocol.js';
 import { type CoreDb, readWorkspaceLifecycle } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';

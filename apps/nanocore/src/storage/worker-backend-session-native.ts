@@ -1,7 +1,9 @@
 import type Database from 'better-sqlite3';
 import * as records from '../runtime/worker-backend-session-records.js';
-import { ControlProductPreconditionError } from './control-store-product-records.js';
-import { assertControlProductWriter } from './control-store-products.js';
+import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
 import type { CoreDb } from './db.js';
 import type { ControlBackendSessionInput } from './worker-backend-session-codecs.js';
 

@@ -23,14 +23,13 @@ import {
   listWorkspaceReconciliationRecords,
   verifyWorkspaceCaptureAtGateInDb,
 } from '../runtime/workspace-reconciliation-read.js';
-
+import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
 import { controlStoreDriverFailure } from './control-store-config.js';
 import { presentControlFacts } from './control-store-input.js';
-import {
-  ControlProductPreconditionError,
-  openControlStoreProductReadHandle,
-} from './control-store-product-records.js';
-import { assertControlProductWriter } from './control-store-products.js';
+import { openControlStoreProductReadHandle } from './control-store-product-records.js';
 import { bindWorkspaceSqlite, type CoreDb, readWorkspaceLifecycle } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
 import {

@@ -38,14 +38,11 @@ import {
   vaultEpochMayAuthorizeWriter,
 } from './command-request-records.js';
 import {
-  ControlProductPreconditionError,
-  openControlStoreProductReadHandle,
-  readProduct,
-} from './control-store-product-records.js';
-import {
   assertControlProductWriter,
-  writeControlThreadLoginProjection,
-} from './control-store-products.js';
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
+import { openControlStoreProductReadHandle, readProduct } from './control-store-product-records.js';
+import { writeControlThreadLoginProjection } from './control-store-products.js';
 import { bindWorkspaceSqlite, type CoreDb, type WorkspaceDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import type { NanoHostCoveredReadinessClose } from './nanohost-epoch-invalidation.js';

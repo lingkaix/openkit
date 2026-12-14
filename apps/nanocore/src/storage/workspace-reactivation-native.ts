@@ -1,11 +1,11 @@
 import { lstatSync } from 'node:fs';
 import { recordWorkspaceAuditEvent } from '../audit-events.js';
-import { commandInputHash } from './control-store-input.js';
 import {
+  assertControlProductWriter,
   ControlProductPreconditionError,
-  openControlStoreProductReadHandle,
-} from './control-store-product-records.js';
-import { assertControlProductWriter } from './control-store-products.js';
+} from './control-product-writer.js';
+import { commandInputHash } from './control-store-input.js';
+import { openControlStoreProductReadHandle } from './control-store-product-records.js';
 import { bindCoreSqlite, type CoreDb, openWorkspaceReadDb, type WorkspaceDb } from './db.js';
 import { coreDbPath, workspaceDbPath } from './fs-layout.js';
 import {

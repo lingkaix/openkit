@@ -3,7 +3,7 @@ import {
   ServerEvidenceBundleRecordSchema,
 } from '@openkit/app-api-schemas';
 import type Database from 'better-sqlite3';
-import { assertControlProductWriter } from './control-store-products.js';
+import { assertControlProductWriter } from './control-product-writer.js';
 import type { StorageResult } from './core-write-ports.js';
 import {
   assertEvidenceBundleDirectoryId,

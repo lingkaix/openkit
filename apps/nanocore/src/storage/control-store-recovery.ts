@@ -56,6 +56,7 @@ import {
   commandRequestKey,
   readCommandRequestRecordsFromSqlite,
 } from './command-request-records.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
 import {
   applyControlPendingTransition,
   type ControlPendingTransition,
@@ -63,7 +64,6 @@ import {
 } from './control-store-pending.js';
 import {
   type ControlProductEntry,
-  ControlProductPreconditionError,
   openControlStoreProductReadHandle,
   readProduct,
 } from './control-store-product-records.js';

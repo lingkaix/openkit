@@ -1,9 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
-import {
-  type ControlProductContentMount,
-  ControlProductPreconditionError,
-} from './control-store-product-records.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
+import type { ControlProductContentMount } from './control-store-product-records.js';
 import type {
   ServerWorkOwnerMutation,
   ServerWorkOwnerMutationResult,

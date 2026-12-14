@@ -16,13 +16,13 @@ import {
   readPendingRequest,
 } from '../runtime/pending-requests.js';
 import { commandRequestKey, getCommandRequestRecordFromDb } from './command-request-records.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
 import { applyControlAdmission } from './control-store-admission.js';
 import { commandInputHash } from './control-store-input.js';
 import {
   type ControlProductContentMount,
   type ControlProductEntry,
   ControlProductEntrySchema,
-  ControlProductPreconditionError,
   readActiveTurnId,
 } from './control-store-product-records.js';
 import type { ControlContentPreparation } from './control-store-products.js';

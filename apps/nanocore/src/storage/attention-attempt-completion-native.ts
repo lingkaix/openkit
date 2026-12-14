@@ -4,8 +4,10 @@ import {
   type ControlAttentionAttemptCompletionResult,
   ControlAttentionAttemptCompletionSchema,
 } from './attention-attempt-completion-codecs.js';
-import { ControlProductPreconditionError } from './control-store-product-records.js';
-import { assertControlProductWriter } from './control-store-products.js';
+import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
 import type { CoreDb } from './db.js';
 
 /** Commits only the original completion statement inside the existing native Core FULL boundary. */

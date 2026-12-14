@@ -8,7 +8,7 @@ import {
   createSecurityCanaryMcpSupply,
   SECURITY_CANARY_TOOLS,
 } from '../security/canaries.js';
-import { ControlProductPreconditionError } from './control-store-product-records.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
 import { SECURITY_CONTAINMENT_LIMITS, SECURITY_OBSERVATION_LIMITS } from './core-journal-codecs.js';
 import type { CoreDb } from './db.js';
 import { applySecurityTriggerInDb, enqueueE12NoticeInDb } from './security-trigger-native.js';

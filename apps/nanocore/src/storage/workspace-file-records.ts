@@ -3,11 +3,9 @@ import { setImmediate as yieldTimelineMain } from 'node:timers/promises';
 import { artifactReferenceItemId } from '../lib/artifact-reference-id.js';
 import { OperationError } from '../operation-error-core.js';
 import { type PendingRequestRecord, readPendingRequest } from '../runtime/pending-requests.js';
-import {
-  readActiveThreadTurnSnapshot,
-  reserveMainScopeReadAcquisition,
-} from './control-store-product-records.js';
+import { readActiveThreadTurnSnapshot } from './control-store-product-records.js';
 import { readSingleFileSnapshot } from './lifecycle-commit-p03.js';
+import { reserveMainScopeReadAcquisition } from './main-read-handles.js';
 import {
   type CurrentThreadItems,
   readCurrentThreadItemPositions,
@@ -167,17 +165,16 @@ import {
 } from './artifacts/artifact-version-records.js';
 import { artifactFilePayloadPath } from './artifacts/file-records.js';
 import { reserveCanonicalFileWrite, writeFileAtomic } from './canonical-write-capacity.js';
+import { CONTROL_PRODUCT_LIMITS } from './control-product-limits.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
 import {
-  CONTROL_PRODUCT_LIMITS,
   type ControlProductContentMount,
   type ControlProductKind,
   type ControlProductOwner,
-  ControlProductPreconditionError,
   type ControlProductSnapshot,
   type ControlStoreProductReadHandle,
   type ControlThreadTurnSnapshot,
   getWorkspaceProductReadHandle,
-  hasActiveWorkspaceMainReadHandle,
   openControlStoreProductReadHandle,
   readArtifactVersionCommits,
   readItemLineage,
@@ -203,6 +200,7 @@ import {
   workspaceProductStatus,
 } from './fs-layout.js';
 import { isPendingPlanStageName, readImmutableProductJson } from './immutable-content.js';
+import { hasActiveWorkspaceMainReadHandle } from './main-read-handles.js';
 import { StoredServerEventV1Schema } from './retained-server-work-v1.js';
 import {
   StoredArtifactSnapshotV1Schema,

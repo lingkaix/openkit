@@ -3,12 +3,12 @@ import {
   PendingExpectedSourceSchema,
   PendingInvalidatingEventSchema,
 } from '../runtime/pending-request-codecs.js';
+import { CONTROL_PRODUCT_LIMITS } from './control-product-limits.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
 import { commandInputHash } from './control-store-input.js';
 import {
-  CONTROL_PRODUCT_LIMITS,
   type ControlProductEntry,
   ControlProductEntrySchema,
-  ControlProductPreconditionError,
   type ControlProductTransition,
   ControlProductTransitionSchema,
 } from './control-store-product-records.js';

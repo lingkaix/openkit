@@ -13,8 +13,8 @@ import {
   type ControlAutomationScannerResult,
   ControlAutomationScannerSchema,
 } from './automation-scanner-codecs.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
 import { presentControlFacts } from './control-store-input.js';
-import { ControlProductPreconditionError } from './control-store-product-records.js';
 import { readWorkspaceLifecycleAtRoot } from './db.js';
 import { isActiveWorkspaceGeneration } from './fs-layout.js';
 import type { WorkspaceDb } from './lifecycle-commit-p03.js';

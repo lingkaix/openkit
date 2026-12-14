@@ -17,34 +17,16 @@ import { desc, eq, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import { ControlPendingCommandInputSchema } from '../runtime/pending-request-codecs.js';
-import {
-  assertControlProductWriter,
-  bindWorkspaceProductReaderResetHook,
-  CONTROL_PRODUCT_LIMITS,
-  ControlProductPreconditionError,
-  closeWorkspaceProductReadHandles,
-  drainMainScopeReadHandles,
-  getRegisteredWorkspaceProductReader,
-  hasActiveWorkspaceMainReadHandle,
-  ownMainScopeReadHandle,
-  registerWorkspaceProductReader,
-  reserveMainScopeReadAcquisition,
-} from './control-product-writer.js';
-
-export {
-  assertControlProductWriter,
-  bindWorkspaceProductReaderResetHook,
-  CONTROL_PRODUCT_LIMITS,
-  ControlProductPreconditionError,
-  closeWorkspaceProductReadHandles,
-  drainMainScopeReadHandles,
-  hasActiveWorkspaceMainReadHandle,
-  ownMainScopeReadHandle,
-  reserveMainScopeReadAcquisition,
-};
-
+import { CONTROL_PRODUCT_LIMITS } from './control-product-limits.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
 import { commandInputHash } from './control-store-input.js';
 import { assertWorkspaceWorkOwner } from './fs-layout.js';
+import {
+  closeWorkspaceProductReadHandles,
+  getRegisteredWorkspaceProductReader,
+  ownMainScopeReadHandle,
+  registerWorkspaceProductReader,
+} from './main-read-handles.js';
 import { assertSupportedNativeLedger } from './migrate.js';
 import {
   NATIVE_THREAD_LOGIN_FEATURE,

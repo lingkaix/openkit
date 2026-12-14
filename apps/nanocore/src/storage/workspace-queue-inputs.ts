@@ -2,10 +2,8 @@ import { isMainThread } from 'node:worker_threads';
 import { sha256Hex } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
 import type { WorkInputRef } from './control-kernel-port.js';
-import {
-  CONTROL_PRODUCT_LIMITS,
-  ControlProductPreconditionError,
-} from './control-store-product-records.js';
+import { CONTROL_PRODUCT_LIMITS } from './control-product-limits.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
 import { openAdmittedWorkspaceReadDb, type WorkspaceDb } from './db.js';
 
 /** The Workspace keeps its bytes under original logical work even before the Turn is published. */

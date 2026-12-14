@@ -4,8 +4,10 @@ import {
   insertWorkerImageSettlementInTransaction,
   writeWorkerImageSettlementInTransaction,
 } from '../runtime/worker-image-settlements-records.js';
-import { ControlProductPreconditionError } from './control-store-product-records.js';
-import { assertControlProductWriter } from './control-store-products.js';
+import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
 import type { CoreDb } from './db.js';
 import type { ControlWorkerImageInput } from './worker-image-codecs.js';
 

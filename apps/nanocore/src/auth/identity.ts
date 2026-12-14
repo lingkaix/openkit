@@ -1,6 +1,6 @@
 import { allocateEntityId, isEntityId } from '@openkit/protocol';
 import type { CoreMode } from '../config/mode.js';
-import { ControlProductPreconditionError } from '../storage/control-store-product-records.js';
+import { ControlProductPreconditionError } from '../storage/control-product-writer.js';
 import type { CoreDb } from '../storage/db.js';
 import { ensureUserLayout } from '../storage/fs-layout.js';
 import { users } from '../storage/schema/index.js';

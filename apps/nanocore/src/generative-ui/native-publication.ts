@@ -8,13 +8,15 @@ import { commandRequestKey } from '../lib/store.js';
 import { IdempotencyKeyConflictError } from '../operation-error.js';
 import { getCommandRequestRecordFromDb } from '../storage/command-request-records.js';
 import {
-  type ControlProductContentMount,
+  assertControlProductWriter,
   ControlProductPreconditionError,
+} from '../storage/control-product-writer.js';
+import {
+  type ControlProductContentMount,
   readProduct,
 } from '../storage/control-store-product-records.js';
 import {
   applyControlProducts,
-  assertControlProductWriter,
   type ControlContentPreparation,
   prepareControlEntries,
   prepareControlItemAppend,

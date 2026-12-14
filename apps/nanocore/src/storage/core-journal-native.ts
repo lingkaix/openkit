@@ -180,12 +180,13 @@ import type {
   NanoHostCoreReads,
 } from './control-kernel-port.js';
 import type { KernelExecutionEvidence } from './control-kernel-proof-codecs.js';
-import { commandInputHash, readWorkerCollectionLoss } from './control-store-input.js';
-import { ControlProductPreconditionError, readProduct } from './control-store-product-records.js';
 import {
   assertControlProductWriter,
-  terminalEventMatchesTerminal,
-} from './control-store-products.js';
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
+import { commandInputHash, readWorkerCollectionLoss } from './control-store-input.js';
+import { readProduct } from './control-store-product-records.js';
+import { terminalEventMatchesTerminal } from './control-store-products.js';
 import {
   type ControlCoreIdleDeleteResult,
   type ControlCoreImageResult,
@@ -221,8 +222,7 @@ import {
   settleIdleDeleteWithDecision,
   verifyFreshNativeIdleResident,
 } from './core-journal-obligations.js';
-import type { DesiredStepTransition } from './core-write-ports.js';
-import type { CoreWritePerCallContext } from './core-write-types.js';
+import type { CoreWritePerCallContext, DesiredStepTransition } from './core-write-ports.js';
 import {
   type CoreDb,
   openAdmittedWorkspaceReadDb,

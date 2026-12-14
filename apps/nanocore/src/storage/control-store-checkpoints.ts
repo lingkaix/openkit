@@ -33,10 +33,11 @@ import {
   hasTurnIdempotencyReceiptEffect,
   readTaskStartTurnReceipts,
 } from './command-request-records.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
 import { applyControlAdmission } from './control-store-admission.js';
 import { GoalTaskCitationSchema } from './control-store-admission-codecs.js';
 import { commandInputHash, presentControlFacts } from './control-store-input.js';
-import { ControlProductPreconditionError, readProduct } from './control-store-product-records.js';
+import { readProduct } from './control-store-product-records.js';
 import type { WorkspaceDb } from './db.js';
 import { recordControlCommandRequestRecordInDb } from './receipt-table-writes.js';
 import { StoredTurnV1Schema } from './retained-work-metadata-v1.js';

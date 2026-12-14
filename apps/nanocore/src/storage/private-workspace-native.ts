@@ -1,4 +1,4 @@
-import { assertControlProductWriter } from './control-store-products.js';
+import { assertControlProductWriter } from './control-product-writer.js';
 import type { CoreDb } from './db.js';
 import {
   type ControlPrivateWorkspaceInput,

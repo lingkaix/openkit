@@ -9,7 +9,7 @@ import {
 import { sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
-import { ControlProductPreconditionError } from './control-store-product-records.js';
+import { ControlProductPreconditionError } from './control-product-writer.js';
 import type { CoreWriteOriginalKey } from './core-write-ports.js';
 import {
   type AbsoluteMonotonicDeadline,

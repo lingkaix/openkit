@@ -542,20 +542,17 @@
     },
     "apps/nanocore/src/auth/access-token-lifecycle-native.ts": {
       "apps/nanocore/src/auth/operation-authorizer.ts|evaluateProductAuthorization": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
       "apps/nanocore/src/workspace-sharing.ts|resolveWorkspaceMembershipRelation": 1
     },
     "apps/nanocore/src/auth/access-token-store.ts": {
-      "apps/nanocore/src/audit-events.ts|recordServerAuditEvent": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1
+      "apps/nanocore/src/audit-events.ts|recordServerAuditEvent": 1
     },
     "apps/nanocore/src/auth/access-token-verification.ts": {
       "apps/nanocore/src/config/runtime-config.ts|RuntimeConfigManager": 1,
       "apps/nanocore/src/security/trigger.ts|SecurityTriggerStore": 1
     },
     "apps/nanocore/src/auth/admin-recovery-native.ts": {
-      "apps/nanocore/src/audit-events.ts|recordServerAuditEvent": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1
+      "apps/nanocore/src/audit-events.ts|recordServerAuditEvent": 1
     },
     "apps/nanocore/src/auth/admin-recovery.ts": {
       "apps/nanocore/src/bootstrap/lock.ts|DataRootLockError": 1,
@@ -568,8 +565,7 @@
       "apps/nanocore/src/storage/workspace-sharing-codecs.ts|ControlCoreSharingActorSchema": 1
     },
     "apps/nanocore/src/auth/better-auth-native.ts": {
-      "apps/nanocore/src/auth/operation-authorizer.ts|evaluateProductAuthorization": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1
+      "apps/nanocore/src/auth/operation-authorizer.ts|evaluateProductAuthorization": 1
     },
     "apps/nanocore/src/auth/better-auth.ts": {
       "apps/nanocore/src/config/bind-host.ts|resolveBindHost": 1,
@@ -578,11 +574,7 @@
       "apps/nanocore/src/config/openkit-config.ts|OpenKitConfig": 1,
       "apps/nanocore/src/storage/db.ts|getCoreDb": 1
     },
-    "apps/nanocore/src/auth/bootstrap-ensure-native.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1
-    },
     "apps/nanocore/src/auth/bootstrap-token.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
       "apps/nanocore/src/storage/control-store-worker-client.ts|*": 1,
       "apps/nanocore/src/storage/fs-layout.ts|resolveDataRootPath": 1
     },
@@ -603,7 +595,6 @@
     },
     "apps/nanocore/src/auth/identity.ts": {
       "apps/nanocore/src/config/mode.ts|CoreMode": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
       "apps/nanocore/src/storage/control-store-worker-client.ts|*": 1,
       "apps/nanocore/src/storage/fs-layout.ts|ensureUserLayout": 1,
       "apps/nanocore/src/storage/schema/index.ts|users": 1
@@ -639,8 +630,7 @@
     "apps/nanocore/src/auth/nanohost-transport-native.ts": {
       "apps/nanocore/src/audit-events.ts|recordServerAuditEvent": 1,
       "apps/nanocore/src/auth/access-token-store.ts|DeploymentAdminRequiredError": 1,
-      "apps/nanocore/src/auth/access-token-store.ts|requireCurrentDeploymentAdmin": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1
+      "apps/nanocore/src/auth/access-token-store.ts|requireCurrentDeploymentAdmin": 1
     },
     "apps/nanocore/src/auth/nanohost-transport-session.ts": {
       "apps/nanocore/src/auth/loopback-host.ts|isLoopbackHost": 1
@@ -691,7 +681,6 @@
       "apps/nanocore/src/runtime/execution-attempt-records.ts|requireSchedulerExecutionAttempt": 1,
       "apps/nanocore/src/runtime/worker-credential-authority.ts|assertCurrentWorkerCredentialAuthority": 1,
       "apps/nanocore/src/scheduler-records.ts|requireSchedulerExecutionAttemptAdmissionContext": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1,
       "apps/nanocore/src/storage/core-journal-codecs.ts|SECURITY_OBSERVATION_LIMITS": 1,
       "apps/nanocore/src/storage/security-canary-audit-native.ts|recordContainmentGapInDb": 1,
       "apps/nanocore/src/storage/security-trigger-native.ts|applySecurityTriggerInDb": 1,
@@ -717,8 +706,6 @@
     "apps/nanocore/src/auth/user-disable-native.ts": {
       "apps/nanocore/src/auth/operation-authorizer.ts|isCurrentDeploymentAdministrator": 1,
       "apps/nanocore/src/storage/command-request-records.ts|getCommandRequestRecordFromDb": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1,
       "apps/nanocore/src/storage/workspace-sharing-codecs.ts|ControlCoreSharing": 1,
       "apps/nanocore/src/storage/workspace-sharing-codecs.ts|ControlCoreSharingResult": 1,
       "apps/nanocore/src/workspace-sharing-operations.ts|accessDenied": 1,
@@ -750,7 +737,6 @@
     },
     "apps/nanocore/src/bootstrap/nanohost-recovery.ts": {
       "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|findNamedAgentEnvironmentPackageSnapshot": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
       "apps/nanocore/src/storage/control-store-worker-client.ts|NanoHostOwnerBinding": 1,
       "apps/nanocore/src/storage/control-store-worker-error.ts|ControlStoreWorkerError": 1,
       "apps/nanocore/src/storage/db.ts|openAdmittedWorkspaceReadDb": 1
@@ -1297,11 +1283,9 @@
       "apps/nanocore/src/audit-events.ts|prepareAuditEventStatement": 1,
       "apps/nanocore/src/storage/command-request-records.ts|getCommandRequestRecordFromDb": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductContentMount": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|readProduct": 1,
       "apps/nanocore/src/storage/control-store-products.ts|ControlContentPreparation": 1,
       "apps/nanocore/src/storage/control-store-products.ts|applyControlProducts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1,
       "apps/nanocore/src/storage/control-store-products.ts|prepareControlEntries": 1,
       "apps/nanocore/src/storage/control-store-products.ts|prepareControlItemAppend": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
@@ -2036,11 +2020,8 @@
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductEntrySchema": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductMutation": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductOwner": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlStoreProductReadHandle": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|closeWorkspaceProductReadHandles": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|decode": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|hasActiveWorkspaceMainReadHandle": 1,
       "apps/nanocore/src/storage/control-store-products.ts|ControlItemAppend": 1,
       "apps/nanocore/src/storage/control-store-products.ts|ControlItemAppendError": 1,
       "apps/nanocore/src/storage/control-store-products.ts|ControlPublicationInput": 1,
@@ -3541,7 +3522,6 @@
       "apps/nanocore/src/internal-agents/redaction.ts|redactInternalAgentText": 1,
       "apps/nanocore/src/runtime/runtime-evidence.ts|readWorkerCheckpointRuntimeEvidence": 1,
       "apps/nanocore/src/runtime/runtime-evidence.ts|recordWorkerCheckpointRuntimeEvidence": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|readProduct": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/retained-work-metadata-v1.ts|StoredTurnV1Schema": 1
@@ -4013,9 +3993,7 @@
     },
     "apps/nanocore/src/storage/app-db.ts": {
       "apps/nanocore/src/config/mode.ts|BootConfigError": 1,
-      "apps/nanocore/src/generative-kernel/errors.ts|KernelCommandError": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ownMainScopeReadHandle": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|reserveMainScopeReadAcquisition": 1
+      "apps/nanocore/src/generative-kernel/errors.ts|KernelCommandError": 1
     },
     "apps/nanocore/src/storage/artifacts/artifact-version-records.ts": {
       "apps/nanocore/src/storage/artifacts/file-records.ts|artifactFilePayloadPath": 1,
@@ -4025,17 +4003,6 @@
     },
     "apps/nanocore/src/storage/artifacts/file-records.ts": {
       "apps/nanocore/src/storage/fs-layout.ts|resolveDataRootPath": 1
-    },
-    "apps/nanocore/src/storage/attention-attempt-claim-native.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1
-    },
-    "apps/nanocore/src/storage/attention-attempt-completion-native.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1
-    },
-    "apps/nanocore/src/storage/automation-scanner-native.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1
     },
     "apps/nanocore/src/storage/canonical-write-capacity.ts": {
       "apps/nanocore/src/storage/artifacts/file-admission.ts|FileStorageReservation": 1
@@ -4061,8 +4028,6 @@
       "apps/nanocore/src/storage/control-store-admission-codecs.ts|ServerWorkKernelIntentSchema": 1,
       "apps/nanocore/src/storage/control-store-admission-codecs.ts|ServerWorkKernelRefusalSchema": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductOwner": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|hasActiveWorkspaceMainReadHandle": 1,
       "apps/nanocore/src/storage/nanohost-epoch-invalidation.ts|readNanoHostPhysicalEpochHistory": 1,
       "apps/nanocore/src/storage/nanohost-epoch-invalidation.ts|vaultEpochFenceOccurrence": 2,
       "apps/nanocore/src/storage/nanohost-observation-reader.ts|readNanoHostObservation": 1,
@@ -4155,7 +4120,6 @@
       "apps/nanocore/src/runtime/goal-retained-v1.ts|StoredGoalPlanVersionV1Schema": 1,
       "apps/nanocore/src/runtime/goal-retained-v1.ts|StoredGoalV1Schema": 1,
       "apps/nanocore/src/runtime/pending-request-codecs.ts|ControlPendingCommandInputSchema": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|CONTROL_PRODUCT_LIMITS": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductEntrySchema": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductMutationSchema": 1,
       "apps/nanocore/src/storage/schema/index.ts|SchedulerAdmissionDenialReason": 1
@@ -4196,13 +4160,11 @@
       "apps/nanocore/src/storage/communication-port.ts|PairingAuditReceipt": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductMutation": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductOwner": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|decode": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|readProduct": 1,
       "apps/nanocore/src/storage/control-store-products.ts|PreparedControlEntry": 1,
       "apps/nanocore/src/storage/control-store-products.ts|appendProductEntry": 1,
       "apps/nanocore/src/storage/control-store-products.ts|applyControlProducts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1,
       "apps/nanocore/src/storage/control-store-products.ts|insertSkippedControlTurn": 1,
       "apps/nanocore/src/storage/control-store-products.ts|readPreparedControlEntry": 1,
       "apps/nanocore/src/storage/control-store-worker-client.ts|ControlStorePublicationGuard": 1,
@@ -4239,7 +4201,6 @@
       "apps/nanocore/src/storage/command-request-records.ts|commandRequestExpiresAt": 1,
       "apps/nanocore/src/storage/command-request-records.ts|commandRequestKey": 1,
       "apps/nanocore/src/storage/command-request-records.ts|getCommandRequestRecordFromDb": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|readProduct": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/retained-work-metadata-v1.ts|StoredTurnV1Schema": 1,
@@ -4323,7 +4284,6 @@
       "apps/nanocore/src/runtime/pending-request-codecs.ts|ControlPendingCommandInputSchema": 1,
       "apps/nanocore/src/runtime/runtime-evidence-v1.ts|StoredRuntimeEvidenceV1Schema": 1,
       "apps/nanocore/src/storage/control-store-admission-codecs.ts|ControlAdmissionSchema": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|CONTROL_PRODUCT_LIMITS": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductEntry": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductEntrySchema": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductMutationSchema": 1,
@@ -4359,7 +4319,6 @@
       "apps/nanocore/src/storage/control-store-pending.ts|applyControlPendingTransition": 1,
       "apps/nanocore/src/storage/control-store-pending.ts|prepareControlPendingCommands": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductEntry": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|readProduct": 1,
       "apps/nanocore/src/storage/control-store-products.ts|ControlContentPreparation": 1,
       "apps/nanocore/src/storage/control-store-products.ts|ControlTerminalTransition": 1,
@@ -4716,7 +4675,6 @@
       "apps/nanocore/src/storage/control-store-knowledge-heads.ts|controlKnowledgeContentSchema": 1,
       "apps/nanocore/src/storage/control-store-knowledge-heads.ts|decodeControlKnowledgeHead": 1,
       "apps/nanocore/src/storage/control-store-pending-plan.ts|ControlPendingPlan": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|CONTROL_PRODUCT_LIMITS": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductContentMount": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductEntrySchema": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductMutationSchema": 1,
@@ -5014,12 +4972,9 @@
       "apps/nanocore/src/storage/control-store-pending.ts|applyControlPendingTransition": 1,
       "apps/nanocore/src/storage/control-store-pending.ts|prepareControlPendingArchive": 1,
       "apps/nanocore/src/storage/control-store-pending.ts|prepareControlPendingCommands": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|CONTROL_PRODUCT_LIMITS": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductContentMount": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductOwner": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductTransition": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|closeWorkspaceProductReadHandles": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|decode": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|readProduct": 1,
       "apps/nanocore/src/storage/control-store-products.ts|ControlContentPreparation": 1,
@@ -5216,9 +5171,7 @@
       "apps/nanocore/src/storage/control-kernel-port.ts|NanoHostCoreReads": 1,
       "apps/nanocore/src/storage/control-kernel-proof-codecs.ts|KernelExecutionEvidence": 1,
       "apps/nanocore/src/storage/control-store-input.ts|readWorkerCollectionLoss": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|readProduct": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1,
       "apps/nanocore/src/storage/control-store-products.ts|terminalEventMatchesTerminal": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/db.ts|openAdmittedWorkspaceReadDb": 1,
@@ -5246,14 +5199,9 @@
       "apps/nanocore/src/storage/fs-layout.ts|readDataRootLayoutMarker": 1,
       "apps/nanocore/src/storage/layout-report.ts|createStorageLayoutReport": 1
     },
-    "apps/nanocore/src/storage/data-root-backup.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts|closeWorkspaceProductReadHandles": 1
-    },
     "apps/nanocore/src/storage/db.ts": {
       "apps/nanocore/src/bootstrap/readiness.ts|isScopeAdmitted": 1,
-      "apps/nanocore/src/config/mode.ts|BootConfigError": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|bindWorkspaceProductReaderResetHook": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ownMainScopeReadHandle": 1
+      "apps/nanocore/src/config/mode.ts|BootConfigError": 1
     },
     "apps/nanocore/src/storage/evaluation-candidate-native.ts": {
       "apps/nanocore/src/storage/command-request-records.ts|getCommandRequestRecordFromDb": 1,
@@ -5262,10 +5210,6 @@
     "apps/nanocore/src/storage/evidence-bundle-records.ts": {
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/workspace-path-segment.ts|assertSafeWorkspacePathSegment": 1
-    },
-    "apps/nanocore/src/storage/execution-attempt-native.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1
     },
     "apps/nanocore/src/storage/fs-layout.ts": {
       "apps/nanocore/src/bootstrap/readiness.ts|isScopeAdmitted": 1,
@@ -5282,21 +5226,17 @@
       "apps/nanocore/src/storage/app-db.ts|openExistingAppDb": 1
     },
     "apps/nanocore/src/storage/harness-lifecycle-native.ts": {
-      "apps/nanocore/src/runtime/workspace-reconciliation-read.ts|listWorkspaceReconciliationRecords": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1
+      "apps/nanocore/src/runtime/workspace-reconciliation-read.ts|listWorkspaceReconciliationRecords": 1
     },
     "apps/nanocore/src/storage/immutable-content-read.ts": {
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductContentMount": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductOwner": 1
     },
     "apps/nanocore/src/storage/immutable-content.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts|CONTROL_PRODUCT_LIMITS": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductContentMount": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductEntry": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductEntrySchema": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductOwner": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|inlineControlContentBytes": 1
     },
     "apps/nanocore/src/storage/index-rebuild.ts": {
@@ -5400,14 +5340,10 @@
     },
     "apps/nanocore/src/storage/nanohost-recovery-native.ts": {
       "apps/nanocore/src/storage/control-kernel-port.ts|ExecutionGrant": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/migrate.ts|ServerOwnerAdmissionError": 1,
       "apps/nanocore/src/storage/workspace-handoff-read.ts|listBackendWorkspaceHandles": 1,
       "apps/nanocore/src/storage/workspace-handoff-read.ts|listWorkspaceMaterializationRecords": 1
-    },
-    "apps/nanocore/src/storage/nanohost-simulator-final.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1
     },
     "apps/nanocore/src/storage/nanohost-transport-owner.ts": {
       "apps/nanocore/src/storage/control-store-worker-error.ts|ControlStoreWorkerError": 1,
@@ -5434,9 +5370,6 @@
       "apps/nanocore/src/storage/storage-owner.ts|StorageResult": 1,
       "apps/nanocore/src/storage/storage-owner.ts|StorageStatus": 1
     },
-    "apps/nanocore/src/storage/private-workspace-native.ts": {
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1
-    },
     "apps/nanocore/src/storage/recurring-records.ts": {
       "apps/nanocore/src/generative-kernel/uuid.ts|uuidv5": 1
     },
@@ -5444,8 +5377,6 @@
       "apps/nanocore/src/storage/control-kernel-port.ts|RepairCallIntent": 1
     },
     "apps/nanocore/src/storage/resolved-agent-setup-native.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1
     },
     "apps/nanocore/src/storage/retained-work-events-v1.ts": {
@@ -5455,8 +5386,7 @@
       "apps/nanocore/src/storage/canonical-write-capacity.ts|writeFileAtomic": 1
     },
     "apps/nanocore/src/storage/runtime-policy-publication.ts": {
-      "apps/nanocore/src/config/runtime-config.ts|RuntimeConfigSnapshot": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1
+      "apps/nanocore/src/config/runtime-config.ts|RuntimeConfigSnapshot": 1
     },
     "apps/nanocore/src/storage/schema/index.ts": {
       "apps/nanocore/src/storage/schema/artifact-reviews.ts|ArtifactReviewDecision": 1,
@@ -5553,8 +5483,7 @@
       "apps/nanocore/src/storage/schema/workspace-work-inputs.ts|workspaceWorkInputs": 1
     },
     "apps/nanocore/src/storage/scoped-notebook-sql-native.ts": {
-      "apps/nanocore/src/audit-events.ts|recordServerAuditEvent": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1
+      "apps/nanocore/src/audit-events.ts|recordServerAuditEvent": 1
     },
     "apps/nanocore/src/storage/security-canary-audit-native.ts": {
       "apps/nanocore/src/audit-events.ts|auditEventFromRow": 1,
@@ -5588,12 +5517,10 @@
       "apps/nanocore/src/storage/control-kernel-port.ts|WorkInputRef": 1,
       "apps/nanocore/src/storage/control-store-input.ts|frameControlScalarText": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductMutation": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|decode": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|readProduct": 1,
       "apps/nanocore/src/storage/control-store-products.ts|applyControlProducts": 1,
       "apps/nanocore/src/storage/control-store-products.ts|applyServerBusyKnowledgeSkip": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1,
       "apps/nanocore/src/storage/server-work-call.ts|claimServerWorkCallContact": 1,
       "apps/nanocore/src/storage/server-work-call.ts|readServerCallUsageIds": 1,
       "apps/nanocore/src/storage/server-work-call.ts|settleServerCallAdmission": 1,
@@ -5615,8 +5542,6 @@
       "apps/nanocore/src/storage/storage-owner.ts|storageRequestId": 1
     },
     "apps/nanocore/src/storage/server-work-call.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1,
       "apps/nanocore/src/storage/server-work-command.ts|publishServerWorkCommand": 1,
       "apps/nanocore/src/storage/server-work-intents.ts|isServerWorkPublished": 1,
       "apps/nanocore/src/storage/server-work-intents.ts|readPublishedServerWorkPayload": 1,
@@ -5641,9 +5566,7 @@
     },
     "apps/nanocore/src/storage/server-work-intents.ts": {
       "apps/nanocore/src/storage/control-store-input.ts|frameControlScalarText": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|CONTROL_PRODUCT_LIMITS": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductMutationSchema": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
       "apps/nanocore/src/storage/server-work-port.ts|ServerWorkIntent": 1,
       "apps/nanocore/src/storage/server-work-port.ts|ServerWorkReceipt": 1,
       "apps/nanocore/src/storage/storage-owner.ts|storageRequestId": 1
@@ -5673,8 +5596,6 @@
     },
     "apps/nanocore/src/storage/standalone-audit-native.ts": {
       "apps/nanocore/src/audit-events.ts|prepareAuditEventStatement": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1,
       "apps/nanocore/src/storage/core-journal-native.ts|captureSecurityCanaryAuditObservation": 1,
       "apps/nanocore/src/storage/security-canary-audit-native.ts|prepareSecurityCanaryAuditInDb": 1,
       "apps/nanocore/src/storage/security-trigger-native.ts|enqueueE12NoticeInDb": 1
@@ -5683,7 +5604,6 @@
       "apps/nanocore/src/generative-kernel/uuid.ts|uuidv5": 1
     },
     "apps/nanocore/src/storage/thread-read-membership-native.ts": {
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1,
       "apps/nanocore/src/storage/db.ts|UserDb": 1
     },
     "apps/nanocore/src/storage/thread-read-receipts.ts": {
@@ -5725,9 +5645,7 @@
       "apps/nanocore/src/storage/command-request-records.ts|readNanoHostEpochRetirementHistory": 1,
       "apps/nanocore/src/storage/command-request-records.ts|vaultEpochFenceOccurrence": 1,
       "apps/nanocore/src/storage/command-request-records.ts|vaultEpochMayAuthorizeWriter": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|readProduct": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1,
       "apps/nanocore/src/storage/control-store-products.ts|writeControlThreadLoginProjection": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/fs-layout.ts|readDataRootLayoutMarker": 1,
@@ -5779,29 +5697,6 @@
       "apps/nanocore/src/storage/work-observation-collection.ts|reservedModelGap": 1,
       "apps/nanocore/src/storage/work-observation-collection.ts|serializedCallBytes": 1,
       "apps/nanocore/src/storage/workspace-file-records.ts|readNativeTurnHistory": 1
-    },
-    "apps/nanocore/src/storage/worker-backend-session-native.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1
-    },
-    "apps/nanocore/src/storage/worker-control-final-status-native.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1
-    },
-    "apps/nanocore/src/storage/worker-control-heartbeat-native.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1
-    },
-    "apps/nanocore/src/storage/worker-control-record-native.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1
-    },
-    "apps/nanocore/src/storage/worker-image-native.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1
-    },
-    "apps/nanocore/src/storage/worker-storage-binding-native.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1
     },
     "apps/nanocore/src/storage/workspace-apply-plan-records.ts": {
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1
@@ -5860,7 +5755,6 @@
       "apps/nanocore/src/storage/artifacts/file-admission.ts|FileAdmissionError": 1,
       "apps/nanocore/src/storage/artifacts/file-admission.ts|FileStorageReservation": 1,
       "apps/nanocore/src/storage/artifacts/file-admission.ts|FileWriteCapacity": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|closeWorkspaceProductReadHandles": 1,
       "apps/nanocore/src/storage/control-store-worker-client.ts|ControlStoreWorkerError": 1,
       "apps/nanocore/src/storage/control-store-worker-client.ts|WorkspaceFreezeAdmission": 1,
       "apps/nanocore/src/storage/control-store-worker-client.ts|WorkspaceFrozenAdmission": 1,
@@ -5909,9 +5803,7 @@
     },
     "apps/nanocore/src/storage/workspace-deletion-native.ts": {
       "apps/nanocore/src/audit-events.ts|recordServerAuditEvent": 1,
-      "apps/nanocore/src/auth/operation-authorizer.ts|hasWorkspaceDeletionRetryAuthorityForRequest": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1
+      "apps/nanocore/src/auth/operation-authorizer.ts|hasWorkspaceDeletionRetryAuthorityForRequest": 1
     },
     "apps/nanocore/src/storage/workspace-export.ts": {
       "apps/nanocore/src/agents/setup-ledger.ts|ResolvedAgentSetupRecord": 1,
@@ -5974,17 +5866,14 @@
       "apps/nanocore/src/storage/canonical-write-capacity.ts|reserveCanonicalFileWrite": 1,
       "apps/nanocore/src/storage/canonical-write-capacity.ts|writeFileAtomic": 1,
       "apps/nanocore/src/storage/control-store-knowledge-heads.ts|readControlKnowledgeProposal": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|CONTROL_PRODUCT_LIMITS": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductContentMount": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductKind": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductOwner": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductSnapshot": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlStoreProductReadHandle": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlThreadTurnSnapshot": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ThreadItemPosition": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|ThreadTurnWindow": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|hasActiveWorkspaceMainReadHandle": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|readActiveThreadTurnSnapshot": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|readItemLineage": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|readThreadAdmissionHead": 1,
@@ -5994,7 +5883,6 @@
       "apps/nanocore/src/storage/control-store-product-records.ts|readThreadTurnWindow": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|readTurnItemHead": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|readTurnItemPositions": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|reserveMainScopeReadAcquisition": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/fs-layout.ts|WorkOwnershipViolationError": 1,
       "apps/nanocore/src/storage/fs-layout.ts|assertWorkspaceWorkOwner": 1,
@@ -6080,14 +5968,10 @@
     },
     "apps/nanocore/src/storage/workspace-queue-inputs.ts": {
       "apps/nanocore/src/storage/control-kernel-port.ts|WorkInputRef": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|CONTROL_PRODUCT_LIMITS": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/db.ts|openAdmittedWorkspaceReadDb": 1
     },
     "apps/nanocore/src/storage/workspace-reactivation-native.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/db.ts|bindCoreSqlite": 1,
       "apps/nanocore/src/storage/db.ts|openWorkspaceReadDb": 1,
@@ -6114,7 +5998,6 @@
       "apps/nanocore/src/lib/store-errors.ts|StoreRecordNotFoundError": 1,
       "apps/nanocore/src/operation-error-core.ts|OperationError": 1,
       "apps/nanocore/src/storage/command-request-records.ts|commandRequestKey": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/workspace-handoff-read.ts|listWorkerOutputManifests": 1,
       "apps/nanocore/src/storage/workspace-reconciliation-decision.ts|resolveWorkspaceReconciliationRecord": 1
@@ -6133,7 +6016,6 @@
       "apps/nanocore/src/runtime/execution-step-journal.ts|ExecutionStepRef": 1,
       "apps/nanocore/src/storage/canonical-write-capacity.ts|reserveCanonicalFileWrite": 1,
       "apps/nanocore/src/storage/configured-file-admission.ts|configuredFileStorageAdmission": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|closeWorkspaceProductReadHandles": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|fileContentSchema": 1,
       "apps/nanocore/src/storage/control-store-recovery.ts|ReadCheckpointNativeEvidence": 1,
       "apps/nanocore/src/storage/control-store-recovery.ts|withStoppedWorkspaceTaskEvidence": 1,
@@ -6157,8 +6039,6 @@
       "apps/nanocore/src/auth/operation-authorizer.ts|evaluateProductAuthorization": 1,
       "apps/nanocore/src/auth/operation-authorizer.ts|requireAdministratorOperation": 1,
       "apps/nanocore/src/scheduler-records.ts|cancelSchedulerAdmissionEntry": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1,
       "apps/nanocore/src/storage/control-store-worker-protocol.ts|ControlWorkspaceRestorePublication": 1,
       "apps/nanocore/src/storage/fs-layout.ts|readDataRootLayoutMarker": 1
     },
@@ -6186,9 +6066,7 @@
       "apps/nanocore/src/auth/operation-authorizer.ts|isCurrentDeploymentAdministrator": 1,
       "apps/nanocore/src/auth/operation-authorizer.ts|requireAdministratorOperation": 1,
       "apps/nanocore/src/auth/user-disable-native.ts|applyControlUserDisable": 1,
-      "apps/nanocore/src/storage/command-request-records.ts|getCommandRequestRecordFromDb": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductPreconditionError": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1
+      "apps/nanocore/src/storage/command-request-records.ts|getCommandRequestRecordFromDb": 1
     },
     "apps/nanocore/src/storage/workspace-stage-review-native.ts": {
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1
@@ -6676,7 +6554,6 @@
       "apps/nanocore/src/storage/command-request-records.ts|commandRequestKey": 1,
       "apps/nanocore/src/storage/command-request-records.ts|getCommandRequestRecordFromDb": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|readProduct": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1
     },
     "apps/nanocore/src/workspace-membership.ts": {
@@ -6729,7 +6606,6 @@
       "apps/nanocore/src/runtime/idempotent-command.ts|commandInputHash": 1,
       "apps/nanocore/src/runtime/idempotent-command.ts|runIdempotentCommand": 1,
       "apps/nanocore/src/storage/command-request-records.ts|getCommandRequestRecordFromDb": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1,
       "apps/nanocore/src/storage/control-store-worker-client.ts|ControlStoreWorkerError": 1
     },
     "apps/nanocore/src/workspace-sharing.ts": {
@@ -7017,12 +6893,10 @@
     "apps/nanocore/src/auth/access-token-lifecycle-native.ts": {
       "apps/nanocore/src/auth/operation-authorizer.ts": 1,
       "apps/nanocore/src/operation-error.ts": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts": 1,
       "apps/nanocore/src/workspace-sharing.ts": 1
     },
     "apps/nanocore/src/auth/access-token-store.ts": {
-      "apps/nanocore/src/audit-events.ts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts": 1
+      "apps/nanocore/src/audit-events.ts": 1
     },
     "apps/nanocore/src/auth/access-token-verification.ts": {
       "apps/nanocore/src/config/runtime-config.ts": 1,
@@ -7030,8 +6904,7 @@
       "apps/nanocore/src/storage/workspace-file-records.ts": 1
     },
     "apps/nanocore/src/auth/admin-recovery-native.ts": {
-      "apps/nanocore/src/audit-events.ts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts": 1
+      "apps/nanocore/src/audit-events.ts": 1
     },
     "apps/nanocore/src/auth/admin-recovery.ts": {
       "apps/nanocore/src/policy/retained-records-v1.ts": 1,
@@ -7046,19 +6919,12 @@
       "apps/nanocore/src/storage/workspace-sharing-codecs.ts": 1
     },
     "apps/nanocore/src/auth/better-auth-native.ts": {
-      "apps/nanocore/src/auth/operation-authorizer.ts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts": 1
+      "apps/nanocore/src/auth/operation-authorizer.ts": 1
     },
     "apps/nanocore/src/auth/better-auth.ts": {
       "apps/nanocore/src/config/bind-host.ts": 1,
       "apps/nanocore/src/config/mode.ts": 1,
       "apps/nanocore/src/config/openkit-config.ts": 1
-    },
-    "apps/nanocore/src/auth/bootstrap-ensure-native.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts": 1
-    },
-    "apps/nanocore/src/auth/bootstrap-token.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts": 1
     },
     "apps/nanocore/src/auth/credential-operations.ts": {
       "apps/nanocore/src/audit-events.ts": 1,
@@ -7076,8 +6942,7 @@
       "apps/nanocore/src/turn-routes.ts": 1
     },
     "apps/nanocore/src/auth/identity.ts": {
-      "apps/nanocore/src/config/mode.ts": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts": 1
+      "apps/nanocore/src/config/mode.ts": 1
     },
     "apps/nanocore/src/auth/middleware.ts": {
       "apps/nanocore/src/audit-events.ts": 1,
@@ -7096,8 +6961,7 @@
     },
     "apps/nanocore/src/auth/nanohost-transport-native.ts": {
       "apps/nanocore/src/audit-events.ts": 1,
-      "apps/nanocore/src/operation-error.ts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts": 1
+      "apps/nanocore/src/operation-error.ts": 1
     },
     "apps/nanocore/src/auth/nanohost-transport-token-store.ts": {
       "apps/nanocore/src/operation-error.ts": 1,
@@ -7119,7 +6983,6 @@
       "apps/nanocore/src/runtime/execution-attempt-records.ts": 1,
       "apps/nanocore/src/runtime/worker-credential-authority.ts": 1,
       "apps/nanocore/src/scheduler-records.ts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts": 1,
       "apps/nanocore/src/storage/core-journal-codecs.ts": 1,
       "apps/nanocore/src/storage/security-canary-audit-native.ts": 1,
       "apps/nanocore/src/storage/security-trigger-native.ts": 1,
@@ -7139,8 +7002,6 @@
       "apps/nanocore/src/auth/operation-authorizer.ts": 1,
       "apps/nanocore/src/lib/store.ts": 1,
       "apps/nanocore/src/operation-error.ts": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts": 1,
       "apps/nanocore/src/storage/workspace-sharing-codecs.ts": 1,
       "apps/nanocore/src/workspace-sharing-operations.ts": 1
     },
@@ -8730,19 +8591,10 @@
     "apps/nanocore/src/storage/app-db.ts": {
       "apps/nanocore/src/config/mode.ts": 1,
       "apps/nanocore/src/generative-kernel/errors.ts": 1,
-      "apps/nanocore/src/operation-error.ts": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts": 1
+      "apps/nanocore/src/operation-error.ts": 1
     },
     "apps/nanocore/src/storage/artifacts/artifact-version-records.ts": {
       "apps/nanocore/src/storage/knowledge-proposal-codecs.ts": 1
-    },
-    "apps/nanocore/src/storage/attention-attempt-claim-native.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts": 1
-    },
-    "apps/nanocore/src/storage/attention-attempt-completion-native.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts": 1
     },
     "apps/nanocore/src/storage/automation-definition-native.ts": {
       "apps/nanocore/src/audit-events.ts": 1
@@ -9244,7 +9096,6 @@
       "apps/nanocore/src/storage/layout-report.ts": 1
     },
     "apps/nanocore/src/storage/data-root-backup.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts": 1,
       "packages/storage/src/index.ts": 1
     },
     "apps/nanocore/src/storage/data-root-restore-cli.ts": {
@@ -9346,15 +9197,8 @@
     "apps/nanocore/src/storage/native-thread-login.ts": {
       "apps/nanocore/src/storage/retained-work-events-v1.ts": 1
     },
-    "apps/nanocore/src/storage/private-workspace-native.ts": {
-      "apps/nanocore/src/storage/control-store-products.ts": 1
-    },
     "apps/nanocore/src/storage/recurring-records.ts": {
       "apps/nanocore/src/generative-kernel/uuid.ts": 1
-    },
-    "apps/nanocore/src/storage/resolved-agent-setup-native.ts": {
-      "apps/nanocore/src/storage/control-store-product-records.ts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts": 1
     },
     "apps/nanocore/src/storage/retained-work-events-v1.ts": {
       "apps/nanocore/src/generative-kernel/uuid.ts": 1
@@ -9363,8 +9207,7 @@
       "apps/nanocore/src/operation-error.ts": 1
     },
     "apps/nanocore/src/storage/runtime-policy-publication.ts": {
-      "apps/nanocore/src/config/runtime-config.ts": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts": 1
+      "apps/nanocore/src/config/runtime-config.ts": 1
     },
     "apps/nanocore/src/storage/schema/index.ts": {
       "apps/nanocore/src/storage/schema/artifact-reviews.ts": 1,
@@ -9404,8 +9247,7 @@
       "apps/nanocore/src/storage/schema/workspace-work-inputs.ts": 1
     },
     "apps/nanocore/src/storage/scoped-notebook-sql-native.ts": {
-      "apps/nanocore/src/audit-events.ts": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts": 1
+      "apps/nanocore/src/audit-events.ts": 1
     },
     "apps/nanocore/src/storage/security-canary-audit-native.ts": {
       "apps/nanocore/src/audit-events.ts": 1,
@@ -9443,17 +9285,12 @@
     },
     "apps/nanocore/src/storage/standalone-audit-native.ts": {
       "apps/nanocore/src/audit-events.ts": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts": 1,
       "apps/nanocore/src/storage/core-journal-native.ts": 1,
       "apps/nanocore/src/storage/security-canary-audit-native.ts": 1,
       "apps/nanocore/src/storage/security-trigger-native.ts": 1
     },
     "apps/nanocore/src/storage/storage-owner.ts": {
       "apps/nanocore/src/generative-kernel/uuid.ts": 1
-    },
-    "apps/nanocore/src/storage/thread-read-membership-native.ts": {
-      "apps/nanocore/src/storage/control-store-products.ts": 1
     },
     "apps/nanocore/src/storage/thread-read-receipts.ts": {
       "apps/nanocore/src/storage/thread-read-membership-codecs.ts": 1,
@@ -9525,9 +9362,7 @@
       "apps/nanocore/src/runtime/worker-storage-binding-records.ts": 1
     },
     "apps/nanocore/src/storage/workspace-deletion-native.ts": {
-      "apps/nanocore/src/audit-events.ts": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts": 1
+      "apps/nanocore/src/audit-events.ts": 1
     },
     "apps/nanocore/src/storage/workspace-export.ts": {
       "apps/nanocore/src/agents/setup-ledger.ts": 1,
@@ -9578,8 +9413,7 @@
     },
     "apps/nanocore/src/storage/workspace-reactivation-native.ts": {
       "apps/nanocore/src/audit-events.ts": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts": 1
+      "apps/nanocore/src/storage/control-store-product-records.ts": 1
     },
     "apps/nanocore/src/storage/workspace-reconciliation-decision.ts": {
       "apps/nanocore/src/operation-error-core.ts": 1
@@ -9594,8 +9428,7 @@
       "apps/nanocore/src/operation-error-core.ts": 1
     },
     "apps/nanocore/src/storage/workspace-recovery-decision-native.ts": {
-      "apps/nanocore/src/operation-error-core.ts": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts": 1
+      "apps/nanocore/src/operation-error-core.ts": 1
     },
     "apps/nanocore/src/storage/workspace-recovery-journal.ts": {
       "apps/nanocore/src/bootstrap/readiness.ts": 1,
@@ -9606,9 +9439,7 @@
     },
     "apps/nanocore/src/storage/workspace-recovery-target-native.ts": {
       "apps/nanocore/src/audit-events.ts": 1,
-      "apps/nanocore/src/operation-error.ts": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts": 1
+      "apps/nanocore/src/operation-error.ts": 1
     },
     "apps/nanocore/src/storage/workspace-restore.ts": {
       "apps/nanocore/src/operation-composition.ts": 1,
@@ -9626,9 +9457,7 @@
     },
     "apps/nanocore/src/storage/workspace-sharing-native.ts": {
       "apps/nanocore/src/audit-events.ts": 1,
-      "apps/nanocore/src/operation-error.ts": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts": 1
+      "apps/nanocore/src/operation-error.ts": 1
     },
     "apps/nanocore/src/storage/workspace-stage-review-records.ts": {
       "apps/nanocore/src/audit-events.ts": 1,
@@ -9837,7 +9666,6 @@
     "apps/nanocore/src/workspace-materials.ts": {
       "apps/nanocore/src/operation-error.ts": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts": 1,
       "apps/nanocore/src/storage/workspace-file-records.ts": 1
     },
     "apps/nanocore/src/workspace-membership.ts": {
@@ -9862,8 +9690,7 @@
       "apps/nanocore/src/bootstrap/readiness.ts": 1,
       "apps/nanocore/src/operation-composition.ts": 1,
       "apps/nanocore/src/operation-contract.ts": 1,
-      "apps/nanocore/src/operation-error.ts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts": 1
+      "apps/nanocore/src/operation-error.ts": 1
     },
     "apps/nanocore/src/workspace/repository-ref.ts": {
       "apps/nanocore/src/operation-error.ts": 1
@@ -9948,8 +9775,7 @@
       "apps/nanocore/src/workspace-materials.ts": 1
     },
     "apps/nanocore/src/auth/access-token-store.ts": {
-      "apps/nanocore/src/auth/run-bound-access-token-native.ts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts": 1
+      "apps/nanocore/src/auth/run-bound-access-token-native.ts": 1
     },
     "apps/nanocore/src/auth/operation-authorizer.ts": {
       "apps/nanocore/src/api-errors.ts": 1,
@@ -9963,7 +9789,6 @@
       "apps/nanocore/src/runtime/aep-snapshot-ledger.ts": 1,
       "apps/nanocore/src/runtime/execution-attempt-records.ts": 1,
       "apps/nanocore/src/runtime/worker-credential-authority.ts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts": 1,
       "apps/nanocore/src/storage/security-canary-audit-native.ts": 1
     },
     "apps/nanocore/src/auth/thread-visibility.ts": {
@@ -10262,7 +10087,6 @@
     "apps/nanocore/src/workspace-materials.ts": {
       "apps/nanocore/src/material-range-corrections.ts": 1,
       "apps/nanocore/src/storage/command-request-records.ts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts": 1,
       "apps/nanocore/src/storage/control-store-worker-client.ts": 1,
       "apps/nanocore/src/storage/workspace-file-records.ts": 1
     },
@@ -10271,7 +10095,6 @@
       "apps/nanocore/src/lib/store.ts": 1,
       "apps/nanocore/src/runtime/idempotent-command.ts": 1,
       "apps/nanocore/src/storage/command-request-records.ts": 1,
-      "apps/nanocore/src/storage/control-store-products.ts": 1,
       "apps/nanocore/src/storage/control-store-worker-client.ts": 1,
       "apps/nanocore/src/storage/workspace-file-records.ts": 1,
       "apps/nanocore/src/workspace-deletion-request.ts": 1

@@ -41,6 +41,7 @@ import {
   commandRequestKey,
   getCommandRequestRecordFromDb,
 } from './storage/command-request-records.js';
+import { assertControlProductWriter } from './storage/control-product-writer.js';
 import {
   type ControlProductContentMount,
   readProduct,
@@ -48,7 +49,6 @@ import {
 import type { ControlContentPreparation } from './storage/control-store-products.js';
 import {
   applyControlProducts,
-  assertControlProductWriter,
   type PreparedControlEntry,
   prepareControlEntries,
   readPreparedControlEntry,

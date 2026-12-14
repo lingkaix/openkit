@@ -7,8 +7,10 @@ import {
   ControlAttentionAttemptClaimResultSchema,
   ControlAttentionAttemptClaimSchema,
 } from './attention-attempt-claim-codecs.js';
-import { ControlProductPreconditionError } from './control-store-product-records.js';
-import { assertControlProductWriter } from './control-store-products.js';
+import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
 import type { CoreDb } from './db.js';
 
 /** Original whole claim, including rollback and readback, inside the native Core FULL boundary. */

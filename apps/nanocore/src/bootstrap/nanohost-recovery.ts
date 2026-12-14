@@ -28,7 +28,7 @@ import {
   type WorkerStorageInspector,
   type WriteNanoHostStorageTransition,
 } from '../runtime/worker-storage-bindings.js';
-import { ControlProductPreconditionError } from '../storage/control-store-product-records.js';
+import { ControlProductPreconditionError } from '../storage/control-product-writer.js';
 import type { NanoHostOwnerBinding } from '../storage/control-store-worker-client.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import type { NanoHostFinalCloseDecision } from '../storage/core-journal-native.js';

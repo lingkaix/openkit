@@ -14,9 +14,11 @@ import {
   WorkerStorageBindingError,
   workerStorageSchedulerRows,
 } from '../runtime/worker-storage-binding-records.js';
+import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-product-writer.js';
 import { presentControlFacts } from './control-store-input.js';
-import { ControlProductPreconditionError } from './control-store-product-records.js';
-import { assertControlProductWriter } from './control-store-products.js';
 import type { CoreDb } from './db.js';
 import { runSingleFileTransaction } from './lifecycle-commit-p03.js';
 import {
