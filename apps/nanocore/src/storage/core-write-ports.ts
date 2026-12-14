@@ -79,9 +79,11 @@ const _ALL_OPERATIONS_HAVE_OK_REPLY: _AssertAllOperationsHaveOkReply = true;
 void _ALL_OPERATIONS_HAVE_OK_REPLY;
 
 /**
- * Consistent result returned to Main callers from `CoreWriteClientPort.submitWrite` (A12, A17).
- * - `'committed'`: durable write committed (`decisionState: 'COMMITTED'`, `productWritten: true`).
- * - `'no-write-verified'`: verified W10 no-change Sync or exact replay that legitimately skipped writing
+ * Consistent result returned to Main callers from `CoreWriteClientPort.submitWrite` (A12, A17, A-P4/D16).
+ * - `'committed'`: durable product write committed (`decisionState: 'COMMITTED'`, `productWritten: true`).
+ * - `'audit-only-committed'`: standalone Audit / boot-audit write committed with no product mutation
+ *   (`decisionState: 'COMMITTED'`, `productWritten: false`, `auditWritten: true`).
+ * - `'no-write-verified'`: verified W10 no-change Sync or exact read-only inspect that legitimately skipped writing
  *   (`decisionState: 'NOT_COMMITTED'`, `productWritten: false`), preserving original result & stage evidence.
  * - `ok: false`: formed via `buildCoreWriteFailureResult` so `ack` and `outcome` can never contradict.
  */
@@ -92,6 +94,16 @@ export type CoreWriteSubmitResult<Result> =
       readonly ack: CommandFinalAck & {
         readonly decisionState: 'COMMITTED';
         readonly productWritten: true;
+      };
+      readonly value: Result;
+    }
+  | {
+      readonly ok: true;
+      readonly writeDisposition: 'audit-only-committed';
+      readonly ack: CommandFinalAck & {
+        readonly decisionState: 'COMMITTED';
+        readonly productWritten: false;
+        readonly auditWritten: true;
       };
       readonly value: Result;
     }
@@ -109,6 +121,58 @@ export type CoreWriteSubmitResult<Result> =
       readonly ack: CommandFinalAck | null;
       readonly outcome: CoreWriteClassifiedOutcome;
     };
+
+/**
+ * Single typed constructor for successful `CoreWriteSubmitResult` values without `as` casts (A-P4, D16).
+ * Returns `null` if the ACK does not validly prove a committed product write, audit-only commit, or verified no-write.
+ */
+export function buildCoreWriteSuccessResult<Result>(
+  ack: CommandFinalAck,
+  value: Result
+): Extract<CoreWriteSubmitResult<Result>, { readonly ok: true }> | null {
+  if (ack.decisionState === 'COMMITTED' && ack.productWritten === true) {
+    return {
+      ok: true,
+      writeDisposition: 'committed',
+      ack: {
+        ...ack,
+        decisionState: 'COMMITTED',
+        productWritten: true,
+      },
+      value,
+    };
+  }
+  if (
+    ack.decisionState === 'COMMITTED' &&
+    ack.productWritten === false &&
+    ack.auditWritten === true
+  ) {
+    return {
+      ok: true,
+      writeDisposition: 'audit-only-committed',
+      ack: {
+        ...ack,
+        decisionState: 'COMMITTED',
+        productWritten: false,
+        auditWritten: true,
+      },
+      value,
+    };
+  }
+  if (ack.decisionState === 'NOT_COMMITTED' && ack.productWritten === false) {
+    return {
+      ok: true,
+      writeDisposition: 'no-write-verified',
+      ack: {
+        ...ack,
+        decisionState: 'NOT_COMMITTED',
+        productWritten: false,
+      },
+      value,
+    };
+  }
+  return null;
+}
 
 /** Single constructor guaranteeing `CoreWriteSubmitResult` failure outcomes are consistent with ACK + stage evidence (A12). */
 export function buildCoreWriteFailureResult<Result = never>(input: {

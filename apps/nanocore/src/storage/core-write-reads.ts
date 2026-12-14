@@ -100,6 +100,14 @@ export interface CoreWriteReadQueryMap {
     readonly params: { readonly targetId: string; readonly physicalEpoch?: string | undefined };
     readonly result: ReturnType<typeof readNanoHostDesiredSet>;
   };
+  readonly 'nanohost.object-blob': {
+    readonly params: { readonly digest: string };
+    readonly result: {
+      readonly digest: string;
+      readonly byteLength: number;
+      readonly body: Buffer;
+    } | null;
+  };
   // 4. Capture gate (A4)
   readonly 'nanohost.capture-gate': {
     readonly params: NanoHostCaptureGateInput;

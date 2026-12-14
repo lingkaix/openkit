@@ -11,6 +11,7 @@ import {
   type DecisionCellRef,
   type MultiStageDecisionPlan,
 } from './core-write-decision-word.js';
+import type { WorkerBarrierEntry } from './core-write-lifecycle.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
 import {
   type HostAuthorityWriteFamily,
@@ -912,4 +913,165 @@ export function projectFrozenCommandPayloadCopy<Payload>(
     );
   }
   return deepCopyPrivatePayload(PRIVATE_FROZEN_PAYLOADS.get(command)) as Payload;
+}
+
+/**
+ * Copies and freezes any caller-supplied plain data record synchronously at entry before any `await`
+ * (A-P1, D9, D13, D14, D17). Refuses proxies, functions, non-plain prototypes, and accessors without
+ * executing any getter.
+ */
+export function freezePlainEntryValue<T>(value: T, capsOverride?: Partial<CoreWriteEntryCaps>): T {
+  const caps = resolveValidatedCaps(capsOverride);
+  const counters: FreezeBudgetCounters = { keysVisited: 0, bytesVisited: 0 };
+  return cloneAndFreezePlainValue(value, 0, caps, counters, new Set()).privateValue as T;
+}
+
+/** Frozen live-control + metadata call options snapshot produced synchronously before any `await` (A-P1, A17, D13, D17). */
+export interface FrozenCoreWriteCallOptions {
+  readonly signal?: AbortSignal | undefined;
+  readonly deadline?: AbsoluteMonotonicDeadline | undefined;
+  readonly originalKey?: CoreWriteOriginalKey | undefined;
+  readonly expectedTenure?: HostTenureBinding | null | undefined;
+  readonly decisionCell?: DecisionCellRef | undefined;
+  readonly stagePlan?: MultiStageDecisionPlan | null | undefined;
+  readonly continuation?: OriginalSlotContinuation | null | undefined;
+  readonly frozenCommand?: FrozenCoreWriteCommand | undefined;
+  readonly internalReattachOpen?: boolean | undefined;
+  readonly beforeSubmit?: (() => Promise<void> | void) | undefined;
+}
+
+/**
+ * Synchronously validates own data descriptors on caller `options` (refusing accessors without
+ * invoking getters) and copies + freezes every plain metadata field (`deadline`, `originalKey`,
+ * `expectedTenure`, `continuation`) before the first `await` (A-P1, A17, D13, D17).
+ */
+export function freezeCallOptions(
+  rawOptions: FrozenCoreWriteCallOptions | undefined,
+  capsOverride?: Partial<CoreWriteEntryCaps>
+): FrozenCoreWriteCallOptions | undefined {
+  if (rawOptions === undefined) return undefined;
+  const outer = assertPlainOuterObject(rawOptions, 'CoreWriteCallOptions');
+  const caps = resolveValidatedCaps(capsOverride);
+  const counters: FreezeBudgetCounters = { keysVisited: 0, bytesVisited: 0 };
+
+  // Validate every own property descriptor up front so no getter can hide on options.
+  for (const key of Reflect.ownKeys(outer)) {
+    const desc = Object.getOwnPropertyDescriptor(outer, key);
+    if (!desc || 'get' in desc || 'set' in desc || !('value' in desc)) {
+      throw new CoreWriteEntryError(
+        'accessor_or_proxy',
+        `Call options property "${String(key)}" must be a plain data property.`
+      );
+    }
+  }
+
+  const signal = readOwnDataField(outer, 'signal') as AbortSignal | undefined;
+  const decisionCell = readOwnDataField(outer, 'decisionCell') as DecisionCellRef | undefined;
+  const stagePlan = readOwnDataField(outer, 'stagePlan') as
+    | MultiStageDecisionPlan
+    | null
+    | undefined;
+  const frozenCommand = readOwnDataField(outer, 'frozenCommand') as
+    | FrozenCoreWriteCommand
+    | undefined;
+  const internalReattachOpen = readOwnDataField(outer, 'internalReattachOpen') as
+    | boolean
+    | undefined;
+  const beforeSubmit = readOwnDataField(outer, 'beforeSubmit') as
+    | (() => Promise<void> | void)
+    | undefined;
+
+  const rawDeadline = readOwnDataField(outer, 'deadline');
+  const rawOriginalKey = readOwnDataField(outer, 'originalKey');
+  const rawExpectedTenure = readOwnDataField(outer, 'expectedTenure');
+  const rawContinuation = readOwnDataField(outer, 'continuation');
+
+  const deadline =
+    rawDeadline === undefined
+      ? undefined
+      : (cloneAndFreezePlainValue(rawDeadline, 0, caps, counters, new Set())
+          .privateValue as AbsoluteMonotonicDeadline);
+  if (deadline !== undefined) {
+    if (
+      typeof deadline.deadlineMs !== 'number' ||
+      !Number.isFinite(deadline.deadlineMs) ||
+      typeof deadline.originBudgetMs !== 'number' ||
+      !Number.isFinite(deadline.originBudgetMs) ||
+      deadline.originBudgetMs < 0
+    ) {
+      throw new CoreWriteEntryError('forbidden_value', 'Call options deadline is invalid.');
+    }
+  }
+
+  const originalKey =
+    rawOriginalKey === undefined
+      ? undefined
+      : (cloneAndFreezePlainValue(rawOriginalKey, 0, caps, counters, new Set())
+          .privateValue as CoreWriteOriginalKey);
+
+  const expectedTenure =
+    rawExpectedTenure === undefined
+      ? undefined
+      : rawExpectedTenure === null
+        ? null
+        : (cloneAndFreezePlainValue(rawExpectedTenure, 0, caps, counters, new Set())
+            .privateValue as HostTenureBinding);
+
+  const continuation =
+    rawContinuation === undefined
+      ? undefined
+      : rawContinuation === null
+        ? null
+        : (cloneAndFreezePlainValue(rawContinuation, 0, caps, counters, new Set())
+            .privateValue as OriginalSlotContinuation);
+
+  return Object.freeze({
+    ...(signal !== undefined ? { signal } : {}),
+    ...(deadline !== undefined ? { deadline } : {}),
+    ...(originalKey !== undefined ? { originalKey } : {}),
+    ...(expectedTenure !== undefined ? { expectedTenure } : {}),
+    ...(decisionCell !== undefined ? { decisionCell } : {}),
+    ...(stagePlan !== undefined ? { stagePlan } : {}),
+    ...(continuation !== undefined ? { continuation } : {}),
+    ...(frozenCommand !== undefined ? { frozenCommand } : {}),
+    ...(internalReattachOpen !== undefined ? { internalReattachOpen } : {}),
+    ...(beforeSubmit !== undefined ? { beforeSubmit } : {}),
+  });
+}
+
+/**
+ * Synchronously copies and freezes a `WorkerBarrierEntry` before any `await` (A-P1, A3, D9, D17).
+ * Keeps `decisionCell` as the live `DecisionCellRef` while copying every data field (`pauseTokenId`,
+ * `rootScope`, `deadline`, `openInput`, `input`, etc.) via own-data-descriptor plain-data copy.
+ */
+export function freezeBarrierEntry<Entry extends WorkerBarrierEntry>(
+  rawBarrier: Entry,
+  capsOverride?: Partial<CoreWriteEntryCaps>
+): Entry {
+  const outer = assertPlainOuterObject(rawBarrier, 'WorkerBarrierEntry');
+  const caps = resolveValidatedCaps(capsOverride);
+  const counters: FreezeBudgetCounters = { keysVisited: 0, bytesVisited: 0 };
+  const result: Record<string, unknown> = Object.create(null);
+
+  for (const key of Reflect.ownKeys(outer)) {
+    if (typeof key === 'symbol') {
+      throw new CoreWriteEntryError(
+        'forbidden_value',
+        'Symbol keys are forbidden on WorkerBarrierEntry.'
+      );
+    }
+    const desc = Object.getOwnPropertyDescriptor(outer, key);
+    if (!desc || 'get' in desc || 'set' in desc || !('value' in desc)) {
+      throw new CoreWriteEntryError(
+        'accessor_or_proxy',
+        `Barrier property "${key}" must be a plain data property.`
+      );
+    }
+    if (key === 'decisionCell') {
+      result[key] = desc.value;
+    } else if (desc.value !== undefined) {
+      result[key] = cloneAndFreezePlainValue(desc.value, 0, caps, counters, new Set()).privateValue;
+    }
+  }
+  return Object.freeze(result) as unknown as Entry;
 }

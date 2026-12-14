@@ -273,7 +273,10 @@ import {
   type CoreWriteLiveControl,
   type CoreWriteOwnerRef,
   type FrozenCoreWriteCommand,
+  freezeBarrierEntry,
+  freezeCallOptions,
   freezeCoreWriteCommand,
+  freezePlainEntryValue,
   isFrozenCoreWriteCommand,
   type OriginalSlotContinuation,
   projectFrozenCommandPayloadCopy,
@@ -303,6 +306,7 @@ import {
   type AdmittedNanoHostOwnerV2,
   type BindAdmittedNanoHostOwnerV2Input,
   buildCoreWriteFailureResult,
+  buildCoreWriteSuccessResult,
   type CoreWriteClientPort,
   type CoreWriteOperationCommand,
   type CoreWriteOperationOkReply,
@@ -2059,32 +2063,27 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           },
         });
       }
-      const noWriteVerified =
-        workerAck.decisionState === 'NOT_COMMITTED' && workerAck.productWritten === false;
+      const successResult = buildCoreWriteSuccessResult(workerAck, typedReply);
+      if (!successResult) {
+        this.reconciler.releaseRetainedCommand(command.databaseKey, command.originalKey);
+        return buildCoreWriteFailureResult({
+          originalKey: command.originalKey,
+          ack: workerAck,
+          candidate: {
+            outcomeClass: 'unknown',
+            reason: 'partial-stage-unknown',
+            originalKey: command.originalKey,
+            stages: [...workerAck.stages],
+            productWritten: 'unknown',
+            auditWritten: workerAck.auditWritten,
+          },
+        });
+      }
       this.reconciler.releaseRetainedCommand(command.databaseKey, command.originalKey, {
         inputDigest: command.inputDigest,
-        committed: !noWriteVerified,
+        committed: successResult.writeDisposition !== 'no-write-verified',
       });
-      if (noWriteVerified) {
-        return {
-          ok: true,
-          writeDisposition: 'no-write-verified',
-          ack: workerAck as CommandFinalAck & {
-            readonly decisionState: 'NOT_COMMITTED';
-            readonly productWritten: false;
-          },
-          value: typedReply,
-        };
-      }
-      return {
-        ok: true,
-        writeDisposition: 'committed',
-        ack: workerAck as CommandFinalAck & {
-          readonly decisionState: 'COMMITTED';
-          readonly productWritten: true;
-        },
-        value: typedReply,
-      };
+      return successResult;
     } catch (error) {
       const workerErr =
         error instanceof ControlStoreWorkerError
@@ -2117,11 +2116,33 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     }
   }
 
-  /** Submits a typed worker FIFO lifecycle barrier returning its discriminated `WorkerBarrierReply` (W3, A5). */
+  /** Submits a typed worker FIFO lifecycle barrier returning its discriminated `WorkerBarrierReply` (W3, A5, A-P1). */
   public async submitBarrier<Kind extends WorkerBarrierKind>(
-    barrier: Extract<WorkerBarrierEntry, { readonly barrierKind: Kind }>,
+    rawBarrier: Extract<WorkerBarrierEntry, { readonly barrierKind: Kind }>,
     liveControl?: CoreWriteLiveControl
   ): Promise<WorkerBarrierReply<Kind>> {
+    let barrier: Extract<WorkerBarrierEntry, { readonly barrierKind: Kind }>;
+    try {
+      barrier = freezeBarrierEntry(rawBarrier);
+    } catch (error) {
+      const reason =
+        error instanceof Error ? error.message : 'Invalid barrier entry payload at boundary.';
+      return {
+        ok: false,
+        barrierId:
+          typeof (rawBarrier as { barrierId?: unknown })?.barrierId === 'string'
+            ? (rawBarrier as { barrierId: string }).barrierId
+            : 'invalid',
+        barrierKind: (rawBarrier as { barrierKind: Kind }).barrierKind,
+        databaseKey:
+          typeof (rawBarrier as { databaseKey?: unknown })?.databaseKey === 'string'
+            ? (rawBarrier as { databaseKey: string }).databaseKey
+            : 'invalid',
+        code: 'precondition',
+        reason,
+      } as WorkerBarrierReply<Kind>;
+    }
+    const signal = liveControl?.signal;
     const opening = this.openings.get(barrier.databaseKey);
     const makeError = (
       code: 'generation-mismatch' | 'busy' | 'unavailable' | 'precondition' | 'expired',
@@ -2136,7 +2157,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         reason,
       }) as WorkerBarrierReply<Kind>;
 
-    if (liveControl?.signal?.aborted) {
+    if (signal?.aborted) {
       tryMainRevoke(barrier.decisionCell);
       return makeError('precondition', 'Barrier signal aborted before submission.');
     }
@@ -2144,7 +2165,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       tryMainRevoke(barrier.decisionCell);
       return makeError('expired', 'Barrier deadline expired before submission.');
     }
-    const detachAbort = attachNonSuppressibleAbortRevoke(liveControl?.signal, barrier.decisionCell);
+    const detachAbort = attachNonSuppressibleAbortRevoke(signal, barrier.decisionCell);
     const entry: WorkerBarrierEntry = barrier;
     try {
       switch (entry.barrierKind) {
@@ -2464,16 +2485,16 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         deadline,
         liveControl,
       }) => {
-        // Class 1 / A22: Copy and freeze the entire close identity, tenure, and deadline BEFORE the first await.
+        // Class 1 / A22 / A-P1: Copy and freeze the entire close identity, tenure, and deadline BEFORE the first await.
         const frozenTargetId = String(targetId);
-        const frozenCloseIdentity = Object.freeze({
+        const frozenCloseIdentity = freezePlainEntryValue({
           entry: closeIdentity.entry,
           originalOccurrenceKey: String(closeIdentity.originalOccurrenceKey),
           closedGeneration: closeIdentity.closedGeneration,
           observedAuthorityGeneration: closeIdentity.observedAuthorityGeneration,
         });
-        const frozenExpectedTenure = expectedTenure ? Object.freeze({ ...expectedTenure }) : null;
-        const frozenDeadline = Object.freeze({
+        const frozenExpectedTenure = expectedTenure ? freezePlainEntryValue(expectedTenure) : null;
+        const frozenDeadline = freezePlainEntryValue({
           deadlineMs: deadline.deadlineMs,
           originBudgetMs: deadline.originBudgetMs,
         });
@@ -8579,46 +8600,19 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         : beforeSubmitOrOptions?.beforeSubmit;
     const rawOptions =
       typeof beforeSubmitOrOptions === 'function' ? undefined : beforeSubmitOrOptions;
-    // Class 1 / A17: Copy and freeze all caller options & metadata synchronously BEFORE the first await.
-    const frozenOriginalKey: CoreWriteOriginalKey | undefined = rawOptions?.originalKey
-      ? Object.freeze({
-          kind: rawOptions.originalKey.kind,
-          scope: String(rawOptions.originalKey.scope),
-          key: String(rawOptions.originalKey.key),
-        })
-      : undefined;
-    const frozenDeadline: AbsoluteMonotonicDeadline | undefined = rawOptions?.deadline
-      ? Object.freeze({
-          deadlineMs: rawOptions.deadline.deadlineMs,
-          originBudgetMs: rawOptions.deadline.originBudgetMs,
-        })
-      : undefined;
-    const frozenExpectedTenure: HostTenureBinding | null | undefined =
-      rawOptions?.expectedTenure !== undefined
-        ? rawOptions.expectedTenure
-          ? Object.freeze({ ...rawOptions.expectedTenure })
-          : null
-        : undefined;
-    const frozenContinuation = rawOptions?.continuation
-      ? Object.freeze({
-          ...rawOptions.continuation,
-          parentOriginalKey: Object.freeze({ ...rawOptions.continuation.parentOriginalKey }),
-          parentDeadline: Object.freeze({ ...rawOptions.continuation.parentDeadline }),
-        })
-      : rawOptions?.continuation;
-    const frozenOptions: CoreWriteCallOptions | undefined = rawOptions
-      ? {
-          ...(rawOptions.signal ? { signal: rawOptions.signal } : {}),
-          ...(frozenDeadline ? { deadline: frozenDeadline } : {}),
-          ...(frozenOriginalKey ? { originalKey: frozenOriginalKey } : {}),
-          ...(frozenExpectedTenure !== undefined ? { expectedTenure: frozenExpectedTenure } : {}),
-          ...(rawOptions.decisionCell ? { decisionCell: rawOptions.decisionCell } : {}),
-          ...(rawOptions.stagePlan !== undefined ? { stagePlan: rawOptions.stagePlan } : {}),
-          ...(frozenContinuation !== undefined ? { continuation: frozenContinuation } : {}),
-          ...(rawOptions.frozenCommand ? { frozenCommand: rawOptions.frozenCommand } : {}),
-        }
-      : undefined;
-    const options = frozenOptions;
+    // Class 1 / A17 / A-P1: Copy and freeze all caller options, metadata, and record synchronously BEFORE the first await.
+    let options: CoreWriteCallOptions | undefined;
+    let frozenRecord: ControlVaultMainInputMap[K];
+    try {
+      options = freezeCallOptions(rawOptions);
+      frozenRecord = freezePlainEntryValue(record);
+    } catch (error) {
+      if (error instanceof CoreWriteEntryError) {
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+      }
+      throw error;
+    }
+    record = frozenRecord;
     return this.runOperation(
       async () => {
         if (!db.sqlite.open) throw new ControlStoreWorkerError('precondition', 'not-committed');
@@ -8693,16 +8687,17 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                   operation: 'vault',
                   commandId: this.allocateCommandId(),
                   owner: ownerRef,
-                  originalKey: frozenOriginalKey ?? {
+                  originalKey: options.originalKey ?? {
                     kind: 'receipt',
                     scope: database,
                     key: `vault:${kind}:${nowMonotonicMs()}`,
                   },
-                  expectedTenure: frozenExpectedTenure ?? null,
-                  deadline: frozenDeadline ?? deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS),
+                  expectedTenure: options.expectedTenure ?? null,
+                  deadline:
+                    options.deadline ?? deadlineFromTimeoutMs(DEFAULT_CORE_WRITE_TIMEOUT_MS),
                   decisionCell: stagePlan ? stagePlan.stages[0]!.cell : options.decisionCell,
                   stagePlan,
-                  continuation: frozenContinuation ?? null,
+                  continuation: options.continuation ?? null,
                   payload: { operation: 'vault', database, input },
                   liveControl: { signal: options.signal },
                 })
@@ -10878,9 +10873,19 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   /** Returns only after the exact Core journal tuple is covered by FULL. */
   async coreJournal(
     database: string,
-    input: ControlCoreJournalInput | ControlCoreImageResult,
-    options?: CoreWriteCallOptions
+    rawInput: ControlCoreJournalInput | ControlCoreImageResult,
+    rawOptions?: CoreWriteCallOptions
   ): Promise<string | null> {
+    let options: CoreWriteCallOptions | undefined;
+    try {
+      options = freezeCallOptions(rawOptions);
+    } catch (error) {
+      if (error instanceof CoreWriteEntryError) {
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+      }
+      throw error;
+    }
+    const input = this.copyPublicInput(database, rawInput);
     if (options?.signal?.aborted)
       throw new ControlStoreWorkerError('precondition', 'not-committed');
     if (options?.deadline && !hasRemainingTime(options.deadline, nowMonotonicMs()))
@@ -10908,7 +10913,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
     let release: (() => void) | undefined;
     let nativeRead: Opening | undefined;
     try {
-      input = this.copyPublicInput(database, input);
       if (input.kind === 'undelivered-refusal-successor')
         throw new ControlStoreWorkerError('invalid-request', 'not-committed');
       const opening = this.openings.get(database);
@@ -12541,8 +12545,17 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
 
   async pauseForDataRootBackup(
     database?: string,
-    options?: CoreWriteCallOptions
+    rawOptions?: CoreWriteCallOptions
   ): Promise<() => void> {
+    let options: CoreWriteCallOptions | undefined;
+    try {
+      options = freezeCallOptions(rawOptions);
+    } catch (error) {
+      if (error instanceof CoreWriteEntryError) {
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+      }
+      throw error;
+    }
     if (options?.signal?.aborted)
       throw new ControlStoreWorkerError('precondition', 'not-committed');
     if (options?.deadline && !hasRemainingTime(options.deadline, nowMonotonicMs()))

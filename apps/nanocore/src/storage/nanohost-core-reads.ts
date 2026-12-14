@@ -53,6 +53,7 @@ import {
   readbackHostDesiredSyncByOriginalKey,
   readNanoHostDesiredObject,
   readNanoHostDesiredSet,
+  readNanoHostObjectBlob,
 } from './nanohost-desired-objects-native.js';
 import { readTarget } from './nanohost-epoch-invalidation.js';
 import {
@@ -475,6 +476,14 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
           const params = request.params as CoreWriteReadQueryMap['nanohost.desired-set']['params'];
           const set = readNanoHostDesiredSet(sqlite, params.targetId);
           return valueResult(set) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
+        }
+
+        case 'nanohost.object-blob': {
+          const params = request.params as CoreWriteReadQueryMap['nanohost.object-blob']['params'];
+          const blob = readNanoHostObjectBlob(sqlite, params.digest);
+          return (blob === null ? absent() : valueResult(blob)) as AsyncReadResult<
+            CoreWriteReadQueryMap[QueryName]['result']
+          >;
         }
 
         case 'nanohost.capture-gate': {
