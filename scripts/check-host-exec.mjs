@@ -135,7 +135,8 @@ const core = new Set([
   'staging.rs',
 ]);
 
-function check(file, source) {
+function check(pathname, source) {
+  const file = pathname.replace(/^exec_core\//, '');
   const findings = [];
   const text = production(source);
   const aliases = imports(text);
@@ -149,7 +150,7 @@ function check(file, source) {
   function flag(rule, index, message) {
     findings.push({
       rule,
-      file: `apps/nanohost/src/${file}`,
+      file: `apps/nanohost/src/${pathname}`,
       line: text.slice(0, index).split('\n').length,
       scope: core.has(base) ? 'l0-module' : 'legacy-module',
       message,
@@ -272,7 +273,11 @@ function check(file, source) {
     );
     for (const m of text.matchAll(/\bwith_unsealed_(?:bytes|utf8)\s*\(/g)) {
       const args = text.slice(m.index, closing(text, m.index + m[0].length - 1));
-      if (/\b(?:to_vec|to_owned|to_string|clone|SecretBuf)\b/.test(args))
+      const constructors = args.matchAll(/\b(\w+)\s*::\s*from\b/g);
+      const owned = [...constructors].some(([, name]) =>
+        /(?:^|::)(?:String|Vec|From)$/.test(aliases.get(name) ?? name)
+      );
+      if (owned || /\b(?:to_vec|to_owned|to_string|clone|SecretBuf)\b/.test(args))
         flag('SC6', m.index, 'copy of revocable material');
     }
   }
@@ -380,6 +385,39 @@ function check(file, source) {
     const before = text.slice(Math.max(i - 150, 0), i);
     const call = /^\s*(?:::\s*<[^;()]*>)?\s*\(/.test(after) && !/\bfn\s*$/.test(before);
     const method = /\.\s*$/.test(before);
+    // Rust permits a visible function to travel as a value. Check its
+    // original name at imports and references, even without a call.
+    if (
+      !receipt &&
+      /^(?:write_(?:settled|admitted)_async|guarded_write_\w+|write_admitted_if_permitted)$/.test(
+        name
+      )
+    ) {
+      flag('SC4', i, 'receipt writer reference outside receipt owner');
+    }
+    if (
+      !staging &&
+      !call &&
+      /^with_unsealed_(?:bytes|utf8)$/.test(name) &&
+      !/\bfn\s*$/.test(before)
+    ) {
+      flag('SC6', i, 'unsealed callback reference outside staging');
+    }
+    if (
+      !runtime &&
+      !call &&
+      (/(?:^|::)(?:spawn_blocking|block_in_place)$/.test(path) ||
+        /(?:^|::)(?:tokio(?:::task)?|thread)::spawn$/.test(path))
+    ) {
+      flag('SC2', i, 'task or thread reference outside attempt_runtime');
+    }
+    if (
+      !context &&
+      !call &&
+      /(?:^|::)tokio::time::(?:timeout|timeout_at|sleep|sleep_until|interval)$/.test(path)
+    ) {
+      flag('SC3', i, 'timer reference outside exec_ctx');
+    }
     const spawner =
       call &&
       (/^(?:spawn_blocking|block_in_place)$/.test(name) ||
@@ -421,7 +459,7 @@ function check(file, source) {
     if (
       !receipt &&
       call &&
-      (/^(?:write_admitted_async|write_admitted_if_permitted|write_settled_async|guarded_write_\w+|admit|settle|admit_create|admit_stop|settle_create|settle_stop|admit_if_permitted)$/.test(
+      (/^(?:admit|settle|admit_create|admit_stop|settle_create|settle_stop|admit_if_permitted)$/.test(
         name
       ) ||
         /(?:^|::)MutationDisposition::/.test(path))
@@ -473,6 +511,55 @@ function check(file, source) {
 // Exercise each forbidden feature in isolation. Another finding cannot make a
 // missing rule look red. The corresponding permitted sample must be clean.
 const samples = [
+  [
+    'SC4',
+    'worker.rs',
+    'fn work() { let finish = ReceiptStoreAccess::write_settled_async; finish(store, key, payload); }',
+    'exec_core/guarded_mutation.rs',
+    'fn issue() { let finish = ReceiptStoreAccess::write_settled_async; }',
+  ],
+  [
+    'SC4',
+    'worker.rs',
+    'use crate::exec_core::receipt_store::{guarded_write_admitted as put};',
+    'exec_core/receipt_store.rs',
+    'fn issue() { let put = Self::guarded_write_admitted; }',
+  ],
+  [
+    'SC6',
+    'worker.rs',
+    'fn work() { view.with_unsealed_utf8(|s| String::from(s)); }',
+    'worker.rs',
+    'fn work() { view.with_unsealed_utf8(|s| s.is_empty()); }',
+  ],
+  [
+    'SC6',
+    'worker.rs',
+    'use std::vec::Vec as Owned; fn work() { view.with_unsealed_bytes(|b| Owned::from(b)); }',
+    'worker.rs',
+    'fn work() { view.with_unsealed_bytes(|b| usize::from(b[0])); }',
+  ],
+  [
+    'SC6',
+    'worker.rs',
+    'fn work() { let extract = RevocableView::with_unsealed_bytes; }',
+    'exec_core/staging.rs',
+    'fn work() { let extract = RevocableView::with_unsealed_bytes; }',
+  ],
+  [
+    'SC2',
+    'worker.rs',
+    'use tokio::task::{spawn_blocking as queue}; fn work() { let schedule = queue; }',
+    'exec_core/attempt_runtime.rs',
+    'fn start() { let schedule = tokio::task::spawn_blocking; }',
+  ],
+  [
+    'SC3',
+    'worker.rs',
+    'use tokio::time as clock; fn work() { let delay = clock::sleep; }',
+    'exec_core/exec_ctx.rs',
+    'fn work() { let delay = tokio::time::sleep; }',
+  ],
   [
     'SC1',
     'host_control.rs',
