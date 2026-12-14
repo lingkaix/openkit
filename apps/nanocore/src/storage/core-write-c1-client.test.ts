@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -24,13 +23,14 @@ import {
   readDecisionWord,
   tryWorkerDecide,
 } from './core-write-decision-word.js';
-import type { CaptureGeneration, OpeningGeneration } from './core-write-lifecycle.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
 import type { TargetPublicationBarrier } from './core-write-ports.js';
+import { observeCoreWriteEntry } from './core-write-test-points.js';
 import { CoreWriteTestSeamNotBoundError, getCoreWriteTestSeams } from './core-write-test-seams.js';
-import { deadlineFromTimeoutMs } from './core-write-time.js';
-import { openCoreDb } from './db.js';
-import { nativeProductScope } from './workspace-file-records.js';
+import { deadlineFromTimeoutMs, nowMonotonicMs } from './core-write-time.js';
+import { host, targetId } from './core-write-witness-host.fixture.js';
+import { arm, journal, within } from './core-write-witness-journal.fixture.js';
+import { createTargetPublicationBarrier } from './nanohost-transport-owner.js';
 
 const tempDirs: string[] = [];
 
@@ -54,8 +54,10 @@ describe('Core Write Re-Cut Lane C1 (Main client, reconciler, and test seams)', 
       join(import.meta.dirname, 'control-store-worker-client.ts'),
       'utf8'
     );
-    const postMessageMatches = clientSource.match(/\.postMessage\(/g) ?? [];
-    expect(postMessageMatches).toHaveLength(1);
+    const entrySource = readFileSync(join(import.meta.dirname, 'core-write-entry.ts'), 'utf8');
+    const posts = (source: string) => source.match(/^\s*[\w.]+\.postMessage\(/gm) ?? [];
+    expect(posts(clientSource)).toHaveLength(0);
+    expect(posts(entrySource)).toHaveLength(1);
 
     for (const deletedSymbol of [
       'withCoreHold',
@@ -80,12 +82,25 @@ describe('Core Write Re-Cut Lane C1 (Main client, reconciler, and test seams)', 
     const client = getControlStoreWorkerClient();
     const seams = getCoreWriteTestSeams();
 
-    // C1-owned command id seed forces exact ids 14, 1038, 2^31, and BigInt values.
+    const h = await host();
+    const f = journal(h);
+    await client.runtimePolicyPublication(h.core, { kind: 'inspect' });
     for (const id of [14, 1038, 2 ** 31, 42n] as const) {
       const dispose = seams.seedNextCommandId(id);
+      const ids: number[] = [];
+      const stop = observeCoreWriteEntry((event) => {
+        if (
+          event.kind === 'post' &&
+          event.operation === 'write' &&
+          event.databaseKey === f.database
+        )
+          ids.push(event.attemptId);
+      });
       try {
-        expect(client.allocateCommandId()).toBe(Number(id));
+        await client.write(f.database, [{ mode: 'get', sql: 'SELECT 1 AS n', parameters: [] }]);
+        expect(ids).toEqual([Number(id)]);
       } finally {
+        stop();
         dispose();
       }
     }
@@ -221,7 +236,8 @@ describe('Core Write Re-Cut Lane C1 (Main client, reconciler, and test seams)', 
       operation: 'core-journal',
       originalKey,
       decisionState: 'COMMITTED',
-      stages: [{ stage: 'outer-core-sql', disposition: 'committed' }],
+      observedAtMs: nowMonotonicMs(),
+      stages: [{ stage: 'outer-core-sql', disposition: 'committed', originalKey }],
       productWritten: true,
       auditWritten: false,
     };
@@ -249,7 +265,7 @@ describe('Core Write Re-Cut Lane C1 (Main client, reconciler, and test seams)', 
       originalKey,
       ack: null,
       error: new ControlStoreWorkerError('busy', 'not-committed'),
-      provedNotStartedTemporaryCause: 'sqlite-busy-lock',
+      provedNotStartedTemporaryCause: 'wal-busy-before-start',
     });
     expect(busyProved.outcomeClass).toBe('temporary');
 
@@ -258,7 +274,7 @@ describe('Core Write Re-Cut Lane C1 (Main client, reconciler, and test seams)', 
       originalKey,
       ack: null,
       error: new ControlStoreWorkerError('unavailable', 'unknown'),
-      provedNotStartedTemporaryCause: 'sqlite-busy-lock',
+      provedNotStartedTemporaryCause: 'wal-busy-before-start',
     });
     expect(unknownCommit.outcomeClass).toBe('unknown');
 
@@ -269,7 +285,8 @@ describe('Core Write Re-Cut Lane C1 (Main client, reconciler, and test seams)', 
       operation: 'core-journal',
       originalKey,
       decisionState: 'NOT_COMMITTED',
-      stages: [{ stage: 'refusal-audit', disposition: 'committed' }],
+      observedAtMs: nowMonotonicMs(),
+      stages: [{ stage: 'refusal-audit', disposition: 'committed', originalKey }],
       productWritten: false,
       auditWritten: true,
     };
@@ -277,148 +294,76 @@ describe('Core Write Re-Cut Lane C1 (Main client, reconciler, and test seams)', 
       originalKey,
       ack: auditedRefusalAck,
       error: new ControlStoreWorkerError('busy', 'not-committed'),
-      provedNotStartedTemporaryCause: 'sqlite-busy-lock',
+      provedNotStartedTemporaryCause: 'wal-busy-before-start',
     });
     expect(auditedOutcome.outcomeClass).not.toBe('temporary');
   });
 
-  it('enforces exact pauseTokenId and captureGeneration on submitBarrier and wires bindAdmittedNanoHostOwnerV2 on host 0', async () => {
-    const dataRoot = makeTempDir('c1-v2-');
-    const coreDb = openCoreDb(dataRoot);
+  it('binds resume to the owned pause and revokes the live operation before publication', async () => {
+    const h = await host();
+    const dataRoot = h.core.dataRoot;
+    const client = getControlStoreWorkerClient();
+    const f = journal(h, h.readiness.connectionId);
+    const stale = await f.pause();
+    stale();
+    const resume = await f.pause();
     try {
-      const scope = nativeProductScope(dataRoot, { kind: 'server' });
-      const coreDatabase = `core:${scope.path}`;
-      const client = getControlStoreWorkerClient();
-      await client.open({
-        database: coreDatabase,
-        path: scope.path,
-        dataRoot,
-        create: false,
-        initialize: 'core',
-        productOwner: scope.owner,
-        contentMount: scope.contentMount,
-      });
+      stale();
+      expect((await f.submit('wrong-pause', undefined, 150)).ok).toBe(false);
+    } finally {
+      resume();
+    }
+    expect((await f.submit('exact-pause')).ok).toBe(true);
+    // PauseId and StaleCut also reject caller-supplied tokens at compile time.
+    const callOrder: string[] = [];
+    const mockBarrier: TargetPublicationBarrier = {
+      ...createTargetPublicationBarrier(),
+      awaitPublished: vi.fn(async () => {
+        callOrder.push('awaitPublished');
+        return { state: 'caller-aborted', waitReason: 'test-stop' } as const;
+      }),
+      revokeSessionSynchronously: vi.fn(() => {
+        callOrder.push('revokeSessionSynchronously');
+      }),
+    };
 
-      const paused = await client.submitBarrier({
-        commandClass: 'lifecycle-barrier',
-        barrierId: 'b-pause-1',
-        barrierKind: 'backup-pause',
-        hostIndex: 0,
-        databaseKey: coreDatabase,
-        openingGeneration: 1 as OpeningGeneration,
-        deadline: deadlineFromTimeoutMs(5000),
-        decisionCell: createCommandDecisionCell(),
-        crossPortOrder: { causalLaneKey: coreDatabase, barrierEpoch: 0 },
-        rootScope: dataRoot,
-        pauseTokenId: 'tok-exact-1',
-      });
-      expect(paused.ok).toBe(true);
+    const bound = await client.bindAdmittedNanoHostOwnerV2({
+      dataRoot,
+      publicationBarrier: mockBarrier,
+    });
+    expect(bound.state).toBe('ready');
+    if (bound.state !== 'ready') throw new Error('expected ready');
+    expect(bound.value.coreOpening.openingGeneration).toBeGreaterThan(0);
+    expect(bound.value.nanoHostOpening.openingGeneration).toBeGreaterThan(0);
+    expect(bound.value.publicationBarrier).toBe(mockBarrier);
 
-      // Stale pauseTokenId MUST be rejected with generation-mismatch.
-      const staleResume = await client.submitBarrier({
-        commandClass: 'lifecycle-barrier',
-        barrierId: 'b-resume-stale',
-        barrierKind: 'backup-resume',
-        hostIndex: 0,
-        databaseKey: coreDatabase,
-        openingGeneration: 1 as OpeningGeneration,
-        deadline: deadlineFromTimeoutMs(5000),
-        decisionCell: createCommandDecisionCell(),
-        crossPortOrder: { causalLaneKey: coreDatabase, barrierEpoch: 0 },
-        rootScope: dataRoot,
-        pauseTokenId: 'tok-wrong',
-        reason: 'completed',
-      });
-      expect(staleResume).toMatchObject({ ok: false, code: 'generation-mismatch' });
-
-      const exactResume = await client.submitBarrier({
-        commandClass: 'lifecycle-barrier',
-        barrierId: 'b-resume-1',
-        barrierKind: 'backup-resume',
-        hostIndex: 0,
-        databaseKey: coreDatabase,
-        openingGeneration: 1 as OpeningGeneration,
-        deadline: deadlineFromTimeoutMs(5000),
-        decisionCell: createCommandDecisionCell(),
-        crossPortOrder: { causalLaneKey: coreDatabase, barrierEpoch: 0 },
-        rootScope: dataRoot,
-        pauseTokenId: 'tok-exact-1',
-        reason: 'completed',
-      });
-      expect(exactResume.ok).toBe(true);
-
-      // Stale capture-cut-release generation MUST be rejected.
-      const staleRelease = await client.submitBarrier({
-        commandClass: 'lifecycle-barrier',
-        barrierId: 'b-cap-stale',
-        barrierKind: 'capture-cut-release',
-        hostIndex: 0,
-        databaseKey: coreDatabase,
-        openingGeneration: 1 as OpeningGeneration,
-        deadline: deadlineFromTimeoutMs(5000),
-        decisionCell: createCommandDecisionCell(),
-        crossPortOrder: { causalLaneKey: coreDatabase, barrierEpoch: 0 },
-        cutId: 'cut-1',
-        captureGeneration: 99 as CaptureGeneration,
-        reason: 'completed',
-      });
-      expect(staleRelease).toMatchObject({ ok: false, code: 'generation-mismatch' });
-
-      // bindAdmittedNanoHostOwnerV2 co-locates Core & NanoHost on host 0 and revokes synchronously before awaiting publication.
-      await openAdmittedTestNanoHost(coreDb);
-      const callOrder: string[] = [];
-      const mockBarrier: TargetPublicationBarrier = {
-        beginPublication: vi.fn(() => {
-          throw new Error('not used');
-        }),
-        awaitPublished: vi.fn(async () => {
-          callOrder.push('awaitPublished');
-          return { state: 'aborted', waitReason: 'test-stop' } as const;
-        }),
-        revokeSessionSynchronously: vi.fn(() => {
-          callOrder.push('revokeSessionSynchronously');
-        }),
-        inspectPublicationState: vi.fn(() => ({ state: 'idle' as const })),
-      };
-
-      const bound = await client.bindAdmittedNanoHostOwnerV2({
-        dataRoot,
-        publicationBarrier: mockBarrier,
-      });
-      expect(bound.state).toBe('ready');
-      if (bound.state !== 'ready') throw new Error('expected ready');
-      expect(bound.value.coreOpening.openingGeneration).toBeGreaterThan(0);
-      expect(bound.value.nanoHostOpening.openingGeneration).toBeGreaterThan(0);
-      expect(bound.value.publicationBarrier).toBe(mockBarrier);
-
-      // Register a cell on conn-close-1 and confirm submitTargetClose revokes it + hands closeIdentity BEFORE awaiting barrier.
-      const inFlightCell = createCommandDecisionCell();
-      client.registerConnectionCommand('conn-close-1', inFlightCell);
+    const { input, options } = f.admission('in-flight');
+    const paused = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target('in-flight')));
+    const inFlight = client.coreJournalClassified(f.database, input, options);
+    try {
+      expect((await within(paused.reached)).decisionWord.state).toBe('OPEN');
       const closeRes = await bound.value.submitTargetClose({
-        targetId: 'host-1',
+        targetId,
         closeIdentity: {
-          targetId: 'host-1',
+          entry: 'session-close',
           closedGeneration: 1,
-          authoritativeGeneration: 1,
+          observedAuthorityGeneration: 1,
           originalOccurrenceKey: 'occ-close-1',
-          reason: 'session-close',
         },
-        expectedTenure: {
-          deploymentId: 'dep-1',
-          targetId: 'host-1',
-          identityId: 'host-1',
-          physicalEpoch: 'epoch-1',
-          receiptStoreId: 'store-1',
-          connectionGeneration: 1,
-          connectionId: 'conn-close-1',
-        },
+        expectedTenure: options.expectedTenure,
         deadline: deadlineFromTimeoutMs(5000),
       });
       expect(closeRes.ok).toBe(false);
       expect(callOrder).toEqual(['revokeSessionSynchronously', 'awaitPublished']);
-      expect(readDecisionWord(inFlightCell).state).toBe('REVOKED');
+      paused.release();
+      const { result } = await within(inFlight);
+      expect(result.ok).toBe(false);
+      expect(result.ack?.decisionState).toBe('NOT_COMMITTED');
+      expect(f.object('in-flight')).toBeNull();
     } finally {
-      coreDb.sqlite.close();
+      paused.release();
+      paused.disarm();
+      await inFlight;
     }
   });
 });

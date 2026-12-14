@@ -132,7 +132,7 @@ it('X1 D1-W3 concurrent cold opens preserve the original scope and correlated SQ
     return ack;
   };
   const keys = ['left', 'right'];
-  const results = await Promise.all(keys.map(post));
+  const results = (await Promise.all(keys.map(post))).map((outcome) => outcome.results);
   expect(results).toMatchObject(
     keys.map((request_id) => [{ changes: 1 }, { row: { request_id } }])
   );

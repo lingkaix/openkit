@@ -2,7 +2,6 @@
 
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
 import { Session } from 'node:inspector/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,7 +12,6 @@ import Database from 'better-sqlite3';
 import { expect, it, vi } from 'vitest';
 import { prepareAuditEvent } from '../audit-events.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
-import { createDemoStore, DEMO_WORKSPACE_ID as workspaceId } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import {
@@ -26,8 +24,6 @@ import { recordWorkspaceOwnerMembership } from '../test-support/workspace-member
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { CONTROL_WORKER_VERSION } from './control-store-worker-protocol.js';
 import { freezeCoreWriteCommand } from './core-write-command.js';
-import { createCommandDecisionCell } from './core-write-decision-word.js';
-import type { CaptureGeneration, OpeningGeneration } from './core-write-lifecycle.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { host, targetId } from './core-write-witness-host.fixture.js';
 import { arm, journal, observe, within } from './core-write-witness-journal.fixture.js';
@@ -43,28 +39,18 @@ async function setup() {
   await client.runtimePolicyPublication(h.core, { kind: 'inspect' });
   const owner = client.getOpeningRef(f.database);
   if (!owner) throw new Error('Core opening unavailable');
-  let seq = 987650;
-  const command = (key: string, commandId = ++seq) => {
-    const { input, options } = f.admission(key);
-    return freezeCoreWriteCommand({
-      family: 'host-desired-objects',
-      operation: 'core-journal',
-      commandId,
-      owner,
-      ...options,
-      payload: { database: f.database, operation: 'core-journal' as const, input },
-    });
-  };
-  const barrier = () => ({
-    commandClass: 'lifecycle-barrier' as const,
-    barrierId: randomUUID(),
-    databaseKey: f.database,
-    openingGeneration: owner.openingGeneration as OpeningGeneration,
-    deadline: deadlineFromTimeoutMs(5000),
-    decisionCell: createCommandDecisionCell(),
-    crossPortOrder: { causalLaneKey: f.database, barrierEpoch: 1 },
-  });
-  return { h, client, f, owner, command, barrier };
+  return { h, client, f, owner };
+}
+
+async function submit(
+  f: ReturnType<typeof journal>,
+  request: ReturnType<ReturnType<typeof journal>['admission']>
+) {
+  return getControlStoreWorkerClient().coreJournalClassified(
+    f.database,
+    request.input,
+    request.options
+  );
 }
 
 async function closeSetup() {
@@ -133,22 +119,24 @@ it('D2 a waiting backup does not reinstall a released predecessor after both res
 }, 12000);
 
 it('D3 readback cannot prove absence while the original writer can still commit', async () => {
-  const { command, client, f } = await setup();
-  const c = command('in-flight');
+  const { client, f } = await setup();
+  const c = f.admission('in-flight');
+  const posts = f.observePosts();
   const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target('in-flight')));
-  const pending = client.submitWrite(c);
+  const pending = submit(f, c);
   try {
     await within(pause.reached);
+    expect(posts.posted('in-flight')).toHaveLength(1);
     const evidence = await within(
       client.reconciler.readbackByOriginalKey({
         databaseKey: f.database,
-        originalKey: c.originalKey,
-        inputDigest: c.inputDigest,
+        originalKey: c.options.originalKey,
+        inputDigest: posts.posted('in-flight')[0]!.inputDigest,
       }),
       3500
     );
     pause.release();
-    expect((await within(pending)).ok).toBe(true);
+    expect((await within(pending)).result.ok).toBe(true);
     expect(f.object('in-flight')?.want).toBe('run');
     expect(evidence.kind).toBe('still-unknown');
   } finally {
@@ -158,26 +146,19 @@ it('D3 readback cannot prove absence while the original writer can still commit'
 }, 12000);
 
 it('D4 overlapping conflicting submissions keep the committed command digest', async () => {
-  const { f, client, owner, command } = await setup();
-  const first = command('same-key');
-  const { input, options } = f.admission('same-key', undefined, 5000, 'b');
-  const second = freezeCoreWriteCommand({
-    family: 'host-desired-objects',
-    operation: 'core-journal',
-    commandId: 987653,
-    owner,
-    ...options,
-    payload: { database: f.database, operation: 'core-journal' as const, input },
-  });
+  const { f, client } = await setup();
+  const primary = f.admission('same-key');
+  const second = f.admission('same-key', undefined, 5000, 'b');
   const resume = await f.pause();
-  const earlier = client.submitWrite(first);
-  const later = client.submitWrite(second);
+  const earlier = submit(f, primary);
+  const later = submit(f, second);
   resume();
-  expect((await within(earlier)).ok).toBe(true);
-  expect((await within(later)).ok).toBe(false);
+  const first = await within(earlier);
+  expect(first.result.ok).toBe(true);
+  expect((await within(later)).result.ok).toBe(false);
   const result = await client.reconciler.readbackByOriginalKey({
     databaseKey: f.database,
-    originalKey: first.originalKey,
+    originalKey: primary.options.originalKey,
     inputDigest: first.inputDigest,
   });
   expect(result).toMatchObject({ kind: 'committed', inputDigest: first.inputDigest });
@@ -265,60 +246,8 @@ it('D6 after restart recover Native close with the original posted command diges
     await within(pending);
   }
 }, 15000);
-it('D7 a workspace cut cannot create an unrelated database outside its enrollment', async () => {
-  const { h, client, barrier } = await setup();
-  const dataRoot = join(h.core.dataRoot, 'capture');
-  await createDemoStore({ dataRoot, knowledge: [] });
-  const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
-  const databaseKey = `workspace:${scope.path}`;
-  await client.open({
-    database: databaseKey,
-    path: scope.path,
-    dataRoot,
-    create: false,
-    initialize: 'workspace',
-    productOwner: scope.owner,
-    contentMount: scope.contentMount,
-  });
-  const opening = client.getOpeningRef(databaseKey);
-  if (!opening) throw new Error('workspace not open');
-  const cut = {
-    databaseKey,
-    openingGeneration: opening.openingGeneration as OpeningGeneration,
-    cutId: randomUUID(),
-    workspaceId,
-    captureGeneration: 1 as CaptureGeneration,
-  };
-  const paused = await client.submitBarrier({
-    ...barrier(),
-    ...cut,
-    barrierKind: 'capture-cut',
-    enrolledChildAppIds: [],
-    rawCaptureExcludesColdOpen: false,
-  });
-  expect(paused.ok).toBe(true);
-  try {
-    const path = join(h.core.dataRoot, 'outside.sqlite');
-    const result = await client.submitBarrier({
-      ...barrier(),
-      ...cut,
-      barrierKind: 'capture-cut-action',
-      action: 'authorized-open',
-      bypassesOwnPause: true,
-      openInput: { database: 'outside', operation: 'open', path, create: true },
-    });
-    expect({ ok: result.ok, created: existsSync(path) }).toEqual({ ok: false, created: false });
-  } finally {
-    await client.submitBarrier({
-      ...barrier(),
-      ...cut,
-      barrierKind: 'capture-cut-release',
-      bypassesOwnPause: true,
-      reason: 'completed',
-    });
-  }
-});
-
+// D7. Capture has no authorized-open input. CaptureOpen and RawBarrier in
+// test-support/w1-u3-entry-contract.ts reject the unrelated create request.
 it('D8 an expired backup waiter must not cancel the previous drain', async () => {
   const { client, f } = await setup();
   const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target('draining')));
@@ -346,27 +275,17 @@ it('D8 an expired backup waiter must not cancel the previous drain', async () =>
 }, 10000);
 
 it('D9 backup keeps the original pause token across drain', async () => {
-  const { client, h, barrier } = await setup();
-  const common = { pauseTokenId: randomUUID(), rootScope: h.core.dataRoot };
-  const original = { ...barrier(), ...common, barrierKind: 'backup-pause' as const };
-  const pending = client.submitBarrier(original);
-  original.pauseTokenId = randomUUID();
-  expect((await pending).ok).toBe(true);
-  const resumed = await client.submitBarrier({
-    ...barrier(),
-    ...common,
-    barrierKind: 'backup-resume',
-    reason: 'completed',
-  });
-  if (!resumed.ok)
-    await client.submitBarrier({
-      ...barrier(),
-      ...common,
-      pauseTokenId: original.pauseTokenId,
-      barrierKind: 'backup-resume',
-      reason: 'failed',
-    });
-  expect(resumed.ok).toBe(true);
+  const { f } = await setup();
+  const resume = await f.pause();
+  resume();
+  const next = await f.pause();
+  try {
+    resume();
+    expect((await f.submit('second-pause', undefined, 150)).ok).toBe(false);
+  } finally {
+    next();
+  }
+  expect((await f.submit('after-resume')).ok).toBe(true);
 });
 
 it('D10 an unframed open cannot commit Core migrations', async () => {
@@ -553,38 +472,33 @@ it('D14 close identity rejects caller accessors before publication', async () =>
 });
 
 it('D15 a stored run is not evidence for an undecided advance to absent', async () => {
-  const { client, f, owner, command } = await setup();
+  const { client, f } = await setup();
   const id = 'advance';
-  expect((await client.submitWrite(command(id))).ok).toBe(true);
+  expect((await submit(f, f.admission(id))).result.ok).toBe(true);
   const advanceRequestId = `advance-want:${id}`;
   const { options } = f.admission(advanceRequestId, undefined, 12000);
-  const change = freezeCoreWriteCommand({
-    family: 'host-desired-objects',
-    operation: 'core-journal',
-    commandId: 987654,
-    owner,
-    ...options,
-    payload: {
-      database: f.database,
-      operation: 'core-journal' as const,
-      input: {
-        kind: 'host-desired-objects' as const,
-        mutation: {
-          kind: 'advance-want' as const,
-          targetId,
-          objectId: id,
-          advanceRequestId,
-          want: 'absent' as const,
-          observedAt: new Date().toISOString(),
-        },
-      },
-    },
-  });
+  const posts = f.observePosts();
   const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target(advanceRequestId)));
   const controller = new AbortController();
-  const pending = client.submitWrite(change, { signal: controller.signal });
+  const pending = client.coreJournalClassified(
+    f.database,
+    {
+      kind: 'host-desired-objects',
+      mutation: {
+        kind: 'advance-want',
+        targetId,
+        objectId: id,
+        advanceRequestId,
+        want: 'absent',
+        observedAt: new Date().toISOString(),
+      },
+    },
+    { ...options, signal: controller.signal }
+  );
   try {
     await within(pause.reached);
+    const [change] = posts.posted(advanceRequestId);
+    if (!change) throw new Error('Advance was not posted');
     const evidence = await within(
       client.reconciler.readbackByOriginalKey({
         databaseKey: f.database,
@@ -595,7 +509,7 @@ it('D15 a stored run is not evidence for an undecided advance to absent', async 
     );
     controller.abort();
     pause.release();
-    expect((await within(pending)).ok).toBe(false);
+    expect((await within(pending)).result.ok).toBe(false);
     (await within(f.pause()))();
     expect(f.object(id)?.want).toBe('run');
     expect(evidence.kind).not.toBe('committed');
@@ -650,30 +564,18 @@ it('D16 a durable audit-only ACK cannot enter the success variant that guarantee
 });
 
 it('D17 a caller cannot extend a backup deadline after the wait starts', async () => {
-  const { client, f, h, barrier } = await setup();
+  const { client, f } = await setup();
   const pause = arm((s) => s.pauseWorkerAt('before-deciding-cas', f.target('budget')));
   const writer = f.submit('budget');
   try {
     await within(pause.reached);
-    const common = { pauseTokenId: randomUUID(), rootScope: h.core.dataRoot };
     const deadline = { ...deadlineFromTimeoutMs(150) };
-    const pending = client.submitBarrier({
-      ...barrier(),
-      ...common,
-      barrierKind: 'backup-pause',
-      deadline,
-    });
+    const pending = observe(client.pauseForDataRootBackup(f.database, { deadline }));
     Object.assign(deadline, deadlineFromTimeoutMs(5000));
     await delay(420);
     pause.release();
     const result = await within(pending);
-    if (result.ok)
-      await client.submitBarrier({
-        ...barrier(),
-        ...common,
-        barrierKind: 'backup-resume',
-        reason: 'failed',
-      });
+    if (result.ok) result.value();
     expect(result.ok).toBe(false);
   } finally {
     pause.disarm();

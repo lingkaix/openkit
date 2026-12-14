@@ -46,6 +46,7 @@ const ownerExports = new Map([
       'ControlStoreWorkerError',
       'ControlStoreWorkerShutdownError',
       'CoreWriteCallOptions',
+      'CoreWriteSqlOutcome',
       'DatabasePort',
       'NanoHostOwnerBinding',
       'ServerWorkKernel',
@@ -65,6 +66,7 @@ const ownerExports = new Map([
     [
       'ControlStorePublicationGuard',
       'CoreWriteCallOptions',
+      'CoreWriteSqlOutcome',
       'CoreWriteDatabaseHold',
       'CoreWriteEntry',
       'CoreWriteEntryOpening',
