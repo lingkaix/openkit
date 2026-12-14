@@ -1288,21 +1288,15 @@ it('RB31 WB1 image-abandon cannot settle an exposed acquisition on local withdra
   expect(a.steps()).toMatchObject([{ state: 'intent' }]);
 });
 
-it.each(['early', 'same-time', 'fresh'] as const)(
-  'a key-only pump completes exactly once and only with matching Native evidence (%s)',
-  async (mode) => {
+it.each([0, 1, 2])(
+  'a key-only pump completes exactly once after %i triggers without Native evidence',
+  async (early) => {
     const f = await open();
     await pending(f);
     const client = getControlStoreWorkerClient();
     const databaseKey = journal(f).database;
-    const trigger = (handoffKind: 'image-prepared' | 'sandbox-runtime', second: number) =>
-      client.reconciler.pumpNativeHandoffOutbox({
-        databaseKey,
-        targetId,
-        objectId,
-        handoffKind,
-        observedAt: new Date(Date.UTC(2026, 11, 14, 17, 0, second)).toISOString(),
-      });
+    const trigger = (handoffKind: 'image-prepared' | 'sandbox-runtime') =>
+      client.pumpNativeHandoffOutbox({ databaseKey, targetId, objectId, handoffKind });
     const snapshot = () => ({
       record: f.object(objectId),
       row: f.core.sqlite
@@ -1315,11 +1309,9 @@ it.each(['early', 'same-time', 'fresh'] as const)(
     const initial = counters();
     const before = snapshot();
     expect(before.row).toMatchObject({ state: 'pending', completed_at: null });
-    if (mode !== 'fresh') {
-      await expect(
-        trigger('image-prepared', mode === 'same-time' ? 3 : 1),
-        'trigger 1'
-      ).resolves.toBeNull();
+    for (let i = 0; i < early; i++) {
+      await expect(trigger('image-prepared')).resolves.toBeNull();
+      expect(snapshot()).toEqual(before);
     }
     expect
       .soft(counters())
@@ -1344,12 +1336,12 @@ it.each(['early', 'same-time', 'fresh'] as const)(
     expect(native).toMatchObject({ outcome: { kind: 'success', imageDigest } });
     expect(snapshot()).toEqual(before);
     const written = counters();
-    await expect(trigger('sandbox-runtime', 2), 'trigger 2').resolves.toBeNull();
+    await expect(trigger('sandbox-runtime')).resolves.toBeNull();
     expect(snapshot()).toEqual(before);
     expect
       .soft(counters())
       .toMatchObject({ coreWrites: written.coreWrites, receiptInserts: written.receiptInserts });
-    await trigger('image-prepared', 3);
+    await trigger('image-prepared');
     const first = snapshot();
     expect(first.row).toMatchObject({ state: 'completed', completed_at: expect.any(String) });
     expect(first.record).toMatchObject({
@@ -1362,7 +1354,7 @@ it.each(['early', 'same-time', 'fresh'] as const)(
     const completedCounts = counters();
     expect.soft(completedCounts.coreWrites).toBeGreaterThan(written.coreWrites);
     expect.soft(completedCounts.receiptInserts).toBe(written.receiptInserts);
-    await trigger('image-prepared', 4);
+    await trigger('image-prepared');
     expect(counters()).toMatchObject({
       coreWrites: completedCounts.coreWrites,
       receiptInserts: completedCounts.receiptInserts,

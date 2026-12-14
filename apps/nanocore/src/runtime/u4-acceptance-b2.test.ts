@@ -16,6 +16,7 @@ import {
 import { ControlCoreJournalInputSchema } from '../storage/core-journal-codecs.js';
 import type { OpeningGeneration } from '../storage/core-write-lifecycle.js';
 import { isCoreWriteWireCommandEnvelope } from '../storage/core-write-ports.js';
+import { readCoreWriteWorkerCounters } from '../storage/core-write-test-points.js';
 import { getCoreWriteTestSeams } from '../storage/core-write-test-seams.js';
 import {
   inventory,
@@ -741,26 +742,38 @@ it('D22 B07 W8 the posted handoff completion remains recoverable after the write
   const f = await open();
   const a = await acquire(f);
   const admitted = await a.send();
+  const databaseKey = opening(f.core).databaseKey;
+  const key = { databaseKey, targetId, objectId, handoffKind: 'image-prepared' as const };
+  const outbox = () =>
+    f.core.sqlite
+      .prepare(
+        'SELECT * FROM host_native_handoff_outbox WHERE target_id=? AND object_id=? AND handoff_kind=?'
+      )
+      .get(targetId, objectId, key.handoffKind);
+  const storage = f.storage.v2;
+  if (!storage) throw new Error('Missing admitted storage');
+  const pump = vi.spyOn(storage.client, 'pumpNativeHandoffOutbox');
   const port = vi.spyOn(Worker.prototype, 'postMessage');
   onTestFinished(() => {
     port.mockRestore();
+    pump.mockRestore();
   });
   const first = await f.sync(1, admitted.revision, success({ digest: imageDigest }));
   expect(f.object(objectId)).toMatchObject({
     want: 'forget',
     settlementMeta: { completedNativeHandoff: { handoffKind: 'image-prepared' } },
   });
-  const posts = port.mock.calls
-    .map(([msg]) => msg)
-    .filter(isCoreWriteWireCommandEnvelope)
-    .filter((m) => m.operation === 'core-journal');
-  const completion = posts.find(
-    (m) =>
-      m.originalKey.key === 'complete-handoff:' + objectId + ':image-prepared' &&
-      m.originalKey.scope === targetId
+  expect(pump).toHaveBeenCalledWith(key);
+  const completed = outbox();
+  expect(completed).toMatchObject({ state: 'completed', completed_at: expect.any(String) });
+  const index = port.mock.calls.findIndex(
+    ([msg], i) =>
+      port.mock.invocationCallOrder[i]! > pump.mock.invocationCallOrder[0]! &&
+      isCoreWriteWireCommandEnvelope(msg) &&
+      msg.operation === 'core-journal'
   );
-  expect(completion).toBeDefined();
-  const writer = port.mock.contexts[port.mock.calls.findIndex(([msg]) => msg === completion)];
+  expect(index).toBeGreaterThanOrEqual(0);
+  const writer = port.mock.contexts[index];
   expect(writer).toBeInstanceOf(Worker);
   const end = getCoreWriteTestSeams().armKillAfterCommitBeforeReply({
     databaseKey: opening(f.core).databaseKey,
@@ -778,13 +791,14 @@ it('D22 B07 W8 the posted handoff completion remains recoverable after the write
       want: 'forget',
       settlementMeta: { completedNativeHandoff: { handoffKind: 'image-prepared' } },
     });
-    const { originalKey, inputDigest } = completion!;
-    const evidence = await getControlStoreWorkerClient().reconciler.readbackByOriginalKey({
-      databaseKey: opening(f.core).databaseKey,
-      originalKey,
-      inputDigest,
+    expect(outbox()).toEqual(completed);
+    const counts = readCoreWriteWorkerCounters(databaseKey);
+    await getControlStoreWorkerClient().pumpNativeHandoffOutbox(key);
+    expect(readCoreWriteWorkerCounters(databaseKey)).toMatchObject({
+      coreWrites: counts.coreWrites,
+      receiptInserts: counts.receiptInserts,
     });
-    expect(evidence).toMatchObject({ kind: 'committed', originalKey, historyComplete: true });
+    expect(outbox()).toEqual(completed);
   } finally {
     end.disarm();
     await pending;
