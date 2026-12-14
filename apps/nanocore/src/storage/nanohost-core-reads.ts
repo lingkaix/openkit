@@ -29,7 +29,6 @@ import {
 } from '../runtime/workspace-reconciliation-read.js';
 import { controlStoreDriverFailure } from './control-store-config.js';
 import { openControlStoreProductReadHandle } from './control-store-product-records.js';
-import { readbackCoreJournalByOriginalKey } from './core-journal-readback.js';
 import type {
   CoreWriteOriginalKey,
   CoreWriteReadbackEvidence,
@@ -58,15 +57,12 @@ import {
   readDurableOriginalCommitByRequestId,
 } from './lifecycle-commit-p03.js';
 import {
-  readbackHostDesiredObjectByOriginalKey,
-  readbackHostDesiredSyncByOriginalKey,
   readNanoHostDesiredObject,
   readNanoHostDesiredSet,
   readNanoHostObjectBlob,
 } from './nanohost-desired-objects-native.js';
 import { readTarget } from './nanohost-epoch-invalidation.js';
 import {
-  readbackNanoHostNativeByOriginalKey,
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
 } from './nanohost-epoch-invalidation-native.js';
@@ -807,6 +803,13 @@ export function executeProductReadback(
 ): CoreWriteReadbackEvidence {
   const { originalKey, inputDigest } = input;
   const writerRealEndObserved = input.writerRealEndObserved ?? false;
+  if (typeof inputDigest !== 'string' || inputDigest.trim().length === 0) {
+    return {
+      kind: 'still-unknown',
+      originalKey,
+      reason: 'incomplete-history',
+    };
+  }
   if (!verifyPhysicalFileIdentity(opening.path, opening.identity)) {
     return {
       kind: 'still-unknown',
@@ -836,8 +839,10 @@ export function executeProductReadback(
         orm.get(sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ${table}`) !==
         undefined;
 
-      // A-P5 / B-P4: Check existing deciding receipt owner (`idempotency_requests` internal verb scope) first.
-      if (hasTable('idempotency_requests')) {
+      // A-P5 / B-P4 / WA4 / WB5: Read back deciding receipts strictly from the database's existing receipt owner.
+      const hasIdempotencyRequests = hasTable('idempotency_requests');
+      const hasNativeOriginalCommits = hasTable('lifecycle_original_commits');
+      if (hasIdempotencyRequests) {
         const receiptEvidence = readDecidingReceiptAsEvidence(
           sqlite,
           'core-idempotency-requests',
@@ -881,167 +886,74 @@ export function executeProductReadback(
           return receiptEvidence;
         }
       }
+      if (hasNativeOriginalCommits) {
+        const nativeEvidence = readDecidingReceiptAsEvidence(
+          sqlite,
+          'nanohost-native-original-owner',
+          originalKey,
+          inputDigest
+        );
+        if (nativeEvidence !== null) {
+          return nativeEvidence;
+        }
+      }
 
-      switch (originalKey.kind) {
-        case 'receipt': {
-          if (hasTable('idempotency_requests')) {
-            const row = orm.get<{ requestKey: string; inputHash: string }>(
-              sql`SELECT request_key AS requestKey, input_hash AS inputHash FROM idempotency_requests WHERE request_key = ${originalKey.key}`
+      // No deciding receipt exists. Never infer `committed` or `input-conflict` from non-receipt domain tables (DA13, DB06, DB22).
+      if (!writerRealEndObserved) {
+        return { kind: 'still-unknown', originalKey, reason: 'worker-alive' };
+      }
+      if (!hasIdempotencyRequests && !hasNativeOriginalCommits) {
+        return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
+      }
+
+      // Check for unreceipted domain artifacts (indicating pruned/missing receipt history rather than proved non-commit).
+      if (originalKey.kind === 'receipt' && hasTable('control_executions')) {
+        const execRow = orm.get(
+          sql`SELECT 1 FROM control_executions WHERE id = ${originalKey.key} LIMIT 1`
+        );
+        if (execRow !== undefined) {
+          return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
+        }
+      }
+      if (originalKey.kind === 'host-desired-object') {
+        const key = originalKey.key;
+        const isLaterMutation =
+          key.startsWith('advance-want:') ||
+          key.startsWith('withdraw:') ||
+          key.startsWith('complete-handoff:') ||
+          key.startsWith('withdraw-allocation:');
+        if (!isLaterMutation) {
+          if (
+            hasTable('host_desired_objects') &&
+            readNanoHostDesiredObject(sqlite, originalKey.scope, originalKey.key) !== null
+          ) {
+            return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
+          }
+          if (hasTable('host_desired_revisions')) {
+            const revRow = orm.get<{ readonly revision: number }>(
+              sql`SELECT revision FROM host_desired_revisions WHERE target_id = ${originalKey.scope} LIMIT 1`
             );
-            if (row) {
-              if (row.inputHash !== inputDigest) {
-                return {
-                  kind: 'input-conflict',
-                  originalKey,
-                  expectedDigest: inputDigest,
-                  observedDigest: row.inputHash,
-                };
-              }
-              return {
-                kind: 'committed',
-                originalKey,
-                inputDigest,
-                historyComplete: true,
-                receiptRef: row.requestKey,
-                stages: [],
-              };
+            if (revRow && revRow.revision > 0) {
+              return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
             }
           }
-          if (hasTable('control_executions')) {
-            return readbackCoreJournalByOriginalKey({ sqlite }, originalKey, {
-              inputDigest,
-              expectedDigest: input.expectedProductDigest,
-              frozenCommand: input.frozenCommand,
-              writerRealEndObserved,
-            });
-          }
-          if (hasTable('lifecycle_original_commits') || hasTable('nanohost_runtime_targets')) {
-            return readbackNanoHostNativeByOriginalKey(sqlite, originalKey, {
-              inputDigest,
-              expectedDigest: input.expectedProductDigest,
-              writerRealEndObserved,
-            });
-          }
-          return writerRealEndObserved
-            ? { kind: 'proved-not-committed', originalKey, inputDigest, historyComplete: true }
-            : { kind: 'still-unknown', originalKey, reason: 'worker-alive' };
         }
-
-        case 'revision': {
-          if (originalKey.key.startsWith('sync:') && hasTable('host_desired_revisions')) {
-            return readbackHostDesiredSyncByOriginalKey(sqlite, originalKey, {
-              inputDigest,
-              frozenCommand: input.frozenCommand,
-              writerRealEndObserved,
-            });
-          }
-          if (!hasTable('app_metadata')) {
-            return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
-          }
-          const row = orm.get<{ appRevision: number; schemaDigest: string }>(
-            sql`SELECT app_revision AS appRevision, schema_digest AS schemaDigest FROM app_metadata LIMIT 1`
-          );
-          if (!row) {
-            return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
-          }
-          return {
-            kind: 'committed',
-            originalKey,
-            inputDigest,
-            historyComplete: true,
-            revision: row.appRevision,
-            stages: [
-              {
-                stage: 'app-final-file-replace',
-                disposition: 'committed',
-                originalKey,
-                evidenceDigest: row.schemaDigest,
-              },
-            ],
-          };
-        }
-
-        case 'host-desired-object': {
-          // A-P5 / B-P4 / D12 / D15 / D22 / D25: Never certify a later mutation (`advance-want`,
-          // `withdraw`, `complete-handoff`, `withdraw-allocation`) from a pre-existing `host_desired_objects` row.
-          const key = originalKey.key;
-          if (
-            key.startsWith('advance-want:') ||
-            key.startsWith('withdraw:') ||
-            key.startsWith('complete-handoff:') ||
-            key.startsWith('withdraw-allocation:')
-          ) {
-            return writerRealEndObserved
-              ? { kind: 'proved-not-committed', originalKey, inputDigest, historyComplete: true }
-              : { kind: 'still-unknown', originalKey, reason: 'worker-alive' };
-          }
-          if (!hasTable('host_desired_objects') || !hasTable('host_desired_revisions')) {
-            return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
-          }
-          return readbackHostDesiredObjectByOriginalKey(sqlite, originalKey, {
-            inputDigest,
-            frozenCommand: input.frozenCommand,
-            expectedSpecDigest:
-              input.expectedProductDigest ??
-              (input.frozenCommand === undefined ? inputDigest : undefined),
-            writerRealEndObserved,
-          });
-        }
-
-        case 'transport-occurrence': {
-          if (!hasTable('nanohost_runtime_targets') && !hasTable('lifecycle_original_commits')) {
-            return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
-          }
-          return readbackNanoHostNativeByOriginalKey(sqlite, originalKey, {
-            inputDigest,
-            expectedDigest: input.expectedProductDigest ?? inputDigest,
-            writerRealEndObserved,
-          });
-        }
-
-        case 'execution-step': {
-          if (!hasTable('control_executions')) {
-            return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
-          }
-          return readbackCoreJournalByOriginalKey({ sqlite }, originalKey, {
-            inputDigest,
-            expectedDigest: input.expectedProductDigest,
-            frozenCommand: input.frozenCommand,
-            writerRealEndObserved,
-          });
-        }
-
-        case 'business-key': {
-          if (hasTable('control_executions') && originalKey.key.startsWith('sandbox-allocation:')) {
-            return readbackCoreJournalByOriginalKey({ sqlite }, originalKey, {
-              inputDigest,
-              expectedDigest: input.expectedProductDigest,
-              frozenCommand: input.frozenCommand,
-              writerRealEndObserved,
-            });
-          }
-          if (hasTable('lifecycle_original_commits') || hasTable('nanohost_runtime_targets')) {
-            return readbackNanoHostNativeByOriginalKey(sqlite, originalKey, {
-              inputDigest,
-              expectedDigest: input.expectedProductDigest ?? inputDigest,
-              writerRealEndObserved,
-            });
-          }
-          if (hasTable('control_executions')) {
-            return readbackCoreJournalByOriginalKey({ sqlite }, originalKey, {
-              inputDigest,
-              expectedDigest: input.expectedProductDigest,
-              frozenCommand: input.frozenCommand,
-              writerRealEndObserved,
-            });
-          }
-          return writerRealEndObserved
-            ? { kind: 'proved-not-committed', originalKey, inputDigest, historyComplete: true }
-            : { kind: 'still-unknown', originalKey, reason: 'worker-alive' };
-        }
-        default:
-          return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
       }
+      if (originalKey.kind === 'revision') {
+        if (!originalKey.key.startsWith('sync:')) {
+          return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
+        }
+        if (hasTable('host_desired_revisions')) {
+          const revRow = orm.get<{ readonly lastSyncSeq: number | null }>(
+            sql`SELECT last_sync_seq AS lastSyncSeq FROM host_desired_revisions WHERE target_id = ${originalKey.scope} LIMIT 1`
+          );
+          if (revRow && revRow.lastSyncSeq !== null) {
+            return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
+          }
+        }
+      }
+
+      return { kind: 'proved-not-committed', originalKey, inputDigest, historyComplete: true };
     } finally {
       if (sqlite.inTransaction) {
         try {

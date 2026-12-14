@@ -1490,9 +1490,24 @@ export function bindCoreWriteC1ClientRuntime<
       const nanoHostDatabase = `server-owner:${serverStoragePath(root, owner)}`;
       const coreOpening = getOpeningRef(coreDatabase);
       const nanoHostOpening = getOpeningRef(nanoHostDatabase);
+      const boundNanoHostIdentity = client.openings.get(nanoHostDatabase)?.identity;
       if (!coreOpening || !nanoHostOpening) {
         return { state: 'unavailable', owner, reason: 'recovery-required' };
       }
+      const resolveLiveNanoHostOpening = () => {
+        const opening = client.openings.get(nanoHostOpening.databaseKey);
+        if (
+          !opening?.acknowledged ||
+          opening.retirement ||
+          opening.openingRequestId === undefined ||
+          (boundNanoHostIdentity !== undefined && opening.identity !== boundNanoHostIdentity)
+        ) {
+          return null;
+        }
+        const ownerRef = getOpeningRef(nanoHostOpening.databaseKey);
+        if (!ownerRef) return null;
+        return { opening, ownerRef };
+      };
       const publicationBarrier = input.publicationBarrier;
       const submitTargetClose: AdmittedNanoHostOwnerV2['submitTargetClose'] = async (
         closeRawInput
@@ -1653,13 +1668,8 @@ export function bindCoreWriteC1ClientRuntime<
                   },
           });
         }
-        const opening = client.openings.get(nanoHostOpening.databaseKey);
-        const openingRequestId = opening?.openingRequestId;
-        if (
-          !opening?.acknowledged ||
-          openingRequestId === undefined ||
-          opening.openingGeneration !== nanoHostOpening.openingGeneration
-        ) {
+        const liveInitial = resolveLiveNanoHostOpening();
+        if (!liveInitial) {
           return buildCoreWriteFailureResult({
             originalKey: frozenOriginalKey,
             ack: null,
@@ -1673,6 +1683,8 @@ export function bindCoreWriteC1ClientRuntime<
             },
           });
         }
+        const opening = liveInitial.opening;
+        const openingRequestId = opening.openingRequestId!;
         const closeToken = publicationBarrier.beginPublication(
           frozenTargetId,
           frozenCloseIdentity.originalOccurrenceKey,
@@ -1690,7 +1702,7 @@ export function bindCoreWriteC1ClientRuntime<
             {
               commandClass: 'read',
               databaseKey: nanoHostOpening.databaseKey,
-              expectedOpeningGeneration: nanoHostOpening.openingGeneration as OpeningGeneration,
+              expectedOpeningGeneration: opening.openingGeneration as OpeningGeneration,
               queryName: 'nanohost.prepare-runtime-target-transition',
               params: {
                 input: closeInput,
@@ -1736,16 +1748,14 @@ export function bindCoreWriteC1ClientRuntime<
               if (timer) clearTimeout(timer);
             });
           }
-          const currentOpening = client.openings.get(nanoHostOpening.databaseKey);
+          const liveAfterPrep = resolveLiveNanoHostOpening();
+          const activeOwnerRef = liveAfterPrep?.ownerRef ?? liveInitial.ownerRef;
+          const activeOpeningRequestId =
+            liveAfterPrep?.opening.openingRequestId ?? openingRequestId;
           const closePayload: CoreWriteOperationCommand<'nanohost-owner'> = {
             operation: 'nanohost-owner',
             database: nanoHostOpening.databaseKey,
-            openingRequestId:
-              currentOpening !== undefined &&
-              currentOpening.openingGeneration === nanoHostOpening.openingGeneration &&
-              currentOpening.openingRequestId !== undefined
-                ? currentOpening.openingRequestId
-                : openingRequestId,
+            openingRequestId: activeOpeningRequestId,
             mutation: {
               kind: 'runtime-target',
               input: prepared.value,
@@ -1755,7 +1765,7 @@ export function bindCoreWriteC1ClientRuntime<
             family: 'runtime-target',
             operation: 'nanohost-owner',
             commandId: allocateCommandId(),
-            owner: nanoHostOpening,
+            owner: activeOwnerRef,
             originalKey: frozenOriginalKey,
             expectedTenure: frozenExpectedTenure,
             deadline: frozenDeadline,
@@ -1798,11 +1808,13 @@ export function bindCoreWriteC1ClientRuntime<
           signal?: AbortSignal
         ) => {
           params = freezeEntry(params);
+          const liveSnapshotOpening = resolveLiveNanoHostOpening();
           return client.reader.readSnapshot(
             {
               commandClass: 'read',
               databaseKey: nanoHostOpening.databaseKey,
-              expectedOpeningGeneration: nanoHostOpening.openingGeneration as OpeningGeneration,
+              expectedOpeningGeneration: (liveSnapshotOpening?.opening.openingGeneration ??
+                nanoHostOpening.openingGeneration) as OpeningGeneration,
               queryName,
               params,
               deadline,

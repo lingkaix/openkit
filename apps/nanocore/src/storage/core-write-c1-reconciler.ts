@@ -84,6 +84,12 @@ function ackIdentityKey(ack: CommandFinalAck): string {
   return `${ack.hostIncarnation}\0${ack.commandId}\0${ack.operation}\0${ack.originalKey.kind}\0${ack.originalKey.scope}\0${ack.originalKey.key}`;
 }
 
+function postedIncarnationKey(databaseKey: string, originalKey: CoreWriteOriginalKey): string {
+  return JSON.stringify([databaseKey, originalKey.kind, originalKey.scope, originalKey.key]);
+}
+
+const MAX_POSTED_INCARNATION_KEYS = 10_000;
+
 /**
  * Main-side W8 lost-ACK reconciler (A-P4, A-P5, Static Rule 6).
  * - Isolates hosts immediately on lost reply or live-worker timeout (stopping conflicting posts).
@@ -94,13 +100,29 @@ function ackIdentityKey(ack: CommandFinalAck): string {
 export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
   private readonly isolatedHosts = new Map<number, IsolatedHostRecord>();
   private readonly reattachFailedHosts = new Set<number>();
-  private readonly exitedIncarnationsByHost = new Map<number, string>();
+  private readonly postedIncarnationByKey = new Map<string, string>();
   private readonly settledLateAcks = new Set<string>();
   private readonly settledLateAckCells = new WeakSet<object>();
   private productReadbackExecutor: ProductReadbackRouteExecutor | undefined;
 
   constructor(private readonly hooks: C1HostReconciliationHooks) {
     this.productReadbackExecutor = hooks.executeProductReadback;
+  }
+
+  /** Records which exact writer incarnation received a posted command's original key (WA4/DA19/A12). */
+  recordPostedIncarnation(
+    databaseKey: string,
+    originalKey: CoreWriteOriginalKey,
+    hostIncarnation: string
+  ): void {
+    const key = postedIncarnationKey(databaseKey, originalKey);
+    if (this.postedIncarnationByKey.has(key)) {
+      this.postedIncarnationByKey.delete(key);
+    } else if (this.postedIncarnationByKey.size >= MAX_POSTED_INCARNATION_KEYS) {
+      const oldest = this.postedIncarnationByKey.keys().next().value;
+      if (oldest !== undefined) this.postedIncarnationByKey.delete(oldest);
+    }
+    this.postedIncarnationByKey.set(key, hostIncarnation);
   }
 
   /** Wires or replaces the product readback router (off-Main read worker). */
@@ -157,7 +179,6 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     if (!this.hooks.isHostExited(previousHostIncarnation)) {
       throw new Error('Cannot reattach host before observing real worker exit (W8).');
     }
-    this.exitedIncarnationsByHost.set(hostIndex, previousHostIncarnation);
     this.isolatedHosts.delete(hostIndex);
     this.reattachFailedHosts.delete(hostIndex);
   }
@@ -207,12 +228,16 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     const liveInFlight =
       hostIndex !== undefined &&
       this.hooks.hasLiveInFlight?.(hostIndex, input.databaseKey, input.originalKey) === true;
-    const workerRealExitObserved =
-      hostIndex === undefined
-        ? false
+    const postedIncarnation = this.postedIncarnationByKey.get(
+      postedIncarnationKey(input.databaseKey, input.originalKey)
+    );
+    const workerRealExitObserved = liveInFlight
+      ? false
+      : postedIncarnation !== undefined
+        ? this.hooks.isHostExited(postedIncarnation)
         : isolated !== undefined
           ? this.hooks.isHostExited(isolated.hostIncarnation)
-          : !liveInFlight && this.exitedIncarnationsByHost.has(hostIndex);
+          : false;
     if (!this.productReadbackExecutor) {
       return {
         kind: 'still-unknown',
@@ -257,7 +282,7 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
   clear(): void {
     this.isolatedHosts.clear();
     this.reattachFailedHosts.clear();
-    this.exitedIncarnationsByHost.clear();
+    this.postedIncarnationByKey.clear();
     this.settledLateAcks.clear();
   }
 }

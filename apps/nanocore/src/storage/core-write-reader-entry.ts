@@ -111,13 +111,3 @@ export interface CoreWriteReaderEntry {
 
   shutdown(): Promise<void>;
 }
-
-/** Factory stub for the single bounded off-Main reader entry (implemented in F1/F2). */
-export function createCoreWriteReaderEntry(): CoreWriteReaderEntry {
-  throw new Error('not built');
-}
-
-/** Factory stub for the immutable backup pause ticket controller (implemented in F1). */
-export function createCoreWriteBackupTicketController(): CoreWriteBackupTicketController {
-  throw new Error('not built');
-}

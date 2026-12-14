@@ -1616,6 +1616,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   private readonly nanoHostResultPorts = new WeakMap<WriterHost, MessagePort>();
   private readonly armedWorkerSeamMessages = new Map<string, CoreWriteTestSeamControlMessage>();
   private readonly readWorkerClient = new CoreWriteC1ReadWorkerClient();
+  private readonly clientIncarnationId = randomUUID().slice(0, 12);
   private nextId = 0;
   private readonly backing = new Map<string | undefined, DatabaseBacking>();
   private stopping = false;
@@ -12248,7 +12249,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           : {
               kind: 'receipt',
               scope: database ?? 'control-store',
-              key: `${posted.operation}:${id}`,
+              key: `${posted.operation}:${this.clientIncarnationId}:${id}`,
             });
       const result = new Promise<Success>((resolve, reject) => {
         if (fundsProgress) {
@@ -12726,6 +12727,13 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         throw new ControlStoreWorkerError('unavailable', 'not-committed');
       }
       targetPort.postMessage(wireMessage, [...transferList]);
+      if ('database' in entry.command && typeof entry.command.database === 'string') {
+        this.reconciler.recordPostedIncarnation(
+          entry.command.database,
+          entry.originalKey,
+          entry.hostIncarnation
+        );
+      }
     } catch {
       entry.posted = false;
       this.complete(

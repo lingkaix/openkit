@@ -411,6 +411,7 @@ import {
   CoreWriteReceiptConflictError,
   type CoreWriteReceiptOwnerKind,
   DEFAULT_CORE_WRITE_RECEIPT_RETENTION_MS,
+  extractReplayReplyFromReceipt,
   lookupDecidingReceiptInTx,
   recordDecidingReceiptInTx,
 } from './core-write-receipts.js';
@@ -5914,7 +5915,7 @@ function flush(owner: OwnedDatabase): void {
           return refusal!;
         }
         enforceHostTenureInTxHelper(owner, sqlite, request, databases, withCurrentPeerRead);
-        const receiptOwnerKind: CoreWriteReceiptOwnerKind | null = isAuditOnly
+        const receiptOwnerKind: CoreWriteReceiptOwnerKind | null = isRefusalAudit
           ? null
           : owner.serverOwner === 'nanohost'
             ? 'nanohost-native-original-owner'
@@ -5929,15 +5930,9 @@ function flush(owner: OwnedDatabase): void {
           request.input.mutation.kind === 'advance-want' &&
           request.input.mutation.advanceRequestId === undefined &&
           v101.originalKey.key === request.input.mutation.objectId;
-        const isDesiredObjectUpsertOrAllocation =
-          request.operation === 'core-journal' &&
-          request.input.kind === 'host-desired-objects' &&
-          (request.input.mutation.kind === 'upsert' ||
-            request.input.mutation.kind === 'admit-sandbox-allocation');
         if (
           receiptOwnerKind !== null &&
           !isLaterDesiredAdvanceSharingAdmissionKey &&
-          !isDesiredObjectUpsertOrAllocation &&
           !isApplySync
         ) {
           const existingReceipt = lookupDecidingReceiptInTx(
@@ -5952,6 +5947,14 @@ function flush(owner: OwnedDatabase): void {
               v101.inputDigest,
               existingReceipt.observedDigest
             );
+          }
+          if (existingReceipt.status === 'match') {
+            const replayed = extractReplayReplyFromReceipt(existingReceipt.receipt);
+            if (isControlWorkerReply(replayed)) {
+              const replayedReply = { ...replayed, id: request.id } as ControlWorkerReply;
+              structuredClone(replayedReply);
+              return replayedReply;
+            }
           }
         }
         const changesBefore =
@@ -5979,24 +5982,23 @@ function flush(owner: OwnedDatabase): void {
                 v101.originalKey,
                 v101.inputDigest
               ).status === 'absent'
-            : isDesiredObjectUpsertOrAllocation
-              ? lookupDecidingReceiptInTx(
-                  sqlite,
-                  receiptOwnerKind,
-                  v101.originalKey,
-                  v101.inputDigest
-                ).status === 'absent'
-              : true;
+            : lookupDecidingReceiptInTx(
+                sqlite,
+                receiptOwnerKind,
+                v101.originalKey,
+                v101.inputDigest
+              ).status === 'absent';
           if (shouldRecord) {
             recordDecidingReceiptInTx(sqlite, {
               ownerKind: receiptOwnerKind,
               originalKey: v101.originalKey,
               inputDigest: v101.inputDigest,
-              disposition: 'product-committed',
+              disposition: isAuditOnly ? 'audit-only-committed' : 'product-committed',
               stages: [
                 ...v101.stages,
                 { stage: sqlStage, disposition: 'committed', originalKey: v101.originalKey },
               ],
+              replayReply: result,
               observedAt: new Date().toISOString(),
               replayRetentionMs: DEFAULT_CORE_WRITE_RECEIPT_RETENTION_MS,
             });

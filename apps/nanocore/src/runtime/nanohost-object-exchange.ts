@@ -874,7 +874,12 @@ export function createNanoHostObjectExchange(
           key:
             mutation.object.want === 'run'
               ? mutation.object.id
-              : `withdraw:${mutation.object.id}:${mutation.object.want}:${exchangeCommandSeq++}`,
+              : `withdraw:${mutation.object.id}:${mutation.object.want}:${sha256Hex(
+                  canonicalJsonText({
+                    spec: mutation.object.spec,
+                    settlementMeta: mutation.settlementMeta ?? null,
+                  })
+                ).slice(0, 16)}`,
         };
       case 'admit-sandbox-allocation':
         return {
@@ -888,7 +893,9 @@ export function createNanoHostObjectExchange(
           scope: mutation.targetId,
           key:
             mutation.advanceRequestId ??
-            `advance-want:${mutation.objectId}:${mutation.want}:${exchangeCommandSeq++}`,
+            `advance-want:${mutation.objectId}:${mutation.want}:${sha256Hex(
+              canonicalJsonText(mutation.settlementMetaPatch ?? null)
+            ).slice(0, 16)}`,
         };
       case 'complete-handoff':
         return {
@@ -1439,7 +1446,9 @@ export function createNanoHostObjectExchange(
       normalizedPatch = Object.keys(cleaned).length > 0 ? cleaned : undefined;
     }
     const coreDb = requireCoreDb();
-    const advanceRequestId = `advance-want:${objectId}:${want}:${exchangeCommandSeq++}`;
+    const advanceRequestId = `advance-want:${objectId}:${want}:${sha256Hex(
+      canonicalJsonText(normalizedPatch ?? null)
+    ).slice(0, 16)}`;
     try {
       const result = await mutateHostDesiredObjects(
         coreDb,

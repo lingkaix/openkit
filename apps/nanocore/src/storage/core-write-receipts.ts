@@ -86,6 +86,7 @@ export interface RecordDecidingReceiptInput {
   readonly revision?: number | null | undefined;
   readonly stages: readonly StageCommitOutcome[];
   readonly responseJson?: string | null | undefined;
+  readonly replayReply?: unknown;
   readonly observedAt: string;
   readonly replayRetentionMs: number;
 }
@@ -136,6 +137,69 @@ interface StoredReceiptMeta {
   readonly revision?: number | null | undefined;
   readonly stages?: readonly StageCommitOutcome[] | undefined;
   readonly expiresAt?: string | undefined;
+  readonly replayReply?: unknown;
+}
+
+const REPLAY_BIGINT_TAG = '__coreWriteBigInt' as const;
+
+function encodeJsonSafeReplayValue(
+  value: unknown,
+  depth = 0
+): { ok: true; value: unknown } | { ok: false } {
+  if (depth > 24) return { ok: false };
+  if (value === null || value === undefined) return { ok: true, value };
+  const kind = typeof value;
+  if (kind === 'string' || kind === 'number' || kind === 'boolean') return { ok: true, value };
+  if (kind === 'bigint')
+    return { ok: true, value: { [REPLAY_BIGINT_TAG]: (value as bigint).toString() } };
+  if (kind !== 'object') return { ok: false };
+  if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return { ok: false };
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (const item of value) {
+      const encoded = encodeJsonSafeReplayValue(item, depth + 1);
+      if (!encoded.ok) return { ok: false };
+      out.push(encoded.value);
+    }
+    return { ok: true, value: out };
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return { ok: false };
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (k === REPLAY_BIGINT_TAG) return { ok: false };
+    const encoded = encodeJsonSafeReplayValue(v, depth + 1);
+    if (!encoded.ok) return { ok: false };
+    out[k] = encoded.value;
+  }
+  return { ok: true, value: out };
+}
+
+function decodeJsonSafeReplayValue(value: unknown, depth = 0): unknown {
+  if (depth > 24 || value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => decodeJsonSafeReplayValue(item, depth + 1));
+  }
+  const rec = value as Record<string, unknown>;
+  const keys = Object.keys(rec);
+  if (
+    keys.length === 1 &&
+    keys[0] === REPLAY_BIGINT_TAG &&
+    typeof rec[REPLAY_BIGINT_TAG] === 'string'
+  ) {
+    return BigInt(rec[REPLAY_BIGINT_TAG]);
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    out[k] = decodeJsonSafeReplayValue(v, depth + 1);
+  }
+  return out;
+}
+
+/** Extracts a persisted exact-replay worker reply from a deciding receipt, if present (WA4/DA10). */
+export function extractReplayReplyFromReceipt(receipt: CoreWriteReceiptRecord): unknown {
+  const meta = parseReceiptMeta(receipt.responseJson);
+  return meta.replayReply === undefined ? undefined : decodeJsonSafeReplayValue(meta.replayReply);
 }
 
 function hasReceiptOwnerTable(sqlite: Database.Database, tableName: string): boolean {
@@ -319,15 +383,30 @@ export function recordDecidingReceiptInTx(
 
   const requestKey = formatCoreWriteReceiptKey(input.originalKey);
   const expiresAt = computeExpiresAtIso(input.observedAt, input.replayRetentionMs);
-  const responseJson =
-    input.responseJson ??
-    JSON.stringify({
-      originalKey: input.originalKey,
-      disposition: input.disposition,
-      revision: input.revision ?? null,
-      stages: input.stages,
-      expiresAt,
-    });
+  let serializedMeta = input.responseJson ?? null;
+  if (serializedMeta === null) {
+    const encodedReply =
+      input.replayReply !== undefined
+        ? encodeJsonSafeReplayValue(input.replayReply)
+        : { ok: false as const };
+    let includeReplayReply = encodedReply.ok;
+    const buildMetaJson = (withReply: boolean) =>
+      JSON.stringify({
+        originalKey: input.originalKey,
+        disposition: input.disposition,
+        revision: input.revision ?? null,
+        stages: input.stages,
+        expiresAt,
+        ...(withReply && encodedReply.ok ? { replayReply: encodedReply.value } : {}),
+      });
+    let candidate = buildMetaJson(includeReplayReply);
+    if (includeReplayReply && candidate.length > 65_536) {
+      includeReplayReply = false;
+      candidate = buildMetaJson(false);
+    }
+    serializedMeta = candidate;
+  }
+  const responseJson = serializedMeta;
 
   if (input.ownerKind === 'nanohost-native-original-owner') {
     if (hasReceiptOwnerTable(sqlite, 'lifecycle_original_commits')) {
