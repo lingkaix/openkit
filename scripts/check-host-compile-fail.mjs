@@ -13,6 +13,7 @@ const tmp = mkdtempSync(join(tmpdir(), 'host-caller-'));
 const cwd = join(tmp, 'apps/nanohost');
 const worker = 'src/workers/host_caller.rs';
 const sibling = 'src/host_caller.rs';
+const sandbox = 'src/workers/sandbox_worker.rs';
 
 function check(caller, test, source, errors) {
   writeFileSync(join(cwd, caller), source);
@@ -50,7 +51,17 @@ function check(caller, test, source, errors) {
 }
 
 function probe(file, test, caller) {
-  const source = readFileSync(join(app, 'compile-fail', file), 'utf8');
+  let source = readFileSync(join(app, 'compile-fail', file), 'utf8');
+  if (caller === sandbox) {
+    // Check the receiver selected by dispatch even if its type is renamed.
+    const original = readFileSync(join(app, caller), 'utf8');
+    const entries = [
+      ...original.matchAll(/\bpub\s+async\s+fn\s+run_stop_attempt\s*\([^{};]*\)\s*->\s*\w+\s*\{/g),
+    ];
+    if (entries.length !== 1) throw new Error('expected one Sandbox Stop entry');
+    const start = entries[0].index + entries[0][0].length;
+    source = `${original.slice(0, start)}\n${source}\n${original.slice(start)}`;
+  }
   const errors = new Map();
   const ids = new Set();
   const legal = source
@@ -101,14 +112,14 @@ try {
     ['caller.rs', false, sibling],
     ['fixture.rs', true, sibling],
   ];
-  if (!base) cases.push(['worker.rs', false, worker]);
+  if (!base) cases.push(['worker.rs', false, worker], ['stop.rs', false, sandbox]);
   for (const [file, test, caller] of cases) {
     try {
       probe(file, test, caller);
     } catch (error) {
       failures.push(new Error(file, { cause: error }));
     } finally {
-      writeFileSync(join(cwd, caller), '');
+      writeFileSync(join(cwd, caller), caller === sandbox ? readFileSync(join(app, caller)) : '');
     }
   }
   if (failures.length) throw new AggregateError(failures, 'Host caller checks failed');
