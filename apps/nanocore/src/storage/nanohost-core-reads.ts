@@ -10,7 +10,6 @@ import {
 } from '../auth/nanohost-transport-token-store.js';
 import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
 import { isRc2SandboxIngressSealed } from '../runtime/nanohost-harness-records.js';
-import { readPriorEpochQualification } from '../runtime/nanohost-prior-epoch.js';
 import {
   getNanoHostRuntimeTarget,
   requireStoredNanoHostPhysicalEpoch,
@@ -19,7 +18,6 @@ import {
   getWorkerBackendSession,
   getWorkerBackendSessionByPackage,
   readNanoHostCreatorForSession,
-  readNanoHostOriginalPlacement,
 } from '../runtime/worker-backend-session-records.js';
 import { getWorkerControlAcceptedFinalStatus } from '../runtime/worker-control-final-receipt.js';
 import {
@@ -53,7 +51,7 @@ import {
   readNanoHostDesiredObject,
   readNanoHostDesiredSet,
 } from './nanohost-desired-objects-native.js';
-import { readNanoHostPhysicalEpochHistory, readTarget } from './nanohost-epoch-invalidation.js';
+import { readTarget } from './nanohost-epoch-invalidation.js';
 import {
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
@@ -505,21 +503,21 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
           if (!session) {
             return absent() as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
           }
-          const originalPlacement = session.originalPlacement
-            ? readNanoHostOriginalPlacement({ sqlite }, session.originalPlacement.placementRef)
-            : null;
+          const target = getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId);
           const creator = readNanoHostCreatorForSession({ sqlite }, session);
           return valueResult({
-            originalPlacement: originalPlacement
-              ? {
-                  deploymentId: originalPlacement.deploymentId,
-                  runtimeTargetId: originalPlacement.runtimeTargetId,
-                  physicalEpoch: originalPlacement.originPhysicalEpoch,
-                  connectionGeneration: originalPlacement.connectionGeneration,
-                  sandboxBindingRef: originalPlacement.sandboxBindingRef,
-                  incarnationId: originalPlacement.incarnationId,
-                }
-              : null,
+            originalPlacement:
+              session.originalPlacement && target
+                ? {
+                    workspaceId: session.workspaceId,
+                    threadId: session.threadId,
+                    launchId: session.launchId,
+                    runtimeTargetId: session.runtimeTargetId,
+                    identityId: target.identityId,
+                    deploymentId: session.deploymentId,
+                    physicalEpoch: session.originPhysicalEpoch,
+                  }
+                : null,
             creatorUserId: creator?.attemptId ?? null,
           }) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
         }
@@ -566,7 +564,10 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
             const list = single && single.workspaceId === params.workspaceId ? [single] : [];
             return valueResult(list) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
           }
-          const list = listWorkerStorageBindings({ sqlite }, { workspaceId: params.workspaceId });
+          const list = listWorkerStorageBindings(
+            { sqlite },
+            { workspaceId: params.workspaceId, authorizeContributor: () => true }
+          );
           return valueResult(list) as AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>;
         }
 
@@ -666,34 +667,9 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
               invalidation = readNanoHostEpochInvalidation(sqlite, parsedFence.intent.requestId);
             }
           }
-          let priorEpoch = null;
-          if (targetRow && params.physicalEpoch && targetRow.physicalEpoch) {
-            const history = readNanoHostPhysicalEpochHistory(sqlite, {
-              deploymentId: targetRow.deploymentId,
-              runtimeTargetId: targetRow.targetId,
-              physicalEpoch: params.physicalEpoch,
-            });
-            if (history?.fencedByEpoch) {
-              const fakeCreator = {
-                originPhysicalEpoch: params.physicalEpoch,
-                runtimeTargetId: targetRow.targetId,
-                deploymentId: targetRow.deploymentId,
-              } as Parameters<typeof readPriorEpochQualification>[1];
-              priorEpoch = readPriorEpochQualification(
-                {
-                  readTarget: () => getNanoHostRuntimeTarget({ sqlite }, targetRow.targetId),
-                  readHistory: (placement) => readNanoHostPhysicalEpochHistory(sqlite, placement),
-                },
-                fakeCreator,
-                {
-                  targetId: targetRow.targetId,
-                  deploymentId: targetRow.deploymentId,
-                  physicalEpoch: targetRow.physicalEpoch,
-                  connectionGeneration: targetRow.generation,
-                }
-              );
-            }
-          }
+          // PriorEpochQualification requires cross-checking Core's applied Vault epoch fence;
+          // a single-file Native snapshot does not fabricate Core fence proof.
+          const priorEpoch = null;
           return valueResult({
             pendingRetirement,
             invalidation,
@@ -720,17 +696,28 @@ export function executeBoundedSnapshotRead<QueryName extends CoreWriteReadQueryN
           const hasActiveResident = residentRow !== undefined;
           let verifiedCaptures: readonly VerifiedWorkspaceCapture[] = [];
           if (params.attemptId && opening.dataRoot) {
-            const gate = executeCaptureGateOnSqlite(
-              sqlite,
-              opening.dataRoot,
-              { attemptId: params.attemptId },
-              og,
-              rg
-            );
-            if (gate.state === 'value') {
-              verifiedCaptures = gate.value;
-            } else if (gate.state === 'failed-verification') {
-              return gate;
+            const anchor = getWorkerBackendSession({ sqlite }, params.attemptId);
+            if (anchor) {
+              const reader = openControlStoreProductReadHandle(
+                workspaceDbPath(opening.dataRoot, anchor.workspaceId),
+                { kind: 'workspace', workspaceId: anchor.workspaceId }
+              );
+              try {
+                verifiedCaptures = verifyWorkspaceCaptureAtGateInDb(
+                  bindWorkspaceSqlite(reader.sqlite, opening.dataRoot, anchor.workspaceId),
+                  anchor
+                );
+              } catch (error) {
+                return {
+                  state: 'failed-verification',
+                  reason:
+                    error instanceof Error
+                      ? error.message
+                      : 'Workspace capture verification failed.',
+                };
+              } finally {
+                reader.sqlite.close();
+              }
             }
           }
           return valueResult({
@@ -982,6 +969,8 @@ export function executeProductReadback(
           }
           return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
         }
+        default:
+          return { kind: 'still-unknown', originalKey, reason: 'incomplete-history' };
       }
     } finally {
       if (sqlite.inTransaction) {

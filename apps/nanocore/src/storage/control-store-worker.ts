@@ -1113,6 +1113,21 @@ function readHost0CurrentReadyFactsInTx(
   );
 }
 
+function invokeHostTenurePredicate<Family extends keyof HostTenurePredicateRegistry>(
+  registry: HostTenurePredicateRegistry,
+  family: Family,
+  expected: HostTenureBinding | null,
+  current: CurrentHostReadyFacts | null
+) {
+  const predicate = registry[family];
+  return predicate({
+    family,
+    discipline: HOST_AUTHORITY_OPERATION_DISCIPLINE[family],
+    expected,
+    current,
+  });
+}
+
 /**
  * Invokes C2b's imported `HOST_TENURE_PREDICATE_REGISTRY` synchronously inside the transaction (W5, D1-W5, A11).
  * Fails closed if a `current-ready-and-connection` operation arrives without an expected tenure binding.
@@ -1138,12 +1153,12 @@ function enforceHostTenureInTx(
     return;
   }
   const current = readHost0CurrentReadyFactsInTx(owner, sqlite, expected?.targetId);
-  const verdict = importedHostTenurePredicateRegistry[family]({
+  const verdict = invokeHostTenurePredicate(
+    importedHostTenurePredicateRegistry,
     family,
-    discipline,
     expected,
-    current,
-  });
+    current
+  );
   if (!verdict.ok) {
     throw new HostTenureCheckRefusalError(verdict.code, verdict.reason);
   }
@@ -1215,7 +1230,8 @@ function buildCandidateClassifiedOutcome(input: {
       productWritten: false,
       auditWritten,
       domainCode: domain.code,
-      message: domain.message,
+      message:
+        'message' in domain && typeof domain.message === 'string' ? domain.message : domain.code,
     };
   }
   if (
