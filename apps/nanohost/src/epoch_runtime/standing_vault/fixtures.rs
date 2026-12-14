@@ -14,7 +14,7 @@ pub(super) fn register_live_vault(vault: &StandingResourceVault) {
 }
 
 impl StandingResourceVault {
-    pub(in crate::epoch_runtime) fn spawn_live_vault_hold(
+    pub fn spawn_live_vault_hold(
         max_hold: Duration,
     ) -> (
         Arc<AtomicBool>,
