@@ -4193,27 +4193,26 @@ export function reserveCoreIdleCleanupInDb(
   // Native mutation committed before the decision refuses withdrawal without adding any receipt obligation (X8, W11).
   // `native` holds a deferred WAL snapshot from before `beforeWithdrawDecision`; open a short query-only
   // handle on the same Native file to observe any competing Native commit that landed before the decision.
-  if (native.name && native.name !== ':memory:') {
-    const stillValid = desiredBridge.verifyFreshNativeIdleResident({
-      db,
-      nativePath: native.name,
-      hooks,
-      backendId: input.backendId,
-      packageScope: { scope: input.package, snapshotId: input.package.snapshotId },
-      sandboxBindingRef: input.sandboxBindingRef,
-      targetId: target.targetId,
-      originPhysicalEpoch: input.originPhysicalEpoch,
-      sandboxId,
-      cleanup,
-      mountedWithdrawal,
-      hasOriginalPlacement: Boolean(anchor.originalPlacement),
-      refusal: Boolean(refusal),
-      attemptId: attempt.attemptId,
-      warmClose,
-    });
-    if (!stillValid) {
-      throw new CoreJournalRefusal('Core idle cleanup resident is stale or has live work.');
-    }
+  // Fails closed if a fresh read-only handle cannot be opened (21:11Z SUP-ANSWER).
+  const stillValid = desiredBridge.verifyFreshNativeIdleResident({
+    db,
+    nativePath: native.name,
+    hooks,
+    backendId: input.backendId,
+    packageScope: { scope: input.package, snapshotId: input.package.snapshotId },
+    sandboxBindingRef: input.sandboxBindingRef,
+    targetId: target.targetId,
+    originPhysicalEpoch: input.originPhysicalEpoch,
+    sandboxId,
+    cleanup,
+    mountedWithdrawal,
+    hasOriginalPlacement: Boolean(anchor.originalPlacement),
+    refusal: Boolean(refusal),
+    attemptId: attempt.attemptId,
+    warmClose,
+  });
+  if (!stillValid) {
+    throw new CoreJournalRefusal('Core idle cleanup resident is stale or has live work.');
   }
 
   if (cleanup) {

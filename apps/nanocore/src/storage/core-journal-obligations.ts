@@ -323,44 +323,48 @@ export function verifyFreshNativeIdleResident(params: {
   readonly attemptId: string;
   readonly warmClose: string | null;
 }): boolean {
-  return params.hooks.withFreshReadOnlyNative(params.nativePath, (freshNative) => {
-    const freshNanoHost = { sqlite: freshNative };
-    const freshResident = drizzle(freshNative).get<{ id: string; drain: string }>(sql`
-      SELECT sandbox_runtime_id AS id, drain_state AS drain FROM sandbox_runtime_records
-      WHERE sandbox_binding_ref = ${params.sandboxBindingRef}
-        AND runtime_target_id = ${params.targetId}
-        AND origin_physical_epoch = ${params.originPhysicalEpoch}
-        AND sandbox_runtime_id = ${params.sandboxId}
-    `);
-    if (
-      !freshResident ||
-      (params.cleanup && freshResident.drain !== 'draining') ||
-      (params.mountedWithdrawal &&
-        (!params.hasOriginalPlacement || freshResident.drain !== 'accepting')) ||
-      nonClosedSandboxAttempts(
-        params.db,
-        params.backendId,
-        params.packageScope,
-        params.targetId,
-        params.originPhysicalEpoch,
-        freshResident.id,
-        freshNanoHost
-      ).some((active) => !params.refusal || active.attemptId !== params.attemptId) ||
-      (!params.refusal &&
-        drizzle(
-          freshNative
-        ).get(sql`SELECT 1 FROM harness_instance_records h WHERE h.sandbox_runtime_id = ${freshResident.id}
-          AND (h.schema_version <> 1 OR h.active_turn_count <> 0
-            OR (h.harness_instance_id IS NOT ${params.warmClose} AND h.operation_state NOT IN ('idle', 'settled'))
-            OR EXISTS (SELECT 1 FROM harness_residency b
-              WHERE b.harness_instance_id = h.harness_instance_id
-              AND (b.schema_version <> 1 OR b.occupied_turn_id IS NOT NULL
-                OR b.occupied_attempt_id IS NOT NULL))) LIMIT 1`))
-    ) {
-      return false;
-    }
-    return true;
-  });
+  try {
+    return params.hooks.withFreshReadOnlyNative(params.nativePath, (freshNative) => {
+      const freshNanoHost = { sqlite: freshNative };
+      const freshResident = drizzle(freshNative).get<{ id: string; drain: string }>(sql`
+        SELECT sandbox_runtime_id AS id, drain_state AS drain FROM sandbox_runtime_records
+        WHERE sandbox_binding_ref = ${params.sandboxBindingRef}
+          AND runtime_target_id = ${params.targetId}
+          AND origin_physical_epoch = ${params.originPhysicalEpoch}
+          AND sandbox_runtime_id = ${params.sandboxId}
+      `);
+      if (
+        !freshResident ||
+        (params.cleanup && freshResident.drain !== 'draining') ||
+        (params.mountedWithdrawal &&
+          (!params.hasOriginalPlacement || freshResident.drain !== 'accepting')) ||
+        nonClosedSandboxAttempts(
+          params.db,
+          params.backendId,
+          params.packageScope,
+          params.targetId,
+          params.originPhysicalEpoch,
+          freshResident.id,
+          freshNanoHost
+        ).some((active) => !params.refusal || active.attemptId !== params.attemptId) ||
+        (!params.refusal &&
+          drizzle(
+            freshNative
+          ).get(sql`SELECT 1 FROM harness_instance_records h WHERE h.sandbox_runtime_id = ${freshResident.id}
+            AND (h.schema_version <> 1 OR h.active_turn_count <> 0
+              OR (h.harness_instance_id IS NOT ${params.warmClose} AND h.operation_state NOT IN ('idle', 'settled'))
+              OR EXISTS (SELECT 1 FROM harness_residency b
+                WHERE b.harness_instance_id = h.harness_instance_id
+                AND (b.schema_version <> 1 OR b.occupied_turn_id IS NOT NULL
+                  OR b.occupied_attempt_id IS NOT NULL))) LIMIT 1`))
+      ) {
+        return false;
+      }
+      return true;
+    });
+  } catch {
+    return false;
+  }
 }
 
 export function settleIdleDeleteWithDecision(
