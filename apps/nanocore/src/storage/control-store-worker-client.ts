@@ -780,6 +780,7 @@ interface WriterHost {
     { readonly exited: ReturnType<typeof Promise.withResolvers<void>>; terminated: boolean }
   >;
   terminated: boolean;
+  supervisionTimer?: ReturnType<typeof setTimeout> | undefined;
   /** In-flight automatic post-exit host reattach + opening restore promise, if active (W8). */
   reattachPromise?: Promise<boolean> | undefined;
 }
@@ -1219,6 +1220,8 @@ export interface CoreWriteCallOptions {
   readonly stagePlan?: MultiStageDecisionPlan | null | undefined;
   readonly stagePermit?: CoreWriteStagePermit | undefined;
   readonly frozenCommand?: FrozenCoreWriteCommand | undefined;
+  /** Internal settlement callback receiving the worker's verified CommandFinalAck directly (WA2). */
+  readonly onFinalAck?: ((ack: CommandFinalAck) => void) | undefined;
   /** Internal flag allowing host-reopen during automatic post-exit reattach while host stays isolated to callers. */
   readonly internalReattachOpen?: boolean | undefined;
 }
@@ -1271,6 +1274,9 @@ interface Pending {
   deadlineTimer?: ReturnType<typeof setTimeout> | undefined;
   /** True when caller settled early on revoke/deadline while physical slot remains held until ACK or real worker exit. */
   callerSettledEarly?: boolean | undefined;
+  /** True when posted as a CoreWriteWireCommandEnvelope requiring a verified worker CommandFinalAck (WA2/DA07). */
+  postedAsEnvelope?: boolean | undefined;
+  readonly onFinalAck?: ((ack: CommandFinalAck) => void) | undefined;
   readonly internalReattachOpen?: boolean | undefined;
   readonly resolve: (reply: Success) => void;
   readonly reject: (
@@ -1610,8 +1616,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   private readonly nanoHostResultPorts = new WeakMap<WriterHost, MessagePort>();
   private readonly armedWorkerSeamMessages = new Map<string, CoreWriteTestSeamControlMessage>();
   private readonly readWorkerClient = new CoreWriteC1ReadWorkerClient();
-  /** Exact verified worker final ACK attached per resolved reply object (Class 2: A2, A14). */
-  private readonly replyAckByValue = new WeakMap<object, CommandFinalAck>();
   private nextId = 0;
   private readonly backing = new Map<string | undefined, DatabaseBacking>();
   private stopping = false;
@@ -7448,10 +7452,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
   ): Promise<ControlVaultResultMap[K]> {
     beforeSubmitOrOptions = freezeEntry(beforeSubmitOrOptions);
     record = freezeEntry(record);
-    const beforeSubmit =
-      typeof beforeSubmitOrOptions === 'function'
-        ? beforeSubmitOrOptions
-        : beforeSubmitOrOptions?.beforeSubmit;
+    // WA1/DA21: caller-supplied beforeSubmit callbacks are never invoked after entry freeze.
     const rawOptions =
       typeof beforeSubmitOrOptions === 'function' ? undefined : beforeSubmitOrOptions;
     // Class 1 / A17 / A-P1: Copy and freeze all caller options, metadata, and record synchronously BEFORE the first await.
@@ -7515,9 +7516,6 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
           options
         );
         if (!db.sqlite.open) throw new ControlStoreWorkerError('precondition', 'not-committed');
-        const admission = beforeSubmit?.();
-        if (admission) await admission;
-        if (!db.sqlite.open) throw new ControlStoreWorkerError('precondition', 'not-committed');
         try {
           let peerScope = vaultNanoHostPeerScope(input);
           if (!peerScope && db.scope === 'core' && input.kind === 'receipt-create') {
@@ -7537,6 +7535,20 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 ])
               : null);
           const ownerRef = this.getOpeningRef(database);
+          if (options?.frozenCommand) {
+            const frozenPayload = projectFrozenCommandPayloadCopy(options.frozenCommand) as {
+              readonly operation?: unknown;
+              readonly database?: unknown;
+              readonly input?: unknown;
+            };
+            if (
+              frozenPayload.operation !== 'vault' ||
+              frozenPayload.database !== database ||
+              !isDeepStrictEqual(frozenPayload.input, input)
+            ) {
+              throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+            }
+          }
           const frozenCommand =
             options?.frozenCommand ??
             (options && ownerRef
@@ -7768,6 +7780,20 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
                 ])
               : null);
           const ownerRef = this.getOpeningRef(database);
+          if (options?.frozenCommand) {
+            const frozenPayload = projectFrozenCommandPayloadCopy(options.frozenCommand) as {
+              readonly operation?: unknown;
+              readonly database?: unknown;
+              readonly input?: unknown;
+            };
+            if (
+              frozenPayload.operation !== 'app-kernel' ||
+              frozenPayload.database !== database ||
+              !isDeepStrictEqual(frozenPayload.input, wire)
+            ) {
+              throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+            }
+          }
           const frozenCommand =
             options?.frozenCommand ??
             (options && ownerRef
@@ -9893,6 +9919,20 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       if ((input.kind === 'image-result' || input.kind === 'idle-intent') && !nativeRead)
         throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
       const ownerRef = this.getOpeningRef(database);
+      if (options?.frozenCommand) {
+        const frozenPayload = projectFrozenCommandPayloadCopy(options.frozenCommand) as {
+          readonly operation?: unknown;
+          readonly database?: unknown;
+          readonly input?: unknown;
+        };
+        if (
+          frozenPayload.operation !== 'core-journal' ||
+          frozenPayload.database !== database ||
+          !isDeepStrictEqual(frozenPayload.input, input)
+        ) {
+          throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+        }
+      }
       const frozenCommand =
         options?.frozenCommand ??
         (options && ownerRef
@@ -12256,6 +12296,7 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             ? { expectedTenure: callOptions.expectedTenure }
             : {}),
           ...(callOptions?.frozenCommand ? { frozenCommand: callOptions.frozenCommand } : {}),
+          ...(callOptions?.onFinalAck ? { onFinalAck: callOptions.onFinalAck } : {}),
           ...(callOptions?.internalReattachOpen ? { internalReattachOpen: true } : {}),
           resolve,
           reject,
@@ -12319,9 +12360,30 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             );
             return;
           }
-          // Already DECIDING or earlier stage committed: end public wait as unknown and isolate host on budget expiry (D1-W8).
+          // Already DECIDING or earlier stage committed: end public wait as unknown and supervise hung host (D1-W8, WA2/DA09).
           if (reason === 'expired') {
             this.reconciler.isolateHost(entry.host.index, 'deadline-expired-after-deciding');
+            if (!entry.host.supervisionTimer && !entry.host.failed && !entry.host.terminated) {
+              const targetHost = entry.host;
+              const targetIncarnation = entry.hostIncarnation;
+              targetHost.supervisionTimer = setTimeout(() => {
+                targetHost.supervisionTimer = undefined;
+                if (
+                  targetHost.incarnation !== targetIncarnation ||
+                  targetHost.failed ||
+                  targetHost.terminated
+                ) {
+                  return;
+                }
+                const stillWaitingOnHost = [...this.pending.values()].some(
+                  (other) => other.host === targetHost && other.callerSettledEarly
+                );
+                if (stillWaitingOnHost) {
+                  this.fail(targetHost);
+                }
+              }, 1000);
+              targetHost.supervisionTimer.unref?.();
+            }
           }
           entry.reject(new ControlStoreWorkerError('unavailable', 'unknown'));
         };
@@ -12583,7 +12645,9 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         version: number;
         id: number;
       };
-      const innerCommand = innerCommandWithoutHeader as ControlWorkerCommand;
+      const innerCommand = entry.frozenCommand
+        ? (projectFrozenCommandPayloadCopy(entry.frozenCommand) as ControlWorkerCommand)
+        : (innerCommandWithoutHeader as ControlWorkerCommand);
       let predecessorCommandId: number | undefined;
       if (portKind === 'nanohost-result' && 'database' in request) {
         for (const [otherId, otherEntry] of this.pending) {
@@ -12632,14 +12696,16 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         stagePlan: entry.stagePlan,
         command: innerCommand,
       };
-      const wireMessage: ControlWorkerRequest | CoreWriteWireCommandEnvelope =
+      const isPlainShutdown =
         request.operation === 'shutdown-readers' ||
-        (request.operation === 'shutdown' && !request.coldUsers?.length)
-          ? request
-          : ({
-              ...('database' in request ? { database: request.database } : {}),
-              ...envelope,
-            } as CoreWriteWireCommandEnvelope);
+        (request.operation === 'shutdown' && !request.coldUsers?.length);
+      entry.postedAsEnvelope = !isPlainShutdown;
+      const wireMessage: ControlWorkerRequest | CoreWriteWireCommandEnvelope = isPlainShutdown
+        ? request
+        : ({
+            ...('database' in request ? { database: request.database } : {}),
+            ...envelope,
+          } as CoreWriteWireCommandEnvelope);
       const targetPort =
         portKind === 'nanohost-result'
           ? this.nanoHostResultPorts.get(entry.host)
@@ -12945,37 +13011,27 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
       return;
     }
     entry.productPublication?.receipt.resolve();
-    const ack: CommandFinalAck = wireAck ?? {
-      hostIncarnation: entry.hostIncarnation,
-      commandId: value.id,
-      operation: entry.command.operation,
-      originalKey: entry.originalKey,
-      decisionState:
-        value.status === 'ok'
-          ? 'COMMITTED'
-          : value.commit === 'not-committed'
-            ? 'NOT_COMMITTED'
-            : 'UNKNOWN',
-      stages: [
-        {
-          stage:
-            entry.command.operation === 'nanohost-owner' ? 'nanohost-native-sql' : 'outer-core-sql',
-          disposition:
-            value.status === 'ok'
-              ? 'committed'
-              : value.commit === 'not-committed'
-                ? 'proved-not-committed'
-                : 'unknown',
-          originalKey: entry.originalKey,
-        },
-      ],
-      productWritten:
-        value.status === 'ok' ? true : value.commit === 'not-committed' ? false : 'unknown',
-      auditWritten: false,
-      observedAtMs: nowMonotonicMs(),
-    };
+    if (!entry.postedAsEnvelope) {
+      if (value.status === 'error') {
+        this.complete(
+          value.id,
+          undefined,
+          new ControlStoreWorkerError(value.code, value.commit, value.domain, wireOutcome)
+        );
+      } else {
+        this.complete(value.id, value);
+      }
+      return;
+    }
+    // WA2/DA07: Envelope-posted commands require the worker's verified CommandFinalAck; Main never synthesizes an ACK.
+    if (wireAck === undefined) {
+      this.complete(value.id, undefined, new ControlStoreWorkerError('unavailable', 'unknown'));
+      this.fail(host);
+      return;
+    }
+    const ack: CommandFinalAck = wireAck;
     if (entry.callerSettledEarly) {
-      if (this.reconciler.settleLateAckOnce(ack)) {
+      if (this.reconciler.settleLateAckOnce(ack, entry.decisionCell)) {
         this.testSeamsController.emitAck(ack);
       }
       this.complete(value.id);
@@ -12983,6 +13039,10 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
         (other) => other.host === host && other.callerSettledEarly
       );
       if (!stillHasEarlySettledOnHost && !host.failed) {
+        if (host.supervisionTimer) {
+          clearTimeout(host.supervisionTimer);
+          host.supervisionTimer = undefined;
+        }
         this.reconciler.clearLiveHostIsolationOnLateAck(host.index);
       }
       return;
@@ -13036,13 +13096,17 @@ class ControlStoreWorkerClient implements CoreWriteClientPort {
             : new ControlStoreWorkerError(value.code, value.commit, value.domain, wireOutcome, ack)
       );
     else {
-      this.replyAckByValue.set(value, ack);
+      entry.onFinalAck?.(ack);
       this.complete(value.id, value);
     }
   }
 
   /** No reply, worker loss or protocol failure proves that a posted write did not commit. */
   private fail(host: WriterHost): void {
+    if (host.supervisionTimer) {
+      clearTimeout(host.supervisionTimer);
+      host.supervisionTimer = undefined;
+    }
     if (host.failed) return;
     host.failed = true;
     this.reconciler.isolateHost(host.index, 'worker-host-failed');

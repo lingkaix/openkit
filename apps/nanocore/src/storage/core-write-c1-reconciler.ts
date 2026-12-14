@@ -96,6 +96,7 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
   private readonly reattachFailedHosts = new Set<number>();
   private readonly exitedIncarnationsByHost = new Map<number, string>();
   private readonly settledLateAcks = new Set<string>();
+  private readonly settledLateAckCells = new WeakSet<object>();
   private productReadbackExecutor: ProductReadbackRouteExecutor | undefined;
 
   constructor(private readonly hooks: C1HostReconciliationHooks) {
@@ -177,6 +178,13 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     readonly originalKey: CoreWriteOriginalKey;
     readonly inputDigest: string;
   }): Promise<CoreWriteReadbackEvidence> {
+    if (typeof input.inputDigest !== 'string' || input.inputDigest.trim().length === 0) {
+      return {
+        kind: 'still-unknown',
+        originalKey: input.originalKey,
+        reason: 'incomplete-history',
+      };
+    }
     const hostIndex = this.hooks.hostIndexForDatabase(input.databaseKey);
     if (hostIndex !== undefined) {
       if (this.reattachFailedHosts.has(hostIndex)) {
@@ -230,7 +238,14 @@ export class CoreWriteC1Reconciler implements CoreWriteLostAckReconciler {
     return evidence;
   }
 
-  settleLateAckOnce(ack: CommandFinalAck): boolean {
+  settleLateAckOnce(ack: CommandFinalAck, attemptCell?: object): boolean {
+    if (attemptCell !== undefined) {
+      if (this.settledLateAckCells.has(attemptCell)) {
+        return false;
+      }
+      this.settledLateAckCells.add(attemptCell);
+      return true;
+    }
     const key = ackIdentityKey(ack);
     if (this.settledLateAcks.has(key)) {
       return false;

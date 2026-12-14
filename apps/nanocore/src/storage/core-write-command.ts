@@ -855,7 +855,6 @@ export function freezeCoreWriteCommand<
       hostAuthorityFamily,
       databaseKey: owner.databaseKey,
       originalKey,
-      expectedTenure,
       payload: payloadPair.privateValue,
     })
   );
@@ -1123,17 +1122,17 @@ function isLiveRuntimeHandlePlainObject(value: Record<PropertyKey, unknown>): bo
   return false;
 }
 
-function freezeEntryInner(value: unknown, seen: WeakSet<object>): unknown {
+function freezeEntryInner(value: unknown, seen: WeakMap<object, unknown>): unknown {
   if (value === null || typeof value !== 'object') return value;
   if (types.isProxy(value)) {
     throw new CoreWriteEntryError('accessor_or_proxy', 'Entry input must not be a Proxy.');
   }
   if (isFrozenCoreWriteCommand(value)) return value;
-  if (seen.has(value)) return value;
+  if (seen.has(value)) return seen.get(value);
 
   if (Array.isArray(value)) {
-    seen.add(value);
     const out: unknown[] = new Array(value.length);
+    seen.set(value, out);
     for (let i = 0; i < value.length; i += 1) {
       if (!Object.hasOwn(value, i)) continue;
       const desc = Object.getOwnPropertyDescriptor(value, i);
@@ -1159,8 +1158,8 @@ function freezeEntryInner(value: unknown, seen: WeakSet<object>): unknown {
     return value;
   }
 
-  seen.add(value);
   const copy: Record<PropertyKey, unknown> = proto === null ? Object.create(null) : {};
+  seen.set(value, copy);
   for (const key of Reflect.ownKeys(record)) {
     const desc = Object.getOwnPropertyDescriptor(record, key);
     if (!desc || 'get' in desc || 'set' in desc || !('value' in desc)) {
@@ -1181,5 +1180,5 @@ function freezeEntryInner(value: unknown, seen: WeakSet<object>): unknown {
  * non-plain instances and live runtime handles (A-P1, Static Rule A1).
  */
 export function freezeEntry<T>(value: T): T {
-  return freezeEntryInner(value, new WeakSet<object>()) as T;
+  return freezeEntryInner(value, new WeakMap<object, unknown>()) as T;
 }

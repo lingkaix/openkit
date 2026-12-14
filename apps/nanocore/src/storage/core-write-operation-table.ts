@@ -1,3 +1,4 @@
+import { commandInputHash } from './control-store-input.js';
 import type {
   ControlWorkerCommand,
   NanoHostOwnerMutation,
@@ -7,6 +8,7 @@ import type {
   ControlCoreJournalInput,
   ControlCoreNanoHostResultInput,
 } from './core-journal-codecs.js';
+import { freezeEntry } from './core-write-command.js';
 import type { CoreWriteCommitStageKind, DecisionCellRef } from './core-write-decision-word.js';
 import type { OpeningGeneration } from './core-write-lifecycle.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
@@ -18,7 +20,7 @@ import type {
   HostTenureBinding,
   HostTenureCheckResult,
 } from './core-write-tenure.js';
-import type { AbsoluteMonotonicDeadline } from './core-write-time.js';
+import { type AbsoluteMonotonicDeadline, deadlineFromTimeoutMs } from './core-write-time.js';
 import type { ControlNanoHostDesiredObjectsInput } from './nanohost-desired-objects-native.js';
 import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
 
@@ -557,9 +559,35 @@ export function resolveCoreWriteMutationKey(command: ControlWorkerCommand): Core
   return command.operation;
 }
 
-/** Single synchronous entry freeze stub (implemented in F1). */
+/** Single synchronous entry freeze copying caller input once to a plain frozen envelope (WA1). */
 export function freezeEntryInput<Op extends ControlWorkerCommand['operation']>(
-  _input: CoreWriteEntryInput<Op>
+  input: CoreWriteEntryInput<Op>
 ): FrozenEntryEnvelope<Op> {
-  throw new Error('not built');
+  const frozen = freezeEntry(input);
+  const command = frozen.rawCommand;
+  const mutationKey = resolveCoreWriteMutationKey(command);
+  const originalKey: CoreWriteOriginalKey = frozen.rawOriginalKey ?? {
+    kind: 'receipt',
+    scope: frozen.opening.databaseKey,
+    key: `${frozen.operation}:${frozen.opening.openingGeneration}`,
+  };
+  const inputDigest = commandInputHash({
+    operation: frozen.operation,
+    mutationKey,
+    databaseKey: frozen.opening.databaseKey,
+    originalKey,
+    command,
+  });
+  return Object.freeze({
+    operation: frozen.operation,
+    mutationKey,
+    opening: frozen.opening,
+    command,
+    originalKey,
+    inputDigest,
+    expectedTenure: frozen.rawExpectedTenure ?? null,
+    closeIdentity: frozen.rawCloseIdentity ?? null,
+    stagePermit: frozen.rawStagePermit ?? null,
+    deadline: frozen.rawDeadline ?? deadlineFromTimeoutMs(30_000),
+  });
 }

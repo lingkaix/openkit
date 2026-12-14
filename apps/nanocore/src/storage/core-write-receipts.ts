@@ -179,9 +179,13 @@ function computeExpiresAtIso(observedAt: string, replayRetentionMs: number): str
   return new Date(effectiveBase + safeRetention).toISOString();
 }
 
-/** Encodes a canonical `idempotency_requests.request_key` / Native `original_key` under the internal verb scope. */
+function originalKeysEqual(a: CoreWriteOriginalKey, b: CoreWriteOriginalKey): boolean {
+  return a.kind === b.kind && a.scope === b.scope && a.key === b.key;
+}
+
+/** Encodes a collision-free canonical `idempotency_requests.request_key` / Native `original_key` under the internal verb scope (WA1/DA18). */
 export function formatCoreWriteReceiptKey(originalKey: CoreWriteOriginalKey): string {
-  return `${CORE_WRITE_RECEIPT_COMMAND_NAME}:${originalKey.kind}:${originalKey.scope}:${originalKey.key}`;
+  return `${CORE_WRITE_RECEIPT_COMMAND_NAME}:${JSON.stringify([originalKey.kind, originalKey.scope, originalKey.key])}`;
 }
 
 /** Reads an existing deciding receipt row from the database's existing receipt owner without requiring a write transaction. */
@@ -211,6 +215,9 @@ export function readDecidingReceiptRow(
     `);
     if (!row) return null;
     const meta = parseReceiptMeta(row.intentJson);
+    if (meta.originalKey && !originalKeysEqual(meta.originalKey, originalKey)) {
+      return null;
+    }
     return {
       ownerKind,
       requestKey: row.originalKey,
@@ -248,6 +255,9 @@ export function readDecidingReceiptRow(
   `);
   if (!row) return null;
   const meta = parseReceiptMeta(row.responseJson);
+  if (meta.originalKey && !originalKeysEqual(meta.originalKey, originalKey)) {
+    return null;
+  }
   return {
     ownerKind,
     requestKey: row.requestKey,
@@ -415,20 +425,23 @@ export function pruneSettledDecidingReceiptsInTx(
   return deleted;
 }
 
-/** Projects a deciding receipt lookup into `CoreWriteReadbackEvidence` (A-P5, B-P4, D3, D4, D6, D15). */
+/** Projects a deciding receipt lookup into `CoreWriteReadbackEvidence` (A-P5, B-P4, D3, D4, D6, D15, WA1/DA22). */
 export function readDecidingReceiptAsEvidence(
   sqlite: Database.Database,
   ownerKind: CoreWriteReceiptOwnerKind,
   originalKey: CoreWriteOriginalKey,
   expectedDigest?: string | undefined
 ): CoreWriteReadbackEvidence | null {
+  if (typeof expectedDigest !== 'string' || expectedDigest.trim().length === 0) {
+    return {
+      kind: 'still-unknown',
+      originalKey,
+      reason: 'incomplete-history',
+    };
+  }
   const receipt = readDecidingReceiptRow(sqlite, ownerKind, originalKey);
   if (!receipt) return null;
-  if (
-    expectedDigest !== undefined &&
-    expectedDigest.length > 0 &&
-    receipt.inputDigest !== expectedDigest
-  ) {
+  if (receipt.inputDigest !== expectedDigest) {
     return {
       kind: 'input-conflict',
       originalKey,

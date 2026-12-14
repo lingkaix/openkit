@@ -1,0 +1,934 @@
+// W1-FIX2 half B delta. Run from apps/nanocore/src/runtime with the B2 transport fixture.
+
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { Worker } from 'node:worker_threads';
+import { allocateEntityId } from '@openkit/protocol';
+import { HostObjectInventorySchema, type HostSandboxObjectSpec } from '@openkit/worker-protocol';
+import Database from 'better-sqlite3';
+import { expect, it, onTestFinished, vi } from 'vitest';
+import { settlePreparedNanoHostImage } from '../app.js';
+import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
+import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from '../storage/control-store-worker-client.js';
+import type { OpeningGeneration } from '../storage/core-write-lifecycle.js';
+import { isCoreWriteWireCommandEnvelope } from '../storage/core-write-ports.js';
+import { formatCoreWriteReceiptKey } from '../storage/core-write-receipts.js';
+import { getCoreWriteTestSeams } from '../storage/core-write-test-seams.js';
+import {
+  host,
+  inventory,
+  physicalEpoch,
+  receiptStoreId,
+  targetId,
+} from '../storage/core-write-witness-host.fixture.js';
+import { journal, observe, within } from '../storage/core-write-witness-journal.fixture.js';
+import { transport } from '../storage/core-write-witness-transport.fixture.js';
+import { openCoreDb, serverStoragePath } from '../storage/db.js';
+import { applyMigrations } from '../storage/migrate.js';
+import { executeProductReadback } from '../storage/nanohost-core-reads.js';
+import {
+  mutateAdmittedTestNanoHost,
+  readAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
+import { ensureLocalUser } from '../test-support/local-user.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
+import {
+  createTestServerThread,
+  createTestServerWorkStore,
+} from '../test-support/server-work-store.js';
+import { createTestStore } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { publishCoreJournal } from './core-journal-owner.js';
+import {
+  bindSchedulerExecutionAttemptSession,
+  createSchedulerExecutionAttempt,
+  finalizeSchedulerExecutionAttemptInput,
+} from './execution-attempt-records.js';
+import { commandInputHash } from './idempotent-command.js';
+import { createNanoHostSessionDispatch } from './nanohost-session-dispatch.js';
+import { waitForNanoHostTargetPublicationHelper } from './turn-nanohost-target-read.js';
+import { readWorkerImageSettlement } from './worker-image-settlements.js';
+
+const objectId = '1'.repeat(64);
+const imageDigest = `sha256:${'d'.repeat(64)}`;
+const identity = {
+  authoredArtifactId: 'ar_00000000-0000-7ce7-b2d8-9d02176fb5b5',
+  authoredArtifactVersion: 1 as const,
+  authoredContentDigest: `sha256:${'a'.repeat(64)}`,
+  inputDigest: `sha256:${'b'.repeat(64)}`,
+};
+const sandbox = 'sbxi_01950000-0000-7000-8000-000000000303';
+function makeSandboxSpec(incarnationId: string, deleteRequestId: string): HostSandboxObjectSpec {
+  return {
+    incarnationId,
+    sandboxId: incarnationId,
+    attemptId: 'att_ds_1',
+    leaseId: 'att_ds_1',
+    packageSnapshotId: 'pkg_ds',
+    backendSessionId: incarnationId,
+    originPhysicalEpoch: physicalEpoch,
+    createRequestId: '1'.repeat(64),
+    deleteRequestId,
+    imageDigest: imageDigest,
+    sandboxBindingRef: `bind-${incarnationId}`,
+    sandboxIntegrationBindingRef: `int-${incarnationId}`,
+    policyIntent: { additionalNetworkEndpoints: [], additionalFilesystemGrants: [] },
+    storage: {
+      attachmentGeneration: 1,
+      layoutDigest: imageDigest,
+      scopeDigest: imageDigest,
+      storageRef: `wst_${incarnationId}`,
+      targets: [{ target: '/openkit/threads', volumeRef: `vol_${incarnationId}` }],
+    },
+  };
+}
+
+async function open(onBuildCommit?: () => Promise<void>) {
+  const f = await transport();
+  // app.ts attaches the production publication barrier before binding the physical session.
+  const barrier = f.storage.v2?.publicationBarrier ?? f.storage.publicationBarrier;
+  if (!barrier) throw new Error('Missing publication barrier');
+  f.authority.bindPublicationBarrier!(barrier);
+  const peer = await f.connectPeer();
+  expect(await peer.admit()).toMatchObject({ ok: true, connectionGeneration: 1 });
+  const nativeStorage = { state: 'ready' as const, value: f.storage };
+  const dispatch = createNanoHostSessionDispatch({
+    coreDb: f.core,
+    nativeStorage,
+    sessionAuthority: f.authority,
+    fileAdmission: new FileStorageAdmission(f.core.dataRoot, () => 0n),
+    settlePreparedImage: async (input) => {
+      await settlePreparedNanoHostImage(f.core, nativeStorage, input);
+      if (input.settlement.operation === 'image.build') await onBuildCommit?.();
+    },
+  });
+  await dispatch.readiness!(
+    peer.physical,
+    Buffer.from(JSON.stringify(testNanoHostReadiness(physicalEpoch, 1, receiptStoreId))),
+    {
+      coreDb: f.core,
+      nativeStorage: f.storage,
+      deploymentId: f.deploymentId,
+      identityId: targetId,
+      targetId,
+    }
+  );
+  const exchange = dispatch.objectExchange!;
+  const sync = (seq: number, appliedRevision: number, ...objects: unknown[]) =>
+    exchange.exchange(
+      peer.physical,
+      Buffer.from(
+        JSON.stringify(
+          HostObjectInventorySchema.parse({
+            ...JSON.parse(inventory(seq).toString()),
+            appliedRevision,
+            objects,
+          })
+        )
+      )
+    );
+  const receipt = () =>
+    readAdmittedTestNanoHost(f.core, (sqlite) => readWorkerImageSettlement({ sqlite }, objectId));
+  return { ...f, dispatch, peer, exchange, sync, receipt };
+}
+type Fx = Awaited<ReturnType<typeof open>>;
+
+async function build({ exchange }: Fx) {
+  const dockerfileBody = Buffer.from('FROM scratch\n');
+  const dockerfileDigest = `sha256:${createHash('sha256').update(dockerfileBody).digest('hex')}`;
+  return exchange.admitImageObject({
+    objectId,
+    operation: 'image.build',
+    dockerfileBody,
+    spec: {
+      operation: 'build',
+      contextRef: 'source',
+      contextDigest: imageDigest,
+      dockerfileDigest,
+      dockerfileByteLength: dockerfileBody.length,
+      arguments: {},
+      argumentsDigest: imageDigest,
+      egress: [],
+      layerLimit: 4,
+      outputLimitBytes: 1048576,
+      timeLimitSeconds: 60,
+    },
+    settlementMeta: { ...identity, operation: 'image.build' },
+  });
+}
+
+async function acquire(f: Fx, objectId = '1'.repeat(64)) {
+  const { exchange } = f;
+  const actor = { kind: 'user' as const, id: ensureLocalUser(f.core) };
+  const store = await createTestServerWorkStore(f.core);
+  const thread = await createTestServerThread(store, f.core, 'U4', 'conversation');
+  const turn = await store.createServerTurn(thread.id, 'Original image', actor);
+  const imageExecution = { actor, workId: turn.id, authorize: () => true };
+  const send = () =>
+    exchange.admitImageObject({
+      objectId,
+      operation: 'image.acquire',
+      spec: { operation: 'acquire', imageReference: imageDigest },
+      settlementMeta: {
+        ...identity,
+        operation: 'image.acquire',
+        inputDigest: commandInputHash({
+          kind: 'reference',
+          pullPolicy: 'never',
+          ref: imageDigest,
+        }),
+      },
+      imageExecution,
+    });
+  const steps = () =>
+    f.core.sqlite
+      .prepare(
+        "SELECT state, work_id AS work FROM control_execution_steps JOIN control_executions ON id=execution_id WHERE json_extract(invocation_json, '$.carriage.operation') = 'image.acquire'"
+      )
+      .all();
+  return { send, steps, imageExecution, turn };
+}
+const success = (result: object) => ({
+  id: objectId,
+  kind: 'image',
+  phase: 'succeeded',
+  attempt: 1,
+  result,
+});
+
+async function waitForRestart() {
+  // Cleanup must not ask an isolated worker to close the peer.
+  await vi.waitFor(
+    () => expect(getControlStoreWorkerClient().reconciler.isHostIsolated(0)).toBe(false),
+    { timeout: 5000 }
+  );
+}
+function opening(core: Fx['core']) {
+  const path = core.sqlite.name;
+  const stat = statSync(path);
+  return {
+    databaseKey: `core:${path}`,
+    path,
+    dataRoot: core.dataRoot,
+    identity: `${stat.dev}:${stat.ino}`,
+    openingGeneration: 1 as OpeningGeneration,
+  };
+}
+
+function simpleImage(id = objectId) {
+  return {
+    id,
+    kind: 'image',
+    want: 'run',
+    spec: { operation: 'acquire', imageReference: imageDigest },
+  } as const;
+}
+
+it('DB01 B-P1 S2 mark-zero image without a journal step follows the same withdrawal decision', async () => {
+  const f = await open();
+  await f.exchange.upsertDesiredObject(targetId, simpleImage());
+  expect(f.object(objectId)?.contactLevel).toBe(0);
+  await f.exchange.withdrawImageObject(objectId, targetId);
+  expect(f.object(objectId)).toMatchObject({ want: 'forget', settledAt: expect.any(String) });
+});
+
+it('DB02 B-P1 S9 only the heartbeat sequence changed', async () => {
+  const f = await open();
+  const snapshot = () =>
+    f.core.sqlite
+      .prepare(
+        'SELECT revision,last_sync_seq AS seq,(SELECT count(*) FROM idempotency_requests) AS receipts FROM host_desired_revisions WHERE target_id=?'
+      )
+      .get(targetId);
+  await f.sync(1, 0);
+  const before = snapshot();
+  expect(before).toMatchObject({ seq: 1 });
+  await f.sync(2, 0);
+  expect(snapshot()).toEqual(before);
+});
+
+it('DB03 B-P2 B-P3 S5 withdrawing B cannot cancel the exposed step of A', async () => {
+  const f = await open();
+  const a = await acquire(f);
+  await a.send();
+  await f.sync(1, 0);
+  const ref = f.object(objectId)?.settlementMeta?.originalExecutionRef;
+  expect(ref).toMatchObject({ stepId: expect.any(String) });
+  expect(f.object(objectId)?.contactLevel).toBe(1);
+  const sibling = '2'.repeat(64);
+  await f.exchange.upsertDesiredObject(targetId, simpleImage(sibling));
+  await observe(
+    f.exchange.advanceDesiredWant(targetId, sibling, 'run', { originalExecutionRef: ref })
+  );
+  await observe(f.exchange.withdrawImageObject(sibling, targetId));
+  expect(f.object(objectId)?.want).toBe('run');
+  expect(a.steps()).toMatchObject([{ state: 'intent' }]);
+});
+
+it('DB04 B-P3 W4 abort inside bridge.close authorization prevents the withdrawal', async () => {
+  const f = await open();
+  await f.exchange.admitSandboxObject({ spec: makeSandboxSpec(sandbox, '2'.repeat(64)) });
+  const caller = new AbortController();
+  const before = f.object(sandbox);
+  expect(before?.want).toBe('run');
+  const result = await observe(
+    f.exchange.closeSandboxBridge({
+      incarnationId: sandbox,
+      sandboxId: sandbox,
+      signal: caller.signal,
+      authorize: () => caller.abort(),
+    })
+  );
+  expect(result.ok).toBe(false);
+  expect(f.object(sandbox)).toEqual(before);
+});
+
+it('DB05 B-P4 a different upsert cannot commit under the original Run receipt', async () => {
+  const f = await open();
+  const wire = journal(f).observePosts();
+  const object = {
+    kind: 'sandbox',
+    id: sandbox,
+    want: 'run',
+    spec: makeSandboxSpec(sandbox, '2'.repeat(64)),
+  } as const;
+  await f.exchange.upsertDesiredObject(targetId, object, { stopMode: 'live' });
+  const before = f.object(sandbox);
+  const result = await observe(
+    f.exchange.upsertDesiredObject(targetId, object, { stopMode: 'idle' })
+  );
+  const [one, two] = wire.posted(sandbox);
+  if (!two && !result.ok) {
+    expect(f.object(sandbox)).toEqual(before);
+    return;
+  }
+  expect(one?.originalKey).toEqual(two?.originalKey);
+  expect(one?.inputDigest).not.toBe(two?.inputDigest);
+  expect.soft(result.ok).toBe(false);
+  expect(f.object(sandbox)).toEqual(before);
+});
+
+it('DB06 B-P4 W8 Sync coordinates plus an unrelated digest cannot prove commit without the receipt', async () => {
+  const f = await open();
+  const wire = journal(f).observePosts();
+  const kill = getCoreWriteTestSeams().armKillAfterCommitBeforeReply({
+    databaseKey: opening(f.core).databaseKey,
+    operation: 'core-journal',
+  });
+  const pending = observe(f.sync(1, 0));
+  try {
+    const { originalKey } = await within(kill.killed);
+    await within(pending);
+    const [post] = wire.posted(originalKey.key);
+    await vi.waitFor(() => expect(wire.writer(originalKey.key).threadId).toBe(-1));
+    await waitForRestart();
+    const read = (inputDigest: string) =>
+      executeProductReadback(opening(f.core), {
+        originalKey,
+        inputDigest,
+        writerRealEndObserved: true,
+      });
+    expect(read(post!.inputDigest).kind).toBe('committed');
+    const other = post!.inputDigest.replace(/[a-f0-9]$/, (c) => (c === 'a' ? 'b' : 'a'));
+    expect(read(other).kind).toBe('input-conflict');
+    // D23 missing-history variant. Leave the real Sync digest intact, remove only the deciding receipt.
+    expect(
+      f.core.sqlite
+        .prepare('DELETE FROM idempotency_requests WHERE request_key=?')
+        .run(formatCoreWriteReceiptKey(originalKey)).changes
+    ).toBe(1);
+    expect(read(other).kind).toBe('still-unknown');
+  } finally {
+    kill.disarm();
+    await pending;
+  }
+}, 20000);
+
+it('DB07 B-P5 S8 a pending Core build is insufficient proof of Native completion', async () => {
+  const f = await open();
+  const admitted = await build(f);
+  mutateAdmittedTestNanoHost(f.core, (db) =>
+    db.exec(
+      "CREATE TRIGGER stop_image BEFORE INSERT ON worker_image_settlements BEGIN SELECT RAISE(ABORT,'Native unavailable'); END"
+    )
+  );
+  try {
+    await expect(f.sync(1, admitted.revision, success({ digest: imageDigest }))).rejects.toThrow();
+  } finally {
+    mutateAdmittedTestNanoHost(f.core, (db) => db.exec('DROP TRIGGER stop_image'));
+  }
+  expect(f.object(objectId)).toMatchObject({
+    want: 'run',
+    settlementMeta: {
+      pendingNativeHandoff: {
+        originalKey: objectId,
+        resultDigest: imageDigest,
+        handoffKind: 'image-prepared',
+      },
+    },
+  });
+  expect(f.receipt()).toBeNull();
+  const result = await observe(
+    publishCoreJournal(
+      f.core,
+      {
+        kind: 'host-desired-objects',
+        mutation: {
+          kind: 'complete-handoff',
+          targetId,
+          objectId,
+          handoffKind: 'image-prepared',
+          originalKey: objectId,
+          resultDigest: imageDigest,
+          observedAt: new Date().toISOString(),
+        },
+      },
+      {
+        originalKey: {
+          kind: 'host-desired-object',
+          scope: targetId,
+          key: `complete-handoff:${objectId}:image-prepared`,
+        },
+      }
+    )
+  );
+  expect(f.receipt()).toBeNull();
+  expect.soft(result.ok).toBe(false);
+  expect(f.object(objectId)?.want).toBe('run');
+});
+
+it('DB08 B-P5 a durable waiter receives the committed mark-zero cancellation without a Host report', async () => {
+  const f = await open();
+  const a = await acquire(f);
+  await a.send();
+  const caller = new AbortController();
+  const waiter = observe(
+    f.exchange.waitForImageObject({
+      targetId,
+      objectId,
+      requireDurableSettlement: true,
+      signal: caller.signal,
+    })
+  );
+  try {
+    await f.exchange.withdrawImageObject(objectId, targetId);
+    expect(a.steps()).toMatchObject([{ state: 'cancelled' }]);
+    expect(f.object(objectId)).toMatchObject({ want: 'forget', lastStatus: null });
+    expect(await Promise.race([waiter, delay(500, 'waiting')])).toMatchObject({ ok: false });
+  } finally {
+    caller.abort();
+    await waiter;
+  }
+});
+
+it('DB09 B-P6 Turn must honor the V2 Ready barrier when optional top-level barrier is absent', async () => {
+  const f = await open();
+  // A forwarded owner, as in the transport fixture. The admitted V2 binding is unchanged.
+  const storage = { ...f.storage, owner: { ...f.storage.owner }, publicationBarrier: undefined };
+  const barrier = storage.v2!.publicationBarrier;
+  const token = barrier.beginPublication(targetId, 'delta-ready', 'ready-committing');
+  const waiting = observe(waitForNanoHostTargetPublicationHelper(storage));
+  try {
+    expect(await Promise.race([waiting, delay(100, 'waiting')])).toBe('waiting');
+  } finally {
+    barrier.completePublication(token, 1);
+    await waiting;
+  }
+});
+
+it('DB10 B-P1 S2 matching never_started after applied withdrawal closes the bound acquisition', async () => {
+  const f = await open();
+  const a = await acquire(f);
+  await a.send();
+  await f.sync(1, 0);
+  const rev = await f.exchange.withdrawImageObject(objectId, targetId);
+  expect(f.object(objectId)).toMatchObject({
+    want: 'absent',
+    contactLevel: 1,
+    desiredRevision: rev,
+    originEpochId: physicalEpoch,
+  });
+  await f.sync(2, rev, {
+    id: objectId,
+    kind: 'image',
+    phase: 'absent',
+    proof: { kind: 'never_started' },
+  });
+  expect.soft(a.steps()).toMatchObject([{ state: 'cancelled' }]);
+  expect(f.object(objectId)?.want).toBe('forget');
+});
+
+it('DB11 B-P5 mutating a public observation cannot change an already committed waiter answer', async () => {
+  const f = await open();
+  await f.exchange.upsertDesiredObject(targetId, simpleImage());
+  await f.sync(1, 1, success({ digest: imageDigest }));
+  const cached = f.exchange.readDesiredObject(targetId, objectId);
+  expect(cached?.lastStatus?.phase).toBe('succeeded');
+  const other = `sha256:${'a'.repeat(64)}`;
+  if (cached?.lastStatus?.phase === 'succeeded')
+    Reflect.set(cached.lastStatus.result, 'digest', other);
+  expect(f.object(objectId)?.lastStatus).toMatchObject({ result: { digest: imageDigest } });
+  expect(
+    await f.exchange.waitForImageObject({ objectId, targetId, requireDurableSettlement: true })
+  ).toMatchObject({ digest: imageDigest });
+});
+async function allocationRequest() {
+  const f = await open();
+  return { f, ...(await allocationData(f.core)) };
+}
+async function allocationData(core: Fx['core']) {
+  const store = createTestStore({ dataRoot: core.dataRoot });
+  const ownerUserId = ensureLocalUser(core);
+  const triggerActor = { kind: 'user' as const, id: ownerUserId };
+  const { id: workspaceId } = await store.createWorkspace('Idle resident');
+  recordWorkspaceOwnerMembership({ coreDb: core, workspaceId, ownerUserId });
+  const { id: threadId } = await store.createThread(workspaceId, 'Cleanup');
+  const turnId = allocateEntityId('tu');
+  const launchId = 'launch_01950000-0000-7000-8000-000000000015';
+  const lineage = { workspaceId, threadId, turnId };
+  const admission = createSchedulerAdmissionEntry(core, {
+    ...lineage,
+    queueEntryId: 'queue-witness',
+    backendId: 'nanohost',
+    triggerActor,
+    inputRef: {
+      owner: { kind: 'workspace', workspaceId },
+      inputId: 'in_witness',
+      digest: '1'.repeat(64),
+    },
+    requestedAgentId: 'agent_worker',
+  });
+  const { attemptId } = createSchedulerExecutionAttempt(core, {
+    entry: admission,
+    preparationInput: {},
+  });
+  const sandboxId = allocateEntityId('sbxi');
+  const sandboxBindingRef = `binding-${sandboxId}`;
+  const packageSnapshotId = 'pkg-idle';
+  bindSchedulerExecutionAttemptSession(core, { attemptId, launchId });
+  finalizeSchedulerExecutionAttemptInput(core, {
+    attemptId,
+    inputRef: packageSnapshotId,
+    bindingRef: sandboxBindingRef,
+  });
+  const spec = {
+    ...makeSandboxSpec(sandboxId, '2'.repeat(64)),
+    attemptId,
+    leaseId: attemptId,
+    sandboxBindingRef,
+    packageSnapshotId,
+  };
+
+  const step = () =>
+    core.sqlite
+      .prepare(
+        'SELECT phase,state FROM control_execution_steps JOIN control_executions ON id=execution_id WHERE execution_id=?'
+      )
+      .get(`sandbox-allocation:${spec.createRequestId}`);
+  return { spec, sandboxId, step };
+}
+async function allocation() {
+  const { f, spec, sandboxId, step } = await allocationRequest();
+  await f.exchange.admitSandboxObject({ spec, commitAllocationDecision: true });
+  expect(step()).toEqual({ phase: 'open', state: 'intent' });
+  expect(f.object(sandboxId)).toMatchObject({ want: 'run', contactLevel: 0 });
+  return { f, spec, sandboxId, step };
+}
+
+function target(f: Fx) {
+  return {
+    targetId,
+    identityId: targetId,
+    deploymentId: f.deploymentId,
+    physicalEpoch,
+    connectionGeneration: 1,
+  };
+}
+
+it('DB12 B-P1 B-P2 a standalone image result cannot settle a step independently of its object', async () => {
+  const f = await open();
+  const a = await acquire(f);
+  await a.send();
+  await f.sync(1, 0);
+  const meta = f.object(objectId)!.settlementMeta!;
+  const ref = meta.originalExecutionRef as { stepId: string; executionId: string };
+  const result = await observe(
+    publishCoreJournal(f.core, {
+      kind: 'image-result',
+      ref: {
+        execution: { owner: { kind: 'server' }, executionId: ref.executionId },
+        stepId: ref.stepId,
+      },
+      target: target(f),
+      settlement: {
+        ...identity,
+        inputDigest: String(meta.inputDigest),
+        operation: 'image.acquire',
+        requestId: objectId,
+        outcome: { kind: 'success', imageDigest },
+      },
+    })
+  );
+  if (!result.ok) {
+    expect(a.steps()).toMatchObject([{ state: 'intent' }]);
+    return;
+  }
+  expect(a.steps()).toMatchObject([{ state: 'completed' }]);
+  expect(f.object(objectId)).toMatchObject({
+    settledAt: expect.any(String),
+    settlementMeta: {
+      pendingNativeHandoff: { originalKey: objectId, resultDigest: imageDigest },
+    },
+  });
+});
+
+it('DB13 B-P1 S2 S10 a valid never_started proof cancels an exposed allocation', async () => {
+  const { f, sandboxId, step } = await allocation();
+  await f.sync(1, 0);
+  const rev = await f.exchange.advanceDesiredWant(targetId, sandboxId, 'absent');
+  expect(step()).toEqual({ phase: 'open', state: 'intent' });
+  await f.sync(2, rev, {
+    id: sandboxId,
+    kind: 'sandbox',
+    phase: 'absent',
+    proof: { kind: 'never_started' },
+  });
+  expect(f.object(sandboxId)?.want).toBe('forget');
+  expect(step()).toEqual({ phase: 'closed', state: 'cancelled' });
+});
+
+it('DB14 B-P5 S8 Native build settlement requires a committed Core result', async () => {
+  const f = await open();
+  await build(f);
+  expect(f.object(objectId)).toMatchObject({ want: 'run', lastStatus: null, settledAt: null });
+  expect(f.receipt()).toBeNull();
+  await observe(
+    settlePreparedNanoHostImage(
+      f.core,
+      { state: 'ready', value: f.storage },
+      {
+        target: target(f),
+        settlement: {
+          ...identity,
+          operation: 'image.build',
+          requestId: objectId,
+          outcome: { kind: 'success', imageDigest },
+        },
+      }
+    )
+  );
+  expect(f.object(objectId)?.settledAt).toBeNull();
+  expect(f.receipt()).toBeNull();
+});
+
+it('DB15 B-P2 a terminal Sandbox failure cannot turn into Running while residue is present', async () => {
+  const f = await open();
+  const { revision } = await f.exchange.admitSandboxObject({
+    spec: makeSandboxSpec(sandbox, '2'.repeat(64)),
+  });
+  const first = await f.sync(1, revision, {
+    id: sandbox,
+    kind: 'sandbox',
+    phase: 'failed',
+    cause: 'create_failed',
+    residue: 'present',
+    attempt: 1,
+  });
+  expect(f.object(sandbox)?.lastStatus?.phase).toBe('failed');
+  await observe(
+    f.sync(2, first.revision, {
+      id: sandbox,
+      kind: 'sandbox',
+      phase: 'running',
+      attempt: 1,
+      facts: { bridgeOpen: true, outcomeDigest: imageDigest },
+    })
+  );
+  expect(f.object(sandbox)).toMatchObject({
+    want: 'absent',
+    settledAt: expect.any(String),
+    lastStatus: { phase: 'failed' },
+  });
+});
+
+it('DB16 B-P3 D05 a caller flag cannot omit the journal obligation of an actual Turn allocation', async () => {
+  const { f, spec, sandboxId, step } = await allocationRequest();
+  const result = await observe(
+    f.exchange.admitSandboxObject({ spec, commitAllocationDecision: false })
+  );
+  if (!result.ok) {
+    expect(f.object(sandboxId)).toBeNull();
+    return;
+  }
+  expect(f.object(sandboxId)?.want).toBe('run');
+  expect(step()).toEqual({ phase: 'open', state: 'intent' });
+});
+
+it('DB17 B-P4 same original advance and same input replay without the live connection', async () => {
+  const f = await open();
+  await f.exchange.admitSandboxObject({ spec: makeSandboxSpec(sandbox, '2'.repeat(64)) });
+  await f.sync(1, 0);
+  const port = vi.spyOn(Worker.prototype, 'postMessage');
+  try {
+    await f.exchange.advanceDesiredWant(targetId, sandbox, 'absent', { stopMode: 'live' });
+    const [post] = port.mock.calls
+      .map(([msg]) => msg)
+      .filter(isCoreWriteWireCommandEnvelope)
+      .filter((m) => m.operation === 'core-journal');
+    expect(post!.expectedTenure).toMatchObject({ targetId, physicalEpoch });
+    const input = (post!.command as { input: Parameters<typeof publishCoreJournal>[1] }).input;
+    const replay = (tenure: NonNullable<typeof post>['expectedTenure']) =>
+      publishCoreJournal(f.core, input, { originalKey: post!.originalKey, expectedTenure: tenure });
+    await replay(post!.expectedTenure);
+    const before = f.object(sandbox);
+    const again = await observe(replay(null));
+    const messages = port.mock.calls
+      .map(([msg]) => msg)
+      .filter(isCoreWriteWireCommandEnvelope)
+      .filter((m) => m.originalKey.key === post!.originalKey.key);
+    expect(messages.at(-1)?.command).toEqual(post!.command);
+    expect.soft(messages.at(-1)?.inputDigest).toEqual(post!.inputDigest);
+    expect.soft(again.ok).toBe(true);
+    expect(f.object(sandbox)).toEqual(before);
+  } finally {
+    port.mockRestore();
+  }
+});
+
+it('DB18 B-P5 W6 an ordinary empty Sync must not query Native RuntimeTarget on Main', async () => {
+  const f = await open();
+  const sql = vi.spyOn(Database.prototype, 'prepare');
+  try {
+    await f.sync(1, 0);
+    const reads = sql.mock.calls
+      .map(([stmt]) => stmt)
+      .filter((stmt) => /SELECT[\s\S]*nanohost_runtime_targets/i.test(stmt));
+    expect(reads).toEqual([]);
+  } finally {
+    sql.mockRestore();
+  }
+});
+
+it('DB19 B-P4 retry of one withdrawal after rollback must not get a new process-counter key', async () => {
+  const f = await open();
+  await f.exchange.upsertDesiredObject(targetId, simpleImage());
+  await f.sync(1, 0);
+  const port = vi.spyOn(Worker.prototype, 'postMessage');
+  try {
+    const send = () => f.exchange.withdrawImageObject(objectId, targetId);
+    f.core.sqlite.exec(
+      "CREATE TRIGGER abort_withdraw BEFORE UPDATE OF want ON host_desired_objects BEGIN SELECT RAISE(ABORT,'withdraw rollback'); END"
+    );
+    try {
+      await expect(send()).rejects.toThrow();
+    } finally {
+      f.core.sqlite.exec('DROP TRIGGER abort_withdraw');
+    }
+    expect(f.object(objectId)?.want).toBe('run');
+    await send();
+    expect(f.object(objectId)?.want).toBe('absent');
+    const posts = port.mock.calls
+      .map(([msg]) => msg)
+      .filter(isCoreWriteWireCommandEnvelope)
+      .filter((m) => m.operation === 'core-journal');
+    expect(posts).toHaveLength(2);
+    expect(posts[1]!.originalKey).toEqual(posts[0]!.originalKey);
+  } finally {
+    port.mockRestore();
+  }
+});
+
+it('DB20 B-P1 B-P5 S1 a Run added during Native handoff may not be emitted at contact level zero', async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const f = await open(async () => {
+    entered.resolve();
+    await release.promise;
+  });
+  const sibling = '2'.repeat(64);
+  const a = await acquire(f, sibling);
+  const admitted = await build(f);
+  const response = observe(f.sync(1, admitted.revision, success({ digest: imageDigest })));
+  try {
+    await within(entered.promise);
+    await a.send();
+    expect(f.object(sibling)?.contactLevel).toBe(0);
+  } finally {
+    release.resolve();
+  }
+  const result = await within(response);
+  if (!result.ok) throw result.error;
+  expect(f.receipt()).toMatchObject({ outcome: { kind: 'success', imageDigest } });
+  if (result.value.objects.some((o) => o.id === sibling && o.want === 'run')) {
+    expect.soft(f.object(sibling)?.contactLevel).toBeGreaterThanOrEqual(1);
+    await f.exchange.withdrawImageObject(sibling, targetId);
+    expect.soft(a.steps()).toMatchObject([{ state: 'intent' }]);
+    expect(f.object(sibling)?.want).toBe('absent');
+  }
+});
+
+it('DB21 B-P3 a missing original connection cannot become a synthetic live Run binding', async () => {
+  const f = await host();
+  const wire = journal(f).observePosts();
+  await observe(f.exchange.upsertDesiredObject(targetId, simpleImage()));
+  const [post] = wire.posted(objectId);
+  expect.soft(post?.expectedTenure?.connectionId).not.toBe([targetId, physicalEpoch, 1].join(':'));
+  expect(f.object(objectId)).toBeNull();
+});
+
+it('DB22 B-P4 W8 the spec digest cannot prove a different upsert under missing receipt history', async () => {
+  const f = await open();
+  const wire = journal(f).observePosts();
+  f.core.sqlite.exec(
+    "CREATE TRIGGER abort_object BEFORE INSERT ON host_desired_objects BEGIN SELECT RAISE(ABORT,'admission rollback'); END"
+  );
+  try {
+    await expect(
+      f.exchange.upsertDesiredObject(targetId, simpleImage(), {
+        ...identity,
+        operation: 'image.acquire',
+      })
+    ).rejects.toThrow();
+  } finally {
+    f.core.sqlite.exec('DROP TRIGGER abort_object');
+  }
+  expect(f.object(objectId)).toBeNull();
+  const [aborted] = wire.posted(objectId);
+  expect(aborted).toBeDefined();
+  const kill = getCoreWriteTestSeams().armKillAfterCommitBeforeReply({
+    databaseKey: opening(f.core).databaseKey,
+    operation: 'core-journal',
+  });
+  const pending = observe(f.exchange.upsertDesiredObject(targetId, simpleImage()));
+  try {
+    const { originalKey } = await within(kill.killed);
+    await within(pending);
+    await vi.waitFor(() => expect(wire.writer(originalKey.key).threadId).toBe(-1));
+    await waitForRestart();
+    expect(f.object(objectId)?.want).toBe('run');
+    expect(wire.posted(objectId)).toHaveLength(2);
+    const read = () =>
+      executeProductReadback(opening(f.core), {
+        originalKey,
+        inputDigest: aborted!.inputDigest,
+        frozenCommand: aborted!.command,
+        writerRealEndObserved: true,
+      });
+    expect(read().kind).toBe('input-conflict');
+    expect(
+      f.core.sqlite
+        .prepare('DELETE FROM idempotency_requests WHERE request_key=?')
+        .run(formatCoreWriteReceiptKey(originalKey)).changes
+    ).toBe(1);
+    expect(read().kind).toBe('still-unknown');
+  } finally {
+    kill.disarm();
+    await pending;
+  }
+}, 20000);
+
+it('DB23 B-P3 D06 stop must not adopt the next Ready while checking retained proof', async () => {
+  const f = await open();
+  const spec = makeSandboxSpec(sandbox, '2'.repeat(64));
+  await f.exchange.admitSandboxObject({ spec });
+  await f.sync(1, 0);
+  const reader = f.storage.v2!.client.reader;
+  const read = reader.readSnapshot.bind(reader);
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const hook = vi.spyOn(reader, 'readSnapshot').mockImplementationOnce(async (request, signal) => {
+    const result = await read(request, signal);
+    entered.resolve();
+    await resume.promise;
+    return result;
+  });
+  const caller = new AbortController();
+  const port = vi.spyOn(Worker.prototype, 'postMessage');
+  const stopped = observe(
+    f.exchange.stopSandboxObject({
+      incarnationId: sandbox,
+      sandboxId: sandbox,
+      originPhysicalEpoch: physicalEpoch,
+      deleteRequestId: spec.deleteRequestId,
+      signal: caller.signal,
+    })
+  );
+  try {
+    await within(entered.promise);
+    await f.peer.close();
+    const next = await f.connectPeer();
+    expect(await next.admit()).toMatchObject({ ok: true, connectionGeneration: 2 });
+    await f.dispatch.readiness!(
+      next.physical,
+      Buffer.from(JSON.stringify(testNanoHostReadiness(physicalEpoch, 2, receiptStoreId))),
+      {
+        coreDb: f.core,
+        nativeStorage: f.storage,
+        deploymentId: f.deploymentId,
+        identityId: targetId,
+        targetId,
+      }
+    );
+    expect(f.target()).toMatchObject({ ready: true, connectionGeneration: 2 });
+    resume.resolve();
+    await vi.waitFor(
+      async () => {
+        if (f.object(sandbox)?.want !== 'run') return;
+        expect(await Promise.race([stopped, delay(30, 'waiting')])).not.toBe('waiting');
+      },
+      { timeout: 3000 }
+    );
+    const advances = port.mock.calls
+      .map(([msg]) => msg)
+      .filter(isCoreWriteWireCommandEnvelope)
+      .filter((m) => m.originalKey.key.startsWith('advance-want:'));
+    expect.soft(advances.map((m) => m.expectedTenure?.connectionGeneration)).not.toContain(2);
+    expect(f.object(sandbox)?.want).toBe('run');
+  } finally {
+    hook.mockRestore();
+    port.mockRestore();
+    resume.resolve();
+    caller.abort();
+    await within(stopped);
+  }
+}, 15000);
+
+it('DB24 B-P3 S5 allocation cannot create Run from a caller Epoch with no Native database', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'delta-epoch-'));
+  const core = openCoreDb(root);
+  onTestFinished(async () => {
+    await shutdownControlStoreWorkerClient();
+    core.sqlite.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  applyMigrations(core);
+  const { spec, sandboxId } = await allocationData(core);
+  expect(existsSync(serverStoragePath(root, 'nanohost'))).toBe(false);
+  await observe(
+    publishCoreJournal(
+      core,
+      {
+        kind: 'host-desired-objects',
+        mutation: {
+          kind: 'admit-sandbox-allocation',
+          targetId,
+          spec,
+          observedAt: new Date().toISOString(),
+        },
+      },
+      { originalKey: { kind: 'host-desired-object', scope: targetId, key: sandboxId } }
+    )
+  );
+  expect(
+    core.sqlite
+      .prepare('SELECT want,origin_epoch_id FROM host_desired_objects WHERE object_id=?')
+      .get(sandboxId)
+  ).toBeUndefined();
+});

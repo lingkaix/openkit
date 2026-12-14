@@ -179,7 +179,6 @@ export interface CoreWriteC1ClientHost<
   readonly connectionRegistry: CoreWriteC1ConnectionRegistry;
   readonly armedWorkerSeamMessages: Map<string, CoreWriteTestSeamControlMessage>;
   readonly readWorkerClient: CoreWriteC1ReadWorkerClient;
-  readonly replyAckByValue: WeakMap<object, CommandFinalAck>;
   readonly nanoHostResultPorts: WeakMap<C1WriterHostLike, MessagePort>;
   readonly activeCaptureCuts: Map<
     string,
@@ -712,12 +711,17 @@ export function bindCoreWriteC1ClientRuntime<
   });
   client.unbindTestSeams = bindCoreWriteTestSeams(client.testSeamsController);
   client.reader = {
-    readSnapshot: <QueryName extends CoreWriteReadQueryName>(
+    readSnapshot: async <QueryName extends CoreWriteReadQueryName>(
       request: BoundedSnapshotReadRequest<QueryName>,
       signal?: AbortSignal
-    ) => executeBoundedSnapshotRead(request, signal),
-    readCaptureGate: (request: CaptureGateReadRequest, signal?: AbortSignal) =>
-      executeBoundedCaptureGateRead(request, signal),
+    ) => {
+      const frozenRequest = freezeEntry(request);
+      return await executeBoundedSnapshotRead(frozenRequest, signal);
+    },
+    readCaptureGate: async (request: CaptureGateReadRequest, signal?: AbortSignal) => {
+      const frozenRequest = freezeEntry(request);
+      return await executeBoundedCaptureGateRead(frozenRequest, signal);
+    },
   };
 
   const allocateCommandId = (): number => {
@@ -978,6 +982,7 @@ export function bindCoreWriteC1ClientRuntime<
     }
     const wireCommand = projectFrozenCommandPayloadCopy(command) as ControlWorkerCommand;
     try {
+      let workerAck: CommandFinalAck | undefined;
       const reply = await client.request(
         wireCommand,
         undefined,
@@ -996,10 +1001,12 @@ export function bindCoreWriteC1ClientRuntime<
           decisionCell: command.decisionCell,
           stagePlan: command.stagePlan,
           frozenCommand: command,
+          onFinalAck: (ack: CommandFinalAck) => {
+            workerAck = ack;
+          },
         }
       );
       const typedReply = reply as unknown as CoreWriteOperationOkReply<Op>;
-      const workerAck = client.replyAckByValue.get(reply as object);
       if (!workerAck) {
         return buildCoreWriteFailureResult({
           originalKey: command.originalKey,
@@ -1423,17 +1430,6 @@ export function bindCoreWriteC1ClientRuntime<
       const submitTargetClose: AdmittedNanoHostOwnerV2['submitTargetClose'] = async (
         closeRawInput
       ) => {
-        const readOwnPlainField = (obj: object, key: string): unknown => {
-          const desc = Object.getOwnPropertyDescriptor(obj, key);
-          if (!desc) return undefined;
-          if ('get' in desc || 'set' in desc || !('value' in desc)) {
-            throw new CoreWriteEntryError(
-              'accessor_or_proxy',
-              `submitTargetClose property "${key}" must be a plain data property.`
-            );
-          }
-          return desc.value;
-        };
         let frozenTargetId: string;
         let frozenCloseIdentity: {
           readonly entry: 'session-close' | 'close-disconnected';
@@ -1451,13 +1447,18 @@ export function bindCoreWriteC1ClientRuntime<
               'submitTargetClose input must be a plain object.'
             );
           }
-          const rawTargetId = readOwnPlainField(closeRawInput, 'targetId');
-          const rawCloseIdentity = readOwnPlainField(closeRawInput, 'closeIdentity');
-          const rawExpectedTenure = readOwnPlainField(closeRawInput, 'expectedTenure');
-          const rawDeadline = readOwnPlainField(closeRawInput, 'deadline');
-          liveControl = readOwnPlainField(closeRawInput, 'liveControl') as
-            | CoreWriteLiveControl
-            | undefined;
+          const frozenCloseInput = freezeEntry(closeRawInput) as {
+            readonly targetId?: unknown;
+            readonly closeIdentity?: unknown;
+            readonly expectedTenure?: unknown;
+            readonly deadline?: unknown;
+            readonly liveControl?: CoreWriteLiveControl | undefined;
+          };
+          const rawTargetId = frozenCloseInput.targetId;
+          const rawCloseIdentity = frozenCloseInput.closeIdentity;
+          const rawExpectedTenure = frozenCloseInput.expectedTenure;
+          const rawDeadline = frozenCloseInput.deadline;
+          liveControl = frozenCloseInput.liveControl;
           if (typeof rawTargetId !== 'string' || rawTargetId.length === 0) {
             throw new CoreWriteEntryError(
               'forbidden_value',
