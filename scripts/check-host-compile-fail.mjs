@@ -88,8 +88,19 @@ try {
     symlinkSync(resolve(app, path), resolve(cwd, path));
   const main = join(cwd, 'src/main.rs');
   writeFileSync(main, '\n#[allow(dead_code)]\nmod host_caller;\n', { flag: 'a' });
-  probe('caller.rs', false);
-  probe('fixture.rs', true);
+  // Report both build modes while the independent interface changes land.
+  const failures = [];
+  for (const [file, test] of [
+    ['caller.rs', false],
+    ['fixture.rs', true],
+  ]) {
+    try {
+      probe(file, test);
+    } catch (error) {
+      failures.push(new Error(file, { cause: error }));
+    }
+  }
+  if (failures.length) throw new AggregateError(failures, 'Host caller checks failed');
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

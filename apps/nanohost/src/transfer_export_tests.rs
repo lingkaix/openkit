@@ -3,12 +3,13 @@
 
 use super::EpochCoordinator;
 use crate::credential_slots::CredentialSelectionContext;
-use crate::host_kernel::{ExecutorOutcome, KernelAction, KernelEvent};
+use crate::exec_core::ExecutorOutcome;
+use crate::release_recut_tests::{Dispatch, Observation};
 use crate::object_contract::HostObjectKind;
 use crate::create_receipt_witness_tests::{completion, resident, start, test_session};
 use crate::openshell_address::sandbox_name;
 use crate::openshell_client::tests::create_gateway_fixture_for;
-use crate::receipt_store::ReceiptStore;
+use crate::exec_core::ReceiptStore;
 use crate::sandbox_bridge::FILE_EFFECT_MAX_BYTES;
 use crate::session_test_peer::FixtureRoot;
 use serde_json::json;
@@ -80,7 +81,7 @@ async fn export(purpose: &str) {
     tokio::spawn(connection);
     let upload = tokio::spawn(receive_upload(server));
     start(&mut runtime,
-        KernelAction::StartObject {
+        Dispatch::StartObject {
             id: object_id.clone(),
             kind: HostObjectKind::Transfer,
             spec,
@@ -91,7 +92,7 @@ async fn export(purpose: &str) {
         Some(&sender),
     );
     let event = completion(&mut runtime).await;
-    let KernelEvent::ExecutorFinished {
+    let Observation::ExecutorFinished {
         id,
         attempt: 1,
         outcome: ExecutorOutcome::Succeeded { result },

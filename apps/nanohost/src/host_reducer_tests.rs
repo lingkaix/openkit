@@ -1,14 +1,14 @@
 //! Pure reducer unit tests. I/O scenarios remain in release_recut_tests.
 use super::{ExecutorOutcome, HostKernel, KernelAction, KernelEvent};
-use crate::release_recut_tests::{sandbox, transfer};
 use crate::epoch_coordinator::EpochCoordinator;
-use serde_json::{Value,json};
-use std::time::Duration;
 use crate::object_contract::{
     FailureResidue, HostDesiredObject, HostDesiredSet, HostObjectAbsenceProof, HostObjectKind,
     HostObjectWant::{self, Absent, Forget, Run},
     HostSessionRef, OBJECT_SCHEMA_VERSION, canonical_json_string,
 };
+use crate::release_recut_tests::{sandbox, transfer};
+use serde_json::{Value, json};
+use std::time::Duration;
 const EPOCH: &str = "hepoch_019af584-0000-7abc-8123-456789abcdef";
 const ORIGINAL: &str = EpochCoordinator::COLLECTION_FIXTURE_ID;
 const OTHER: &str = "sbxi_00000000-0000-7000-8000-000000000002";
@@ -202,7 +202,10 @@ fn pre_contact(withdraw_first: bool) {
     let create = dispatched(&initial, ORIGINAL);
     let withdrawn_at = if withdraw_first { 49 } else { 100 };
     if withdraw_first {
-        assert_eq!(sync(&mut kernel, withdrawn_at, contenders(Absent)), [cancel()]);
+        assert_eq!(
+            sync(&mut kernel, withdrawn_at, contenders(Absent)),
+            [cancel()]
+        );
     }
     let mut actions = work(
         &mut kernel,
@@ -498,277 +501,278 @@ fn review_r3_a5_old_create_unknown_is_not_health_loss_on_a_reused_id() {
     );
 }
 
-
 mod effects {
-use super::*;
-#[cfg(target_os = "linux")]
-const STOP_AT: u64 = 100;
-const DEADLINE: u64 = STOP_AT + 120_000;
-const JOIN_WINDOW: Duration = Duration::from_millis(crate::object_contract::CANCEL_JOIN_GRACE_MS);
-const GRACE: u64 = DEADLINE + 15_000;
+    use super::*;
+    #[cfg(target_os = "linux")]
+    const STOP_AT: u64 = 100;
+    const DEADLINE: u64 = STOP_AT + 120_000;
+    const JOIN_WINDOW: Duration =
+        Duration::from_millis(crate::object_contract::CANCEL_JOIN_GRACE_MS);
+    const GRACE: u64 = DEADLINE + 15_000;
 
-fn health_lost(exec: u64) -> KernelEvent {
-    KernelEvent::StandingHealthLost {
-        id: ORIGINAL.into(),
-        attempt: exec,
-        what: "standing health lost".into(),
-        inspection: "inspect_sandbox_state".into(),
-        detail: None,
+    fn health_lost(exec: u64) -> KernelEvent {
+        KernelEvent::StandingHealthLost {
+            id: ORIGINAL.into(),
+            attempt: exec,
+            what: "standing health lost".into(),
+            inspection: "inspect_sandbox_state".into(),
+            detail: None,
+        }
     }
-}
 
-fn release(health_first: bool) -> (HostKernel, u64, KernelAction) {
-    let mut kernel = connected();
-    let create = dispatched(
-        &sync(&mut kernel, 0, vec![sandbox(ORIGINAL, Run)]),
-        ORIGINAL,
-    );
-    let running = KernelEvent::ExecutorRunning {
-        id: ORIGINAL.into(),
-        attempt: create,
-        facts: json!({}),
-    };
-    assert!(work(&mut kernel, running, 1).is_empty());
-    assert_eq!(status(&mut kernel, 1, ORIGINAL)["phase"], "running");
-    if health_first {
-        assert!(work(&mut kernel, health_lost(create), 2).is_empty());
-        assert_eq!(status(&mut kernel, 2, ORIGINAL)["phase"], "unknown");
+    fn release(health_first: bool) -> (HostKernel, u64, KernelAction) {
+        let mut kernel = connected();
+        let create = dispatched(
+            &sync(&mut kernel, 0, vec![sandbox(ORIGINAL, Run)]),
+            ORIGINAL,
+        );
+        let running = KernelEvent::ExecutorRunning {
+            id: ORIGINAL.into(),
+            attempt: create,
+            facts: json!({}),
+        };
+        assert!(work(&mut kernel, running, 1).is_empty());
+        assert_eq!(status(&mut kernel, 1, ORIGINAL)["phase"], "running");
+        if health_first {
+            assert!(work(&mut kernel, health_lost(create), 2).is_empty());
+            assert_eq!(status(&mut kernel, 2, ORIGINAL)["phase"], "unknown");
+        }
+        let mut actions = sync(&mut kernel, STOP_AT, vec![sandbox(ORIGINAL, Absent)]);
+        assert!(stop_attempt(&actions, DEADLINE) > create);
+        (kernel, create, actions.remove(0))
     }
-    let mut actions = sync(&mut kernel, STOP_AT, vec![sandbox(ORIGINAL, Absent)]);
-    assert!(stop_attempt(&actions, DEADLINE) > create);
-    (kernel, create, actions.remove(0))
-}
 
-fn before_tick(kernel: &mut HostKernel, from: u64, at: u64) {
-    review_until(kernel, from, at - 1);
-    assert!(work(kernel, KernelEvent::Tick, at - 1).is_empty());
-}
-
-fn t22(kernel: &mut HostKernel) -> KernelAction {
-    before_tick(kernel, STOP_AT, DEADLINE);
-    let mut actions = work(kernel, KernelEvent::Tick, DEADLINE);
-    assert_eq!(actions, [cancel()]);
-    assert_eq!(status(kernel, DEADLINE, ORIGINAL)["deadlineMs"], GRACE);
-    actions.remove(0)
-}
-
-fn t20(kernel: &mut HostKernel, exec: u64, at: u64) {
-    assert!(work(kernel, proof(exec), at).is_empty());
-    assert_eq!(status(kernel, at, ORIGINAL)["phase"], "absent");
-    assert!(work(kernel, KernelEvent::Tick, at).is_empty());
-    let next = sync(kernel, at + 1, contenders(Absent));
-    let mut admitted = starts(&next);
-    admitted.sort_unstable();
-    assert_eq!(admitted, ["purge", OTHER], "T20 must release both claims");
-}
-
-#[test]
-fn gs_03b_completed_absence_proof_beats_cancellation_before_grace() {
-    let (mut kernel, _, action) = release(false);
-    let exec = stop_attempt(&[action], DEADLINE);
-    t22(&mut kernel);
-    t20(&mut kernel, exec, DEADLINE + 20);
-}
-
-// SUP-HOST-X2-1213 supersedes the old OQ-3 generation end. Neither a
-// returning slot nor elapsed grace can stand in for an actual Stop proof.
-fn queued_stop(capacity_returns: bool) {
-    let (mut kernel, free) = saturated();
-    let deadline = 121_000;
-    assert!(work(&mut kernel, KernelEvent::Tick, deadline - 1).is_empty());
-    let actions = work(&mut kernel, KernelEvent::Tick, deadline);
-    assert!(actions.is_empty() || actions == [cancel()]);
-    if capacity_returns {
-        assert!(work(&mut kernel, free, deadline + 4_000).is_empty());
+    fn before_tick(kernel: &mut HostKernel, from: u64, at: u64) {
+        review_until(kernel, from, at - 1);
+        assert!(work(kernel, KernelEvent::Tick, at - 1).is_empty());
     }
-    releasing_after_grace(&mut kernel);
-}
 
-#[test]
-fn gs_05a_expired_queued_stop_stays_releasing_when_capacity_returns() {
-    queued_stop(true);
-}
-
-#[test]
-fn gs_05b_expired_queued_stop_stays_releasing_without_capacity() {
-    queued_stop(false);
-}
-
-fn late_create(exec: u64) -> KernelEvent {
-    finished(ORIGINAL, exec, failure(FailureResidue::Present))
-}
-
-// G5: check ALL actions, including SendExchange. Do not use work() here.
-fn inert(kernel: &mut HostKernel, event: KernelEvent, at: u64) {
-    let before = status(kernel, at, ORIGINAL);
-    let actions = kernel.decide(event, at);
-    assert_eq!((actions, status(kernel, at, ORIGINAL)), (vec![], before));
-}
-
-#[test]
-fn gs_12_late_create_cannot_cancel_stop_before_queued_proof() {
-    let (mut kernel, create, action) = release(false);
-    let stop = stop_attempt(&[action], DEADLINE);
-    before_tick(&mut kernel, STOP_AT, DEADLINE);
-    inert(&mut kernel, late_create(create), DEADLINE + 50);
-    t20(&mut kernel, stop, DEADLINE + 50);
-}
-
-fn sibling(name: &str) -> HostDesiredObject {
-    HostDesiredObject {
-        id: name.into(),
-        kind: HostObjectKind::Image,
-        want: Run,
-        spec: json!({"operation":"acquire", "imageReference":format!("ghcr.io/openkit/worker@sha256:{}", "c".repeat(64))}),
+    fn t22(kernel: &mut HostKernel) -> KernelAction {
+        before_tick(kernel, STOP_AT, DEADLINE);
+        let mut actions = work(kernel, KernelEvent::Tick, DEADLINE);
+        assert_eq!(actions, [cancel()]);
+        assert_eq!(status(kernel, DEADLINE, ORIGINAL)["deadlineMs"], GRACE);
+        actions.remove(0)
     }
-}
 
-#[test]
-fn gs_13a_stale_event_cannot_end_generation_before_queued_proof() {
-    let (mut kernel, create, action) = release(false);
-    let stop = stop_attempt(&[action], DEADLINE);
-    t22(&mut kernel);
-    before_tick(&mut kernel, DEADLINE, GRACE);
-    inert(&mut kernel, late_create(create), GRACE + 10);
-    t20(&mut kernel, stop, GRACE + 10);
-}
+    fn t20(kernel: &mut HostKernel, exec: u64, at: u64) {
+        assert!(work(kernel, proof(exec), at).is_empty());
+        assert_eq!(status(kernel, at, ORIGINAL)["phase"], "absent");
+        assert!(work(kernel, KernelEvent::Tick, at).is_empty());
+        let next = sync(kernel, at + 1, contenders(Absent));
+        let mut admitted = starts(&next);
+        admitted.sort_unstable();
+        assert_eq!(admitted, ["purge", OTHER], "T20 must release both claims");
+    }
 
-#[test]
-fn gs_13b_sibling_completion_schedules_without_sweeping_grace() {
-    let (mut kernel, _, action) = release(false);
-    let stop = stop_attempt(&[action], DEADLINE);
-    let actions = sync(
-        &mut kernel,
-        STOP_AT,
-        vec![
-            sandbox(ORIGINAL, Absent),
-            sibling("img-2"),
-            sibling("img-3"),
-        ],
-    );
-    assert_eq!(starts(&actions), ["img-2"]);
-    let sibling_done = finished(
-        "img-2",
-        dispatched(&actions, "img-2"),
-        ExecutorOutcome::Succeeded { result: json!({}) },
-    );
-    t22(&mut kernel);
-    before_tick(&mut kernel, DEADLINE, GRACE);
-    let at = GRACE + 10;
-    let actions = work(&mut kernel, sibling_done, at);
-    assert_eq!(status(&mut kernel, at, "img-2")["phase"], "succeeded");
-    assert_eq!(starts(&actions), ["img-3"], "G6: {actions:?}");
-    assert_eq!(actions.len(), 1);
-    t20(&mut kernel, stop, at);
-}
+    #[test]
+    fn gs_03b_completed_absence_proof_beats_cancellation_before_grace() {
+        let (mut kernel, _, action) = release(false);
+        let exec = stop_attempt(&[action], DEADLINE);
+        t22(&mut kernel);
+        t20(&mut kernel, exec, DEADLINE + 20);
+    }
 
-#[test]
-fn gs_14_tick_before_join_keeps_claims_until_the_matching_stop_proof() {
-    let (mut kernel, create, action) = release(false);
-    let stop = stop_attempt(&[action], DEADLINE);
-    t22(&mut kernel);
-    before_tick(&mut kernel, DEADLINE, GRACE);
-    unjoined_stop(&mut kernel, GRACE + 10);
-    let mut requests = contenders(Absent);
-    requests.push(sibling("unrelated"));
-    let actions = sync(&mut kernel, GRACE + 20, requests);
-    assert_eq!(starts(&actions), ["unrelated"]);
-    assert_eq!(actions.len(), 1);
-    assert_eq!(
-        status(&mut kernel, GRACE + 20, OTHER)["waitsFor"],
-        json!(["slot:sandbox"])
-    );
-    assert_eq!(
-        status(&mut kernel, GRACE + 20, "purge")["waitsFor"],
-        json!(["vol:storage-one"])
-    );
-    inert(&mut kernel, proof(create), GRACE + 30);
-    let grants = work(&mut kernel, proof(stop), GRACE + 500);
-    let mut admitted = starts(&grants);
-    admitted.sort_unstable();
-    assert_eq!(admitted, ["purge", OTHER]);
-    assert_eq!(
-        status(&mut kernel, GRACE + 500, ORIGINAL)["phase"],
-        "absent"
-    );
-    inert(&mut kernel, proof(stop), GRACE + 501);
-}
+    // SUP-HOST-X2-1213 supersedes the old OQ-3 generation end. Neither a
+    // returning slot nor elapsed grace can stand in for an actual Stop proof.
+    fn queued_stop(capacity_returns: bool) {
+        let (mut kernel, free) = saturated();
+        let deadline = 121_000;
+        assert!(work(&mut kernel, KernelEvent::Tick, deadline - 1).is_empty());
+        let actions = work(&mut kernel, KernelEvent::Tick, deadline);
+        assert!(actions.is_empty() || actions == [cancel()]);
+        if capacity_returns {
+            assert!(work(&mut kernel, free, deadline + 4_000).is_empty());
+        }
+        releasing_after_grace(&mut kernel);
+    }
 
-#[test]
-fn x2_t14_unjoined_transfer_is_unknown_and_keeps_only_its_own_lane_busy() {
-    let mut kernel = connected();
-    let transfer_a = transfer("held", ORIGINAL);
-    let launch = sync(&mut kernel, 0, vec![transfer_a.clone()]);
-    let exec = dispatched(&launch, "held");
-    before_tick(&mut kernel, 0, 300_000);
-    let actions = work(&mut kernel, KernelEvent::Tick, 300_000);
-    assert!(
-        matches!(actions.as_slice(), [KernelAction::CancelAttempt {id, kind: HostObjectKind::Transfer}] if id == "held")
-    );
-    before_tick(&mut kernel, 300_000, 315_000);
-    let expired = work(&mut kernel, KernelEvent::Tick, 315_000);
-    assert!(expired.is_empty(), "T14: {expired:?}");
-    assert_eq!(status(&mut kernel, 315_000, "held")["phase"], "unknown");
-    let requests = vec![
-        transfer_a,
-        transfer("same", ORIGINAL),
-        transfer("other", OTHER),
-    ];
-    let grants = sync(&mut kernel, 315_001, requests);
-    assert_eq!(starts(&grants), ["other"]);
-    assert_eq!(grants.len(), 1);
-    let exit = finished("held", exec, failure(FailureResidue::None));
-    let released = work(&mut kernel, exit, 315_002);
-    assert_eq!(starts(&released), ["same"]);
-    assert_eq!(released.len(), 1);
-}
+    #[test]
+    fn gs_05a_expired_queued_stop_stays_releasing_when_capacity_returns() {
+        queued_stop(true);
+    }
 
-#[test]
-fn gs_15a_standing_loss_before_withdrawal_still_requires_stop() {
-    let (mut kernel, _, action) = release(true);
-    let stop = stop_attempt(&[action], DEADLINE);
-    t20(&mut kernel, stop, STOP_AT + 1);
-}
+    #[test]
+    fn gs_05b_expired_queued_stop_stays_releasing_without_capacity() {
+        queued_stop(false);
+    }
 
-#[test]
-fn gs_15b_standing_loss_after_withdrawal_is_a_total_noop() {
-    let (mut kernel, create, action) = release(false);
-    let stop = stop_attempt(&[action], DEADLINE);
-    before_tick(&mut kernel, STOP_AT, DEADLINE);
-    inert(&mut kernel, health_lost(create), DEADLINE + 50);
-    t20(&mut kernel, stop, DEADLINE + 50);
-}
+    fn late_create(exec: u64) -> KernelEvent {
+        finished(ORIGINAL, exec, failure(FailureResidue::Present))
+    }
 
-#[test]
-fn oq_02_completion_during_transfer_withdrawal_is_absent() {
-    let mut kernel = connected();
-    let mut object = transfer("xf", ORIGINAL);
-    let exec = dispatched(&sync(&mut kernel, 0, vec![object.clone()]), "xf");
-    object.want = Absent;
-    let actions = sync(&mut kernel, 1, vec![object]);
-    assert!(matches!(actions.as_slice(), [KernelAction::CancelAttempt { id, .. }] if id == "xf"));
-    let done = finished("xf", exec, ExecutorOutcome::Succeeded { result: json!({}) });
-    assert!(work(&mut kernel, done, 2).is_empty());
-    assert_eq!(status(&mut kernel, 2, "xf")["phase"], "absent");
-}
+    // G5: check ALL actions, including SendExchange. Do not use work() here.
+    fn inert(kernel: &mut HostKernel, event: KernelEvent, at: u64) {
+        let before = status(kernel, at, ORIGINAL);
+        let actions = kernel.decide(event, at);
+        assert_eq!((actions, status(kernel, at, ORIGINAL)), (vec![], before));
+    }
 
-#[test]
-fn oq_04_bridge_failure_after_create_holds_both_claims_until_stop() {
-    let mut kernel = connected();
-    let create = dispatched(&sync(&mut kernel, 0, contenders(Run)), ORIGINAL);
-    let bridge_failed = ExecutorOutcome::Failed {
-        cause: "bridge.open failed".into(),
-        residue: FailureResidue::Present,
-        detail: None,
-    };
-    assert!(work(&mut kernel, finished(ORIGINAL, create, bridge_failed), 1).is_empty());
-    assert_eq!(status(&mut kernel, 1, ORIGINAL)["phase"], "failed");
-    let actions = sync(&mut kernel, STOP_AT, contenders(Absent));
-    let exec = stop_attempt(&actions, DEADLINE);
-    let released = work(&mut kernel, proof(exec), STOP_AT + 1);
-    let mut admitted = starts(&released);
-    admitted.sort_unstable();
-    assert_eq!(admitted, ["purge", OTHER]);
-}
+    #[test]
+    fn gs_12_late_create_cannot_cancel_stop_before_queued_proof() {
+        let (mut kernel, create, action) = release(false);
+        let stop = stop_attempt(&[action], DEADLINE);
+        before_tick(&mut kernel, STOP_AT, DEADLINE);
+        inert(&mut kernel, late_create(create), DEADLINE + 50);
+        t20(&mut kernel, stop, DEADLINE + 50);
+    }
 
+    fn sibling(name: &str) -> HostDesiredObject {
+        HostDesiredObject {
+            id: name.into(),
+            kind: HostObjectKind::Image,
+            want: Run,
+            spec: json!({"operation":"acquire", "imageReference":format!("ghcr.io/openkit/worker@sha256:{}", "c".repeat(64))}),
+        }
+    }
+
+    #[test]
+    fn gs_13a_stale_event_cannot_end_generation_before_queued_proof() {
+        let (mut kernel, create, action) = release(false);
+        let stop = stop_attempt(&[action], DEADLINE);
+        t22(&mut kernel);
+        before_tick(&mut kernel, DEADLINE, GRACE);
+        inert(&mut kernel, late_create(create), GRACE + 10);
+        t20(&mut kernel, stop, GRACE + 10);
+    }
+
+    #[test]
+    fn gs_13b_sibling_completion_schedules_without_sweeping_grace() {
+        let (mut kernel, _, action) = release(false);
+        let stop = stop_attempt(&[action], DEADLINE);
+        let actions = sync(
+            &mut kernel,
+            STOP_AT,
+            vec![
+                sandbox(ORIGINAL, Absent),
+                sibling("img-2"),
+                sibling("img-3"),
+            ],
+        );
+        assert_eq!(starts(&actions), ["img-2"]);
+        let sibling_done = finished(
+            "img-2",
+            dispatched(&actions, "img-2"),
+            ExecutorOutcome::Succeeded { result: json!({}) },
+        );
+        t22(&mut kernel);
+        before_tick(&mut kernel, DEADLINE, GRACE);
+        let at = GRACE + 10;
+        let actions = work(&mut kernel, sibling_done, at);
+        assert_eq!(status(&mut kernel, at, "img-2")["phase"], "succeeded");
+        assert_eq!(starts(&actions), ["img-3"], "G6: {actions:?}");
+        assert_eq!(actions.len(), 1);
+        t20(&mut kernel, stop, at);
+    }
+
+    #[test]
+    fn gs_14_tick_before_join_keeps_claims_until_the_matching_stop_proof() {
+        let (mut kernel, create, action) = release(false);
+        let stop = stop_attempt(&[action], DEADLINE);
+        t22(&mut kernel);
+        before_tick(&mut kernel, DEADLINE, GRACE);
+        unjoined_stop(&mut kernel, GRACE + 10);
+        let mut requests = contenders(Absent);
+        requests.push(sibling("unrelated"));
+        let actions = sync(&mut kernel, GRACE + 20, requests);
+        assert_eq!(starts(&actions), ["unrelated"]);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(
+            status(&mut kernel, GRACE + 20, OTHER)["waitsFor"],
+            json!(["slot:sandbox"])
+        );
+        assert_eq!(
+            status(&mut kernel, GRACE + 20, "purge")["waitsFor"],
+            json!(["vol:storage-one"])
+        );
+        inert(&mut kernel, proof(create), GRACE + 30);
+        let grants = work(&mut kernel, proof(stop), GRACE + 500);
+        let mut admitted = starts(&grants);
+        admitted.sort_unstable();
+        assert_eq!(admitted, ["purge", OTHER]);
+        assert_eq!(
+            status(&mut kernel, GRACE + 500, ORIGINAL)["phase"],
+            "absent"
+        );
+        inert(&mut kernel, proof(stop), GRACE + 501);
+    }
+
+    #[test]
+    fn x2_t14_unjoined_transfer_is_unknown_and_keeps_only_its_own_lane_busy() {
+        let mut kernel = connected();
+        let transfer_a = transfer("held", ORIGINAL);
+        let launch = sync(&mut kernel, 0, vec![transfer_a.clone()]);
+        let exec = dispatched(&launch, "held");
+        before_tick(&mut kernel, 0, 300_000);
+        let actions = work(&mut kernel, KernelEvent::Tick, 300_000);
+        assert!(
+            matches!(actions.as_slice(), [KernelAction::CancelAttempt {id, kind: HostObjectKind::Transfer}] if id == "held")
+        );
+        before_tick(&mut kernel, 300_000, 315_000);
+        let expired = work(&mut kernel, KernelEvent::Tick, 315_000);
+        assert!(expired.is_empty(), "T14: {expired:?}");
+        assert_eq!(status(&mut kernel, 315_000, "held")["phase"], "unknown");
+        let requests = vec![
+            transfer_a,
+            transfer("same", ORIGINAL),
+            transfer("other", OTHER),
+        ];
+        let grants = sync(&mut kernel, 315_001, requests);
+        assert_eq!(starts(&grants), ["other"]);
+        assert_eq!(grants.len(), 1);
+        let exit = finished("held", exec, failure(FailureResidue::None));
+        let released = work(&mut kernel, exit, 315_002);
+        assert_eq!(starts(&released), ["same"]);
+        assert_eq!(released.len(), 1);
+    }
+
+    #[test]
+    fn gs_15a_standing_loss_before_withdrawal_still_requires_stop() {
+        let (mut kernel, _, action) = release(true);
+        let stop = stop_attempt(&[action], DEADLINE);
+        t20(&mut kernel, stop, STOP_AT + 1);
+    }
+
+    #[test]
+    fn gs_15b_standing_loss_after_withdrawal_is_a_total_noop() {
+        let (mut kernel, create, action) = release(false);
+        let stop = stop_attempt(&[action], DEADLINE);
+        before_tick(&mut kernel, STOP_AT, DEADLINE);
+        inert(&mut kernel, health_lost(create), DEADLINE + 50);
+        t20(&mut kernel, stop, DEADLINE + 50);
+    }
+
+    #[test]
+    fn oq_02_completion_during_transfer_withdrawal_is_absent() {
+        let mut kernel = connected();
+        let mut object = transfer("xf", ORIGINAL);
+        let exec = dispatched(&sync(&mut kernel, 0, vec![object.clone()]), "xf");
+        object.want = Absent;
+        let actions = sync(&mut kernel, 1, vec![object]);
+        assert!(
+            matches!(actions.as_slice(), [KernelAction::CancelAttempt { id, .. }] if id == "xf")
+        );
+        let done = finished("xf", exec, ExecutorOutcome::Succeeded { result: json!({}) });
+        assert!(work(&mut kernel, done, 2).is_empty());
+        assert_eq!(status(&mut kernel, 2, "xf")["phase"], "absent");
+    }
+
+    #[test]
+    fn oq_04_bridge_failure_after_create_holds_both_claims_until_stop() {
+        let mut kernel = connected();
+        let create = dispatched(&sync(&mut kernel, 0, contenders(Run)), ORIGINAL);
+        let bridge_failed = ExecutorOutcome::Failed {
+            cause: "bridge.open failed".into(),
+            residue: FailureResidue::Present,
+            detail: None,
+        };
+        assert!(work(&mut kernel, finished(ORIGINAL, create, bridge_failed), 1).is_empty());
+        assert_eq!(status(&mut kernel, 1, ORIGINAL)["phase"], "failed");
+        let actions = sync(&mut kernel, STOP_AT, contenders(Absent));
+        let exec = stop_attempt(&actions, DEADLINE);
+        let released = work(&mut kernel, proof(exec), STOP_AT + 1);
+        let mut admitted = starts(&released);
+        admitted.sort_unstable();
+        assert_eq!(admitted, ["purge", OTHER]);
+    }
 }

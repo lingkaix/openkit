@@ -5,9 +5,10 @@ use crate::create_receipt_witness_tests::{
     admit, next_exit, open_session, resident, sandbox_object, withdraw,
 };
 use crate::epoch_coordinator::EpochCoordinator;
-use crate::exec_ctx::Clock;
-use crate::host_control::ControlAction;
-use crate::host_kernel::{ExecutorOutcome, KernelAction};
+use crate::exec_core::Clock;
+use crate::exec_core::ControlAction;
+use crate::exec_core::ExecutorOutcome;
+use crate::release_recut_tests::Dispatch;
 use crate::object_contract::{FailureResidue, HostDesiredObject, HostObjectKind, HostObjectWant};
 use crate::persistent_volume::{PersistentVolumeStore, tests::stored_layout};
 use crate::session_test_peer::FixtureRoot;
@@ -41,18 +42,19 @@ fn create_case(name: &str, matching_layout: bool) -> (FixtureRoot, SessionContro
         "layoutDigest":if matching_layout {layout.layout_digest()} else {format!("sha256:{}", "d".repeat(64))},
         "targets":[{"target":"/workspace", "volumeRef":"volume-new-volume"}]
     });
-    input["requestId"] = json!(crate::receipt_store::create_request_id(&input).unwrap());
+    input["requestId"] = json!(crate::exec_core::create_request_id(&input).unwrap());
     let object = serde_json::from_value(sandbox_object(input, host.physical_epoch())).unwrap();
     session.sandbox_deps.fixture_storage_layout = Some(layout);
     (dir, session, object)
 }
 
-fn launch(session: &mut SessionControlLoop, object: HostDesiredObject) -> crate::host_control::AttemptGrant {
+fn launch(session: &mut SessionControlLoop, object: HostDesiredObject) -> crate::create_receipt_witness_tests::DispatchedAttempt {
     let (grant, loans) = admit(session, object);
+    let observed = crate::create_receipt_witness_tests::DispatchedAttempt::from(&grant);
     session.apply_control_actions(
-        vec![ControlAction::SpawnAttempt { grant: grant.clone(), loans }], None, None,
+        vec![ControlAction::SpawnAttempt { grant, loans }], None, None,
     ).unwrap();
-    grant
+    observed
 }
 
 #[tokio::test]
@@ -70,7 +72,7 @@ async fn create_refuses_wrong_storage_target_before_admission() {
         let after = fs::read_dir(dir.0.join("volumes")).unwrap().count();
         assert_eq!((dir.0.join(format!("receipts/{q}.json")).exists(), after), (false, before),
             "wrong target created a receipt or changed storage");
-        assert!(matches!(exit.outcome, ExecutorOutcome::Failed { residue: FailureResidue::None, .. }));
+        assert!(matches!(exit.outcome(), ExecutorOutcome::Failed { residue: FailureResidue::None, .. }));
     }
 }
 
@@ -84,8 +86,8 @@ async fn uncertain_seed_cleanup_fences_epoch() {
         PersistentVolumeStore::open_for_test(dir.0.join("volumes"), socket);
     let grant = launch(&mut session, object);
     let exit = timeout(LIMIT, next_exit(&mut session)).await.unwrap();
-    assert_eq!(exit.key, grant.key);
-    let uncertain = matches!(&exit.outcome, ExecutorOutcome::Unknown { what, .. }
+    assert_eq!(exit.key(), &grant.key);
+    let uncertain = matches!(exit.outcome(), ExecutorOutcome::Unknown { what, .. }
         if what.contains("seed cleanup uncertain"));
     let _ = session.handle_attempt_exit(exit, None, None);
     if session.control.is_epoch_healthy() {
@@ -99,18 +101,18 @@ async fn withdrawal_during_pre_dispatch_readback_still_settles_create() {
     let (dir, mut session, object) = create_case("readback", false);
     let q = object.spec["createRequestId"].as_str().unwrap().to_owned();
     let receipt = dir.0.join(format!("receipts/{q}.json"));
+    if crate::host_u3_cases_a_tests::run_in_child() {return;}
+    let (_guard,pause) = crate::exec_core::test_points::arm_writer_index_before_driver_copy();
     let grant = launch(&mut session, object);
-    // Layout refusal has already happened. Hold only the owner's answer about a live writer.
-    let msg = timeout(LIMIT, session.owner_rx.recv()).await.unwrap().unwrap();
-    assert!(matches!(msg, crate::sandbox_worker::OwnerControlMsg::HasLiveSandboxNamed { .. }));
+    timeout(LIMIT,pause.wait_arrived()).await.expect("admitted Create");
     let initial: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
     assert!(initial["outcome"].is_null());
-    withdraw(&mut session, &grant, KernelAction::CancelAttempt {
+    withdraw(&mut session, &grant, Dispatch::CancelAttempt {
         id: grant.key.object_id.clone(), kind: grant.kind,
     });
-    let _ = session.handle_owner_msg(msg, None, None);
+    pause.release();
     let exit = timeout(LIMIT, next_exit(&mut session)).await.unwrap();
-    assert_eq!(exit.key, grant.key);
+    assert_eq!(exit.key(), &grant.key);
     let record: Value = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
     assert_eq!(record["outcome"]["storageEvidence"]["kind"], "not_touched",
         "proved layout refusal must settle the original key");
@@ -153,7 +155,7 @@ sys.exit(1)
     });
     let (mut conn, _) = timeout(LIMIT, gate.accept()).await.unwrap().unwrap();
     let exit = timeout(LIMIT, next_exit(&mut session)).await.unwrap();
-    assert_eq!(exit.key, grant.key);
+    assert_eq!(exit.key(), &grant.key);
     let eof = timeout(Duration::from_millis(200), conn.read(&mut [0])).await;
     drop(conn);
     assert!(matches!(eof, Ok(Ok(0))), "load descendant still holds the socket after AttemptExited");
@@ -299,7 +301,7 @@ async fn import_case(case: ImportCase) -> (Vec<String>, ExecutorOutcome, usize, 
         .body(()).unwrap();
     respond.send_response(headers, false).unwrap().send_data(Bytes::from(body), true).unwrap();
     let exit = next_exit(&mut session).await;
-    let outcome = exit.outcome.clone();
+    let outcome = exit.outcome().clone();
     let _ = session.handle_attempt_exit(exit, None, None);
     let mut calls = Vec::new();
     while let Ok(method) = rx.try_recv() { calls.push(method); }
@@ -345,7 +347,7 @@ async fn provider_policy_refusal_keeps_no_material() {
 
 #[tokio::test]
 async fn stop_receives_native_id_when_withdrawal_wins_publication() {
-    use crate::host_control::PublicationProposal;
+    use crate::exec_core::PublicationProposal;
     use crate::sandbox_worker::OwnerControlMsg;
     let (dir, mut session, object) = create_case("late", true);
     let name = crate::openshell_address::sandbox_name(ID).unwrap();
@@ -364,16 +366,16 @@ async fn stop_receives_native_id_when_withdrawal_wins_publication() {
     } if facts.native_id.as_deref() == Some("native-id")));
     let record: Value = serde_json::from_slice(&fs::read(dir.0.join(format!("receipts/{q}.json"))).unwrap()).unwrap();
     assert_eq!(record["outcome"]["kind"], "created");
-    withdraw(&mut session, &grant, KernelAction::CancelAttempt {
+    withdraw(&mut session, &grant, Dispatch::CancelAttempt {
         id: grant.key.object_id.clone(), kind: grant.kind,
     });
     let _ = session.handle_owner_msg(msg, None, None);
     let exit = timeout(LIMIT, next_exit(&mut session)).await.unwrap();
-    assert_eq!(exit.key, grant.key);
-    let actions = session.control.exited(exit.key, exit.outcome, exit.returns, exit.residue, exit.proof, session.clock.now());
+    assert_eq!(exit.key(), &grant.key);
+    let actions = session.control.step(crate::exec_core::ControlEvent::AttemptExited(exit), session.clock.now());
     gateway.peer.abort();
     let stop = actions.into_iter().find_map(|action| match action {
-        ControlAction::SpawnAttempt { grant, .. } if grant.op == crate::host_control::AttemptOp::StopObject => Some(grant),
+        ControlAction::SpawnAttempt { grant, .. } if grant.op == crate::exec_core::AttemptOp::StopObject => Some(grant),
         _ => None,
     }).expect("withdrawn Create must enter Stop");
     assert_eq!(stop.sandbox_facts.and_then(|f| f.native_id).as_deref(), Some("native-id"),
@@ -382,7 +384,7 @@ async fn stop_receives_native_id_when_withdrawal_wins_publication() {
 
 #[test]
 fn settled_stop_readback_does_not_queue_behind_attempt_work() {
-    use crate::guarded_mutation::{GuardedReceiptSettlement, ReceiptKey, ReceiptStoreAccess};
+    use crate::exec_core::{GuardedReceiptSettlement, ReceiptKey};
     tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1)
         .build().unwrap().block_on(async {
             let (_dir, mut session, object) = create_case("replay", true);
@@ -390,8 +392,8 @@ fn settled_stop_readback_does_not_queue_behind_attempt_work() {
                 delete_request_id: object.spec["deleteRequestId"].as_str().unwrap().into(),
                 sandbox_id: ID.into(), incarnation_id: ID.into(),
             };
-            session.shared_receipts.write_admitted(&key).unwrap();
-            session.shared_receipts.write_settled(&key, GuardedReceiptSettlement::StopDeleted {
+            session.shared_receipts.seed_admitted_for_test(&key).unwrap();
+            session.shared_receipts.seed_settled_for_test(&key, GuardedReceiptSettlement::StopDeleted {
                 storage_ref: "volume-new".into(), scope_digest: format!("sha256:{}", "b".repeat(64)),
                 attachment_generation: 1, outcome_digest: format!("sha256:{}", "c".repeat(64)),
             }).unwrap();
@@ -402,7 +404,7 @@ fn settled_stop_readback_does_not_queue_behind_attempt_work() {
                 let _ = wait.recv_timeout(LIMIT);
             });
             ready.await.unwrap();
-            crate::create_receipt_witness_tests::start_stop(&mut session, KernelAction::StopObject {
+            crate::create_receipt_witness_tests::start_stop(&mut session, Dispatch::StopObject {
                 id: object.id, kind: object.kind, spec: object.spec, attempt: 2, deadline_ms: 120_000,
             });
             let read = timeout(Duration::from_secs(1), next_exit(&mut session)).await;
@@ -413,7 +415,7 @@ fn settled_stop_readback_does_not_queue_behind_attempt_work() {
                 Ok(exit) => exit,
                 Err(_) => timeout(LIMIT, next_exit(&mut session)).await.unwrap(),
             };
-            assert!(matches!(exit.outcome, ExecutorOutcome::Absent { .. }));
+            assert!(matches!(exit.outcome(), ExecutorOutcome::Absent { .. }));
             assert!(independent, "settled Stop replay waited for the attempt pool");
         });
 }
@@ -444,7 +446,7 @@ async fn unproved_provider_write_fences_epoch() {
 
 #[tokio::test]
 async fn docker_refusal_before_forwarding_leaves_no_pending_mutation() {
-    use crate::exec_ctx::{AttemptCancelHandle, EpochCancelToken, ExecCtx, OwnerBudget, SystemClock};
+    use crate::exec_core::{AttemptCancelHandle, EpochCancelToken, ExecCtx, OwnerBudget, SystemClock};
     use std::sync::Arc;
     let dir = root("ingress");
     let gate = dir.0.join("gateway.sock");
@@ -459,7 +461,7 @@ async fn docker_refusal_before_forwarding_leaves_no_pending_mutation() {
     ingress.finish_startup().unwrap();
     let handle = ingress.handle();
     let cancel = AttemptCancelHandle::new();
-    let ctx = ExecCtx::bind(crate::host_control::AttemptId::for_test(101),
+    let ctx = ExecCtx::bind(crate::exec_core::AttemptId::for_test(101),
         OwnerBudget::new(30000, None, None), clock.now(), clock, cancel.clone(), epoch);
     handle.admit_with_ctx("nh-test", &ctx).unwrap();
     cancel.cancel();
@@ -479,33 +481,7 @@ async fn docker_refusal_before_forwarding_leaves_no_pending_mutation() {
 
 #[tokio::test]
 async fn withdrawal_wipes_a_secret_while_registration_is_queued() {
-    use crate::file_transfer::SecretRegistrar;
-    use crate::staging::SecretBuf;
-    let dir = root("wipe");
-    let (host, _) = EpochCoordinator::collection_fixture(&dir.0);
-    let mut session = open_session(&dir.0, &dir.0.join("receipts"), &host);
-    resident(&mut session, "native-id".into());
-    let (grant, _loans) = admit(&mut session, HostDesiredObject {
-        id: "9".repeat(64),
-        kind: HostObjectKind::Transfer,
-        want: HostObjectWant::Run,
-        spec: json!({
-            "operation":"import","incarnationId":ID,"sandboxId":ID,
-            "attachmentGeneration":1,"slot":"runtime-credential","relativePath":"private/input",
-            "entryKind":"file","executable":false,"credentialSlot":true,"hasProviderBinding":true
-        }),
-    });
-    // Use the actual trait called by file_transfer. Process the withdrawal before draining owner_rx.
-    let secret = SecretBuf::new(b"synthetic".to_vec());
-    let observer = secret.zero_handle();
-    let view = SecretRegistrar::register_secret(&session.owner_bridge, grant.key.clone(), secret);
-    withdraw(&mut session, &grant, KernelAction::CancelAttempt {
-        id: grant.key.object_id.clone(), kind: grant.kind,
-    });
-    let wiped_at_withdrawal = observer.is_zeroed() && view.is_zeroed();
-    while let Ok(msg) = session.owner_rx.try_recv() {
-        let _ = session.handle_owner_msg(msg, None, None);
+    if !crate::host_u3_cases_a_tests::run_in_child() {
+        crate::host_u3_cases_b_tests::check_material_stop(false).await;
     }
-    assert!(observer.is_zeroed(), "material was not wiped even after draining owner messages");
-    assert!(wiped_at_withdrawal, "wipe happened only when the owner processed the queued registration");
 }

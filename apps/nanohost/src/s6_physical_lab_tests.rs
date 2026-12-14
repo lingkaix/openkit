@@ -34,7 +34,7 @@ use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
 use super::{S6Root, SECOND_SBXI, VECTOR_NH_NAME, VECTOR_SBXI, create_command_for, v1_address_for};
 use crate::epoch_coordinator::EpochCoordinator;
-use crate::host_kernel::ExecutorOutcome;
+use crate::exec_core::ExecutorOutcome;
 use crate::openshell_client::{
     LifecycleEffectKind, LifecycleEffectRequest, NanoHostOpenShellClient,
 };
@@ -1419,7 +1419,7 @@ fn handle_proxy_conn(
 // the production Stop executor against the actual owner and its receipts.
 struct LabStop {
     host: EpochCoordinator,
-    receipts: crate::receipt_store::SharedReceiptStore,
+    receipts: crate::exec_core::SharedReceiptStore,
     object: Value,
     _root: S6Root,
 }
@@ -1447,8 +1447,8 @@ impl LabStop {
         );
         // The stock Create may still be pending. Publish its exact physical identity for
         // recovery without claiming a Running bridge or using the provider name as an id.
-        use crate::exec_ctx::Clock;
-        use crate::host_control::{
+        use crate::exec_core::Clock;
+        use crate::exec_core::{
             AttemptResidue, AttemptReturns, PublicationProposal, SandboxFacts, SandboxStorageTuple,
         };
         use crate::object_contract::{HostDesiredObject, HostObjectKind, HostObjectWant};
@@ -1475,11 +1475,9 @@ impl LabStop {
             sandbox_id: spec.sandbox_id.clone(), facts, carrier: None,
         }, session.clock.now());
         assert_eq!(session.control.sandbox_facts(&spec.sandbox_id).unwrap().native_id, Some(native));
-        session.control.exited(
-            create.key, ExecutorOutcome::Unknown {
+        session.control.step(crate::exec_core::ControlEvent::AttemptExited(crate::exec_core::AttemptExitNotice::for_unit_test(create.key, ExecutorOutcome::Unknown {
                 what: "historical Create".into(), inspection: "required".into(), detail: None,
-            }, AttemptReturns::default(), AttemptResidue::Present, None, session.clock.now(),
-        );
+            }, AttemptReturns::default(), AttemptResidue::Present, None)), session.clock.now());
         tokio::time::timeout(
             Duration::from_secs(seconds),
             crate::create_receipt_witness_tests::historical_stop(&mut session, &self.object),

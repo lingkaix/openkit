@@ -168,13 +168,11 @@ async fn queued_purge(fence: bool) {
             .await
             .unwrap();
         assert!(failure.is_failed());
-        runtime.control.step(ControlEvent::InvalidateEpoch {
-            reason: "Epoch member exited".into(),
-        }, runtime.clock.now());
+        let _ = runtime.control.close_epoch("Epoch member exited");
     } else {
         object.want = Absent;
         let mut cancel = sync(&mut kernel, 1, vec![object.clone()]);
-        assert!(matches!(&cancel[..],[KernelAction::CancelAttempt{id,..}] if id==&object.id));
+        assert!(matches!(&cancel[..],[Dispatch::CancelAttempt{id,..}] if id==&object.id));
         cancel_attempt(&mut runtime, &grant, cancel.remove(0));
     }
     assert_eq!(fs::read(&file).unwrap(), b"original");
@@ -187,7 +185,7 @@ async fn queued_purge(fence: bool) {
     );
     assert_eq!(volumes.inspect("storage-one", 1)["state"], "available");
     assert!(
-        matches!(&event, KernelEvent::ExecutorFinished {
+        matches!(&event, Observation::ExecutorFinished {
             id, attempt, outcome: ExecutorOutcome::Failed { residue: FailureResidue::None, .. }
         } if id == &object.id && *attempt == exec),
         "{event:?}"
@@ -258,9 +256,9 @@ fn r5_purge_cannot_rename_during_inspect() {
 
 async fn input_reply(
     runtime: &mut SessionControlLoop,
-    action: KernelAction,
+    action: Dispatch,
     route: &str,
-) -> (h2::server::SendResponse<bytes::Bytes>, AttemptGrant) {
+) -> (h2::server::SendResponse<bytes::Bytes>, DispatchedAttempt) {
     let (client, server) = tokio::io::duplex(8192);
     let (sender, connection) = h2::client::handshake(client).await.unwrap();
     tokio::spawn(connection);
@@ -332,7 +330,7 @@ async fn r5_build_local_failure_has_no_residue() {
     let event = joined(&mut runtime).await;
     assert_eq!(fs::read(obstruction).unwrap(), b"obstruct");
     assert!(
-        matches!(&event, KernelEvent::ExecutorFinished {
+        matches!(&event, Observation::ExecutorFinished {
             id: actual, attempt, outcome: ExecutorOutcome::Failed { residue: FailureResidue::None, cause, .. }
         } if actual == &id && *attempt == exec && !cause.contains("input") && !cause.contains("rejected")),
         "no builder started: {event:?}"
@@ -395,7 +393,7 @@ async fn collect_reference(withdraw: bool) -> bool {
         timeout(Duration::from_secs(3), async {
             while !git.join("HEAD").is_file() {
                 if let Ok(e) = runtime.attempt_done_rx.try_recv() {
-                    panic!("ended before Git init: {:?}", e.outcome);
+                    panic!("ended before Git init: {:?}", e.outcome());
                 }
                 sleep(Duration::from_millis(1)).await;
             }
@@ -405,19 +403,19 @@ async fn collect_reference(withdraw: bool) -> bool {
         assert!(!published.exists());
         object.want = Absent;
         let mut actions = sync(&mut kernel, 1, vec![object]);
-        assert!(matches!(&actions[..],[KernelAction::CancelAttempt{id:target,..}] if target==&id));
+        assert!(matches!(&actions[..],[Dispatch::CancelAttempt{id:target,..}] if target==&id));
         cancel_attempt(&mut runtime, &grant, actions.remove(0));
     }
     let event = timeout(Duration::from_secs(10), completion(&mut runtime))
         .await
         .unwrap();
     assert!(
-        matches!(&event,KernelEvent::ExecutorFinished{id:target,..} if target==&id),
+        matches!(&event,Observation::ExecutorFinished{id:target,..} if target==&id),
         "{event:?}"
     );
     if !withdraw {
         assert!(
-            matches!(&event, KernelEvent::ExecutorFinished {
+            matches!(&event, Observation::ExecutorFinished {
                 outcome: ExecutorOutcome::Succeeded { result }, ..
             } if result["outcome"] == "baseline"),
             "control did not collect: {event:?}"
@@ -495,7 +493,7 @@ fn r5_docker_inspect_must_reap_before_join_grace() {
                     break file;
                 }
                 if let Ok(event) = runtime.attempt_done_rx.try_recv() {
-                    panic!("Docker never reached its private config: {:?}", event.outcome);
+                    panic!("Docker never reached its private config: {:?}", event.outcome());
                 }
                 sleep(Duration::from_millis(5)).await;
             }
@@ -520,7 +518,7 @@ fn r5_docker_inspect_must_reap_before_join_grace() {
         assert_eq!(started.len(), 1, "expected the single Docker CLI process");
         object.want = Absent;
         let mut actions = sync(&mut kernel, 1, vec![object]);
-        assert!(matches!(&actions[..], [KernelAction::CancelAttempt { .. }]));
+        assert!(matches!(&actions[..], [Dispatch::CancelAttempt { .. }]));
         cancel_attempt(&mut runtime, &grant, actions.remove(0));
         let joined_in_time = timeout(JOIN_WINDOW, completion(&mut runtime)).await;
         let reader_alive = writer().is_ok();
@@ -538,7 +536,7 @@ fn r5_docker_inspect_must_reap_before_join_grace() {
         );
         assert!(matches!(
             event,
-            KernelEvent::ExecutorFinished {
+            Observation::ExecutorFinished {
                 outcome: ExecutorOutcome::Failed {
                     residue: FailureResidue::None,
                     ..

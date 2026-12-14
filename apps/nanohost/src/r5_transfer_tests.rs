@@ -34,7 +34,7 @@ fn r5_withdraw_scrubs_before_proof_worker_is_available() {
         assert!(
             matches!(
                 &event,
-                KernelEvent::ExecutorFinished {
+                Observation::ExecutorFinished {
                     outcome: ExecutorOutcome::Failed {
                         residue: FailureResidue::None,
                         ..
@@ -121,7 +121,7 @@ fn r5_stop_cannot_close_a_bridge_after_t22() {
         let bootstrap = crate::openshell_client::WorkerBootstrapMonitor::from_test_task(
             tokio::spawn(std::future::pending()), bridge.task_handle(),
         );
-        use crate::host_control::{PublicationProposal, StandingServiceKind, StandingServiceRecord};
+        use crate::exec_core::{PublicationProposal, StandingServiceKind, StandingServiceRecord};
         session.control.publish(create.key.clone(), PublicationProposal::NewSandboxFacts {
             sandbox_id: ORIGINAL.into(), facts, carrier: None,
         }, session.clock.now());
@@ -152,14 +152,14 @@ fn r5_stop_cannot_close_a_bridge_after_t22() {
         assert_eq!(session.shared_receipts.lookup_receipt(key).0, "absent");
         let extra = requests.try_recv().ok();
         peer.abort();
-        assert_eq!(exit.key, grant.key);
+        assert_eq!(exit.key(), &grant.key);
         assert!(extra.is_none(), "new bridge contact after T22: {extra:?}");
-        assert!(exit.returns.bridge.as_ref().is_some_and(|b| b.harness_ready()));
-        let event = finished(ORIGINAL, session.control.kernel_exec_id_for(&exit.key).unwrap(), exit.outcome.clone());
+        assert!(exit.returned_bridge_ready_for_test());
+        let event = finished(ORIGINAL, session.control.kernel_exec_id_for(exit.key()).unwrap(), exit.outcome().clone());
         let _ = session.handle_attempt_exit(exit, None, None);
         assert!(matches!(
             event,
-            KernelEvent::ExecutorFinished {
+            Observation::ExecutorFinished {
                 outcome: ExecutorOutcome::Unknown { .. },
                 ..
             }

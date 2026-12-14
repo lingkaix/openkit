@@ -240,7 +240,7 @@ async fn expired_rebuild_custodies_prior_roots_and_acknowledges_fresh_readiness(
         ready = tokio::time::timeout(Duration::from_secs(5), ready_rx) => ready.unwrap().unwrap(),
     };
     assert_eq!(ready["physicalEpoch"], physical_epoch);
-    assert!(crate::receipt_store::hex_id(
+    assert!(crate::exec_core::hex_id(
         ready["receiptStoreId"].as_str().unwrap()
     ));
     assert!(
@@ -345,7 +345,7 @@ async fn startup_core_outage_across_three_processes_recovers_after_400_seconds()
             ready = tokio::time::timeout(Duration::from_secs(5), ready_rx) => ready.unwrap().unwrap(),
         };
         assert_eq!(ready["physicalEpoch"], physical_epoch);
-        assert!(crate::receipt_store::hex_id(
+        assert!(crate::exec_core::hex_id(
             ready["receiptStoreId"].as_str().unwrap()
         ));
         assert!(tokio::time::Instant::now() <= deadline);
